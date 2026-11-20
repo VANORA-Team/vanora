@@ -487,7 +487,7 @@ pub(crate) fn handle_tui_resume_command(
                     items,
                     selected: 0,
                     rename: None,
-                    query: String::new(),
+                    query: LineEditor::default(),
                     scope: SessionScope::All,
                     pending_delete: None,
                     sort: SessionSort::Recent,
@@ -1157,7 +1157,7 @@ pub(crate) fn session_tree_state_from_values(
         folded: HashSet::new(),
         leaf,
         filter: SessionTreeFilter::Default,
-        search_query: String::new(),
+        search_query: LineEditor::default(),
         show_label_timestamps: false,
     })
 }
@@ -3325,7 +3325,7 @@ pub(crate) fn open_model_picker(app: &mut App) {
     app.model_picker_scope = scope;
     app.model_picker = Some(ModelPicker {
         items,
-        query: String::new(),
+        query: LineEditor::default(),
         selected,
     });
     app.cancel_prompt_autocomplete();

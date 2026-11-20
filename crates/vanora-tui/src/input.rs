@@ -33,21 +33,61 @@ pub(crate) fn prompt_editor_active(app: &App) -> bool {
     }
 }
 
-/// The open transcript search: the query and its cursor, the query's occurrences in document
-/// order, and the index of the current occurrence in `matches`.
-#[derive(Default)]
-pub(crate) struct TranscriptSearch {
+/// A single-line text editor shared by the transcript search and the picker query rows.
+///
+/// The value and its grapheme cursor are the edit point; the last edit kind and the last yank's
+/// byte range are what a run of kills merges and what `Alt+Y` replaces. The pickers and the
+/// search therefore edit their query one way and share the prompt editor's kill ring.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LineEditor {
     pub(crate) query: String,
     /// The cursor as a grapheme index into `query`: 0 sits before the first grapheme and the
     /// grapheme count sits after the last.
     pub(crate) cursor: usize,
+    /// The kind of the last edit, so a run of kills merges into one ring entry and `Alt+Y` knows
+    /// the yank it may replace.
+    last_edit: SearchEdit,
+    /// The byte range the last yank inserted into `query`.
+    yank_range: Option<(usize, usize)>,
+}
+
+/// The editor reads as its query text, so a filtered list takes `&editor` as `&str`.
+impl std::ops::Deref for LineEditor {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.query
+    }
+}
+
+impl PartialEq<&str> for LineEditor {
+    fn eq(&self, other: &&str) -> bool {
+        self.query == *other
+    }
+}
+
+/// The open transcript search: the query line, the query's occurrences in document order, and the
+/// index of the current occurrence in `matches`.
+#[derive(Default)]
+pub(crate) struct TranscriptSearch {
+    pub(crate) editor: LineEditor,
     pub(crate) matches: Vec<TranscriptSearchMatch>,
     pub(crate) current: usize,
-    /// The kind of the last query edit, so a run of kills merges into one ring entry and `Alt+Y`
-    /// knows the yank it may replace.
-    pub(crate) last_edit: SearchEdit,
-    /// The byte range the last yank inserted into `query`.
-    pub(crate) yank_range: Option<(usize, usize)>,
+}
+
+/// The search reads as its query line: `search.query` and its editing methods are the editor's.
+impl std::ops::Deref for TranscriptSearch {
+    type Target = LineEditor;
+
+    fn deref(&self) -> &LineEditor {
+        &self.editor
+    }
+}
+
+impl std::ops::DerefMut for TranscriptSearch {
+    fn deref_mut(&mut self) -> &mut LineEditor {
+        &mut self.editor
+    }
 }
 
 /// One occurrence of the search query in the transcript.
@@ -68,7 +108,7 @@ pub(crate) struct SearchSegment {
 }
 
 /// The kind of the last transcript-search query edit.
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum SearchEdit {
     #[default]
     Other,
@@ -89,6 +129,45 @@ impl TranscriptSearch {
             .and_then(|search_match| search_match.segments.first())
             .map(|segment| segment.row)
     }
+}
+
+impl LineEditor {
+    /// An editor over `query` with the cursor at its end.
+    #[cfg(test)]
+    pub(crate) fn at_end(query: impl Into<String>) -> Self {
+        let query = query.into();
+        Self {
+            cursor: query.graphemes(true).count(),
+            query,
+            ..Self::default()
+        }
+    }
+
+    /// An editor over `query` with the cursor at grapheme `cursor`, clamped to the query.
+    #[cfg(test)]
+    pub(crate) fn at(query: impl Into<String>, cursor: usize) -> Self {
+        let mut editor = Self::at_end(query);
+        editor.set_cursor(cursor);
+        editor
+    }
+
+    /// The query text.
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.query
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+
+    /// Empties the query and returns the cursor to its start.
+    pub(crate) fn clear(&mut self) {
+        self.query.clear();
+        self.cursor = 0;
+        self.last_edit = SearchEdit::Other;
+        self.yank_range = None;
+    }
 
     fn graphemes(&self) -> Vec<&str> {
         self.query.graphemes(true).collect()
@@ -107,33 +186,33 @@ impl TranscriptSearch {
             .map_or(self.query.len(), |(byte, _)| byte)
     }
 
-    fn set_cursor(&mut self, cursor: usize) {
+    pub(crate) fn set_cursor(&mut self, cursor: usize) {
         self.cursor = cursor.min(self.query.graphemes(true).count());
         self.last_edit = SearchEdit::Other;
         self.yank_range = None;
     }
 
-    fn move_left(&mut self) {
+    pub(crate) fn move_left(&mut self) {
         self.set_cursor(self.cursor.saturating_sub(1));
     }
 
-    fn move_right(&mut self) {
+    pub(crate) fn move_right(&mut self) {
         self.set_cursor(self.cursor.saturating_add(1));
     }
 
-    fn move_word_left(&mut self) {
+    pub(crate) fn move_word_left(&mut self) {
         let graphemes = self.graphemes();
         let cursor = prompt_word_cursor_left(&graphemes, self.cursor, 0);
         self.set_cursor(cursor);
     }
 
-    fn move_word_right(&mut self) {
+    pub(crate) fn move_word_right(&mut self) {
         let graphemes = self.graphemes();
         let cursor = prompt_word_cursor_right(&graphemes, self.cursor, graphemes.len());
         self.set_cursor(cursor);
     }
 
-    fn insert(&mut self, text: &str) {
+    pub(crate) fn insert(&mut self, text: &str) {
         let byte = self.cursor_byte();
         self.query.insert_str(byte, text);
         // Recompute the cursor instead of adding the pasted graphemes: a combining mark can join
@@ -144,7 +223,7 @@ impl TranscriptSearch {
     }
 
     /// Removes the grapheme before the cursor, reporting whether the query changed.
-    fn delete_backward(&mut self) -> bool {
+    pub(crate) fn delete_backward(&mut self) -> bool {
         let graphemes = self.graphemes();
         let cursor = self.cursor.min(graphemes.len());
         if cursor == 0 {
@@ -160,7 +239,7 @@ impl TranscriptSearch {
     }
 
     /// Removes the grapheme after the cursor, reporting whether the query changed.
-    fn delete_forward(&mut self) -> bool {
+    pub(crate) fn delete_forward(&mut self) -> bool {
         let graphemes = self.graphemes();
         let cursor = self.cursor.min(graphemes.len());
         if cursor == graphemes.len() {
@@ -569,7 +648,7 @@ fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &Ke
         let Some(search) = app.search.as_mut() else {
             return Action::None;
         };
-        edit_transcript_search(search, &mut app.prompt_kill_ring, keymap, key)
+        edit_query_line(search, &mut app.prompt_kill_ring, keymap, key)
     };
     // Only a query edit recomputes the matches; moving the cursor leaves them and the scroll where
     // they are.
@@ -579,57 +658,62 @@ fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &Ke
     Action::None
 }
 
-/// Applies one editor key to the search query, reporting whether the query changed.
+/// Applies one editor key to a query line, reporting whether the query text changed.
 ///
-/// The keys are the prompt editor's single-line subset, so the search edits text the way the prompt
-/// does and shares its kill ring.
-fn edit_transcript_search(
-    search: &mut TranscriptSearch,
+/// The keys are the prompt editor's single-line subset, so the search and every picker query edit
+/// text the way the prompt does and share its kill ring. Moving the cursor reports `false`, so a
+/// caller only recomputes its filter or its matches for a real query change.
+pub(crate) fn edit_query_line(
+    line: &mut LineEditor,
     ring: &mut KillRing,
     keymap: &keymap::Keymap,
     key: &KeyEvent,
 ) -> bool {
     if keymap.matches(key, keymap::EDITOR_CURSOR_LEFT) {
-        search.move_left();
+        line.move_left();
         false
     } else if keymap.matches(key, keymap::EDITOR_CURSOR_RIGHT) {
-        search.move_right();
+        line.move_right();
         false
     } else if keymap.matches(key, keymap::EDITOR_CURSOR_LINE_START) {
-        search.set_cursor(0);
+        line.set_cursor(0);
         false
     } else if keymap.matches(key, keymap::EDITOR_CURSOR_LINE_END) {
-        let end = search.query.graphemes(true).count();
-        search.set_cursor(end);
+        let end = line.query.graphemes(true).count();
+        line.set_cursor(end);
         false
     } else if keymap.matches(key, keymap::EDITOR_CURSOR_WORD_LEFT) {
-        search.move_word_left();
+        line.move_word_left();
         false
     } else if keymap.matches(key, keymap::EDITOR_CURSOR_WORD_RIGHT) {
-        search.move_word_right();
+        line.move_word_right();
         false
-    } else if editor_delete_char_backward(key, keymap) {
-        search.delete_backward()
+    } else if editor_delete_char_backward(key, keymap)
+        // Ctrl+Backspace stays a one-grapheme backspace in a query, the alias the prompt editor
+        // keeps; the picker's own binding for it only fires while the query is empty.
+        || (key.code == KeyCode::Backspace && key.modifiers.contains(KeyModifiers::CONTROL))
+    {
+        line.delete_backward()
     } else if keymap.matches(key, keymap::EDITOR_DELETE_CHAR_FORWARD) {
-        search.delete_forward()
+        line.delete_forward()
     } else if keymap.matches(key, keymap::EDITOR_DELETE_WORD_BACKWARD) {
-        search.kill_word_backward(ring)
+        line.kill_word_backward(ring)
     } else if keymap.matches(key, keymap::EDITOR_DELETE_WORD_FORWARD) {
-        search.kill_word_forward(ring)
+        line.kill_word_forward(ring)
     } else if keymap.matches(key, keymap::EDITOR_DELETE_TO_LINE_START) {
-        search.kill_to_line_start(ring)
+        line.kill_to_line_start(ring)
     } else if keymap.matches(key, keymap::EDITOR_DELETE_TO_LINE_END) {
-        search.kill_to_line_end(ring)
+        line.kill_to_line_end(ring)
     } else if keymap.matches(key, keymap::EDITOR_YANK) {
-        search.yank(ring)
+        line.yank(ring)
     } else if keymap.matches(key, keymap::EDITOR_YANK_POP) {
-        search.yank_pop(ring)
+        line.yank_pop(ring)
     } else if let KeyCode::Char(character) = key.code
         && !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     {
-        search.insert(&character.to_string());
+        line.insert(&character.to_string());
         true
     } else {
         false
@@ -2267,6 +2351,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.model_picker = Some(picker);
             return Action::None;
         }
+        let mut changed = false;
         match key.code {
             KeyCode::Up => {
                 picker.selected = if picker.selected == 0 {
@@ -2286,8 +2371,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::PageDown => {
                 picker.selected = (picker.selected + 10).min(filtered.len().saturating_sub(1));
             }
-            KeyCode::Home => picker.selected = 0,
-            KeyCode::End => picker.selected = filtered.len().saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(item) = filtered.get(picker.selected) {
                     app.cancel_model_catalog_refresh();
@@ -2297,19 +2380,18 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.status = "No matching models".to_owned();
                 return Action::None;
             }
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.selected = 0;
+            _ => {
+                changed = edit_query_line(
+                    &mut picker.query,
+                    &mut app.prompt_kill_ring,
+                    &keymap,
+                    &key,
+                );
             }
-            KeyCode::Char(character)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                picker.query.push(character);
-                picker.selected = 0;
-            }
-            _ => {}
+        }
+        // Only a query edit resets the selection; moving the query cursor keeps it.
+        if changed {
+            picker.selected = 0;
         }
         drop(filtered);
         app.model_picker = Some(picker);
@@ -2660,6 +2742,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
+        let mut changed = false;
         match key.code {
             KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
             KeyCode::Down => {
@@ -2669,22 +2752,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::PageDown => {
                 picker.selected = (picker.selected + 10).min(filtered.len().saturating_sub(1));
             }
-            KeyCode::Home => picker.selected = 0,
-            KeyCode::End => picker.selected = filtered.len().saturating_sub(1),
             KeyCode::Tab => {
                 picker.scope = picker.scope.toggle();
-                picker.selected = 0;
-            }
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.selected = 0;
-            }
-            KeyCode::Char(character)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                picker.query.push(character);
                 picker.selected = 0;
             }
             KeyCode::Enter => {
@@ -2697,7 +2766,18 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.status = "Resume cancelled".to_owned();
                 return Action::None;
             }
-            _ => {}
+            _ => {
+                changed = edit_query_line(
+                    &mut picker.query,
+                    &mut app.prompt_kill_ring,
+                    &keymap,
+                    &key,
+                );
+            }
+        }
+        // Only a query edit resets the selection; moving the query cursor keeps it.
+        if changed {
+            picker.selected = 0;
         }
         drop(filtered);
         app.session_picker = Some(picker);
@@ -2887,9 +2967,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             picker.selected = picker.selected.saturating_sub(10);
         } else if keymap.matches(&key, keymap::SELECT_PAGE_DOWN) {
             picker.selected = (picker.selected + 10).min(picker.items.len().saturating_sub(1));
-        } else if key.code == KeyCode::Home {
+        } else if !is_tree && key.code == KeyCode::Home {
             picker.selected = 0;
-        } else if key.code == KeyCode::End {
+        } else if !is_tree && key.code == KeyCode::End {
             picker.selected = picker.items.len().saturating_sub(1);
         } else if keymap.matches(&key, keymap::SELECT_CONFIRM) {
             if let Some(item) = picker.items.get(picker.selected) {
@@ -2930,28 +3010,23 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 }
                 refresh_branch_picker_tree(&mut picker);
             }
-        } else if is_tree && key.code == KeyCode::Backspace {
-            let changed = picker.tree.as_mut().is_some_and(|tree| {
-                let changed = tree.search_query.pop().is_some();
-                if changed {
+        } else if is_tree {
+            let changed = match picker.tree.as_mut() {
+                Some(tree) => edit_query_line(
+                    &mut tree.search_query,
+                    &mut app.prompt_kill_ring,
+                    &keymap,
+                    &key,
+                ),
+                None => false,
+            };
+            // Only a query edit rebuilds the tree; moving the query cursor keeps the rows.
+            if changed {
+                if let Some(tree) = picker.tree.as_mut() {
                     tree.folded.clear();
                 }
-                changed
-            });
-            if changed {
                 refresh_branch_picker_tree(&mut picker);
             }
-        } else if is_tree
-            && let KeyCode::Char(character) = key.code
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            if let Some(tree) = picker.tree.as_mut() {
-                tree.search_query.push(character);
-                tree.folded.clear();
-            }
-            refresh_branch_picker_tree(&mut picker);
         }
         app.branch_picker = Some(picker);
         return Action::None;

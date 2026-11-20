@@ -1168,7 +1168,7 @@ struct ScopedModelsEditorItem {
 
 struct ModelPicker {
     items: Vec<PromptAutocompleteItem>,
-    query: String,
+    query: LineEditor,
     selected: usize,
 }
 
@@ -1210,7 +1210,7 @@ struct SessionPicker {
     items: Vec<SessionPickerItem>,
     selected: usize,
     rename: Option<SessionRenameEditor>,
-    query: String,
+    query: LineEditor,
     scope: SessionScope,
     /// The session awaiting a delete confirmation; `None` keeps normal picker input.
     pending_delete: Option<SessionId>,
@@ -1456,7 +1456,7 @@ struct SessionTreeState {
     folded: HashSet<EntryId>,
     leaf: Option<EntryId>,
     filter: SessionTreeFilter,
-    search_query: String,
+    search_query: LineEditor,
     show_label_timestamps: bool,
 }
 
@@ -19218,6 +19218,8 @@ fn is_ascii_word_character(ch: char) -> bool {
 enum BracketedPasteTarget {
     Login,
     ModelPicker,
+    SessionPicker,
+    TreeSearch,
     Search,
     Prompt,
     Interaction,
@@ -19233,6 +19235,17 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     }
     if app.model_picker.is_some() {
         return BracketedPasteTarget::ModelPicker;
+    }
+    if app.session_picker.as_ref().is_some_and(|picker| picker.rename.is_none()) {
+        return BracketedPasteTarget::SessionPicker;
+    }
+    if app
+        .branch_picker
+        .as_ref()
+        .is_some_and(|picker| matches!(picker.kind, BranchPickerKind::Tree))
+        && app.tree_label_edit.is_none()
+    {
+        return BracketedPasteTarget::TreeSearch;
     }
     if app.access_panel.is_some()
         || app.theme_picker.is_some()
@@ -19266,10 +19279,29 @@ fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             false
         }
         BracketedPasteTarget::ModelPicker => {
-            let pasted = normalize_bracketed_paste(text).replace('\n', " ");
+            let pasted = single_line_paste(text);
             if let Some(picker) = app.model_picker.as_mut() {
-                picker.query.push_str(&pasted);
+                picker.query.insert(&pasted);
                 picker.selected = 0;
+            }
+            false
+        }
+        BracketedPasteTarget::SessionPicker => {
+            let pasted = single_line_paste(text);
+            if let Some(picker) = app.session_picker.as_mut() {
+                picker.query.insert(&pasted);
+                picker.selected = 0;
+            }
+            false
+        }
+        BracketedPasteTarget::TreeSearch => {
+            let pasted = single_line_paste(text);
+            if let Some(picker) = app.branch_picker.as_mut() {
+                if let Some(tree) = picker.tree.as_mut() {
+                    tree.search_query.insert(&pasted);
+                    tree.folded.clear();
+                }
+                refresh_branch_picker_tree(picker);
             }
             false
         }
@@ -19289,6 +19321,11 @@ fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         }
         BracketedPasteTarget::Ignored => false,
     }
+}
+
+/// A bracketed paste as the single line a query row can hold: its line breaks become spaces.
+fn single_line_paste(text: &str) -> String {
+    normalize_bracketed_paste(text).replace('\n', " ")
 }
 
 fn normalize_bracketed_paste(text: &str) -> String {
@@ -22392,7 +22429,7 @@ mod tests {
         let mut app = test_app();
         app.model_picker = Some(ModelPicker {
             items: Vec::new(),
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
         assert!(matches!(
@@ -22437,7 +22474,7 @@ mod tests {
         let mut app = test_app();
         app.model_picker = Some(ModelPicker {
             items: Vec::new(),
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
         assert!(!route_bracketed_paste(&mut app, "gpt\r\n4"));
@@ -22467,7 +22504,7 @@ mod tests {
             items: Vec::new(),
             selected: 0,
             rename: None,
-            query: String::new(),
+            query: LineEditor::default(),
             scope: SessionScope::All,
             pending_delete: None,
             sort: SessionSort::Recent,
@@ -22476,7 +22513,16 @@ mod tests {
             show_path: false,
             named_only: false,
         });
-        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+        assert_eq!(
+            bracketed_paste_target(&app),
+            BracketedPasteTarget::SessionPicker
+        );
+        assert!(!route_bracketed_paste(&mut app, "beta\r\ngamma"));
+        assert_eq!(
+            app.session_picker.as_ref().unwrap().query,
+            "beta gamma",
+            "the session query takes the paste's line break as a space"
+        );
 
         let mut app = test_app();
         app.settings_picker = Some(SettingsPicker {
@@ -22809,7 +22855,7 @@ mod tests {
             folded: HashSet::new(),
             leaf: Some(assistant),
             filter: SessionTreeFilter::Default,
-            search_query: String::new(),
+            search_query: LineEditor::default(),
             show_label_timestamps: false,
         };
         let items = flatten_session_tree(&tree);
@@ -23704,7 +23750,7 @@ mod tests {
             folded: HashSet::new(),
             leaf: Some(assistant),
             filter: SessionTreeFilter::Default,
-            search_query: String::new(),
+            search_query: LineEditor::default(),
             show_label_timestamps: false,
         };
         (tree, root, assistant, sibling)
@@ -24483,7 +24529,7 @@ mod tests {
             folded: HashSet::new(),
             leaf: Some(root),
             filter: SessionTreeFilter::Default,
-            search_query: String::new(),
+            search_query: LineEditor::default(),
             show_label_timestamps: false,
         };
         let items = flatten_session_tree(&tree);
@@ -24793,7 +24839,7 @@ mod tests {
             folded: HashSet::new(),
             leaf: Some(assistant),
             filter: SessionTreeFilter::Default,
-            search_query: String::new(),
+            search_query: LineEditor::default(),
             show_label_timestamps: false,
         };
         (tree, root, model, assistant, tool)
@@ -24836,11 +24882,11 @@ mod tests {
         );
 
         tree.filter = SessionTreeFilter::Default;
-        tree.search_query = "done".to_owned();
+        tree.search_query = LineEditor::at_end("done");
         let searched = flatten_session_tree(&tree);
         assert_eq!(ids(&searched), vec![assistant]);
 
-        tree.search_query = "user hello".to_owned();
+        tree.search_query = LineEditor::at_end("user hello");
         let searched = flatten_session_tree(&tree);
         assert_eq!(ids(&searched), vec![root]);
     }
@@ -24901,7 +24947,7 @@ mod tests {
         let picker = app.branch_picker.as_ref().unwrap();
         assert_eq!(
             picker.tree.as_ref().unwrap().search_query,
-            "done".to_owned()
+            "done"
         );
         assert_eq!(item_ids(picker), vec![assistant]);
 
@@ -24912,6 +24958,95 @@ mod tests {
             picker.tree.as_ref().unwrap().filter,
             SessionTreeFilter::Default
         );
+    }
+
+    #[test]
+    fn tree_search_query_edits_at_the_cursor() {
+        let (tree, _root, _model, _assistant, _tool) = filtered_tree_fixture();
+        let mut app = test_app();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items: flatten_session_tree(&tree),
+            selected: 0,
+            tree: Some(tree),
+        });
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        let query = |app: &App| {
+            app.branch_picker
+                .as_ref()
+                .unwrap()
+                .tree
+                .as_ref()
+                .unwrap()
+                .search_query
+                .clone()
+        };
+
+        for character in "dne".chars() {
+            handle_key(&mut app, key(KeyCode::Char(character), KeyModifiers::NONE), 80);
+        }
+        assert_eq!(query(&app), "dne");
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+        handle_key(&mut app, key(KeyCode::Right, KeyModifiers::NONE), 80);
+        handle_key(&mut app, key(KeyCode::Char('o'), KeyModifiers::NONE), 80);
+        assert_eq!(query(&app), "done");
+        assert_eq!(query(&app).cursor, 2);
+        handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::NONE), 80);
+        assert_eq!(query(&app), "doe");
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+        handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::NONE), 80);
+        assert_eq!(query(&app), "adoe");
+        assert_eq!(query(&app).cursor, 1);
+        handle_key(&mut app, key(KeyCode::End, KeyModifiers::NONE), 80);
+        assert_eq!(query(&app).cursor, 4);
+
+        app.branch_picker
+            .as_mut()
+            .unwrap()
+            .tree
+            .as_mut()
+            .unwrap()
+            .search_query = LineEditor::at_end("one two");
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+        // Alt+Right is the tree's unfold key, so the word move uses its Alt+F alias instead.
+        handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::ALT), 80);
+        assert_eq!(query(&app).cursor, 3);
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80);
+        assert_eq!(query(&app), " two");
+        handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::CONTROL), 80);
+        assert_eq!(query(&app), "one two", "the shared kill ring yanks the word back");
+
+        app.branch_picker
+            .as_mut()
+            .unwrap()
+            .tree
+            .as_mut()
+            .unwrap()
+            .search_query = LineEditor::at_end("ac");
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        assert!(!route_bracketed_paste(&mut app, "b\nc"));
+        assert_eq!(query(&app), "ab cc");
+
+        // The tree's filter key still fires with a query in the line and leaves it untouched.
+        handle_key(&mut app, key(KeyCode::Char('t'), KeyModifiers::CONTROL), 80);
+        assert_eq!(
+            app.branch_picker
+                .as_ref()
+                .unwrap()
+                .tree
+                .as_ref()
+                .unwrap()
+                .filter,
+            SessionTreeFilter::NoTools
+        );
+        assert_eq!(query(&app), "ab cc");
+
+        // Moving the query cursor keeps the selected row.
+        app.branch_picker.as_mut().unwrap().selected = 1;
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        assert_eq!(app.branch_picker.as_ref().unwrap().selected, 1);
+        assert!(app.prompt.is_empty(), "the query never types into the prompt");
     }
 
     #[test]
@@ -24937,7 +25072,7 @@ mod tests {
                 prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
                 prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
             ],
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -24959,7 +25094,7 @@ mod tests {
 
         app.model_picker = Some(ModelPicker {
             items: vec![prompt_model_autocomplete_item("openai", "gpt-5", None)],
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
         handle_key(&mut app, key(KeyCode::F(5)), 80);
@@ -25033,6 +25168,76 @@ mod tests {
     }
 
     #[test]
+    fn model_picker_query_edits_at_the_cursor() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        let mut app = test_app();
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.model_picker = Some(ModelPicker {
+            items: vec![
+                prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+                prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+            ],
+            query: LineEditor::at_end("gpt"),
+            selected: 1,
+        });
+
+        // Left moves the cursor back and the next character inserts in the middle; Delete removes
+        // the grapheme after the cursor.
+        for _ in 0..2 {
+            handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        }
+        handle_key(&mut app, key(KeyCode::Char('x'), KeyModifiers::NONE), 80);
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "gxpt");
+        assert_eq!(picker.query.cursor, 2);
+        assert_eq!(picker.selected, 0, "a query edit resets the selection");
+
+        handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::NONE), 80);
+        assert_eq!(app.model_picker.as_ref().unwrap().query, "gxt");
+
+        // Home/End and the word moves edit the query without touching the selection.
+        app.model_picker.as_mut().unwrap().selected = 1;
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.query.cursor, 0);
+        assert_eq!(picker.selected, 1, "moving the query cursor keeps the selection");
+        handle_key(&mut app, key(KeyCode::Char('e'), KeyModifiers::CONTROL), 80);
+        assert_eq!(app.model_picker.as_ref().unwrap().query.cursor, 3);
+        assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
+
+        app.model_picker.as_mut().unwrap().query = LineEditor::at_end("one two");
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+        handle_key(&mut app, key(KeyCode::Right, KeyModifiers::ALT), 80);
+        assert_eq!(app.model_picker.as_ref().unwrap().query.cursor, 3);
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80);
+        assert_eq!(app.model_picker.as_ref().unwrap().query, " two");
+        handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::CONTROL), 80);
+        assert_eq!(
+            app.model_picker.as_ref().unwrap().query,
+            "one two",
+            "Ctrl+Y yanks the killed word back at the cursor"
+        );
+
+        // A bracketed paste lands at the cursor instead of the end of the query.
+        app.model_picker.as_mut().unwrap().query = LineEditor::at_end("ac");
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        assert!(!route_bracketed_paste(&mut app, "b\nc"));
+        assert_eq!(app.model_picker.as_ref().unwrap().query, "ab cc");
+
+        // The picker's own keys keep working with a query in the line.
+        app.scoped_models = vec![ScopedModel {
+            provider: "openai".to_owned(),
+            model_id: "gpt-5".to_owned(),
+            thinking_level: None,
+        }];
+        let scope = app.model_picker_scope;
+        handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::NONE), 80);
+        assert_eq!(app.model_picker_scope, scope.toggle());
+        assert_eq!(app.model_picker.as_ref().unwrap().query, "ab cc");
+        assert!(app.prompt.is_empty(), "the query never types into the prompt");
+    }
+
+    #[test]
     fn model_catalog_refresh_updates_items_and_keeps_picker_query_and_selection() {
         let mut app = test_app();
         app.current_model_value = Some("openai/gpt-5".to_owned());
@@ -25043,7 +25248,7 @@ mod tests {
         ];
         app.model_picker = Some(ModelPicker {
             items: app.model_autocomplete_items.clone(),
-            query: "gpt".to_owned(),
+            query: LineEditor::at_end("gpt"),
             selected: 1,
         });
         let selected_before = app.selected_model_picker_value().unwrap();
@@ -25088,7 +25293,7 @@ mod tests {
         ];
         app.model_picker = Some(ModelPicker {
             items: app.model_autocomplete_items.clone(),
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
         let old_items = app.model_autocomplete_items.clone();
@@ -25118,7 +25323,7 @@ mod tests {
         ];
         app.model_picker = Some(ModelPicker {
             items: app.model_autocomplete_items.clone(),
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
 
@@ -25174,7 +25379,7 @@ mod tests {
         )];
         app.model_picker = Some(ModelPicker {
             items: app.model_autocomplete_items.clone(),
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
         let request = app.begin_model_catalog_refresh().unwrap();
@@ -25203,7 +25408,7 @@ mod tests {
         let mut app = test_app();
         app.model_picker = Some(ModelPicker {
             items: Vec::new(),
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
         assert!(matches!(
@@ -25252,7 +25457,7 @@ mod tests {
             items: vec![session_item(id, "old", None)],
             selected: 0,
             rename: None,
-            query: String::new(),
+            query: LineEditor::default(),
             scope: SessionScope::All,
             pending_delete: None,
             sort: SessionSort::Recent,
@@ -25299,7 +25504,7 @@ mod tests {
             items,
             selected: 0,
             rename: None,
-            query: String::new(),
+            query: LineEditor::default(),
             scope: SessionScope::All,
             pending_delete: None,
             sort: SessionSort::Recent,
@@ -25404,6 +25609,72 @@ mod tests {
             Action::ResumeTab(id) => assert_eq!(id, beta),
             _ => panic!("Enter resumes the filtered session"),
         }
+    }
+
+    #[test]
+    fn session_picker_query_edits_at_the_cursor() {
+        let alpha = SessionId::new();
+        let beta = SessionId::new();
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![
+                session_item(alpha, "alpha notes", None),
+                session_item(beta, "beta notes", None),
+            ],
+            None,
+        ));
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        app.session_picker.as_mut().unwrap().query = LineEditor::at_end("beta");
+
+        // Left and a character insert in the middle; Delete removes the grapheme after the cursor.
+        for _ in 0..2 {
+            handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        }
+        handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::NONE), 80);
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "beata");
+        assert_eq!(picker.query.cursor, 3);
+        handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::NONE), 80);
+        assert_eq!(app.session_picker.as_ref().unwrap().query, "beaa");
+
+        // Home/End and the word moves edit the query but leave the selected session alone.
+        let mut picker = session_picker_with(Vec::new(), None);
+        picker.selected = 1;
+        picker.query = LineEditor::at_end("one two");
+        app.session_picker = Some(picker);
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+        assert_eq!(app.session_picker.as_ref().unwrap().query.cursor, 0);
+        assert_eq!(app.session_picker.as_ref().unwrap().selected, 1);
+        handle_key(&mut app, key(KeyCode::Right, KeyModifiers::ALT), 80);
+        assert_eq!(app.session_picker.as_ref().unwrap().query.cursor, 3);
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80);
+        assert_eq!(app.session_picker.as_ref().unwrap().query, " two");
+        handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::CONTROL), 80);
+        assert_eq!(app.session_picker.as_ref().unwrap().query, "one two");
+        handle_key(&mut app, key(KeyCode::Char('e'), KeyModifiers::CONTROL), 80);
+        assert_eq!(
+            app.session_picker.as_ref().unwrap().query.cursor,
+            7,
+            "Ctrl+E moves to the line end"
+        );
+
+        // A paste lands at the cursor, and the picker's own keys keep working.
+        app.session_picker.as_mut().unwrap().query = LineEditor::at_end("ac");
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        assert!(!route_bracketed_paste(&mut app, "b\nc"));
+        assert_eq!(app.session_picker.as_ref().unwrap().query, "ab cc");
+
+        handle_key(&mut app, key(KeyCode::Char('n'), KeyModifiers::CONTROL), 80);
+        assert!(app.session_picker.as_ref().unwrap().named_only);
+        assert_eq!(app.session_picker.as_ref().unwrap().query, "ab cc");
+        handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::CONTROL), 80);
+        assert!(app.session_picker.as_ref().unwrap().show_path);
+        assert_eq!(app.session_picker.as_ref().unwrap().query, "ab cc");
+        let scope = app.session_picker.as_ref().unwrap().scope;
+        handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::NONE), 80);
+        assert_eq!(app.session_picker.as_ref().unwrap().scope, scope.toggle());
+        assert_eq!(app.session_picker.as_ref().unwrap().query, "ab cc");
+        assert!(app.prompt.is_empty(), "the query never types into the prompt");
     }
 
     #[test]
@@ -27913,8 +28184,7 @@ mod tests {
     fn the_search_box_frames_the_query_counter_and_the_keys() {
         init_test_theme();
         let searching = TranscriptSearch {
-            query: "a".to_owned(),
-            cursor: 1,
+            editor: LineEditor::at("a", 1),
             matches: vec![search_match_on_row(0), search_match_on_row(1)],
             current: 0,
             ..TranscriptSearch::default()
@@ -27947,8 +28217,7 @@ mod tests {
         );
 
         let later = TranscriptSearch {
-            query: "a".to_owned(),
-            cursor: 1,
+            editor: LineEditor::at("a", 1),
             matches: vec![
                 search_match_on_row(0),
                 search_match_on_row(1),
@@ -27964,8 +28233,7 @@ mod tests {
         );
 
         let none = TranscriptSearch {
-            query: "zzz".to_owned(),
-            cursor: 3,
+            editor: LineEditor::at("zzz", 3),
             matches: Vec::new(),
             current: 0,
             ..TranscriptSearch::default()
@@ -27981,8 +28249,7 @@ mod tests {
     fn the_search_box_fills_the_width_it_is_given_and_drops_what_does_not_fit() {
         init_test_theme();
         let searching = TranscriptSearch {
-            query: "alpha beta gamma".to_owned(),
-            cursor: 16,
+            editor: LineEditor::at("alpha beta gamma", 16),
             matches: vec![search_match_on_row(0), search_match_on_row(2)],
             current: 1,
             ..TranscriptSearch::default()
@@ -28265,8 +28532,7 @@ mod tests {
     fn the_search_box_paints_the_cursor_where_the_query_cursor_is() {
         init_test_theme();
         let search = |cursor: usize| TranscriptSearch {
-            query: "abc".to_owned(),
-            cursor,
+            editor: LineEditor::at("abc", cursor),
             ..TranscriptSearch::default()
         };
         assert_eq!(search_cursor_text(&search(0), 40), "a");
@@ -28287,8 +28553,7 @@ mod tests {
         init_test_theme();
         let query = "0123456789abcdefghijklmnopqrst".to_owned();
         let search = |cursor: usize| TranscriptSearch {
-            query: query.clone(),
-            cursor,
+            editor: LineEditor::at(query.clone(), cursor),
             matches: vec![search_match_on_row(0)],
             current: 0,
             ..TranscriptSearch::default()
@@ -28356,7 +28621,7 @@ mod tests {
                     is_directory: false,
                 })
                 .collect(),
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         }
     }
@@ -28366,7 +28631,7 @@ mod tests {
             items: Vec::new(),
             selected: 0,
             rename: None,
-            query: String::new(),
+            query: LineEditor::default(),
             scope: SessionScope::All,
             pending_delete: None,
             sort: SessionSort::Recent,
@@ -28419,8 +28684,7 @@ mod tests {
         let (closed_rows, closed) = draw_rows(&app, &tabs, 80, 24);
 
         app.search = Some(TranscriptSearch {
-            query: "alpha".to_owned(),
-            cursor: 5,
+            editor: LineEditor::at("alpha", 5),
             matches: vec![search_match_on_row(0)],
             current: 0,
             ..TranscriptSearch::default()
@@ -28833,8 +29097,7 @@ mod tests {
         app.last_transcript_text =
             vec!["alpha".to_owned(), "beta".to_owned(), "alphabet".to_owned()];
         app.search = Some(TranscriptSearch {
-            query: "alp".to_owned(),
-            cursor: 3,
+            editor: LineEditor::at("alp", 3),
             matches: vec![search_match(0, 0, 3), search_match(2, 0, 3)],
             current: 1,
             ..TranscriptSearch::default()
@@ -28906,8 +29169,7 @@ mod tests {
         );
 
         app.search = Some(TranscriptSearch {
-            query: "zzz".to_owned(),
-            cursor: 3,
+            editor: LineEditor::at("zzz", 3),
             matches: Vec::new(),
             current: 0,
             ..TranscriptSearch::default()

@@ -15,7 +15,7 @@ use ratatui::{style::Modifier, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, ModelScope,
+    App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor, ModelScope,
     SessionPicker, SessionPickerItem, SessionScope, ThinkingSelection, display_width,
     filtered_model_picker_items, filtered_session_picker_items, keymap, login,
     sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
@@ -422,6 +422,8 @@ struct RowRun {
     foreground: Option<&'static str>,
     background: Option<&'static str>,
     bold: bool,
+    /// The reverse-video block that marks a query row's cursor.
+    reversed: bool,
 }
 
 /// One run in `foreground`, with no band behind it and no bold text.
@@ -431,6 +433,7 @@ fn row_run(foreground: Option<&'static str>, text: impl Into<String>) -> RowRun 
         foreground,
         background: None,
         bold: false,
+        reversed: false,
     }
 }
 
@@ -457,6 +460,95 @@ fn clip_runs(runs: impl IntoIterator<Item = RowRun>, width: usize) -> Vec<RowRun
     clipped
 }
 
+/// The prompt pi's `Input` puts in front of an editable query line.
+const QUERY_PROMPT: &str = "> ";
+
+/// The visible window of a query line: the text before the cursor, the grapheme under it (or the
+/// space past the end), and the text after it, panned so the cursor stays inside `width`.
+fn query_line_window(line: &LineEditor, width: usize) -> (String, String, String) {
+    // Sanitise grapheme by grapheme so the query's grapheme cursor still indexes the painted text.
+    let graphemes = line
+        .query
+        .graphemes(true)
+        .map(sanitize_single_line)
+        .collect::<Vec<_>>();
+    let cursor = line.cursor.min(graphemes.len());
+    let total = graphemes.iter().map(|grapheme| display_width(grapheme)).sum::<usize>();
+    let (start, visible_width) = if total < width {
+        (0, width)
+    } else {
+        // Past the end the cursor needs a column of its own, so the text takes one less.
+        let scroll_width = if cursor == graphemes.len() {
+            width.saturating_sub(1)
+        } else {
+            width
+        };
+        let cursor_col = graphemes[..cursor]
+            .iter()
+            .map(|grapheme| display_width(grapheme))
+            .sum::<usize>();
+        let half = scroll_width / 2;
+        let start = if scroll_width == 0 {
+            0
+        } else if cursor_col < half {
+            0
+        } else if cursor_col > total - half {
+            total - scroll_width
+        } else {
+            cursor_col - half
+        };
+        (start, scroll_width)
+    };
+    let end_col = start + visible_width;
+    let mut before = String::new();
+    let mut at = String::new();
+    let mut after = String::new();
+    let mut column = 0;
+    for (index, grapheme) in graphemes.iter().enumerate() {
+        let grapheme_width = display_width(grapheme);
+        let next = column + grapheme_width;
+        if next <= start {
+            column = next;
+            continue;
+        }
+        if column >= end_col {
+            break;
+        }
+        if index == cursor {
+            at.push_str(grapheme);
+        } else if index < cursor {
+            before.push_str(grapheme);
+        } else {
+            after.push_str(grapheme);
+        }
+        column = next;
+    }
+    if at.is_empty() {
+        at = " ".to_owned();
+    }
+    (before, at, after)
+}
+
+/// One editable query row: pi's `> ` prompt, the query at its real cursor, and the
+/// reverse-video cursor block, panned and clipped to one row.
+fn query_row_runs(line: &LineEditor, width: u16, cursor_visible: bool) -> Vec<RowRun> {
+    let width = usize::from(width.max(1));
+    let prompt = text::clip_text(QUERY_PROMPT, width);
+    let available = width.saturating_sub(display_width(&prompt));
+    let (before, at, after) = query_line_window(line, available);
+    let mut cursor = row_run(None, at);
+    cursor.reversed = cursor_visible;
+    clip_runs(
+        [
+            row_run(Some("muted"), prompt),
+            row_run(None, before),
+            cursor,
+            row_run(None, after),
+        ],
+        width,
+    )
+}
+
 /// The `selectedBg` band pi paints behind the selected row: every run of the row takes it.
 fn band_runs(runs: &mut [RowRun]) {
     for run in runs {
@@ -472,6 +564,11 @@ fn runs_row(runs: Vec<RowRun>) -> Line<'static> {
                 let style = theme::style(run.foreground, run.background);
                 let style = if run.bold {
                     style.add_modifier(Modifier::BOLD)
+                } else {
+                    style
+                };
+                let style = if run.reversed {
+                    style.add_modifier(Modifier::REVERSED)
                 } else {
                     style
                 };
@@ -712,6 +809,7 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             .into_iter()
             .map(runs_row),
     );
+    rows.push(runs_row(query_row_runs(&picker.query, width, true)));
     if let Some(rename) = &picker.rename {
         let cursor = rename.cursor.min(rename.name.graphemes(true).count());
         let (before, after) = rename
@@ -836,43 +934,13 @@ fn tree_title_runs() -> Vec<RowRun> {
     vec![title]
 }
 
-/// The search line pi prints under the help: `Type to search:` in muted, the query in accent,
-/// and a reversed cursor while the tree has the focus.
-///
-/// Returns the row's runs and whether the focus cursor follows them.
-fn tree_search_runs(picker: &BranchPicker, focused: bool, width: u16) -> (Vec<RowRun>, bool) {
-    let width = usize::from(width.max(1));
-    let query = picker
+/// The tree's query line: the shared editable row, with the cursor reversed only while the tree
+/// owns the keys instead of the label editor.
+fn tree_search_row(picker: &BranchPicker, focused: bool, width: u16) -> Option<Line<'static>> {
+    picker
         .tree
         .as_ref()
-        .map(|tree| sanitize_single_line(&tree.search_query))
-        .unwrap_or_default();
-    let mut runs = vec![
-        row_run(None, "  "),
-        row_run(Some("muted"), "Type to search:"),
-        row_run(None, " "),
-    ];
-    if !query.is_empty() {
-        runs.push(row_run(Some("accent"), query));
-    }
-    if focused && width > 0 {
-        (clip_runs(runs, width - 1), true)
-    } else {
-        (clip_runs(runs, width), false)
-    }
-}
-
-/// The search row: [`tree_search_runs`] with the reversed focus cursor appended.
-fn tree_search_row(picker: &BranchPicker, focused: bool, width: u16) -> Line<'static> {
-    let (runs, cursor) = tree_search_runs(picker, focused, width);
-    let mut row = runs_row(runs);
-    if cursor {
-        row.spans.push(text::span(
-            theme::style(None, None).add_modifier(Modifier::REVERSED),
-            " ",
-        ));
-    }
-    row
+        .map(|tree| runs_row(query_row_runs(&tree.search_query, width, focused)))
 }
 
 /// The columns kept in front of the tree body while the row pans: the `› ` cursor.
@@ -920,6 +988,7 @@ fn tree_viewport_row(tree: &crate::TreeRow, selected: bool) -> TreeViewportRow {
         foreground: run.foreground,
         background: None,
         bold: selected,
+        reversed: false,
     }));
     let body_width = runs_width(&body);
     let mut gutter = if selected {
@@ -1135,11 +1204,9 @@ fn fork_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static
 fn tree_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static>> {
     let mut rows = vec![runs_row(tree_title_runs())];
     rows.extend(tree_help_runs(app, width).into_iter().map(runs_row));
-    rows.push(tree_search_row(
-        picker,
-        app.tree_label_edit.is_none(),
-        width,
-    ));
+    if let Some(row) = tree_search_row(picker, app.tree_label_edit.is_none(), width) {
+        rows.push(row);
+    }
     if let Some(editor) = &app.tree_label_edit {
         let cursor = editor.cursor.min(editor.text.graphemes(true).count());
         let (before, after) = editor
@@ -1354,31 +1421,6 @@ fn model_picker_scope_row(scope: ModelScope) -> Line<'static> {
     ])
 }
 
-/// The visible prefix, query, and cursor flag of the model picker's search input.
-///
-/// The query is clipped so the reverse-video cursor space always fits inside `width`.
-fn model_picker_filter_parts(query: &str, width: u16) -> (String, String, bool) {
-    let width = usize::from(width.max(1));
-    let prefix = text::clip_text("  filter: ", width);
-    let remaining = width.saturating_sub(display_width(&prefix));
-    let show_cursor = remaining > 0;
-    let query = text::clip_text(
-        &sanitize_single_line(query),
-        remaining.saturating_sub(usize::from(show_cursor)),
-    );
-    (prefix, query, show_cursor)
-}
-
-fn model_picker_filter_row(query: &str, width: u16) -> Line<'static> {
-    let (prefix, query, show_cursor) = model_picker_filter_parts(query, width);
-    let style = theme::fg("muted");
-    let mut spans = vec![text::span(style, prefix), text::span(style, query)];
-    if show_cursor {
-        spans.push(text::span(style.add_modifier(Modifier::REVERSED), " "));
-    }
-    text::line(spans)
-}
-
 /// The provider and model id of a picker value, split at its first `/`.
 fn model_picker_identity(value: &str) -> (&str, &str) {
     value.split_once('/').unwrap_or(("", value))
@@ -1456,7 +1498,7 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     if !app.scoped_models.is_empty() {
         rows.push(model_picker_scope_row(app.model_picker_scope));
     }
-    rows.push(model_picker_filter_row(&picker.query, width));
+    rows.push(runs_row(query_row_runs(&picker.query, width, true)));
     let filtered = filtered_model_picker_items(
         &picker.items,
         &picker.query,
@@ -1662,7 +1704,7 @@ mod tests {
             items,
             selected,
             rename,
-            query: String::new(),
+            query: LineEditor::default(),
             scope: SessionScope::All,
             pending_delete: None,
             sort: SessionSort::Recent,
@@ -1727,7 +1769,7 @@ mod tests {
             folded: HashSet::new(),
             leaf: None,
             filter,
-            search_query: search_query.to_owned(),
+            search_query: LineEditor::at_end(search_query),
             show_label_timestamps,
         }
     }
@@ -1884,7 +1926,7 @@ mod tests {
                     }));
                 }
                 let mut picker = session_picker_state(items, 10, None);
-                picker.query = "session".to_owned();
+                picker.query = LineEditor::at_end("session");
                 picker.scope = SessionScope::Current;
                 picker.current_dir = Some(PathBuf::from("/work/project"));
                 app.session_picker = Some(picker);
@@ -2077,7 +2119,7 @@ mod tests {
                     app.current_model_value = Some("test-provider/model-1".to_owned());
                     app.model_picker = Some(ModelPicker {
                         items: model_items(3),
-                        query: String::new(),
+                        query: LineEditor::default(),
                         selected,
                     });
                 }),
@@ -2088,7 +2130,7 @@ mod tests {
             app_with(|app| {
                 app.model_picker = Some(ModelPicker {
                     items: model_items(3),
-                    query: "zzzz".to_owned(),
+                    query: LineEditor::at_end("zzzz"),
                     selected: 0,
                 });
             }),
@@ -2098,7 +2140,7 @@ mod tests {
             app_with(|app| {
                 app.model_picker = Some(ModelPicker {
                     items: model_items(11),
-                    query: String::new(),
+                    query: LineEditor::default(),
                     selected: 10,
                 });
             }),
@@ -2108,7 +2150,7 @@ mod tests {
             app_with(|app| {
                 app.model_picker = Some(ModelPicker {
                     items: vec![model_item("test-provider/model-0", "")],
-                    query: String::new(),
+                    query: LineEditor::default(),
                     selected: 0,
                 });
             }),
@@ -2121,7 +2163,7 @@ mod tests {
                 app.model_picker_scope = ModelScope::Scoped;
                 app.model_picker = Some(ModelPicker {
                     items: model_items(4),
-                    query: String::new(),
+                    query: LineEditor::default(),
                     selected: 1,
                 });
             }),
@@ -2132,7 +2174,7 @@ mod tests {
                 app.scoped_models = scoped_models(&["test-provider/model-1"]);
                 app.model_picker = Some(ModelPicker {
                     items: model_items(4),
-                    query: "model".to_owned(),
+                    query: LineEditor::at_end("model"),
                     selected: 2,
                 });
             }),
@@ -2142,7 +2184,7 @@ mod tests {
             app_with(|app| {
                 app.model_picker = Some(ModelPicker {
                     items: model_items(3),
-                    query: "x".repeat(100),
+                    query: LineEditor::at_end("x".repeat(100)),
                     selected: 0,
                 });
             }),
@@ -2296,7 +2338,7 @@ mod tests {
                 app.current_model_value = Some("test-provider/model-1".to_owned());
                 app.model_picker = Some(ModelPicker {
                     items: model_items(4),
-                    query: "model".to_owned(),
+                    query: LineEditor::at_end("model"),
                     selected: 3,
                 });
                 app.scoped_models_editor = Some(ScopedModelsEditor {
@@ -2576,7 +2618,7 @@ mod tests {
             app.default_model_value = Some("test-provider/model-1".to_owned());
             app.model_picker = Some(ModelPicker {
                 items: model_items(3),
-                query: String::new(),
+                query: LineEditor::default(),
                 selected: 0,
             });
         });
@@ -2604,7 +2646,7 @@ mod tests {
             app.default_model_value = Some("test-provider/model-0".to_owned());
             app.model_picker = Some(ModelPicker {
                 items: vec![model_item("test-provider/model-0", "")],
-                query: String::new(),
+                query: LineEditor::default(),
                 selected: 0,
             });
         });
@@ -2633,7 +2675,7 @@ mod tests {
                     model_item("test-provider/model-1", "Model 1"),
                     model_item("test-provider/org/model-2", "Org Model 2"),
                 ],
-                query: String::new(),
+                query: LineEditor::default(),
                 selected: 1,
             });
         });
@@ -2662,12 +2704,12 @@ mod tests {
         let app = app_with(|app| {
             app.model_picker = Some(ModelPicker {
                 items: model_items(3),
-                query: "mod".to_owned(),
+                query: LineEditor::at_end("mod"),
                 selected: 0,
             });
         });
         let rows = model_picker(&app, 80);
-        assert_eq!(row_text(&rows[2]), "  filter: mod ");
+        assert_eq!(row_text(&rows[2]), "> mod ");
         let cursor = rows[2].spans.last().expect("the cursor space is a span");
         assert_eq!(cursor.content.as_ref(), " ");
         assert!(
@@ -2679,7 +2721,7 @@ mod tests {
         let app = app_with(|app| {
             app.model_picker = Some(ModelPicker {
                 items: model_items(3),
-                query: "x".repeat(100),
+                query: LineEditor::at_end("x".repeat(100)),
                 selected: 0,
             });
         });
@@ -2698,6 +2740,139 @@ mod tests {
         );
     }
 
+    /// The query row of a picker: the first row whose text opens with the shared `> ` prompt.
+    fn query_row<'a>(rows: &'a [Line<'a>]) -> &'a Line<'a> {
+        rows.iter()
+            .find(|row| row_text(row).starts_with("> "))
+            .expect("the picker paints a query row")
+    }
+
+    #[test]
+    fn picker_query_rows_paint_the_cursor_at_the_cursor() {
+        init_test_theme();
+
+        let model = app_with(|app| {
+            app.model_picker = Some(ModelPicker {
+                items: model_items(2),
+                query: LineEditor::at("abc", 1),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&model, 40);
+        let row = query_row(&rows);
+        assert_eq!(row_text(row), "> abc");
+        assert_eq!(row.spans[2].content.as_ref(), "b");
+        assert!(
+            row.spans[2]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "the grapheme under the cursor is the block: {row:?}"
+        );
+
+        let session = app_with(|app| {
+            let mut picker = session_picker_state(session_items(2), 0, None);
+            picker.query = LineEditor::at("abc", 1);
+            app.session_picker = Some(picker);
+        });
+        let rows = session_picker(&session, 40);
+        let row = query_row(&rows);
+        assert_eq!(row_text(row), "> abc");
+        assert_eq!(row.spans[2].content.as_ref(), "b");
+        assert!(
+            row.spans[2]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "the session query cursor splits the text at its index: {row:?}"
+        );
+
+        let mut tree_state = session_tree(SessionTreeFilter::Default, "abc", false);
+        tree_state.search_query = LineEditor::at("abc", 1);
+        let tree = tree_picker_app(tree_items(2), 0, tree_state);
+        let rows = branch_picker(&tree, 40);
+        let row = query_row(&rows);
+        assert_eq!(row_text(row), "> abc");
+        assert_eq!(row.spans[2].content.as_ref(), "b");
+        assert!(
+            row.spans[2]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "the tree query cursor splits the text at its index: {row:?}"
+        );
+    }
+
+    #[test]
+    fn picker_query_rows_pan_long_queries_to_keep_the_cursor_visible() {
+        init_test_theme();
+        let long = "0123456789".repeat(6);
+
+        let model = app_with(|app| {
+            app.model_picker = Some(ModelPicker {
+                items: model_items(2),
+                query: LineEditor::at_end(long.clone()),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&model, 20);
+        let row = query_row(&rows);
+        assert_eq!(text::line_width(row), 20, "the query row stays on one row");
+        assert!(
+            !row_text(row).starts_with("> 0123"),
+            "the head of the query scrolls out to keep the cursor visible: {:?}",
+            row_text(row)
+        );
+        assert!(
+            row.spans
+                .last()
+                .is_some_and(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
+            "the cursor stays at the end of the scrolled row"
+        );
+
+        let model = app_with(|app| {
+            app.model_picker = Some(ModelPicker {
+                items: model_items(2),
+                query: LineEditor::at(long.clone(), 0),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&model, 20);
+        let row = query_row(&rows);
+        assert_eq!(text::line_width(row), 20);
+        assert!(
+            row_text(row).starts_with("> 0123456789"),
+            "the cursor at the start keeps the head of the query: {:?}",
+            row_text(row)
+        );
+
+        let session = app_with(|app| {
+            let mut picker = session_picker_state(session_items(2), 0, None);
+            picker.query = LineEditor::at_end(long.clone());
+            app.session_picker = Some(picker);
+        });
+        let rows = session_picker(&session, 20);
+        let row = query_row(&rows);
+        assert_eq!(text::line_width(row), 20);
+        assert!(
+            !row_text(row).starts_with("> 0123"),
+            "the session query pan keeps the cursor visible: {:?}",
+            row_text(row)
+        );
+
+        let mut tree_state = session_tree(SessionTreeFilter::Default, "", false);
+        tree_state.search_query = LineEditor::at_end(long);
+        let tree = tree_picker_app(tree_items(2), 0, tree_state);
+        let rows = branch_picker(&tree, 20);
+        let row = query_row(&rows);
+        assert_eq!(text::line_width(row), 20);
+        assert!(
+            !row_text(row).starts_with("> 0123"),
+            "the tree query pan keeps the cursor visible: {:?}",
+            row_text(row)
+        );
+    }
+
     #[test]
     fn model_picker_scope_lists_only_scoped_models() {
         init_test_theme();
@@ -2706,13 +2881,13 @@ mod tests {
             app.model_picker_scope = ModelScope::Scoped;
             app.model_picker = Some(ModelPicker {
                 items: model_items(4),
-                query: String::new(),
+                query: LineEditor::default(),
                 selected: 0,
             });
         });
         let rows = model_picker(&app, 80);
         assert_eq!(row_text(&rows[2]), "  Scope: all | scoped");
-        assert_eq!(row_text(&rows[3]), "  filter:  ");
+        assert_eq!(row_text(&rows[3]), ">  ");
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
         assert!(
             body.iter().any(|row| row.contains("model-0 (Model 0)"))
@@ -2736,7 +2911,7 @@ mod tests {
             item.cwd = Some(PathBuf::from("/work/project"));
         }
         let mut picker = session_picker_state(items, 0, None);
-        picker.query = "SESSION 2".to_owned();
+        picker.query = LineEditor::at_end("SESSION 2");
         picker.scope = SessionScope::Current;
         picker.current_dir = Some(PathBuf::from("/work/project"));
         let app = app_with(|app| app.session_picker = Some(picker));
@@ -2744,9 +2919,9 @@ mod tests {
         let rows = session_picker(&app, 80);
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
         assert!(
-            body[4].starts_with("› session 2"),
+            body[5].starts_with("› session 2"),
             "the filtered match is the selected row: {:?}",
-            body[4]
+            body[5]
         );
         assert!(
             !body
@@ -2862,20 +3037,20 @@ mod tests {
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 80);
-        let selected = row_text(&rows[4]);
+        let selected = row_text(&rows[5]);
         assert_eq!(
             selected,
             format!("› current session{}5 1m", " ".repeat(80 - 2 - 15 - 4)),
             "the selected row opens with the cursor and ends with its stats"
         );
-        let other = row_text(&rows[5]);
+        let other = row_text(&rows[6]);
         assert_eq!(
             other,
             format!("  older session{}2 30m", " ".repeat(80 - 2 - 13 - 5)),
             "an unselected row keeps the two-column cursor gap"
         );
         assert_eq!(
-            rows[5].spans.len(),
+            rows[6].spans.len(),
             4,
             "the unselected row paints the cursor gap, the name, the spacing, and the stats"
         );
@@ -2904,7 +3079,7 @@ mod tests {
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 80);
-        let selected = &rows[4];
+        let selected = &rows[5];
         assert_eq!(
             selected.spans[0].style.fg,
             theme::fg("accent").fg,
@@ -2934,7 +3109,7 @@ mod tests {
             Some(theme::fg("dim").fg),
             "the stats take the dim colour"
         );
-        let other = &rows[5];
+        let other = &rows[6];
         assert_eq!(
             other.spans[0].style.fg,
             theme::style(None, None).fg,
@@ -2945,7 +3120,7 @@ mod tests {
             theme::style(None, None).bg,
             "an unselected row paints no band"
         );
-        let named = rows[6].spans[1].clone();
+        let named = rows[7].spans[1].clone();
         assert_eq!(
             named.style.fg,
             theme::fg("warning").fg,
@@ -2967,12 +3142,12 @@ mod tests {
 
         let rows = session_picker(&app, 120);
         assert!(
-            row_text(&rows[5]).ends_with("/work/project 2 30m"),
+            row_text(&rows[6]).ends_with("/work/project 2 30m"),
             "the all scope shows the folder in front of the stats: {:?}",
             row_text(&rows[5])
         );
         assert!(
-            !row_text(&rows[5]).contains("/work/project /work/project"),
+            !row_text(&rows[6]).contains("/work/project /work/project"),
             "a row without a folder keeps the stats alone: {:?}",
             row_text(&rows[5])
         );
@@ -2986,13 +3161,13 @@ mod tests {
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 120);
-        let current_row = row_text(&rows[4]);
+        let current_row = row_text(&rows[5]);
         assert!(
             current_row.ends_with("/work/.vanora/sessions/current.jsonl 5 1m"),
             "the path leads the stats instead of replacing the age: {current_row:?}"
         );
         assert!(
-            row_text(&rows[5]).ends_with("2 30m"),
+            row_text(&rows[6]).ends_with("2 30m"),
             "a session without a file keeps the stats: {:?}",
             row_text(&rows[5])
         );
@@ -3005,7 +3180,7 @@ mod tests {
         picker.named_only = true;
         let app = app_with(|app| app.session_picker = Some(picker));
         assert_eq!(
-            row_text(&session_picker(&app, 80)[4]),
+            row_text(&session_picker(&app, 80)[5]),
             "  No named sessions found. Press Ctrl+N to show all.",
             "the named filter names the key that drops it"
         );
@@ -3015,7 +3190,7 @@ mod tests {
         picker.current_dir = Some(PathBuf::from("/work/project"));
         let app = app_with(|app| app.session_picker = Some(picker));
         assert_eq!(
-            row_text(&session_picker(&app, 80)[4]),
+            row_text(&session_picker(&app, 80)[5]),
             "  No sessions in current folder. Press Tab to view all.",
             "the current scope names the key that widens it"
         );
@@ -3023,7 +3198,7 @@ mod tests {
         let app =
             app_with(|app| app.session_picker = Some(session_picker_state(Vec::new(), 0, None)));
         assert_eq!(
-            row_text(&session_picker(&app, 80)[4]),
+            row_text(&session_picker(&app, 80)[5]),
             "  No sessions found",
             "an empty all-scope list only says it is empty"
         );
@@ -3051,7 +3226,7 @@ mod tests {
         );
         assert_eq!(rows[2].spans[0].style.fg, theme::fg("error").fg);
         assert_eq!(row_text(&rows[3]), "", "the second hint row is empty");
-        let pending = &rows[5];
+        let pending = &rows[6];
         assert_eq!(
             pending.spans[1].style.fg,
             theme::fg("error").fg,
@@ -3118,8 +3293,8 @@ mod tests {
 
         assert_eq!(
             row_text(&rows[3]),
-            "  Type to search:  ",
-            "the search line holds the focused cursor after the prompt"
+            ">  ",
+            "the search line is the shared `> ` query row with its cursor"
         );
         assert!(
             rows[3]
@@ -3135,11 +3310,11 @@ mod tests {
             session_tree(SessionTreeFilter::Default, "fix", false),
         );
         let rows = branch_picker(&app, 240);
-        assert_eq!(row_text(&rows[3]), "  Type to search: fix ");
+        assert_eq!(row_text(&rows[3]), "> fix ");
         assert_eq!(
-            rows[3].spans[3].style.fg,
-            theme::fg("accent").fg,
-            "the query takes the accent colour"
+            rows[3].spans[1].content.as_ref(),
+            "fix",
+            "the query follows the prompt"
         );
 
         let app = app_with(|app| {
@@ -3463,9 +3638,9 @@ mod tests {
             "the second hint row carries the actions"
         );
         assert!(
-            row_text(&rows[4]).starts_with("› "),
+            row_text(&rows[5]).starts_with("› "),
             "the session list paints the thread cursor: {:?}",
-            row_text(&rows[4])
+            row_text(&rows[5])
         );
 
         let tree = app_with(|app| {
@@ -3495,8 +3670,8 @@ mod tests {
             );
         }
         assert!(
-            row_text(&rows[3]).starts_with("  Type to search:"),
-            "the tree prints its search line under the help: {:?}",
+            row_text(&rows[3]).starts_with("> "),
+            "the tree prints its query line under the help: {:?}",
             row_text(&rows[3])
         );
         let first = tree_first_item_index(&rows);
@@ -3545,7 +3720,7 @@ mod tests {
             app.scoped_models = scoped_models(&["test-provider/model-0"]);
             app.model_picker = Some(ModelPicker {
                 items: model_items(3),
-                query: String::new(),
+                query: LineEditor::default(),
                 selected: 0,
             });
         });
@@ -3749,8 +3924,13 @@ mod tests {
         runs.iter()
             .map(|run| {
                 let styled = theme::styled(run.foreground, run.background, &run.text);
-                if run.bold {
+                let styled = if run.bold {
                     format!("\x1b[1m{styled}\x1b[22m")
+                } else {
+                    styled
+                };
+                if run.reversed {
+                    format!("\x1b[7m{styled}\x1b[27m")
                 } else {
                     styled
                 }
@@ -3838,23 +4018,6 @@ mod tests {
             theme::foreground("muted", " | "),
             scoped
         )
-    }
-
-    fn legacy_model_picker_filter_row(query: &str, width: u16) -> String {
-        let (prefix, query, show_cursor) = model_picker_filter_parts(query, width);
-        let mut row = format!(
-            "{}{}",
-            theme::foreground("muted", &prefix),
-            theme::foreground("muted", &query)
-        );
-        if show_cursor {
-            let cursor = match crate::theme::foreground_parameters("muted") {
-                Some(params) => format!("\x1b[{params};7m \x1b[0m"),
-                None => "\x1b[7m \x1b[0m".to_owned(),
-            };
-            row.push_str(&cursor);
-        }
-        row
     }
 
     fn legacy_model_picker_row(
@@ -4035,6 +4198,8 @@ mod tests {
                 overlay.push_str(&legacy_row(&runs));
                 overlay.push('\n');
             }
+            overlay.push_str(&legacy_row(&query_row_runs(&picker.query, width, true)));
+            overlay.push('\n');
             if let Some(rename) = &picker.rename {
                 let cursor = rename.cursor.min(rename.name.graphemes(true).count());
                 let (before, after) = rename
@@ -4156,12 +4321,14 @@ mod tests {
                     overlay.push_str(&legacy_row(&runs));
                     overlay.push('\n');
                 }
-                let (runs, cursor) = tree_search_runs(picker, app.tree_label_edit.is_none(), width);
-                overlay.push_str(&legacy_row(&runs));
-                if cursor {
-                    overlay.push_str("\x1b[7m \x1b[27m");
+                if let Some(tree) = picker.tree.as_ref() {
+                    overlay.push_str(&legacy_row(&query_row_runs(
+                        &tree.search_query,
+                        width,
+                        app.tree_label_edit.is_none(),
+                    )));
+                    overlay.push('\n');
                 }
-                overlay.push('\n');
                 if let Some(editor) = &app.tree_label_edit {
                     let cursor = editor.cursor.min(editor.text.graphemes(true).count());
                     let (before, after) = editor
@@ -4279,7 +4446,7 @@ mod tests {
                 overlay.push_str(&legacy_model_picker_scope_row(app.model_picker_scope));
                 overlay.push('\n');
             }
-            overlay.push_str(&legacy_model_picker_filter_row(&picker.query, width));
+            overlay.push_str(&legacy_row(&query_row_runs(&picker.query, width, true)));
             overlay.push('\n');
             let filtered = filtered_model_picker_items(
                 &picker.items,

@@ -363,9 +363,10 @@ mod tests {
     use super::*;
     use crate::{
         AccessPanel, BranchPicker, BranchPickerKind, DurablePanel, DurableTaskDetail,
-        InteractionKind, ModelPicker, RemoteAccess, RemoteCreatedGrant, RemoteDurableTask,
-        RemoteGrantPermission, RemoteSessionGrant, ScopedModelsEditor, SessionId, SessionPicker,
-        SessionScope, SessionSort, SettingsPicker, ThemePicker, UiInteractionRequest,
+        InteractionKind, LineEditor, ModelPicker, RemoteAccess, RemoteCreatedGrant,
+        RemoteDurableTask, RemoteGrantPermission, RemoteSessionGrant, ScopedModelsEditor,
+        SessionId, SessionPicker, SessionScope, SessionSort, SettingsPicker, ThemePicker,
+        UiInteractionRequest,
         widgets::{
             equivalence::{assert_same_row, assert_same_rows, test_app},
             init_test_theme,
@@ -774,7 +775,7 @@ mod tests {
         let mut model_picker = test_app();
         model_picker.model_picker = Some(ModelPicker {
             items: Vec::new(),
-            query: String::new(),
+            query: LineEditor::default(),
             selected: 0,
         });
         let mut theme_picker = test_app();
@@ -792,7 +793,7 @@ mod tests {
             items: Vec::new(),
             selected: 0,
             rename: None,
-            query: String::new(),
+            query: LineEditor::default(),
             scope: SessionScope::All,
             pending_delete: None,
             sort: SessionSort::Recent,
