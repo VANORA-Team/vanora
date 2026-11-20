@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -619,10 +620,56 @@ impl SessionSnapshot {
     }
 }
 
+/// Result of [`SessionStore::append_with_index`]: the appended entry and its
+/// index in the persisted snapshot's entry list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppendedSessionEntry {
+    pub entry: SessionEntry,
+    /// Index of `entry` within [`SessionSnapshot::entries`].
+    pub index: usize,
+}
+
 /// Store for sessions in one `.vanora` data directory.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     sessions_dir: PathBuf,
+    /// The file state this store last wrote, per session.
+    ///
+    /// An append only needs the active leaf and the entry count, so the store remembers them
+    /// together with the exact file length and modification time it produced. A file that still
+    /// matches is the one this store wrote and the append needs no parse at all; any other writer
+    /// changes the length or the time and sends the call back through the loading path.
+    appended: Arc<Mutex<HashMap<SessionId, AppendedFileState>>>,
+}
+
+/// The size and tail of a session file this store wrote, used to append without reading it.
+#[derive(Debug, Clone, Copy)]
+struct AppendedFileState {
+    len: u64,
+    modified: Option<SystemTime>,
+    entry_count: usize,
+    active_leaf: Option<EntryId>,
+}
+
+/// Session file state observed while holding the session's exclusive lock.
+///
+/// Only the header fields and entry count are kept. The lock guarantees the
+/// file still starts with those entries, which is all an append needs; the
+/// entry bodies themselves are never cloned or reparsed.
+struct OnDiskSessionState {
+    created_at_ms: u64,
+    metadata: SessionMetadata,
+    entry_count: usize,
+}
+
+impl OnDiskSessionState {
+    fn capture(snapshot: &SessionSnapshot) -> Self {
+        Self {
+            created_at_ms: snapshot.created_at_ms,
+            metadata: snapshot.metadata.clone(),
+            entry_count: snapshot.entries.len(),
+        }
+    }
 }
 
 /// Summary of a persisted session for listings that do not need its entries.
@@ -659,6 +706,7 @@ impl SessionStore {
     pub fn from_data_dir(data_dir: impl AsRef<Path>) -> Self {
         Self {
             sessions_dir: data_dir.as_ref().join("sessions"),
+            appended: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -667,6 +715,7 @@ impl SessionStore {
     pub fn from_sessions_dir(sessions_dir: impl AsRef<Path>) -> Self {
         Self {
             sessions_dir: sessions_dir.as_ref().to_path_buf(),
+            appended: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1045,13 +1094,14 @@ impl SessionStore {
     ) -> Result<(), SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let mut snapshot = self.load_unlocked(id)?;
+        let on_disk = OnDiskSessionState::capture(&snapshot);
         let metadata = snapshot
             .metadata
             .0
             .as_object_mut()
             .ok_or(SessionError::MetadataNotObject(id))?;
         metadata.insert("name".into(), Value::String(name.into()));
-        self.persist(&snapshot)
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))
     }
 
     /// Remove `metadata.name`, returning whether the field was present.
@@ -1061,6 +1111,7 @@ impl SessionStore {
     pub fn remove_display_name(&self, id: SessionId) -> Result<bool, SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let mut snapshot = self.load_unlocked(id)?;
+        let on_disk = OnDiskSessionState::capture(&snapshot);
         let metadata = snapshot
             .metadata
             .0
@@ -1069,7 +1120,7 @@ impl SessionStore {
         if metadata.remove("name").is_none() {
             return Ok(false);
         }
-        self.persist(&snapshot)?;
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
         Ok(true)
     }
 
@@ -1081,11 +1132,136 @@ impl SessionStore {
         kind: impl Into<String>,
         data: Value,
     ) -> Result<SessionEntry, SessionError> {
+        Ok(self.append_with_index(id, kind, data)?.entry)
+    }
+
+    /// Append an entry and report where it landed in the persisted snapshot.
+    ///
+    /// Callers holding an in-memory copy can compare the index with their own
+    /// entry count to decide whether the copy still matches the stored session.
+    pub fn append_with_index(
+        &self,
+        id: SessionId,
+        kind: impl Into<String>,
+        data: Value,
+    ) -> Result<AppendedSessionEntry, SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
+        let kind = kind.into();
+        if let Some(appended) = self.append_to_known_file(id, &kind, &data)? {
+            return Ok(appended);
+        }
         let mut snapshot = self.load_unlocked(id)?;
-        let entry = snapshot.push_entry(kind.into(), data).clone();
-        self.persist(&snapshot)?;
-        Ok(entry)
+        let on_disk = OnDiskSessionState::capture(&snapshot);
+        let index = snapshot.entries.len();
+        let entry = snapshot.push_entry(kind, data).clone();
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
+        Ok(AppendedSessionEntry { entry, index })
+    }
+
+    /// Appends one entry to a file this store wrote, without reading it back.
+    ///
+    /// The exclusive lock is already held, so the only writer that could have changed the file is
+    /// another process; its write changes the length or the modification time this store recorded,
+    /// and the caller falls back to loading the log. `Ok(None)` means "load it instead".
+    fn append_to_known_file(
+        &self,
+        id: SessionId,
+        kind: &str,
+        data: &Value,
+    ) -> Result<Option<AppendedSessionEntry>, SessionError> {
+        let known = self
+            .appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .copied();
+        let Some(known) = known else {
+            return Ok(None);
+        };
+        let path = self.session_path(id);
+        let Ok(metadata) = fs::metadata(&path) else {
+            return Ok(None);
+        };
+        if metadata.len() != known.len || metadata.modified().ok() != known.modified {
+            return Ok(None);
+        }
+        let entry = SessionEntry {
+            id: EntryId::new(),
+            parent_id: known.active_leaf,
+            created_at_ms: now_ms(),
+            kind: kind.to_owned(),
+            data: data.clone(),
+        };
+        let mut buffer = Vec::new();
+        for record in [
+            DiskRecord::Entry {
+                version: SESSION_SCHEMA_VERSION,
+                entry: entry.clone(),
+            },
+            DiskRecord::ActiveLeaf {
+                version: SESSION_SCHEMA_VERSION,
+                entry_id: Some(entry.id),
+            },
+        ] {
+            serde_json::to_writer(&mut buffer, &record).map_err(SessionError::Serialize)?;
+            buffer.push(b'\n');
+        }
+        let mut file = match OpenOptions::new().read(true).append(true).open(&path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(SessionError::io(path.clone(), source)),
+        };
+        let opened = file
+            .metadata()
+            .map_err(|source| SessionError::io(path.clone(), source))?
+            .len();
+        if opened != known.len {
+            return Ok(None);
+        }
+        file.write_all(&buffer)
+            .map_err(|source| SessionError::io(path.clone(), source))?;
+        file.sync_all()
+            .map_err(|source| SessionError::io(path.clone(), source))?;
+        sync_directory(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        self.appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                AppendedFileState {
+                    len: known.len.saturating_add(buffer.len() as u64),
+                    modified: fs::metadata(&path)
+                        .ok()
+                        .and_then(|file| file.modified().ok()),
+                    entry_count: known.entry_count.saturating_add(1),
+                    active_leaf: Some(entry.id),
+                },
+            );
+        Ok(Some(AppendedSessionEntry {
+            entry,
+            index: known.entry_count,
+        }))
+    }
+
+    /// Records the file this store just wrote, so the next append can skip reading it.
+    fn remember_written(&self, snapshot: &SessionSnapshot) {
+        let path = self.session_path(snapshot.id);
+        let Ok(metadata) = fs::metadata(&path) else {
+            return;
+        };
+        self.appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                snapshot.id,
+                AppendedFileState {
+                    len: metadata.len(),
+                    modified: metadata.modified().ok(),
+                    entry_count: snapshot.entries.len(),
+                    active_leaf: snapshot.active_leaf,
+                },
+            );
     }
 
     /// Fork at any existing entry by moving the active cursor there. The next
@@ -1126,8 +1302,9 @@ impl SessionStore {
     ) -> Result<Vec<SessionEntry>, SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let mut snapshot = self.load_unlocked(id)?;
+        let on_disk = OnDiskSessionState::capture(&snapshot);
         let appended = snapshot.apply_branch_navigation(leaf, entries)?;
-        self.persist(&snapshot)?;
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
         Ok(appended)
     }
 
@@ -1144,8 +1321,9 @@ impl SessionStore {
     ) -> Result<SessionEntry, SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let mut snapshot = self.load_unlocked(id)?;
+        let on_disk = OnDiskSessionState::capture(&snapshot);
         let entry = snapshot.append_label_change(target, label)?;
-        self.persist(&snapshot)?;
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
         Ok(entry)
     }
 
@@ -1157,6 +1335,7 @@ impl SessionStore {
     ) -> Result<(), SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let mut snapshot = self.load_unlocked(id)?;
+        let on_disk = OnDiskSessionState::capture(&snapshot);
         if let Some(leaf_id) = leaf {
             if snapshot.entry(leaf_id).is_none() {
                 return Err(SessionError::EntryNotFound(leaf_id));
@@ -1168,7 +1347,7 @@ impl SessionStore {
             return Err(SessionError::NotBranchLeaf(EntryId::default()));
         }
         snapshot.active_leaf = leaf;
-        self.persist(&snapshot)
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))
     }
 
     fn load_unlocked(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
@@ -1342,10 +1521,22 @@ impl SessionStore {
     }
 
     fn persist(&self, snapshot: &SessionSnapshot) -> Result<(), SessionError> {
+        self.persist_with_on_disk(snapshot, None)
+    }
+
+    /// Persist `snapshot`, extending the existing log when `on_disk` describes
+    /// the file the caller loaded under the exclusive lock. Without known
+    /// state the whole session is rewritten.
+    fn persist_with_on_disk(
+        &self,
+        snapshot: &SessionSnapshot,
+        on_disk: Option<&OnDiskSessionState>,
+    ) -> Result<(), SessionError> {
         fs::create_dir_all(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
         let path = self.session_path(snapshot.id);
-        if self.try_append(snapshot, &path)? {
+        if self.try_append(snapshot, &path, on_disk)? {
+            self.remember_written(snapshot);
             return Ok(());
         }
         let mut temp = NamedTempFile::new_in(&self.sessions_dir)
@@ -1395,34 +1586,41 @@ impl SessionStore {
             .map_err(|error| SessionError::io(path.clone(), error.error))?;
         sync_directory(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        self.remember_written(snapshot);
         Ok(())
     }
 
     /// Append new entries and the leaf cursor to an existing log instead of
-    /// rewriting the whole session. Falls back to a rewrite when the header or
-    /// entry prefix changed, or when the file has a partial tail.
-    fn try_append(&self, snapshot: &SessionSnapshot, path: &Path) -> Result<bool, SessionError> {
-        let existing = match Self::load_file(path, Some(snapshot.id)) {
-            Ok(existing) => existing,
-            Err(_) => return Ok(false),
+    /// rewriting the whole session.
+    ///
+    /// `on_disk` describes the file as the caller read it under the exclusive
+    /// lock, which proves the loaded entries are a prefix of `snapshot` and
+    /// lets the guard skip reparsing the log. Without known state, or when the
+    /// header changed, the file is empty, or it has a partial tail, the caller
+    /// rewrites the whole session.
+    fn try_append(
+        &self,
+        snapshot: &SessionSnapshot,
+        path: &Path,
+        on_disk: Option<&OnDiskSessionState>,
+    ) -> Result<bool, SessionError> {
+        let Some(on_disk) = on_disk else {
+            return Ok(false);
         };
-        if existing.created_at_ms != snapshot.created_at_ms
-            || existing.metadata != snapshot.metadata
-            || existing.entries.len() > snapshot.entries.len()
-            || existing
-                .entries
-                .iter()
-                .zip(&snapshot.entries)
-                .any(|(old, new)| old != new)
+        if on_disk.created_at_ms != snapshot.created_at_ms
+            || on_disk.metadata != snapshot.metadata
+            || on_disk.entry_count > snapshot.entries.len()
         {
             return Ok(false);
         }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(path)
-            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+        let mut file = match OpenOptions::new().read(true).append(true).open(path) {
+            Ok(file) => file,
+            // The load that produced `on_disk` succeeded, so a missing file
+            // can only be recreated by a rewrite.
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(source) => return Err(SessionError::io(path.to_path_buf(), source)),
+        };
         let len = file
             .metadata()
             .map_err(|source| SessionError::io(path.to_path_buf(), source))?
@@ -1440,7 +1638,7 @@ impl SessionStore {
         }
 
         let mut buffer = Vec::new();
-        for entry in &snapshot.entries[existing.entries.len()..] {
+        for entry in &snapshot.entries[on_disk.entry_count..] {
             serde_json::to_writer(
                 &mut buffer,
                 &DiskRecord::Entry {
@@ -2204,6 +2402,135 @@ mod tests {
         assert_eq!(snapshot.entries.len(), 2);
         assert_eq!(snapshot.entries[0].id, first.id);
         assert_eq!(snapshot.active_leaf, Some(snapshot.entries[1].id));
+    }
+
+    #[test]
+    fn appends_to_a_known_file_keep_the_chain_and_the_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+
+        // The create records the file, so these appends are the ones that never read the log back.
+        for text in ["first", "second", "third"] {
+            store.append(session.id, "message", json!(text)).unwrap();
+        }
+
+        let loaded = store.load(session.id).unwrap();
+        let texts = loaded
+            .entries
+            .iter()
+            .map(|entry| entry.data.as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["first", "second", "third"]);
+        assert_eq!(loaded.entries[0].parent_id, None);
+        assert_eq!(loaded.entries[1].parent_id, Some(loaded.entries[0].id));
+        assert_eq!(loaded.entries[2].parent_id, Some(loaded.entries[1].id));
+        assert_eq!(loaded.active_leaf, Some(loaded.entries[2].id));
+    }
+
+    #[test]
+    fn an_external_append_sends_the_next_append_through_the_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let other = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        store.append(session.id, "message", json!("own")).unwrap();
+        other
+            .append(session.id, "message", json!("elsewhere"))
+            .unwrap();
+
+        let entry = store.append(session.id, "message", json!("after")).unwrap();
+        let loaded = store.load(session.id).unwrap();
+        assert_eq!(loaded.entries.len(), 3);
+        assert_eq!(
+            entry.parent_id,
+            Some(loaded.entries[1].id),
+            "the append lands on the entry the other writer added"
+        );
+        assert_eq!(loaded.active_leaf, Some(entry.id));
+    }
+
+    #[test]
+    fn branch_navigation_between_appends_keeps_the_branch() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let first = store.append(session.id, "message", json!("one")).unwrap();
+        store.append(session.id, "message", json!("two")).unwrap();
+        store.fork(session.id, first.id).unwrap();
+
+        let entry = store
+            .append(session.id, "message", json!("from the fork"))
+            .unwrap();
+        let loaded = store.load(session.id).unwrap();
+        assert_eq!(entry.parent_id, Some(first.id));
+        assert_eq!(loaded.entries.len(), 3);
+        assert_eq!(loaded.active_leaf, Some(entry.id));
+    }
+
+    #[test]
+    fn known_state_append_writes_the_canonical_records_and_matches_a_rewrite() {
+        let append_directory = tempfile::tempdir().unwrap();
+        let rewrite_directory = tempfile::tempdir().unwrap();
+        let append_store = SessionStore::from_data_dir(append_directory.path());
+        let rewrite_store = SessionStore::from_data_dir(rewrite_directory.path());
+        let session = append_store
+            .create(SessionMetadata::new(json!({"name": "byte-identical"})))
+            .unwrap();
+        rewrite_store.create_snapshot(&session).unwrap();
+        let append_path = append_store.session_path(session.id);
+        let rewrite_path = rewrite_store.session_path(session.id);
+        let initial = fs::read(&append_path).unwrap();
+        assert_eq!(initial, fs::read(&rewrite_path).unwrap());
+
+        // A hard link still resolves to the original inode, so it proves the
+        // known-state path extended the file instead of renaming a rewrite over
+        // it.
+        let original_link = append_directory.path().join("original.jsonl");
+        fs::hard_link(&append_path, &original_link).unwrap();
+
+        let mut snapshot = append_store.load(session.id).unwrap();
+        let on_disk = OnDiskSessionState::capture(&snapshot);
+        let appended_entry = snapshot
+            .push_entry("message".to_owned(), json!("second"))
+            .clone();
+        assert!(
+            append_store
+                .try_append(&snapshot, &append_path, Some(&on_disk))
+                .unwrap()
+        );
+        let appended = fs::read(&append_path).unwrap();
+        assert_eq!(fs::read(&original_link).unwrap(), appended);
+        assert_eq!(&appended[..initial.len()], initial);
+
+        // The appended suffix is exactly the canonical entry and active-leaf
+        // records. A rewrite folds the historical active-leaf records into one
+        // final record, so the two files match as sessions but cannot match
+        // byte for byte.
+        let mut expected_suffix = Vec::new();
+        for record in [
+            DiskRecord::Entry {
+                version: SESSION_SCHEMA_VERSION,
+                entry: appended_entry.clone(),
+            },
+            DiskRecord::ActiveLeaf {
+                version: SESSION_SCHEMA_VERSION,
+                entry_id: Some(appended_entry.id),
+            },
+        ] {
+            serde_json::to_writer(&mut expected_suffix, &record).unwrap();
+            expected_suffix.push(b'\n');
+        }
+        assert_eq!(&appended[initial.len()..], expected_suffix.as_slice());
+
+        rewrite_store.persist(&snapshot).unwrap();
+        assert_eq!(
+            append_store.load(session.id).unwrap(),
+            rewrite_store.load(session.id).unwrap()
+        );
+        let loaded = append_store.load(session.id).unwrap();
+        assert_eq!(loaded, snapshot);
+        assert_eq!(loaded.entries.last(), Some(&appended_entry));
     }
 
     #[test]
