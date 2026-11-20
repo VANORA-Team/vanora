@@ -1174,11 +1174,13 @@ where
             .collect::<HashSet<_>>();
         let (provider_id, api, model_id) = provider.history_identity();
         let assistant_timestamp = unix_timestamp_ms();
+        let provider_thinking_level = provider.provider_thinking_level(request_options);
         sink(AgentEvent::MessageStart {
             message: pending_pi_assistant_event_value(
                 provider_id,
                 api,
                 model_id,
+                provider_thinking_level,
                 assistant_timestamp,
             )?,
         })?;
@@ -2427,7 +2429,7 @@ where
     };
     if !assistant_started {
         sink(AgentEvent::MessageStart {
-            message: pending_pi_assistant_event_value(provider_id, api, model_id, timestamp)?,
+            message: pending_pi_assistant_event_value(provider_id, api, model_id, None, timestamp)?,
         })?;
     }
     let event_value = message.pi_event_value(timestamp)?;

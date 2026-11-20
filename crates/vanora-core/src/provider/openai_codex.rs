@@ -215,6 +215,22 @@ struct RequestSseParams<'a> {
 }
 
 impl OpenAiCodexResponsesProvider {
+    /// Effort carried by configuration_update items, or `None` when the model
+    /// does not accept them. Used for the request body and the start snapshot.
+    pub(crate) fn configuration_update_effort(
+        &self,
+        options: &ProviderRequestOptions,
+    ) -> Option<String> {
+        codex_configuration_update_effort(
+            self.model_record
+                .as_ref()
+                .and_then(|record| record.compat.as_ref()),
+            self.supports_reasoning,
+            self.thinking_level_map.as_ref(),
+            options,
+        )
+    }
+
     pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
         messages: &[Message],
@@ -274,12 +290,7 @@ impl OpenAiCodexResponsesProvider {
         };
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
-        let configuration_update_effort = codex_configuration_update_effort(
-            model_compat,
-            self.supports_reasoning,
-            self.thinking_level_map.as_ref(),
-            options,
-        );
+        let configuration_update_effort = self.configuration_update_effort(options);
         let mut input = Vec::with_capacity(messages.len() + 2);
         if !system.is_empty() {
             input.push(json!({"role": instruction_role, "content": system}));
@@ -504,12 +515,7 @@ impl OpenAiCodexResponsesProvider {
         } else {
             "system"
         };
-        let configuration_update_effort = codex_configuration_update_effort(
-            model_compat,
-            self.supports_reasoning,
-            self.thinking_level_map.as_ref(),
-            options,
-        );
+        let configuration_update_effort = self.configuration_update_effort(options);
         let mut input = Vec::with_capacity(messages.len() + 2);
         if !system.is_empty() {
             input.push(json!({"role": instruction_role, "content": system}));

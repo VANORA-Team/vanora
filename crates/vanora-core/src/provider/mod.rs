@@ -879,6 +879,23 @@ impl ProviderClient {
         Ok(())
     }
 
+    /// Provider-native effort the next request will carry in
+    /// `providerThinkingLevel`, when the provider exposes one.
+    pub(crate) fn provider_thinking_level(
+        &self,
+        options: &ProviderRequestOptions,
+    ) -> Option<String> {
+        match &self.adapter {
+            ProviderAdapter::OpenAiCodexResponses(provider) => {
+                provider.configuration_update_effort(options)
+            }
+            ProviderAdapter::OpenAiResponses(provider) => {
+                provider.configuration_update_effort(options)
+            }
+            _ => None,
+        }
+    }
+
     /// Identity of the request model used to decide which provider-specific
     /// signatures and replay metadata can be sent back on a later turn.
     pub(crate) fn history_identity(&self) -> (&str, &str, &str) {
@@ -1996,6 +2013,26 @@ mod tests {
         assert_eq!(definition["name"], "added");
         assert_eq!(definition["strict"], true);
         assert_eq!(definition["input_schema"]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn provider_thinking_level_reports_configuration_update_effort() {
+        let options = ProviderRequestOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let compat = json!({"supportsMidConvoEffort": true});
+        for api in [ChatApi::OpenAiResponses, ChatApi::OpenAiCodexResponses] {
+            let (client, _) = configured_client_with_compat(api, compat.clone());
+            assert_eq!(
+                client.provider_thinking_level(&options).as_deref(),
+                Some("custom-high"),
+                "{api:?}"
+            );
+        }
+
+        let (client, _) = configured_client_with_compat(ChatApi::OpenAiCompletions, compat);
+        assert_eq!(client.provider_thinking_level(&options), None);
     }
 
     #[test]

@@ -63,6 +63,31 @@ pub(crate) struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// Effort carried by configuration_update items, or `None` when the model
+    /// does not accept them. Used for the request body and the start snapshot.
+    pub(crate) fn configuration_update_effort(
+        &self,
+        options: &ProviderRequestOptions,
+    ) -> Option<String> {
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(crate::provider::SecretString::expose_secret)
+            .unwrap_or(&self.api_key);
+        let is_chatgpt_sign_in = is_chatgpt_sign_in(
+            &self.provider,
+            &self.base_url,
+            api_key,
+            options.api_key.is_some() || !self.api_key.is_empty(),
+        );
+        responses_configuration_update_effort(
+            self.compat.as_ref(),
+            self.thinking_level_map.as_ref(),
+            options,
+            is_chatgpt_sign_in,
+        )
+    }
+
     pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
         messages: &[Message],
@@ -119,12 +144,7 @@ impl OpenAiProvider {
             .unwrap_or(false);
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
-        let configuration_update_effort = responses_configuration_update_effort(
-            self.compat.as_ref(),
-            self.thinking_level_map.as_ref(),
-            options,
-            is_chatgpt_sign_in,
-        );
+        let configuration_update_effort = self.configuration_update_effort(options);
         let replay_messages = prepare_responses_messages(messages);
         let supports_images = self.model_record.as_ref().is_some_and(|record| {
             record
