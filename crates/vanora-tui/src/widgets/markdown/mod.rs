@@ -385,6 +385,7 @@ fn split_trailing_sequences(text: &str) -> (&str, &str) {
 mod code;
 mod latex;
 mod links;
+mod lovely_mermaid;
 mod render;
 mod table;
 

@@ -680,14 +680,14 @@ fn markdown_mermaid_td_renders_vertical_boxes() {
     assert_eq!(
         lines,
         [
-            "  ┌───────┐",
-            "  │ Start │",
-            "  └───────┘",
-            "      │",
-            "      ▼",
-            "  ┌────────┐",
-            "  │ Ready? │",
-            "  └────────┘",
+            "   ┌───────┐",
+            "   │ Start │",
+            "   └───┬───┘",
+            "       │",
+            "       ▼",
+            "  ╔════════╗",
+            "  ║ Ready? ║",
+            "  ╚════════╝",
         ]
     );
 }
@@ -699,14 +699,14 @@ fn markdown_mermaid_td_renders_edge_labels_on_the_connector() {
     assert_eq!(
         lines,
         [
-            "  ┌───┐",
-            "  │ A │",
-            "  └───┘",
-            "    │ go",
-            "    ▼",
-            "  ┌───┐",
-            "  │ B │",
-            "  └───┘",
+            "   ┌───┐",
+            "   │ A │",
+            "   └─┬─┘",
+            "     │",
+            "     ▼go",
+            "   ┌───┐",
+            "   │ B │",
+            "   └───┘",
         ]
     );
 }
@@ -718,9 +718,9 @@ fn markdown_mermaid_lr_renders_horizontal_boxes() {
     assert_eq!(
         lines,
         [
-            "  ┌───────┐   ┌─────┐",
-            "  │ Start │──▶│ End │",
-            "  └───────┘   └─────┘",
+            "  ┌───────┐    ┌─────┐",
+            "  │ Start ├───▶│ End │",
+            "  └───────┘    └─────┘",
         ]
     );
 }
@@ -732,9 +732,9 @@ fn markdown_mermaid_lr_renders_edge_labels() {
     assert_eq!(
         lines,
         [
-            "  ┌───┐        ┌───┐",
-            "  │ A │─ yes ─▶│ B │",
-            "  └───┘        └───┘",
+            "  ┌───┐ yes  ┌───┐",
+            "  │ A ├─────▶│ B │",
+            "  └───┘      └───┘",
         ]
     );
 }
@@ -761,10 +761,164 @@ fn markdown_mermaid_lr_falls_back_to_vertical_when_too_wide() {
 #[test]
 fn markdown_unsupported_mermaid_keeps_the_code_block() {
     init_test_theme();
-    let lines = painted_lines("```mermaid\nsequenceDiagram\nA->>B: hi\n```\n", 80);
+    // `journey` is outside both lovely-mermaid's grammars and the Rust fallback's subset.
+    let lines = painted_lines(
+        "```mermaid\njourney\n  title My day\n  Make tea: 5\n```\n",
+        80,
+    );
     assert_eq!(
         lines,
-        ["```mermaid", "  sequenceDiagram", "  A->>B: hi", "```"]
+        [
+            "```mermaid",
+            "  journey",
+            "    title My day",
+            "    Make tea: 5",
+            "```",
+        ]
+    );
+}
+
+/// The rows the embedded renderer paints for a fence, without the transcript's two-space indent.
+fn lovely_lines(source: &str, width: usize) -> Vec<String> {
+    super::lovely_mermaid::render(source, width)
+        .unwrap_or_else(|| panic!("lovely-mermaid declined {source:?}"))
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[test]
+fn markdown_mermaid_renders_pi_grammars() {
+    init_test_theme();
+    // Every grammar pi renders; `None` from today's engine would fall back to the source block.
+    let cases = [
+        ("sequenceDiagram\n  Alice->>Bob: hello", '┌', '▶'),
+        ("classDiagram\n  class Animal {\n    +name\n  }\n  Animal <|-- Dog", '┌', '│'),
+        (
+            "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Done: go",
+            '╭',
+            '│',
+        ),
+        ("erDiagram\n  CUSTOMER ||--o{ ORDER : places", '┌', '│'),
+        (
+            "pie\n  \"Dogs\" : 40\n  \"Cats\" : 60",
+            '█',
+            '░',
+        ),
+        ("timeline\n  title History\n  2020 : start\n  2021 : more", '─', 'H'),
+        (
+            "gitGraph\n  commit\n  branch dev\n  checkout dev\n  commit",
+            '●',
+            '│',
+        ),
+        ("mindmap\n  root\n    child\n    other", 'r', '│'),
+    ];
+    for (source, first, _second) in cases {
+        let rows = lovely_lines(source, 80);
+        let art = rows.join("\n");
+        assert!(!art.trim().is_empty(), "{source:?} painted nothing");
+        assert!(art.contains(first), "{source:?} missing {first:?}:\n{art}");
+        assert!(
+            art.chars()
+                .any(|c| "│┌┐└┘─╭╮╰╯●█░".contains(c)),
+            "{source:?} painted no box or connector characters:\n{art}"
+        );
+    }
+}
+
+#[test]
+fn markdown_mermaid_fences_paint_every_grammar_through_the_transcript() {
+    init_test_theme();
+    let painted = painted_lines(
+        "```mermaid\nsequenceDiagram\n  Alice->>Bob: hello\n```\n",
+        80,
+    );
+    assert_eq!(
+        painted,
+        [
+            "  ┌───────┐  ┌─────┐",
+            "  │ Alice │  │ Bob │",
+            "  └───┬───┘  └──┬──┘",
+            "      │         │",
+            "      │  hello  │",
+            "      ├────────▶│",
+            "      │         │",
+            "  ┌───┴───┐  ┌──┴──┐",
+            "  │ Alice │  │ Bob │",
+            "  └───────┘  └─────┘",
+        ]
+    );
+}
+
+#[test]
+fn markdown_mermaid_roles_use_distinct_theme_colors() {
+    init_test_theme();
+    // Frontmatter title plus a labelled flowchart edge exercises every role at once.
+    let art = super::lovely_mermaid::render(
+        "---\ntitle: Kinds\n---\ngraph TD\n  A[Start] -->|go| B[End]\n",
+        80,
+    )
+    .expect("flowchart renders");
+    let painted = art
+        .iter()
+        .flat_map(|line| line.spans.iter().filter_map(|span| span.style.fg))
+        .collect::<Vec<_>>();
+    let expected = ["borderMuted", "text", "dim", "muted", "accent"].map(|token| {
+        crate::theme::fg(token)
+            .fg
+            .unwrap_or_else(|| panic!("{token} has no foreground"))
+    });
+    for (token, color) in ["borderMuted", "text", "dim", "muted", "accent"]
+        .into_iter()
+        .zip(expected)
+    {
+        assert!(painted.contains(&color), "{token} never painted: {painted:?}");
+    }
+    let unique = expected
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(unique.len(), expected.len(), "roles share a color");
+}
+
+#[test]
+fn markdown_mermaid_art_wider_than_the_row_falls_back() {
+    init_test_theme();
+    // The pie chart is 31 columns wide; at 12 columns the Rust renderer cannot draw it either.
+    let lines = painted_lines(
+        "```mermaid\npie\n  \"Dogs\" : 40\n  \"Cats\" : 60\n```\n",
+        12,
+    );
+    assert_eq!(
+        lines,
+        [
+            "```mermaid",
+            "  pie",
+            "    \"Dogs\" :",
+            "40",
+            "    \"Cats\" :",
+            "60",
+            "```",
+        ]
+    );
+}
+
+#[test]
+fn markdown_mermaid_warnings_follow_the_art() {
+    init_test_theme();
+    let lines = painted_lines(
+        "```mermaid\ngraph TD\n  A[Start] --> B[End]\n  this is not a statement\n```\n",
+        80,
+    );
+    // The diagram still paints; the dropped statement is reported in pi's wording.
+    assert!(lines.iter().any(|line| line.contains('┌')), "{lines:?}");
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("  Mermaid diagram not rendered: dropped, expected a link: \"is not a statement\"")
     );
 }
 

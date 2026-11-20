@@ -4521,6 +4521,7 @@ dependencies = [
  "image",
  "palette",
  "ratatui",
+ "rquickjs",
  "serde",
  "serde_json",
  "tempfile",

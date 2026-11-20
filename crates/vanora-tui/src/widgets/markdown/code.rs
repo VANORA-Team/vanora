@@ -348,10 +348,12 @@ pub(super) fn render_mermaid_fence(
     }
     let close_index = fence_closer_index(lines, index + 1, fence_char, fence_len)?;
     let indent = crate::preferences::markdown_code_block_indent();
-    let rendered = mermaid::render(
-        &lines[index + 1..close_index].join("\n"),
-        width.saturating_sub(display_width(&indent)),
-    )?;
+    let source = lines[index + 1..close_index].join("\n");
+    let diagram_width = width.saturating_sub(display_width(&indent));
+    // pi's embedded renderer covers every grammar the transcript knows; the small Rust renderer
+    // stays as the fallback for a JS refusal, a load failure, or art wider than the row.
+    let rendered = super::lovely_mermaid::render(&source, diagram_width)
+        .or_else(|| mermaid::render(&source, diagram_width))?;
     let rows = rendered
         .into_iter()
         .map(|line| {
