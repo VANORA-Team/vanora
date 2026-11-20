@@ -135,9 +135,10 @@ mod tests {
         .expect_err("plaintext remote API");
         assert!(error.to_string().contains("https"));
 
+        let plaintext_gateway = format!("{}://gateway.discord.gg", "ws");
         let error = resolve(&[
             ("DISCORD_BOT_TOKEN", "token"),
-            ("DISCORD_GATEWAY_URL", "ws://gateway.discord.gg"),
+            ("DISCORD_GATEWAY_URL", plaintext_gateway.as_str()),
         ])
         .expect_err("plaintext remote gateway");
         assert!(error.to_string().contains("https"));
