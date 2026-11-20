@@ -837,6 +837,45 @@ enum PromptAction {
     Yank,
 }
 
+/// The ring of killed text: `Ctrl+Y` yanks the newest entry and `Alt+Y` cycles to the entry before
+/// it. The prompt editor and the transcript search share the ring, so a kill in one can be yanked
+/// in the other.
+#[derive(Default)]
+pub(crate) struct KillRing {
+    entries: VecDeque<String>,
+}
+
+impl KillRing {
+    /// Records `killed`, merging it into the newest entry while a run of kills continues.
+    pub(crate) fn kill(&mut self, killed: &str, prepend: bool, accumulate: bool) {
+        if accumulate && let Some(last) = self.entries.back_mut() {
+            if prepend {
+                last.insert_str(0, killed);
+            } else {
+                last.push_str(killed);
+            }
+            return;
+        }
+        self.entries.push_back(killed.to_owned());
+    }
+
+    /// The text `Ctrl+Y` yanks.
+    pub(crate) fn newest(&self) -> Option<&str> {
+        self.entries.back().map(String::as_str)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Moves the newest entry to the front, exposing the entry before it as the newest.
+    pub(crate) fn rotate(&mut self) {
+        if let Some(newest) = self.entries.pop_back() {
+            self.entries.push_front(newest);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PromptJumpDirection {
     Forward,
@@ -3804,7 +3843,7 @@ struct App {
     prompt_pastes: BTreeMap<u64, Arc<str>>,
     prompt_paste_counter: u64,
     last_prompt_edit_was_word: bool,
-    prompt_kill_ring: VecDeque<String>,
+    prompt_kill_ring: KillRing,
     last_prompt_action: PromptAction,
     prompt_yank_byte_range: Option<(usize, usize)>,
     prompt_jump: Option<PromptJumpDirection>,
@@ -4611,7 +4650,7 @@ impl App {
             prompt_pastes: BTreeMap::new(),
             prompt_paste_counter: 0,
             last_prompt_edit_was_word: false,
-            prompt_kill_ring: VecDeque::new(),
+            prompt_kill_ring: KillRing::default(),
             last_prompt_action: PromptAction::Other,
             prompt_yank_byte_range: None,
             prompt_jump: None,
@@ -7722,19 +7761,7 @@ impl App {
         let killed = self.prompt[byte_start..byte_end].to_owned();
         let accumulate = self.last_prompt_action == PromptAction::Kill;
         self.record_prompt_atomic_edit();
-        if accumulate {
-            if let Some(last) = self.prompt_kill_ring.back_mut() {
-                if prepend {
-                    last.insert_str(0, &killed);
-                } else {
-                    last.push_str(&killed);
-                }
-            } else {
-                self.prompt_kill_ring.push_back(killed.clone());
-            }
-        } else {
-            self.prompt_kill_ring.push_back(killed.clone());
-        }
+        self.prompt_kill_ring.kill(&killed, prepend, accumulate);
         let cursor = self.prompt[..byte_start].graphemes(true).count();
         self.prompt.replace_range(byte_start..byte_end, "");
         self.cursor = cursor;
@@ -7742,7 +7769,7 @@ impl App {
     }
 
     fn yank_prompt_kill(&mut self) {
-        let Some(killed) = self.prompt_kill_ring.back().cloned() else {
+        let Some(killed) = self.prompt_kill_ring.newest().map(str::to_owned) else {
             return;
         };
         self.exit_prompt_history_browsing();
@@ -7763,7 +7790,7 @@ impl App {
         if self.last_prompt_action != PromptAction::Yank || self.prompt_kill_ring.len() <= 1 {
             return;
         }
-        let Some(previous) = self.prompt_kill_ring.back().cloned() else {
+        let Some(previous) = self.prompt_kill_ring.newest().map(str::to_owned) else {
             return;
         };
         let Some((byte_start, byte_end)) = self.prompt_yank_byte_range else {
@@ -7775,10 +7802,8 @@ impl App {
 
         self.record_prompt_atomic_edit();
         self.prompt.replace_range(byte_start..byte_end, "");
-        if let Some(previous) = self.prompt_kill_ring.pop_back() {
-            self.prompt_kill_ring.push_front(previous);
-        }
-        let Some(next) = self.prompt_kill_ring.back().cloned() else {
+        self.prompt_kill_ring.rotate();
+        let Some(next) = self.prompt_kill_ring.newest().map(str::to_owned) else {
             return;
         };
         self.prompt.insert_str(byte_start, &next);
@@ -18956,12 +18981,16 @@ fn is_ascii_word_character(ch: char) -> bool {
 enum BracketedPasteTarget {
     Login,
     ModelPicker,
+    Search,
     Prompt,
     Interaction,
     Ignored,
 }
 
 fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
+    if app.search.is_some() {
+        return BracketedPasteTarget::Search;
+    }
     if app.login.is_some() {
         return BracketedPasteTarget::Login;
     }
@@ -19005,6 +19034,10 @@ fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
                 picker.query.push_str(&pasted);
                 picker.selected = 0;
             }
+            false
+        }
+        BracketedPasteTarget::Search => {
+            insert_transcript_search_paste(app, text);
             false
         }
         BracketedPasteTarget::Prompt => {
@@ -27400,7 +27433,7 @@ mod tests {
     }
 
     #[test]
-    fn the_search_opens_only_while_the_editor_owns_the_transcript() {
+    fn the_search_opens_from_the_editor_and_its_panels_but_not_from_a_picker() {
         fn show_todos(app: &mut App) {
             app.show_todos = true;
         }
@@ -27410,21 +27443,35 @@ mod tests {
         fn focus_tool_detail(app: &mut App) {
             app.tool_detail_focus = Some(0);
         }
+        fn open_theme_picker(app: &mut App) {
+            app.theme_picker = Some(ThemePicker {
+                items: Vec::new(),
+                selected: 0,
+            });
+        }
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
-        for prepare in [show_todos as fn(&mut App), show_goal, focus_tool_detail] {
+        let search_key = || {
+            key(
+                KeyCode::Char('F'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )
+        };
+        for prepare in [show_todos as fn(&mut App), show_goal] {
             let mut app = test_app();
             prepare(&mut app);
-            handle_key(
-                &mut app,
-                key(
-                    KeyCode::Char('F'),
-                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-                ),
-                80,
+            handle_key(&mut app, search_key(), 80);
+            assert!(
+                app.search.is_some(),
+                "the transcript panels hand the search key to the search"
             );
+        }
+        for prepare in [focus_tool_detail as fn(&mut App), open_theme_picker] {
+            let mut app = test_app();
+            prepare(&mut app);
+            handle_key(&mut app, search_key(), 80);
             assert!(
                 app.search.is_none(),
-                "a panel or picker keeps the search key"
+                "a panel that owns the keys keeps them"
             );
         }
     }
@@ -27490,11 +27537,7 @@ mod tests {
         app.last_transcript_text = vec!["alpha".to_owned(), "beta".to_owned()];
         app.transcript_rows = 2;
         app.scroll_from_bottom = 1;
-        app.search = Some(TranscriptSearch {
-            query: String::new(),
-            matches: Vec::new(),
-            current: 0,
-        });
+        app.search = Some(TranscriptSearch::new());
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
 
         handle_key(&mut app, key(KeyCode::Char('z'), KeyModifiers::NONE), 80);
@@ -27517,8 +27560,10 @@ mod tests {
         init_test_theme();
         let searching = TranscriptSearch {
             query: "a".to_owned(),
+            cursor: 1,
             matches: vec![0, 1],
             current: 0,
+            ..TranscriptSearch::default()
         };
         let rows = widgets::status::search_box(&searching, 80);
         assert_eq!(rows.len(), 3, "the box is three rows tall");
@@ -27549,8 +27594,10 @@ mod tests {
 
         let later = TranscriptSearch {
             query: "a".to_owned(),
+            cursor: 1,
             matches: vec![0, 1, 2],
             current: 1,
+            ..TranscriptSearch::default()
         };
         let content = widgets::status::search_box(&later, 80)[1].to_string();
         assert!(
@@ -27560,8 +27607,10 @@ mod tests {
 
         let none = TranscriptSearch {
             query: "zzz".to_owned(),
+            cursor: 3,
             matches: Vec::new(),
             current: 0,
+            ..TranscriptSearch::default()
         };
         let content = widgets::status::search_box(&none, 80)[1].to_string();
         assert!(
@@ -27575,8 +27624,10 @@ mod tests {
         init_test_theme();
         let searching = TranscriptSearch {
             query: "alpha beta gamma".to_owned(),
+            cursor: 16,
             matches: vec![0, 2],
             current: 1,
+            ..TranscriptSearch::default()
         };
         for width in [10usize, 40, 80] {
             for (row, line) in widgets::status::search_box(&searching, width)
@@ -27599,6 +27650,301 @@ mod tests {
         assert!(!narrow[2].to_string().contains("Esc close"), "{narrow:?}");
         let wide = widgets::status::search_box(&searching, 80);
         assert!(wide[2].to_string().contains("Esc close"), "{wide:?}");
+    }
+
+    /// The search box at `width`, one row per line.
+    fn search_rows(search: &TranscriptSearch, width: usize) -> Vec<String> {
+        widgets::status::search_box(search, width)
+            .iter()
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    /// The text of the search box's reverse-video cursor span.
+    fn search_cursor_text(search: &TranscriptSearch, width: usize) -> String {
+        widgets::status::search_box(search, width)[1]
+            .spans
+            .iter()
+            .find(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|span| span.content.to_string())
+            .expect("the search box paints a reverse-video cursor")
+    }
+
+    /// The open transcript search.
+    fn search(app: &App) -> &TranscriptSearch {
+        app.search.as_ref().expect("the search stays open")
+    }
+
+    /// Opens the transcript search with its default key.
+    fn open_search(app: &mut App) {
+        handle_key(
+            app,
+            KeyEvent::new(
+                KeyCode::Char('F'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            80,
+        );
+        assert!(app.search.is_some(), "the search key opens the search");
+    }
+
+    #[test]
+    fn the_search_query_moves_and_edits_at_its_cursor() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        open_search(&mut app);
+        for character in ['a', 'b'] {
+            handle_key(
+                &mut app,
+                key(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        assert_eq!(search(&app).query, "ab");
+        assert_eq!(
+            search(&app).cursor,
+            2,
+            "typing leaves the cursor at the end"
+        );
+
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        assert_eq!(search(&app).cursor, 1);
+        handle_key(&mut app, key(KeyCode::Char('x'), KeyModifiers::NONE), 80);
+        assert_eq!(search(&app).query, "axb");
+        assert_eq!(search(&app).cursor, 2, "typing inserts at the cursor");
+
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+        assert_eq!(search(&app).cursor, 0);
+        handle_key(&mut app, key(KeyCode::End, KeyModifiers::NONE), 80);
+        assert_eq!(search(&app).cursor, 3);
+        handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::CONTROL), 80);
+        assert_eq!(search(&app).cursor, 0, "ctrl+a is the line start");
+        handle_key(&mut app, key(KeyCode::Char('e'), KeyModifiers::CONTROL), 80);
+        assert_eq!(search(&app).cursor, 3, "ctrl+e is the line end");
+
+        handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::NONE), 80);
+        assert_eq!(
+            search(&app).query,
+            "axb",
+            "delete at the end removes nothing"
+        );
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::NONE), 80);
+        assert_eq!(
+            search(&app).query,
+            "ax",
+            "delete removes the grapheme after the cursor"
+        );
+        assert_eq!(search(&app).cursor, 2);
+    }
+
+    #[test]
+    fn the_search_query_walks_and_kills_words() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        open_search(&mut app);
+        for character in "alpha beta".chars() {
+            handle_key(
+                &mut app,
+                key(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::ALT), 80);
+        assert_eq!(
+            search(&app).cursor,
+            6,
+            "alt+left stops at the start of beta"
+        );
+        handle_key(&mut app, key(KeyCode::Right, KeyModifiers::ALT), 80);
+        assert_eq!(search(&app).cursor, 10, "alt+right reaches the end");
+
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80);
+        assert_eq!(search(&app).query, "alpha ");
+        assert_eq!(
+            search(&app).cursor,
+            6,
+            "ctrl+w kills the word before the cursor"
+        );
+        assert_eq!(app.prompt_kill_ring.newest(), Some("beta"));
+
+        // A cursor move ends the kill run, so alt+d starts a new ring entry.
+        handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::CONTROL), 80);
+        handle_key(&mut app, key(KeyCode::Char('d'), KeyModifiers::ALT), 80);
+        assert_eq!(search(&app).query, " ");
+        assert_eq!(
+            search(&app).cursor,
+            0,
+            "alt+d kills the word after the cursor"
+        );
+        assert_eq!(app.prompt_kill_ring.newest(), Some("alpha"));
+        // ctrl+k keeps the kill run going and appends to the same entry.
+        handle_key(&mut app, key(KeyCode::Char('k'), KeyModifiers::CONTROL), 80);
+        assert_eq!(search(&app).query, "");
+        assert_eq!(app.prompt_kill_ring.newest(), Some("alpha "));
+    }
+
+    #[test]
+    fn the_search_query_shares_the_prompt_kill_ring() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        open_search(&mut app);
+        for character in "alpha beta".chars() {
+            handle_key(
+                &mut app,
+                key(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80);
+        assert_eq!(search(&app).query, "alpha ");
+        // Moving the cursor ends the kill run, so ctrl+u starts a second ring entry.
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+        handle_key(&mut app, key(KeyCode::Char('u'), KeyModifiers::CONTROL), 80);
+        assert_eq!(search(&app).query, " ");
+        assert_eq!(search(&app).cursor, 0);
+
+        handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::CONTROL), 80);
+        assert_eq!(search(&app).query, "alpha ", "ctrl+y yanks the newest kill");
+        assert_eq!(search(&app).cursor, 5);
+        handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::ALT), 80);
+        assert_eq!(search(&app).query, "beta ", "alt+y replaces the yank");
+    }
+
+    #[test]
+    fn the_search_query_deletes_whole_graphemes() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        open_search(&mut app);
+        for character in ['a', '\u{1f44d}', '\u{1f3fd}', 'b'] {
+            handle_key(
+                &mut app,
+                key(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        assert_eq!(search(&app).query, "a\u{1f44d}\u{1f3fd}b");
+        assert_eq!(
+            search(&app).cursor,
+            3,
+            "the emoji and its skin tone are one grapheme"
+        );
+
+        handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::NONE), 80);
+        assert_eq!(search(&app).query, "a\u{1f44d}\u{1f3fd}");
+        assert_eq!(search(&app).cursor, 2);
+        handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::NONE), 80);
+        assert_eq!(
+            search(&app).query,
+            "a",
+            "backspace removes the whole emoji grapheme"
+        );
+        assert_eq!(search(&app).cursor, 1);
+    }
+
+    #[test]
+    fn a_bracketed_paste_lands_at_the_search_cursor() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        open_search(&mut app);
+        for character in ['a', 'c'] {
+            handle_key(
+                &mut app,
+                key(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
+
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Search);
+        assert!(!route_bracketed_paste(&mut app, "b\n"));
+        let search = app.search.as_ref().expect("the search stays open");
+        assert_eq!(search.query, "ab c", "the paste's newline becomes a space");
+        assert_eq!(search.cursor, 3);
+        assert!(app.prompt.is_empty(), "the paste never reaches the prompt");
+    }
+
+    #[test]
+    fn the_search_key_closes_the_search_it_opened() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        open_search(&mut app);
+        handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::NONE), 80);
+        handle_key(
+            &mut app,
+            key(
+                KeyCode::Char('F'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            80,
+        );
+        assert!(app.search.is_none(), "the search key toggles the search");
+        assert!(prompt_editor_active(&app));
+    }
+
+    #[test]
+    fn the_search_box_paints_the_cursor_where_the_query_cursor_is() {
+        init_test_theme();
+        let search = |cursor: usize| TranscriptSearch {
+            query: "abc".to_owned(),
+            cursor,
+            ..TranscriptSearch::default()
+        };
+        assert_eq!(search_cursor_text(&search(0), 40), "a");
+        assert_eq!(search_cursor_text(&search(1), 40), "b");
+        assert_eq!(
+            search_cursor_text(&search(3), 40),
+            "\u{258f}",
+            "past the query's end the cursor is the bar"
+        );
+        assert!(
+            search_rows(&search(1), 40)[1].contains("abc"),
+            "the cursor splits the query instead of moving it"
+        );
+    }
+
+    #[test]
+    fn the_search_box_pans_a_long_query_so_the_cursor_stays_visible() {
+        init_test_theme();
+        let query = "0123456789abcdefghijklmnopqrst".to_owned();
+        let search = |cursor: usize| TranscriptSearch {
+            query: query.clone(),
+            cursor,
+            matches: vec![0],
+            current: 0,
+            ..TranscriptSearch::default()
+        };
+
+        let end = search(query.chars().count());
+        let rows = search_rows(&end, 30);
+        assert_eq!(
+            text::line_width(&widgets::status::search_box(&end, 30)[1]),
+            30
+        );
+        assert!(
+            !rows[1].contains('0'),
+            "the head of the query scrolls out: {:?}",
+            rows[1]
+        );
+        assert!(
+            rows[1].contains("9abcdefghijklmnopqrst"),
+            "the window ends at the cursor: {:?}",
+            rows[1]
+        );
+
+        let middle = search(10);
+        assert_eq!(search_cursor_text(&middle, 30), "a");
+        let rows = search_rows(&middle, 30);
+        assert!(
+            rows[1].starts_with("\u{2502} 0123456789"),
+            "the window keeps the text before the cursor: {:?}",
+            rows[1]
+        );
+        assert!(
+            rows[1].contains("bcdefghijkl"),
+            "the window fills the columns after the cursor: {:?}",
+            rows[1]
+        );
     }
 
     /// A frame of `height` rows at 80 columns, as one string per row, with what `draw` reported.
@@ -27639,8 +27985,10 @@ mod tests {
 
         app.search = Some(TranscriptSearch {
             query: "alpha".to_owned(),
+            cursor: 5,
             matches: vec![0],
             current: 0,
+            ..TranscriptSearch::default()
         });
         let (open_rows, open) = draw_rows(&app, &tabs, 80, 24);
 
@@ -27862,8 +28210,10 @@ mod tests {
             vec!["alpha".to_owned(), "beta".to_owned(), "alphabet".to_owned()];
         app.search = Some(TranscriptSearch {
             query: "alp".to_owned(),
+            cursor: 3,
             matches: vec![0, 2],
             current: 1,
+            ..TranscriptSearch::default()
         });
         let (buffer, hits) = draw_transcript_window_with(
             &app,
@@ -27908,8 +28258,10 @@ mod tests {
 
         app.search = Some(TranscriptSearch {
             query: "zzz".to_owned(),
+            cursor: 3,
             matches: Vec::new(),
             current: 0,
+            ..TranscriptSearch::default()
         });
         let (plain, _) = draw_transcript_window_with(
             &app,

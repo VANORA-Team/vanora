@@ -33,18 +33,206 @@ pub(crate) fn prompt_editor_active(app: &App) -> bool {
     }
 }
 
-/// Whether the transcript owns the scroll keys: the base prompt editor is active and no overlay
-/// panel has replaced the transcript with a scrollable body of its own.
-pub(crate) fn transcript_scroll_active(app: &App) -> bool {
-    prompt_editor_active(app) && !app.show_todos && !app.show_goal
-}
-
-/// The open transcript search: the query, the document rows its query matches in row order, and
-/// the index of the current match in `matches`.
+/// The open transcript search: the query and its cursor, the document rows its query matches in
+/// row order, and the index of the current match in `matches`.
+#[derive(Default)]
 pub(crate) struct TranscriptSearch {
     pub(crate) query: String,
+    /// The cursor as a grapheme index into `query`: 0 sits before the first grapheme and the
+    /// grapheme count sits after the last.
+    pub(crate) cursor: usize,
     pub(crate) matches: Vec<usize>,
     pub(crate) current: usize,
+    /// The kind of the last query edit, so a run of kills merges into one ring entry and `Alt+Y`
+    /// knows the yank it may replace.
+    pub(crate) last_edit: SearchEdit,
+    /// The byte range the last yank inserted into `query`.
+    pub(crate) yank_range: Option<(usize, usize)>,
+}
+
+/// The kind of the last transcript-search query edit.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) enum SearchEdit {
+    #[default]
+    Other,
+    Kill,
+    Yank,
+}
+
+impl TranscriptSearch {
+    /// An empty search with the cursor at the end of the query.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn graphemes(&self) -> Vec<&str> {
+        self.query.graphemes(true).collect()
+    }
+
+    /// The byte offset of the cursor in `query`.
+    fn cursor_byte(&self) -> usize {
+        self.grapheme_byte(self.cursor)
+    }
+
+    /// The byte offset of grapheme `index`, or the query length past its last grapheme.
+    fn grapheme_byte(&self, index: usize) -> usize {
+        self.query
+            .grapheme_indices(true)
+            .nth(index)
+            .map_or(self.query.len(), |(byte, _)| byte)
+    }
+
+    fn set_cursor(&mut self, cursor: usize) {
+        self.cursor = cursor.min(self.query.graphemes(true).count());
+        self.last_edit = SearchEdit::Other;
+        self.yank_range = None;
+    }
+
+    fn move_left(&mut self) {
+        self.set_cursor(self.cursor.saturating_sub(1));
+    }
+
+    fn move_right(&mut self) {
+        self.set_cursor(self.cursor.saturating_add(1));
+    }
+
+    fn move_word_left(&mut self) {
+        let graphemes = self.graphemes();
+        let cursor = prompt_word_cursor_left(&graphemes, self.cursor, 0);
+        self.set_cursor(cursor);
+    }
+
+    fn move_word_right(&mut self) {
+        let graphemes = self.graphemes();
+        let cursor = prompt_word_cursor_right(&graphemes, self.cursor, graphemes.len());
+        self.set_cursor(cursor);
+    }
+
+    fn insert(&mut self, text: &str) {
+        let byte = self.cursor_byte();
+        self.query.insert_str(byte, text);
+        // Recompute the cursor instead of adding the pasted graphemes: a combining mark can join
+        // the grapheme before it, so the count before the cursor is not the old count plus one.
+        self.cursor = self.query[..byte + text.len()].graphemes(true).count();
+        self.last_edit = SearchEdit::Other;
+        self.yank_range = None;
+    }
+
+    /// Removes the grapheme before the cursor, reporting whether the query changed.
+    fn delete_backward(&mut self) -> bool {
+        let graphemes = self.graphemes();
+        let cursor = self.cursor.min(graphemes.len());
+        if cursor == 0 {
+            return false;
+        }
+        let start = self.grapheme_byte(cursor - 1);
+        let end = self.grapheme_byte(cursor);
+        self.query.replace_range(start..end, "");
+        self.cursor = cursor - 1;
+        self.last_edit = SearchEdit::Other;
+        self.yank_range = None;
+        true
+    }
+
+    /// Removes the grapheme after the cursor, reporting whether the query changed.
+    fn delete_forward(&mut self) -> bool {
+        let graphemes = self.graphemes();
+        let cursor = self.cursor.min(graphemes.len());
+        if cursor == graphemes.len() {
+            return false;
+        }
+        let start = self.grapheme_byte(cursor);
+        let end = self.grapheme_byte(cursor + 1);
+        self.query.replace_range(start..end, "");
+        self.last_edit = SearchEdit::Other;
+        self.yank_range = None;
+        true
+    }
+
+    /// Kills the grapheme range `start..end` into the prompt editor's kill ring, reporting whether
+    /// the query changed.
+    fn kill(&mut self, ring: &mut KillRing, start: usize, end: usize, prepend: bool) -> bool {
+        let graphemes = self.graphemes();
+        let start = start.min(graphemes.len());
+        let end = end.min(graphemes.len());
+        if start >= end {
+            return false;
+        }
+        let byte_start = self.grapheme_byte(start);
+        let byte_end = self.grapheme_byte(end);
+        let killed = self.query[byte_start..byte_end].to_owned();
+        let accumulate = self.last_edit == SearchEdit::Kill;
+        ring.kill(&killed, prepend, accumulate);
+        self.query.replace_range(byte_start..byte_end, "");
+        self.cursor = start;
+        self.last_edit = SearchEdit::Kill;
+        self.yank_range = None;
+        true
+    }
+
+    fn kill_word_backward(&mut self, ring: &mut KillRing) -> bool {
+        let graphemes = self.graphemes();
+        let cursor = self.cursor.min(graphemes.len());
+        let start = prompt_word_cursor_left(&graphemes, cursor, 0);
+        self.kill(ring, start, cursor, true)
+    }
+
+    fn kill_word_forward(&mut self, ring: &mut KillRing) -> bool {
+        let graphemes = self.graphemes();
+        let cursor = self.cursor.min(graphemes.len());
+        let end = prompt_word_cursor_right(&graphemes, cursor, graphemes.len());
+        self.kill(ring, cursor, end, false)
+    }
+
+    fn kill_to_line_start(&mut self, ring: &mut KillRing) -> bool {
+        let cursor = self.cursor.min(self.query.graphemes(true).count());
+        self.kill(ring, 0, cursor, true)
+    }
+
+    fn kill_to_line_end(&mut self, ring: &mut KillRing) -> bool {
+        let end = self.query.graphemes(true).count();
+        let cursor = self.cursor.min(end);
+        self.kill(ring, cursor, end, false)
+    }
+
+    fn yank(&mut self, ring: &KillRing) -> bool {
+        let Some(killed) = ring.newest().map(str::to_owned) else {
+            return false;
+        };
+        let byte = self.cursor_byte();
+        let byte_end = byte + killed.len();
+        self.query.insert_str(byte, &killed);
+        self.cursor = self.query[..byte_end].graphemes(true).count();
+        self.last_edit = SearchEdit::Yank;
+        self.yank_range = Some((byte, byte_end));
+        true
+    }
+
+    fn yank_pop(&mut self, ring: &mut KillRing) -> bool {
+        if self.last_edit != SearchEdit::Yank || ring.len() <= 1 {
+            return false;
+        }
+        let Some((byte_start, byte_end)) = self.yank_range else {
+            return false;
+        };
+        let Some(previous) = ring.newest().map(str::to_owned) else {
+            return false;
+        };
+        if self.query.get(byte_start..byte_end) != Some(previous.as_str()) {
+            return false;
+        }
+        self.query.replace_range(byte_start..byte_end, "");
+        ring.rotate();
+        let Some(next) = ring.newest().map(str::to_owned) else {
+            return false;
+        };
+        self.query.insert_str(byte_start, &next);
+        let byte_end = byte_start + next.len();
+        self.cursor = self.query[..byte_end].graphemes(true).count();
+        self.last_edit = SearchEdit::Yank;
+        self.yank_range = Some((byte_start, byte_end));
+        true
+    }
 }
 
 /// The document rows whose text contains `query`, ignoring case, in row order.
@@ -140,12 +328,30 @@ fn step_transcript_search(app: &mut App, forward: bool) {
     scroll_to_transcript_search_match(app);
 }
 
+/// Inserts a bracketed paste into the open search's query at the cursor.
+///
+/// The search box is a single line, so the paste's line breaks and control characters become
+/// spaces; the grapheme cursor then stays valid.
+pub(crate) fn insert_transcript_search_paste(app: &mut App, text: &str) {
+    let pasted = normalize_bracketed_paste(text).replace('\n', " ");
+    let pasted = sanitize_single_line(&pasted);
+    let Some(search) = app.search.as_mut() else {
+        return;
+    };
+    search.insert(&pasted);
+    refresh_transcript_search(app);
+}
+
 /// Handles one key while the transcript search is open.
 ///
 /// The search owns every key: it edits the query and walks the matches, and nothing types into the
-/// prompt editor. The prompt keeps its draft for when the search closes.
+/// prompt editor. The prompt keeps its draft for when the search closes. Reopening the search
+/// closes it, so the search key toggles like pi's.
 fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &KeyEvent) -> Action {
-    if keymap.matches(key, keymap::ALT_SCREEN_SEARCH_CLOSE) || key.code == KeyCode::Esc {
+    if keymap.matches(key, keymap::ALT_SCREEN_SEARCH)
+        || keymap.matches(key, keymap::ALT_SCREEN_SEARCH_CLOSE)
+        || key.code == KeyCode::Esc
+    {
         app.search = None;
         return Action::None;
     }
@@ -157,25 +363,76 @@ fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &Ke
         step_transcript_search(app, true);
         return Action::None;
     }
-    if key.code == KeyCode::Backspace {
-        if let Some(search) = app.search.as_mut() {
-            search.query.pop();
-        }
+
+    let changed = {
+        let Some(search) = app.search.as_mut() else {
+            return Action::None;
+        };
+        edit_transcript_search(search, &mut app.prompt_kill_ring, keymap, key)
+    };
+    // Only a query edit recomputes the matches; moving the cursor leaves them and the scroll where
+    // they are.
+    if changed {
         refresh_transcript_search(app);
-        return Action::None;
     }
-    if let KeyCode::Char(character) = key.code
+    Action::None
+}
+
+/// Applies one editor key to the search query, reporting whether the query changed.
+///
+/// The keys are the prompt editor's single-line subset, so the search edits text the way the prompt
+/// does and shares its kill ring.
+fn edit_transcript_search(
+    search: &mut TranscriptSearch,
+    ring: &mut KillRing,
+    keymap: &keymap::Keymap,
+    key: &KeyEvent,
+) -> bool {
+    if keymap.matches(key, keymap::EDITOR_CURSOR_LEFT) {
+        search.move_left();
+        false
+    } else if keymap.matches(key, keymap::EDITOR_CURSOR_RIGHT) {
+        search.move_right();
+        false
+    } else if keymap.matches(key, keymap::EDITOR_CURSOR_LINE_START) {
+        search.set_cursor(0);
+        false
+    } else if keymap.matches(key, keymap::EDITOR_CURSOR_LINE_END) {
+        let end = search.query.graphemes(true).count();
+        search.set_cursor(end);
+        false
+    } else if keymap.matches(key, keymap::EDITOR_CURSOR_WORD_LEFT) {
+        search.move_word_left();
+        false
+    } else if keymap.matches(key, keymap::EDITOR_CURSOR_WORD_RIGHT) {
+        search.move_word_right();
+        false
+    } else if editor_delete_char_backward(key, keymap) {
+        search.delete_backward()
+    } else if keymap.matches(key, keymap::EDITOR_DELETE_CHAR_FORWARD) {
+        search.delete_forward()
+    } else if keymap.matches(key, keymap::EDITOR_DELETE_WORD_BACKWARD) {
+        search.kill_word_backward(ring)
+    } else if keymap.matches(key, keymap::EDITOR_DELETE_WORD_FORWARD) {
+        search.kill_word_forward(ring)
+    } else if keymap.matches(key, keymap::EDITOR_DELETE_TO_LINE_START) {
+        search.kill_to_line_start(ring)
+    } else if keymap.matches(key, keymap::EDITOR_DELETE_TO_LINE_END) {
+        search.kill_to_line_end(ring)
+    } else if keymap.matches(key, keymap::EDITOR_YANK) {
+        search.yank(ring)
+    } else if keymap.matches(key, keymap::EDITOR_YANK_POP) {
+        search.yank_pop(ring)
+    } else if let KeyCode::Char(character) = key.code
         && !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     {
-        if let Some(search) = app.search.as_mut() {
-            search.query.push(character);
-        }
-        refresh_transcript_search(app);
-        return Action::None;
+        search.insert(&character.to_string());
+        true
+    } else {
+        false
     }
-    Action::None
 }
 
 /// Pi's alternate-screen transcript actions, translated to `App::scroll_from_bottom`.
@@ -1354,6 +1611,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     if app.search.is_some() {
         return handle_transcript_search_key(app, &keymap, &key);
     }
+    // Pi opens the transcript search from the plain editor and its scroll panels, but a picker or
+    // an interruption panel keeps the key for itself.
+    if prompt_editor_active(app) && keymap.matches(&key, keymap::ALT_SCREEN_SEARCH) {
+        app.search = Some(TranscriptSearch::new());
+        return Action::None;
+    }
     if app.show_todos {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
@@ -2514,14 +2777,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // Tab and global shortcuts only apply to the base prompt editor. Panels,
     // pickers, login, and interactions handle their own keys below.
     if prompt_editor_active(app) {
-        if transcript_scroll_active(app) && keymap.matches(&key, keymap::ALT_SCREEN_SEARCH) {
-            app.search = Some(TranscriptSearch {
-                query: String::new(),
-                matches: Vec::new(),
-                current: 0,
-            });
-            return Action::None;
-        }
         if let Some(scrolled) = alt_screen_scroll(app, &keymap, &key) {
             app.scroll_from_bottom = scrolled;
             return Action::None;
