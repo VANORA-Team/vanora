@@ -21030,7 +21030,7 @@ mod tests {
     fn cached_user_prompt_lines_open_each_band_run() {
         init_test_theme();
         let mut transcript = Transcript::default();
-        append_user_transcript_message(&mut transcript, "first prompt", "");
+        append_user_transcript_message(&mut transcript, "first prompt", "", 1);
         transcript.begin_markdown();
         transcript.push_str("first reply\n");
         transcript.end_markdown();
@@ -21039,7 +21039,7 @@ mod tests {
             "bash".to_owned(),
             json!({ "command": "make" }),
         );
-        append_user_transcript_message(&mut transcript, "second prompt", "");
+        append_user_transcript_message(&mut transcript, "second prompt", "", 1);
         transcript.begin_markdown();
         transcript.push_str("second reply\n");
         transcript.end_markdown();
