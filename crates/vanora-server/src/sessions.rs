@@ -8,7 +8,10 @@ use std::{
     path::PathBuf, sync::Arc, sync::Mutex, sync::RwLock, sync::atomic::AtomicBool,
     sync::atomic::Ordering,
 };
-use tokio::{sync::Mutex as AsyncMutex, sync::Semaphore, sync::broadcast, sync::mpsc, sync::oneshot, sync::watch};
+use tokio::{
+    sync::Mutex as AsyncMutex, sync::Semaphore, sync::broadcast, sync::mpsc, sync::oneshot,
+    sync::watch,
+};
 use uuid::Uuid;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,

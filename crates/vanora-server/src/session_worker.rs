@@ -614,9 +614,9 @@ pub(crate) async fn run_worker(
                     .await;
                 } else {
                     let _operation_guard = operation_gate
-        .acquire()
-        .await
-        .expect("operation gate is never closed");
+                        .acquire()
+                        .await
+                        .expect("operation gate is never closed");
                     let response = handle_idle_command(
                         command,
                         &mut agent,

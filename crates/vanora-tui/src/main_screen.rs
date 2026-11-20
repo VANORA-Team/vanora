@@ -502,10 +502,7 @@ mod tests {
         buffer.set_string(0, 0, "日", Style::new().fg(Color::Cyan));
         buffer.set_string(2, 0, "x", Style::default());
 
-        assert_eq!(
-            buffer_to_lines(&buffer),
-            lines(&["\x1b[0;36m日\x1b[0mx"])
-        );
+        assert_eq!(buffer_to_lines(&buffer), lines(&["\x1b[0;36m日\x1b[0mx"]));
     }
 
     #[test]

@@ -5,8 +5,7 @@ use ratatui::{style::Modifier, text::Line};
 
 use crate::{
     App, BranchPickerKind, InteractionKind, Tab, TranscriptSearch, UiInteractionRequest, keymap,
-    login, theme,
-    widgets::text,
+    login, theme, widgets::text,
 };
 
 /// The search bar that opens above the editor while a transcript search owns the keys.
