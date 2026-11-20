@@ -393,6 +393,16 @@ impl SessionSnapshot {
         self.metadata.0.as_object()?.get("name")?.as_str()
     }
 
+    /// Return the ID of the session this one was forked from.
+    pub fn parent_session(&self) -> Option<&str> {
+        self.metadata
+            .0
+            .as_object()?
+            .get("parentSession")?
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+    }
+
     /// Return the working directory recorded in `metadata.cwd`.
     ///
     /// Sessions written before the field existed return `None`.
@@ -629,6 +639,8 @@ pub struct SessionSummary {
     pub last_message_at_ms: Option<u64>,
     /// Short preview of the first user or assistant message.
     pub first_message_preview: Option<String>,
+    /// ID of the session this one was forked from, when recorded.
+    pub parent_session: Option<String>,
 }
 
 impl SessionStore {
@@ -935,6 +947,7 @@ impl SessionStore {
                     cwd: snapshot.cwd().map(|cwd| cwd.to_string_lossy().into_owned()),
                     last_message_at_ms: snapshot.last_message_at_ms(),
                     first_message_preview: snapshot.first_message_preview(),
+                    parent_session: snapshot.parent_session().map(str::to_owned),
                 },
                 modified,
             ));
