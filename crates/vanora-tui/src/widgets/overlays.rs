@@ -702,7 +702,10 @@ fn query_line_window(line: &LineEditor, width: usize) -> (String, String, String
         .map(sanitize_single_line)
         .collect::<Vec<_>>();
     let cursor = line.cursor.min(graphemes.len());
-    let total = graphemes.iter().map(|grapheme| display_width(grapheme)).sum::<usize>();
+    let total = graphemes
+        .iter()
+        .map(|grapheme| display_width(grapheme))
+        .sum::<usize>();
     let (start, visible_width) = if total < width {
         (0, width)
     } else {
@@ -3345,10 +3348,7 @@ mod tests {
         assert_eq!(row_text(row), "> abc");
         assert_eq!(row.spans[2].content.as_ref(), "b");
         assert!(
-            row.spans[2]
-                .style
-                .add_modifier
-                .contains(Modifier::REVERSED),
+            row.spans[2].style.add_modifier.contains(Modifier::REVERSED),
             "the grapheme under the cursor is the block: {row:?}"
         );
 
@@ -3362,10 +3362,7 @@ mod tests {
         assert_eq!(row_text(row), "> abc");
         assert_eq!(row.spans[2].content.as_ref(), "b");
         assert!(
-            row.spans[2]
-                .style
-                .add_modifier
-                .contains(Modifier::REVERSED),
+            row.spans[2].style.add_modifier.contains(Modifier::REVERSED),
             "the session query cursor splits the text at its index: {row:?}"
         );
 
@@ -3377,10 +3374,7 @@ mod tests {
         assert_eq!(row_text(row), "> abc");
         assert_eq!(row.spans[2].content.as_ref(), "b");
         assert!(
-            row.spans[2]
-                .style
-                .add_modifier
-                .contains(Modifier::REVERSED),
+            row.spans[2].style.add_modifier.contains(Modifier::REVERSED),
             "the tree query cursor splits the text at its index: {row:?}"
         );
     }
