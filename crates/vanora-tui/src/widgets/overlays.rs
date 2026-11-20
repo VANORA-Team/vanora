@@ -18,7 +18,7 @@ use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
     MODEL_CATALOG_REFRESH_FAILED, ModelScope, PickerMouseActivate, PickerMouseHits,
     PickerMousePanel, PickerMouseRow, PickerMouseTarget, SessionPicker, SessionPickerItem,
-    SessionScope, ThinkingSelection, display_width, distinct_model_name,
+    SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, display_width, distinct_model_name,
     filtered_model_picker_items, filtered_session_picker_items, keymap, login,
     model_picker_identity, sanitize_single_line, sanitize_terminal_text,
     scoped_selection_is_enabled, scoped_selection_label, session_picker_item_label,
@@ -185,6 +185,13 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Settings,
         PickerMouseActivate::Toggle,
         settings_picker_block(app, width),
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Trust,
+        PickerMouseActivate::Select,
+        trust_picker_block(app, width),
     );
     push_picker_block(
         lines,
@@ -1337,6 +1344,119 @@ fn branch_picker_block(app: &App, width: u16) -> PickerBlock {
     tree_picker_block(app, picker, width)
 }
 
+/// The trust picker title, bold in the accent colour like pi's `Project trust`.
+fn trust_title_runs() -> Vec<RowRun> {
+    let mut title = row_run(Some("accent"), "Project trust");
+    title.bold = true;
+    vec![title]
+}
+
+/// The saved project decision in words; `partial` is the Vanora-only state a
+/// project plugin hash set falls into when only some hashes match settings.
+fn trust_saved_decision_label(picker: &crate::TrustPicker) -> &'static str {
+    match picker.saved_decision() {
+        crate::TrustSavedDecision::Trusted => "trusted",
+        crate::TrustSavedDecision::Untrusted => "untrusted",
+        crate::TrustSavedDecision::Partial => "partial",
+    }
+}
+
+/// One trust option row: the cursor, pi's saved-option check mark, and the label.
+fn trust_option_runs(label: &str, selected: bool, saved: bool, width: u16) -> Vec<RowRun> {
+    let cursor = if selected {
+        row_run(Some("accent"), "→ ")
+    } else {
+        row_run(None, "  ")
+    };
+    let marker = saved.then(|| row_run(Some("accent"), "✓ "));
+    let label = row_run(if selected { Some("accent") } else { None }, label);
+    clip_runs(
+        std::iter::once(cursor)
+            .chain(marker)
+            .chain(std::iter::once(label)),
+        usize::from(width.max(1)),
+    )
+}
+
+/// The trust picker footer: its keys come from the current keymap.
+fn trust_hint_runs(app: &App, width: u16) -> Vec<RowRun> {
+    let keymap = app.keymap.current();
+    let content = format!(
+        "  {} select · {} save · {} cancel",
+        select_keys_display(&keymap),
+        primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
+        primary_display_keys(&keymap, keymap::SELECT_CANCEL),
+    );
+    clip_runs([row_run(Some("muted"), content)], usize::from(width.max(1)))
+}
+
+/// The project trust picker: pi's title and path over the saved decision, the
+/// open session's trust state, the project plugin hashes, and the two options.
+///
+/// Vanora has no directory-level trust chain, so the list is the project's
+/// plugin hashes and the saved decision is `trusted`, `untrusted`, or `partial`.
+fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
+    let Some(picker) = &app.trust_picker else {
+        return PickerBlock::default();
+    };
+    let columns = usize::from(width.max(1));
+    let workspace = sanitize_single_line(&picker.workspace.display().to_string());
+    let session = if picker.session_trusted {
+        "trusted"
+    } else {
+        "untrusted"
+    };
+    let mut rows = PickerBlock::new([
+        runs_row(trust_title_runs()),
+        muted_row(text::clip_text(&workspace, columns)),
+        blank_row(),
+        muted_row(text::clip_text(
+            &format!(
+                "Saved decision: {} ({workspace})",
+                trust_saved_decision_label(picker)
+            ),
+            columns,
+        )),
+        muted_row(text::clip_text(
+            &format!("Current session: {session}"),
+            columns,
+        )),
+        dim_row("Changes apply to future sessions."),
+        blank_row(),
+    ]);
+    for plugin in &picker.plugins {
+        let mut runs = vec![row_run(Some("muted"), "  ")];
+        if plugin.trusted {
+            runs.push(row_run(Some("accent"), "✓ "));
+        }
+        runs.push(row_run(
+            Some(if plugin.trusted { "text" } else { "muted" }),
+            sanitize_single_line(&plugin.name),
+        ));
+        rows.push(runs_row(clip_runs(runs, columns)));
+    }
+    rows.push(blank_row());
+    for (index, label) in TRUST_PICKER_OPTIONS.iter().enumerate() {
+        rows.push_item(
+            [runs_row(trust_option_runs(
+                label,
+                index == picker.selected,
+                picker.option_is_saved(index),
+                width,
+            ))],
+            index,
+        );
+    }
+    rows.push(blank_row());
+    rows.push(runs_row(trust_hint_runs(app, width)));
+    rows
+}
+
+#[cfg(test)]
+fn trust_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    block(trust_picker_block(app, width).rows)
+}
+
 /// pi's title over the fork list, bold in the accent colour.
 fn fork_title_runs() -> Vec<RowRun> {
     let mut title = row_run(Some("accent"), "Fork from Message");
@@ -1940,8 +2060,8 @@ mod tests {
         ScopedModel, ScopedModelsEditor, ScopedModelsEditorItem, SessionId, SessionPicker,
         SessionPickerItem, SessionRenameEditor, SessionScope, SessionSort, SessionTreeFilter,
         SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall, ThemePicker,
-        ThinkingLevel, ThinkingPicker, TreeLabelEditor, TreeRow, TreeTextRun, UiInteractionRequest,
-        overlay_lines, scoped_model_key, wrap_text,
+        ThinkingLevel, ThinkingPicker, TreeLabelEditor, TreeRow, TreeTextRun, TrustPicker,
+        UiInteractionRequest, overlay_lines, scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -1966,6 +2086,18 @@ mod tests {
         let mut app = test_app();
         build(&mut app);
         app
+    }
+
+    fn trust_picker_state(plugins: &[(&str, &str)], trusted: &[(&str, &str)]) -> TrustPicker {
+        let plugins = plugins
+            .iter()
+            .map(|(name, hash)| ((*name).to_owned(), (*hash).to_owned()))
+            .collect();
+        let trusted = trusted
+            .iter()
+            .map(|(name, hash)| ((*name).to_owned(), (*hash).to_owned()))
+            .collect();
+        TrustPicker::new(PathBuf::from("/work/vanora"), plugins, &trusted)
     }
 
     fn model_item(value: &str, description: &str) -> PromptAutocompleteItem {
@@ -4246,6 +4378,53 @@ mod tests {
                 "{label}: a narrow terminal clips the footer instead of wrapping it"
             );
         }
+    }
+
+    #[test]
+    fn trust_picker_renders_partial_decisions_plugin_rows_and_options() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.trust_picker = Some(trust_picker_state(
+                &[("alpha", "sha256:alpha"), ("beta", "sha256:beta")],
+                &[("alpha", "sha256:alpha")],
+            ));
+        });
+        let rows = trust_picker(&app, 120);
+
+        assert_eq!(row_text(&rows[1]), "Project trust");
+        assert_eq!(rows[1].spans[0].style.fg, theme::fg("accent").fg);
+        assert!(rows[1].spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(row_text(&rows[2]), "/work/vanora");
+        assert_eq!(rows[2].spans[0].style.fg, theme::fg("muted").fg);
+        assert_eq!(row_text(&rows[4]), "Saved decision: partial (/work/vanora)");
+        assert_eq!(row_text(&rows[5]), "Current session: untrusted");
+        assert_eq!(row_text(&rows[6]), "Changes apply to future sessions.");
+        assert_eq!(row_text(&rows[8]), "  ✓ alpha");
+        assert_eq!(rows[8].spans[1].style.fg, theme::fg("accent").fg);
+        assert_eq!(row_text(&rows[9]), "  beta");
+        assert_eq!(rows[9].spans[1].style.fg, theme::fg("muted").fg);
+        assert_eq!(row_text(&rows[11]), "→ Trust project plugins");
+        assert_eq!(rows[11].spans[0].style.fg, theme::fg("accent").fg);
+        assert_eq!(row_text(&rows[12]), "  Don't trust project plugins");
+        assert_eq!(row_text(&rows[14]), "  ↑↓ select · Enter save · Esc cancel");
+    }
+
+    #[test]
+    fn trust_picker_marks_a_fully_trusted_project_and_its_saved_option() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.trust_picker = Some(trust_picker_state(
+                &[("alpha", "sha256:alpha")],
+                &[("alpha", "sha256:alpha")],
+            ));
+        });
+        let rows = trust_picker(&app, 120);
+
+        assert_eq!(row_text(&rows[4]), "Saved decision: trusted (/work/vanora)");
+        assert_eq!(row_text(&rows[5]), "Current session: trusted");
+        assert_eq!(row_text(&rows[8]), "  ✓ alpha");
+        assert_eq!(row_text(&rows[10]), "→ ✓ Trust project plugins");
+        assert_eq!(row_text(&rows[11]), "  Don't trust project plugins");
     }
 
     #[test]

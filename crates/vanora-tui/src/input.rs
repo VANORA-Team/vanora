@@ -16,6 +16,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
+        || app.trust_picker.is_some()
         || app.branch_picker.is_some()
         || app.tree_label_edit.is_some()
         || app.scoped_models_editor.is_some()
@@ -1993,6 +1994,9 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
     if app.settings_picker.is_some() {
         return Some(PickerMouseTarget::Settings);
     }
+    if app.trust_picker.is_some() {
+        return Some(PickerMouseTarget::Trust);
+    }
     if app.theme_picker.is_some() {
         return Some(PickerMouseTarget::Theme);
     }
@@ -2029,6 +2033,7 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .settings_picker
             .as_mut()
             .map(|picker| &mut picker.selected),
+        PickerMouseTarget::Trust => app.trust_picker.as_mut().map(|picker| &mut picker.selected),
         PickerMouseTarget::Model => app.model_picker.as_mut().map(|picker| &mut picker.selected),
         PickerMouseTarget::ScopedModels => app
             .scoped_models_editor
@@ -2066,6 +2071,10 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .settings_picker
             .as_ref()
             .map(|picker| picker.items.len()),
+        PickerMouseTarget::Trust => app
+            .trust_picker
+            .as_ref()
+            .map(|_| TRUST_PICKER_OPTIONS.len()),
         PickerMouseTarget::Model => {
             let picker = app.model_picker.as_ref()?;
             Some(
@@ -2525,6 +2534,45 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             _ => {}
         }
         app.durable_panel = Some(panel);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.trust_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(TRUST_PICKER_OPTIONS.len() - 1);
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = TRUST_PICKER_OPTIONS.len() - 1,
+            KeyCode::Enter => {
+                match picker.save(&theme::settings_path()) {
+                    Ok(status) => app.status = status,
+                    Err(error) => {
+                        app.status = format!(
+                            "Could not save project trust: {}",
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        );
+                        app.trust_picker = Some(picker);
+                    }
+                }
+                app.scroll_from_bottom = 0;
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Project trust unchanged".to_owned();
+                app.scroll_from_bottom = 0;
+                return Action::None;
+            }
+            _ => {
+                app.trust_picker = Some(picker);
+                return Action::None;
+            }
+        }
+        app.trust_picker = Some(picker);
         return Action::None;
     }
 

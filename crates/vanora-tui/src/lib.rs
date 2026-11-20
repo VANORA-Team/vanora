@@ -1534,6 +1534,122 @@ struct SettingsPicker {
     selected: usize,
 }
 
+/// One project plugin hash and whether the saved settings trust that exact hash.
+struct TrustPlugin {
+    name: String,
+    hash: String,
+    trusted: bool,
+}
+
+/// What the saved settings say about the whole project. Vanora trusts plugin
+/// hashes rather than directory paths, so a project can be partly trusted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrustSavedDecision {
+    Trusted,
+    Untrusted,
+    Partial,
+}
+
+/// The project trust picker `/trust` opens. It lists the project's plugin hashes
+/// and two options: trust every hash, or remove these plugins from the saved
+/// trust map. A saved decision only reaches later sessions; the current session
+/// line is the full-hash judgment taken when the picker opened.
+struct TrustPicker {
+    workspace: PathBuf,
+    plugins: Vec<TrustPlugin>,
+    /// Whether every project hash was trusted when the picker opened.
+    session_trusted: bool,
+    /// The selected option: `0` trusts every hash, `1` removes them from the
+    /// saved trust map.
+    selected: usize,
+}
+
+/// The two rows the trust picker saves.
+const TRUST_PICKER_OPTIONS: [&str; 2] = ["Trust project plugins", "Don't trust project plugins"];
+
+impl TrustPicker {
+    fn new(
+        workspace: PathBuf,
+        plugins: Vec<(String, String)>,
+        trusted: &BTreeMap<String, String>,
+    ) -> Self {
+        let plugins = plugins
+            .into_iter()
+            .map(|(name, hash)| {
+                let trusted = trusted.get(&name) == Some(&hash);
+                TrustPlugin {
+                    name,
+                    hash,
+                    trusted,
+                }
+            })
+            .collect::<Vec<_>>();
+        let session_trusted = plugins.iter().all(|plugin| plugin.trusted);
+        let saved_decision = saved_decision(&plugins);
+        let selected = usize::from(saved_decision == TrustSavedDecision::Untrusted);
+        Self {
+            workspace,
+            plugins,
+            session_trusted,
+            selected,
+        }
+    }
+
+    fn saved_decision(&self) -> TrustSavedDecision {
+        saved_decision(&self.plugins)
+    }
+
+    /// Whether option `index` matches the saved project decision, so the picker
+    /// marks it the way pi marks its saved path option.
+    fn option_is_saved(&self, index: usize) -> bool {
+        match self.saved_decision() {
+            TrustSavedDecision::Trusted => index == 0,
+            TrustSavedDecision::Untrusted => index == 1,
+            TrustSavedDecision::Partial => false,
+        }
+    }
+
+    /// Save the selected option and return the receipt for the status row.
+    fn save(&self, settings_path: &Path) -> Result<String> {
+        if self.selected == 0 {
+            let hashes = self
+                .plugins
+                .iter()
+                .map(|plugin| (plugin.name.clone(), plugin.hash.clone()))
+                .collect::<Vec<_>>();
+            preferences::merge_trusted_plugins(settings_path, &hashes)?;
+            Ok(format!(
+                "Trusted {} project plugin(s) for future sessions",
+                hashes.len()
+            ))
+        } else {
+            let names = self
+                .plugins
+                .iter()
+                .map(|plugin| plugin.name.clone())
+                .collect::<Vec<_>>();
+            preferences::remove_trusted_plugins(settings_path, &names)?;
+            Ok(format!(
+                "Untrusted {} project plugin(s) for future sessions",
+                names.len()
+            ))
+        }
+    }
+}
+
+/// The project decision saved in `trustedPlugins`: all hashes match, none
+/// match, or only some do.
+fn saved_decision(plugins: &[TrustPlugin]) -> TrustSavedDecision {
+    let trusted = plugins.iter().filter(|plugin| plugin.trusted).count();
+    if trusted == 0 {
+        TrustSavedDecision::Untrusted
+    } else if trusted == plugins.len() {
+        TrustSavedDecision::Trusted
+    } else {
+        TrustSavedDecision::Partial
+    }
+}
+
 /// The docked picker a mouse row belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PickerMouseTarget {
@@ -1543,6 +1659,7 @@ enum PickerMouseTarget {
     Tree,
     Fork,
     Settings,
+    Trust,
     Model,
     ScopedModels,
 }
@@ -4094,6 +4211,7 @@ struct App {
     login: Option<login::LoginUi>,
     session_picker: Option<SessionPicker>,
     settings_picker: Option<SettingsPicker>,
+    trust_picker: Option<TrustPicker>,
     scoped_models: Vec<ScopedModel>,
     scoped_model_options: Vec<ScopedModelOption>,
     scoped_models_editor: Option<ScopedModelsEditor>,
@@ -4882,6 +5000,7 @@ impl App {
             login: None,
             session_picker: None,
             settings_picker: None,
+            trust_picker: None,
             scoped_models: Vec::new(),
             scoped_model_options: Vec::new(),
             scoped_models_editor: None,
@@ -5066,6 +5185,7 @@ impl App {
             || self.thinking_picker.is_some()
             || self.session_picker.is_some()
             || self.settings_picker.is_some()
+            || self.trust_picker.is_some()
             || self.scoped_models_editor.is_some()
             || self.branch_picker.is_some()
     }
@@ -18135,6 +18255,7 @@ fn draw(
         && app.theme_picker.is_none()
         && app.session_picker.is_none()
         && app.settings_picker.is_none()
+        && app.trust_picker.is_none()
         && app.branch_picker.is_none()
         && app.scoped_models_editor.is_none()
         && app.durable_panel.is_none()
@@ -18160,6 +18281,7 @@ fn draw(
         && app.theme_picker.is_none()
         && app.session_picker.is_none()
         && app.settings_picker.is_none()
+        && app.trust_picker.is_none()
         && app.branch_picker.is_none()
         && app.scoped_models_editor.is_none()
         && app.durable_panel.is_none()
@@ -19496,6 +19618,7 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
+        || app.trust_picker.is_some()
         || app.branch_picker.is_some()
         || app.scoped_models_editor.is_some()
         || app.durable_panel.is_some()
@@ -23850,6 +23973,23 @@ mod tests {
         }));
     }
 
+    fn write_test_project_plugin(workspace: &Path, name: &str) {
+        let plugin = workspace.join(".vanora/plugins").join(name);
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.json"),
+            json!({
+                "apiVersion": 1,
+                "name": name,
+                "version": "0.1.0",
+                "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(plugin.join("index.js"), "module.exports = function () {};").unwrap();
+    }
+
     #[test]
     fn trust_command_reports_when_the_project_has_no_plugins() {
         let workspace = tempfile::tempdir().unwrap();
@@ -23860,26 +24000,40 @@ mod tests {
         assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
 
         assert_eq!(app.status, "No project plugins to trust");
+        assert!(app.trust_picker.is_none());
         assert!(!settings_path.exists());
     }
 
     #[test]
-    fn trust_command_saves_project_plugin_hashes() {
+    fn trust_command_opens_the_picker_without_saving() {
         let workspace = tempfile::tempdir().unwrap();
-        let plugin = workspace.path().join(".vanora/plugins/demo");
-        std::fs::create_dir_all(&plugin).unwrap();
-        std::fs::write(
-            plugin.join("plugin.json"),
-            json!({
-                "apiVersion": 1,
-                "name": "demo",
-                "version": "0.1.0",
-                "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(plugin.join("index.js"), "module.exports = function () {};").unwrap();
+        write_test_project_plugin(workspace.path(), "demo");
+        let settings_path = workspace.path().join("settings.json");
+        std::fs::write(&settings_path, r#"{"theme":"light"}"#).unwrap();
+        let mut app = test_app();
+        app.workspace_root = Some(workspace.path().to_path_buf());
+
+        assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
+
+        let picker = app.trust_picker.as_ref().expect("the picker opens");
+        assert_eq!(picker.plugins.len(), 1);
+        assert_eq!(picker.plugins[0].name, "demo");
+        assert!(!picker.plugins[0].trusted);
+        assert!(!picker.session_trusted);
+        assert_eq!(picker.saved_decision(), TrustSavedDecision::Untrusted);
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            value,
+            json!({ "theme": "light" }),
+            "/trust opens the picker without writing trustedPlugins"
+        );
+    }
+
+    #[test]
+    fn trust_command_trust_option_saves_every_project_hash() {
+        let workspace = tempfile::tempdir().unwrap();
+        write_test_project_plugin(workspace.path(), "demo");
         let settings_path = workspace.path().join("settings.json");
         std::fs::write(
             &settings_path,
@@ -23888,13 +24042,13 @@ mod tests {
         .unwrap();
         let mut app = test_app();
         app.workspace_root = Some(workspace.path().to_path_buf());
-
         assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
+        let mut picker = app.trust_picker.take().expect("the picker opens");
+        picker.selected = 0;
 
-        assert_eq!(
-            app.status,
-            "Trusted 1 project plugin(s) for future sessions"
-        );
+        let status = picker.save(&settings_path).unwrap();
+
+        assert_eq!(status, "Trusted 1 project plugin(s) for future sessions");
         let value: Value =
             serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(value["theme"], "light");
@@ -23905,6 +24059,82 @@ mod tests {
                 .unwrap()
                 .starts_with("sha256:")
         );
+    }
+
+    #[test]
+    fn trust_command_dont_trust_option_removes_the_project_plugins() {
+        let workspace = tempfile::tempdir().unwrap();
+        write_test_project_plugin(workspace.path(), "demo");
+        let settings_path = workspace.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"theme":"light","trustedPlugins":{"old":"sha256:old","demo":"sha256:stale"}}"#,
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.workspace_root = Some(workspace.path().to_path_buf());
+        assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
+        let mut picker = app.trust_picker.take().expect("the picker opens");
+        picker.selected = 1;
+
+        let status = picker.save(&settings_path).unwrap();
+
+        assert_eq!(status, "Untrusted 1 project plugin(s) for future sessions");
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["trustedPlugins"]["old"], "sha256:old");
+        assert!(
+            value["trustedPlugins"].get("demo").is_none(),
+            "Don't trust removes only the current project's plugin names"
+        );
+    }
+
+    #[test]
+    fn trust_picker_reports_a_partially_trusted_project() {
+        let workspace = tempfile::tempdir().unwrap();
+        write_test_project_plugin(workspace.path(), "alpha");
+        write_test_project_plugin(workspace.path(), "beta");
+        let hashes = vanora_core::plugins::project_plugin_hashes(workspace.path()).unwrap();
+        let trusted = [hashes[0].clone()].into_iter().collect::<BTreeMap<_, _>>();
+
+        let picker = TrustPicker::new(workspace.path().to_path_buf(), hashes, &trusted);
+
+        assert_eq!(picker.saved_decision(), TrustSavedDecision::Partial);
+        assert!(!picker.option_is_saved(0));
+        assert!(!picker.option_is_saved(1));
+        assert!(
+            !picker.session_trusted,
+            "only a fully trusted hash set marks the open session trusted"
+        );
+        assert!(picker.plugins[0].trusted);
+        assert!(!picker.plugins[1].trusted);
+    }
+
+    #[test]
+    fn trust_picker_escape_closes_without_writing() {
+        let workspace = tempfile::tempdir().unwrap();
+        write_test_project_plugin(workspace.path(), "demo");
+        let settings_path = workspace.path().join("settings.json");
+        std::fs::write(&settings_path, r#"{"theme":"light"}"#).unwrap();
+        let mut app = test_app();
+        app.workspace_root = Some(workspace.path().to_path_buf());
+        assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+
+        assert!(app.trust_picker.is_none());
+        assert_eq!(app.status, "Project trust unchanged");
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(value, json!({ "theme": "light" }));
     }
 
     #[test]

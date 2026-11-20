@@ -1923,18 +1923,19 @@ pub(crate) fn handle_tui_trust_command(app: &mut App, settings_path: &Path, prom
         Ok(plugins) if plugins.is_empty() => {
             app.status = "No project plugins to trust".to_owned();
         }
-        Ok(plugins) => {
-            app.status = match preferences::merge_trusted_plugins(settings_path, &plugins) {
-                Ok(()) => format!(
-                    "Trusted {} project plugin(s) for future sessions",
-                    plugins.len()
-                ),
-                Err(error) => format!(
-                    "Could not save project trust: {}",
+        Ok(plugins) => match preferences::trusted_plugin_hashes(settings_path) {
+            Ok(trusted) => {
+                app.trust_picker =
+                    Some(TrustPicker::new(workspace.to_path_buf(), plugins, &trusted));
+                app.scroll_from_bottom = 0;
+            }
+            Err(error) => {
+                app.status = format!(
+                    "Could not read project trust: {}",
                     sanitize_terminal_text(&format!("{error:#}"))
-                ),
-            };
-        }
+                );
+            }
+        },
         Err(error) => {
             app.status = format!(
                 "Could not hash project plugins: {}",

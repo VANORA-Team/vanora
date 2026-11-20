@@ -712,6 +712,18 @@ pub(crate) fn default_model(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The saved `trustedPlugins` map: plugin names to the hashes the user trusted.
+pub(crate) fn trusted_plugin_hashes(
+    path: &Path,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let settings = read_settings_value(path)?;
+    match settings.get(TRUSTED_PLUGINS) {
+        None => Ok(std::collections::BTreeMap::new()),
+        Some(trusted) => serde_json::from_value(trusted.clone())
+            .context("Vanora trustedPlugins setting must map plugin names to hashes"),
+    }
+}
+
 /// Merge project plugin trust hashes into the user settings file, preserving
 /// unrelated settings and plugins trusted previously.
 pub(crate) fn merge_trusted_plugins(path: &Path, plugins: &[(String, String)]) -> Result<()> {
@@ -731,6 +743,30 @@ pub(crate) fn merge_trusted_plugins(path: &Path, plugins: &[(String, String)]) -
         .get(TRUSTED_PLUGINS)
         .cloned()
         .context("Vanora trustedPlugins setting was not written")?;
+    persist_value(path, TRUSTED_PLUGINS, trusted)
+}
+
+/// Remove the named plugins from the saved `trustedPlugins` map, preserving
+/// unrelated settings and every other plugin's trust entry.
+pub(crate) fn remove_trusted_plugins(path: &Path, names: &[String]) -> Result<()> {
+    let mut settings = read_settings_value(path)?;
+    let Some(trusted) = settings.get_mut(TRUSTED_PLUGINS) else {
+        return Ok(());
+    };
+    let trusted = trusted
+        .as_object_mut()
+        .context("Vanora trustedPlugins setting must contain a JSON object")?;
+    let mut removed = false;
+    for name in names {
+        removed |= trusted.remove(name).is_some();
+    }
+    if !removed {
+        return Ok(());
+    }
+    let trusted = settings
+        .get(TRUSTED_PLUGINS)
+        .cloned()
+        .context("Vanora trustedPlugins setting was not updated")?;
     persist_value(path, TRUSTED_PLUGINS, trusted)
 }
 
@@ -1239,6 +1275,38 @@ mod tests {
         assert_eq!(value["trustedPlugins"]["project"], "sha256:new");
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn removing_trusted_plugins_preserves_other_settings_and_plugins() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"theme":"light","trustedPlugins":{"keep":"sha256:keep","drop":"sha256:drop"}}"#,
+        )
+        .unwrap();
+
+        remove_trusted_plugins(&path, &[String::from("drop")]).unwrap();
+
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["trustedPlugins"]["keep"], "sha256:keep");
+        assert!(value["trustedPlugins"].get("drop").is_none());
+    }
+
+    #[test]
+    fn trusted_plugin_hashes_reads_the_saved_map() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        assert!(trusted_plugin_hashes(&path).unwrap().is_empty());
+
+        fs::write(&path, r#"{"trustedPlugins":{"project":"sha256:hash"}}"#).unwrap();
+
+        assert_eq!(
+            trusted_plugin_hashes(&path).unwrap(),
+            [("project".to_owned(), "sha256:hash".to_owned())].into()
+        );
     }
 
     #[test]
