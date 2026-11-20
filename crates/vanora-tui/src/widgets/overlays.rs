@@ -77,6 +77,11 @@ fn muted_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
     text::line(vec![text::span(theme::fg("muted"), content)])
 }
 
+/// A row in the theme's dim foreground, the color pi paints a picker's description and hint.
+fn dim_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
+    text::line(vec![text::span(theme::fg("dim"), content)])
+}
+
 /// One step of a picker footer hint: the actions that run it and the word that names it.
 type PickerHint = (&'static [&'static str], &'static str);
 
@@ -87,18 +92,9 @@ fn hint_content(app: &App, hints: &[PickerHint]) -> String {
     let steps = hints
         .iter()
         .map(|(actions, label)| {
-            // A hint names the primary binding of each action; every alternate stays in
-            // `/hotkeys`, where the row has the width for it.
             let keys = actions
                 .iter()
-                .map(|action| {
-                    keymap
-                        .display_keys(action)
-                        .split(" / ")
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned()
-                })
+                .map(|action| primary_display_keys(&keymap, action))
                 .collect::<Vec<_>>()
                 .join("/");
             if keys.is_empty() {
@@ -119,6 +115,17 @@ fn hint_row(app: &App, width: u16, hints: &[PickerHint]) -> Line<'static> {
         &hint_content(app, hints),
         usize::from(width.max(1)),
     ))
+}
+
+/// The key a footer hint names for `action`: the primary binding, because every alternate stays
+/// in `/hotkeys`, where the row has the width for it.
+fn primary_display_keys(keymap: &keymap::Keymap, action: &str) -> String {
+    keymap
+        .display_keys(action)
+        .split(" / ")
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// The label column pi's select list uses before the description column.
@@ -623,13 +630,88 @@ fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
-/// The settings picker footer: walk the rows, change the selected value, leave.
-fn settings_picker_hints() -> Vec<PickerHint> {
-    vec![
-        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
-        (&[keymap::SELECT_CONFIRM], "change"),
-        (&[keymap::SELECT_CANCEL], "close"),
-    ]
+/// The widest label column the settings list leaves before the value column.
+///
+/// pi caps the column so a long label cannot push the value off a narrow row.
+const SETTINGS_LABEL_MAX_WIDTH: usize = 36;
+/// The space between the settings label column and the value column.
+const SETTINGS_VALUE_SEPARATOR: &str = "  ";
+
+/// The label column of a settings list: the widest label, capped at
+/// [`SETTINGS_LABEL_MAX_WIDTH`].
+fn settings_label_width<'a>(labels: impl Iterator<Item = &'a str>) -> usize {
+    labels
+        .map(display_width)
+        .max()
+        .unwrap_or_default()
+        .min(SETTINGS_LABEL_MAX_WIDTH)
+}
+
+/// One settings row: the select cursor, the label padded to `label_width`, and the value.
+///
+/// The settings list aligns every value after its widest label, so it does not use the select
+/// list's fixed description column. The finished row is clipped to `width`, so a row always
+/// paints one terminal row.
+fn settings_row_content(
+    label: &str,
+    value: &str,
+    label_width: usize,
+    selected: bool,
+    width: u16,
+) -> String {
+    let prefix = if selected { SELECT_CURSOR } else { "  " };
+    let label = text::clip_text(label, label_width);
+    let content = format!(
+        "{prefix}{label}{}{SETTINGS_VALUE_SEPARATOR}{value}",
+        " ".repeat(label_width.saturating_sub(display_width(&label)))
+    );
+    text::clip_text(&content, usize::from(width.max(1)))
+}
+
+/// One settings row, the selected row in the accent color and every other row in the muted one.
+fn settings_row(
+    label: &str,
+    value: &str,
+    label_width: usize,
+    selected: bool,
+    width: u16,
+) -> Line<'static> {
+    let content = settings_row_content(label, value, label_width, selected, width);
+    let style = if selected {
+        theme::fg("accent")
+    } else {
+        theme::fg("muted")
+    };
+    text::line(vec![text::span(style, content)])
+}
+
+/// The selected setting's description, wrapped to the `width - 4` pi wraps it to and carrying
+/// the two spaces it indents every row with.
+fn settings_description_lines(description: &str, width: u16) -> Vec<String> {
+    let wrap_width = usize::from(width.max(1)).saturating_sub(4).max(1);
+    let line = text::line(vec![text::plain(description.to_owned())]);
+    text::wrap_lines(&[line], wrap_width)
+        .into_iter()
+        .map(|line| {
+            let wrapped = line
+                .spans
+                .into_iter()
+                .map(|span| span.content.into_owned())
+                .collect::<String>();
+            format!("  {wrapped}")
+        })
+        .collect()
+}
+
+/// The settings footer: pi names `Space` beside the confirm key because the settings list changes
+/// a value on either of them.
+fn settings_hint_content(app: &App) -> String {
+    let keymap = app.keymap.current();
+    format!(
+        "  {}/Space to change · {} to cancel",
+        primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
+        primary_display_keys(&keymap, keymap::SELECT_CANCEL),
+    )
 }
 
 fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -641,6 +723,7 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let mut rows = vec![header_row("── Settings ──")];
+    let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
         .selected
@@ -653,25 +736,34 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        let description = settings_row_value(app, *row);
-        rows.push(select_row(
+        rows.push(settings_row(
             row.label(),
-            &description,
+            &settings_row_value(app, *row),
+            label_width,
             index == picker.selected,
             width,
         ));
     }
-    if let Some(row) = picker.items.get(picker.selected) {
-        rows.push(muted_row(format!("  {}", row.description())));
-    }
     if picker.items.len() > VISIBLE_PICKER_ITEMS {
-        rows.push(muted_row(format!(
+        rows.push(dim_row(format!(
             "  ({}/{})",
             picker.selected + 1,
             picker.items.len()
         )));
     }
-    rows.push(hint_row(app, width, &settings_picker_hints()));
+    if let Some(row) = picker.items.get(picker.selected) {
+        rows.push(blank_row());
+        rows.extend(
+            settings_description_lines(row.description(), width)
+                .into_iter()
+                .map(dim_row),
+        );
+    }
+    rows.push(blank_row());
+    rows.push(dim_row(text::clip_text(
+        &settings_hint_content(app),
+        usize::from(width.max(1)),
+    )));
     block(rows)
 }
 
@@ -1696,6 +1788,142 @@ mod tests {
     }
 
     #[test]
+    fn settings_rows_show_true_and_false_after_the_label_column() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.auto_compaction_enabled = true;
+            app.auto_retry_enabled = false;
+            app.settings_picker = Some(SettingsPicker {
+                items: vec![SettingsRow::AutoCompaction, SettingsRow::AutoRetry],
+                selected: 0,
+            });
+        });
+        let rows = settings_picker(&app, 80);
+        assert_eq!(
+            row_text(&rows[2]),
+            "→ Auto-compact  true",
+            "the selected row puts the cursor before the label and the value after it"
+        );
+        assert_eq!(
+            row_text(&rows[3]),
+            "  Auto-retry    false",
+            "an unselected row pads the label, not the value, to the column"
+        );
+        assert_eq!(
+            rows[2].spans[0].style,
+            theme::fg("accent"),
+            "the selected row paints the accent color"
+        );
+        assert_eq!(
+            rows[3].spans[0].style,
+            theme::fg("muted"),
+            "every other row paints the muted color"
+        );
+    }
+
+    #[test]
+    fn settings_label_column_is_the_widest_label_capped_at_36_columns() {
+        init_test_theme();
+        assert_eq!(
+            settings_label_width(["Auto-compact", "Auto-retry"].into_iter()),
+            12,
+            "the column is the widest label of the list"
+        );
+        let long = "x".repeat(40);
+        assert_eq!(
+            settings_label_width([long.as_str()].into_iter()),
+            36,
+            "a label wider than 36 columns does not push the value off the row"
+        );
+        assert_eq!(
+            settings_row_content("Auto-compact", "true", 12, true, 80),
+            "→ Auto-compact  true",
+            "a label at the column width is followed by the two-space separator"
+        );
+        assert_eq!(
+            settings_row_content("Auto-retry", "false", 12, false, 80),
+            "  Auto-retry    false",
+            "a shorter label is padded out to the column before the separator"
+        );
+        assert_eq!(
+            settings_row_content("Auto-compact", "true", 36, false, 20),
+            "  Auto-compact      ",
+            "a narrow row clips the value instead of wrapping it"
+        );
+    }
+
+    #[test]
+    fn settings_description_wraps_below_the_list_in_the_dim_color() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.settings_picker = Some(SettingsPicker {
+                items: vec![SettingsRow::FullscreenExitOutput],
+                selected: 0,
+            });
+        });
+        let width = 60;
+        let rows = settings_picker(&app, width);
+        let descriptions =
+            settings_description_lines(SettingsRow::FullscreenExitOutput.description(), width);
+        assert!(
+            descriptions.len() > 1,
+            "the description wraps at 56 columns"
+        );
+        assert_eq!(
+            text::line_width(&rows[3]),
+            0,
+            "the description starts one blank row below the list"
+        );
+        for (index, description) in descriptions.iter().enumerate() {
+            let row = &rows[4 + index];
+            assert_eq!(
+                row_text(row),
+                *description,
+                "a wrapped row is the `  ` prefix plus one wrapped line"
+            );
+            assert!(description.starts_with("  "), "{description:?}");
+            assert!(
+                text::line_width(row) <= usize::from(width) - 2,
+                "the wrapped row stays inside the width-4 column: {description:?}"
+            );
+            assert_eq!(
+                row.spans[0].style,
+                theme::fg("dim"),
+                "the description paints the dim color"
+            );
+        }
+        assert_eq!(
+            descriptions
+                .iter()
+                .map(|description| description.trim())
+                .collect::<Vec<_>>()
+                .join(" "),
+            SettingsRow::FullscreenExitOutput.description(),
+            "the wrapped rows spell out the whole description"
+        );
+    }
+
+    #[test]
+    fn settings_footer_names_the_confirm_and_cancel_keys() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.settings_picker = Some(SettingsPicker {
+                items: vec![SettingsRow::Theme, SettingsRow::AutoCompaction],
+                selected: 0,
+            });
+        });
+        let rows = settings_picker(&app, 80);
+        let footer = &rows[rows.len() - 2];
+        assert_eq!(row_text(footer), "  Enter/Space to change · Esc to cancel");
+        assert_eq!(footer.spans[0].style, theme::fg("dim"));
+        assert_eq!(
+            text::line_width(&rows[rows.len() - 1]),
+            0,
+            "the footer sits before the block's trailing blank row"
+        );
+    }
+
+    #[test]
     fn model_picker_marks_the_default_model() {
         init_test_theme();
         let app = app_with(|app| {
@@ -2208,7 +2436,7 @@ mod tests {
         assert_panel_hint(
             "settings",
             &rows,
-            &["Up/Down select", "Enter change", "Esc close"],
+            &["Enter/Space to change", "Esc to cancel"],
         );
         assert!(
             row_text(&rows[2]).starts_with("→ "),
@@ -2281,7 +2509,9 @@ mod tests {
             ("model", model_picker(&model, 20)),
             ("scoped models", scoped_models_editor(&scoped, 20)),
         ] {
-            let footer = &panel[panel.len() - 2];
+            let footer = panel
+                .get(panel.len() - 2)
+                .expect("a panel paints a footer row before its trailing blank row");
             assert!(
                 text::line_width(footer) <= 20,
                 "{label}: a narrow terminal clips the footer instead of wrapping it"
@@ -2328,6 +2558,22 @@ mod tests {
                 Some("selectedBg"),
                 &format!("{content}{}", " ".repeat(padding)),
             )
+        } else {
+            theme::foreground("muted", &content)
+        }
+    }
+
+    /// The ANSI form of one settings row, built from the content the line builder paints.
+    fn legacy_settings_row(
+        label: &str,
+        value: &str,
+        label_width: usize,
+        selected: bool,
+        width: u16,
+    ) -> String {
+        let content = settings_row_content(label, value, label_width, selected, width);
+        if selected {
+            theme::foreground("accent", &content)
         } else {
             theme::foreground("muted", &content)
         }
@@ -2720,6 +2966,7 @@ mod tests {
             && app.thinking_picker.is_none()
         {
             overlay.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
+            let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
             const VISIBLE_PICKER_ITEMS: usize = 10;
             let start = picker
                 .selected
@@ -2732,30 +2979,36 @@ mod tests {
                 .skip(start)
                 .take(VISIBLE_PICKER_ITEMS)
             {
-                let description = settings_row_value(app, *row);
-                overlay.push_str(&legacy_select_row(
-                    SELECT_CURSOR,
+                overlay.push_str(&legacy_settings_row(
                     row.label(),
-                    &description,
+                    &settings_row_value(app, *row),
+                    label_width,
                     index == picker.selected,
                     width,
                 ));
                 overlay.push('\n');
             }
-            if let Some(row) = picker.items.get(picker.selected) {
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    &format!("  {}\n", row.description()),
-                ));
-            }
             if picker.items.len() > VISIBLE_PICKER_ITEMS {
                 overlay.push_str(&theme::foreground(
-                    "muted",
+                    "dim",
                     &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
                 ));
                 overlay.push('\n');
             }
-            overlay.push_str(&legacy_hint_row(app, width, &settings_picker_hints()));
+            if let Some(row) = picker.items.get(picker.selected) {
+                overlay.push('\n');
+                for line in settings_description_lines(row.description(), width) {
+                    overlay.push_str(&theme::foreground("dim", &format!("{line}\n")));
+                }
+            }
+            overlay.push('\n');
+            overlay.push_str(&theme::foreground(
+                "dim",
+                &format!(
+                    "{}\n",
+                    text::clip_text(&settings_hint_content(app), usize::from(width.max(1)))
+                ),
+            ));
         }
         if let Some(picker) = &app.model_picker {
             overlay.push_str(&theme::foreground("accent", "\n── Select model ──\n"));

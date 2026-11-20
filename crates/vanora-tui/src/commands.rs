@@ -2083,8 +2083,9 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
     ]
 }
 
-pub(crate) fn on_off(value: bool) -> &'static str {
-    if value { "on" } else { "off" }
+/// How a boolean setting prints, the spelling the settings files and pi both use.
+pub(crate) fn bool_value(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
 }
 
 pub(crate) fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
@@ -2124,20 +2125,8 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
             .unwrap_or_else(|| app.model_label.clone()),
         SettingsRow::ThinkingLevel => thinking_selection_label(app.thinking_selection).to_owned(),
         SettingsRow::Theme => theme::active_setting(),
-        SettingsRow::AutoCompaction => {
-            if app.auto_compaction_enabled {
-                "on".to_owned()
-            } else {
-                "off".to_owned()
-            }
-        }
-        SettingsRow::AutoRetry => {
-            if app.auto_retry_enabled {
-                "on".to_owned()
-            } else {
-                "off".to_owned()
-            }
-        }
+        SettingsRow::AutoCompaction => bool_value(app.auto_compaction_enabled).to_owned(),
+        SettingsRow::AutoRetry => bool_value(app.auto_retry_enabled).to_owned(),
         SettingsRow::TaskCompletionNotifications => {
             app.task_completion_notification_mode.as_str().to_owned()
         }
@@ -2146,19 +2135,19 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::EditorPadding => app.editor_padding_x.to_string(),
         SettingsRow::OutputPadding => app.output_pad.to_string(),
         SettingsRow::AutocompleteMaxVisible => app.autocomplete_max_visible.to_string(),
-        SettingsRow::HideThinking => on_off(!app.show_thinking_blocks).to_owned(),
-        SettingsRow::QuietStartup => on_off(app.quiet_startup).to_owned(),
+        SettingsRow::HideThinking => bool_value(!app.show_thinking_blocks).to_owned(),
+        SettingsRow::QuietStartup => bool_value(app.quiet_startup).to_owned(),
         SettingsRow::DoubleEscape => app.double_escape_action.as_str().to_owned(),
         SettingsRow::TreeFilter => app.tree_filter_mode.label().to_owned(),
-        SettingsRow::SkillCommands => on_off(app.enable_skill_commands).to_owned(),
-        SettingsRow::ShowImages => on_off(app.show_images).to_owned(),
+        SettingsRow::SkillCommands => bool_value(app.enable_skill_commands).to_owned(),
+        SettingsRow::ShowImages => bool_value(app.show_images).to_owned(),
         SettingsRow::ImageWidth => app.image_width_cells.to_string(),
-        SettingsRow::AutoResizeImages => on_off(app.auto_resize_images).to_owned(),
-        SettingsRow::BlockImages => on_off(app.block_images).to_owned(),
-        SettingsRow::HardwareCursor => on_off(app.show_hardware_cursor).to_owned(),
-        SettingsRow::TerminalProgress => on_off(app.show_terminal_progress).to_owned(),
+        SettingsRow::AutoResizeImages => bool_value(app.auto_resize_images).to_owned(),
+        SettingsRow::BlockImages => bool_value(app.block_images).to_owned(),
+        SettingsRow::HardwareCursor => bool_value(app.show_hardware_cursor).to_owned(),
+        SettingsRow::TerminalProgress => bool_value(app.show_terminal_progress).to_owned(),
         SettingsRow::Scrollbar => app.scrollbar_mode.as_str().to_owned(),
-        SettingsRow::CopyOnSelect => on_off(app.copy_on_select).to_owned(),
+        SettingsRow::CopyOnSelect => bool_value(app.copy_on_select).to_owned(),
         SettingsRow::WheelScroll => match app.wheel_scroll_lines {
             Some(lines) => lines.to_string(),
             None => "auto".to_owned(),

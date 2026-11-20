@@ -1513,7 +1513,7 @@ impl SettingsRow {
             Self::TuiMode => "TUI mode",
             Self::FullscreenExitOutput => "Fullscreen exit output",
             Self::DefaultProjectTrust => "Default project trust",
-            Self::AutoCompaction => "Auto-compaction",
+            Self::AutoCompaction => "Auto-compact",
             Self::AutoRetry => "Auto-retry",
             Self::TaskCompletionNotifications => "Task completion notifications",
             Self::SteeringMode => "Steering mode",
@@ -1521,16 +1521,16 @@ impl SettingsRow {
             Self::EditorPadding => "Editor padding",
             Self::OutputPadding => "Output padding",
             Self::AutocompleteMaxVisible => "Autocomplete max items",
-            Self::HideThinking => "Hide thinking blocks",
+            Self::HideThinking => "Hide thinking",
             Self::QuietStartup => "Quiet startup",
-            Self::DoubleEscape => "Double-Escape action",
-            Self::TreeFilter => "Tree filter",
+            Self::DoubleEscape => "Double-escape action",
+            Self::TreeFilter => "Tree filter mode",
             Self::SkillCommands => "Skill commands",
             Self::ShowImages => "Show images",
             Self::ImageWidth => "Image width",
             Self::AutoResizeImages => "Auto-resize images",
             Self::BlockImages => "Block images",
-            Self::HardwareCursor => "Hardware cursor",
+            Self::HardwareCursor => "Show hardware cursor",
             Self::TerminalProgress => "Terminal progress",
             Self::Scrollbar => "Fullscreen scrollbar",
             Self::CopyOnSelect => "Copy on select",
@@ -6408,7 +6408,7 @@ impl App {
             UiEvent::ImageAutoResizeFinished { enabled, error } => {
                 if let Some(enabled) = enabled {
                     self.auto_resize_images = enabled;
-                    self.status = format!("Auto-resize images: {}", on_off(enabled));
+                    self.status = format!("Auto-resize images: {}", bool_value(enabled));
                 } else {
                     self.status = format!(
                         "Auto-resize images: {}",
@@ -10379,11 +10379,11 @@ pub async fn run() -> Result<()> {
                                     app.toggled_thinking_runs.clear();
                                     app.status = match preferences::set_hide_thinking_block(value) {
                                         Ok(()) => {
-                                            format!("Hide thinking blocks: {}", on_off(value))
+                                            format!("Hide thinking: {}", bool_value(value))
                                         }
                                         Err(error) => format!(
-                                            "Hide thinking blocks: {} · could not save: {}",
-                                            on_off(value),
+                                            "Hide thinking: {} · could not save: {}",
+                                            bool_value(value),
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         ),
                                     };
@@ -10395,11 +10395,11 @@ pub async fn run() -> Result<()> {
                                     tabs[active_tab].app.status =
                                         match preferences::set_quiet_startup(value) {
                                             Ok(()) => {
-                                                format!("Quiet startup: {}", on_off(value))
+                                                format!("Quiet startup: {}", bool_value(value))
                                             }
                                             Err(error) => format!(
                                                 "Quiet startup: {} · could not save: {}",
-                                                on_off(value),
+                                                bool_value(value),
                                                 sanitize_terminal_text(&format!("{error:#}"))
                                             ),
                                         };
@@ -10411,10 +10411,10 @@ pub async fn run() -> Result<()> {
                                     tabs[active_tab].app.status =
                                         match preferences::set_double_escape_action(value) {
                                             Ok(()) => {
-                                                format!("Double-Escape action: {}", value.as_str())
+                                                format!("Double-escape action: {}", value.as_str())
                                             }
                                             Err(error) => format!(
-                                                "Double-Escape action: {} · could not save: {}",
+                                                "Double-escape action: {} · could not save: {}",
                                                 value.as_str(),
                                                 sanitize_terminal_text(&format!("{error:#}"))
                                             ),
@@ -10454,11 +10454,11 @@ pub async fn run() -> Result<()> {
                                     app.status = match preferences::set_enable_skill_commands(value)
                                     {
                                         Ok(()) => {
-                                            format!("Skill commands: {}", on_off(value))
+                                            format!("Skill commands: {}", bool_value(value))
                                         }
                                         Err(error) => format!(
                                             "Skill commands: {} · could not save: {}",
-                                            on_off(value),
+                                            bool_value(value),
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         ),
                                     };
@@ -10470,10 +10470,10 @@ pub async fn run() -> Result<()> {
                                     app.show_images = value;
                                     app.sync_image_preview_settings();
                                     app.status = match preferences::set_show_images(value) {
-                                        Ok(()) => format!("Show images: {}", on_off(value)),
+                                        Ok(()) => format!("Show images: {}", bool_value(value)),
                                         Err(error) => format!(
                                             "Show images: {} · could not save: {}",
-                                            on_off(value),
+                                            bool_value(value),
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         ),
                                     };
@@ -10501,15 +10501,15 @@ pub async fn run() -> Result<()> {
                                     let sent = send_image_auto_resize_request(&setting_tx, value);
                                     app.status = match (saved, sent) {
                                         (Ok(()), true) => {
-                                            format!("Auto-resize images: {}", on_off(value))
+                                            format!("Auto-resize images: {}", bool_value(value))
                                         }
                                         (Ok(()), false) => format!(
                                             "Auto-resize images: {} · session unavailable",
-                                            on_off(value)
+                                            bool_value(value)
                                         ),
                                         (Err(error), _) => format!(
                                             "Auto-resize images: {} · could not save: {}",
-                                            on_off(value),
+                                            bool_value(value),
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         ),
                                     };
@@ -10521,10 +10521,10 @@ pub async fn run() -> Result<()> {
                                     app.block_images = value;
                                     app.sync_image_preview_settings();
                                     app.status = match preferences::set_block_images(value) {
-                                        Ok(()) => format!("Block images: {}", on_off(value)),
+                                        Ok(()) => format!("Block images: {}", bool_value(value)),
                                         Err(error) => format!(
                                             "Block images: {} · could not save: {}",
-                                            on_off(value),
+                                            bool_value(value),
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         ),
                                     };
@@ -10537,11 +10537,11 @@ pub async fn run() -> Result<()> {
                                     app.status = match preferences::set_show_hardware_cursor(value)
                                     {
                                         Ok(()) => {
-                                            format!("Hardware cursor: {}", on_off(value))
+                                            format!("Show hardware cursor: {}", bool_value(value))
                                         }
                                         Err(error) => format!(
-                                            "Hardware cursor: {} · could not save: {}",
-                                            on_off(value),
+                                            "Show hardware cursor: {} · could not save: {}",
+                                            bool_value(value),
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         ),
                                     };
@@ -10554,11 +10554,11 @@ pub async fn run() -> Result<()> {
                                     app.status =
                                         match preferences::set_show_terminal_progress(value) {
                                             Ok(()) => {
-                                                format!("Terminal progress: {}", on_off(value))
+                                                format!("Terminal progress: {}", bool_value(value))
                                             }
                                             Err(error) => format!(
                                                 "Terminal progress: {} · could not save: {}",
-                                                on_off(value),
+                                                bool_value(value),
                                                 sanitize_terminal_text(&format!("{error:#}"))
                                             ),
                                         };
@@ -10588,11 +10588,11 @@ pub async fn run() -> Result<()> {
                                     app.status =
                                         match preferences::set_fullscreen_copy_on_select(value) {
                                             Ok(()) => {
-                                                format!("Copy on select: {}", on_off(value))
+                                                format!("Copy on select: {}", bool_value(value))
                                             }
                                             Err(error) => format!(
                                                 "Copy on select: {} · could not save: {}",
-                                                on_off(value),
+                                                bool_value(value),
                                                 sanitize_terminal_text(&format!("{error:#}"))
                                             ),
                                         };
@@ -23265,13 +23265,22 @@ mod tests {
             error: None,
         });
         assert!(!app.auto_resize_images);
-        assert_eq!(app.status, "Auto-resize images: off");
+        assert_eq!(app.status, "Auto-resize images: false");
 
         app.handle_worker_event(UiEvent::ImageAutoResizeFinished {
             enabled: None,
             error: Some("session unavailable".to_owned()),
         });
         assert!(app.status.contains("session unavailable"), "{}", app.status);
+    }
+
+    #[test]
+    fn settings_rows_use_pis_labels() {
+        assert_eq!(SettingsRow::AutoCompaction.label(), "Auto-compact");
+        assert_eq!(SettingsRow::HideThinking.label(), "Hide thinking");
+        assert_eq!(SettingsRow::DoubleEscape.label(), "Double-escape action");
+        assert_eq!(SettingsRow::TreeFilter.label(), "Tree filter mode");
+        assert_eq!(SettingsRow::HardwareCursor.label(), "Show hardware cursor");
     }
 
     #[test]
@@ -23314,9 +23323,12 @@ mod tests {
             ]
         );
         assert_eq!(available_settings_rows(&app).len(), 30);
-        assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::AutoCompaction),
+            "true"
+        );
         app.auto_retry_enabled = false;
-        assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "false");
         assert_eq!(
             settings_row_value(&app, SettingsRow::TaskCompletionNotifications),
             "background"
@@ -23334,25 +23346,28 @@ mod tests {
             settings_row_value(&app, SettingsRow::AutocompleteMaxVisible),
             "5"
         );
-        assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "off");
-        assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "false");
+        assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "false");
         assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "tree");
         assert_eq!(settings_row_value(&app, SettingsRow::TreeFilter), "default");
-        assert_eq!(settings_row_value(&app, SettingsRow::SkillCommands), "on");
-        assert_eq!(settings_row_value(&app, SettingsRow::ShowImages), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::SkillCommands), "true");
+        assert_eq!(settings_row_value(&app, SettingsRow::ShowImages), "true");
         assert_eq!(settings_row_value(&app, SettingsRow::ImageWidth), "60");
         assert_eq!(
             settings_row_value(&app, SettingsRow::AutoResizeImages),
-            "on"
+            "true"
         );
-        assert_eq!(settings_row_value(&app, SettingsRow::BlockImages), "off");
-        assert_eq!(settings_row_value(&app, SettingsRow::HardwareCursor), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::BlockImages), "false");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::HardwareCursor),
+            "false"
+        );
         assert_eq!(
             settings_row_value(&app, SettingsRow::TerminalProgress),
-            "off"
+            "false"
         );
         assert_eq!(settings_row_value(&app, SettingsRow::Scrollbar), "auto");
-        assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "true");
         assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "auto");
         assert_eq!(settings_row_value(&app, SettingsRow::TuiMode), "fullscreen");
         assert_eq!(
@@ -23379,28 +23394,34 @@ mod tests {
         app.scrollbar_mode = preferences::ScrollbarMode::Always;
         app.copy_on_select = false;
         app.wheel_scroll_lines = Some(5);
-        assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "on");
-        assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "true");
+        assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "true");
         assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "fork");
         assert_eq!(
             settings_row_value(&app, SettingsRow::TreeFilter),
             "no-tools"
         );
-        assert_eq!(settings_row_value(&app, SettingsRow::SkillCommands), "off");
-        assert_eq!(settings_row_value(&app, SettingsRow::ShowImages), "off");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::SkillCommands),
+            "false"
+        );
+        assert_eq!(settings_row_value(&app, SettingsRow::ShowImages), "false");
         assert_eq!(settings_row_value(&app, SettingsRow::ImageWidth), "80");
         assert_eq!(
             settings_row_value(&app, SettingsRow::AutoResizeImages),
-            "off"
+            "false"
         );
-        assert_eq!(settings_row_value(&app, SettingsRow::BlockImages), "on");
-        assert_eq!(settings_row_value(&app, SettingsRow::HardwareCursor), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::BlockImages), "true");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::HardwareCursor),
+            "true"
+        );
         assert_eq!(
             settings_row_value(&app, SettingsRow::TerminalProgress),
-            "on"
+            "true"
         );
         assert_eq!(settings_row_value(&app, SettingsRow::Scrollbar), "always");
-        assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "false");
         assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "5");
         assert_eq!(next_queue_mode(QueueMode::All), QueueMode::OneAtATime);
         assert_eq!(next_queue_mode(QueueMode::OneAtATime), QueueMode::All);
