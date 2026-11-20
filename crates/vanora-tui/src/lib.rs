@@ -6033,18 +6033,16 @@ impl App {
                 previous.diagnostic != dropped.diagnostic || dropped.count > previous.count
             })
         });
-        if is_new_loss && self.show_cache_miss_notices {
-            if let Some(dropped) = dropped.as_ref() {
-                self.finish_assistant_markdown();
-                self.transcript.push_str("\n");
-                self.transcript.push_theme_style(
-                    "warning",
-                    None,
-                    &dropped_reasoning_notice(dropped),
-                );
-                self.transcript.push_str("\n");
-                self.follow_output();
-            }
+        if is_new_loss
+            && self.show_cache_miss_notices
+            && let Some(dropped) = dropped.as_ref()
+        {
+            self.finish_assistant_markdown();
+            self.transcript.push_str("\n");
+            self.transcript
+                .push_theme_style("warning", None, &dropped_reasoning_notice(dropped));
+            self.transcript.push_str("\n");
+            self.follow_output();
         }
         self.last_dropped_reasoning = dropped;
     }
@@ -9011,6 +9009,21 @@ fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
         }
         rows
     })
+}
+
+/// pi's shutdown line: the exact local command that resumes the active session.
+fn exit_resume_hint(session_id: Option<&str>) -> Option<String> {
+    session_id.map(|session_id| format!("To resume this session: vanora --resume {session_id}"))
+}
+
+fn print_resume_hint(session_id: Option<&str>) {
+    let Some(hint) = exit_resume_hint(session_id) else {
+        return;
+    };
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(hint.as_bytes());
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
 }
 
 /// Print the configured fullscreen exit output. The caller must already have
@@ -12108,11 +12121,20 @@ pub async fn run() -> Result<()> {
     drop(session);
     // The alternate screen is gone now, so the transcript or resume hint lands in
     // the terminal's main screen and scrollback.
-    if tui_mode == preferences::TuiMode::Fullscreen
-        && let Some(tab) = tabs.get(active_tab)
-    {
+    if let Some(tab) = tabs.get(active_tab) {
         let session_id = tab.session_id.map(|id| id.to_string());
-        print_fullscreen_exit_output(&tab.app, session_id.as_deref(), exit_width);
+        if tui_mode == preferences::TuiMode::Fullscreen {
+            print_fullscreen_exit_output(&tab.app, session_id.as_deref(), exit_width);
+            // The transcript option prints history; pi's resume line follows it. The
+            // resume-hint option already printed that line.
+            if preferences::current().fullscreen_exit_output
+                != preferences::FullscreenExitOutput::ResumeHint
+            {
+                print_resume_hint(session_id.as_deref());
+            }
+        } else {
+            print_resume_hint(session_id.as_deref());
+        }
     }
     for tab in tabs {
         shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
@@ -25928,6 +25950,11 @@ mod tests {
             fullscreen_exit_output_text(ResumeHint, None, None),
             "To resume a session: vanora --resume <session-id>"
         );
+        assert_eq!(
+            exit_resume_hint(Some("session-1")).as_deref(),
+            Some("To resume this session: vanora --resume session-1")
+        );
+        assert_eq!(exit_resume_hint(None), None);
     }
 
     #[test]
