@@ -430,20 +430,42 @@ impl SessionMode {
         }
     }
 
+    /// Loads a stored session and its transcript. Both parse the whole session file, so callers
+    /// hand this to the blocking pool instead of running it on the event loop.
+    fn load_resumed_session(&self, session_id: SessionId) -> Result<(AgentSession, Transcript)> {
+        match self {
+            Self::Local(local) => Ok((
+                AgentSession::resume(
+                    local.settings.run_config(),
+                    local.settings.store.clone(),
+                    session_id,
+                )?,
+                transcript_from_session(&local.settings.store, session_id)?,
+            )),
+            Self::Remote(_) => bail!("resume is not available for remote tabs"),
+        }
+    }
+
     async fn create_resumed_tab(
         &self,
         id: usize,
         session_id: SessionId,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
+        let (session, transcript) = self.load_resumed_session(session_id)?;
+        self.create_tab_from_resumed(id, session, transcript, event_tx)
+    }
+
+    /// Builds the tab around a session that was already loaded off the event loop.
+    fn create_tab_from_resumed(
+        &self,
+        id: usize,
+        session: AgentSession,
+        transcript: Transcript,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<Tab> {
         match self {
             Self::Local(local) => {
-                let session = AgentSession::resume(
-                    local.settings.run_config(),
-                    local.settings.store.clone(),
-                    session_id,
-                )?;
-                let transcript = transcript_from_session(&local.settings.store, session_id)?;
                 let mut tab = Tab::new(NewTabParams {
                     id,
                     session,
@@ -507,6 +529,10 @@ impl SessionMode {
 
 type ModelCatalogRefreshResult = std::result::Result<Vec<PromptAutocompleteItem>, String>;
 
+/// A stored session loaded off the event loop, or why it could not be. Boxed in [`UiEvent`] because
+/// the session and its transcript are far larger than the other payloads.
+type ResumedSessionResult = std::result::Result<(AgentSession, Transcript), String>;
+
 enum UiEvent {
     PromptAutocompleteResults {
         request_id: u64,
@@ -517,6 +543,10 @@ enum UiEvent {
     PromptCommandsLoaded {
         items: Vec<PromptAutocompleteItem>,
         reload: bool,
+    },
+    /// A stored session loaded off the event loop, ready to become a tab.
+    TabResumed {
+        result: Box<ResumedSessionResult>,
     },
     /// The `/resume` picker rows listed off the event loop.
     SessionsLoaded {
@@ -5365,6 +5395,53 @@ fn dispatch_worker_event_with_notification(
     );
 }
 
+/// The requester's status while its stored session loads off the event loop.
+const RESUME_LOADING_STATUS: &str = "Resuming session…";
+
+/// Builds the tab a [`UiEvent::TabResumed`] loaded, or the message for the tab that asked.
+fn resumed_tab(
+    mode: &SessionMode,
+    id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    loaded: ResumedSessionResult,
+) -> std::result::Result<Tab, String> {
+    loaded.and_then(|(session, transcript)| {
+        mode.create_tab_from_resumed(id, session, transcript, event_tx.clone())
+            .map_err(|error| format!("{error:#}"))
+    })
+}
+
+/// Makes the one tab a resume built the active tab, or reports the failure on the tab that asked
+/// for the resume and leaves the tab list alone.
+fn place_resumed_tab(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    next_tab_id: &mut usize,
+    requester: usize,
+    placed: std::result::Result<Tab, String>,
+) {
+    match placed {
+        Ok(tab) => {
+            if let Some(requesting_tab) = tabs
+                .iter_mut()
+                .find(|tab| tab.id == requester)
+                .filter(|tab| tab.app.status == RESUME_LOADING_STATUS)
+            {
+                requesting_tab.app.status.clear();
+            }
+            tabs.push(tab);
+            *active_tab = tabs.len() - 1;
+            *next_tab_id += 1;
+        }
+        // Events name the tab by id, which is not its position once another tab has closed.
+        Err(error) => {
+            if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                requesting_tab.app.status = format!("Could not resume session: {error}");
+            }
+        }
+    }
+}
+
 fn reset_double_key_timers(app: &mut App) {
     app.last_ctrl_c = None;
     app.last_escape = None;
@@ -6785,6 +6862,8 @@ impl App {
 
     fn handle_worker_event(&mut self, event: UiEvent) {
         match event {
+            // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
+            UiEvent::TabResumed { .. } => {}
             UiEvent::PromptAutocompleteResults {
                 request_id,
                 key,
@@ -10362,6 +10441,18 @@ pub async fn run() -> Result<()> {
             changed = true;
         }
         while let Ok((tab_id, event)) = event_rx.try_recv() {
+            if let UiEvent::TabResumed { result } = event {
+                let placed = resumed_tab(&mode, next_tab_id, &event_tx, *result);
+                place_resumed_tab(
+                    &mut tabs,
+                    &mut active_tab,
+                    &mut next_tab_id,
+                    tab_id,
+                    placed,
+                );
+                changed = true;
+                continue;
+            }
             dispatch_worker_event_with_notification(
                 &mut tabs,
                 tab_id,
@@ -10881,20 +10972,28 @@ pub async fn run() -> Result<()> {
                             if let Some(session_id) =
                                 tabs[active_tab].app.pending_resume_session.take()
                             {
-                                match mode
-                                    .create_resumed_tab(next_tab_id, session_id, event_tx.clone())
+                                // The session file is parsed in full; keep it off the loop so the
+                                // spinner keeps painting while a large session loads.
+                                tabs[active_tab].app.status = RESUME_LOADING_STATUS.to_owned();
+                                let mode = mode.clone();
+                                let event_tx = event_tx.clone();
+                                let requester = active_tab;
+                                tokio::spawn(async move {
+                                    let loaded = tokio::task::spawn_blocking(move || {
+                                        mode.load_resumed_session(session_id)
+                                    })
                                     .await
-                                {
-                                    Ok(tab) => {
-                                        tabs.push(tab);
-                                        active_tab = tabs.len() - 1;
-                                        next_tab_id += 1;
-                                    }
-                                    Err(error) => {
-                                        tabs[active_tab].app.status =
-                                            format!("Could not resume session: {error:#}");
-                                    }
-                                }
+                                    .map_err(|error| format!("resume task failed: {error}"))
+                                    .and_then(|result| {
+                                        result.map_err(|error| format!("{error:#}"))
+                                    });
+                                    let _ = event_tx.send((
+                                        requester,
+                                        UiEvent::TabResumed {
+                                            result: Box::new(loaded),
+                                        },
+                                    ));
+                                });
                             }
                         }
                         Action::SubmitBash {
@@ -12412,12 +12511,23 @@ pub async fn run() -> Result<()> {
             }
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
-                    dispatch_worker_event_with_notification(
-                        &mut tabs,
-                        tab_id,
-                        event,
-                        !terminal_io.is_terminal_focused(),
-                    );
+                    if let UiEvent::TabResumed { result } = event {
+                        let placed = resumed_tab(&mode, next_tab_id, &event_tx, *result);
+                        place_resumed_tab(
+                            &mut tabs,
+                            &mut active_tab,
+                            &mut next_tab_id,
+                            tab_id,
+                            placed,
+                        );
+                    } else {
+                        dispatch_worker_event_with_notification(
+                            &mut tabs,
+                            tab_id,
+                            event,
+                            !terminal_io.is_terminal_focused(),
+                        );
+                    }
                     dirty = true;
                 }
             }
@@ -28220,6 +28330,85 @@ mod tests {
         assert_eq!(picker.current_dir, Some(directory.path().to_path_buf()));
         assert_eq!(picker.current_session, Some(created[0]));
         assert_eq!(app.status, "Resume session");
+    }
+
+    /// A tab the resume tests move between tabs; nothing sends on its channels.
+    fn test_tab(id: usize) -> Tab {
+        let (prompt_tx, _) = mpsc::unbounded_channel();
+        let (queue_tx, _) = mpsc::unbounded_channel();
+        let (dequeue_tx, _) = mpsc::unbounded_channel();
+        let (setting_tx, _) = mpsc::unbounded_channel();
+        let (cancel_tx, _) = tokio::sync::watch::channel(CancelCommand::Idle);
+        Tab {
+            id,
+            title: format!("Tab {id}"),
+            app: test_app(),
+            autocomplete_root: None,
+            git_branch: None,
+            session_reader: None,
+            session_store: None,
+            session_id: None,
+            bash_control: BashControlHandle::default(),
+            queue_control: None,
+            remote_session_id: None,
+            prompt_tx,
+            queue_tx,
+            dequeue_tx,
+            setting_tx,
+            remote_interaction_tx: None,
+            cancel_tx,
+            worker: None,
+            interaction_worker: None,
+        }
+    }
+
+    #[test]
+    fn a_loaded_resume_becomes_one_active_tab_with_the_next_id() {
+        let mut tabs = vec![test_tab(3), test_tab(7)];
+        tabs[1].app.status = RESUME_LOADING_STATUS.to_owned();
+        let mut active_tab = 0;
+        let mut next_tab_id = 8;
+
+        place_resumed_tab(
+            &mut tabs,
+            &mut active_tab,
+            &mut next_tab_id,
+            7,
+            Ok(test_tab(8)),
+        );
+
+        assert_eq!(tabs.len(), 3, "the resume adds exactly one tab");
+        assert_eq!(tabs[2].id, 8, "the new tab takes the next tab id");
+        assert_eq!(active_tab, 2, "the frame follows the resumed tab");
+        assert_eq!(next_tab_id, 9);
+        assert_eq!(
+            tabs[1].app.status, "",
+            "the requester's loading status ends with the load"
+        );
+    }
+
+    #[test]
+    fn a_failed_resume_reports_on_the_requesting_tab_and_pushes_nothing() {
+        let mut tabs = vec![test_tab(3), test_tab(7)];
+        let mut active_tab = 0;
+        let mut next_tab_id = 8;
+
+        place_resumed_tab(
+            &mut tabs,
+            &mut active_tab,
+            &mut next_tab_id,
+            7,
+            Err("session file is unreadable".to_owned()),
+        );
+
+        assert_eq!(tabs.len(), 2, "a failed load leaves the tab list alone");
+        assert_eq!(tabs[0].app.status, "", "another tab keeps its status");
+        assert_eq!(
+            tabs[1].app.status, "Could not resume session: session file is unreadable",
+            "the event names the tab by id, not by its position"
+        );
+        assert_eq!(active_tab, 0, "the frame stays on the tab that asked");
+        assert_eq!(next_tab_id, 8, "a failed load does not use a tab id");
     }
 
     #[test]
