@@ -24884,6 +24884,38 @@ mod tests {
     }
 
     #[test]
+    fn settings_theme_submenu_receives_keys_until_it_closes() {
+        init_test_theme();
+        let mut app = test_app();
+        open_settings_picker(&mut app);
+        app.settings_picker.as_mut().expect("settings open").selected = 2;
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.theme_picker.is_some(), "the theme submenu opens");
+        assert!(app.settings_picker.is_some(), "settings stays underneath");
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.theme_picker.is_none(), "Esc closes the theme submenu");
+        assert!(
+            app.settings_picker.is_some(),
+            "Esc returns to the settings list, not out of it"
+        );
+    }
+
+    #[test]
     fn ctrl_c_clears_the_prompt_with_the_autocomplete_menu_open() {
         let mut app = test_app();
         app.set_prompt("@".to_owned());

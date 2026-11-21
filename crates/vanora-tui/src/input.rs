@@ -2756,7 +2756,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return Action::None;
     }
 
-    if let Some(mut picker) = app.settings_picker.take() {
+    // The theme selector opens from this picker and leaves it underneath, so it must receive keys
+    // until it closes; otherwise this branch would consume its navigation and cancel.
+    if app.theme_picker.is_none()
+        && let Some(mut picker) = app.settings_picker.take()
+    {
         let key = remap_selection_key(&keymap, &key);
         let len = picker.items.len();
         match key.code {
