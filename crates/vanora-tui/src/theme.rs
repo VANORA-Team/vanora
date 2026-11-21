@@ -378,19 +378,32 @@ pub fn available_settings() -> Vec<String> {
     settings
 }
 
+/// The label the theme picker shows for one setting: the automatic pair reads `automatic`, the
+/// way pi names its automatic entry, while its value stays the persisted `light/dark` setting.
+pub fn setting_label(setting: &str) -> &str {
+    if setting == AUTOMATIC_THEME_SETTING {
+        "automatic"
+    } else {
+        setting
+    }
+}
+
 pub fn describe_setting(setting: &str) -> String {
     if setting == SYSTEM_THEME_NAME {
-        return "Use your terminal's ANSI palette and default text colors".to_owned();
+        return "Theme created from your terminal's colors".to_owned();
     }
     let manager = manager_read();
     if setting == AUTOMATIC_THEME_SETTING {
-        return format!(
-            "Use light on light terminals and dark on dark terminals ({})",
-            manager.appearance.as_str()
-        );
+        return "Use separate themes for light and dark terminal appearance".to_owned();
     }
     match manager.themes.get(setting) {
-        Some(theme) => format!("{} appearance", theme.appearance.as_str()),
+        Some(theme) => {
+            let appearance = match theme.appearance {
+                Appearance::Dark => "Dark",
+                Appearance::Light => "Light",
+            };
+            format!("{appearance} appearance")
+        }
         None => "Theme file not currently available".to_owned(),
     }
 }

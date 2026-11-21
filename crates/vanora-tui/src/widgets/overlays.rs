@@ -667,6 +667,17 @@ fn theme_picker_hints() -> Vec<PickerHint> {
     ]
 }
 
+/// pi's theme item: the current theme carries the `✓ ` label prefix and reads `(current)` where a
+/// theme's description goes, while every other item names its appearance.
+fn theme_picker_item(setting: &str) -> (String, String) {
+    let label = theme::setting_label(setting);
+    if setting == theme::active_setting() {
+        (format!("✓ {label}"), "(current)".to_owned())
+    } else {
+        (format!("  {label}"), theme::describe_setting(setting))
+    }
+}
+
 #[cfg(test)]
 fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(theme_picker_block(app, width).rows)
@@ -678,15 +689,10 @@ fn theme_picker_block(app: &App, width: u16) -> PickerBlock {
     };
     let mut rows = PickerBlock::new([header_row("── Theme ──")]);
     for (index, setting) in picker.items.iter().enumerate() {
-        let described = theme::describe_setting(setting);
-        let description = if setting == &theme::active_setting() {
-            format!("saved · {described}")
-        } else {
-            described
-        };
+        let (label, description) = theme_picker_item(setting);
         rows.push_item(
             [select_row(
-                setting,
+                &label,
                 &description,
                 index == picker.selected,
                 width,
@@ -3009,6 +3015,131 @@ mod tests {
         assert_eq!(row_text(&narrow), "→ dark    ");
     }
 
+    /// The theme picker over the settings the initialized theme manager reports, with `selected`
+    /// on the row that lists `setting`. Row 0 is the leading blank row and row 1 the title, so the
+    /// first item lands on row 2.
+    fn theme_picker_rows(selected: usize, width: u16) -> Vec<Line<'static>> {
+        let app = app_with(|app| {
+            app.theme_picker = Some(ThemePicker {
+                items: theme::available_settings(),
+                selected,
+            });
+        });
+        theme_picker(&app, width)
+    }
+
+    /// A selected row's text with the `selectedBg` padding it carries out to `width` columns.
+    fn selected_row_text(content: String, width: usize) -> String {
+        format!(
+            "{content}{}",
+            " ".repeat(width.saturating_sub(display_width(&content)))
+        )
+    }
+
+    #[test]
+    fn theme_picker_prefixes_the_current_theme_with_a_check_on_its_label() {
+        init_test_theme();
+        let rows = theme_picker_rows(2, 120);
+        assert_eq!(
+            row_text(&rows[4]),
+            selected_row_text(format!("→ ✓ dark{}(current)", " ".repeat(28)), 120),
+            "the current theme keeps the select cursor and carries the check prefix"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row_text(row).contains('✓'))
+                .count(),
+            1,
+            "only the current theme is checked"
+        );
+        assert_eq!(
+            row_text(&rows[5]),
+            format!("    light{}Light appearance", " ".repeat(27)),
+            "an unselected theme leaves the check column blank"
+        );
+    }
+
+    #[test]
+    fn theme_picker_lists_the_automatic_entry_for_the_light_dark_setting() {
+        init_test_theme();
+        assert_eq!(theme::setting_label("light/dark"), "automatic");
+        assert!(
+            theme::available_settings()
+                .iter()
+                .any(|setting| setting == "light/dark"),
+            "the picker's automatic row carries the persisted light/dark setting"
+        );
+
+        let rows = theme_picker_rows(1, 120);
+        assert_eq!(
+            row_text(&rows[3]),
+            selected_row_text(
+                format!(
+                    "→   automatic{}Use separate themes for light and dark terminal appearance",
+                    " ".repeat(23)
+                ),
+                120
+            ),
+            "the automatic entry follows the system theme and takes the select cursor"
+        );
+        assert!(
+            rows.iter().all(|row| !row_text(row).contains("light/dark")),
+            "the automatic entry is named automatic instead of after its setting value"
+        );
+    }
+
+    #[test]
+    fn theme_picker_describes_the_system_theme_with_the_terminal_colors_text() {
+        init_test_theme();
+        let rows = theme_picker_rows(2, 120);
+        assert_eq!(
+            row_text(&rows[2]),
+            format!(
+                "    system{}Theme created from your terminal's colors",
+                " ".repeat(26)
+            ),
+            "the system theme uses pi's description of a terminal-colored theme"
+        );
+    }
+
+    #[test]
+    fn theme_picker_describes_the_other_themes_by_their_appearance() {
+        init_test_theme();
+        let rows = theme_picker_rows(2, 120);
+        assert_eq!(
+            row_text(&rows[5]),
+            format!("    light{}Light appearance", " ".repeat(27)),
+            "a named theme is described by the appearance its file declares"
+        );
+    }
+
+    #[test]
+    fn theme_picker_clips_its_rows_to_the_terminal_width() {
+        init_test_theme();
+        let rows = theme_picker_rows(2, 20);
+        assert_eq!(
+            row_text(&rows[2]),
+            "    system          ",
+            "a 20-column terminal keeps only the label column"
+        );
+        assert_eq!(
+            row_text(&rows[4]),
+            format!("→ ✓ dark{}", " ".repeat(12)),
+            "the current row clips its check label to the label column"
+        );
+        for row in &rows {
+            assert!(
+                text::line_width(row) <= 20,
+                "a narrow terminal clips every theme picker row: {:?}",
+                row_text(row)
+            );
+        }
+
+        let rows = theme_picker_rows(2, 10);
+        assert_eq!(row_text(&rows[2]), "    system");
+        assert_eq!(row_text(&rows[4]), "→ ✓ dark  ");
+    }
+
     #[test]
     fn settings_rows_show_true_and_false_after_the_label_column() {
         init_test_theme();
@@ -4864,15 +4995,10 @@ mod tests {
         if let Some(picker) = &app.theme_picker {
             overlay.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
             for (index, setting) in picker.items.iter().enumerate() {
-                let described = theme::describe_setting(setting);
-                let description = if setting == &theme::active_setting() {
-                    format!("saved · {described}")
-                } else {
-                    described
-                };
+                let (label, description) = theme_picker_item(setting);
                 overlay.push_str(&legacy_select_row(
                     SELECT_CURSOR,
-                    setting,
+                    &label,
                     &description,
                     index == picker.selected,
                     width,
