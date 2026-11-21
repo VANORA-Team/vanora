@@ -30188,8 +30188,12 @@ mod tests {
         let mut deferred: VecDeque<Event> = (0..40)
             .map(|index| key_press(char::from(b'a' + index)))
             .collect();
-        let batch = drain_terminal_events(&mut deferred, &mut pending_input)
-            .expect("a queued batch needs no terminal");
+        let batch = drain_terminal_events(
+            &mut deferred,
+            &mut pending_input,
+            MAX_DRAINED_KEY_EVENTS,
+        )
+        .expect("a queued batch needs no terminal");
         assert_eq!(batch.len(), MAX_DRAINED_KEY_EVENTS);
         assert_eq!(deferred.len(), 40 - MAX_DRAINED_KEY_EVENTS);
         assert_eq!(
