@@ -216,7 +216,9 @@ pub(crate) enum SocketOutput {
 
 enum SubscriptionSwitch {
     Prepare {
-        session: SessionHandle,
+        // The handle is the largest payload of this switch; boxing keeps the enum small enough to
+        // move through the channel without copying it every time.
+        session: Box<SessionHandle>,
         acknowledged: oneshot::Sender<()>,
     },
     Activate {
@@ -415,7 +417,7 @@ async fn websocket_connection(
                                     DrainSubscriptionResult::Closed => return,
                                 }
                             }
-                            prepared_session = Some(session);
+                            prepared_session = Some(*session);
                             paused = true;
                             let _ = acknowledged.send(());
                         }
@@ -706,7 +708,7 @@ async fn switch_websocket_session(
     let (prepare_acknowledged, prepare_response) = oneshot::channel();
     if subscription_switches
         .send(SubscriptionSwitch::Prepare {
-            session: new_session.clone(),
+            session: Box::new(new_session.clone()),
             acknowledged: prepare_acknowledged,
         })
         .await
