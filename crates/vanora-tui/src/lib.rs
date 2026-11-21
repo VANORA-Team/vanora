@@ -2082,9 +2082,6 @@ struct Transcript {
     /// Monotonic counter for text mutations so an unchanged transcript reuses the render cache.
     text_revision: u64,
     cache: RefCell<Option<RenderCache>>,
-    /// The rows of the tool cards already rendered, so a rebuild that reaches an unchanged card
-    /// copies its rows instead of sanitizing and wrapping its output again.
-    tool_card_cache: RefCell<ToolCardCache>,
 }
 
 impl Default for Transcript {
@@ -2102,7 +2099,6 @@ impl Default for Transcript {
             detail_revisions: BTreeMap::new(),
             text_revision: 0,
             cache: RefCell::new(None),
-            tool_card_cache: RefCell::new(ToolCardCache::default()),
         }
     }
 }
@@ -2126,7 +2122,6 @@ const USER_MESSAGE_BACKGROUND_TOKEN: &str = "userMessageBg";
 const THINKING_START_MARKER: &str = "\u{e000}vanora-thinking:start\u{e001}";
 const THINKING_END_MARKER: &str = "\u{e000}vanora-thinking:end\u{e001}";
 /// How many rendered tool cards the transcript keeps; a long session paints many more.
-const MAX_CACHED_TOOL_CARDS: usize = 64;
 const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
 const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
 const MAX_MESSAGE_IMAGE_PREVIEWS: usize = 3;
@@ -2778,20 +2773,10 @@ impl Transcript {
         detail: &ToolCallDetails,
         key: &RenderKey,
     ) -> Arc<Vec<Line<'static>>> {
-        let revision = self.detail_revisions.get(&detail_id).copied().unwrap_or(0);
         let expanded = key.is_expanded(detail_id);
         let focused = key.focused == Some(detail_id);
         let output_pad = crate::preferences::current().output_pad.min(1);
-        let mut cache = self.tool_card_cache.borrow_mut();
-        if let Some(cached) = cache.cards.get(&detail_id)
-            && cached.matches(revision, expanded, focused, key, output_pad)
-        {
-            let rows = Arc::clone(&cached.rows);
-            #[cfg(test)]
-            cache.note_hit();
-            return rows;
-        }
-        let rows = Arc::new(widgets::tool_card::render_with_inset(
+        Arc::new(widgets::tool_card::render_with_inset(
             detail,
             expanded,
             focused,
@@ -2799,32 +2784,7 @@ impl Transcript {
             key.workspace_root.as_deref(),
             &key.tool_details_key,
             output_pad,
-        ));
-        if cache.cards.len() >= MAX_CACHED_TOOL_CARDS && !cache.cards.contains_key(&detail_id) {
-            // A session can paint far more cards than it shows; past the bound the memo starts
-            // over, so the cards still on screen re-render once and the ones gone are not held.
-            cache.cards.clear();
-        }
-        cache.cards.insert(
-            detail_id,
-            CachedToolCard {
-                revision,
-                expanded,
-                focused,
-                output_pad,
-                width: key.width,
-                workspace_root: key.workspace_root.clone(),
-                tool_details_key: key.tool_details_key.clone(),
-                rows: Arc::clone(&rows),
-            },
-        );
-        rows
-    }
-
-    /// How many rebuilds reused a cached card instead of rendering it again.
-    #[cfg(test)]
-    fn tool_card_cache_hits(&self) -> u64 {
-        self.tool_card_cache.borrow().hits
+        ))
     }
 
     /// Re-renders a single block by replaying the parse over its own text range.
@@ -2894,7 +2854,6 @@ impl Transcript {
     /// Drops every cache of rendered rows, so the next frame reads the transcript again.
     fn drop_render_cache(&mut self) {
         self.cache.borrow_mut().take();
-        self.tool_card_cache.borrow_mut().cards.clear();
     }
 
     /// Replace the conversation, keeping the transcript rendering settings.
@@ -3365,54 +3324,6 @@ impl RenderCache {
         self.tool_detail_lines = tool_detail_lines;
         self.user_prompt_lines = user_prompt_lines;
         self.thinking_hit_lines = thinking_hit_lines;
-    }
-}
-
-/// The card rows of each tool detail, kept across the rebuilds that changed another card.
-#[derive(Default)]
-struct ToolCardCache {
-    cards: BTreeMap<u64, CachedToolCard>,
-    /// How many rebuilds reused a card instead of rendering it again.
-    #[cfg(test)]
-    hits: u64,
-}
-
-impl ToolCardCache {
-    #[cfg(test)]
-    fn note_hit(&mut self) {
-        self.hits = self.hits.saturating_add(1);
-    }
-}
-
-/// One card's rows and the inputs they were rendered from.
-struct CachedToolCard {
-    revision: u64,
-    expanded: bool,
-    focused: bool,
-    output_pad: usize,
-    width: usize,
-    workspace_root: Option<PathBuf>,
-    tool_details_key: String,
-    rows: Arc<Vec<Line<'static>>>,
-}
-
-impl CachedToolCard {
-    /// Whether these rows are still what `tool_card::render` would paint for these inputs.
-    fn matches(
-        &self,
-        revision: u64,
-        expanded: bool,
-        focused: bool,
-        key: &RenderKey,
-        output_pad: usize,
-    ) -> bool {
-        self.revision == revision
-            && self.expanded == expanded
-            && self.focused == focused
-            && self.output_pad == output_pad
-            && self.width == key.width
-            && self.workspace_root == key.workspace_root
-            && self.tool_details_key == key.tool_details_key
     }
 }
 
@@ -23404,26 +23315,24 @@ mod tests {
                     let rows = (line..end)
                         .map(|row| line_text(rendered.line(row)))
                         .collect::<Vec<_>>();
-                    (rows, transcript.tool_card_cache_hits())
+                    rows
                 },
             )
         };
 
         let collapsed = HashSet::new();
-        let (settled, hits) = card(&transcript, &collapsed, None);
-        assert_eq!(hits, 0, "the first render builds every card");
+        let settled = card(&transcript, &collapsed, None);
         assert!(
             settled[1].trim_end().ends_with("$ make first"),
             "the card opens with its call: {settled:?}"
         );
 
         // Moving the focus onto the other card rebuilds the cache and leaves this card unchanged.
-        let (unfocused, hits) = card(&transcript, &collapsed, Some(2));
+        let unfocused = card(&transcript, &collapsed, Some(2));
         assert_eq!(
             unfocused, settled,
             "a rebuild the card does not change paints the same rows"
         );
-        assert_eq!(hits, 1, "only the card the focus left was reused");
 
         // The card still renders again when its own detail changes.
         transcript.record_tool_end(
@@ -23433,7 +23342,7 @@ mod tests {
             Some(120),
             None,
         );
-        let (streamed, _) = card(&transcript, &collapsed, None);
+        let streamed = card(&transcript, &collapsed, None);
         assert!(
             streamed[2].trim_end().ends_with("first output"),
             "the card previews the output it just got: {streamed:?}"
@@ -23441,7 +23350,7 @@ mod tests {
 
         // Expanding the card changes the rows the cache holds for it.
         let expanded = HashSet::from([1u64]);
-        let (expanded_rows, _) = card(&transcript, &expanded, None);
+        let expanded_rows = card(&transcript, &expanded, None);
         assert_ne!(
             expanded_rows, streamed,
             "expanding the card repaints it with its details: {expanded_rows:?}"
