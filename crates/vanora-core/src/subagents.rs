@@ -708,3 +708,118 @@ mod tests {
         assert!(!stripped.contains("available_subagents"));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_agent(directory: &Path, name: &str, description: &str) -> Result<()> {
+        fs::create_dir_all(directory)?;
+        fs::write(
+            directory.join(format!("{name}.md")),
+            format!(
+                "---\nname: {name}\ndescription: {description}\ntools: [read]\n---\nInstructions\n"
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn builtins_are_available_in_every_scope() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        let project = directory.path().join("project");
+        for scope in [AgentScope::User, AgentScope::Project, AgentScope::Both] {
+            let definitions = discover_agents(&user, &project, scope)?;
+            assert!(definitions.iter().all(|definition| definition.builtin));
+            let mut ids = definitions
+                .iter()
+                .map(|definition| definition.id.as_str())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            let mut expected = BUILTIN_AGENT_IDS.to_vec();
+            expected.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn user_and_project_definitions_override_builtins() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        let project = directory.path().join("project");
+        write_agent(&user, "worker", "user worker")?;
+        write_agent(&project, "worker", "project worker")?;
+
+        let definitions = discover_agents(&user, &project, AgentScope::Both)?;
+        let worker = definitions
+            .iter()
+            .find(|definition| definition.id == "worker")
+            .expect("worker definition");
+        assert_eq!(worker.description, "project worker");
+        assert!(!worker.builtin);
+
+        let definitions = discover_agents(&user, &project, AgentScope::User)?;
+        let worker = definitions
+            .iter()
+            .find(|definition| definition.id == "worker")
+            .expect("worker definition");
+        assert_eq!(worker.description, "user worker");
+        assert!(!worker.builtin);
+        Ok(())
+    }
+
+    #[test]
+    fn model_resolution_prefers_definition_role_global_parent() {
+        let models = SubagentModels {
+            model: Some(SubagentRoleModel {
+                model: "global/model".to_owned(),
+                source: SubagentModelSource::User,
+            }),
+            roles: BTreeMap::from([(
+                "worker".to_owned(),
+                SubagentRoleModel {
+                    model: "role/model".to_owned(),
+                    source: SubagentModelSource::Project,
+                },
+            )]),
+        };
+
+        assert_eq!(
+            models.resolve("worker", Some("definition/model"), "parent/model"),
+            ResolvedSubagentModel {
+                model: "definition/model".to_owned(),
+                source: SubagentModelSource::Definition,
+            }
+        );
+        assert_eq!(
+            models.resolve("worker", None, "parent/model"),
+            ResolvedSubagentModel {
+                model: "role/model".to_owned(),
+                source: SubagentModelSource::Project,
+            }
+        );
+        assert_eq!(
+            models.resolve("reviewer", None, "parent/model"),
+            ResolvedSubagentModel {
+                model: "global/model".to_owned(),
+                source: SubagentModelSource::User,
+            }
+        );
+        assert_eq!(
+            SubagentModels::default().resolve("worker", None, "parent/model"),
+            ResolvedSubagentModel {
+                model: "parent/model".to_owned(),
+                source: SubagentModelSource::Parent,
+            }
+        );
+        assert_eq!(
+            SubagentModels::default().resolve("worker", Some("inherit"), "parent/model"),
+            ResolvedSubagentModel {
+                model: "parent/model".to_owned(),
+                source: SubagentModelSource::Parent,
+            }
+        );
+    }
+}
