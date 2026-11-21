@@ -18,7 +18,7 @@ use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
     MODEL_CATALOG_REFRESH_FAILED, ModelScope, PermissionPreset, PickerMouseActivate,
     PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget, SessionPicker,
-    SessionPickerItem, SessionScope, SessionSort, TRUST_PICKER_OPTIONS, ThinkingSelection, TreeRow,
+    SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection,
     display_width, distinct_model_name, keymap, login, model_picker_identity,
     permission_preset_description, permission_preset_label, sanitize_single_line,
     sanitize_terminal_text, scoped_selection_is_enabled, scoped_selection_label,
@@ -64,26 +64,16 @@ pub(crate) fn transcript_document(app: &App) -> Vec<Line<'static>> {
 /// The picker and login rows the dock fixes between the transcript and the editor, so opening a
 /// picker does not put it inside the rows the transcript scrolls, with the picker rows a mouse
 /// event in the dock can hit.
+///
+/// The rows are built from the live picker state on every call. The pickers already window their
+/// item rows, so a selection change only repaints the visible window instead of invalidating a
+/// cache keyed on the selection.
 pub(crate) fn transcript_dock(
     app: &App,
     width: u16,
     output_width: usize,
 ) -> (Vec<Line<'static>>, DockPickerRows) {
-    let key = dock_fingerprint(app, width, output_width);
-    let mut cache = app.overlay_rows.borrow_mut();
-    let cached = cache.dock.as_ref().and_then(|(cached_key, rows, hits)| {
-        (*cached_key == key).then(|| (rows.clone(), hits.clone()))
-    });
-    if let Some((rows, hits)) = cached {
-        #[cfg(test)]
-        {
-            cache.hits += 1;
-        }
-        return (rows, hits);
-    }
-    let (rows, hits) = dock_rows(app, width, output_width);
-    cache.dock = Some((key, rows.clone(), hits.clone()));
-    (rows, hits)
+    dock_rows(app, width, output_width)
 }
 
 /// Builds the dock rows and their mouse hits from the live picker state.
@@ -200,159 +190,9 @@ impl OverlayFingerprint {
         self.len(usize::from(value))
     }
 
-    fn u64(self, value: u64) -> Self {
-        self.bytes(&value.to_le_bytes())
-    }
-
-    fn opt_u64(self, value: Option<u64>) -> Self {
-        match value {
-            Some(value) => self.bool(true).u64(value),
-            None => self.bool(false),
-        }
-    }
-
-    fn opt_str(self, value: Option<&str>) -> Self {
-        match value {
-            Some(value) => self.bool(true).str(value),
-            None => self.bool(false),
-        }
-    }
-
-    fn path(self, value: &Path) -> Self {
-        self.str(&value.to_string_lossy())
-    }
-
-    fn opt_path(self, value: Option<&Path>) -> Self {
-        match value {
-            Some(value) => self.bool(true).path(value),
-            None => self.bool(false),
-        }
-    }
-
     fn finish(self) -> u64 {
         self.0
     }
-}
-
-fn fingerprint_autocomplete_item(
-    f: OverlayFingerprint,
-    item: &crate::PromptAutocompleteItem,
-) -> OverlayFingerprint {
-    f.str(&item.value)
-        .str(&item.label)
-        .str(&item.description)
-        .bool(item.is_directory)
-}
-
-fn fingerprint_session_item(f: OverlayFingerprint, item: &SessionPickerItem) -> OverlayFingerprint {
-    f.str(&item.id.to_string())
-        .str(&item.name)
-        .opt_str(item.display_name.as_deref())
-        .len(item.entries)
-        .opt_path(item.cwd.as_deref())
-        .opt_u64(item.last_message_at_ms)
-        .opt_path(item.path.as_deref())
-}
-
-fn fingerprint_session_picker(f: OverlayFingerprint, picker: &SessionPicker) -> OverlayFingerprint {
-    let mut f = f.len(picker.items.len());
-    for item in &picker.items {
-        f = fingerprint_session_item(f, item);
-    }
-    f = f
-        .str(&picker.query.query)
-        .len(picker.query.cursor)
-        .len(match picker.scope {
-            SessionScope::All => 0,
-            SessionScope::Current => 1,
-        })
-        .len(match picker.sort {
-            SessionSort::Recent => 0,
-            SessionSort::Name => 1,
-        })
-        .bool(picker.named_only)
-        .bool(picker.show_path)
-        .opt_str(picker.pending_delete.map(|id| id.to_string()).as_deref())
-        .opt_str(picker.current_session.map(|id| id.to_string()).as_deref())
-        .opt_path(picker.current_dir.as_deref());
-    match &picker.rename {
-        Some(rename) => f
-            .str(&rename.session_id.to_string())
-            .str(&rename.name)
-            .len(rename.cursor),
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_tree_row(f: OverlayFingerprint, row: &TreeRow) -> OverlayFingerprint {
-    let mut f = f
-        .str(&row.prefix)
-        .str(row.fold_marker)
-        .bool(row.on_active_path)
-        .opt_str(row.label.as_deref())
-        .opt_str(row.label_timestamp.as_deref());
-    for run in &row.content {
-        f = f.str(&run.text).opt_str(run.foreground);
-    }
-    f
-}
-
-fn fingerprint_branch_item(
-    f: OverlayFingerprint,
-    item: &crate::BranchPickerItem,
-) -> OverlayFingerprint {
-    let f = f
-        .opt_str(item.prompt.as_deref())
-        .opt_str(item.entry_id.map(|id| id.to_string()).as_deref())
-        .len(match item.point {
-            crate::BranchPoint::Current => 0,
-            crate::BranchPoint::At(None) => 1,
-            crate::BranchPoint::At(Some(_)) => 2,
-        });
-    let f = match item.point {
-        crate::BranchPoint::At(Some(id)) => f.str(&id.to_string()),
-        _ => f,
-    };
-    match &item.row {
-        BranchPickerRow::Fork(message) => f.bool(true).str(message),
-        BranchPickerRow::Tree(row) => fingerprint_tree_row(f.bool(false), row),
-    }
-}
-
-fn fingerprint_branch_picker(f: OverlayFingerprint, picker: &BranchPicker) -> OverlayFingerprint {
-    let mut f = f
-        .len(match picker.kind {
-            BranchPickerKind::Fork => 0,
-            BranchPickerKind::Tree => 1,
-        })
-        .len(picker.selected)
-        .len(picker.items.len());
-    for item in &picker.items {
-        f = fingerprint_branch_item(f, item);
-    }
-    if let Some(tree) = &picker.tree {
-        f = f
-            .str(tree.filter.status_label())
-            .bool(tree.show_label_timestamps)
-            .str(&tree.search_query.query)
-            .len(tree.search_query.cursor);
-    }
-    f
-}
-
-fn fingerprint_trust_picker(
-    f: OverlayFingerprint,
-    picker: &crate::TrustPicker,
-) -> OverlayFingerprint {
-    let mut f = f
-        .path(&picker.workspace)
-        .bool(picker.session_trusted)
-        .len(picker.selected)
-        .str(trust_saved_decision_label(picker));
-    for plugin in &picker.plugins {
-        f = f.str(&plugin.name).bool(plugin.trusted);
-    }
-    f
 }
 
 fn document_fingerprint(app: &App) -> u64 {
@@ -391,185 +231,6 @@ fn document_fingerprint(app: &App) -> u64 {
 }
 
 /// The fingerprint of every input the dock rows read, one section per picker.
-fn dock_fingerprint(app: &App, width: u16, output_width: usize) -> u64 {
-    let mut f = OverlayFingerprint::new()
-        .len(usize::from(width))
-        .len(output_width)
-        .u64(app.keymap.revision())
-        .str(&theme::active_name());
-    f = fingerprint_dock_thinking_picker(f, app);
-    f = fingerprint_dock_theme_picker(f, app);
-    f = fingerprint_dock_permission_preset_picker(f, app);
-    f = fingerprint_dock_session_picker(f, app);
-    f = fingerprint_dock_branch_picker(f, app);
-    f = fingerprint_dock_tree_label_edit(f, app);
-    f = fingerprint_dock_settings_picker(f, app);
-    f = fingerprint_dock_trust_picker(f, app);
-    f = fingerprint_dock_model_picker(f, app);
-    f = fingerprint_dock_scoped_models_editor(f, app);
-    f = fingerprint_dock_login_panel(f, app);
-    f.finish()
-}
-
-fn fingerprint_dock_thinking_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.thinking_picker {
-        Some(picker) => {
-            let mut f = f.bool(true).len(picker.selected).len(picker.items.len());
-            for item in &picker.items {
-                f = fingerprint_autocomplete_item(f, item);
-            }
-            f.str(thinking_selection_label(app.thinking_selection))
-        }
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_theme_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.theme_picker {
-        Some(picker) => {
-            let mut f = f.bool(true).len(picker.selected).len(picker.items.len());
-            for item in &picker.items {
-                f = f.str(item);
-            }
-            f.str(&theme::active_setting())
-        }
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_permission_preset_picker(
-    f: OverlayFingerprint,
-    app: &App,
-) -> OverlayFingerprint {
-    match &app.permission_preset_picker {
-        Some(picker) => f.bool(true).len(picker.selected).str(
-            app.permission_preset
-                .map(permission_preset_label)
-                .unwrap_or_default(),
-        ),
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_session_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.session_picker {
-        Some(picker) => fingerprint_session_picker(f.bool(true), picker)
-            // The row ages change on a minute boundary.
-            .u64(unix_now_ms() / 60_000),
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_branch_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.branch_picker {
-        Some(picker) => fingerprint_branch_picker(f.bool(true), picker),
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_tree_label_edit(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    let f = f.bool(app.tree_label_edit.is_some());
-    match &app.tree_label_edit {
-        Some(editor) => f
-            .str(&editor.target.to_string())
-            .str(&editor.text)
-            .len(editor.cursor),
-        None => f,
-    }
-}
-
-fn fingerprint_dock_settings_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.settings_picker {
-        // The settings list never shows together with the pickers it opens.
-        Some(picker)
-            if app.model_picker.is_none()
-                && app.theme_picker.is_none()
-                && app.thinking_picker.is_none() =>
-        {
-            let mut f = f.bool(true).len(picker.items.len()).len(picker.selected);
-            for row in &picker.items {
-                f = f
-                    .str(row.label())
-                    .str(&crate::settings_row_value(app, *row));
-            }
-            f
-        }
-        _ => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_trust_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.trust_picker {
-        Some(picker) => fingerprint_trust_picker(f.bool(true), picker),
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_model_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.model_picker {
-        Some(picker) => {
-            let mut f = f
-                .bool(true)
-                .len(picker.selected)
-                .len(picker.items.len())
-                .str(&picker.query.query)
-                .len(picker.query.cursor)
-                .len(match app.model_picker_scope {
-                    ModelScope::All => 0,
-                    ModelScope::Scoped => 1,
-                })
-                .bool(app.scoped_models.is_empty())
-                .opt_str(app.current_model_value.as_deref())
-                .opt_str(app.default_model_value.as_deref())
-                .bool(app.model_catalog_refresh.is_some())
-                .str(&app.status)
-                .len(picker.filtered.len());
-            for index in &picker.filtered {
-                f = f.len(*index);
-            }
-            for item in &picker.items {
-                f = fingerprint_autocomplete_item(f, item);
-            }
-            f
-        }
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_scoped_models_editor(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.scoped_models_editor {
-        Some(editor) => {
-            let mut f = f.bool(true).len(editor.selected).len(editor.items.len());
-            for item in &editor.items {
-                f = f
-                    .str(&item.key)
-                    .str(&item.provider)
-                    .str(&item.model_id)
-                    .str(&item.name)
-                    .bool(item.current);
-            }
-            match &editor.enabled_ids {
-                Some(ids) => {
-                    f = f.bool(true).len(ids.len());
-                    for id in ids {
-                        f = f.str(id);
-                    }
-                    f
-                }
-                None => f.bool(false),
-            }
-        }
-        None => f.bool(false),
-    }
-}
-
-fn fingerprint_dock_login_panel(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
-    match &app.login {
-        Some(login) => f.bool(true).u64(login.panel_fingerprint()),
-        None => f.bool(false),
-    }
-}
-
 /// Appends the rows that stay in the scrolling document.
 fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App) {
     // An open access or durable panel replaces the transcript body and takes over the rows below
@@ -3298,7 +2959,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_rows_are_reused_until_their_inputs_change() {
+    fn the_document_rows_are_reused_until_their_inputs_change() {
         init_test_theme();
         let mut app = app_with(|app| {
             app.model_picker =
@@ -3311,23 +2972,15 @@ mod tests {
         let first = rows_text(&transcript_dock(&app, 80, 80).0);
         let second = rows_text(&transcript_dock(&app, 80, 80).0);
         assert_eq!(first, second, "the same picker state paints the same dock");
-        assert_eq!(
-            app.overlay_rows.borrow().hits,
-            1,
-            "the second build reuses the cached dock rows"
-        );
         let wider = rows_text(&transcript_dock(&app, 120, 120).0);
-        assert_ne!(
-            first, wider,
-            "a width change rebuilds the wrapped dock rows"
-        );
+        assert_ne!(first, wider, "a width change changes the wrapped dock rows");
 
         let first = rows_text(&transcript_document(&app));
         let second = rows_text(&transcript_document(&app));
         assert_eq!(first, second);
         assert_eq!(
             app.overlay_rows.borrow().hits,
-            2,
+            1,
             "the unchanged document reuses its rows"
         );
 
@@ -3340,62 +2993,46 @@ mod tests {
         assert_ne!(first, changed, "a tool-call delta rebuilds the document");
         assert_eq!(
             app.overlay_rows.borrow().hits,
-            2,
+            1,
             "no hit was counted for the rebuild"
         );
 
         let before = rows_text(&transcript_dock(&app, 80, 80).0);
         app.model_picker.as_mut().expect("the picker").selected = 1;
         let after = rows_text(&transcript_dock(&app, 80, 80).0);
-        assert_ne!(before, after, "a selection change rebuilds the dock");
+        assert_ne!(before, after, "a selection change repaints the dock");
+        assert_eq!(
+            app.overlay_rows.borrow().hits,
+            1,
+            "the dock does not touch the document cache"
+        );
     }
 
     #[test]
-    fn the_dock_row_cache_serves_the_login_panel() {
+    fn the_login_panel_rows_follow_the_login_selection() {
         let mut app = app_with(crate::login::open_test_auth_type_panel);
         let first = rows_text(&transcript_dock(&app, 80, 80).0);
         let second = rows_text(&transcript_dock(&app, 80, 80).0);
         assert_eq!(first, second, "the same login state paints the same dock");
-        assert_eq!(
-            app.overlay_rows.borrow().hits,
-            1,
-            "the login panel rows come from the dock cache"
-        );
 
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         assert!(crate::login::handle_key(&mut app, down));
         let changed = rows_text(&transcript_dock(&app, 80, 80).0);
-        assert_ne!(first, changed, "a login selection change rebuilds the dock");
-        assert_eq!(
-            app.overlay_rows.borrow().hits,
-            1,
-            "the changed login state is not served from the cache"
-        );
+        assert_ne!(first, changed, "a login selection change repaints the dock");
     }
 
     #[test]
-    fn a_current_model_change_rebuilds_the_dock_rows() {
+    fn a_current_model_change_changes_the_dock_rows() {
         let mut app = app_with(|app| {
             app.model_picker =
                 Some(app.model_picker_with(model_items(3), LineEditor::default(), 0));
             app.current_model_value = Some("test-provider/model-0".to_owned());
         });
         let before = rows_text(&transcript_dock(&app, 80, 80).0);
-        let _ = rows_text(&transcript_dock(&app, 80, 80).0);
-        assert_eq!(
-            app.overlay_rows.borrow().hits,
-            1,
-            "the unchanged current model reuses the cached dock rows"
-        );
 
         app.current_model_value = Some("test-provider/model-1".to_owned());
         let after = rows_text(&transcript_dock(&app, 80, 80).0);
         assert_ne!(before, after, "the check mark follows the current model");
-        assert_eq!(
-            app.overlay_rows.borrow().hits,
-            1,
-            "a current model change rebuilds the dock instead of reusing it"
-        );
     }
 
     #[test]
