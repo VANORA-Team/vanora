@@ -9507,6 +9507,7 @@ impl TerminationSignal {
 fn drain_terminal_events(
     deferred: &mut VecDeque<Event>,
     pending_input: &mut VecDeque<u8>,
+    terminal_rx: &std::sync::mpsc::Receiver<Event>,
     max_events: usize,
 ) -> Result<Vec<Event>> {
     let mut events = Vec::new();
@@ -9526,10 +9527,9 @@ fn drain_terminal_events(
         events.push(event);
     }
     while events.len() < max_events {
-        if !event::poll(Duration::ZERO).context("poll terminal input")? {
+        let Ok(pending) = terminal_rx.try_recv() else {
             break;
-        }
-        let pending = event::read().context("read terminal input")?;
+        };
         // A pointer that reports every cell would otherwise queue one frame per sample: a drag
         // would trail the pointer and keep moving after the button is released. The handlers
         // place the pointer by position, so only the newest sample is worth painting; anything
@@ -9538,10 +9538,9 @@ fn drain_terminal_events(
             let mut latest = pending;
             let mut queued = None;
             for _ in 0..MAX_COALESCED_MOTION {
-                if !event::poll(Duration::ZERO).context("poll terminal input")? {
+                let Ok(pending) = terminal_rx.try_recv() else {
                     break;
-                }
-                let pending = event::read().context("read terminal input")?;
+                };
                 match coalesce_pointer_motion(pending) {
                     Ok(newest) => latest = newest,
                     Err(queued_event) => {
@@ -10296,6 +10295,23 @@ pub async fn run() -> Result<()> {
     let mut deferred_events = VecDeque::new();
     let mut deferred_terminal_events = VecDeque::new();
     let mut pending_input = VecDeque::from(terminal_colors::take_pending_input());
+    // One thread owns the terminal so the loop never polls it: events arrive on a channel, and
+    // the draw side decides when a frame is worth painting.
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel::<Event>();
+    let _terminal_reader = std::thread::spawn(move || loop {
+        match event::poll(Duration::from_millis(50)) {
+            Ok(true) => match event::read() {
+                Ok(event) => {
+                    if terminal_tx.send(event).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            },
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    });
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("create terminal")?;
     // Regular mode renders each frame into an offscreen buffer so the same
@@ -10486,21 +10502,20 @@ pub async fn run() -> Result<()> {
             changed = true;
         }
 
-        for terminal_event in
-            drain_terminal_events(
-                &mut deferred_terminal_events,
-                &mut pending_input,
-                // A prompt editor or an open candidate list paints once per keystroke, so a batch
-                // would swallow the intermediate positions and look frozen.
-                if tabs[active_tab].app.prompt_autocomplete_menu.is_some()
-                    || matches!(tabs[active_tab].app.state, RunState::Editing)
-                {
-                    1
-                } else {
-                    MAX_DRAINED_KEY_EVENTS
-                },
-            )?
-        {
+        for terminal_event in drain_terminal_events(
+            &mut deferred_terminal_events,
+            &mut pending_input,
+            &terminal_rx,
+            // A prompt editor or an open candidate list paints once per keystroke, so a batch
+            // would swallow the intermediate positions and look frozen.
+            if tabs[active_tab].app.prompt_autocomplete_menu.is_some()
+                || matches!(tabs[active_tab].app.state, RunState::Editing)
+            {
+                1
+            } else {
+                MAX_DRAINED_KEY_EVENTS
+            },
+        )? {
             // Every terminal event repaints the frame, except a left drag that repeats the cell
             // or the scrollbar row the pointer already covers: that paints the frame that is
             // already on screen.
@@ -30172,8 +30187,9 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         deferred.push_back(mouse);
-        let batch = drain_terminal_events(&mut deferred, &mut pending_input, MAX_DRAINED_KEY_EVENTS)
-            .expect("a queued batch needs no terminal");
+        let batch =
+            drain_terminal_events(&mut deferred, &mut pending_input, MAX_DRAINED_KEY_EVENTS)
+                .expect("a queued batch needs no terminal");
         assert_eq!(batch, ['a', 'b', 'c'].map(key_press));
         assert_eq!(
             deferred.len(),
@@ -30188,12 +30204,9 @@ mod tests {
         let mut deferred: VecDeque<Event> = (0..40)
             .map(|index| key_press(char::from(b'a' + index)))
             .collect();
-        let batch = drain_terminal_events(
-            &mut deferred,
-            &mut pending_input,
-            MAX_DRAINED_KEY_EVENTS,
-        )
-        .expect("a queued batch needs no terminal");
+        let batch =
+            drain_terminal_events(&mut deferred, &mut pending_input, MAX_DRAINED_KEY_EVENTS)
+                .expect("a queued batch needs no terminal");
         assert_eq!(batch.len(), MAX_DRAINED_KEY_EVENTS);
         assert_eq!(deferred.len(), 40 - MAX_DRAINED_KEY_EVENTS);
         assert_eq!(
