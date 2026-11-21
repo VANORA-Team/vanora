@@ -23312,10 +23312,9 @@ mod tests {
                         .map(|(_, line)| *line)
                         .min()
                         .unwrap_or_else(|| rendered.line_count());
-                    let rows = (line..end)
+                    (line..end)
                         .map(|row| line_text(rendered.line(row)))
-                        .collect::<Vec<_>>();
-                    rows
+                        .collect::<Vec<_>>()
                 },
             )
         };
