@@ -209,7 +209,10 @@ mod tests {
             active.id,
         );
         let reader = SessionReadHandle {
-            source: SessionReadSource::Memory(Arc::new(Mutex::new(snapshot))),
+            source: SessionReadSource::Memory {
+                snapshot: Arc::new(Mutex::new(snapshot)),
+                id: None,
+            },
             working_directory: PathBuf::new(),
             compaction_active: Arc::new(false.into()),
         };
