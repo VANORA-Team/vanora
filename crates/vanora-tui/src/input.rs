@@ -3658,30 +3658,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     }
 
     if keymap.matches(&key, keymap::APP_CLEAR) {
-        return match app.state {
-            // Pi routes Ctrl+C to the active selection; a pending interaction
-            // is the closest equivalent and keeps Esc's cancel path.
-            RunState::AwaitingInteraction | RunState::Uncertain => Action::Cancel,
-            // Session operations such as manual compaction advertise Ctrl+C
-            // as an interrupt alongside Esc, so keep that path.
-            RunState::Running if app.has_pending_session_operation() => Action::Cancel,
-            // A running `!` command is what the first press stops; the exit gesture is
-            // counted above, so this arm only has to abort it.
-            _ if app.bash_running => {
-                app.status = "Interrupting command · Ctrl+C again to exit".to_owned();
-                Action::Cancel
-            }
-            RunState::Cancelling => Action::None,
-            _ => {
-                let had_draft = app.clear_prompt_draft();
-                app.status = if had_draft {
-                    "Draft cleared · Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
-                } else {
-                    "Press Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
-                };
-                Action::None
-            }
-        };
+        // Pi's Ctrl+C is the exit gesture, not an interrupt: the first press only clears the
+        // draft, whatever the session is doing, and Esc (APP_INTERRUPT) is what cancels. Nothing
+        // is written to the status row, so the run or the open interaction keeps its own message;
+        // the double press counted above is the only way this key ends the app.
+        app.clear_prompt_draft();
+        return Action::None;
     }
 
     if prompt_editor_active(app) {

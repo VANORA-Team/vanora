@@ -2117,6 +2117,13 @@ const OSC133_ZONE_START: &str = "\x1b]133;A\x07";
 const OSC133_ZONE_END: &str = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL: &str = "\x1b]133;C\x07";
 
+/// How long a copy confirmation stays in the top-right corner, matching pi's flash.
+const CLIPBOARD_FLASH_DURATION: Duration = Duration::from_secs(1);
+/// The flash a copy that reached the system or the terminal clipboard shows.
+const CLIPBOARD_COPIED_FLASH: &str = "Copied!";
+/// The flash a copy both clipboards rejected shows.
+const CLIPBOARD_COPY_FAILED_FLASH: &str = "Copy failed";
+
 /// Theme background token that paints a user message as a full-width band.
 const USER_MESSAGE_BACKGROUND_TOKEN: &str = "userMessageBg";
 const THINKING_START_MARKER: &str = "\u{e000}vanora-thinking:start\u{e001}";
@@ -4534,6 +4541,12 @@ fn dropped_reasoning_notice(dropped: &DroppedReasoning) -> String {
     )
 }
 
+/// A short message the frame composites over the top-right corner until `until`.
+struct Flash {
+    message: String,
+    until: Instant,
+}
+
 struct App {
     provider_label: String,
     api_label: Option<String>,
@@ -4607,6 +4620,8 @@ struct App {
     prompt_jump: Option<PromptJumpDirection>,
     last_ctrl_c: Option<Instant>,
     last_escape: Option<Instant>,
+    /// The copy confirmation the frame composites over the top-right corner, if one is still live.
+    flash: Option<Flash>,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<PromptHistoryDraft>,
@@ -5501,6 +5516,7 @@ impl App {
             prompt_jump: None,
             last_ctrl_c: None,
             last_escape: None,
+            flash: None,
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -7682,17 +7698,27 @@ impl App {
                 } else {
                     ""
                 };
-                self.status = match system_error {
-                    None => format!("Copied {subject} to the system clipboard{truncation}"),
+                let (status, copied) = match system_error {
+                    None => (
+                        format!("Copied {subject} to the system clipboard{truncation}"),
+                        true,
+                    ),
                     Some(system_error) => match write_osc52_clipboard(&text) {
-                        Ok(()) => format!(
-                            "Copied {subject} to the terminal clipboard (OSC 52){truncation}"
+                        Ok(()) => (
+                            format!(
+                                "Copied {subject} to the terminal clipboard (OSC 52){truncation}"
+                            ),
+                            true,
                         ),
-                        Err(osc_error) => format!(
-                            "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}"
+                        Err(osc_error) => (
+                            format!(
+                                "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}"
+                            ),
+                            false,
                         ),
                     },
                 };
+                self.report_clipboard_copy(status, copied);
             }
             UiEvent::RemoteHistoryLoaded(history) => {
                 self.transcript.merge_history_after_header(history);
@@ -8262,6 +8288,39 @@ impl App {
         }
         self.transcript_scroll_activity = None;
         true
+    }
+
+    /// Shows `message` over the top-right corner of the frame for `duration`, replacing the flash
+    /// still on screen the way pi's container stacks the newest message.
+    fn set_flash(&mut self, message: impl Into<String>, duration: Duration) {
+        self.flash = Some(Flash {
+            message: message.into(),
+            until: Instant::now() + duration,
+        });
+    }
+
+    /// Drops a flash whose deadline passed and reports it, so the frame that cleared the message is
+    /// painted once the copy confirmation ran out.
+    fn expire_flash(&mut self, now: Instant) -> bool {
+        if self.flash.as_ref().is_none_or(|flash| now < flash.until) {
+            return false;
+        }
+        self.flash = None;
+        true
+    }
+
+    /// Records the outcome of a finished clipboard copy: the status row keeps the detailed reason,
+    /// and the flash gives the two-word confirmation pi shows over the fullscreen transcript.
+    fn report_clipboard_copy(&mut self, status: String, copied: bool) {
+        self.status = status;
+        self.set_flash(
+            if copied {
+                CLIPBOARD_COPIED_FLASH
+            } else {
+                CLIPBOARD_COPY_FAILED_FLASH
+            },
+            CLIPBOARD_FLASH_DURATION,
+        );
     }
 
     fn apply_context_usage(&mut self, stats: &vanora_core::SessionStatsSnapshot) {
@@ -10453,6 +10512,7 @@ pub async fn run() -> Result<()> {
             let tab_hits = &last_rows.tabs;
             let transcript_rows = &last_rows.transcript;
             let hyperlink_hits = &last_rows.hyperlinks;
+            let jump_to_latest_hit = last_rows.jump_to_latest;
             match terminal_event {
                 Event::FocusGained => {
                     terminal_io.set_terminal_focused(true);
@@ -11996,6 +12056,13 @@ pub async fn run() -> Result<()> {
                         }
                         if !matches!(picker_press, PickerMouseEvent::Ignored) {
                             // The picker took the press; no tab, link or selection starts from it.
+                        } else if jump_to_latest_press(
+                            &mut tabs[active_tab].app,
+                            jump_to_latest_hit,
+                            mouse,
+                        ) {
+                            // The label jumps back to the newest output, like pi's indicator: the
+                            // press is the whole gesture, so no text selection starts from it.
                         } else if mouse.row == 0
                             && let Some((index, close)) = tab_hits
                                 .iter()
@@ -12153,6 +12220,12 @@ pub async fn run() -> Result<()> {
             }
         }
 
+        let flash_now = Instant::now();
+        for tab in &mut tabs {
+            if tab.app.expire_flash(flash_now) {
+                changed = true;
+            }
+        }
         let scroll = (
             tabs[active_tab].app.scroll_from_bottom,
             tabs[active_tab].app.todos_scroll_from_bottom,
@@ -17702,6 +17775,8 @@ struct DrawnRows {
     hyperlinks: Vec<HyperlinkHit>,
     /// The docked picker rows the frame painted, empty when no picker is open.
     picker: PickerMouseHits,
+    /// The jump-to-latest label the frame composited over the last transcript row.
+    jump_to_latest: Option<JumpToLatestHit>,
     /// The transcript rows the frame had room for.
     painted_rows: usize,
     /// The document rows the painted transcript rows were cut from.
@@ -17713,6 +17788,25 @@ struct DrawnRows {
     user_prompt_rows: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
     selection_expired: bool,
+}
+
+/// The cells of the jump-to-latest label the frame painted, so a press on it scrolls to the end
+/// instead of starting a text selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct JumpToLatestHit {
+    row: u16,
+    column: u16,
+    width: u16,
+}
+
+impl JumpToLatestHit {
+    /// Whether a press at `mouse` lands on the label.
+    fn contains(self, mouse: MouseEvent) -> bool {
+        mouse.row == self.row
+            && mouse.column >= self.column
+            && usize::from(mouse.column)
+                < usize::from(self.column).saturating_add(usize::from(self.width))
+    }
 }
 
 /// What one transcript paint reports: the click targets, the selectable rows a drag selection can
@@ -18176,6 +18270,16 @@ fn transcript_press(rows: &TranscriptRows, mouse: MouseEvent) -> TranscriptPress
     }
 }
 
+/// Applies a left press on the jump-to-latest label and reports whether the label took it, so the
+/// transcript press below it starts no drag selection.
+fn jump_to_latest_press(app: &mut App, hit: Option<JumpToLatestHit>, mouse: MouseEvent) -> bool {
+    if !hit.is_some_and(|hit| hit.contains(mouse)) {
+        return false;
+    }
+    app.scroll_from_bottom = 0;
+    true
+}
+
 /// Starts a scrollbar drag at a left press on the track and reports whether the press scrolled.
 ///
 /// A press inside the thumb records where the thumb was held; a press on bare track grabs the
@@ -18561,6 +18665,70 @@ fn paint_line_at(frame: &mut Frame, row: usize, column: usize, line: &Line<'stat
     }
     let width = area.width.saturating_sub(column);
     frame.buffer_mut().set_line(column, row, line, width);
+}
+
+/// Paints `app`'s live flash against the top-right corner of the first document row.
+///
+/// The pinned tab strip keeps row 0, so the flash takes the row below it, over whatever an
+/// overlay painted there. Pi draws the message in reverse video with one blank cell on each side.
+fn paint_flash(frame: &mut Frame, app: &App) {
+    let Some(flash) = app.flash.as_ref() else {
+        return;
+    };
+    let width = usize::from(frame.area().width);
+    if width == 0 || frame.area().height < 2 {
+        return;
+    }
+    let (text, text_width) = truncate_fragment_to_width(&format!(" {} ", flash.message), width);
+    if text_width == 0 {
+        return;
+    }
+    let line = text::line(vec![text::span(
+        Style::default().add_modifier(Modifier::REVERSED),
+        text,
+    )]);
+    paint_line_at(frame, 1, width.saturating_sub(text_width), &line);
+}
+
+/// Paints pi's jump-to-latest label over the last transcript row while the reader is scrolled away
+/// from the end, and reports the cells a press lands on.
+///
+/// The label is centered in the transcript's text width and cut short of the scrollbar column, so
+/// it never hides the track the pointer may be dragging. An open search or a picker owns the
+/// keyboard and the rows around the label, so neither leaves it on screen.
+fn paint_jump_to_latest(
+    frame: &mut Frame,
+    app: &App,
+    row: usize,
+    left_pad: usize,
+    text_width: usize,
+) -> Option<JumpToLatestHit> {
+    if app.scroll_from_bottom == 0
+        || app.search.is_some()
+        || app.transcript_overlay_blocks_selection()
+    {
+        return None;
+    }
+    let key = app.keymap.current().display_keys(keymap::ALT_SCREEN_BOTTOM);
+    let label = format!(" ↓ Jump to latest message · {key} ");
+    let label_width = display_width(&label);
+    let column = left_pad.saturating_add(text_width.saturating_sub(label_width) / 2);
+    let right_edge = widgets::scrollbar::transcript_column(frame.area().width, app.scrollbar_mode)
+        .map_or(left_pad.saturating_add(text_width), usize::from);
+    let (text, width) = truncate_fragment_to_width(&label, right_edge.saturating_sub(column));
+    if width == 0 {
+        return None;
+    }
+    let line = text::line(vec![text::span(
+        theme::style(Some("text"), Some("selectedBg")),
+        text,
+    )]);
+    paint_line_at(frame, row, column, &line);
+    Some(JumpToLatestHit {
+        row: u16::try_from(row).ok()?,
+        column: u16::try_from(column).ok()?,
+        width: u16::try_from(width).ok()?,
+    })
 }
 
 /// The rows the dock gives the footer at `height`.
@@ -19305,6 +19473,9 @@ fn draw(
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
+    // The plain transcript branch owns the document rows; an access, durable, TODO, or goal panel
+    // replaces them and leaves no transcript row for the jump-to-latest label to sit on.
+    let transcript_document_visible = base_lines.is_none() && !todos_body && !goal_body;
     // The tab strip is the only pinned row. Everything between it and the dock is one document
     // that scrolls, so the header rows and the progress summary scroll away with the history.
     let transcript_start = 1usize;
@@ -19444,6 +19615,19 @@ fn draw(
     let transcript_text = hits.transcript_text;
     let user_prompt_rows = hits.user_prompts;
     let selection_expired = hits.selection_expired;
+    let jump_to_latest = transcript_document_visible
+        .then(|| {
+            // The label sits on the last row the window really painted, which is the last row of
+            // the document while it is shorter than the window.
+            let visible = hits
+                .document_rows
+                .saturating_sub(app.scroll_from_bottom)
+                .min(output_rows)
+                .max(1);
+            let row = transcript_start.saturating_add(visible).saturating_sub(1);
+            paint_jump_to_latest(frame, app, row, output_padding, output_width)
+        })
+        .flatten();
     if let Some(search) = &app.search {
         // The search box floats over the document in the top-right corner of the screen: it holds
         // no dock row, so opening the search moves neither the transcript nor the editor, and it
@@ -19543,6 +19727,9 @@ fn draw(
             paint_line(frame, footer_start_row.saturating_add(offset), line);
         }
     }
+    // The flash is the last layer, the way pi composites it after every overlay: a copy
+    // confirmation stays visible even over an open picker.
+    paint_flash(frame, app);
     DrawnRows {
         tool_details: tool_detail_rows,
         thinking_runs: thinking_run_rows,
@@ -19551,6 +19738,7 @@ fn draw(
         transcript: transcript_rows,
         hyperlinks,
         picker: picker_hits,
+        jump_to_latest,
         painted_rows: output_rows,
         document_rows: hits.document_rows,
         transcript_text,
@@ -24752,7 +24940,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_quits_after_aborting_a_running_bash_command() {
+    fn ctrl_c_clears_the_draft_while_a_command_runs_without_cancelling() {
         let ctrl_c = |app: &mut App| {
             handle_key(
                 app,
@@ -24762,24 +24950,62 @@ mod tests {
         };
 
         let mut app = test_app();
+        app.state = RunState::Running;
         app.bash_running = true;
-        assert!(matches!(ctrl_c(&mut app), Action::Cancel));
+        app.set_prompt("draft".to_owned());
+        assert!(matches!(ctrl_c(&mut app), Action::None));
+        assert!(
+            app.prompt.is_empty(),
+            "the first press only clears the draft"
+        );
+        assert!(
+            app.status.is_empty(),
+            "the clear press writes no status: {:?}",
+            app.status
+        );
         assert!(
             app.last_ctrl_c.is_some(),
-            "the abort press arms the double-press quit"
+            "the clear press arms the double-press quit"
         );
         assert!(matches!(ctrl_c(&mut app), Action::Quit));
         assert!(app.last_ctrl_c.is_none());
 
         let mut app = test_app();
-        app.bash_running = true;
+        app.state = RunState::Running;
         app.last_ctrl_c = Some(Instant::now() - Duration::from_millis(600));
-        assert!(matches!(ctrl_c(&mut app), Action::Cancel));
+        assert!(matches!(ctrl_c(&mut app), Action::None));
         assert!(
             app.last_ctrl_c
                 .is_some_and(|last| last.elapsed() < Duration::from_millis(500)),
             "a press outside the window re-arms instead of quitting"
         );
+    }
+
+    #[test]
+    fn ctrl_c_clears_the_draft_during_an_interaction_without_cancelling() {
+        let mut app = test_app();
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions.push_back(question_interaction());
+        app.set_prompt("half-written answer".to_owned());
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
+        assert!(
+            app.prompt.is_empty(),
+            "the first press only clears the draft"
+        );
+        assert_eq!(app.state, RunState::AwaitingInteraction);
+        assert_eq!(
+            app.pending_interactions.len(),
+            1,
+            "the open question keeps waiting for an answer"
+        );
+        assert!(
+            app.status.is_empty(),
+            "the clear press writes no status: {:?}",
+            app.status
+        );
+        assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::Quit));
     }
 
     #[tokio::test]
@@ -31595,6 +31821,20 @@ mod tests {
         (frame_rows(frame.buffer_mut(), width, height), drawn)
     }
 
+    /// The cells `draw` paints for `app`, so a test can assert the style of a composited row.
+    fn draw_frame_buffer(
+        app: &App,
+        tabs: &[Tab],
+        width: u16,
+        height: u16,
+    ) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("test terminal");
+        let mut frame = terminal.get_frame();
+        draw(app, tabs, 0, &mut frame, ImageProtocol::Off);
+        frame.buffer_mut().clone()
+    }
+
     /// An app whose transcript is long enough to scroll a 24-row window.
     fn scrollable_app() -> App {
         let mut app = test_app();
@@ -31604,6 +31844,219 @@ mod tests {
             .collect::<String>();
         app.transcript.push_str(&history);
         app
+    }
+
+    #[test]
+    fn the_jump_to_latest_label_is_centered_on_the_last_transcript_row() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+        assert!(drawn.jump_to_latest.is_none(), "the end needs no label");
+        assert!(!rows.iter().any(|row| row.contains("Jump to latest")));
+
+        app.scroll_from_bottom = 5;
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let hit = drawn
+            .jump_to_latest
+            .expect("a transcript scrolled away from the end shows the label");
+        let label = " ↓ Jump to latest message · Ctrl+End ";
+        let label_width = display_width(label);
+        let output_width = transcript_output_width(80, app.output_pad, app.scrollbar_mode);
+
+        assert_eq!(
+            usize::from(hit.row),
+            18,
+            "the label sits on the transcript's last row"
+        );
+        assert_eq!(usize::from(hit.width), label_width);
+        assert_eq!(
+            usize::from(hit.column),
+            app.output_pad + (output_width - label_width) / 2,
+            "the label is centered in the transcript's text width"
+        );
+        assert!(
+            rows[usize::from(hit.row)].contains(label.trim()),
+            "the row paints the label: {:?}",
+            rows[usize::from(hit.row)]
+        );
+    }
+
+    #[test]
+    fn the_jump_to_latest_label_hides_with_a_search_or_a_picker_open() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+        app.scroll_from_bottom = 5;
+
+        app.search = Some(TranscriptSearch::new());
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+        assert!(
+            drawn.jump_to_latest.is_none(),
+            "an open search owns the keyboard, so the label stays off"
+        );
+
+        app.search = None;
+        app.model_picker = Some(model_picker_state(3));
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+        assert!(
+            drawn.jump_to_latest.is_none(),
+            "a picker overlay takes the label's row"
+        );
+    }
+
+    #[test]
+    fn the_jump_to_latest_label_stops_short_of_the_scrollbar_column() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+        app.scroll_from_bottom = 5;
+        app.scrollbar_mode = preferences::ScrollbarMode::Always;
+
+        let (rows, drawn) = draw_rows(&app, &tabs, 30, 24);
+        let hit = drawn
+            .jump_to_latest
+            .expect("the label still shows beside the track");
+        let bar_column = 29usize;
+        assert!(
+            usize::from(hit.column) + usize::from(hit.width) <= bar_column,
+            "the label ends before the scrollbar column: {hit:?}"
+        );
+        let glyph = rows[usize::from(hit.row)]
+            .chars()
+            .nth(bar_column)
+            .expect("the row keeps its scrollbar column");
+        assert!(
+            matches!(glyph, '│' | '┃' | '█'),
+            "the scrollbar keeps its cell: {glyph:?}"
+        );
+    }
+
+    #[test]
+    fn a_left_press_on_the_jump_to_latest_label_scrolls_to_the_end() {
+        let hit = Some(JumpToLatestHit {
+            row: 18,
+            column: 10,
+            width: 9,
+        });
+        let mut app = scrollable_app();
+        app.scroll_from_bottom = 5;
+
+        let on_label = mouse_event(MouseEventKind::Down(MouseButton::Left), 18, 12);
+        assert!(jump_to_latest_press(&mut app, hit, on_label));
+        assert_eq!(
+            app.scroll_from_bottom, 0,
+            "the press follows the newest output"
+        );
+
+        app.scroll_from_bottom = 5;
+        let beside = mouse_event(MouseEventKind::Down(MouseButton::Left), 18, 20);
+        assert!(
+            !jump_to_latest_press(&mut app, hit, beside),
+            "a press beside the label falls through to the transcript"
+        );
+        assert_eq!(app.scroll_from_bottom, 5);
+        assert!(!jump_to_latest_press(&mut app, None, on_label));
+    }
+
+    #[test]
+    fn a_copy_confirmation_flashes_between_the_tab_strip_and_the_document() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+        let plain = frame_rows(&draw_frame_buffer(&app, &tabs, 80, 24), 80, 24);
+
+        app.handle_worker_event(UiEvent::ClipboardCopyFinished {
+            text: "draft".to_owned(),
+            truncated: false,
+            system_error: None,
+            source: ClipboardCopySource::TranscriptSelection,
+        });
+        assert_eq!(
+            app.flash.as_ref().expect("the copy flashes").message,
+            "Copied!"
+        );
+
+        let buffer = draw_frame_buffer(&app, &tabs, 80, 24);
+        let rows = frame_rows(&buffer, 80, 24);
+        let label = " Copied! ";
+        let column = 80 - display_width(label);
+        assert!(
+            !rows[0].contains("Copied!"),
+            "the pinned tab strip keeps row 0"
+        );
+        assert!(
+            rows[1].ends_with(label),
+            "the flash takes row 1: {:?}",
+            rows[1]
+        );
+        assert_eq!(
+            plain[1].chars().take(column).collect::<String>(),
+            rows[1].chars().take(column).collect::<String>(),
+            "the cells left of the flash keep the document they painted"
+        );
+        assert!(
+            buffer[(column as u16, 1)]
+                .modifier
+                .contains(Modifier::REVERSED),
+            "the flash is reverse video"
+        );
+    }
+
+    #[test]
+    fn a_failed_copy_flashes_copy_failed_and_the_flash_expires() {
+        let mut app = test_app();
+        app.report_clipboard_copy("Could not copy the selection".to_owned(), false);
+        assert_eq!(app.status, "Could not copy the selection");
+        assert_eq!(
+            app.flash.as_ref().expect("the failure flashes").message,
+            "Copy failed"
+        );
+
+        let now = Instant::now();
+        assert!(
+            !app.expire_flash(now),
+            "a fresh flash stays for its full second"
+        );
+        assert!(app.expire_flash(now + CLIPBOARD_FLASH_DURATION + Duration::from_millis(1)));
+        assert!(app.flash.is_none(), "the expired flash is dropped");
+    }
+
+    #[test]
+    fn the_copy_flash_stays_on_top_of_an_open_overlay() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = test_app();
+        app.show_todos = true;
+        app.set_flash(CLIPBOARD_COPIED_FLASH, CLIPBOARD_FLASH_DURATION);
+
+        let rows = frame_rows(&draw_frame_buffer(&app, &tabs, 80, 24), 80, 24);
+        assert!(
+            rows[1].ends_with(" Copied! "),
+            "the flash is the last layer over the TODO panel: {:?}",
+            rows[1]
+        );
     }
 
     fn model_picker_state(count: usize) -> ModelPicker {
