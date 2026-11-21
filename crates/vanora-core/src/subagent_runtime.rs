@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -45,6 +45,9 @@ pub const MAX_BACKGROUND_SUBAGENT_TASKS: usize = 64;
 
 /// Maximum number of background invocations running at once in one session.
 pub const MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS: usize = 8;
+
+/// Maximum child agents running at once across every run in one session.
+pub const MAX_ACTIVE_SUBAGENT_THREADS: usize = 8;
 
 /// Maximum number of characters retained for a persisted prompt.
 const MAX_PERSISTED_SUBAGENT_PROMPT_CHARS: usize = 4_000;
@@ -616,6 +619,9 @@ struct BackgroundSubagentTask {
 pub(crate) struct RunHandle {
     task_id: String,
     state: watch::Sender<BackgroundSubagentSnapshot>,
+    active_threads: std::sync::Arc<Mutex<usize>>,
+    reserved_threads: usize,
+    released: std::sync::Arc<AtomicBool>,
 }
 
 impl RunHandle {
@@ -666,6 +672,16 @@ impl RunHandle {
     ) {
         let snapshot = self.terminal_snapshot(status, output, error);
         self.publish(snapshot);
+        self.release_threads();
+    }
+
+    /// Release this run's share of the session thread cap exactly once.
+    fn release_threads(&self) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut active = lock(&self.active_threads);
+        *active = active.saturating_sub(self.reserved_threads);
     }
 }
 
@@ -682,6 +698,8 @@ pub(crate) struct RunRegistration {
 #[derive(Clone)]
 pub(crate) struct BackgroundSubagentManager {
     tasks: std::sync::Arc<Mutex<BTreeMap<String, BackgroundSubagentTask>>>,
+    /// Number of child agents reserved by live runs in this session.
+    active_threads: std::sync::Arc<Mutex<usize>>,
     runs: watch::Sender<Vec<BackgroundSubagentSnapshot>>,
     persistence: Option<std::sync::Arc<BackgroundSubagentPersistence>>,
     namespace: std::sync::Arc<str>,
@@ -726,6 +744,7 @@ impl BackgroundSubagentManager {
         }
         let manager = Self {
             tasks: std::sync::Arc::new(Mutex::new(tasks)),
+            active_threads: std::sync::Arc::new(Mutex::new(0)),
             runs: watch::channel(Vec::new()).0,
             persistence,
             namespace: std::sync::Arc::from(format!(
@@ -771,6 +790,7 @@ impl BackgroundSubagentManager {
         let cancellation = CancellationToken::new();
         let inbox = AgentQueueHandle::new_detached();
         let started_at_ms = now_ms();
+        let reserved_threads = start.tasks.len();
         let steps = steps_from_specs(&start.tasks, SubagentStepStatus::Running, started_at_ms);
         let initial = BackgroundSubagentSnapshot {
             task_id: task_id.clone(),
@@ -814,6 +834,16 @@ impl BackgroundSubagentManager {
                     );
                 }
             }
+            {
+                let mut active = lock(&self.active_threads);
+                if *active + reserved_threads > MAX_ACTIVE_SUBAGENT_THREADS {
+                    bail!(
+                        "this session already has {} active subagent threads; at most {MAX_ACTIVE_SUBAGENT_THREADS} run at once",
+                        *active
+                    );
+                }
+                *active += reserved_threads;
+            }
             tasks.insert(
                 task_id.clone(),
                 BackgroundSubagentTask {
@@ -834,7 +864,13 @@ impl BackgroundSubagentManager {
         self.publish_runs();
 
         Ok(RunRegistration {
-            run: RunHandle { task_id, state },
+            run: RunHandle {
+                task_id,
+                state,
+                active_threads: self.active_threads.clone(),
+                reserved_threads,
+                released: std::sync::Arc::new(AtomicBool::new(false)),
+            },
             cancellation,
             inbox,
         })
@@ -915,6 +951,7 @@ impl BackgroundSubagentManager {
                 persistence.settle(&task_id_for_persistence, &snapshot, now_ms());
             }
             run_for_task.publish(snapshot);
+            run_for_task.release_threads();
             {
                 let mut tasks = lock(&task_registry);
                 if let Some(task) = tasks.get_mut(&task_id_for_persistence)
@@ -1473,6 +1510,32 @@ mod background_persistence_tests {
         assert!(
             tasks.get(&task_id).unwrap().inbox.is_none(),
             "a settled task must drop its inbox"
+        );
+    }
+
+    #[test]
+    fn thread_cap_blocks_new_runs_and_releases_on_settle() {
+        let manager = BackgroundSubagentManager::new();
+        let mut runs = Vec::new();
+        for _ in 0..4 {
+            runs.push(
+                manager
+                    .begin_run(test_start(BackgroundSubagentKind::Parallel, None), false)
+                    .expect("run within the cap"),
+            );
+        }
+        assert!(
+            manager
+                .begin_run(test_start(BackgroundSubagentKind::Parallel, None), false)
+                .is_err(),
+            "nine child agents exceed the eight-thread cap"
+        );
+        runs[0].run.settle(BackgroundSubagentStatus::Completed, None, None);
+        assert!(
+            manager
+                .begin_run(test_start(BackgroundSubagentKind::Parallel, None), false)
+                .is_ok(),
+            "settling a run releases its threads"
         );
     }
 
