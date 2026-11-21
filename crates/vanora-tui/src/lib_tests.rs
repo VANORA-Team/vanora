@@ -12623,3 +12623,17 @@ fn remote_history_pages_are_reassembled_oldest_first_and_only_messages() {
         ["one", "two", "three"]
     );
 }
+
+#[test]
+fn debug_log_lists_rendered_rows_with_widths_and_the_session_state() {
+    let mut app = test_app();
+    app.last_transcript_text = TranscriptText::from_rows(vec!["hello".to_owned(), "世界".to_owned()]);
+    app.current_model_value = Some("openai/gpt-5".to_owned());
+    let log = commands::debug_log_contents(&app, 80, 24);
+
+    assert!(log.contains("Terminal: 80x24"), "{log}");
+    assert!(log.contains("Total lines: 2"), "{log}");
+    assert!(log.contains("[0] (w=5) \"hello\""), "{log}");
+    assert!(log.contains("[1] (w=4) \"世界\""), "{log}");
+    assert!(log.contains("Model: openai/gpt-5"), "{log}");
+}

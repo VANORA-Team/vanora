@@ -2115,6 +2115,69 @@ pub(crate) fn handle_tui_logout_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
+/// Writes the frame's transcript rows and session identity to the debug log, the way pi's
+/// `/debug` command does.
+pub(crate) fn debug_log_contents(app: &App, width: u16, height: u16) -> String {
+    let rows: Vec<&str> = app.last_transcript_text.lines().collect();
+    let mut output = format!(
+        "Debug output at {} ms\nTerminal: {width}x{height}\nTotal lines: {}\n\n=== All rendered lines with visible widths ===\n",
+        unix_now_ms(),
+        rows.len()
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let escaped = serde_json::to_string(row).unwrap_or_else(|_| "\"\"".to_owned());
+        output.push_str(&format!(
+            "[{index}] (w={}) {escaped}\n",
+            display_width(row)
+        ));
+    }
+    output.push_str("\n=== Session ===\n");
+    if let Some(model) = app.current_model_value.as_deref() {
+        output.push_str(&format!("Model: {model}\n"));
+    }
+    output.push_str(&format!("State: {:?}\n", app.state));
+    output
+}
+
+fn write_debug_log(path: &std::path::Path, app: &App, width: u16, height: u16) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, debug_log_contents(app, width, height))
+}
+
+pub(crate) fn handle_tui_debug_command(app: &mut App, prompt: &str) -> bool {
+    if prompt.trim() != "/debug" {
+        return false;
+    }
+    let path = match user_config_dir() {
+        Ok(directory) => directory.join("vanora-debug.log"),
+        Err(error) => {
+            app.status = format!(
+                "Could not locate the debug log: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+    match write_debug_log(&path, app, width, height) {
+        Ok(()) => {
+            app.status = format!("Debug log written: {}", path.display());
+            app.follow_output();
+        }
+        Err(error) => {
+            app.status = format!(
+                "Could not write the debug log: {}",
+                sanitize_terminal_text(&error.to_string())
+            );
+        }
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
 pub(crate) fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     if prompt.trim() != "/hotkeys" {
         return false;

@@ -944,6 +944,7 @@ pub async fn run() -> Result<()> {
                                         &prompt,
                                     )
                                 }
+                                || handle_tui_debug_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_settings_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_scoped_models_command(
                                     &mut tabs[active_tab].app,
