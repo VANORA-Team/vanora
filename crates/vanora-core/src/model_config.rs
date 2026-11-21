@@ -298,6 +298,15 @@ impl ModelConfig {
     /// `VANORA_MODELS_PATH` may point to another file. Missing files mean an
     /// empty configuration; malformed files and unsupported fields are errors.
     pub fn load_default() -> Result<Self> {
+        Self::load_default_shared().map(Arc::unwrap_or_clone)
+    }
+
+    /// Share the parsed user provider file with a caller that only reads it.
+    ///
+    /// File resolution and errors match [`Self::load_default`], but the cached
+    /// parse comes back as an `Arc` instead of the deep clone `load` hands to
+    /// owners.
+    pub fn load_default_shared() -> Result<Arc<Self>> {
         let path = env::var_os("VANORA_MODELS_PATH")
             .map(PathBuf::from)
             .or_else(|| {
@@ -306,7 +315,7 @@ impl ModelConfig {
                     .map(PathBuf::from)
                     .map(|home| home.join(".vanora").join("models.json"))
             });
-        Self::load(path)
+        Self::load_shared(path)
     }
 
     /// Load one models.json file. A missing path or file yields an empty config.
@@ -314,13 +323,22 @@ impl ModelConfig {
     /// The parsed configuration is cached until the file's size or mtime
     /// changes, so repeated loads skip reading and parsing it.
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
+        Self::load_shared(path).map(Arc::unwrap_or_clone)
+    }
+
+    /// Load one models.json file and share the cached parse with the caller.
+    ///
+    /// Read-only call sites use this to skip the deep clone [`Self::load`]
+    /// performs for its owned return value. The result is a snapshot: a later
+    /// write to the file is only observed by loading it again.
+    pub fn load_shared(path: Option<PathBuf>) -> Result<Arc<Self>> {
         let Some(path) = path else {
-            return Ok(Self::default());
+            return Ok(Arc::new(Self::default()));
         };
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(Arc::new(Self::default()));
             }
             Err(error) => {
                 return Err(error)
@@ -328,14 +346,13 @@ impl ModelConfig {
             }
         };
         if let Some(config) = MODELS_JSON_CACHE.cached(&path, &metadata) {
-            return Ok((*config).clone());
+            return Ok(config);
         }
         let config = Self::parse(&path)?;
         if fs::metadata(&path).is_ok_and(|current| same_file_stamp(&current, &metadata)) {
-            let config = MODELS_JSON_CACHE.store(&path, &metadata, config);
-            return Ok((*config).clone());
+            return Ok(MODELS_JSON_CACHE.store(&path, &metadata, config));
         }
-        Ok(config)
+        Ok(Arc::new(config))
     }
 
     fn parse(path: &Path) -> Result<Self> {
@@ -1222,23 +1239,24 @@ where
 ///
 /// A missing file is an empty store that may be persisted. An unreadable or
 /// malformed file keeps the prior behavior: the error is reported on stderr,
-/// the store is empty, and nothing is persisted.
-fn load_model_catalog_store(store_path: &Path) -> (BTreeMap<String, Value>, bool) {
+/// the store is empty, and nothing is persisted. Callers share the parse and
+/// clone it with [`Arc::make_mut`] only when they write an entry.
+fn load_model_catalog_store_shared(store_path: &Path) -> (Arc<BTreeMap<String, Value>>, bool) {
     let metadata = match fs::metadata(store_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (BTreeMap::new(), true);
+            return (Arc::new(BTreeMap::new()), true);
         }
         Err(error) => {
             eprintln!(
                 "vanora: cannot read model catalog cache {}: {error}",
                 store_path.display()
             );
-            return (BTreeMap::new(), false);
+            return (Arc::new(BTreeMap::new()), false);
         }
     };
     if let Some(store) = MODEL_STORE_CACHE.cached(store_path, &metadata) {
-        return ((*store).clone(), true);
+        return (store, true);
     }
     match fs::read(store_path) {
         Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, Value>>(&bytes) {
@@ -1246,28 +1264,36 @@ fn load_model_catalog_store(store_path: &Path) -> (BTreeMap<String, Value>, bool
                 if fs::metadata(store_path)
                     .is_ok_and(|current| same_file_stamp(&current, &metadata))
                 {
-                    let store = MODEL_STORE_CACHE.store(store_path, &metadata, store);
-                    return ((*store).clone(), true);
+                    return (MODEL_STORE_CACHE.store(store_path, &metadata, store), true);
                 }
-                (store, true)
+                (Arc::new(store), true)
             }
             Err(error) => {
                 eprintln!(
                     "vanora: cannot parse model catalog cache {}: {error}",
                     store_path.display()
                 );
-                (BTreeMap::new(), false)
+                (Arc::new(BTreeMap::new()), false)
             }
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (Arc::new(BTreeMap::new()), true)
+        }
         Err(error) => {
             eprintln!(
                 "vanora: cannot read model catalog cache {}: {error}",
                 store_path.display()
             );
-            (BTreeMap::new(), false)
+            (Arc::new(BTreeMap::new()), false)
         }
     }
+}
+
+/// Owned wrapper over [`load_model_catalog_store_shared`] for the store tests.
+#[cfg(test)]
+fn load_model_catalog_store(store_path: &Path) -> (BTreeMap<String, Value>, bool) {
+    let (store, can_persist) = load_model_catalog_store_shared(store_path);
+    (Arc::unwrap_or_clone(store), can_persist)
 }
 
 async fn refresh_provider_model_catalog_inner(
@@ -1289,7 +1315,7 @@ async fn refresh_provider_model_catalog_inner(
     };
     let data_dir = PathBuf::from(home).join(".vanora");
     let store_path = data_dir.join("models-store.json");
-    let (mut store, can_persist) = load_model_catalog_store(&store_path);
+    let (mut store, can_persist) = load_model_catalog_store_shared(&store_path);
     let stored = store.get(provider_id).cloned().and_then(|value| {
         match parse_remote_model_catalog_cache(provider_id, value) {
             Ok(cache) => Some(cache),
@@ -1317,7 +1343,7 @@ async fn refresh_provider_model_catalog_inner(
             if let Some(cache) = refresh.cache {
                 match serde_json::to_value(cache) {
                     Ok(cache) => {
-                        store.insert(provider_id.to_owned(), cache);
+                        Arc::make_mut(&mut store).insert(provider_id.to_owned(), cache);
                         if can_persist
                             && let Err(error) =
                                 persist_model_catalog_store(&data_dir, &store_path, &store)
@@ -1394,12 +1420,12 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
             (data_dir, store_path)
         });
     let (mut store, can_persist) = match &store_paths {
-        Some((_, store_path)) => load_model_catalog_store(store_path),
+        Some((_, store_path)) => load_model_catalog_store_shared(store_path),
         None => {
             eprintln!(
                 "vanora: cannot locate the home directory; Radius models will not be persisted"
             );
-            (BTreeMap::new(), false)
+            (Arc::new(BTreeMap::new()), false)
         }
     };
 
@@ -1444,7 +1470,7 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
     let imported_legacy = stored.is_none() && authoritative;
     if imported_legacy {
         let checked_at = radius_catalog_checked_at();
-        store.insert(
+        Arc::make_mut(&mut store).insert(
             "radius".to_owned(),
             radius_models_store_entry(&models, checked_at),
         );
@@ -1459,7 +1485,7 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
         Ok(config) => {
             let models = radius_gateway_models("radius", &config);
             replace_authoritative_dynamic_provider_models("radius", models.clone());
-            store.insert(
+            Arc::make_mut(&mut store).insert(
                 "radius".to_owned(),
                 radius_models_store_entry(&models, radius_catalog_checked_at()),
             );
@@ -1587,6 +1613,24 @@ mod model_config_tests {
         let second = ModelConfig::load(Some(file.path().to_path_buf())).unwrap_err();
         assert_eq!(first.to_string(), second.to_string());
         assert!(second.to_string().contains("parse model configuration"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_shared_reuses_the_cached_parse_while_load_returns_an_owned_copy() {
+        const PROVIDERS: &str = r#"{"providers":{"aa":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m"}]}}}"#;
+
+        let file = write_models(PROVIDERS);
+        let path = file.path().to_path_buf();
+        let first = ModelConfig::load_shared(Some(path.clone())).unwrap();
+        let second = ModelConfig::load_shared(Some(path.clone())).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "read-only loads share one cached parse"
+        );
+
+        let owned = ModelConfig::load(Some(path)).unwrap();
+        assert_eq!(owned.provider_ids().collect::<Vec<_>>(), ["aa"]);
     }
 
     #[cfg(unix)]

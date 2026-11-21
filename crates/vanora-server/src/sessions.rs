@@ -1104,9 +1104,10 @@ impl SessionManager {
     /// Return the models this server can select using its current provider
     /// credentials and model configuration.
     pub(crate) async fn available_models(&self) -> Result<Vec<ServerModelInfo>> {
-        let model_config = ModelConfig::load_default()?;
+        let model_config = ModelConfig::load_default_shared()?;
         let mut providers =
-            configured_chat_models_with_config(None, None, None, None, Some(&model_config)).await?;
+            configured_chat_models_with_config(None, None, None, None, Some(model_config.as_ref()))
+                .await?;
 
         // A server may have received a provider key or endpoint explicitly on
         // its command line. Global discovery intentionally does not treat the
@@ -1122,7 +1123,7 @@ impl SessionManager {
                     None,
                     self.config.api_key_override.clone(),
                     self.config.base_url_override.as_deref(),
-                    Some(&model_config),
+                    Some(model_config.as_ref()),
                 )
                 .await?,
             );

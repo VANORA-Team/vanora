@@ -659,7 +659,7 @@ async fn oauth_credential(
 
 /// Reload the authenticated model catalog for one provider after login.
 pub async fn login_provider_models(provider_id: &str) -> Result<Vec<ModelRecord>> {
-    let model_config = ModelConfig::load_default()?;
+    let model_config = ModelConfig::load_default_shared()?;
     let provider = model_config
         .provider_kind(provider_id)?
         .or_else(|| provider_id.parse::<ProviderKind>().ok());
@@ -671,7 +671,7 @@ pub async fn login_provider_models(provider_id: &str) -> Result<Vec<ModelRecord>
         None,
         None,
         None,
-        Some(&model_config),
+        Some(model_config.as_ref()),
     )
     .await?;
     Ok(configured

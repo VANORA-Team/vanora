@@ -69,11 +69,6 @@ pub(crate) fn transcript_dock(
     width: u16,
     output_width: usize,
 ) -> (Vec<Line<'static>>, DockPickerRows) {
-    // The login panel owns a worker and its own phase state, which this cache does not key on; a
-    // login frame is rare, so it builds its rows instead.
-    if app.login.is_some() {
-        return dock_rows(app, width, output_width);
-    }
     let key = dock_fingerprint(app, width, output_width);
     let mut cache = app.overlay_rows.borrow_mut();
     let cached = cache.dock.as_ref().and_then(|(cached_key, rows, hits)| {
@@ -395,13 +390,29 @@ fn document_fingerprint(app: &App) -> u64 {
     f.finish()
 }
 
+/// The fingerprint of every input the dock rows read, one section per picker.
 fn dock_fingerprint(app: &App, width: u16, output_width: usize) -> u64 {
     let mut f = OverlayFingerprint::new()
         .len(usize::from(width))
         .len(output_width)
         .u64(app.keymap.revision())
         .str(&theme::active_name());
-    f = match &app.thinking_picker {
+    f = fingerprint_dock_thinking_picker(f, app);
+    f = fingerprint_dock_theme_picker(f, app);
+    f = fingerprint_dock_permission_preset_picker(f, app);
+    f = fingerprint_dock_session_picker(f, app);
+    f = fingerprint_dock_branch_picker(f, app);
+    f = fingerprint_dock_tree_label_edit(f, app);
+    f = fingerprint_dock_settings_picker(f, app);
+    f = fingerprint_dock_trust_picker(f, app);
+    f = fingerprint_dock_model_picker(f, app);
+    f = fingerprint_dock_scoped_models_editor(f, app);
+    f = fingerprint_dock_login_panel(f, app);
+    f.finish()
+}
+
+fn fingerprint_dock_thinking_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.thinking_picker {
         Some(picker) => {
             let mut f = f.bool(true).len(picker.selected).len(picker.items.len());
             for item in &picker.items {
@@ -410,8 +421,11 @@ fn dock_fingerprint(app: &App, width: u16, output_width: usize) -> u64 {
             f.str(thinking_selection_label(app.thinking_selection))
         }
         None => f.bool(false),
-    };
-    f = match &app.theme_picker {
+    }
+}
+
+fn fingerprint_dock_theme_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.theme_picker {
         Some(picker) => {
             let mut f = f.bool(true).len(picker.selected).len(picker.items.len());
             for item in &picker.items {
@@ -420,33 +434,52 @@ fn dock_fingerprint(app: &App, width: u16, output_width: usize) -> u64 {
             f.str(&theme::active_setting())
         }
         None => f.bool(false),
-    };
-    f = match &app.permission_preset_picker {
+    }
+}
+
+fn fingerprint_dock_permission_preset_picker(
+    f: OverlayFingerprint,
+    app: &App,
+) -> OverlayFingerprint {
+    match &app.permission_preset_picker {
         Some(picker) => f.bool(true).len(picker.selected).str(
             app.permission_preset
                 .map(permission_preset_label)
                 .unwrap_or_default(),
         ),
         None => f.bool(false),
-    };
-    f = match &app.session_picker {
+    }
+}
+
+fn fingerprint_dock_session_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.session_picker {
         Some(picker) => fingerprint_session_picker(f.bool(true), picker)
             // The row ages change on a minute boundary.
             .u64(unix_now_ms() / 60_000),
         None => f.bool(false),
-    };
-    f = match &app.branch_picker {
+    }
+}
+
+fn fingerprint_dock_branch_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.branch_picker {
         Some(picker) => fingerprint_branch_picker(f.bool(true), picker),
         None => f.bool(false),
-    };
-    f = f.bool(app.tree_label_edit.is_some());
-    if let Some(editor) = &app.tree_label_edit {
-        f = f
+    }
+}
+
+fn fingerprint_dock_tree_label_edit(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    let f = f.bool(app.tree_label_edit.is_some());
+    match &app.tree_label_edit {
+        Some(editor) => f
             .str(&editor.target.to_string())
             .str(&editor.text)
-            .len(editor.cursor);
+            .len(editor.cursor),
+        None => f,
     }
-    f = match &app.settings_picker {
+}
+
+fn fingerprint_dock_settings_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.settings_picker {
         // The settings list never shows together with the pickers it opens.
         Some(picker)
             if app.model_picker.is_none()
@@ -462,12 +495,18 @@ fn dock_fingerprint(app: &App, width: u16, output_width: usize) -> u64 {
             f
         }
         _ => f.bool(false),
-    };
-    f = match &app.trust_picker {
+    }
+}
+
+fn fingerprint_dock_trust_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.trust_picker {
         Some(picker) => fingerprint_trust_picker(f.bool(true), picker),
         None => f.bool(false),
-    };
-    f = match &app.model_picker {
+    }
+}
+
+fn fingerprint_dock_model_picker(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.model_picker {
         Some(picker) => {
             let mut f = f
                 .bool(true)
@@ -494,8 +533,11 @@ fn dock_fingerprint(app: &App, width: u16, output_width: usize) -> u64 {
             f
         }
         None => f.bool(false),
-    };
-    f = match &app.scoped_models_editor {
+    }
+}
+
+fn fingerprint_dock_scoped_models_editor(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.scoped_models_editor {
         Some(editor) => {
             let mut f = f.bool(true).len(editor.selected).len(editor.items.len());
             for item in &editor.items {
@@ -518,8 +560,14 @@ fn dock_fingerprint(app: &App, width: u16, output_width: usize) -> u64 {
             }
         }
         None => f.bool(false),
-    };
-    f.finish()
+    }
+}
+
+fn fingerprint_dock_login_panel(f: OverlayFingerprint, app: &App) -> OverlayFingerprint {
+    match &app.login {
+        Some(login) => f.bool(true).u64(login.panel_fingerprint()),
+        None => f.bool(false),
+    }
 }
 
 /// Appends the rows that stay in the scrolling document.
@@ -2476,6 +2524,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::text::Line;
 
     use super::*;
@@ -3301,6 +3350,29 @@ mod tests {
         app.model_picker.as_mut().expect("the picker").selected = 1;
         let after = rows_text(&transcript_dock(&app, 80, 80).0);
         assert_ne!(before, after, "a selection change rebuilds the dock");
+    }
+
+    #[test]
+    fn the_dock_row_cache_serves_the_login_panel() {
+        let mut app = app_with(crate::login::open_test_auth_type_panel);
+        let first = rows_text(&transcript_dock(&app, 80, 80).0);
+        let second = rows_text(&transcript_dock(&app, 80, 80).0);
+        assert_eq!(first, second, "the same login state paints the same dock");
+        assert_eq!(
+            app.overlay_rows.borrow().hits,
+            1,
+            "the login panel rows come from the dock cache"
+        );
+
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert!(crate::login::handle_key(&mut app, down));
+        let changed = rows_text(&transcript_dock(&app, 80, 80).0);
+        assert_ne!(first, changed, "a login selection change rebuilds the dock");
+        assert_eq!(
+            app.overlay_rows.borrow().hits,
+            1,
+            "the changed login state is not served from the cache"
+        );
     }
 
     #[test]

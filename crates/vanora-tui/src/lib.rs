@@ -2631,7 +2631,16 @@ impl Transcript {
 
     fn build_render_cache(&self, key: &RenderKey) -> RenderCache {
         let mut state = TranscriptParseState::default();
-        let blocks = self.parse_transcript_blocks(&self.text, 0, self.text.len(), &mut state, key);
+        let blocks = self.parse_transcript_blocks(
+            &self.text,
+            0,
+            self.text.len(),
+            &mut state,
+            key,
+            // A full build reads the whole text once; a later tail refresh splits the streamed
+            // segment it re-parses.
+            false,
+        );
         let mut cache = RenderCache {
             key: key.clone(),
             plain: Arc::new(Vec::new()),
@@ -2676,8 +2685,14 @@ impl Transcript {
                     .is_some_and(widgets::text::is_blank_row)
             }),
         };
-        let tail =
-            self.parse_transcript_blocks(&self.text, consumed, self.text.len(), &mut state, key);
+        let tail = self.parse_transcript_blocks(
+            &self.text,
+            consumed,
+            self.text.len(),
+            &mut state,
+            key,
+            true,
+        );
         let tail_was_empty = tail.is_empty();
         cache.blocks.extend(tail);
         if tail_was_empty && let Some(last) = cache.blocks.last_mut() {
@@ -2812,6 +2827,7 @@ impl Transcript {
             block.text_end,
             &mut state,
             key,
+            false,
         );
         let mut content = BlockRows::default();
         let mut tools = Vec::new();
@@ -3484,6 +3500,11 @@ impl RenderedTranscript<'_> {
 }
 
 impl Transcript {
+    /// Parses the transcript text between `from` and `limit` into cached blocks.
+    ///
+    /// `split_blank_lines` ends a block at every blank line outside a fence, which is what makes a
+    /// streamed segment re-parse one block per frame instead of whole: the settled blocks are
+    /// retained and only the block after the last blank line is parsed again.
     fn parse_transcript_blocks(
         &self,
         text: &str,
@@ -3491,6 +3512,7 @@ impl Transcript {
         limit: usize,
         state: &mut TranscriptParseState,
         key: &RenderKey,
+        split_blank_lines: bool,
     ) -> Vec<CachedBlock> {
         let limit = limit.min(text.len());
         if from > limit {
@@ -3505,24 +3527,33 @@ impl Transcript {
             let marker = next_transcript_marker(rest);
             let segment_end = marker.map_or(limit, |(position, _)| offset + position);
             if segment_end > offset {
-                let segment = &text[offset..segment_end];
-                let start = transcript_block_start(&open, state);
-                let kind = if state.in_markdown {
-                    TranscriptBlockKind::Markdown
-                } else {
-                    TranscriptBlockKind::RawText
-                };
-                let mut atom = TranscriptAtom::new(offset, segment_end, kind);
-                atom.thinking_run = state.thinking.current;
-                append_transcript_segment(
-                    &mut atom,
-                    segment,
-                    state.in_markdown,
-                    &mut state.markdown,
-                    width,
-                    state.thinking.current.is_some(),
-                );
-                push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                let mut chunk_start = offset;
+                // A chunk ends at a blank line, so it is the whole of a markdown block and its
+                // rows do not depend on the text after it.
+                while chunk_start < segment_end {
+                    let start = transcript_block_start(&open, state);
+                    let kind = if state.in_markdown {
+                        TranscriptBlockKind::Markdown
+                    } else {
+                        TranscriptBlockKind::RawText
+                    };
+                    let mut atom = TranscriptAtom::new(chunk_start, segment_end, kind);
+                    atom.thinking_run = state.thinking.current;
+                    let chunk_end = append_transcript_piece(
+                        &mut atom,
+                        text,
+                        chunk_start,
+                        segment_end,
+                        state.in_markdown,
+                        &mut state.markdown,
+                        width,
+                        state.thinking.current.is_some(),
+                        split_blank_lines,
+                    );
+                    atom.text_end = chunk_end;
+                    push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                    chunk_start = chunk_end;
+                }
                 offset = segment_end;
             }
 
@@ -3566,13 +3597,16 @@ impl Transcript {
                     let marker_body = &marker_rest[TOOL_DETAIL_MARKER_PREFIX.len()..];
                     let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
                         // Unterminated marker: the rest of the text renders literally.
-                        append_transcript_segment(
+                        append_transcript_piece(
                             &mut atom,
                             marker_rest,
+                            0,
+                            marker_rest.len(),
                             state.in_markdown,
                             &mut state.markdown,
                             width,
                             state.thinking.current.is_some(),
+                            false,
                         );
                         atom.text_end = limit;
                         push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
@@ -3608,13 +3642,16 @@ impl Transcript {
                     let marker_body = &marker_rest[TRANSCRIPT_IMAGE_MARKER_PREFIX.len()..];
                     let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
                         // Unterminated marker: the rest of the text renders literally.
-                        append_transcript_segment(
+                        append_transcript_piece(
                             &mut atom,
                             marker_rest,
+                            0,
+                            marker_rest.len(),
                             state.in_markdown,
                             &mut state.markdown,
                             width,
                             state.thinking.current.is_some(),
+                            false,
                         );
                         atom.text_end = limit;
                         push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
@@ -3678,13 +3715,16 @@ impl Transcript {
                         let marker_body =
                             &marker_rest[TRANSCRIPT_THEME_STYLE_MARKER_PREFIX.len()..];
                         let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
-                            append_transcript_segment(
+                            append_transcript_piece(
                                 &mut atom,
                                 marker_rest,
+                                0,
+                                marker_rest.len(),
                                 state.in_markdown,
                                 &mut state.markdown,
                                 width,
                                 state.thinking.current.is_some(),
+                                false,
                             );
                             atom.text_end = limit;
                             push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
@@ -9171,7 +9211,15 @@ fn fullscreen_exit_output_text(
     }
 }
 
+/// The most document rows a fullscreen exit prints. A conversation can be thousands of rows, and
+/// the exit dump only has to leave the tail in the terminal's scrollback.
+const FULLSCREEN_EXIT_MAX_ROWS: usize = 200;
+
 /// Render the active tab's transcript as ANSI rows for the fullscreen exit dump.
+///
+/// At most `FULLSCREEN_EXIT_MAX_ROWS` document rows are rendered: the dump keeps the end of the
+/// conversation, where the work that just finished is, and a one-row notice says how many rows
+/// before it were left out. A transcript that fits is rendered whole, notice-free.
 fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
     const CHUNK_ROWS: usize = 512;
     let width = width.max(1);
@@ -9193,8 +9241,12 @@ fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
     app.transcript.with_rendered(&request, |rendered| {
         let lines = TranscriptLines::with_cached(document_prefix, rendered, Vec::new());
         let total = lines.line_count();
-        let mut rows = Vec::new();
-        let mut offset = 0;
+        let omitted = total.saturating_sub(FULLSCREEN_EXIT_MAX_ROWS);
+        let mut rows = Vec::with_capacity(total.min(FULLSCREEN_EXIT_MAX_ROWS) + 1);
+        if omitted > 0 {
+            rows.push(format!("[{omitted} earlier rows omitted]"));
+        }
+        let mut offset = omitted;
         while offset < total {
             let chunk_rows = (total - offset).min(CHUNK_ROWS);
             let height = u16::try_from(chunk_rows).unwrap_or(u16::MAX).max(1);
@@ -9459,46 +9511,95 @@ impl TerminationSignal {
     }
 }
 
-fn next_terminal_event(
+/// The terminal events one loop iteration applies, oldest first.
+///
+/// The loop paints at most one frame per iteration and a frame is a frame deadline away, so a
+/// burst of keys applied one per iteration arrives at the frame rate. A batch applies the key
+/// presses the terminal already delivered before the next paint instead.
+///
+/// The batch keeps one event past the first key when that event is another key press, up to
+/// `MAX_DRAINED_KEY_EVENTS`. The first event that is not a plain key press (a mouse event, a
+/// paste, a resize, a focus change, a key release) ends the batch and is pushed back for the
+/// next iteration. An empty queue yields an empty batch.
+fn drain_terminal_events(
     deferred: &mut VecDeque<Event>,
     pending_input: &mut VecDeque<u8>,
-) -> Result<Option<Event>> {
-    if let Some(event) = pending_input_event(pending_input) {
-        return Ok(Some(event));
+) -> Result<Vec<Event>> {
+    let mut events = Vec::new();
+    // The bytes the startup palette query cached are the oldest input, then the events a handler
+    // put back.
+    while events.len() < MAX_DRAINED_KEY_EVENTS {
+        let Some(event) = pending_input_event(pending_input) else {
+            break;
+        };
+        events.push(event);
     }
-    if let Some(event) = deferred.pop_front() {
-        return Ok(Some(event));
+    while let Some(event) = deferred.pop_front() {
+        if events.len() >= MAX_DRAINED_KEY_EVENTS || !is_applied_key(&event) {
+            deferred.push_front(event);
+            return Ok(events);
+        }
+        events.push(event);
     }
-    if !event::poll(Duration::ZERO).context("poll terminal input")? {
-        return Ok(None);
-    }
-
-    let event = event::read().context("read terminal input")?;
-    // A pointer that reports every cell would otherwise queue one frame per sample: the loop
-    // handles one event per iteration, so a drag would trail the pointer and keep moving after
-    // the button is released. The handlers place the pointer by position, so only the newest
-    // sample is worth painting; anything else waiting ends the batch and is handled next.
-    let mut latest = event;
-    if is_pointer_motion(&latest) {
-        for _ in 0..MAX_COALESCED_MOTION {
-            if !event::poll(Duration::ZERO).context("poll terminal input")? {
-                break;
-            }
-            let pending = event::read().context("read terminal input")?;
-            match coalesce_pointer_motion(pending) {
-                Ok(newest) => latest = newest,
-                Err(queued) => {
-                    deferred.push_back(queued);
+    while events.len() < MAX_DRAINED_KEY_EVENTS {
+        if !event::poll(Duration::ZERO).context("poll terminal input")? {
+            break;
+        }
+        let pending = event::read().context("read terminal input")?;
+        // A pointer that reports every cell would otherwise queue one frame per sample: a drag
+        // would trail the pointer and keep moving after the button is released. The handlers
+        // place the pointer by position, so only the newest sample is worth painting; anything
+        // else waiting ends the batch and is handled next.
+        if is_pointer_motion(&pending) {
+            let mut latest = pending;
+            let mut queued = None;
+            for _ in 0..MAX_COALESCED_MOTION {
+                if !event::poll(Duration::ZERO).context("poll terminal input")? {
                     break;
                 }
+                let pending = event::read().context("read terminal input")?;
+                match coalesce_pointer_motion(pending) {
+                    Ok(newest) => latest = newest,
+                    Err(queued_event) => {
+                        queued = Some(queued_event);
+                        break;
+                    }
+                }
             }
+            if let Some(queued) = queued {
+                deferred.push_front(queued);
+            }
+            if events.is_empty() {
+                events.push(latest);
+            } else {
+                deferred.push_front(latest);
+            }
+            break;
         }
+        if !is_applied_key(&pending) {
+            if events.is_empty() {
+                events.push(pending);
+            } else {
+                deferred.push_front(pending);
+            }
+            break;
+        }
+        events.push(pending);
     }
-    Ok(Some(latest))
+    Ok(events)
 }
 
 /// The most motion samples one loop iteration folds into a single paint.
 const MAX_COALESCED_MOTION: usize = 256;
+
+/// The most key presses one loop iteration applies before it paints.
+const MAX_DRAINED_KEY_EVENTS: usize = 32;
+
+/// Whether `event` is a key press the input handlers apply: a press or an autorepeat, never a
+/// release, and never anything that is not a key.
+fn is_applied_key(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release)
+}
 
 /// Whether `event` moves the pointer without changing the buttons or the wheel.
 fn is_pointer_motion(event: &Event) -> bool {
@@ -10255,7 +10356,9 @@ pub async fn run() -> Result<()> {
     const THEME_CHECK: Duration = Duration::from_secs(1);
     let mut last_theme_check = Instant::now();
 
-    loop {
+    // The batch of terminal events below can end the session (`Action::Quit`, a closed tab), and
+    // that has to leave the loop instead of only the batch.
+    'session: loop {
         let mut changed = false;
         while let Some((tab_id, event)) = deferred_events.pop_front() {
             dispatch_worker_event_with_notification(
@@ -10399,8 +10502,8 @@ pub async fn run() -> Result<()> {
             changed = true;
         }
 
-        if let Some(terminal_event) =
-            next_terminal_event(&mut deferred_terminal_events, &mut pending_input)?
+        for terminal_event in
+            drain_terminal_events(&mut deferred_terminal_events, &mut pending_input)?
         {
             // Every terminal event repaints the frame, except a left drag that repeats the cell
             // or the scrollbar row the pointer already covers: that paints the frame that is
@@ -10493,7 +10596,7 @@ pub async fn run() -> Result<()> {
                         );
                     }
                     match action {
-                        Action::Quit => break,
+                        Action::Quit => break 'session,
                         Action::Submit(prompt) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             let queue_tx = tabs[active_tab].queue_tx.clone();
@@ -11154,7 +11257,7 @@ pub async fn run() -> Result<()> {
                             )
                             .await?
                             {
-                                break;
+                                break 'session;
                             }
                         }
                         Action::NextTab => {
@@ -11976,7 +12079,7 @@ pub async fn run() -> Result<()> {
                                 )
                                 .await?
                                 {
-                                    break;
+                                    break 'session;
                                 }
                             } else {
                                 active_tab = index;
@@ -19630,20 +19733,34 @@ enum TranscriptMarkerKind {
     ThinkingEnd,
 }
 
-/// Appends one transcript segment to the atom being parsed.
+/// Appends one piece of a transcript segment to the atom being parsed and returns the offset just
+/// past what it consumed.
 ///
 /// A markdown segment renders its rows here; the surrounding theme-style markers carry the colours
-/// the block adds to them.
-fn append_transcript_segment(
+/// the block adds to them. With `stop_at_cut` the piece ends at the end of the first blank line
+/// outside a fence, where the markdown renderer can stop: the rows it rendered do not depend on
+/// the text after that line, so the next piece continues the segment from the layout this one
+/// leaves behind and renders what rendering the whole segment would. A raw piece splits at its
+/// first blank line, which its line-per-row rendering also keeps identical.
+#[allow(clippy::too_many_arguments)] // Mirrors the parse state the piece reads.
+fn append_transcript_piece(
     atom: &mut TranscriptAtom,
     text: &str,
+    start: usize,
+    limit: usize,
     markdown_enabled: bool,
     layout: &mut MarkdownLayout,
     width: usize,
     thinking: bool,
-) {
-    let mut content = if markdown_enabled {
-        let rows = widgets::markdown::markdown_lines(text, layout, width);
+    stop_at_cut: bool,
+) -> usize {
+    let piece = &text[start..limit];
+    let (mut content, cut) = if markdown_enabled {
+        let rows = if stop_at_cut {
+            widgets::markdown::markdown_lines_to_cut(piece, layout, width)
+        } else {
+            widgets::markdown::markdown_lines(piece, layout, width)
+        };
         let mut content = rows.lines;
         if rows.ends_with_newline {
             if content.is_empty() {
@@ -19651,9 +19768,25 @@ fn append_transcript_segment(
             }
             content.push(Line::default());
         }
-        content
+        let cut = rows.used_lines.map(|lines| {
+            // Newlines are what the renderer counts lines by, and they are the bytes the piece
+            // and the text it came from share, so the line count maps straight back to an offset.
+            start
+                + piece
+                    .split_inclusive('\n')
+                    .take(lines)
+                    .map(str::len)
+                    .sum::<usize>()
+        });
+        (content, cut)
+    } else if stop_at_cut {
+        let cut = piece.find("\n\n").map(|blank| start + blank + 2);
+        (
+            widgets::text::raw_rows(&text[start..cut.unwrap_or(limit)]),
+            cut,
+        )
     } else {
-        widgets::text::raw_rows(text)
+        (widgets::text::raw_rows(piece), None)
     };
     if thinking {
         for row in &mut content {
@@ -19663,6 +19796,7 @@ fn append_transcript_segment(
         }
     }
     atom.append(&content);
+    cut.unwrap_or(limit)
 }
 
 /// Appends the closer of a fence the markdown segment left open to the atom being parsed.
@@ -22158,21 +22292,48 @@ mod tests {
     }
 
     /// The ANSI predecessor of `append_transcript_segment`; only this oracle renders strings.
+    ///
+    /// `thinking` is whether the segment is inside a shown reasoning run: pi renders reasoning
+    /// text with an italic prose style, so the oracle italicizes the same rows the cached
+    /// renderer does.
     fn legacy_append_transcript_segment(
         rendered: &mut String,
         text: &str,
         markdown_enabled: bool,
         layout: &mut MarkdownLayout,
         width: usize,
+        thinking: bool,
     ) {
-        if markdown_enabled {
+        let terminated = if markdown_enabled {
             let rows = widgets::markdown::markdown_lines(text, layout, width);
-            rendered.push_str(&crate::widgets::text::to_ansi(&rows.lines));
-            if rows.ends_with_newline {
-                rendered.push('\n');
-            }
+            let terminated = rows.ends_with_newline;
+            let mut lines = rows.lines;
+            legacy_italicize(&mut lines, thinking);
+            rendered.push_str(&crate::widgets::text::to_ansi(&lines));
+            terminated
+        } else if thinking {
+            let mut lines = widgets::text::raw_rows(text);
+            legacy_italicize(&mut lines, true);
+            rendered.push_str(&crate::widgets::text::to_ansi(&lines));
+            false
         } else {
             rendered.push_str(text);
+            false
+        };
+        if terminated {
+            rendered.push('\n');
+        }
+    }
+
+    /// The italic the reasoning prose style adds, the way `append_transcript_segment` adds it.
+    fn legacy_italicize(lines: &mut [Line<'static>], thinking: bool) {
+        if !thinking {
+            return;
+        }
+        for row in lines {
+            for span in &mut row.spans {
+                span.style = span.style.add_modifier(Modifier::ITALIC);
+            }
         }
     }
 
@@ -22274,6 +22435,7 @@ mod tests {
         let mut band_start = None;
         let mut markdown = MarkdownLayout::default();
         let mut in_markdown = false;
+        let mut in_thinking = false;
         let mut rest = transcript.text.as_str();
         loop {
             let mut next_position = None;
@@ -22302,6 +22464,7 @@ mod tests {
                     in_markdown,
                     &mut markdown,
                     width,
+                    in_thinking,
                 );
                 break;
             };
@@ -22312,6 +22475,7 @@ mod tests {
                 in_markdown,
                 &mut markdown,
                 width,
+                in_thinking,
             );
             rest = &rest[marker_start..];
 
@@ -22347,6 +22511,7 @@ mod tests {
                             in_markdown,
                             &mut markdown,
                             width,
+                            in_thinking,
                         );
                         break;
                     };
@@ -22386,6 +22551,7 @@ mod tests {
                             in_markdown,
                             &mut markdown,
                             width,
+                            in_thinking,
                         );
                         break;
                     };
@@ -22410,10 +22576,12 @@ mod tests {
                         };
                         rest = &after_start[end + THINKING_END_MARKER.len()..];
                     } else {
+                        in_thinking = true;
                         rest = &rest[THINKING_START_MARKER.len()..];
                     }
                 }
                 TranscriptMarkerKind::ThinkingEnd => {
+                    in_thinking = false;
                     rest = &rest[THINKING_END_MARKER.len()..];
                 }
                 TranscriptMarkerKind::ThemeStyle => {
@@ -22433,6 +22601,7 @@ mod tests {
                             in_markdown,
                             &mut markdown,
                             width,
+                            in_thinking,
                         );
                         break;
                     };
@@ -22957,6 +23126,79 @@ mod tests {
         }
         transcript.record_tool_end("stream-call", "done\n".to_owned(), false, Some(9), None);
         render_cache_assert_matches_legacy(&transcript, &expanded, None, 60, false);
+    }
+
+    /// The cached rows of `transcript`, wiped afterwards so the next render reads it anew.
+    fn cached_rows(transcript: &Transcript, width: usize) -> Vec<Line<'static>> {
+        transcript.with_rendered(
+            &TranscriptRenderRequest {
+                expanded: &HashSet::new(),
+                all_tool_details_expanded: false,
+                focused: None,
+                width,
+                workspace_root: None,
+                hide_thinking: false,
+                toggled_thinking: &HashSet::new(),
+                tool_details_key: "Ctrl+O",
+            },
+            |rendered| {
+                (0..rendered.line_count())
+                    .map(|index| rendered.line(index).clone())
+                    .collect::<Vec<_>>()
+            },
+        )
+    }
+
+    #[test]
+    fn a_streamed_tail_settles_at_its_blank_lines_and_renders_like_one_parse() {
+        init_test_theme();
+        let expanded = HashSet::new();
+        let chunks = [
+            "first paragraph that streams in.\n",
+            "\n",
+            "second paragraph, longer than the first one so that it has to wrap.\n",
+            "\n",
+            "- a list item, whose blank line still ends the block\n",
+            "\n",
+            "```rust\n",
+            "fn main() {}\n",
+            "\n",
+            "```\n",
+            "\n",
+            "trailing paragraph\n",
+        ];
+        let mut streamed = Transcript::default();
+        streamed.begin_markdown();
+        for chunk in chunks {
+            streamed.push_str(chunk);
+            // The legacy renderer parses the whole text once, so every frame proves the blocks the
+            // tail settled on render what one parse of the same text renders.
+            render_cache_assert_matches_legacy(&streamed, &expanded, None, 40, false);
+        }
+        streamed.end_markdown();
+
+        let settled = streamed.text.rfind("\n\n").map_or(0, |blank| blank + 2);
+        {
+            let cache = streamed.cache.borrow();
+            let cache = cache
+                .as_ref()
+                .expect("the streamed render filled the cache");
+            let tail = cache.blocks.last().expect("the transcript has blocks");
+            assert_eq!(
+                tail.text_start, settled,
+                "the tail re-parses only the block after the last blank line"
+            );
+        }
+
+        let mut whole = Transcript::default();
+        whole.begin_markdown();
+        whole.push_str(&chunks.concat());
+        whole.end_markdown();
+        assert_eq!(
+            cached_rows(&streamed, 40),
+            cached_rows(&whole, 40),
+            "a tail extended across frames renders like parsing the text once"
+        );
     }
 
     #[test]
@@ -26221,6 +26463,57 @@ mod tests {
             Some("To resume this session: vanora --resume session-1")
         );
         assert_eq!(exit_resume_hint(None), None);
+    }
+
+    #[test]
+    fn fullscreen_exit_transcript_prints_the_tail_and_a_notice_when_it_clips() {
+        init_test_theme();
+        let mut app = test_app();
+        app.transcript.push_str("header line\n\n");
+        for line in 0..20 {
+            app.transcript.push_str(&format!("history line {line}\n"));
+        }
+        let short = fullscreen_transcript_ansi(&app, 80);
+        assert!(
+            short
+                .iter()
+                .all(|row| !row.contains("earlier rows omitted")),
+            "a transcript that fits prints no notice: {short:?}"
+        );
+        assert!(
+            short
+                .last()
+                .is_some_and(|row| row.contains("history line 19"))
+        );
+
+        for line in 20..399 {
+            app.transcript.push_str(&format!("history line {line}\n"));
+        }
+        // The last row carries no trailing newline, so no trailing blank row is trimmed and the
+        // dump keeps exactly the last `FULLSCREEN_EXIT_MAX_ROWS` document rows.
+        app.transcript.push_str("history line 399");
+        let clipped = fullscreen_transcript_ansi(&app, 80);
+        assert_eq!(
+            clipped.len(),
+            FULLSCREEN_EXIT_MAX_ROWS + 1,
+            "the clipped transcript prints the notice plus the last rows"
+        );
+        assert!(
+            clipped[0].starts_with('[') && clipped[0].contains("earlier rows omitted"),
+            "the notice leads the dump: {:?}",
+            clipped[0]
+        );
+        assert!(
+            clipped[1..]
+                .iter()
+                .all(|row| !row.contains("history line 0 ")),
+            "the dropped rows are the oldest ones"
+        );
+        assert!(
+            clipped
+                .last()
+                .is_some_and(|row| row.contains("history line 399"))
+        );
     }
 
     #[test]
@@ -29880,6 +30173,49 @@ mod tests {
             ImageProtocol::Off,
         );
         assert!(scrolled.selection_expired);
+    }
+
+    /// A key press the input handlers apply, for the terminal-event batch tests.
+    fn key_press(character: char) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn terminal_events_drain_a_key_burst_until_the_first_other_event() {
+        let mut pending_input = VecDeque::new();
+        let mut deferred: VecDeque<Event> = ['a', 'b', 'c'].into_iter().map(key_press).collect();
+        let mouse = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        deferred.push_back(mouse);
+        let batch = drain_terminal_events(&mut deferred, &mut pending_input)
+            .expect("a queued batch needs no terminal");
+        assert_eq!(batch, ['a', 'b', 'c'].map(key_press));
+        assert_eq!(
+            deferred.len(),
+            1,
+            "the first event that is not a key press is pushed back"
+        );
+    }
+
+    #[test]
+    fn terminal_events_apply_at_most_one_burst_of_keys() {
+        let mut pending_input = VecDeque::new();
+        let mut deferred: VecDeque<Event> = (0..40)
+            .map(|index| key_press(char::from(b'a' + index)))
+            .collect();
+        let batch = drain_terminal_events(&mut deferred, &mut pending_input)
+            .expect("a queued batch needs no terminal");
+        assert_eq!(batch.len(), MAX_DRAINED_KEY_EVENTS);
+        assert_eq!(deferred.len(), 40 - MAX_DRAINED_KEY_EVENTS);
+        assert_eq!(
+            deferred.front(),
+            Some(&key_press(char::from(b'a' + MAX_DRAINED_KEY_EVENTS as u8))),
+            "the keys the batch did not reach stay queued in order"
+        );
     }
 
     #[test]

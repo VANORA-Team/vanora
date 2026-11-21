@@ -185,7 +185,9 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
 /// Every entry collapses to one visual row, so the area keeps the queue visible without
 /// reflowing the editor. An empty queue yields no rows, leaving the layout unchanged.
 /// The message rows the queued block always reserves while the queue is non-empty, so the editor,
-/// the status row and the transcript do not move when the second or third message arrives.
+/// the status row and the transcript do not move when the second or third message arrives. The
+/// block never grows past that height either: a longer queue shows its head and folds the rest
+/// into one summary row, so it cannot push the transcript off the dock.
 const PENDING_MESSAGE_ROWS: usize = 3;
 
 pub(crate) fn pending_rows(
@@ -194,24 +196,38 @@ pub(crate) fn pending_rows(
     follow_up: &[String],
     width: usize,
 ) -> Vec<Line<'static>> {
-    if steering.is_empty() && follow_up.is_empty() {
+    let total = steering.len() + follow_up.len();
+    if total == 0 {
         return Vec::new();
     }
     let mut rows = Vec::with_capacity(PENDING_MESSAGE_ROWS + 2);
     rows.push(text::line(Vec::new()));
-    let mut message_rows = 0;
-    for (label, messages) in [("Steering", steering), ("Follow-up", follow_up)] {
-        for message in messages {
-            rows.push(dim_row(
-                format!("{label}: {}", sanitize_single_line(message)),
-                width,
-            ));
-            message_rows += 1;
-        }
+    // A queue longer than the block shows one entry per row for all but its last row, which
+    // summarises the entries it could not show.
+    let summarised = total > PENDING_MESSAGE_ROWS;
+    let shown = if summarised {
+        PENDING_MESSAGE_ROWS - 1
+    } else {
+        total
+    };
+    let entries = steering
+        .iter()
+        .map(|message| ("Steering", message))
+        .chain(follow_up.iter().map(|message| ("Follow-up", message)));
+    for (label, message) in entries.take(shown) {
+        rows.push(dim_row(
+            format!("{label}: {}", sanitize_single_line(message)),
+            width,
+        ));
+    }
+    if summarised {
+        rows.push(dim_row(format!("  +{} more queued", total - shown), width));
     }
     // The block keeps the height it has for a full queue, so a docked message does not resize the
     // dock and the rows below it.
-    rows.extend((message_rows..PENDING_MESSAGE_ROWS).map(|_| text::line(Vec::new())));
+    rows.extend(
+        (shown + usize::from(summarised)..PENDING_MESSAGE_ROWS).map(|_| text::line(Vec::new())),
+    );
     let keys = app.keymap.current();
     rows.push(dim_row(
         format!(
@@ -662,6 +678,29 @@ mod tests {
             vec![PENDING_MESSAGE_ROWS + 2; 4],
             "one to three queued messages take the same dock rows"
         );
+    }
+
+    #[test]
+    fn pending_rows_fold_a_long_queue_into_the_block_height() {
+        init_test_theme();
+        let app = test_app();
+        let long = (1..=6).map(|n| format!("message {n}")).collect::<Vec<_>>();
+        for (label, steering, follow_up) in [
+            ("steering only", &long[..], &[][..]),
+            ("both queues", &long[..2], &long[2..]),
+            ("follow-ups only", &[][..], &long[..]),
+        ] {
+            let rows = pending_rows(&app, steering, follow_up, 80);
+            assert_eq!(
+                rows.len(),
+                PENDING_MESSAGE_ROWS + 2,
+                "{label}: the block never grows past its height"
+            );
+            assert_eq!(row_text(&rows[3]), "  +4 more queued", "{label}");
+        }
+        let rows = pending_rows(&app, &long, &[], 80);
+        assert_eq!(row_text(&rows[1]), "Steering: message 1");
+        assert_eq!(row_text(&rows[2]), "Steering: message 2");
     }
 
     fn row_text(line: &Line<'static>) -> String {

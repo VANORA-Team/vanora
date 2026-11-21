@@ -47,10 +47,27 @@ pub(super) fn tool_exposure_for(config: &McpServerConfig, tool_name: &str) -> Mc
 /// are valid UTF-8, so a literal can only line up on character boundaries.
 pub(super) fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
     let name = tool_name.as_bytes();
-    let mut reachable = vec![false; name.len() + 1];
-    reachable[0] = true;
-    for &token in pattern.as_bytes() {
-        let mut next = vec![false; name.len() + 1];
+    let pattern = pattern.as_bytes();
+    let width = name.len() + 1;
+    // Both DP rows live in one buffer: the row for the pattern prefix matched
+    // so far and the row being filled for the next token. Rows alternate
+    // between the halves, so a pattern costs no per-token allocation.
+    let mut rows = vec![false; width * 2];
+    {
+        let (first, _) = rows.split_at_mut(width);
+        first[0] = true;
+    }
+    // Whether the filled row is the buffer's low half; it flips with each token.
+    let mut filled_is_low = true;
+    for &token in pattern.iter() {
+        let (low, high) = rows.split_at_mut(width);
+        let (reachable, next) = if filled_is_low {
+            (low, high)
+        } else {
+            (high, low)
+        };
+        filled_is_low = !filled_is_low;
+        next.fill(false);
         if token == b'*' {
             let mut active = false;
             for index in 0..=name.len() {
@@ -65,9 +82,10 @@ pub(super) fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
                 next[index] = reachable[index - 1] && name[index - 1] == token;
             }
         }
-        reachable = next;
     }
-    reachable[name.len()]
+    let (low, high) = rows.split_at_mut(width);
+    let matched = if filled_is_low { low } else { high };
+    matched[name.len()]
 }
 
 /// `mcp__<server>__<tool>` sanitized to `[A-Za-z0-9_]`. Names that do not fit in

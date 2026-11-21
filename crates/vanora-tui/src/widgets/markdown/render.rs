@@ -14,12 +14,15 @@ use super::links::{
 use super::table::{parse_markdown_table, render_markdown_table};
 use super::*;
 
+/// Appends the rows of `text`, and reports how many of its lines were rendered when
+/// `stop_at_blank_line` ended the render at the first blank line outside a fence.
 pub(super) fn append_layout(
     rows: &mut Rows,
     text: &str,
     layout: &mut MarkdownLayout,
     width: usize,
-) {
+    stop_at_blank_line: bool,
+) -> Option<usize> {
     layout.width = width.max(1);
     let normalized = text.replace('\t', "   ");
     let lines = normalized.split('\n').collect::<Vec<_>>();
@@ -334,6 +337,11 @@ pub(super) fn append_layout(
             last_was_paragraph = false;
             if has_newline {
                 rows.newline();
+                if stop_at_blank_line {
+                    // Every branch above consumed its whole construct, so this blank line is the
+                    // end of a block: the rows so far stay valid however the text continues.
+                    return Some(index + 1);
+                }
             }
             index += 1;
             continue;
@@ -344,6 +352,7 @@ pub(super) fn append_layout(
         last_was_paragraph = true;
         index += 1;
     }
+    None
 }
 
 fn is_markdown_html_block_start(line: &str) -> bool {

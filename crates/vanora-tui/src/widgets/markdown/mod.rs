@@ -76,6 +76,9 @@ pub(crate) struct MarkdownRows {
     pub(crate) lines: Vec<Line<'static>>,
     /// Whether the rendered markdown ends with a newline, which the block assembly splits on.
     pub(crate) ends_with_newline: bool,
+    /// How many input lines the rows cover when the render stopped at a blank line; `None` when it
+    /// rendered the whole input.
+    pub(crate) used_lines: Option<usize>,
 }
 
 /// The rows of one markdown segment, wrapped to `width`.
@@ -84,11 +87,34 @@ pub(crate) fn markdown_lines(
     layout: &mut MarkdownLayout,
     width: usize,
 ) -> MarkdownRows {
+    markdown_rows(text, layout, width, false)
+}
+
+/// The rows of the markdown up to the end of its first blank line outside a fence.
+///
+/// A blank line outside a fence ends a markdown block: the rows before it do not depend on the
+/// text after it, and the next call continues from the same layout with the rest. A transcript
+/// that streams in is parsed one block at a time instead of whole on every frame.
+pub(crate) fn markdown_lines_to_cut(
+    text: &str,
+    layout: &mut MarkdownLayout,
+    width: usize,
+) -> MarkdownRows {
+    markdown_rows(text, layout, width, true)
+}
+
+fn markdown_rows(
+    text: &str,
+    layout: &mut MarkdownLayout,
+    width: usize,
+    stop_at_blank_line: bool,
+) -> MarkdownRows {
     let mut rows = Rows::default();
-    render::append_layout(&mut rows, text, layout, width);
+    let used_lines = render::append_layout(&mut rows, text, layout, width, stop_at_blank_line);
     MarkdownRows {
         lines: rows.lines,
         ends_with_newline: rows.terminated,
+        used_lines,
     }
 }
 

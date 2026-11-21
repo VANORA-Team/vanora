@@ -112,7 +112,7 @@ impl Drop for PendingCallGuard {
 const MAX_CONCURRENT_MODEL_CALLS: usize = 4;
 
 pub(super) struct CodeModeModelRuntime {
-    config: ModelConfig,
+    config: Arc<ModelConfig>,
     cancellation: CancellationToken,
     semaphore: Arc<Semaphore>,
     active_kind: ProviderKind,
@@ -297,7 +297,7 @@ impl CodeModeModelRuntime {
             .clone()
             .or_else(|| subagent_config.base_url.clone());
         Self {
-            config: ModelConfig::load_default().unwrap_or_default(),
+            config: ModelConfig::load_default_shared().unwrap_or_default(),
             cancellation: cancellation.clone(),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MODEL_CALLS)),
             active_kind: subagent_config.provider.clone(),
@@ -512,7 +512,7 @@ impl CodeModeModelRuntime {
                     None,
                     explicit_key,
                     base_url,
-                    Some(&self.config),
+                    Some(self.config.as_ref()),
                 )
                 .await
                 .map_err(|error| format!("{error:#}"))?;
@@ -523,7 +523,7 @@ impl CodeModeModelRuntime {
                         None,
                         self.active_api_key.clone(),
                         self.active_base_url.as_deref(),
-                        Some(&self.config),
+                        Some(self.config.as_ref()),
                     )
                     .await
                     && let Some(entry) = extra

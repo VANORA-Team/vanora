@@ -246,7 +246,7 @@ pub(crate) fn model_info_value(
     api_override: Option<&str>,
     credential_type: Option<&str>,
 ) -> Result<Value> {
-    let model_config = ModelConfig::load_default()?;
+    let model_config = ModelConfig::load_default_shared()?;
     let model = model_config
         .chat_models(provider)?
         .into_iter()
@@ -339,7 +339,7 @@ pub(crate) fn model_record_for_identity(
     provider_id: &str,
     model_id: &str,
 ) -> Result<Option<ModelRecord>> {
-    let model_config = ModelConfig::load_default()?;
+    let model_config = ModelConfig::load_default_shared()?;
     if let Some(model) = model_config
         .chat_models(provider_id)?
         .into_iter()
@@ -440,7 +440,7 @@ pub(crate) async fn prepare_model_switch(
     let explicit_api_key = runtime_overrides.and_then(|overrides| overrides.api_key.clone());
     let has_explicit_api_key = explicit_api_key.is_some();
     let base_url_override = runtime_overrides.and_then(|overrides| overrides.base_url.as_deref());
-    let model_config = ModelConfig::load_default()?;
+    let model_config = ModelConfig::load_default_shared()?;
     let (provider, model, auth) = configured_model_for_selection(
         &model_config,
         provider_id,
@@ -525,9 +525,10 @@ pub(crate) async fn prepare_model_switch(
 pub(crate) async fn configured_model_snapshot(
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
 ) -> Result<Vec<ConfiguredProviderModels>> {
-    let model_config = ModelConfig::load_default()?;
+    let model_config = ModelConfig::load_default_shared()?;
     let mut providers =
-        configured_chat_models_with_config(None, None, None, None, Some(&model_config)).await?;
+        configured_chat_models_with_config(None, None, None, None, Some(model_config.as_ref()))
+            .await?;
 
     for (provider_id, overrides) in runtime_provider_overrides {
         if overrides.api_key.is_none() && overrides.base_url.is_none() {
@@ -541,7 +542,7 @@ pub(crate) async fn configured_model_snapshot(
             None,
             overrides.api_key.clone(),
             overrides.base_url.as_deref(),
-            Some(&model_config),
+            Some(model_config.as_ref()),
         )
         .await?;
         let configured = configured

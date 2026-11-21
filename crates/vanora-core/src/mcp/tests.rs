@@ -119,6 +119,17 @@ fn tool_pattern_matches_places_stars_at_the_middle_and_both_ends() {
 }
 
 #[test]
+fn tool_pattern_matches_treats_adjacent_stars_like_one() {
+    assert!(tool_pattern_matches("a**b", "ab"));
+    assert!(tool_pattern_matches("a**b", "axxb"));
+    assert!(!tool_pattern_matches("a**b", "axx"));
+    assert!(!tool_pattern_matches("a**b", "a\nb"));
+    assert!(tool_pattern_matches("**", ""));
+    assert!(tool_pattern_matches("**", "anything"));
+    assert!(!tool_pattern_matches("**", "\n"));
+}
+
+#[test]
 fn tool_pattern_matches_requires_an_empty_name_for_an_empty_pattern() {
     assert!(tool_pattern_matches("", ""));
     assert!(!tool_pattern_matches("", "a"));

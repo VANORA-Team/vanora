@@ -918,7 +918,7 @@ impl PendingSwitchHandle {
     /// for the next turn. Credential resolution is deferred until the switch is
     /// applied, so auth failures surface on the next provider request.
     pub fn request_model(&self, provider_id: &str, model_id: &str) -> Result<Value> {
-        let model_config = ModelConfig::load_default()?;
+        let model_config = ModelConfig::load_default_shared()?;
         let model = model_config
             .chat_models(provider_id)?
             .into_iter()
@@ -1133,7 +1133,7 @@ pub async fn restore_session_run_config(
         return Ok(base.clone());
     }
 
-    let model_config = ModelConfig::load_default()?;
+    let model_config = ModelConfig::load_default_shared()?;
     let explicit_api_key = same_provider
         .then(|| base.api_key_override.clone())
         .flatten();

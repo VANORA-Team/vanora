@@ -831,6 +831,86 @@ fn send_answer(
     true
 }
 
+impl LoginUi {
+    /// Every input `render_panel` reads, folded so the dock row cache can key on it.
+    ///
+    /// The login panel used to bypass that cache because its state changed without a frame key to
+    /// compare. A change this fingerprint misses would leave a stale panel on screen, so it covers
+    /// the whole phase state rather than the rows' text.
+    pub(super) fn panel_fingerprint(&self) -> u64 {
+        let mut hash = fold_str(crate::FINGERPRINT_OFFSET, &self.provider);
+        match &self.phase {
+            Phase::AuthType {
+                options, selected, ..
+            } => {
+                hash = fold_len(hash, 0);
+                hash = fold_len(hash, *selected);
+                for option in options {
+                    hash = fold_str(hash, &option.label);
+                    hash = fold_str(hash, &option.description);
+                }
+            }
+            Phase::Providers {
+                auth_type,
+                items,
+                selected,
+            } => {
+                hash = fold_len(hash, 1);
+                hash = fold_str(hash, auth_type_label(*auth_type));
+                hash = fold_len(hash, *selected);
+                for item in items {
+                    hash = fold_str(hash, item.name);
+                    hash = fold_str(hash, &status_label(item));
+                }
+            }
+            Phase::Running {
+                prompt,
+                notices,
+                status,
+            } => {
+                hash = fold_len(hash, 2);
+                for notice in notices {
+                    hash = fold_str(hash, notice);
+                }
+                hash = fold_str(hash, status);
+                match prompt {
+                    Some(active) => {
+                        hash = fold_len(hash, active.selected);
+                        hash = fold_str(hash, active.prompt.message());
+                        match &active.prompt {
+                            LoginPrompt::Select { options, .. } => {
+                                for option in options {
+                                    hash = fold_str(hash, &option.label);
+                                }
+                            }
+                            _ => {
+                                hash = fold_len(hash, active.chars.len());
+                                for character in &active.chars {
+                                    hash = fold_len(hash, *character as usize);
+                                }
+                                hash = fold_str(
+                                    hash,
+                                    prompt_placeholder(&active.prompt).unwrap_or_default(),
+                                );
+                            }
+                        }
+                    }
+                    None => hash = fold_len(hash, usize::MAX),
+                }
+            }
+        }
+        hash
+    }
+}
+
+fn fold_str(hash: u64, value: &str) -> u64 {
+    crate::fingerprint_bytes(crate::fingerprint_len(hash, value.len()), value.as_bytes())
+}
+
+fn fold_len(hash: u64, value: usize) -> u64 {
+    crate::fingerprint_len(hash, value)
+}
+
 /// The login panel rows: every phase opens on the blank row its leading newline painted, and the
 /// trailing newline of its last row leaves one empty row at the end.
 pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
