@@ -9507,24 +9507,25 @@ impl TerminationSignal {
 fn drain_terminal_events(
     deferred: &mut VecDeque<Event>,
     pending_input: &mut VecDeque<u8>,
+    max_events: usize,
 ) -> Result<Vec<Event>> {
     let mut events = Vec::new();
     // The bytes the startup palette query cached are the oldest input, then the events a handler
     // put back.
-    while events.len() < MAX_DRAINED_KEY_EVENTS {
+    while events.len() < max_events {
         let Some(event) = pending_input_event(pending_input) else {
             break;
         };
         events.push(event);
     }
     while let Some(event) = deferred.pop_front() {
-        if events.len() >= MAX_DRAINED_KEY_EVENTS || !is_applied_key(&event) {
+        if events.len() >= max_events || !is_applied_key(&event) {
             deferred.push_front(event);
             return Ok(events);
         }
         events.push(event);
     }
-    while events.len() < MAX_DRAINED_KEY_EVENTS {
+    while events.len() < max_events {
         if !event::poll(Duration::ZERO).context("poll terminal input")? {
             break;
         }
@@ -10486,7 +10487,19 @@ pub async fn run() -> Result<()> {
         }
 
         for terminal_event in
-            drain_terminal_events(&mut deferred_terminal_events, &mut pending_input)?
+            drain_terminal_events(
+                &mut deferred_terminal_events,
+                &mut pending_input,
+                // A prompt editor or an open candidate list paints once per keystroke, so a batch
+                // would swallow the intermediate positions and look frozen.
+                if tabs[active_tab].app.prompt_autocomplete_menu.is_some()
+                    || matches!(tabs[active_tab].app.state, RunState::Editing)
+                {
+                    1
+                } else {
+                    MAX_DRAINED_KEY_EVENTS
+                },
+            )?
         {
             // Every terminal event repaints the frame, except a left drag that repeats the cell
             // or the scrollbar row the pointer already covers: that paints the frame that is
@@ -30159,7 +30172,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         deferred.push_back(mouse);
-        let batch = drain_terminal_events(&mut deferred, &mut pending_input)
+        let batch = drain_terminal_events(&mut deferred, &mut pending_input, MAX_DRAINED_KEY_EVENTS)
             .expect("a queued batch needs no terminal");
         assert_eq!(batch, ['a', 'b', 'c'].map(key_press));
         assert_eq!(
