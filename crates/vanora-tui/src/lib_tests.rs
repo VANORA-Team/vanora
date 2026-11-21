@@ -13131,3 +13131,57 @@ fn debug_log_lists_rendered_rows_with_widths_and_the_session_state() {
     assert!(log.contains("[1] (w=4) \"世界\""), "{log}");
     assert!(log.contains("Model: openai/gpt-5"), "{log}");
 }
+
+#[test]
+fn auto_wheel_accelerates_a_fast_spin_and_resets_on_a_new_gesture() {
+    let mut wheel = WheelScrollAccelerator::default();
+    let start = Instant::now();
+    assert_eq!(wheel.next(-1, start), 1);
+    assert_eq!(
+        wheel.next(-1, start + Duration::from_millis(50)),
+        2,
+        "two notches 50 ms apart move two lines"
+    );
+    assert_eq!(
+        wheel.next(-1, start + Duration::from_millis(70)),
+        2,
+        "the average gap stays around 50 ms"
+    );
+    assert_eq!(
+        wheel.next(1, start + Duration::from_millis(80)),
+        1,
+        "the first notch of the other direction starts a new gesture"
+    );
+}
+
+#[test]
+fn wheel_scrolls_the_visible_panel_at_the_configured_rate_and_keeps_a_selection() {
+    let mut app = test_app();
+    app.wheel_scroll_lines = Some(2);
+    app.scroll_from_bottom = 10;
+    app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+    app.scroll_with_wheel(1, false);
+    assert_eq!(app.scroll_from_bottom, 8, "one notch scrolls two lines");
+    assert!(
+        app.transcript_selection.is_some(),
+        "the wheel keeps the live selection"
+    );
+
+    app.scroll_with_wheel(-1, true);
+    assert_eq!(
+        app.scroll_from_bottom, 18,
+        "alt+wheel multiplies the notch by five"
+    );
+
+    app.show_todos = true;
+    app.todos_scroll_from_bottom = 5;
+    app.scroll_with_wheel(-1, false);
+    assert_eq!(
+        app.todos_scroll_from_bottom, 7,
+        "the wheel follows the visible TODO panel"
+    );
+    assert_eq!(
+        app.scroll_from_bottom, 18,
+        "the transcript offset stays put while the TODO panel is visible"
+    );
+}

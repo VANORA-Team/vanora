@@ -2459,13 +2459,15 @@ pub async fn run() -> Result<()> {
                             PickerMouseEvent::Handled => {}
                             PickerMouseEvent::Ignored => {
                                 let app = &mut tabs[active_tab].app;
-                                let lines = app.wheel_scroll_lines.unwrap_or(3);
-                                app.transcript_selection = None;
-                                app.scroll_from_bottom = if mouse.kind == MouseEventKind::ScrollUp {
-                                    app.scroll_from_bottom.saturating_add(lines)
+                                let direction = if mouse.kind == MouseEventKind::ScrollUp {
+                                    -1
                                 } else {
-                                    app.scroll_from_bottom.saturating_sub(lines)
+                                    1
                                 };
+                                app.scroll_with_wheel(
+                                    direction,
+                                    mouse.modifiers.contains(KeyModifiers::ALT),
+                                );
                             }
                         }
                     }

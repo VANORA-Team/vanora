@@ -4846,6 +4846,58 @@ struct Flash {
     until: Instant,
 }
 
+/// Converts wheel events into line counts. `auto` follows the event velocity the way pi's
+/// `WheelScrollAccelerator` does: a slow notch moves one line, a fast spin up to six.
+struct WheelScrollAccelerator {
+    last_time: Option<Instant>,
+    last_direction: i8,
+    average_gap_ms: Option<f32>,
+    carry: f32,
+}
+
+impl Default for WheelScrollAccelerator {
+    fn default() -> Self {
+        Self {
+            last_time: None,
+            last_direction: 0,
+            average_gap_ms: None,
+            carry: 0.0,
+        }
+    }
+}
+
+impl WheelScrollAccelerator {
+    /// The positive line count for a wheel event in `direction` at `now`.
+    fn next(&mut self, direction: i8, now: Instant) -> usize {
+        if self.last_direction != direction
+            || self
+                .last_time
+                .is_none_or(|last| now.duration_since(last).as_millis() > 200)
+        {
+            self.last_time = Some(now);
+            self.last_direction = direction;
+            self.average_gap_ms = None;
+            self.carry = 0.0;
+            return 1;
+        }
+        let gap = now
+            .duration_since(self.last_time.expect("the last event is present"))
+            .as_millis() as f32;
+        self.last_time = Some(now);
+        if gap < 5.0 {
+            return 1;
+        }
+        let average = self
+            .average_gap_ms
+            .map_or(gap, |previous| (previous + gap) / 2.0);
+        self.average_gap_ms = Some(average);
+        let lines = (100.0 / average).clamp(1.0, 6.0) + self.carry;
+        let whole = lines.floor();
+        self.carry = lines - whole;
+        (whole as usize).max(1)
+    }
+}
+
 struct App {
     provider_label: String,
     api_label: Option<String>,
@@ -4902,6 +4954,8 @@ struct App {
     copy_on_select: bool,
     /// Wheel scroll rows per notch; `None` keeps the automatic three-row step.
     wheel_scroll_lines: Option<usize>,
+    /// The velocity state for `wheel_scroll_lines = None` (`auto`).
+    wheel_accelerator: WheelScrollAccelerator,
     /// The resource groups the startup header lists, in Context/Skills/Prompts/Themes order.
     startup_resources: Vec<(String, Vec<String>)>,
     /// Thinking runs whose visibility is flipped from `show_thinking_blocks`, by run index.
@@ -5811,6 +5865,7 @@ impl App {
             scrollbar_mode: tui_preferences.fullscreen_scrollbar,
             copy_on_select: tui_preferences.fullscreen_copy_on_select,
             wheel_scroll_lines: tui_preferences.fullscreen_wheel_scroll_lines,
+            wheel_accelerator: WheelScrollAccelerator::default(),
             startup_resources: Vec::new(),
             toggled_thinking_runs: HashSet::new(),
             summary_cards_expanded: false,
@@ -8509,6 +8564,30 @@ impl App {
         } else {
             "Thinking hidden · Click to show".to_owned()
         };
+    }
+
+    /// Scrolls the visible transcript panel by one wheel event. `fast` is alt+wheel's five-times
+    /// multiplier. The wheel never drops a live text selection.
+    fn scroll_with_wheel(&mut self, direction: i8, fast: bool) {
+        let target = if self.show_todos {
+            TranscriptScroll::Todos
+        } else if self.show_goal {
+            TranscriptScroll::Goal
+        } else {
+            TranscriptScroll::Transcript
+        };
+        let lines = match self.wheel_scroll_lines {
+            Some(lines) => lines.max(1),
+            None => self.wheel_accelerator.next(direction, Instant::now()),
+        };
+        let lines = lines.saturating_mul(if fast { 5 } else { 1 });
+        let offset = target.offset(self);
+        let next = if direction < 0 {
+            offset.saturating_add(lines)
+        } else {
+            offset.saturating_sub(lines)
+        };
+        target.set_offset(self, next);
     }
 
     /// Flips one summary card against the global `summary_cards_expanded` default.
