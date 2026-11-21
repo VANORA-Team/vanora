@@ -1,4 +1,4 @@
-//! `/login` command, provider/account pickers, masked API-key input, and the
+//! `/login` and `/logout` commands, provider/account pickers, masked API-key input, and the
 //! background login worker that talks to `vanora_core`.
 
 use std::{
@@ -12,21 +12,40 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::text::Line;
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span},
+};
 use serde_json::Value;
 use tokio::sync::mpsc;
+use unicode_segmentation::UnicodeSegmentation;
 use vanora_core::{
     CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
     LoginPrompt, LoginProviderInfo, ModelRecord, login_auth_types, login_provider_models,
     login_provider_name, login_providers, match_login_provider, perform_login,
+    remove_provider_credential,
 };
 
 use super::{
-    App, PromptAutocompleteItem, clear_submitted_command, normalize_bracketed_paste,
+    App, PromptAutocompleteItem, clear_submitted_command, input::LineEditor,
+    input::autocomplete_fuzzy_score, keymap, normalize_bracketed_paste,
     prompt_model_autocomplete_item, sanitize_single_line, sanitize_terminal_text, widgets::text,
 };
 
 const MAX_NOTICE_LINES: usize = 12;
+
+/// The provider rows a single frame of the provider list shows.
+const PROVIDER_VISIBLE: usize = 10;
+
+/// The partner providers pi marks with `✦`, most preferred first.
+const PREFERRED_PROVIDER_IDS: [&str; 2] = ["radius", "openrouter"];
+
+/// Whether the provider list configures a login or removes a stored credential.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoginMode {
+    Login,
+    Logout,
+}
 
 pub(super) struct LoginUi {
     phase: Phase,
@@ -48,13 +67,14 @@ enum Phase {
         filter: Option<Vec<&'static str>>,
     },
     Providers {
-        auth_type: LoginAuthType,
+        mode: LoginMode,
         items: Vec<LoginProviderInfo>,
         selected: usize,
+        query: LineEditor,
     },
     Running {
         prompt: Option<ActivePrompt>,
-        notices: Vec<String>,
+        notices: Vec<NoticeLine>,
         status: String,
     },
 }
@@ -79,6 +99,12 @@ enum LoginEvent {
     Finished(Box<LoginCompletion>),
 }
 
+/// One painted login notice row and the theme token it prints with.
+struct NoticeLine {
+    text: String,
+    token: &'static str,
+}
+
 struct LoginCompletion {
     outcome: Option<LoginOutcome>,
     models: Vec<ModelRecord>,
@@ -91,9 +117,13 @@ enum LoginInput {
     Cancelled,
 }
 
-/// Parse `/login` and open the first selector. Returns false when `prompt` is
-/// not a login command.
+/// Parse `/login`/`/logout` and open the first selector. Returns false when `prompt` is neither:
+/// `/logout <provider>` stays with `commands::handle_tui_logout_command`, which removes one named
+/// credential without a picker.
 pub(super) fn handle_login_command(app: &mut App, prompt: &str) -> bool {
+    if prompt.trim() == "/logout" {
+        return show_logout_picker(app, prompt);
+    }
     let Some(parsed) = parse_login_command(prompt) else {
         return false;
     };
@@ -278,18 +308,63 @@ fn show_provider_picker(
     }
     app.login = Some(LoginUi {
         phase: Phase::Providers {
-            auth_type,
+            mode: LoginMode::Login,
             items,
             selected: 0,
+            query: LineEditor::default(),
         },
         provider: String::new(),
         worker: None,
     });
     app.scroll_from_bottom = 0;
     app.status = format!(
-        "Select {} provider · ↑/↓ select · Enter confirm · Esc cancel",
+        "Select {} provider · type to search · ↑/↓ select · Enter confirm · Esc cancel",
         auth_type_label(auth_type)
     );
+}
+
+/// Open the provider list in logout mode: only providers with a stored credential, no
+/// configured/not-configured suffix, and Enter removes the selected credential.
+fn show_logout_picker(app: &mut App, prompt: &str) -> bool {
+    if app.login.is_some() {
+        app.status = "Finish or cancel the current login first".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    let items = match login_providers(None) {
+        Ok(providers) => providers
+            .into_iter()
+            .filter(|provider| {
+                provider.status.as_ref().is_some_and(|status| {
+                    status.source == "stored credential" && status.auth_type == provider.auth_type
+                })
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            app.status = format!(
+                "Could not read stored credentials: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    clear_submitted_command(app, prompt);
+    app.login = Some(LoginUi {
+        phase: Phase::Providers {
+            mode: LoginMode::Logout,
+            items,
+            selected: 0,
+            query: LineEditor::default(),
+        },
+        provider: String::new(),
+        worker: None,
+    });
+    app.scroll_from_bottom = 0;
+    app.status =
+        "Select provider to logout · type to search · ↑/↓ select · Enter confirm · Esc cancel"
+            .to_owned();
+    true
 }
 
 fn start_login(app: &mut App, provider_id: &'static str, auth_type: LoginAuthType) {
@@ -437,7 +512,8 @@ pub(super) fn poll(app: &mut App) {
                 }
                 Ok(LoginEvent::Notice(notice)) => {
                     if let Phase::Running { notices, .. } = &mut login.phase {
-                        push_notice(notices, notice);
+                        let copy_keys = app.keymap.current().display_keys(keymap::MESSAGE_COPY);
+                        push_notice(notices, notice, &copy_keys);
                     }
                 }
                 Ok(LoginEvent::Finished(completion)) => {
@@ -515,27 +591,32 @@ fn finish(app: &mut App, provider: &str, completion: LoginCompletion) {
     app.status = status;
 }
 
-fn push_notice(notices: &mut Vec<String>, notice: LoginNotice) {
-    let text = match notice {
+fn push_notice(notices: &mut Vec<NoticeLine>, notice: LoginNotice, copy_keys: &str) {
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    match notice {
         LoginNotice::Info { message, links } => {
-            let mut text = message;
+            rows.extend(message.lines().map(|line| ("muted", line.to_owned())));
             for link in links {
-                text.push_str("\n  ");
+                let mut text = String::from("  ");
                 if let Some(label) = link.label {
                     text.push_str(&label);
                     text.push_str(": ");
                 }
                 text.push_str(&link.url);
+                rows.push(("muted", text));
             }
-            text
         }
         LoginNotice::AuthUrl { url, instructions } => {
-            let mut text = format!("Open this URL to sign in:\n  {url}");
+            rows.push(("muted", "Open this URL to sign in:".to_owned()));
+            rows.push(("accent", format!("  {url}")));
+            rows.push(("dim", url_hint(copy_keys)));
             if let Some(instructions) = instructions {
-                text.push('\n');
-                text.push_str(&instructions);
+                rows.extend(
+                    instructions
+                        .lines()
+                        .map(|line| ("warning", line.to_owned())),
+                );
             }
-            text
         }
         LoginNotice::DeviceCode {
             user_code,
@@ -548,18 +629,33 @@ fn push_notice(notices: &mut Vec<String>, notice: LoginNotice) {
             if let Some(seconds) = expires_in_seconds {
                 text.push_str(&format!(" (expires in {})", format_duration(seconds)));
             }
-            text
+            rows.extend(text.lines().map(|line| ("muted", line.to_owned())));
         }
-        LoginNotice::Progress(message) => message,
+        LoginNotice::Progress(message) => {
+            rows.extend(message.lines().map(|line| ("muted", line.to_owned())));
+        }
         LoginNotice::ClearPrompt => return,
-    };
-    for line in text.lines() {
-        notices.push(sanitize_terminal_text(line));
+    }
+    for (token, text) in rows {
+        notices.push(NoticeLine {
+            text: sanitize_terminal_text(&text),
+            token,
+        });
     }
     if notices.len() > MAX_NOTICE_LINES {
         let excess = notices.len() - MAX_NOTICE_LINES;
         notices.drain(..excess);
     }
+}
+
+/// pi's hint under a sign-in URL: a click opens it, a key copies it.
+fn url_hint(copy_keys: &str) -> String {
+    let click = if cfg!(target_os = "macos") {
+        "Cmd+click"
+    } else {
+        "Ctrl+click"
+    };
+    format!("{click} to open · {copy_keys} to copy")
 }
 
 fn format_duration(seconds: u64) -> String {
@@ -636,30 +732,50 @@ fn empty_input_cancels(prompt: &LoginPrompt) -> bool {
     }
 }
 
-/// Route a bracketed paste into the active login text prompt. Picker phases and
-/// select prompts have no text field, so the paste is ignored there.
+/// Route a bracketed paste into the active login text prompt or the provider picker's query.
+/// Select prompts and the auth-type picker have no text field, so the paste is ignored there.
 pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
     let Some(login) = app.login.as_mut() else {
         return false;
     };
-    let Phase::Running {
-        prompt: Some(active),
-        ..
-    } = &mut login.phase
-    else {
-        return false;
-    };
-    if matches!(active.prompt, LoginPrompt::Select { .. }) {
-        return false;
+    match &mut login.phase {
+        Phase::Providers {
+            items,
+            selected,
+            query,
+            ..
+        } => {
+            let text = normalize_bracketed_paste(text)
+                .chars()
+                .filter(|ch| *ch != '\n')
+                .filter(|ch| accepts_text(*ch, KeyModifiers::NONE))
+                .collect::<String>();
+            query.insert(&text);
+            *selected = (*selected).min(
+                filtered_provider_indices(items, &query.query)
+                    .len()
+                    .saturating_sub(1),
+            );
+            true
+        }
+        Phase::Running {
+            prompt: Some(active),
+            ..
+        } => {
+            if matches!(active.prompt, LoginPrompt::Select { .. }) {
+                return false;
+            }
+            let text = normalize_bracketed_paste(text);
+            for character in text
+                .chars()
+                .filter(|character| accepts_text(*character, KeyModifiers::NONE))
+            {
+                active.insert(character);
+            }
+            true
+        }
+        _ => false,
     }
-    let text = normalize_bracketed_paste(text);
-    for character in text
-        .chars()
-        .filter(|character| accepts_text(*character, KeyModifiers::NONE))
-    {
-        active.insert(character);
-    }
-    true
 }
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
@@ -705,30 +821,75 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             _ => {}
         },
         Phase::Providers {
-            items, selected, ..
-        } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *selected = selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                *selected = (*selected + 1).min(items.len().saturating_sub(1));
-            }
-            KeyCode::Home => *selected = 0,
-            KeyCode::End => *selected = items.len().saturating_sub(1),
-            KeyCode::Enter => {
-                if let Some(item) = items.get(*selected) {
-                    let provider_id = item.id;
-                    let item_auth = item.auth_type;
-                    start_login(app, provider_id, item_auth);
-                    return true;
+            mode,
+            items,
+            selected,
+            query,
+        } => {
+            let visible = filtered_provider_indices(items, &query.query);
+            let last = visible.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(last),
+                KeyCode::PageUp => *selected = selected.saturating_sub(PROVIDER_VISIBLE),
+                KeyCode::PageDown => *selected = (*selected + PROVIDER_VISIBLE).min(last),
+                KeyCode::Enter => {
+                    if let Some(item) = visible.get(*selected).and_then(|index| items.get(*index)) {
+                        let provider_id = item.id;
+                        match mode {
+                            LoginMode::Login => {
+                                let auth_type = item.auth_type;
+                                start_login(app, provider_id, auth_type);
+                                return true;
+                            }
+                            LoginMode::Logout => {
+                                let name = login_provider_name(provider_id).unwrap_or(provider_id);
+                                app.status =
+                                    logout_status(name, remove_provider_credential(provider_id));
+                                keep = false;
+                            }
+                        }
+                    }
                 }
+                KeyCode::Esc => {
+                    keep = false;
+                    app.status = match mode {
+                        LoginMode::Login => "Login cancelled",
+                        LoginMode::Logout => "Logout cancelled",
+                    }
+                    .to_owned();
+                }
+                KeyCode::Home => query.set_cursor(0),
+                KeyCode::End => query.set_cursor(usize::MAX),
+                KeyCode::Left => query.move_left(),
+                KeyCode::Right => query.move_right(),
+                KeyCode::Backspace => {
+                    query.delete_backward();
+                    *selected = (*selected).min(
+                        filtered_provider_indices(items, &query.query)
+                            .len()
+                            .saturating_sub(1),
+                    );
+                }
+                KeyCode::Delete => {
+                    query.delete_forward();
+                    *selected = (*selected).min(
+                        filtered_provider_indices(items, &query.query)
+                            .len()
+                            .saturating_sub(1),
+                    );
+                }
+                KeyCode::Char(ch) if accepts_text(ch, key.modifiers) => {
+                    query.insert(&ch.to_string());
+                    *selected = (*selected).min(
+                        filtered_provider_indices(items, &query.query)
+                            .len()
+                            .saturating_sub(1),
+                    );
+                }
+                _ => {}
             }
-            KeyCode::Esc | KeyCode::Char('q') => {
-                keep = false;
-                app.status = "Login cancelled".to_owned();
-            }
-            _ => {}
-        },
+        }
         Phase::Running { prompt, .. } => {
             if key.code == KeyCode::Esc
                 || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
@@ -855,29 +1016,40 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
             }
         }
         Phase::Providers {
-            auth_type,
+            mode,
             items,
             selected,
+            query,
         } => {
-            lines.push(accent_row(format!(
-                "── Login · {} ──",
-                auth_type_label(*auth_type)
-            )));
-            const VISIBLE: usize = 10;
-            let start = selected
-                .saturating_sub(VISIBLE / 2)
-                .min(items.len().saturating_sub(VISIBLE));
-            for (index, item) in items.iter().enumerate().skip(start).take(VISIBLE) {
-                let marker = if index == *selected { "›" } else { " " };
-                let row = format!("{marker} {} · {}", item.name, status_label(item));
-                lines.push(if index == *selected {
-                    text_row(row)
-                } else {
-                    muted_row(row)
-                });
-            }
-            if items.len() > VISIBLE {
-                lines.push(muted_row(format!("  ({}/{})", selected + 1, items.len())));
+            lines.push(accent_bold_row(provider_picker_title(*mode)));
+            lines.push(text::line(Vec::new()));
+            lines.push(query_row(query));
+            lines.push(text::line(Vec::new()));
+            let visible = filtered_provider_indices(items, &query.query);
+            if visible.is_empty() {
+                lines.push(muted_row(format!(
+                    "  {}",
+                    empty_provider_message(*mode, items, &query.query)
+                )));
+            } else {
+                let start = selected
+                    .saturating_sub(PROVIDER_VISIBLE / 2)
+                    .min(visible.len().saturating_sub(PROVIDER_VISIBLE));
+                for (position, index) in visible
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(PROVIDER_VISIBLE)
+                {
+                    lines.push(provider_row(&items[*index], *mode, position == *selected));
+                }
+                if start > 0 || visible.len() > PROVIDER_VISIBLE {
+                    lines.push(muted_row(format!(
+                        "  ({}/{})",
+                        selected.saturating_add(1).min(visible.len()),
+                        visible.len()
+                    )));
+                }
             }
         }
         Phase::Running {
@@ -885,12 +1057,12 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
             notices,
             status,
         } => {
-            lines.push(accent_row(format!(
-                "── Login · {} ──",
+            lines.push(accent_bold_row(format!(
+                "Login to {}",
                 sanitize_single_line(&login.provider)
             )));
             for notice in notices {
-                lines.push(muted_row(notice.as_str()));
+                lines.push(styled_row(notice.token, notice.text.as_str()));
             }
             lines.push(muted_row(status.as_str()));
             if let Some(active) = prompt {
@@ -908,19 +1080,15 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
                         }
                     }
                     _ => {
-                        let value = active.value();
-                        let shown = if active.is_secret() {
-                            "•".repeat(value.chars().count())
-                        } else {
-                            sanitize_single_line(&value)
-                        };
-                        let placeholder = prompt_placeholder(&active.prompt);
-                        if shown.is_empty()
-                            && let Some(placeholder) = placeholder
+                        if active.chars.is_empty()
+                            && let Some(placeholder) = prompt_placeholder(&active.prompt)
                         {
-                            lines.push(muted_row(format!("  {placeholder}")));
+                            lines.push(muted_row(format!(
+                                "  e.g., {}",
+                                sanitize_single_line(placeholder)
+                            )));
                         }
-                        lines.push(text_row(format!("  {shown}█")));
+                        lines.push(prompt_row(active));
                     }
                 }
             }
@@ -930,9 +1098,22 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
     Some(lines)
 }
 
+/// A login panel title: the accent colour in bold, as pi renders every selector title.
+fn accent_bold_row(title: impl Into<String>) -> Line<'static> {
+    text::line(vec![text::span(
+        super::theme::fg("accent").add_modifier(Modifier::BOLD),
+        title.into(),
+    )])
+}
+
 /// A login panel header row in the theme's accent colour.
 fn accent_row(title: impl Into<String>) -> Line<'static> {
     text::line(vec![text::span(super::theme::fg("accent"), title.into())])
+}
+
+/// A login panel row in `token`'s foreground.
+fn styled_row(token: &str, content: impl Into<String>) -> Line<'static> {
+    text::line(vec![text::span(super::theme::fg(token), content.into())])
 }
 
 /// A login panel row in the theme's text colour.
@@ -973,6 +1154,226 @@ fn status_label(provider: &LoginProviderInfo) -> String {
             _ => format!("API key · {}", sanitize_single_line(&status.source)),
         },
         None => "not signed in".to_owned(),
+    }
+}
+
+/// The provider list's title, from the mode it was opened in.
+fn provider_picker_title(mode: LoginMode) -> &'static str {
+    match mode {
+        LoginMode::Login => "Select provider to configure:",
+        LoginMode::Logout => "Select provider to logout:",
+    }
+}
+
+/// One provider row: `→ name ✦ [type] • status`. The cursor and the name take the accent colour
+/// on the selected row; the partner mark, the type and the status stay muted except a status that
+/// names a different configured sign-in (warning) or a stored one (success).
+fn provider_row(provider: &LoginProviderInfo, mode: LoginMode, selected: bool) -> Line<'static> {
+    let name_token = if selected { "accent" } else { "text" };
+    let mut spans = vec![
+        text::span(
+            super::theme::fg(name_token),
+            if selected { "→ " } else { "  " },
+        ),
+        text::span(super::theme::fg(name_token), provider.name),
+    ];
+    if PREFERRED_PROVIDER_IDS.contains(&provider.id) {
+        spans.push(text::span(super::theme::fg("muted"), " ✦"));
+    }
+    spans.push(text::span(
+        super::theme::fg("muted"),
+        format!(
+            " [{}]",
+            provider_type_label(provider.auth_type, provider.subscription)
+        ),
+    ));
+    if mode == LoginMode::Login
+        && let Some((token, status)) = provider_status(provider)
+    {
+        spans.push(text::span(super::theme::fg(token), status));
+    }
+    text::line(spans)
+}
+
+/// The type of one sign-in: `subscription` for a partner account, `account` for a plain OAuth
+/// account, and `API key` for a key.
+fn provider_type_label(auth_type: LoginAuthType, subscription: bool) -> &'static str {
+    match auth_type {
+        LoginAuthType::ApiKey => "API key",
+        LoginAuthType::OAuth if !subscription => "account",
+        LoginAuthType::OAuth => "subscription",
+    }
+}
+
+/// The themed suffix of a login provider row: ` • not configured`, ` ✓ configured`, ` ✓ env: NAME`,
+/// or the warning that another sign-in type is the configured one.
+fn provider_status(provider: &LoginProviderInfo) -> Option<(&'static str, String)> {
+    let Some(status) = &provider.status else {
+        return Some(("muted", " • not configured".to_owned()));
+    };
+    if status.auth_type != provider.auth_type {
+        let label = provider_type_label(status.auth_type, provider.subscription);
+        return Some(("warning", format!(" • {label} configured")));
+    }
+    Some((
+        "success",
+        format!(" ✓ {}", credential_source(&status.source)),
+    ))
+}
+
+/// The word after a row's check mark: `configured` for a stored credential or an unreadable
+/// source, `env: NAME` for the environment variable a key comes from, else the source itself.
+fn credential_source(source: &str) -> String {
+    if source.is_empty() || source == "OAuth" || source == "stored credential" {
+        "configured".to_owned()
+    } else if is_env_source(source) {
+        format!("env: {source}")
+    } else {
+        sanitize_single_line(source)
+    }
+}
+
+/// Whether `source` names one environment variable or a comma-separated list of them, the form
+/// pi prints behind `env:`.
+fn is_env_source(source: &str) -> bool {
+    source.split(", ").all(|name| {
+        let mut chars = name.chars();
+        chars.next().is_some_and(|first| first.is_ascii_uppercase())
+            && chars.all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+    })
+}
+
+/// The provider rows a query leaves: every row when the query is empty, else the fuzzy matches on
+/// name, id, auth type, and type label, ranked by score and then by name.
+fn filtered_provider_indices(items: &[LoginProviderInfo], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let mut matches = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            autocomplete_fuzzy_score(&provider_search_text(item), query)
+                .map(|score| (score, item.name.to_lowercase(), index))
+        })
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    matches.into_iter().map(|(_, _, index)| index).collect()
+}
+
+/// The text a provider query searches.
+fn provider_search_text(provider: &LoginProviderInfo) -> String {
+    format!(
+        "{} {} {} {}",
+        provider.name,
+        provider.id,
+        provider.auth_type.as_str(),
+        provider_type_label(provider.auth_type, provider.subscription)
+    )
+}
+
+/// The row an empty provider list shows: the reason it is empty differs by mode, and a query that
+/// matched nothing says so instead.
+fn empty_provider_message(
+    mode: LoginMode,
+    items: &[LoginProviderInfo],
+    query: &str,
+) -> &'static str {
+    if !items.is_empty() && !query.is_empty() {
+        "No matching providers"
+    } else {
+        match mode {
+            LoginMode::Login => "No providers available",
+            LoginMode::Logout => "No providers logged in. Use /login first.",
+        }
+    }
+}
+
+/// One editable query row: pi's `> ` prompt, the query at its real cursor, and the reversed block
+/// that marks the cursor.
+fn query_row(query: &LineEditor) -> Line<'static> {
+    let graphemes = query
+        .query
+        .graphemes(true)
+        .map(sanitize_single_line)
+        .collect::<Vec<_>>();
+    let cursor = query.cursor.min(graphemes.len());
+    let mut spans = vec![text::span(super::theme::fg("muted"), "> ")];
+    let before = graphemes[..cursor].concat();
+    if !before.is_empty() {
+        spans.push(text::span(super::theme::fg("text"), before));
+    }
+    let at = graphemes
+        .get(cursor)
+        .cloned()
+        .unwrap_or_else(|| " ".to_owned());
+    spans.push(cursor_span(at));
+    let after = graphemes.get(cursor + 1..).unwrap_or_default().concat();
+    if !after.is_empty() {
+        spans.push(text::span(super::theme::fg("text"), after));
+    }
+    text::line(spans)
+}
+
+/// One prompt row: pi's `> ` prompt, the answer at its real cursor, and the reversed block that
+/// marks the edit position. A secret paints one bullet per character, so neither the row nor the
+/// cursor position shows a character of the key.
+fn prompt_row(active: &ActivePrompt) -> Line<'static> {
+    let mask = active.is_secret();
+    let chars = active.chars.as_slice();
+    let cursor = active.cursor.min(chars.len());
+    let mut spans = vec![text::span(super::theme::fg("muted"), "> ")];
+    let before = chars[..cursor]
+        .iter()
+        .map(|ch| prompt_glyph(*ch, mask))
+        .collect::<String>();
+    if !before.is_empty() {
+        spans.push(text::span(super::theme::fg("text"), before));
+    }
+    let at = chars.get(cursor).map_or(' ', |ch| prompt_glyph(*ch, mask));
+    spans.push(cursor_span(at.to_string()));
+    let after = chars
+        .get(cursor + 1..)
+        .unwrap_or_default()
+        .iter()
+        .map(|ch| prompt_glyph(*ch, mask))
+        .collect::<String>();
+    if !after.is_empty() {
+        spans.push(text::span(super::theme::fg("text"), after));
+    }
+    text::line(spans)
+}
+
+/// The one character a prompt row paints for `ch`.
+fn prompt_glyph(ch: char, mask: bool) -> char {
+    if mask {
+        '•'
+    } else if ch.is_control() {
+        ' '
+    } else {
+        ch
+    }
+}
+
+/// The reverse-video block that marks a query or prompt row's cursor.
+fn cursor_span(text: String) -> Span<'static> {
+    text::span(
+        super::theme::fg("text").add_modifier(Modifier::REVERSED),
+        text,
+    )
+}
+
+/// The status line for a logout attempt, keeping the `/logout` receipt wording.
+fn logout_status(name: &str, result: Result<bool>) -> String {
+    match result {
+        Ok(true) => format!(
+            "Removed stored credentials for {name} · the current session keeps its auth; new sessions need /login"
+        ),
+        Ok(false) => format!("No stored credential for {name}"),
+        Err(error) => format!(
+            "Could not remove credentials for {name}: {}",
+            sanitize_terminal_text(&format!("{error:#}"))
+        ),
     }
 }
 
@@ -1239,9 +1640,10 @@ mod tests {
         assert!(matches!(
             app.login.as_ref().map(|login| &login.phase),
             Some(Phase::Providers {
-                auth_type: LoginAuthType::OAuth,
+                mode: LoginMode::Login,
+                items,
                 ..
-            })
+            }) if items.iter().all(|item| item.auth_type == LoginAuthType::OAuth)
         ));
         assert!(handle_key(
             &mut app,
@@ -1316,6 +1718,22 @@ mod tests {
             ));
         }
         assert!(!handle_paste(&mut app, "ignored"));
+
+        app.login = Some(login_ui(Phase::Providers {
+            mode: LoginMode::Login,
+            items: vec![provider_item("radius", None)],
+            selected: 0,
+            query: LineEditor::default(),
+        }));
+        assert!(handle_paste(&mut app, "ra\r\ndius"));
+        let Some(LoginUi {
+            phase: Phase::Providers { query, .. },
+            ..
+        }) = &app.login
+        else {
+            panic!("the provider picker should remain active")
+        };
+        assert_eq!(query.query, "radius");
     }
 
     #[test]
@@ -1369,35 +1787,51 @@ mod tests {
                 }
             }
             Phase::Providers {
-                auth_type,
+                mode,
                 items,
                 selected,
+                query,
             } => {
-                text.push_str(&crate::theme::foreground(
-                    "accent",
-                    &format!("\n── Login · {} ──\n", auth_type_label(*auth_type)),
-                ));
-                const VISIBLE: usize = 10;
-                let start = selected
-                    .saturating_sub(VISIBLE / 2)
-                    .min(items.len().saturating_sub(VISIBLE));
-                for (index, item) in items.iter().enumerate().skip(start).take(VISIBLE) {
-                    let marker = if index == *selected { "›" } else { " " };
-                    let line = format!("{marker} {} · {}", item.name, status_label(item));
-                    let line = if index == *selected {
-                        crate::theme::foreground("text", &line)
-                    } else {
-                        crate::theme::foreground("muted", &line)
-                    };
-                    text.push_str(&line);
-                    text.push('\n');
-                }
-                if items.len() > VISIBLE {
+                text.push('\n');
+                text.push_str(&legacy_bold_accent(provider_picker_title(*mode)));
+                text.push_str("\n\n");
+                text.push_str(&legacy_query_row(query));
+                text.push_str("\n\n");
+                let visible = filtered_provider_indices(items, &query.query);
+                if visible.is_empty() {
                     text.push_str(&crate::theme::foreground(
                         "muted",
-                        &format!("  ({}/{})", selected + 1, items.len()),
+                        &format!("  {}", empty_provider_message(*mode, items, &query.query)),
                     ));
                     text.push('\n');
+                } else {
+                    let start = selected
+                        .saturating_sub(PROVIDER_VISIBLE / 2)
+                        .min(visible.len().saturating_sub(PROVIDER_VISIBLE));
+                    for (position, index) in visible
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(PROVIDER_VISIBLE)
+                    {
+                        text.push_str(&legacy_provider_row(
+                            &items[*index],
+                            *mode,
+                            position == *selected,
+                        ));
+                        text.push('\n');
+                    }
+                    if start > 0 || visible.len() > PROVIDER_VISIBLE {
+                        text.push_str(&crate::theme::foreground(
+                            "muted",
+                            &format!(
+                                "  ({}/{})",
+                                selected.saturating_add(1).min(visible.len()),
+                                visible.len()
+                            ),
+                        ));
+                        text.push('\n');
+                    }
                 }
             }
             Phase::Running {
@@ -1405,15 +1839,14 @@ mod tests {
                 notices,
                 status,
             } => {
-                text.push_str(&crate::theme::foreground(
-                    "accent",
-                    &format!(
-                        "\n── Login · {} ──\n",
-                        sanitize_single_line(&login.provider)
-                    ),
-                ));
+                text.push('\n');
+                text.push_str(&legacy_bold_accent(&format!(
+                    "Login to {}",
+                    sanitize_single_line(&login.provider)
+                )));
+                text.push('\n');
                 for notice in notices {
-                    text.push_str(&crate::theme::foreground("muted", notice));
+                    text.push_str(&crate::theme::foreground(notice.token, &notice.text));
                     text.push('\n');
                 }
                 text.push_str(&crate::theme::foreground("muted", status));
@@ -1437,26 +1870,16 @@ mod tests {
                             }
                         }
                         _ => {
-                            let value = active.value();
-                            let shown = if active.is_secret() {
-                                "•".repeat(value.chars().count())
-                            } else {
-                                sanitize_single_line(&value)
-                            };
-                            let placeholder = prompt_placeholder(&active.prompt);
-                            if shown.is_empty()
-                                && let Some(placeholder) = placeholder
+                            if active.chars.is_empty()
+                                && let Some(placeholder) = prompt_placeholder(&active.prompt)
                             {
                                 text.push_str(&crate::theme::foreground(
                                     "muted",
-                                    &format!("  {placeholder}"),
+                                    &format!("  e.g., {}", sanitize_single_line(placeholder)),
                                 ));
                                 text.push('\n');
                             }
-                            text.push_str(&crate::theme::foreground(
-                                "text",
-                                &format!("  {shown}█"),
-                            ));
+                            text.push_str(&legacy_prompt_row(active));
                             text.push('\n');
                         }
                     }
@@ -1464,6 +1887,101 @@ mod tests {
             }
         }
         Some(text)
+    }
+
+    /// The ANSI form of the accent, bold title row.
+    fn legacy_bold_accent(text: &str) -> String {
+        match crate::theme::style_start(Some("accent"), None) {
+            Some(sequence) => format!("{sequence}\x1b[1m{text}\x1b[0m"),
+            None => format!("\x1b[1m{text}\x1b[0m"),
+        }
+    }
+
+    /// The ANSI form of one reverse-video cursor cell in `token`'s colour.
+    fn legacy_reversed(token: &str, text: &str) -> String {
+        match crate::theme::style_start(Some(token), None) {
+            Some(sequence) => format!("{sequence}\x1b[7m{text}\x1b[0m"),
+            None => format!("\x1b[7m{text}\x1b[0m"),
+        }
+    }
+
+    /// The ANSI form of one provider row.
+    fn legacy_provider_row(
+        provider: &LoginProviderInfo,
+        mode: LoginMode,
+        selected: bool,
+    ) -> String {
+        let name_token = if selected { "accent" } else { "text" };
+        let cursor = if selected { "→ " } else { "  " };
+        let mut line = crate::theme::foreground(name_token, &format!("{cursor}{}", provider.name));
+        if PREFERRED_PROVIDER_IDS.contains(&provider.id) {
+            line.push_str(&crate::theme::foreground("muted", " ✦"));
+        }
+        line.push_str(&crate::theme::foreground(
+            "muted",
+            &format!(
+                " [{}]",
+                provider_type_label(provider.auth_type, provider.subscription)
+            ),
+        ));
+        if mode == LoginMode::Login
+            && let Some((token, status)) = provider_status(provider)
+        {
+            line.push_str(&crate::theme::foreground(token, &status));
+        }
+        line
+    }
+
+    /// The ANSI form of one query row.
+    fn legacy_query_row(query: &LineEditor) -> String {
+        let graphemes = query
+            .query
+            .graphemes(true)
+            .map(sanitize_single_line)
+            .collect::<Vec<_>>();
+        let cursor = query.cursor.min(graphemes.len());
+        let mut line = crate::theme::foreground("muted", "> ");
+        let before = graphemes[..cursor].concat();
+        if !before.is_empty() {
+            line.push_str(&crate::theme::foreground("text", &before));
+        }
+        let at = graphemes
+            .get(cursor)
+            .cloned()
+            .unwrap_or_else(|| " ".to_owned());
+        line.push_str(&legacy_reversed("text", &at));
+        let after = graphemes.get(cursor + 1..).unwrap_or_default().concat();
+        if !after.is_empty() {
+            line.push_str(&crate::theme::foreground("text", &after));
+        }
+        line
+    }
+
+    /// The ANSI form of one prompt row.
+    fn legacy_prompt_row(active: &ActivePrompt) -> String {
+        let mask = active.is_secret();
+        let chars = active.chars.as_slice();
+        let cursor = active.cursor.min(chars.len());
+        let mut line = crate::theme::foreground("muted", "> ");
+        let before = chars[..cursor]
+            .iter()
+            .map(|ch| prompt_glyph(*ch, mask))
+            .collect::<String>();
+        if !before.is_empty() {
+            line.push_str(&crate::theme::foreground("text", &before));
+        }
+        let at = chars.get(cursor).map_or(' ', |ch| prompt_glyph(*ch, mask));
+        line.push_str(&legacy_reversed("text", &at.to_string()));
+        let after = chars
+            .get(cursor + 1..)
+            .unwrap_or_default()
+            .iter()
+            .map(|ch| prompt_glyph(*ch, mask))
+            .collect::<String>();
+        if !after.is_empty() {
+            line.push_str(&crate::theme::foreground("text", &after));
+        }
+        line
     }
 
     fn login_ui(phase: Phase) -> LoginUi {
@@ -1494,6 +2012,56 @@ mod tests {
         }
     }
 
+    fn provider_with(
+        id: &'static str,
+        name: &'static str,
+        auth_type: LoginAuthType,
+        subscription: bool,
+        status: Option<vanora_core::LoginCredentialStatus>,
+    ) -> LoginProviderInfo {
+        LoginProviderInfo {
+            id,
+            name,
+            auth_type,
+            status,
+            subscription,
+            login_label: None,
+        }
+    }
+
+    /// A stored credential of `auth_type`, the status a signed-in provider reports.
+    fn stored_status(auth_type: LoginAuthType) -> Option<vanora_core::LoginCredentialStatus> {
+        Some(vanora_core::LoginCredentialStatus {
+            auth_type,
+            source: "stored credential".to_owned(),
+        })
+    }
+
+    /// A credential resolved from the environment variable `source`.
+    fn env_status(
+        source: &str,
+        auth_type: LoginAuthType,
+    ) -> Option<vanora_core::LoginCredentialStatus> {
+        Some(vanora_core::LoginCredentialStatus {
+            auth_type,
+            source: source.to_owned(),
+        })
+    }
+
+    fn notice(text: &str) -> NoticeLine {
+        NoticeLine {
+            text: text.to_owned(),
+            token: "muted",
+        }
+    }
+
+    /// The rows [`push_notice`] writes for one notice, with the given copy key.
+    fn notice_rows(notice: LoginNotice, copy_keys: &str) -> Vec<NoticeLine> {
+        let mut rows = Vec::new();
+        push_notice(&mut rows, notice, copy_keys);
+        rows
+    }
+
     fn secret_prompt() -> ActivePrompt {
         ActivePrompt {
             id: 1,
@@ -1511,37 +2079,78 @@ mod tests {
         let mut auth_type = App::new("OpenAI", None, "gpt", String::new(), None);
         open_test_auth_type_panel(&mut auth_type);
 
-        let providers = login_app(Phase::Providers {
-            auth_type: LoginAuthType::OAuth,
-            items: vec![
-                provider_item(
-                    "anthropic",
-                    Some(vanora_core::LoginCredentialStatus {
-                        auth_type: LoginAuthType::OAuth,
-                        source: "stored credential".to_owned(),
-                    }),
-                ),
+        let provider_items = || {
+            vec![
+                provider_item("anthropic", stored_status(LoginAuthType::OAuth)),
                 provider_item(
                     "openai",
-                    Some(vanora_core::LoginCredentialStatus {
-                        auth_type: LoginAuthType::ApiKey,
-                        source: "OPENAI_API_KEY".to_owned(),
-                    }),
+                    env_status("OPENAI_API_KEY", LoginAuthType::ApiKey),
                 ),
                 provider_item("radius", None),
-            ],
+            ]
+        };
+
+        let providers = login_app(Phase::Providers {
+            mode: LoginMode::Login,
+            items: provider_items(),
             selected: 1,
+            query: LineEditor::default(),
+        });
+
+        let filtered = login_app(Phase::Providers {
+            mode: LoginMode::Login,
+            items: provider_items(),
+            selected: 0,
+            query: LineEditor::at_end("rad"),
         });
 
         let mut paged = login_app(Phase::Providers {
-            auth_type: LoginAuthType::ApiKey,
+            mode: LoginMode::Login,
             items: PROVIDER_NAMES
                 .iter()
                 .map(|name| provider_item(name, None))
                 .collect(),
             selected: 11,
+            query: LineEditor::default(),
         });
         paged.login.as_mut().expect("login").provider = "GitHub Enterprise".to_owned();
+
+        let logout = login_app(Phase::Providers {
+            mode: LoginMode::Logout,
+            items: vec![
+                provider_item("anthropic", stored_status(LoginAuthType::OAuth)),
+                provider_with(
+                    "openai",
+                    "openai",
+                    LoginAuthType::ApiKey,
+                    false,
+                    stored_status(LoginAuthType::ApiKey),
+                ),
+            ],
+            selected: 1,
+            query: LineEditor::default(),
+        });
+
+        let no_providers = login_app(Phase::Providers {
+            mode: LoginMode::Login,
+            items: Vec::new(),
+            selected: 0,
+            query: LineEditor::default(),
+        });
+
+        let no_logins = login_app(Phase::Providers {
+            mode: LoginMode::Logout,
+            items: Vec::new(),
+            selected: 0,
+            query: LineEditor::default(),
+        });
+
+        let no_matches = login_app(Phase::Providers {
+            mode: LoginMode::Login,
+            items: vec![provider_item("radius", None)],
+            selected: 0,
+            query: LineEditor::at_end("zzz"),
+        });
 
         let select_option = |label: &str| vanora_core::LoginPromptOption {
             id: label.to_owned(),
@@ -1569,12 +2178,31 @@ mod tests {
         vec![
             ("auth type list", auth_type),
             ("provider list", providers),
+            ("provider list filtered", filtered),
             ("provider list paging", paged),
+            ("provider list empty", no_providers),
+            ("logout list", logout),
+            ("logout list empty", no_logins),
+            ("provider list without matches", no_matches),
             (
                 "running select prompt",
                 login_app(Phase::Running {
                     prompt: Some(select),
-                    notices: vec!["Opening a browser tab…".to_owned()],
+                    notices: vec![notice("Opening a browser tab…")],
+                    status: "Waiting for authorization".to_owned(),
+                }),
+            ),
+            (
+                "running auth url",
+                login_app(Phase::Running {
+                    prompt: None,
+                    notices: notice_rows(
+                        LoginNotice::AuthUrl {
+                            url: "https://example.com/device".to_owned(),
+                            instructions: Some("Paste the code from the browser.".to_owned()),
+                        },
+                        "Ctrl+X",
+                    ),
                     status: "Waiting for authorization".to_owned(),
                 }),
             ),
@@ -1614,7 +2242,7 @@ mod tests {
                 "running with a finished notice",
                 login_app(Phase::Running {
                     prompt: None,
-                    notices: vec!["✓ Signed in to the account".to_owned()],
+                    notices: vec![notice("✓ Signed in to the account")],
                     status: "Login finished".to_owned(),
                 }),
             ),
@@ -1623,8 +2251,8 @@ mod tests {
                 login_app(Phase::Running {
                     prompt: None,
                     notices: vec![
-                        "✓ Token received".to_owned(),
-                        "✗ Could not store the credential".to_owned(),
+                        notice("✓ Token received"),
+                        notice("✗ Could not store the credential"),
                     ],
                     status: "Login failed".to_owned(),
                 }),
@@ -1635,8 +2263,10 @@ mod tests {
     #[test]
     fn login_panel_paints_the_same_cells_as_the_ansi_rows() {
         init_theme();
+        let fixtures = panel_fixtures();
+        let expected_cases = fixtures.len() * PANEL_WIDTHS.len();
         let mut cases = 0;
-        for (label, app) in panel_fixtures() {
+        for (label, app) in fixtures {
             let legacy = legacy_render_panel(&app).expect("the fixture opens a login panel");
             let panel = render_panel(&app).expect("the fixture opens a login panel");
             for width in PANEL_WIDTHS {
@@ -1649,6 +2279,374 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 10 * PANEL_WIDTHS.len());
+        assert_eq!(cases, expected_cases);
+    }
+
+    /// The visible text of one rendered row.
+    fn row_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn panel_rows(app: &App) -> Vec<String> {
+        render_panel(app)
+            .expect("the fixture opens a login panel")
+            .iter()
+            .map(row_text)
+            .collect()
+    }
+
+    #[test]
+    fn provider_rows_show_one_line_with_status_and_the_preferred_mark() {
+        init_theme();
+        let configured = provider_item("anthropic", stored_status(LoginAuthType::OAuth));
+        assert_eq!(
+            row_text(&provider_row(&configured, LoginMode::Login, true)),
+            "→ anthropic [subscription] ✓ configured"
+        );
+
+        let from_env = provider_with(
+            "openai",
+            "openai",
+            LoginAuthType::ApiKey,
+            false,
+            env_status("OPENAI_API_KEY", LoginAuthType::ApiKey),
+        );
+        assert_eq!(
+            row_text(&provider_row(&from_env, LoginMode::Login, false)),
+            "  openai [API key] ✓ env: OPENAI_API_KEY"
+        );
+
+        let preferred = provider_item("radius", None);
+        assert_eq!(
+            row_text(&provider_row(&preferred, LoginMode::Login, false)),
+            "  radius ✦ [subscription] • not configured"
+        );
+
+        let other_sign_in = provider_with(
+            "anthropic",
+            "anthropic",
+            LoginAuthType::OAuth,
+            true,
+            env_status("ANTHROPIC_API_KEY", LoginAuthType::ApiKey),
+        );
+        assert_eq!(
+            row_text(&provider_row(&other_sign_in, LoginMode::Login, false)),
+            "  anthropic [subscription] • API key configured"
+        );
+
+        let logout = provider_item("anthropic", stored_status(LoginAuthType::OAuth));
+        assert_eq!(
+            row_text(&provider_row(&logout, LoginMode::Logout, false)),
+            "  anthropic [subscription]"
+        );
+    }
+
+    #[test]
+    fn provider_query_filters_and_ranks_the_rows() {
+        let items = vec![
+            provider_item("anthropic", None),
+            provider_item("radius", None),
+            provider_with(
+                "openrouter",
+                "openrouter",
+                LoginAuthType::OAuth,
+                false,
+                None,
+            ),
+            provider_with(
+                "ghe",
+                "GitHub Enterprise",
+                LoginAuthType::ApiKey,
+                false,
+                None,
+            ),
+        ];
+        assert_eq!(filtered_provider_indices(&items, ""), vec![0, 1, 2, 3]);
+        assert_eq!(filtered_provider_indices(&items, "rad"), vec![1]);
+        assert_eq!(filtered_provider_indices(&items, "router"), vec![2]);
+        assert_eq!(filtered_provider_indices(&items, "ghe"), vec![3]);
+        assert_eq!(
+            filtered_provider_indices(&items, "subscription"),
+            vec![1, 0]
+        );
+        assert_eq!(filtered_provider_indices(&items, "api key"), vec![3]);
+        assert_eq!(
+            filtered_provider_indices(&items, "zzz"),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn provider_picker_edits_the_query_and_clamps_the_selection() {
+        init_theme();
+        let mut app = login_app(Phase::Providers {
+            mode: LoginMode::Login,
+            items: vec![
+                provider_item("anthropic", None),
+                provider_item("radius", None),
+                provider_item("openrouter", None),
+            ],
+            selected: 2,
+            query: LineEditor::default(),
+        });
+        for ch in "rad".chars() {
+            assert!(handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+            ));
+        }
+        let Some(LoginUi {
+            phase:
+                Phase::Providers {
+                    items,
+                    selected,
+                    query,
+                    ..
+                },
+            ..
+        }) = &app.login
+        else {
+            panic!("the provider picker stays open while it is searched")
+        };
+        assert_eq!(query.query, "rad");
+        assert_eq!(*selected, 0, "the selection follows the remaining row");
+        assert_eq!(filtered_provider_indices(items, &query.query), vec![1]);
+
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+        ));
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+        ));
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+        ));
+        let Some(LoginUi {
+            phase: Phase::Providers {
+                selected, query, ..
+            },
+            ..
+        }) = &app.login
+        else {
+            panic!("the backspaces keep the picker open")
+        };
+        assert_eq!(query.query, "");
+        assert_eq!(*selected, 0);
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE)
+        ));
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+        ));
+        let Some(LoginUi {
+            phase: Phase::Providers { selected, .. },
+            ..
+        }) = &app.login
+        else {
+            panic!("the picker stays open")
+        };
+        assert_eq!(*selected, 1);
+    }
+
+    #[test]
+    fn provider_list_empty_states_name_the_mode_and_the_query() {
+        init_theme();
+        let login = login_app(Phase::Providers {
+            mode: LoginMode::Login,
+            items: Vec::new(),
+            selected: 0,
+            query: LineEditor::default(),
+        });
+        let rows = panel_rows(&login);
+        assert!(
+            rows.iter()
+                .any(|row| row == "Select provider to configure:")
+        );
+        assert!(rows.iter().any(|row| row == "  No providers available"));
+
+        let logout = login_app(Phase::Providers {
+            mode: LoginMode::Logout,
+            items: Vec::new(),
+            selected: 0,
+            query: LineEditor::default(),
+        });
+        let rows = panel_rows(&logout);
+        assert!(rows.iter().any(|row| row == "Select provider to logout:"));
+        assert!(
+            rows.iter()
+                .any(|row| row == "  No providers logged in. Use /login first.")
+        );
+
+        let no_matches = login_app(Phase::Providers {
+            mode: LoginMode::Login,
+            items: vec![provider_item("radius", None)],
+            selected: 0,
+            query: LineEditor::at_end("zzz"),
+        });
+        let rows = panel_rows(&no_matches);
+        assert!(rows.iter().any(|row| row == "> zzz "));
+        assert!(rows.iter().any(|row| row == "  No matching providers"));
+    }
+
+    #[test]
+    fn bare_logout_opens_the_picker_and_named_logout_stays_with_commands() {
+        init_theme();
+        let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
+        assert!(!handle_login_command(&mut app, "/logout openai"));
+        assert!(!handle_login_command(&mut app, "/logouts"));
+        assert!(app.login.is_none());
+
+        assert!(handle_login_command(&mut app, "  /logout  "));
+        let Some(LoginUi {
+            phase: Phase::Providers { mode, items, .. },
+            ..
+        }) = &app.login
+        else {
+            panic!("the bare /logout opens the provider list")
+        };
+        assert_eq!(*mode, LoginMode::Logout);
+        assert!(items.iter().all(|item| {
+            item.status.as_ref().is_some_and(|status| {
+                status.source == "stored credential" && status.auth_type == item.auth_type
+            })
+        }));
+        assert_eq!(
+            app.status,
+            "Select provider to logout · type to search · ↑/↓ select · Enter confirm · Esc cancel"
+        );
+    }
+
+    #[test]
+    fn bare_logout_waits_for_the_open_login_to_finish() {
+        let mut app = login_app(Phase::Running {
+            prompt: None,
+            notices: Vec::new(),
+            status: String::new(),
+        });
+        assert!(handle_login_command(&mut app, "/logout"));
+        assert_eq!(app.status, "Finish or cancel the current login first");
+        assert!(matches!(
+            app.login.as_ref().map(|login| &login.phase),
+            Some(Phase::Running { .. })
+        ));
+    }
+
+    #[test]
+    fn logout_status_keeps_the_command_receipt_wording() {
+        assert_eq!(
+            logout_status("Anthropic", Ok(true)),
+            "Removed stored credentials for Anthropic · the current session keeps its auth; new sessions need /login"
+        );
+        assert_eq!(
+            logout_status("Anthropic", Ok(false)),
+            "No stored credential for Anthropic"
+        );
+        let error = logout_status(
+            "Anthropic",
+            Err(anyhow::anyhow!("auth store is unreadable")),
+        );
+        assert!(
+            error.starts_with("Could not remove credentials for Anthropic: "),
+            "{error}"
+        );
+        assert!(error.contains("auth store is unreadable"), "{error}");
+    }
+
+    #[test]
+    fn login_title_names_the_provider_in_accent_bold() {
+        init_theme();
+        let mut app = login_app(Phase::Running {
+            prompt: None,
+            notices: Vec::new(),
+            status: "Waiting for authentication…".to_owned(),
+        });
+        app.login.as_mut().expect("login").provider = "GitHub Copilot".to_owned();
+        let panel = render_panel(&app).expect("the running login has a panel");
+        let title = panel
+            .iter()
+            .find(|line| row_text(line) == "Login to GitHub Copilot")
+            .expect("the title row names the provider");
+        assert_eq!(title.spans.len(), 1);
+        assert_eq!(
+            title.spans[0].style,
+            crate::theme::fg("accent").add_modifier(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn the_auth_url_notice_adds_the_open_and_copy_hint() {
+        init_theme();
+        let rows = notice_rows(
+            LoginNotice::AuthUrl {
+                url: "https://example.com/device".to_owned(),
+                instructions: Some("Paste the code from the browser.".to_owned()),
+            },
+            "Ctrl+X",
+        );
+        let texts = rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(texts[0], "Open this URL to sign in:");
+        assert_eq!(texts[1], "  https://example.com/device");
+        assert_eq!(texts[2], url_hint("Ctrl+X"));
+        assert!(texts[2].contains("Ctrl+X to copy"), "{}", texts[2]);
+        assert_eq!(texts[3], "Paste the code from the browser.");
+        assert_eq!(rows[1].token, "accent");
+        assert_eq!(rows[2].token, "dim");
+        assert_eq!(rows[3].token, "warning");
+
+        let copy_keys = "Ctrl+X";
+        let app = login_app(Phase::Running {
+            prompt: None,
+            notices: rows,
+            status: "Waiting for authorization".to_owned(),
+        });
+        let panel = panel_rows(&app);
+        assert!(
+            panel.iter().any(|row| row.contains(copy_keys)),
+            "the URL row key matches keymap.display_keys"
+        );
+    }
+
+    #[test]
+    fn masked_prompt_marks_the_real_edit_position() {
+        init_theme();
+        let mut active = ActivePrompt::new(1, LoginPrompt::secret("Enter key"));
+        for ch in "sk-secret".chars() {
+            active.insert(ch);
+        }
+        active.cursor = 3;
+        let row = prompt_row(&active);
+        let spans = row
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(spans, vec!["> ", "•••", "•", "•••••"]);
+        assert!(
+            row.spans[2].style.add_modifier.contains(Modifier::REVERSED),
+            "the cursor sits on the third character"
+        );
+        assert!(!row_text(&row).contains("sk-"));
+
+        active.cursor = active.chars.len();
+        let row = prompt_row(&active);
+        assert_eq!(row_text(&row), "> ••••••••• ");
+        assert!(
+            row.spans
+                .last()
+                .expect("the cursor span")
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "past the end the cursor is a reversed space"
+        );
+        assert!(!row_text(&row).contains("sk-"));
     }
 }
