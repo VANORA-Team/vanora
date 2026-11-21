@@ -169,7 +169,7 @@ fn steps_from_specs(
             prompt: task.prompt.clone(),
             cwd: task.cwd.clone(),
             status,
-            model: None,
+            model: task.model.clone(),
             branch: None,
             output: None,
             error: None,
@@ -191,6 +191,8 @@ pub(crate) struct BackgroundSubagentTaskSpec {
     pub owns: Vec<String>,
     #[serde(default)]
     pub context: crate::SubagentContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Caller-supplied metadata persisted before a background job is spawned.
@@ -225,6 +227,7 @@ impl BackgroundSubagentStart {
                     cwd: task.cwd,
                     owns: task.owns,
                     context: task.context,
+                    model: None,
                 })
                 .collect(),
             parent_session_id,
@@ -268,6 +271,7 @@ impl PersistedBackgroundSubagentTask {
                     cwd: task.cwd,
                     owns: task.owns,
                     context: task.context,
+                    model: task.model,
                 })
                 .collect(),
             parent_session_id: start.parent_session_id,
@@ -1309,6 +1313,7 @@ mod background_persistence_tests {
                     cwd: None,
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
+                    model: None,
                 },
                 BackgroundSubagentTaskSpec {
                     agent: "tester".to_owned(),
@@ -1316,6 +1321,7 @@ mod background_persistence_tests {
                     cwd: Some(PathBuf::from("crates/vanora-core")),
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
+                    model: None,
                 },
             ],
             parent_session_id: parent_session_id.map(str::to_owned),
@@ -1517,6 +1523,18 @@ mod background_persistence_tests {
             tasks.get(&task_id).unwrap().inbox.is_none(),
             "a settled task must drop its inbox"
         );
+    }
+
+    #[test]
+    fn begin_run_keeps_resolved_step_models() {
+        let manager = BackgroundSubagentManager::new();
+        let mut start = test_start(BackgroundSubagentKind::Single, None);
+        start.tasks[0].model = Some("worker-model".to_owned());
+        let registration = manager.begin_run(start, false).expect("run");
+        let snapshot = manager
+            .snapshot(registration.run.task_id())
+            .expect("snapshot");
+        assert_eq!(snapshot.steps[0].model.as_deref(), Some("worker-model"));
     }
 
     #[test]

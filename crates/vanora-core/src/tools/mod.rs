@@ -2000,11 +2000,8 @@ async fn run_subagents(
         if cancellation.is_cancelled() {
             bail!("background subagent start was cancelled before launch");
         }
+        let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
         let invocation = parsed.invocation;
-        let start = BackgroundSubagentStart::from_invocation(
-            &invocation,
-            config.request_options.session_id.clone(),
-        );
         let config = config.clone();
         let root = root.to_path_buf();
         let workspace = workspace.clone();
@@ -2038,10 +2035,7 @@ async fn run_subagents(
     }
 
     let run = if let Some(manager) = background_subagents {
-        let start = BackgroundSubagentStart::from_invocation(
-            &parsed.invocation,
-            config.request_options.session_id.clone(),
-        );
+        let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
         Some(manager.begin_run(start, false)?.run)
     } else {
         None
@@ -2526,6 +2520,24 @@ fn project_agent_names(config: &SubagentConfig) -> Result<HashSet<String>> {
     .filter(|definition| !definition.builtin)
     .map(|definition| definition.id)
     .collect())
+}
+
+fn subagent_start(
+    invocation: &SubagentInvocation,
+    tasks: &[&SubagentTask],
+    definitions: &BTreeMap<String, SubagentDefinition>,
+    config: &SubagentConfig,
+) -> BackgroundSubagentStart {
+    let mut start = BackgroundSubagentStart::from_invocation(
+        invocation,
+        config.request_options.session_id.clone(),
+    );
+    for (spec, task) in start.tasks.iter_mut().zip(tasks.iter()) {
+        if let Some(definition) = definitions.get(&task.agent) {
+            spec.model = Some(config.resolve_subagent_model(definition).model);
+        }
+    }
+    start
 }
 
 fn invocation_tasks(invocation: &SubagentInvocation) -> Vec<&SubagentTask> {
