@@ -56,7 +56,11 @@ impl Drop for CompactionActivityGuard<'_> {
 #[derive(Clone)]
 pub(crate) enum SessionReadSource {
     Persistent { store: SessionStore, id: SessionId },
-    Memory(Arc<Mutex<vanora_session::SessionSnapshot>>),
+    Memory {
+        snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+        /// The id the session will be stored under, absent when no session file will exist.
+        id: Option<SessionId>,
+    },
 }
 
 /// Cloneable control for reading and changing one session's display name.
@@ -398,7 +402,7 @@ impl SessionReadHandle {
     fn load_session_snapshot(&self) -> Result<vanora_session::SessionSnapshot> {
         match &self.source {
             SessionReadSource::Persistent { store, id } => Ok(store.load(*id)?),
-            SessionReadSource::Memory(snapshot) => Ok(snapshot
+            SessionReadSource::Memory { snapshot, .. } => Ok(snapshot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()),
@@ -416,7 +420,8 @@ impl SessionReadHandle {
                     .unwrap_or_else(|_| store.sessions_dir().to_path_buf());
                 Some(sessions_dir.join(format!("{id}.jsonl")))
             }
-            SessionReadSource::Memory(_) => None,
+            // A session with no file yet, or none at all, has no path to report.
+            SessionReadSource::Memory { .. } => None,
         }
     }
 
@@ -501,7 +506,7 @@ impl SessionReadHandle {
         let snapshot = self.load_session_snapshot()?;
         let session_id = match &self.source {
             SessionReadSource::Persistent { id, .. } => Some(*id),
-            SessionReadSource::Memory(_) => None,
+            SessionReadSource::Memory { id, .. } => *id,
         };
         let stats = compute_session_stats(&snapshot, session_id);
         let thinking_selection = persisted_thinking_selection(&snapshot)?;
@@ -916,7 +921,7 @@ mod tests {
     #[test]
     fn export_jsonl_rejects_in_memory_sessions() {
         let reader = SessionReadHandle {
-            source: SessionReadSource::Memory(Arc::new(Mutex::new(
+            source: SessionReadSource::Memory { snapshot: Arc::new(Mutex::new(
                 vanora_session::SessionSnapshot {
                     id: SessionId::new(),
                     created_at_ms: 0,
@@ -924,7 +929,7 @@ mod tests {
                     entries: Vec::new(),
                     active_leaf: None,
                 },
-            ))),
+            )), id: None },
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
         };

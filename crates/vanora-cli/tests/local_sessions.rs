@@ -162,9 +162,12 @@ async fn continue_creates_a_persisted_session_when_the_project_has_none() {
         .await;
 
     let id = serde_json::from_value(state["sessionId"].clone()).expect("new persisted session ID");
+    // The file is deferred until the first message, so the id is reported before it exists.
     let store = project.store();
-    let session = store.load(id).expect("new session saved in project");
-    assert_eq!(session.metadata.0["provider"], PROVIDER);
+    assert!(
+        !store.session_path(id).exists(),
+        "a session with no messages has no file yet"
+    );
     assert_eq!(state["messageCount"], 0);
 }
 
