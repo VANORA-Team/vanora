@@ -2082,18 +2082,14 @@ fn scoped_models_enabled_count(editor: &ScopedModelsEditor) -> String {
         Some(ids) => editor
             .items
             .iter()
-            .filter(|item| ids.iter().any(|id| *id == item.key))
+            .filter(|item| ids.contains(&item.key))
             .count(),
     };
     format!("{enabled}/{total} enabled")
 }
 
 /// pi's combined footer row: every scope action, the enabled count, and the unsaved mark.
-fn scoped_models_footer_runs(
-    app: &App,
-    editor: &ScopedModelsEditor,
-    width: u16,
-) -> Vec<RowRun> {
+fn scoped_models_footer_runs(app: &App, editor: &ScopedModelsEditor, width: u16) -> Vec<RowRun> {
     let content = format!(
         "{} · {}",
         hint_content(app, &scoped_models_hints()),
@@ -4634,7 +4630,8 @@ mod tests {
             row_text(&rows[3])
         );
         assert!(
-            rows.iter().any(|row| row_text(row) == "  Model Name: Model 0"),
+            rows.iter()
+                .any(|row| row_text(row) == "  Model Name: Model 0"),
             "the list tail names the selected model"
         );
 

@@ -2488,8 +2488,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 editor.selected = editor.selected.saturating_sub(SCOPED_MODELS_VISIBLE);
             }
             KeyCode::PageDown => {
-                editor.selected = (editor.selected + SCOPED_MODELS_VISIBLE)
-                    .min(filtered.len().saturating_sub(1));
+                editor.selected =
+                    (editor.selected + SCOPED_MODELS_VISIBLE).min(filtered.len().saturating_sub(1));
             }
             KeyCode::Enter => {
                 let Some(item_index) = filtered.get(editor.selected).copied() else {
@@ -2521,10 +2521,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     &keymap,
                     &key,
                 ) {
-                    let filtered = filtered_scoped_models_indices(
-                        &editor.items,
-                        &app.scoped_models_query,
-                    );
+                    let filtered =
+                        filtered_scoped_models_indices(&editor.items, &app.scoped_models_query);
                     editor.selected = editor.selected.min(filtered.len().saturating_sub(1));
                 }
             }
