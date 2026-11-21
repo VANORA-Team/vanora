@@ -1451,6 +1451,13 @@ pub(crate) enum ClipboardPayload {
 /// more text, so every copy source clips here before any write starts.
 const MAX_CLIPBOARD_BYTES: usize = 100_000;
 
+/// The longest base64 payload an OSC 52 sequence may carry, matching pi's
+/// `MAX_OSC52_ENCODED_LENGTH`. The sequence wrapper itself is not counted.
+const MAX_OSC52_ENCODED_BYTES: usize = 100_000;
+
+/// The raw text bytes that encode to [`MAX_OSC52_ENCODED_BYTES`] of base64.
+const MAX_OSC52_TEXT_BYTES: usize = MAX_OSC52_ENCODED_BYTES / 4 * 3;
+
 /// The offset `MAX_CLIPBOARD_BYTES` falls back to so it never splits a UTF-8
 /// character, or `None` when `text` already fits.
 fn clipboard_byte_limit(text: &str) -> Option<usize> {
@@ -1647,16 +1654,29 @@ fn osc52_sequence(transport: Osc52Transport, text: &str) -> String {
     }
 }
 
+/// The offset [`MAX_OSC52_TEXT_BYTES`] falls back to so it never splits a UTF-8
+/// character, or `None` when `text` already fits.
+fn osc52_text_limit(text: &str) -> Option<usize> {
+    if text.len() <= MAX_OSC52_TEXT_BYTES {
+        return None;
+    }
+    let mut end = MAX_OSC52_TEXT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(end)
+}
+
 /// Writes one OSC 52 sequence and flushes it, so the copy reaches the terminal
-/// before the next frame repaints. The text is clipped to `MAX_CLIPBOARD_BYTES`
-/// before encoding, because a terminal drops a longer sequence; the flag says
-/// whether that clipping happened.
+/// before the next frame repaints. The text is clipped so its base64 payload
+/// stays within [`MAX_OSC52_ENCODED_BYTES`], because a terminal drops a longer
+/// sequence; the flag says whether that clipping happened.
 fn write_osc52_to(
     writer: &mut impl Write,
     transport: Osc52Transport,
     text: &str,
 ) -> std::result::Result<bool, String> {
-    let (text, truncated) = match clipboard_byte_limit(text) {
+    let (text, truncated) = match osc52_text_limit(text) {
         Some(end) => (&text[..end], true),
         None => (text, false),
     };
@@ -1668,10 +1688,9 @@ fn write_osc52_to(
 }
 
 /// The OSC 52 fallback the UI status calls after a system clipboard failure.
-pub(crate) fn write_osc52_clipboard(text: &str) -> std::result::Result<(), String> {
-    // Every copy path clips before this fallback runs, so the status only needs
-    // to know whether the terminal write worked.
-    write_osc52_to(&mut io::stdout().lock(), terminal_osc52_transport(), text).map(|_| ())
+/// The flag reports whether the encoded payload had to be clipped again.
+pub(crate) fn write_osc52_clipboard(text: &str) -> std::result::Result<bool, String> {
+    write_osc52_to(&mut io::stdout().lock(), terminal_osc52_transport(), text)
 }
 
 /// Plan approval choices in panel order, paired with their panel label.
@@ -4634,9 +4653,13 @@ mod tests {
 
     #[test]
     fn osc52_encodes_a_maximum_copy_as_one_unbroken_sequence() {
-        // MAX_CLIPBOARD_BYTES of UTF-8 text: the payload is the largest a copy can hand over.
-        let text = "ä".repeat(50_000);
-        assert_eq!(text.len(), MAX_CLIPBOARD_BYTES);
+        // The largest text whose base64 payload fits the terminal limit.
+        let text = "a".repeat(MAX_OSC52_TEXT_BYTES);
+        assert_eq!(text.len(), MAX_OSC52_TEXT_BYTES);
+        assert_eq!(
+            STANDARD.encode(text.as_bytes()).len(),
+            MAX_OSC52_ENCODED_BYTES
+        );
         let encoded = STANDARD.encode(text.as_bytes());
         assert_eq!(
             osc52_sequence(Osc52Transport::Terminal, &text),
@@ -4687,7 +4710,7 @@ mod tests {
 
     #[test]
     fn osc52_write_clips_the_payload_to_the_text_limit() {
-        let text = "a".repeat(MAX_CLIPBOARD_BYTES + 1);
+        let text = "a".repeat(MAX_OSC52_TEXT_BYTES + 1);
         let mut writer = RecordingWriter::default();
         assert!(
             write_osc52_to(&mut writer, Osc52Transport::Terminal, &text).unwrap(),
@@ -4695,11 +4718,12 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(writer.written.clone()).unwrap(),
-            osc52_sequence(Osc52Transport::Terminal, &text[..MAX_CLIPBOARD_BYTES])
+            osc52_sequence(Osc52Transport::Terminal, &text[..MAX_OSC52_TEXT_BYTES])
         );
+        assert!(STANDARD.encode(&text[..MAX_OSC52_TEXT_BYTES]).len() <= MAX_OSC52_ENCODED_BYTES);
         assert_eq!(writer.flushes, 1, "a clipped payload is still flushed once");
 
-        let exact = "ä".repeat(MAX_CLIPBOARD_BYTES / 2);
+        let exact = "a".repeat(MAX_OSC52_TEXT_BYTES);
         let mut writer = RecordingWriter::default();
         assert!(!write_osc52_to(&mut writer, Osc52Transport::Terminal, &exact).unwrap());
         assert_eq!(
@@ -4710,9 +4734,9 @@ mod tests {
 
     #[test]
     fn osc52_clips_an_oversized_payload_on_a_character_boundary() {
-        let mut payload = "a".repeat(MAX_CLIPBOARD_BYTES - 1);
+        let mut payload = "a".repeat(MAX_OSC52_TEXT_BYTES - 1);
         payload.push('€');
-        assert_eq!(payload.len(), MAX_CLIPBOARD_BYTES + 2);
+        assert_eq!(payload.len(), MAX_OSC52_TEXT_BYTES + 2);
 
         let mut writer = RecordingWriter::default();
         assert!(write_osc52_to(&mut writer, Osc52Transport::Terminal, &payload).unwrap());
@@ -4724,15 +4748,15 @@ mod tests {
         let decoded = STANDARD.decode(encoded).unwrap();
         assert_eq!(
             decoded,
-            "a".repeat(MAX_CLIPBOARD_BYTES - 1).into_bytes(),
+            "a".repeat(MAX_OSC52_TEXT_BYTES - 1).into_bytes(),
             "the three-byte character must be dropped whole, not split"
         );
     }
 
     #[test]
     fn osc52_keeps_the_tmux_and_screen_wrappers_around_a_clipped_payload() {
-        let payload = "a".repeat(MAX_CLIPBOARD_BYTES + 16);
-        let clipped = &payload[..MAX_CLIPBOARD_BYTES];
+        let payload = "a".repeat(MAX_OSC52_TEXT_BYTES + 16);
+        let clipped = &payload[..MAX_OSC52_TEXT_BYTES];
 
         let mut writer = RecordingWriter::default();
         write_osc52_to(&mut writer, Osc52Transport::Tmux, &payload).unwrap();

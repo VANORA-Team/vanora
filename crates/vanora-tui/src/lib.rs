@@ -7681,20 +7681,26 @@ impl App {
                     ClipboardCopySource::PromptInput => "whole prompt input",
                     ClipboardCopySource::TranscriptSelection => "transcript selection",
                 };
-                let truncation = if truncated {
-                    " (truncated to 100 KB)"
-                } else {
-                    ""
+                let truncation = |clipped: bool| {
+                    if truncated || clipped {
+                        " (truncated to 100 KB)"
+                    } else {
+                        ""
+                    }
                 };
                 let (status, copied) = match system_error {
                     None => (
-                        format!("Copied {subject} to the system clipboard{truncation}"),
+                        format!(
+                            "Copied {subject} to the system clipboard{}",
+                            truncation(false)
+                        ),
                         true,
                     ),
                     Some(system_error) => match write_osc52_clipboard(&text) {
-                        Ok(()) => (
+                        Ok(osc_truncated) => (
                             format!(
-                                "Copied {subject} to the terminal clipboard (OSC 52){truncation}"
+                                "Copied {subject} to the terminal clipboard (OSC 52){}",
+                                truncation(osc_truncated)
                             ),
                             true,
                         ),
