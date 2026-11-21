@@ -1299,12 +1299,15 @@ mod background_persistence_tests {
             inbox.snapshot().steering.is_empty(),
             "cancelling must drop queued inbox input"
         );
-        assert_eq!(
+        // The task may finish cancelling before this call lands, so both states mean "not running".
+        assert!(matches!(
             manager
                 .message(&task_id, "after cancel", PromptBehavior::Steer)
                 .unwrap(),
-            BackgroundSubagentMessageOutcome::NotRunning(BackgroundSubagentStatus::Cancelling)
-        );
+            BackgroundSubagentMessageOutcome::NotRunning(
+                BackgroundSubagentStatus::Cancelling | BackgroundSubagentStatus::Cancelled
+            )
+        ));
 
         let terminal = manager
             .wait(
