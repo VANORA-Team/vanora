@@ -1530,7 +1530,9 @@ mod background_persistence_tests {
                 .is_err(),
             "nine child agents exceed the eight-thread cap"
         );
-        runs[0].run.settle(BackgroundSubagentStatus::Completed, None, None);
+        runs[0]
+            .run
+            .settle(BackgroundSubagentStatus::Completed, None, None);
         assert!(
             manager
                 .begin_run(test_start(BackgroundSubagentKind::Parallel, None), false)

@@ -381,9 +381,17 @@ mod tests {
         )
         .await;
         assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("## phase: scan"), "{}", result.content);
+        assert!(
+            result.content.contains("## phase: scan"),
+            "{}",
+            result.content
+        );
         assert!(result.content.contains("[2,4,6]"), "{}", result.content);
-        assert!(result.content.contains("[\"a\",\"b\"]"), "{}", result.content);
+        assert!(
+            result.content.contains("[\"a\",\"b\"]"),
+            "{}",
+            result.content
+        );
     }
 
     #[tokio::test]
