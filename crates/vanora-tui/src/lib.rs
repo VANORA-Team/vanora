@@ -31105,6 +31105,28 @@ mod tests {
     }
 
     #[test]
+    fn streaming_does_not_yank_a_scrolled_reader() {
+        let mut app = test_app();
+        app.scroll_from_bottom = 6;
+        app.handle_agent_event(AgentEvent::TextDelta {
+            text: "token".to_owned(),
+        });
+        assert_eq!(
+            app.scroll_from_bottom, 6,
+            "a delta must not pull a reader who scrolled up back to the bottom"
+        );
+
+        app.scroll_from_bottom = 0;
+        app.handle_agent_event(AgentEvent::TextDelta {
+            text: "token".to_owned(),
+        });
+        assert_eq!(
+            app.scroll_from_bottom, 0,
+            "a reader already at the bottom keeps following output"
+        );
+    }
+
+    #[test]
     fn a_query_without_matches_reports_none_and_keeps_the_window() {
         let mut app = test_app();
         app.last_transcript_text =
