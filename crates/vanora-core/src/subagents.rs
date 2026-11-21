@@ -134,7 +134,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "default".to_owned(),
             name: "default".to_owned(),
             builtin: true,
-            description: "General-purpose delegate for independent work.".to_owned(),
+            description: "Use for independent general-purpose work when no specialized role fits.".to_owned(),
             tools: Vec::new(),
             model: None,
             instructions: "Complete the assigned task independently. Inspect before changing, keep the diff minimal, and report what changed and how it was checked. Do not merge into the parent checkout.".to_owned(),
@@ -143,7 +143,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "worker".to_owned(),
             name: "worker".to_owned(),
             builtin: true,
-            description: "Implementation worker for one scoped change.".to_owned(),
+            description: "Use for a scoped implementation or fix that can run independently in an isolated worktree.".to_owned(),
             tools: ["read", "write", "edit", "bash", "process", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
@@ -155,7 +155,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "explorer".to_owned(),
             name: "explorer".to_owned(),
             builtin: true,
-            description: "Read-only codebase reconnaissance.".to_owned(),
+            description: "Use to map unfamiliar code, trace a flow, or gather evidence without editing.".to_owned(),
             tools: ["read", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
@@ -167,7 +167,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "reviewer".to_owned(),
             name: "reviewer".to_owned(),
             builtin: true,
-            description: "Read-only correctness and test review.".to_owned(),
+            description: "Use to review a diff for correctness, regressions, and missing tests.".to_owned(),
             tools: ["read", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
@@ -748,6 +748,69 @@ fn strip_yaml_comment(value: &str) -> &str {
     value
 }
 
+/// Maximum characters of the parent system prompt spent on the agent catalog.
+pub const MAX_SUBAGENT_CATALOG_CHARS: usize = 4_000;
+
+/// Render the configured agents as a compact system-prompt block. The model
+/// chooses a subagent by matching these descriptions to the task.
+pub fn available_subagents_prompt(definitions: &[SubagentDefinition]) -> String {
+    if definitions.is_empty() {
+        return String::new();
+    }
+    let closing = "</available_subagents>";
+    let mut output = String::from("<available_subagents>\n");
+    let mut truncated = false;
+    for definition in definitions {
+        let description = one_line(&definition.description, 240);
+        let line = format!("- {}: {}\n", definition.id, description);
+        if output.len() + line.len() + closing.len() > MAX_SUBAGENT_CATALOG_CHARS {
+            truncated = true;
+            break;
+        }
+        output.push_str(&line);
+    }
+    if truncated {
+        output.push_str("- ... more agents; call subagent({action: \"list\"})\n");
+    }
+    output.push_str(closing);
+    output
+}
+
+/// Remove the catalog block before a child agent receives the parent prompt.
+pub fn strip_subagent_catalog(prompt: &str) -> String {
+    let Some(start) = prompt.find("<available_subagents>") else {
+        return prompt.to_owned();
+    };
+    let Some(relative_end) = prompt[start..].find("</available_subagents>") else {
+        return prompt.to_owned();
+    };
+    let end = start + relative_end + "</available_subagents>".len();
+    let mut output = String::with_capacity(prompt.len());
+    output.push_str(prompt[..start].trim_end());
+    output.push_str(prompt[end..].trim_start());
+    output
+}
+
+fn one_line(text: &str, max_chars: usize) -> String {
+    let mut output = String::new();
+    for word in text.split_whitespace() {
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(word);
+    }
+    if output.chars().count() > max_chars {
+        let mut truncated = output
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect::<String>();
+        truncated.push('\u{2026}');
+        truncated
+    } else {
+        output
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,5 +923,42 @@ mod tests {
                 source: SubagentModelSource::Parent,
             }
         );
+    }
+    #[test]
+    fn catalog_lists_builtins_one_line_each() {
+        let catalog = available_subagents_prompt(&builtin_agents());
+        assert!(catalog.starts_with("<available_subagents>"));
+        assert!(catalog.ends_with("</available_subagents>"));
+        assert!(catalog.contains("- worker: Use for a scoped implementation"));
+        assert!(catalog.contains("- reviewer: Use to review"));
+        assert_eq!(catalog.lines().count(), 6);
+    }
+
+    #[test]
+    fn catalog_collapses_multiline_descriptions_and_respects_budget() {
+        let definitions = (0..20)
+            .map(|index| SubagentDefinition {
+                id: format!("agent-{index}"),
+                name: format!("agent-{index}"),
+                builtin: false,
+                description: format!("first line\nsecond line {}", "x".repeat(400)),
+                tools: Vec::new(),
+                model: None,
+                instructions: String::new(),
+            })
+            .collect::<Vec<_>>();
+        let catalog = available_subagents_prompt(&definitions);
+        assert!(catalog.chars().count() <= MAX_SUBAGENT_CATALOG_CHARS);
+        assert!(catalog.contains("more agents"));
+        assert!(catalog.contains("- agent-0: first line second line"));
+    }
+
+    #[test]
+    fn strip_removes_only_the_catalog_block() {
+        let prompt = "base prompt\n\n<available_subagents>\n- worker: do work\n</available_subagents>\n\ntail instructions";
+        let stripped = strip_subagent_catalog(prompt);
+        assert!(stripped.contains("base prompt"));
+        assert!(stripped.contains("tail instructions"));
+        assert!(!stripped.contains("available_subagents"));
     }
 }

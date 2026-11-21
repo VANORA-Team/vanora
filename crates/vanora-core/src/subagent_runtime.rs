@@ -60,7 +60,7 @@ static NEXT_BACKGROUND_SUBAGENT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
 /// Current state of one background subagent invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum BackgroundSubagentStatus {
+pub enum BackgroundSubagentStatus {
     Running,
     Cancelling,
     Completed,
@@ -94,10 +94,86 @@ impl BackgroundSubagentStatus {
 /// Shape of the invocation retained with a background task record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum BackgroundSubagentKind {
+pub enum BackgroundSubagentKind {
     Single,
     Parallel,
     Chain,
+}
+
+impl BackgroundSubagentKind {
+    pub fn run_label(self) -> &'static str {
+        match self {
+            Self::Single | Self::Chain => "delegate",
+            Self::Parallel => "batch",
+        }
+    }
+}
+
+/// State of one agent in a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentStepStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Skipped,
+    Cancelled,
+    Interrupted,
+}
+
+impl SubagentStepStatus {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending | Self::Running)
+    }
+}
+
+/// One agent or lane in a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentStepSnapshot {
+    pub id: String,
+    pub agent: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    pub status: SubagentStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+}
+
+fn steps_from_specs(
+    specs: &[BackgroundSubagentTaskSpec],
+    status: SubagentStepStatus,
+    started_at_ms: u64,
+) -> Vec<SubagentStepSnapshot> {
+    specs
+        .iter()
+        .enumerate()
+        .map(|(index, task)| SubagentStepSnapshot {
+            id: format!("step-{}", index + 1),
+            agent: task.agent.clone(),
+            prompt: task.prompt.clone(),
+            cwd: task.cwd.clone(),
+            status,
+            model: None,
+            branch: None,
+            output: None,
+            error: None,
+            started_at_ms: Some(started_at_ms),
+            ended_at_ms: None,
+        })
+        .collect()
 }
 
 /// One requested child task retained with a background task record.
@@ -192,11 +268,28 @@ impl PersistedBackgroundSubagentTask {
     }
 
     fn snapshot(&self) -> BackgroundSubagentSnapshot {
+        let step_status = match self.status {
+            BackgroundSubagentStatus::Completed => SubagentStepStatus::Completed,
+            BackgroundSubagentStatus::Failed => SubagentStepStatus::Failed,
+            BackgroundSubagentStatus::Cancelled => SubagentStepStatus::Cancelled,
+            BackgroundSubagentStatus::Interrupted => SubagentStepStatus::Interrupted,
+            BackgroundSubagentStatus::Running | BackgroundSubagentStatus::Cancelling => {
+                SubagentStepStatus::Interrupted
+            }
+        };
+        let mut steps = steps_from_specs(&self.tasks, step_status, self.started_at_ms);
+        for step in &mut steps {
+            step.ended_at_ms = self.ended_at_ms;
+        }
         BackgroundSubagentSnapshot {
             task_id: self.task_id.clone(),
+            kind: self.kind,
             status: self.status,
+            steps,
             output: self.result.clone(),
             error: self.error.clone(),
+            started_at_ms: self.started_at_ms,
+            ended_at_ms: self.ended_at_ms,
         }
     }
 
@@ -459,11 +552,15 @@ fn now_ms() -> u64 {
 
 /// Queryable snapshot retained for a background invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BackgroundSubagentSnapshot {
+pub struct BackgroundSubagentSnapshot {
     pub task_id: String,
+    pub kind: BackgroundSubagentKind,
     pub status: BackgroundSubagentStatus,
+    pub steps: Vec<SubagentStepSnapshot>,
     pub output: Option<String>,
     pub error: Option<String>,
+    pub started_at_ms: u64,
+    pub ended_at_ms: Option<u64>,
 }
 
 /// Final output from a background invocation. Per-agent failures are retained
@@ -510,12 +607,78 @@ struct BackgroundSubagentTask {
     inbox: Option<AgentQueueHandle>,
 }
 
+/// Cloneable handle for updating one run's snapshot as it executes.
+#[derive(Clone)]
+pub(crate) struct RunHandle {
+    task_id: String,
+    state: watch::Sender<BackgroundSubagentSnapshot>,
+}
+
+impl RunHandle {
+    pub(crate) fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    /// Build the terminal snapshot without publishing it. The caller persists
+    /// this snapshot first, then publishes it, so a waiter never observes a
+    /// terminal state whose record has not been written yet.
+    fn terminal_snapshot(
+        &self,
+        status: BackgroundSubagentStatus,
+        output: Option<String>,
+        error: Option<String>,
+    ) -> BackgroundSubagentSnapshot {
+        let mut snapshot = self.state.borrow().clone();
+        snapshot.status = status;
+        snapshot.output = output;
+        snapshot.error = error;
+        snapshot.ended_at_ms = Some(now_ms());
+        for step in &mut snapshot.steps {
+            if !step.status.is_terminal() {
+                step.status = match status {
+                    BackgroundSubagentStatus::Completed => SubagentStepStatus::Completed,
+                    BackgroundSubagentStatus::Failed => SubagentStepStatus::Failed,
+                    BackgroundSubagentStatus::Cancelled => SubagentStepStatus::Cancelled,
+                    BackgroundSubagentStatus::Interrupted => SubagentStepStatus::Interrupted,
+                    BackgroundSubagentStatus::Running | BackgroundSubagentStatus::Cancelling => {
+                        step.status
+                    }
+                };
+                step.ended_at_ms = snapshot.ended_at_ms;
+            }
+        }
+        snapshot
+    }
+
+    fn publish(&self, snapshot: BackgroundSubagentSnapshot) {
+        self.state.send_replace(snapshot);
+    }
+
+    pub(crate) fn settle(
+        &self,
+        status: BackgroundSubagentStatus,
+        output: Option<String>,
+        error: Option<String>,
+    ) {
+        let snapshot = self.terminal_snapshot(status, output, error);
+        self.publish(snapshot);
+    }
+}
+
+/// A run registered with the session, plus the handles its executor needs.
+pub(crate) struct RunRegistration {
+    pub run: RunHandle,
+    pub cancellation: CancellationToken,
+    pub inbox: AgentQueueHandle,
+}
+
 /// Session-local task registry. Spawned tasks own only their cancellation and
 /// state handles, so dropping the session can request cancellation for every
 /// outstanding job.
 #[derive(Clone)]
 pub(crate) struct BackgroundSubagentManager {
     tasks: std::sync::Arc<Mutex<BTreeMap<String, BackgroundSubagentTask>>>,
+    runs: watch::Sender<Vec<BackgroundSubagentSnapshot>>,
     persistence: Option<std::sync::Arc<BackgroundSubagentPersistence>>,
     namespace: std::sync::Arc<str>,
     next_id: std::sync::Arc<AtomicU64>,
@@ -557,8 +720,9 @@ impl BackgroundSubagentManager {
                 );
             }
         }
-        Self {
+        let manager = Self {
             tasks: std::sync::Arc::new(Mutex::new(tasks)),
+            runs: watch::channel(Vec::new()).0,
             persistence,
             namespace: std::sync::Arc::from(format!(
                 "{:x}-{now:x}-{manager_id:x}",
@@ -566,47 +730,68 @@ impl BackgroundSubagentManager {
             )),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
             handle: Handle::try_current().ok(),
-        }
+        };
+        manager.publish_runs();
+        manager
     }
 
-    /// Start a background job on the active Tokio runtime and retain its result.
-    ///
-    /// The job future is polled on a Tokio blocking worker. This lets a
-    /// background subagent use local callback state without imposing `Send` on
-    /// the whole agent/provider future; the task entry point itself still must
-    /// be safe to transfer to that worker.
-    pub(crate) fn start<F, Fut>(&self, start: BackgroundSubagentStart, job: F) -> Result<String>
-    where
-        F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
-    {
-        let runtime = self
-            .handle
-            .clone()
-            .or_else(|| Handle::try_current().ok())
-            .context("background subagents require an active Tokio runtime")?;
+    fn publish_runs(&self) {
+        let runs = lock(&self.tasks)
+            .values()
+            .map(|task| task.state.borrow().clone())
+            .collect();
+        self.runs.send_replace(runs);
+    }
+
+    pub(crate) fn runs(&self) -> Vec<BackgroundSubagentSnapshot> {
+        lock(&self.tasks)
+            .values()
+            .map(|task| task.state.borrow().clone())
+            .collect()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Vec<BackgroundSubagentSnapshot>> {
+        self.runs.subscribe()
+    }
+
+    /// Register a run before its executor starts. Background runs are persisted
+    /// and count against the background concurrency cap; foreground runs are
+    /// in-memory only.
+    pub(crate) fn begin_run(
+        &self,
+        start: BackgroundSubagentStart,
+        background: bool,
+    ) -> Result<RunRegistration> {
         let number = self.next_id.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("subagent-{}-{number:08}", self.namespace);
         let cancellation = CancellationToken::new();
         let inbox = AgentQueueHandle::new_detached();
+        let started_at_ms = now_ms();
+        let steps = steps_from_specs(&start.tasks, SubagentStepStatus::Running, started_at_ms);
         let initial = BackgroundSubagentSnapshot {
             task_id: task_id.clone(),
+            kind: start.kind,
             status: BackgroundSubagentStatus::Running,
+            steps,
             output: None,
             error: None,
+            started_at_ms,
+            ended_at_ms: None,
         };
         let (state, _) = watch::channel(initial);
 
         {
             let mut tasks = lock(&self.tasks);
-            let active = tasks
-                .values()
-                .filter(|task| !task.state.borrow().status.is_terminal())
-                .count();
-            if active >= MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS {
-                bail!(
-                    "this session already has {MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS} active background subagent tasks"
-                );
+            if background {
+                let active = tasks
+                    .values()
+                    .filter(|task| !task.state.borrow().status.is_terminal())
+                    .count();
+                if active >= MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS {
+                    bail!(
+                        "this session already has {MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS} active background subagent tasks"
+                    );
+                }
             }
             if tasks.len() >= MAX_BACKGROUND_SUBAGENT_TASKS {
                 let removable = tasks
@@ -635,77 +820,97 @@ impl BackgroundSubagentManager {
             );
         }
 
-        if let Some(persistence) = &self.persistence {
+        if background && let Some(persistence) = &self.persistence {
             persistence.upsert(PersistedBackgroundSubagentTask::from_start(
                 task_id.clone(),
                 start,
-                now_ms(),
+                started_at_ms,
             ));
         }
+        self.publish_runs();
 
-        let task_state = state;
+        Ok(RunRegistration {
+            run: RunHandle { task_id, state },
+            cancellation,
+            inbox,
+        })
+    }
+
+    /// Start a background job on the active Tokio runtime and retain its result.
+    ///
+    /// The job future is polled on a Tokio blocking worker. This lets a
+    /// background subagent use local callback state without imposing `Send` on
+    /// the whole agent/provider future; the task entry point itself still must
+    /// be safe to transfer to that worker.
+    pub(crate) fn start<F, Fut>(&self, start: BackgroundSubagentStart, job: F) -> Result<String>
+    where
+        F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
+    {
+        let runtime = self
+            .handle
+            .clone()
+            .or_else(|| Handle::try_current().ok())
+            .context("background subagents require an active Tokio runtime")?;
+        let registration = self.begin_run(start, true)?;
+        let task_id = registration.run.task_id().to_owned();
+        let run_for_task = registration.run.clone();
+        let cancellation = registration.cancellation;
+        let inbox = registration.inbox;
         let task_cancel = cancellation.clone();
-        let task_id_for_task = task_id.clone();
         let task_id_for_persistence = task_id.clone();
         let task_persistence = self.persistence.clone();
         let task_registry = self.tasks.clone();
-        let task_runtime = runtime.clone();
+        let task_runs = self.runs.clone();
         let context = BackgroundSubagentContext {
             cancellation: cancellation.clone(),
             inbox: inbox.clone(),
         };
+        let task_runtime = runtime.clone();
         drop(runtime.spawn_blocking(move || {
             let execution = task_runtime.block_on(AssertUnwindSafe(job(context)).catch_unwind());
-            let snapshot = match execution {
-                Ok(Ok(result)) if task_cancel.is_cancelled() => BackgroundSubagentSnapshot {
-                    task_id: task_id_for_task,
-                    status: BackgroundSubagentStatus::Cancelled,
-                    output: Some(result.output),
-                    error: None,
-                },
-                Ok(Ok(result)) if result.is_error => BackgroundSubagentSnapshot {
-                    task_id: task_id_for_task,
-                    status: BackgroundSubagentStatus::Failed,
-                    output: Some(result.output),
-                    error: Some("one or more subagent tasks failed".to_owned()),
-                },
-                Ok(Ok(result)) => BackgroundSubagentSnapshot {
-                    task_id: task_id_for_task,
-                    status: BackgroundSubagentStatus::Completed,
-                    output: Some(result.output),
-                    error: None,
-                },
-                Ok(Err(error)) if task_cancel.is_cancelled() => BackgroundSubagentSnapshot {
-                    task_id: task_id_for_task,
-                    status: BackgroundSubagentStatus::Cancelled,
-                    output: None,
-                    error: Some(format!("{error:#}")),
-                },
-                Ok(Err(error)) => BackgroundSubagentSnapshot {
-                    task_id: task_id_for_task,
-                    status: BackgroundSubagentStatus::Failed,
-                    output: None,
-                    error: Some(format!("{error:#}")),
-                },
-                Err(_) if task_cancel.is_cancelled() => BackgroundSubagentSnapshot {
-                    task_id: task_id_for_task,
-                    status: BackgroundSubagentStatus::Cancelled,
-                    output: None,
-                    error: Some("background subagent task was cancelled".to_owned()),
-                },
-                Err(_) => BackgroundSubagentSnapshot {
-                    task_id: task_id_for_task,
-                    status: BackgroundSubagentStatus::Failed,
-                    output: None,
-                    error: Some("background subagent task panicked".to_owned()),
-                },
+            let (status, output, error) = match execution {
+                Ok(Ok(result)) if task_cancel.is_cancelled() => (
+                    BackgroundSubagentStatus::Cancelled,
+                    Some(result.output),
+                    None,
+                ),
+                Ok(Ok(result)) if result.is_error => (
+                    BackgroundSubagentStatus::Failed,
+                    Some(result.output),
+                    Some("one or more subagent tasks failed".to_owned()),
+                ),
+                Ok(Ok(result)) => (
+                    BackgroundSubagentStatus::Completed,
+                    Some(result.output),
+                    None,
+                ),
+                Ok(Err(error)) if task_cancel.is_cancelled() => (
+                    BackgroundSubagentStatus::Cancelled,
+                    None,
+                    Some(format!("{error:#}")),
+                ),
+                Ok(Err(error)) => (
+                    BackgroundSubagentStatus::Failed,
+                    None,
+                    Some(format!("{error:#}")),
+                ),
+                Err(_) if task_cancel.is_cancelled() => (
+                    BackgroundSubagentStatus::Cancelled,
+                    None,
+                    Some("background subagent task was cancelled".to_owned()),
+                ),
+                Err(_) => (
+                    BackgroundSubagentStatus::Failed,
+                    None,
+                    Some("background subagent task panicked".to_owned()),
+                ),
             };
+            let snapshot = run_for_task.terminal_snapshot(status, output, error);
             if let Some(persistence) = &task_persistence {
                 persistence.settle(&task_id_for_persistence, &snapshot, now_ms());
             }
-            // Drop the live inbox before publishing the terminal snapshot.
-            // A message submitted after the task settles sees a terminal
-            // status under the same registry lock and is rejected.
+            run_for_task.publish(snapshot);
             {
                 let mut tasks = lock(&task_registry);
                 if let Some(task) = tasks.get_mut(&task_id_for_persistence)
@@ -714,7 +919,11 @@ impl BackgroundSubagentManager {
                     inbox.clear_queue();
                 }
             }
-            task_state.send_replace(snapshot);
+            let runs = lock(&task_registry)
+                .values()
+                .map(|task| task.state.borrow().clone())
+                .collect();
+            task_runs.send_replace(runs);
         }));
 
         Ok(task_id)

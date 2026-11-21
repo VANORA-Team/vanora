@@ -188,7 +188,7 @@ pub use subagent_runtime::{
 };
 pub use subagents::{
     AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentModelSource, SubagentModels,
-    SubagentRoleModel, discover_agents,
+    SubagentRoleModel, available_subagents_prompt, discover_agents, strip_subagent_catalog,
 };
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{

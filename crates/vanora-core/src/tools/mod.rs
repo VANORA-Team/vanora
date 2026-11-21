@@ -32,7 +32,7 @@ use crate::{
         execute_subagent_invocation,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
-    subagents::{SubagentDefinition, discover_agents},
+    subagents::{SubagentDefinition, discover_agents, strip_subagent_catalog},
     tool_command::{SandboxPermissions, ToolCommandExecutor},
     tool_fs::ToolWorkspace,
 };
@@ -455,7 +455,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".to_owned(),
-            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed. Built-in roles are `default`, `worker`, `explorer`, and `reviewer`; their models resolve from the `subagents` settings before the parent model.".to_owned(),
+            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. Each configured agent's description says when it applies; choose by description and delegate proactively without waiting for the user to ask. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed. Built-in roles are `default`, `worker`, `explorer`, and `reviewer`; their models resolve from the `subagents` settings before the parent model.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -2027,7 +2027,16 @@ async fn run_subagents(
         ));
     }
 
-    let (output, any_error) = execute_subagent_work(
+    let run = if let Some(manager) = background_subagents {
+        let start = BackgroundSubagentStart::from_invocation(
+            &parsed.invocation,
+            config.request_options.session_id.clone(),
+        );
+        Some(manager.begin_run(start, false)?.run)
+    } else {
+        None
+    };
+    let result = execute_subagent_work(
         parsed.invocation,
         definitions,
         root.to_path_buf(),
@@ -2039,7 +2048,32 @@ async fn run_subagents(
         cancellation.clone(),
         None,
     )
-    .await?;
+    .await;
+    if let Some(run) = &run {
+        match &result {
+            Ok((output, any_error)) => run.settle(
+                if cancellation.is_cancelled() {
+                    BackgroundSubagentStatus::Cancelled
+                } else if *any_error {
+                    BackgroundSubagentStatus::Failed
+                } else {
+                    BackgroundSubagentStatus::Completed
+                },
+                Some(output.clone()),
+                if *any_error {
+                    Some("one or more subagent tasks failed".to_owned())
+                } else {
+                    None
+                },
+            ),
+            Err(error) => run.settle(
+                BackgroundSubagentStatus::Failed,
+                None,
+                Some(format!("{error:#}")),
+            ),
+        }
+    }
+    let (output, any_error) = result?;
     Ok((output, any_error))
 }
 
@@ -2544,9 +2578,10 @@ async fn run_one_subagent(
     definitions_for(Some(&allowed_tools))?;
     let provider =
         config.provider_client(Some(&config.resolve_subagent_model(&definition).model))?;
+    let parent_system_prompt = strip_subagent_catalog(&config.system_prompt);
     let system_prompt = format!(
         "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original parent checkout, use absolute paths outside this worktree, or merge changes into the parent checkout. The parent receives the branch and diff for review. This is not an OS sandbox: Bash/process can access Git history, the parent checkout via absolute paths or `git -C`, and external resources. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
-        config.system_prompt.as_str(),
+        parent_system_prompt,
         definition.name,
         definition.description,
         worktree_root.display(),

@@ -12,6 +12,8 @@ pub struct AgentSession {
     pub(crate) credential_type: Option<String>,
     pub(crate) tool_dir: PathBuf,
     pub(crate) system_prompt: String,
+    /// Compact list of configured agents appended to the parent prompt.
+    pub(crate) subagent_catalog: String,
     /// Whether construction was allowed to discover AGENTS.md/CLAUDE.md.
     pub(crate) context_files_enabled: bool,
     /// Directory whose parent supplies the global user instruction file.
@@ -273,6 +275,17 @@ impl AgentSession {
             &append_system_prompt,
             &context_files,
         );
+        let subagent_catalog = match discover_agents(
+            &config.agent_user_dir,
+            &config.agent_project_dir,
+            AgentScope::Both,
+        ) {
+            Ok(definitions) => available_subagents_prompt(&definitions),
+            Err(error) => {
+                eprintln!("vanora: could not list subagents for the system prompt: {error:#}");
+                String::new()
+            }
+        };
         let mut subagent_config = SubagentConfig::from_run_config(&config);
         subagent_config.system_prompt = system_prompt.clone();
         subagent_config.codemode_mode = defaults.codemode_mode;
@@ -308,6 +321,7 @@ impl AgentSession {
             credential_type,
             tool_dir,
             system_prompt,
+            subagent_catalog,
             context_files_enabled,
             context_agent_dir,
             custom_system_prompt,
@@ -1192,6 +1206,20 @@ impl AgentSession {
         self.queue.clone()
     }
 
+    /// Return the session's current subagent runs, including live and finished
+    /// delegate and batch runs.
+    pub fn subagent_runs(&self) -> Vec<crate::subagent_runtime::BackgroundSubagentSnapshot> {
+        self.background_subagents.runs()
+    }
+
+    /// Subscribe to run-level subagent updates for a fleet or sidebar view.
+    pub fn subscribe_subagent_runs(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Vec<crate::subagent_runtime::BackgroundSubagentSnapshot>>
+    {
+        self.background_subagents.subscribe()
+    }
+
     /// Return a cloneable slot for model/thinking switches requested while a
     /// run owns the mutable session. The agent applies them at its next turn
     /// boundary before building a provider request.
@@ -1219,6 +1247,10 @@ impl AgentSession {
                 .skills
                 .append_to_system_prompt(&mut prompt);
         }
+        if !self.subagent_catalog.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&self.subagent_catalog);
+        }
         prompt
     }
 
@@ -1240,9 +1272,21 @@ impl AgentSession {
             &self.append_system_prompt,
             &context_files,
         );
-        if system_prompt == self.system_prompt {
+        let subagent_catalog = match discover_agents(
+            &self.subagent_config.agent_user_dir,
+            &self.subagent_config.agent_project_dir,
+            AgentScope::Both,
+        ) {
+            Ok(definitions) => available_subagents_prompt(&definitions),
+            Err(error) => {
+                eprintln!("vanora: could not list subagents for the system prompt: {error:#}");
+                String::new()
+            }
+        };
+        if system_prompt == self.system_prompt && subagent_catalog == self.subagent_catalog {
             return Ok(false);
         }
+        self.subagent_catalog = subagent_catalog;
         self.system_prompt = system_prompt.clone();
         self.subagent_config.system_prompt = system_prompt;
         self.invalidate_context_usage();
