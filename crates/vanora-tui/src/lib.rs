@@ -2521,16 +2521,17 @@ impl Transcript {
         toggled_thinking: &HashSet<usize>,
         tool_details_key: &str,
     ) -> (String, Option<usize>, Vec<(u64, usize)>) {
-        let key = RenderKey::new(
-            expanded_details,
-            false,
-            focused_detail,
+        let request = TranscriptRenderRequest {
+            expanded: expanded_details,
+            all_tool_details_expanded: false,
+            focused: focused_detail,
             width,
             workspace_root,
             hide_thinking,
             toggled_thinking,
             tool_details_key,
-        );
+        };
+        let key = RenderKey::new(&request);
         self.refresh_render_cache(&key);
         let cache = self.cache.borrow();
         let cache = cache.as_ref().expect("render cache was refreshed");
@@ -2560,16 +2561,7 @@ impl Transcript {
         request: &TranscriptRenderRequest<'_>,
         f: impl FnOnce(&RenderedTranscript<'_>) -> R,
     ) -> R {
-        let key = RenderKey::new(
-            request.expanded,
-            request.all_tool_details_expanded,
-            request.focused,
-            request.width,
-            request.workspace_root,
-            request.hide_thinking,
-            request.toggled_thinking,
-            request.tool_details_key,
-        );
+        let key = RenderKey::new(request);
         self.refresh_render_cache(&key);
         let cache = self.cache.borrow();
         let cache = cache.as_ref().expect("render cache was refreshed");
@@ -2972,29 +2964,20 @@ struct RenderKey {
 }
 
 impl RenderKey {
-    fn new(
-        expanded_details: &HashSet<u64>,
-        all_tool_details_expanded: bool,
-        focused_detail: Option<u64>,
-        width: usize,
-        workspace_root: Option<&Path>,
-        hide_thinking: bool,
-        toggled_thinking: &HashSet<usize>,
-        tool_details_key: &str,
-    ) -> Self {
-        let mut expanded = expanded_details.iter().copied().collect::<Vec<_>>();
+    fn new(request: &TranscriptRenderRequest<'_>) -> Self {
+        let mut expanded = request.expanded.iter().copied().collect::<Vec<_>>();
         expanded.sort_unstable();
-        let mut toggled = toggled_thinking.iter().copied().collect::<Vec<_>>();
+        let mut toggled = request.toggled_thinking.iter().copied().collect::<Vec<_>>();
         toggled.sort_unstable();
         Self {
-            width,
-            hide_thinking,
+            width: request.width,
+            hide_thinking: request.hide_thinking,
             toggled_thinking: toggled,
-            tool_details_key: tool_details_key.to_owned(),
-            workspace_root: workspace_root.map(Path::to_path_buf),
+            tool_details_key: request.tool_details_key.to_owned(),
+            workspace_root: request.workspace_root.map(Path::to_path_buf),
             expanded,
-            all_tool_details_expanded,
-            focused: focused_detail,
+            all_tool_details_expanded: request.all_tool_details_expanded,
+            focused: request.focused,
         }
     }
 
@@ -18800,21 +18783,6 @@ impl TranscriptText {
         self.lines().collect()
     }
 
-    /// The text of document row `index`, `None` when the row is past the end.
-    #[cfg(test)]
-    pub(crate) fn line(&self, index: usize) -> Option<&str> {
-        if index < self.prefix.len() {
-            return self.prefix.get(index).map(String::as_str);
-        }
-        let index = index - self.prefix.len();
-        if index < self.cached.len() {
-            return self.cached.get(index).map(String::as_str);
-        }
-        self.extra
-            .get(index - self.cached.len())
-            .map(String::as_str)
-    }
-
     /// Every row of the text, in document order.
     pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
         self.prefix
@@ -31252,7 +31220,6 @@ mod tests {
             editor: LineEditor::at("a", 1),
             matches: vec![search_match_on_row(0), search_match_on_row(1)],
             current: 0,
-            ..TranscriptSearch::default()
         };
         let rows = widgets::status::search_box(&searching, 80);
         assert_eq!(rows.len(), 3, "the box is three rows tall");
@@ -31289,7 +31256,6 @@ mod tests {
                 search_match_on_row(2),
             ],
             current: 1,
-            ..TranscriptSearch::default()
         };
         let content = widgets::status::search_box(&later, 80)[1].to_string();
         assert!(
@@ -31301,7 +31267,6 @@ mod tests {
             editor: LineEditor::at("zzz", 3),
             matches: Vec::new(),
             current: 0,
-            ..TranscriptSearch::default()
         };
         let content = widgets::status::search_box(&none, 80)[1].to_string();
         assert!(
@@ -31317,7 +31282,6 @@ mod tests {
             editor: LineEditor::at("alpha beta gamma", 16),
             matches: vec![search_match_on_row(0), search_match_on_row(2)],
             current: 1,
-            ..TranscriptSearch::default()
         };
         for width in [10usize, 40, 80] {
             for (row, line) in widgets::status::search_box(&searching, width)
@@ -31621,7 +31585,6 @@ mod tests {
             editor: LineEditor::at(query.clone(), cursor),
             matches: vec![search_match_on_row(0)],
             current: 0,
-            ..TranscriptSearch::default()
         };
 
         let end = search(query.chars().count());
@@ -31745,7 +31708,6 @@ mod tests {
             editor: LineEditor::at("alpha", 5),
             matches: vec![search_match_on_row(0)],
             current: 0,
-            ..TranscriptSearch::default()
         });
         let (open_rows, open) = draw_rows(&app, &tabs, 80, 24);
 
@@ -32599,7 +32561,6 @@ mod tests {
             editor: LineEditor::at("alp", 3),
             matches: vec![search_match(0, 0, 3), search_match(2, 0, 3)],
             current: 1,
-            ..TranscriptSearch::default()
         });
         let (buffer, hits) = draw_transcript_window_with(
             &app,
@@ -32672,7 +32633,6 @@ mod tests {
             editor: LineEditor::at("zzz", 3),
             matches: Vec::new(),
             current: 0,
-            ..TranscriptSearch::default()
         });
         let (plain, _) = draw_transcript_window_with(
             &app,

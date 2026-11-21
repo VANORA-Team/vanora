@@ -667,8 +667,8 @@ mod tests {
     fn pending_rows_keep_the_dock_stable_for_one_to_three_messages() {
         init_test_theme();
         let app = test_app();
-        let short = vec!["one".to_owned()];
-        let full = vec!["one".to_owned(), "two".to_owned(), "three".to_owned()];
+        let short = ["one".to_owned()];
+        let full = ["one".to_owned(), "two".to_owned(), "three".to_owned()];
         let heights = [&short[..], &full[..1], &full[..2], &full[..3]]
             .into_iter()
             .map(|messages| pending_rows(&app, messages, &[], 80).len())

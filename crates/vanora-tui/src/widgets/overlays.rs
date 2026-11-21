@@ -1196,9 +1196,7 @@ fn query_line_window(line: &LineEditor, width: usize) -> (String, String, String
             .map(|grapheme| display_width(grapheme))
             .sum::<usize>();
         let half = scroll_width / 2;
-        let start = if scroll_width == 0 {
-            0
-        } else if cursor_col < half {
+        let start = if scroll_width == 0 || cursor_col < half {
             0
         } else if cursor_col > total - half {
             total - scroll_width
