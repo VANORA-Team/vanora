@@ -508,16 +508,25 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("{error:#}")),
     };
 
+    let workflow = input
+        .get("workflow")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut definitions = match tools::definitions_for(allowed_tools) {
         Ok(definitions) => definitions,
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
-    definitions.extend(
-        mcp.definitions()
-            .iter()
-            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
-            .cloned(),
-    );
+    if workflow {
+        const WORKFLOW_TOOLS: &[&str] = &["subagent", "read", "grep", "find", "ls"];
+        definitions.retain(|tool| WORKFLOW_TOOLS.contains(&tool.name.as_str()));
+    } else {
+        definitions.extend(
+            mcp.definitions()
+                .iter()
+                .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+                .cloned(),
+        );
+    }
     let manifest = definitions
         .into_iter()
         // Avoid recursive runtimes. Goal and TODO state is persisted by the

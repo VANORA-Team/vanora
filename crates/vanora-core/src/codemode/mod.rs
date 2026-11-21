@@ -362,6 +362,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_scripts_only_see_read_only_tools() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "code": "return ALL_TOOLS.map((tool) => tool.name).sort();",
+                "workflow": true
+            }),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("\"read\""), "{}", result.content);
+        assert!(
+            result.content.contains("\"subagent\""),
+            "{}",
+            result.content
+        );
+        assert!(!result.content.contains("\"bash\""), "{}", result.content);
+        assert!(!result.content.contains("\"edit\""), "{}", result.content);
+    }
+
+    #[tokio::test]
     async fn workflow_helpers_compose_scripts() {
         set_codemode_worker_limit(16);
         let mut host = TestHost::new();

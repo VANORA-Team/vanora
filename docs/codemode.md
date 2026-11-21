@@ -117,3 +117,7 @@ are available in every script. `agent` calls `tools.subagent`; `parallel` waits
 for an array of promises; `pipeline` runs a mapper over items one at a time;
 `phase` prints a `## phase: <name>` marker. Intermediate results stay in script
 variables and only the final value and output reach the parent conversation.
+
+Set `workflow: true` to expose only `subagent` and the read-only file tools
+(`read`, `grep`, `find`, `ls`). Workflow scripts cannot edit files or run shell
+commands; the child agents do the writes in their own worktrees.

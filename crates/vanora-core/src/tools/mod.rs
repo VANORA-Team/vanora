@@ -507,7 +507,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "type":"object",
                 "properties":{
                     "code":{"type":"string","minLength":1},
-                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Return a running cell after this many milliseconds instead of waiting for the script to finish. Omit to wait for completion."}
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Return a running cell after this many milliseconds instead of waiting for the script to finish. Omit to wait for completion."},
+                    "workflow":{"type":"boolean","description":"Expose only subagent and read-only file tools."}
                 },
                 "required":["code"],
                 "additionalProperties":false
