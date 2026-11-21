@@ -20,7 +20,8 @@ use vanora_core::{
     PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
     RawImageContent, RunConfig, ScopedModel, SessionId, SessionStore, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
-    ToolExecutionMode, VanoraSettings, notify_task_completion,
+    ToolExecutionMode, VanoraSettings, authenticated_provider_ids, login_providers,
+    notify_task_completion,
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
     resolve_model_scope,
 };
@@ -187,7 +188,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS].\nModel catalogs: vanora update --models.",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -332,6 +333,14 @@ async fn run_cli() -> Result<ExitCode> {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
         run_server(args).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if argv.get(1).is_some_and(|argument| argument == "update") {
+        if argv.get(2).is_none_or(|argument| argument != "--models") {
+            bail!("usage: vanora update --models");
+        }
+        update_model_catalogs().await?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1776,6 +1785,40 @@ async fn refresh_model_catalog_for_run_config(config: &RunConfig) {
         config.base_url.as_deref(),
     )
     .await;
+}
+
+/// Refresh the remote model catalog for every provider with a stored or environment credential.
+async fn update_model_catalogs() -> Result<()> {
+    let mut provider_ids = authenticated_provider_ids()?;
+    for provider in login_providers(None)? {
+        if provider.status.is_some() {
+            provider_ids.push(provider.id.to_owned());
+        }
+    }
+    provider_ids.sort();
+    provider_ids.dedup();
+    if provider_ids.is_empty() {
+        println!("No authenticated providers; nothing to update");
+        return Ok(());
+    }
+    let mut refreshed = 0;
+    for provider_id in &provider_ids {
+        if vanora_core::refresh_provider_model_catalog_with_timeout(
+            provider_id,
+            None,
+            None,
+            std::time::Duration::from_millis(vanora_core::MODEL_CATALOG_REFRESH_TIMEOUT_MS),
+        )
+        .await
+        {
+            refreshed += 1;
+        }
+    }
+    println!(
+        "Updated model catalogs for {refreshed}/{} provider(s)",
+        provider_ids.len()
+    );
+    Ok(())
 }
 
 fn json_session_header(
