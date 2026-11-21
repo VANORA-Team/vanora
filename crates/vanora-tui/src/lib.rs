@@ -4794,7 +4794,6 @@ struct App {
     painted_transcript: RefCell<PaintedTranscript>,
     /// The overlay rows the last frame built, with the state they were built from, so a frame with
     /// nothing new to show reuses them instead of sanitizing, styling and wrapping them again.
-    overlay_rows: RefCell<OverlayRowsCache>,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<PendingRemotePrompt>,
     remote_turn_uncertain: bool,
@@ -5662,7 +5661,6 @@ impl App {
             transcript_scrollbar_grab: 0,
             transcript_scroll_activity: None,
             painted_transcript: RefCell::new(PaintedTranscript::default()),
-            overlay_rows: RefCell::new(OverlayRowsCache::default()),
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -10401,13 +10399,7 @@ pub async fn run() -> Result<()> {
         while let Ok((tab_id, event)) = event_rx.try_recv() {
             if let UiEvent::TabResumed { result } = event {
                 let placed = resumed_tab(&mode, next_tab_id, &event_tx, *result);
-                place_resumed_tab(
-                    &mut tabs,
-                    &mut active_tab,
-                    &mut next_tab_id,
-                    tab_id,
-                    placed,
-                );
+                place_resumed_tab(&mut tabs, &mut active_tab, &mut next_tab_id, tab_id, placed);
                 changed = true;
                 continue;
             }
@@ -18405,16 +18397,6 @@ fn repeats_transcript_drag(event: &Event, app: &App, rows: &TranscriptRows) -> b
 /// Extracting it walks every document row, which is what makes a repaint expensive: a drag repaints
 /// at pointer rate while the document stays the same, so the plain text of its rows and the text and
 /// padding of its selectable rows are kept until the painted lines change.
-/// The built document rows and the fingerprint of every input that produced them.
-#[derive(Default)]
-struct OverlayRowsCache {
-    /// The rows that stay in the scrolling document, keyed by the streamed calls and interaction.
-    document: Option<(u64, Vec<Line<'static>>)>,
-    /// How many document builds reused the cached rows.
-    #[cfg(test)]
-    hits: u64,
-}
-
 #[derive(Default)]
 struct PaintedTranscript {
     /// Fingerprint of the document, selectable window and geometry the cached rows were cut from.
@@ -30327,7 +30309,11 @@ mod tests {
             .collect();
         let batch = drain_terminal_events(&mut deferred, &mut pending_input)
             .expect("a queued event needs no terminal");
-        assert_eq!(batch, [key_press('a')], "a burst never collapses into one frame");
+        assert_eq!(
+            batch,
+            [key_press('a')],
+            "a burst never collapses into one frame"
+        );
         assert_eq!(deferred.len(), 39);
         assert_eq!(
             deferred.front(),

@@ -1379,7 +1379,6 @@ impl KeymapCell {
         state.revision = state.revision.wrapping_add(1);
         keymap
     }
-
 }
 
 #[cfg(test)]

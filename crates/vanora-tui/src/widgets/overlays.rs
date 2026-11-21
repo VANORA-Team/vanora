@@ -18,12 +18,12 @@ use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
     MODEL_CATALOG_REFRESH_FAILED, ModelScope, PermissionPreset, PickerMouseActivate,
     PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget, SessionPicker,
-    SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection,
-    display_width, distinct_model_name, keymap, login, model_picker_identity,
-    permission_preset_description, permission_preset_label, sanitize_single_line,
-    sanitize_terminal_text, scoped_selection_is_enabled, scoped_selection_label,
-    session_picker_item_label, session_picker_item_stats, settings_row_value,
-    streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms, widgets::text,
+    SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, display_width,
+    distinct_model_name, keymap, login, model_picker_identity, permission_preset_description,
+    permission_preset_label, sanitize_single_line, sanitize_terminal_text,
+    scoped_selection_is_enabled, scoped_selection_label, session_picker_item_label,
+    session_picker_item_stats, settings_row_value, streaming_arguments_preview, theme,
+    thinking_selection_label, unix_now_ms, widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -39,25 +39,11 @@ pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
 /// The rows the transcript document appends after the history: the streamed tool calls and the
 /// agent interaction prompt. The pickers and the login panel are not part of the document.
 ///
-/// The rows are built only when the streamed calls or the interaction prompt changed; a frame that
-/// repaints the same state copies the cached rows.
+/// The rows describe only the current turn's streamed calls and one interaction prompt, so a frame
+/// builds them from state like every other overlay.
 pub(crate) fn transcript_document(app: &App) -> Vec<Line<'static>> {
-    let key = document_fingerprint(app);
-    let mut cache = app.overlay_rows.borrow_mut();
-    let cached = cache
-        .document
-        .as_ref()
-        .and_then(|(cached_key, rows)| (*cached_key == key).then(|| rows.clone()));
-    if let Some(rows) = cached {
-        #[cfg(test)]
-        {
-            cache.hits += 1;
-        }
-        return rows;
-    }
     let mut rows = Vec::new();
     push_document_blocks(&mut rows, app);
-    cache.document = Some((key, rows.clone()));
     rows
 }
 
@@ -161,75 +147,6 @@ fn wrap_dock_rows(
         .collect();
     (wrapped, DockPickerRows { panels, items })
 }
-
-/// A running FNV-1a fingerprint of the live state one overlay build reads.
-///
-/// The fingerprint is compared between frames, so it has to be cheap; it never has to be
-/// cryptographic. Every builder input is folded in, so a change the fingerprint misses would leave
-/// stale rows on screen.
-struct OverlayFingerprint(u64);
-
-impl OverlayFingerprint {
-    fn new() -> Self {
-        Self(crate::FINGERPRINT_OFFSET)
-    }
-
-    fn len(self, value: usize) -> Self {
-        Self(crate::fingerprint_len(self.0, value))
-    }
-
-    fn bytes(self, value: &[u8]) -> Self {
-        Self(crate::fingerprint_bytes(self.0, value))
-    }
-
-    fn str(self, value: &str) -> Self {
-        self.len(value.len()).bytes(value.as_bytes())
-    }
-
-    fn bool(self, value: bool) -> Self {
-        self.len(usize::from(value))
-    }
-
-    fn finish(self) -> u64 {
-        self.0
-    }
-}
-
-fn document_fingerprint(app: &App) -> u64 {
-    let keymap = app.keymap.current();
-    let mut f = OverlayFingerprint::new()
-        .bool(app.access_panel.is_some())
-        .bool(app.durable_panel.is_some())
-        .bool(app.show_streaming_tool_details)
-        .str(&keymap.display_keys(keymap::TOOLS_EXPAND))
-        .str(&theme::active_name())
-        .len(app.streaming_tool_calls.len());
-    for (index, call) in &app.streaming_tool_calls {
-        f = f.len(*index).str(&call.name).str(&call.arguments);
-    }
-    f = f
-        .bool(app.current_interaction().is_some())
-        .len(app.interaction_choice);
-    if let Some(request) = app.current_interaction() {
-        match request.kind() {
-            InteractionKind::Question { question, choices } => {
-                f = f.len(0).str(question).len(choices.len());
-                for choice in choices {
-                    f = f.str(choice);
-                }
-            }
-            InteractionKind::Permission { tool_name, input } => {
-                let input = serde_json::to_string(input).unwrap_or_default();
-                f = f.len(1).str(tool_name).str(&input);
-            }
-            InteractionKind::PlanApproval { plan } => {
-                f = f.len(2).str(plan);
-            }
-        }
-    }
-    f.finish()
-}
-
 /// The fingerprint of every input the dock rows read, one section per picker.
 /// Appends the rows that stay in the scrolling document.
 fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App) {
@@ -2977,12 +2894,7 @@ mod tests {
 
         let first = rows_text(&transcript_document(&app));
         let second = rows_text(&transcript_document(&app));
-        assert_eq!(first, second);
-        assert_eq!(
-            app.overlay_rows.borrow().hits,
-            1,
-            "the unchanged document reuses its rows"
-        );
+        assert_eq!(first, second, "the same state paints the same document");
 
         app.streaming_tool_calls
             .get_mut(&0)
@@ -2991,21 +2903,11 @@ mod tests {
             .push_str("\"command\":\"make\"");
         let changed = rows_text(&transcript_document(&app));
         assert_ne!(first, changed, "a tool-call delta rebuilds the document");
-        assert_eq!(
-            app.overlay_rows.borrow().hits,
-            1,
-            "no hit was counted for the rebuild"
-        );
 
         let before = rows_text(&transcript_dock(&app, 80, 80).0);
         app.model_picker.as_mut().expect("the picker").selected = 1;
         let after = rows_text(&transcript_dock(&app, 80, 80).0);
         assert_ne!(before, after, "a selection change repaints the dock");
-        assert_eq!(
-            app.overlay_rows.borrow().hits,
-            1,
-            "the dock does not touch the document cache"
-        );
     }
 
     #[test]

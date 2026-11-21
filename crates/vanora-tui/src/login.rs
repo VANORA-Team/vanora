@@ -831,8 +831,7 @@ fn send_answer(
     true
 }
 
-impl LoginUi {
-}
+impl LoginUi {}
 
 /// The login panel rows: every phase opens on the blank row its leading newline painted, and the
 /// trailing newline of its last row leaves one empty row at the end.
