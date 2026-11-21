@@ -5444,7 +5444,7 @@ async fn refresh_model_catalog_items(provider: &str) -> ModelCatalogRefreshResul
     if !completed {
         return Err(format!("timed out after {} ms", timeout.as_millis()));
     }
-    let config = ModelConfig::load_default().map_err(|error| format!("{error:#}"))?;
+    let config = ModelConfig::load_default_shared().map_err(|error| format!("{error:#}"))?;
     let records = config
         .chat_models(provider)
         .map_err(|error| format!("{error:#}"))?;
@@ -9914,7 +9914,7 @@ pub async fn run() -> Result<()> {
             .provider
             .clone()
             .or_else(|| env::var("VANORA_PROVIDER").ok());
-        let model_config = ModelConfig::load_default()?;
+        let model_config = ModelConfig::load_default_shared()?;
         let requested_provider = provider_name
             .as_deref()
             .map(|provider| {
@@ -9961,7 +9961,7 @@ pub async fn run() -> Result<()> {
                 args.api,
                 args.api_key.clone(),
                 args.base_url.as_deref(),
-                Some(&model_config),
+                Some(model_config.as_ref()),
             )
             .await?;
             let autocomplete_models = candidates
@@ -10132,7 +10132,7 @@ pub async fn run() -> Result<()> {
                 args.api,
                 args.api_key.clone(),
                 args.base_url.as_deref(),
-                Some(&model_config),
+                Some(model_config.as_ref()),
             )
             .await?;
             let scope_records = scope_providers
