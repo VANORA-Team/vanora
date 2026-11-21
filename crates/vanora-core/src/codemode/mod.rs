@@ -133,6 +133,7 @@ mod tests {
                 google_cloud_location: None,
                 agent_user_dir: root.join("agent"),
                 agent_project_dir: root.join("project"),
+                subagent_models: Default::default(),
                 request_options: ProviderRequestOptions::default(),
                 provider_overrides: HashMap::new(),
                 codemode_mode: crate::CodeModeMode::On,

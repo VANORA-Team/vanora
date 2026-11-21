@@ -455,7 +455,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".to_owned(),
-            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
+            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed. Built-in roles are `default`, `worker`, `explorer`, and `reviewer`; their models resolve from the `subagents` settings before the parent model.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -1937,14 +1937,7 @@ async fn run_subagents(
     let project_agent_names = if parsed.agent_scope == AgentScope::User {
         HashSet::new()
     } else {
-        discover_agents(
-            &config.agent_user_dir,
-            &config.agent_project_dir,
-            AgentScope::Project,
-        )?
-        .into_iter()
-        .map(|definition| definition.id)
-        .collect::<HashSet<_>>()
+        project_agent_names(config)?
     };
     let tasks = invocation_tasks(&parsed.invocation);
     for task in &tasks {
@@ -1955,6 +1948,23 @@ async fn run_subagents(
                 parsed.agent_scope
             );
         }
+    }
+    for task in &tasks {
+        let definition = definitions
+            .get(&task.agent)
+            .expect("task definitions were validated");
+        let resolved = config.resolve_subagent_model(definition);
+        config.validate_subagent_model(&resolved)?;
+        config
+            .provider_client(Some(&resolved.model))
+            .with_context(|| {
+                format!(
+                    "subagent {:?} model {:?} ({}) is unavailable",
+                    task.agent,
+                    resolved.model,
+                    resolved.source.label()
+                )
+            })?;
     }
 
     let requested_project_agents = tasks
@@ -2213,7 +2223,7 @@ async fn execute_subagent_work(
                 },
             )
             .await?;
-            let (output, any_error) = format_subagent_results(results);
+            let (output, any_error) = format_subagent_results(results, &definitions, &config);
             Ok((output, any_error))
         }
         invocation @ (SubagentInvocation::Single(_) | SubagentInvocation::Chain(_)) => {
@@ -2254,7 +2264,8 @@ async fn execute_subagent_work(
                 }
             })
             .await?;
-            let (mut output, mut any_error) = format_subagent_results(results);
+            let (mut output, mut any_error) =
+                format_subagent_results(results, &definitions, &config);
             let delivery = match isolated.finish().await {
                 Ok(delivery) => delivery,
                 Err(error) => {
@@ -2299,11 +2310,21 @@ async fn run_isolated_subagent_task(
 
 fn format_subagent_results(
     results: Vec<crate::subagent_runtime::SubagentExecutionResult<String>>,
+    definitions: &BTreeMap<String, SubagentDefinition>,
+    config: &SubagentConfig,
 ) -> (String, bool) {
     let mut any_error = false;
     let mut output = format!("Subagent results ({} task(s)):\n", results.len());
     for (index, result) in results.into_iter().enumerate() {
         output.push_str(&format!("\n{}. {}", index + 1, result.agent));
+        if let Some(definition) = definitions.get(&result.agent) {
+            let resolved = config.resolve_subagent_model(definition);
+            output.push_str(&format!(
+                " [model: {} ({})]",
+                resolved.model,
+                resolved.source.label()
+            ));
+        }
         if let Some(cwd) = result.cwd {
             output.push_str(&format!(" [cwd: {}]", cwd.display()));
         }
@@ -2348,10 +2369,6 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         AgentScope::Project => "project",
         AgentScope::Both => "user and project",
     };
-    if definitions.is_empty() {
-        return Ok((format!("No {scope_name} subagents are configured."), false));
-    }
-
     let project_ids = if scope == AgentScope::Both {
         discover_agents(
             &config.agent_user_dir,
@@ -2359,27 +2376,48 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
             AgentScope::Project,
         )?
         .into_iter()
+        .filter(|definition| !definition.builtin)
         .map(|definition| definition.id)
         .collect::<HashSet<_>>()
     } else {
         HashSet::new()
     };
-    let mut output = format!("Configured {scope_name} subagents:");
+    let mut output = format!("Available {scope_name} subagents:");
     for definition in definitions {
-        let source = if scope == AgentScope::Project || project_ids.contains(&definition.id) {
+        let source = if definition.builtin {
+            "builtin"
+        } else if scope == AgentScope::Project || project_ids.contains(&definition.id) {
             "project"
         } else {
             "user"
         };
+        let resolved = config.resolve_subagent_model(&definition);
         output.push_str(&format!(
             "\n- `{}` ({source}): {}",
             definition.id, definition.description
+        ));
+        output.push_str(&format!(
+            "\n  model: {} ({})",
+            resolved.model,
+            resolved.source.label()
         ));
     }
     if scope != AgentScope::User {
         output.push_str("\nProject agents will require your confirmation before they run.");
     }
     Ok((output, false))
+}
+
+fn project_agent_names(config: &SubagentConfig) -> Result<HashSet<String>> {
+    Ok(discover_agents(
+        &config.agent_user_dir,
+        &config.agent_project_dir,
+        AgentScope::Project,
+    )?
+    .into_iter()
+    .filter(|definition| !definition.builtin)
+    .map(|definition| definition.id)
+    .collect())
 }
 
 fn invocation_tasks(invocation: &SubagentInvocation) -> Vec<&SubagentTask> {
@@ -2504,7 +2542,8 @@ async fn run_one_subagent(
     // Validate the definition before making a provider request. This also
     // rejects `subagent`, which is deliberately unavailable inside children.
     definitions_for(Some(&allowed_tools))?;
-    let provider = config.provider_client(definition.model.as_deref())?;
+    let provider =
+        config.provider_client(Some(&config.resolve_subagent_model(&definition).model))?;
     let system_prompt = format!(
         "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original parent checkout, use absolute paths outside this worktree, or merge changes into the parent checkout. The parent receives the branch and diff for review. This is not an OS sandbox: Bash/process can access Git history, the parent checkout via absolute paths or `git -C`, and external resources. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
         config.system_prompt.as_str(),
@@ -3878,5 +3917,155 @@ mod tool_alignment_tests {
             error.to_string().contains("requires permission"),
             "authorization error was {error:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod subagent_list_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+
+    use crate::subagents::{ResolvedSubagentModel, SubagentModelSource, SubagentRoleModel};
+
+    use super::*;
+
+    fn test_config(root: &Path) -> SubagentConfig {
+        SubagentConfig {
+            provider: "anthropic".parse().expect("provider"),
+            api: None,
+            model: "parent-model".to_owned(),
+            api_key: String::new(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            agent_user_dir: root.join("user-agents"),
+            agent_project_dir: root.join("project-agents"),
+            subagent_models: Default::default(),
+            request_options: crate::ProviderRequestOptions::default(),
+            provider_overrides: HashMap::new(),
+            codemode_mode: crate::CodeModeMode::On,
+            codemode_inline_budget: None,
+            tool_execution_mode: crate::ToolExecutionMode::Sequential,
+            system_prompt: String::new(),
+        }
+    }
+
+    #[test]
+    fn list_shows_builtin_roles_and_resolved_models() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = test_config(directory.path());
+        config.subagent_models.roles.insert(
+            "worker".to_owned(),
+            SubagentRoleModel {
+                model: "worker-model".to_owned(),
+                source: SubagentModelSource::User,
+            },
+        );
+
+        let (output, is_error) = list_subagents(&json!({"action": "list"}), &config)?;
+        assert!(!is_error);
+        assert!(output.contains("`worker` (builtin)"));
+        assert!(output.contains("model: worker-model (user)"));
+        assert!(output.contains("`reviewer` (builtin)"));
+        assert!(output.contains("model: parent-model (parent)"));
+        Ok(())
+    }
+
+    #[test]
+    fn project_confirmation_filter_excludes_builtins_and_keeps_project_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = test_config(directory.path());
+        assert!(project_agent_names(&config)?.is_empty());
+
+        std::fs::create_dir_all(&config.agent_project_dir)?;
+        std::fs::write(
+            config.agent_project_dir.join("worker.md"),
+            "---\nname: worker\ndescription: project worker\ntools: [read]\n---\nInstructions\n",
+        )?;
+        assert_eq!(
+            project_agent_names(&config)?,
+            HashSet::from(["worker".to_owned()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_validation_accepts_the_parent_and_rejects_an_unknown_role_model() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = test_config(directory.path());
+        assert!(
+            config
+                .validate_subagent_model(&ResolvedSubagentModel {
+                    model: "parent-model".to_owned(),
+                    source: SubagentModelSource::Parent,
+                })
+                .is_ok()
+        );
+        assert!(
+            config
+                .validate_subagent_model(&ResolvedSubagentModel {
+                    model: "__missing_role_model__".to_owned(),
+                    source: SubagentModelSource::User,
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod subagent_result_tests {
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    use super::*;
+
+    fn test_config(root: &Path) -> SubagentConfig {
+        SubagentConfig {
+            provider: "anthropic".parse().expect("provider"),
+            api: None,
+            model: "parent-model".to_owned(),
+            api_key: String::new(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            agent_user_dir: root.join("user-agents"),
+            agent_project_dir: root.join("project-agents"),
+            subagent_models: Default::default(),
+            request_options: crate::ProviderRequestOptions::default(),
+            provider_overrides: HashMap::new(),
+            codemode_mode: crate::CodeModeMode::On,
+            codemode_inline_budget: None,
+            tool_execution_mode: crate::ToolExecutionMode::Sequential,
+            system_prompt: String::new(),
+        }
+    }
+
+    #[test]
+    fn result_header_shows_resolved_model() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = test_config(directory.path());
+        let definitions = discover_agents(
+            &config.agent_user_dir,
+            &config.agent_project_dir,
+            AgentScope::User,
+        )?
+        .into_iter()
+        .map(|definition| (definition.id.clone(), definition))
+        .collect::<BTreeMap<_, _>>();
+        let results = vec![crate::subagent_runtime::SubagentExecutionResult {
+            agent: "worker".to_owned(),
+            cwd: None,
+            result: Ok("done".to_owned()),
+        }];
+
+        let (output, is_error) = format_subagent_results(results, &definitions, &config);
+        assert!(!is_error);
+        assert!(output.contains("[model: parent-model (parent)]"));
+        Ok(())
     }
 }

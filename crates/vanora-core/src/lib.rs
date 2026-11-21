@@ -186,7 +186,10 @@ pub use subagent_runtime::{
     MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS, MAX_PARALLEL_SUBAGENTS,
     MAX_SUBAGENT_TASKS, SubagentExecutionResult, execute_subagent_invocation,
 };
-pub use subagents::{AgentScope, SubagentDefinition, discover_agents};
+pub use subagents::{
+    AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentModelSource, SubagentModels,
+    SubagentRoleModel, discover_agents,
+};
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
     LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,

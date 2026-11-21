@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 use crate::{
     CodeModeMode, PreferredTransport, ProviderRequestOptions, QueueMode, SessionDefaults,
     SessionStore, TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
+    subagents::{SubagentModelSource, SubagentModels, SubagentRoleModel},
 };
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
@@ -82,6 +83,8 @@ pub struct VanoraSettings {
     pub prompts: Option<Vec<String>>,
     /// Additional plugin directories from the `plugins` settings array.
     pub plugins: Option<Vec<String>>,
+    /// Subagent role model overrides from `subagents`.
+    pub subagents: SubagentModels,
     /// Project plugin trust hashes keyed by plugin name.
     pub trusted_plugins: BTreeMap<String, String>,
     pub session_defaults: SessionDefaults,
@@ -291,6 +294,79 @@ impl VanoraSettings {
         );
     }
 
+    fn load_subagent_models(&mut self, path: &Path, value: &Value, project: bool) {
+        let Some(object) = value.as_object() else {
+            eprintln!(
+                "vanora: invalid setting subagents in {}. Expected an object.",
+                path.display()
+            );
+            return;
+        };
+        let source = if project {
+            SubagentModelSource::Project
+        } else {
+            SubagentModelSource::User
+        };
+        if let Some(model) = object.get("model") {
+            match model
+                .as_str()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                Some(model) => {
+                    self.subagents.model = Some(SubagentRoleModel {
+                        model: model.to_owned(),
+                        source,
+                    });
+                }
+                None => eprintln!(
+                    "vanora: invalid setting subagents.model in {}. Expected a non-empty string.",
+                    path.display()
+                ),
+            }
+        }
+        if let Some(roles) = object.get("roles") {
+            let Some(roles) = roles.as_object() else {
+                eprintln!(
+                    "vanora: invalid setting subagents.roles in {}. Expected an object.",
+                    path.display()
+                );
+                return;
+            };
+            for (role, value) in roles {
+                let Some(object) = value.as_object() else {
+                    eprintln!(
+                        "vanora: invalid setting subagents.roles[{role}] in {}. Expected an object.",
+                        path.display()
+                    );
+                    continue;
+                };
+                let Some(value) = object.get("model") else {
+                    continue;
+                };
+                match value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    Some(model) => {
+                        self.subagents.roles.insert(
+                            role.clone(),
+                            SubagentRoleModel {
+                                model: model.to_owned(),
+                                source,
+                            },
+                        );
+                    }
+                    None => eprintln!(
+                        "vanora: invalid setting subagents.roles[{role}].model in {}. Expected a non-empty string.",
+                        path.display()
+                    ),
+                }
+            }
+        }
+    }
+
     fn load_layer(&mut self, path: &Path, workspace: Option<&Path>) {
         let fields = match read_settings(path, workspace) {
             Ok(Some(fields)) => fields,
@@ -435,6 +511,9 @@ impl VanoraSettings {
             )
         {
             self.branch_summary_skip_prompt = skip_prompt;
+        }
+        if let Some(subagents) = fields.get("subagents") {
+            self.load_subagent_models(path, subagents, workspace.is_some());
         }
         if let Some(trusted) = fields.get("trustedPlugins") {
             match trusted.as_object() {
@@ -3511,6 +3590,93 @@ mod tests {
             "unexpected error: {error:#}"
         );
         assert_eq!(fs::read_to_string(&path)?, original);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod subagent_settings_tests {
+    use super::*;
+    use anyhow::Result;
+    use std::fs;
+
+    fn write(path: PathBuf, source: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, source)?;
+        Ok(())
+    }
+
+    #[test]
+    fn subagent_models_load_with_project_overrides() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write(
+            user.join("settings.json"),
+            r#"{
+                "subagents": {
+                    "model": "user/global",
+                    "roles": {
+                        "worker": {"model": "user/worker"},
+                        "reviewer": {"model": "user/reviewer"}
+                    }
+                }
+            }"#,
+        )?;
+        write(
+            workspace.join(".vanora/settings.json"),
+            r#"{"subagents":{"roles":{"worker":{"model":"project/worker"}}}}"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.subagents.model,
+            Some(SubagentRoleModel {
+                model: "user/global".to_owned(),
+                source: SubagentModelSource::User,
+            })
+        );
+        assert_eq!(
+            settings.subagents.roles["worker"],
+            SubagentRoleModel {
+                model: "project/worker".to_owned(),
+                source: SubagentModelSource::Project,
+            }
+        );
+        assert_eq!(
+            settings.subagents.roles["reviewer"],
+            SubagentRoleModel {
+                model: "user/reviewer".to_owned(),
+                source: SubagentModelSource::User,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_subagent_model_entries_are_ignored() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write(
+            user.join("settings.json"),
+            r#"{
+                "subagents": {
+                    "model": 5,
+                    "roles": {
+                        "worker": {"model": ""},
+                        "reviewer": "fast",
+                        "explorer": {}
+                    }
+                }
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(settings.subagents.model, None);
+        assert!(settings.subagents.roles.is_empty());
         Ok(())
     }
 }

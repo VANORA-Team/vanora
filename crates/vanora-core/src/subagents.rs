@@ -20,12 +20,105 @@ pub enum AgentScope {
     Both,
 }
 
-/// A subagent definition parsed from one Markdown file.
+/// Built-in role identifiers available without a definition file.
+pub const BUILTIN_AGENT_IDS: [&str; 4] = ["default", "worker", "explorer", "reviewer"];
+
+/// Where a subagent's effective model came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentModelSource {
+    Definition,
+    Project,
+    User,
+    Parent,
+}
+
+impl SubagentModelSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Definition => "definition",
+            Self::Project => "project",
+            Self::User => "user",
+            Self::Parent => "parent",
+        }
+    }
+}
+
+/// One model selector from settings, tagged with the layer that supplied it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentRoleModel {
+    pub model: String,
+    pub source: SubagentModelSource,
+}
+
+/// Settings for built-in and custom subagent roles from `subagents`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentModels {
+    /// Fallback model for every role.
+    pub model: Option<SubagentRoleModel>,
+    /// Per-role model overrides keyed by the definition id.
+    pub roles: BTreeMap<String, SubagentRoleModel>,
+}
+
+/// Effective model for one subagent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSubagentModel {
+    pub model: String,
+    pub source: SubagentModelSource,
+}
+
+impl SubagentModels {
+    /// Resolve a definition's model in precedence order: definition, role,
+    /// global, then the parent session model. An explicit `inherit` anywhere
+    /// stops at the parent model.
+    pub fn resolve(
+        &self,
+        role: &str,
+        definition_model: Option<&str>,
+        parent_model: &str,
+    ) -> ResolvedSubagentModel {
+        if let Some(model) = definition_model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            return resolved_or_parent(model, SubagentModelSource::Definition, parent_model);
+        }
+        if let Some(entry) = self.roles.get(role) {
+            return resolved_or_parent(&entry.model, entry.source, parent_model);
+        }
+        if let Some(entry) = &self.model {
+            return resolved_or_parent(&entry.model, entry.source, parent_model);
+        }
+        ResolvedSubagentModel {
+            model: parent_model.to_owned(),
+            source: SubagentModelSource::Parent,
+        }
+    }
+}
+
+fn resolved_or_parent(
+    model: &str,
+    source: SubagentModelSource,
+    parent_model: &str,
+) -> ResolvedSubagentModel {
+    if model.eq_ignore_ascii_case("inherit") {
+        ResolvedSubagentModel {
+            model: parent_model.to_owned(),
+            source: SubagentModelSource::Parent,
+        }
+    } else {
+        ResolvedSubagentModel {
+            model: model.to_owned(),
+            source,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubagentDefinition {
     /// Stable identifier. Currently this is the validated frontmatter `name`.
     pub id: String,
     pub name: String,
+    /// Whether this definition is a code-provided built-in role.
+    pub builtin: bool,
     pub description: String,
     /// Tool names explicitly listed by the definition.
     pub tools: Vec<String>,
@@ -35,12 +128,63 @@ pub struct SubagentDefinition {
     pub instructions: String,
 }
 
+fn builtin_agents() -> Vec<SubagentDefinition> {
+    vec![
+        SubagentDefinition {
+            id: "default".to_owned(),
+            name: "default".to_owned(),
+            builtin: true,
+            description: "General-purpose delegate for independent work.".to_owned(),
+            tools: Vec::new(),
+            model: None,
+            instructions: "Complete the assigned task independently. Inspect before changing, keep the diff minimal, and report what changed and how it was checked. Do not merge into the parent checkout.".to_owned(),
+        },
+        SubagentDefinition {
+            id: "worker".to_owned(),
+            name: "worker".to_owned(),
+            builtin: true,
+            description: "Implementation worker for one scoped change.".to_owned(),
+            tools: ["read", "write", "edit", "bash", "process", "grep", "find", "ls"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            model: None,
+            instructions: "Implement the assigned change in your worktree. Read the surrounding code first, keep the diff minimal, and run focused checks. Report changed files and test results. Do not merge into the parent checkout.".to_owned(),
+        },
+        SubagentDefinition {
+            id: "explorer".to_owned(),
+            name: "explorer".to_owned(),
+            builtin: true,
+            description: "Read-only codebase reconnaissance.".to_owned(),
+            tools: ["read", "grep", "find", "ls"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            model: None,
+            instructions: "Stay read-only. Trace the real execution path, cite files and symbols, and report risks. Do not edit files.".to_owned(),
+        },
+        SubagentDefinition {
+            id: "reviewer".to_owned(),
+            name: "reviewer".to_owned(),
+            builtin: true,
+            description: "Read-only correctness and test review.".to_owned(),
+            tools: ["read", "grep", "find", "ls"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            model: None,
+            instructions: "Review without editing. Lead with concrete correctness, regression, and missing-test findings. Avoid style-only comments.".to_owned(),
+        },
+    ]
+}
+
 /// Read Markdown subagent definitions from the explicitly supplied directories.
 ///
-/// Files are non-recursively discovered by the `.md` extension and returned in
-/// ID order. In [`AgentScope::Both`], project definitions replace user
-/// definitions with the same ID. Duplicate IDs within either individual scope
-/// are errors.
+/// Built-in roles are always included. Files are non-recursively discovered by
+/// the `.md` extension and returned in ID order. User definitions replace
+/// built-in roles with the same ID; in [`AgentScope::Both`], project definitions
+/// replace user definitions. Duplicate IDs within either individual scope are
+/// errors.
 pub fn discover_agents(
     user_dir: impl AsRef<Path>,
     project_dir: impl AsRef<Path>,
@@ -48,7 +192,10 @@ pub fn discover_agents(
 ) -> Result<Vec<SubagentDefinition>> {
     let user_dir = user_dir.as_ref();
     let project_dir = project_dir.as_ref();
-    let mut definitions = BTreeMap::new();
+    let mut definitions = builtin_agents()
+        .into_iter()
+        .map(|definition| (definition.id.clone(), definition))
+        .collect::<BTreeMap<_, _>>();
 
     match scope {
         AgentScope::User => read_scope(user_dir, &mut definitions)?,
@@ -135,6 +282,7 @@ fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
     Ok(SubagentDefinition {
         id: name.clone(),
         name,
+        builtin: false,
         description,
         tools: fields.tools.unwrap_or_default(),
         model: fields.model.filter(|model| !model.trim().is_empty()),
@@ -598,4 +746,119 @@ fn strip_yaml_comment(value: &str) -> &str {
         index += 1;
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_agent(directory: &Path, name: &str, description: &str) -> Result<()> {
+        fs::create_dir_all(directory)?;
+        fs::write(
+            directory.join(format!("{name}.md")),
+            format!(
+                "---\nname: {name}\ndescription: {description}\ntools: [read]\n---\nInstructions\n"
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn builtins_are_available_in_every_scope() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        let project = directory.path().join("project");
+        for scope in [AgentScope::User, AgentScope::Project, AgentScope::Both] {
+            let definitions = discover_agents(&user, &project, scope)?;
+            assert!(definitions.iter().all(|definition| definition.builtin));
+            let mut ids = definitions
+                .iter()
+                .map(|definition| definition.id.as_str())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            let mut expected = BUILTIN_AGENT_IDS.to_vec();
+            expected.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn user_and_project_definitions_override_builtins() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        let project = directory.path().join("project");
+        write_agent(&user, "worker", "user worker")?;
+        write_agent(&project, "worker", "project worker")?;
+
+        let definitions = discover_agents(&user, &project, AgentScope::Both)?;
+        let worker = definitions
+            .iter()
+            .find(|definition| definition.id == "worker")
+            .expect("worker definition");
+        assert_eq!(worker.description, "project worker");
+        assert!(!worker.builtin);
+
+        let definitions = discover_agents(&user, &project, AgentScope::User)?;
+        let worker = definitions
+            .iter()
+            .find(|definition| definition.id == "worker")
+            .expect("worker definition");
+        assert_eq!(worker.description, "user worker");
+        assert!(!worker.builtin);
+        Ok(())
+    }
+
+    #[test]
+    fn model_resolution_prefers_definition_role_global_parent() {
+        let models = SubagentModels {
+            model: Some(SubagentRoleModel {
+                model: "global/model".to_owned(),
+                source: SubagentModelSource::User,
+            }),
+            roles: BTreeMap::from([(
+                "worker".to_owned(),
+                SubagentRoleModel {
+                    model: "role/model".to_owned(),
+                    source: SubagentModelSource::Project,
+                },
+            )]),
+        };
+
+        assert_eq!(
+            models.resolve("worker", Some("definition/model"), "parent/model"),
+            ResolvedSubagentModel {
+                model: "definition/model".to_owned(),
+                source: SubagentModelSource::Definition,
+            }
+        );
+        assert_eq!(
+            models.resolve("worker", None, "parent/model"),
+            ResolvedSubagentModel {
+                model: "role/model".to_owned(),
+                source: SubagentModelSource::Project,
+            }
+        );
+        assert_eq!(
+            models.resolve("reviewer", None, "parent/model"),
+            ResolvedSubagentModel {
+                model: "global/model".to_owned(),
+                source: SubagentModelSource::User,
+            }
+        );
+        assert_eq!(
+            SubagentModels::default().resolve("worker", None, "parent/model"),
+            ResolvedSubagentModel {
+                model: "parent/model".to_owned(),
+                source: SubagentModelSource::Parent,
+            }
+        );
+        assert_eq!(
+            SubagentModels::default().resolve("worker", Some("inherit"), "parent/model"),
+            ResolvedSubagentModel {
+                model: "parent/model".to_owned(),
+                source: SubagentModelSource::Parent,
+            }
+        );
+    }
 }
