@@ -33,6 +33,8 @@ pub struct SubagentTask {
     pub agent: String,
     pub task: String,
     pub cwd: Option<PathBuf>,
+    /// Repository-relative paths this lane expects to own. Advisory only.
+    pub owns: Vec<String>,
 }
 
 /// Parse a single, parallel, or chained subagent invocation.
@@ -46,13 +48,23 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
         .ok_or_else(|| anyhow::anyhow!("subagent invocation must be a JSON object"))?;
     allow_fields(
         object,
-        &["agent", "task", "cwd", "tasks", "chain", "agentScope"],
+        &[
+            "agent",
+            "task",
+            "cwd",
+            "owns",
+            "tasks",
+            "chain",
+            "agentScope",
+        ],
     )?;
 
     let agent_scope = parse_scope(object.get("agentScope"))?.unwrap_or(AgentScope::User);
 
-    let single_present =
-        object.contains_key("agent") || object.contains_key("task") || object.contains_key("cwd");
+    let single_present = object.contains_key("agent")
+        || object.contains_key("task")
+        || object.contains_key("cwd")
+        || object.contains_key("owns");
     let parallel_present = object.contains_key("tasks");
     let chain_present = object.contains_key("chain");
     let mode_count = single_present as usize + parallel_present as usize + chain_present as usize;
@@ -106,7 +118,7 @@ fn parse_task_list(value: &Value, field: &str) -> Result<Vec<SubagentTask>> {
             let object = value
                 .as_object()
                 .ok_or_else(|| anyhow::anyhow!("{context} must be a JSON object"))?;
-            allow_fields(object, &["agent", "task", "cwd"])
+            allow_fields(object, &["agent", "task", "cwd", "owns"])
                 .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
             parse_task(object, &context)
         })
@@ -122,8 +134,25 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         Some(Value::String(_)) => bail!("{context}.cwd must not be empty"),
         Some(_) => bail!("{context}.cwd must be a string"),
     };
+    let owns = match object.get("owns") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(path) if !path.trim().is_empty() => Ok(path.trim().to_owned()),
+                Value::String(_) => bail!("{context}.owns must contain non-empty strings"),
+                _ => bail!("{context}.owns must be an array of strings"),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => bail!("{context}.owns must be an array of strings"),
+    };
 
-    Ok(SubagentTask { agent, task, cwd })
+    Ok(SubagentTask {
+        agent,
+        task,
+        cwd,
+        owns,
+    })
 }
 
 fn required_nonempty_string(
@@ -157,4 +186,39 @@ fn allow_fields(object: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
         bail!("unknown subagent invocation field `{key}`");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_lane_ownership_for_tasks() {
+        let parsed = parse_subagent_invocation(&json!({
+            "tasks": [
+                {"agent": "worker", "task": "core", "owns": ["crates/vanora-core"]},
+                {"agent": "worker", "task": "tui", "owns": ["crates/vanora-tui"]}
+            ]
+        }))
+        .expect("parse");
+        match parsed.invocation {
+            SubagentInvocation::Parallel(tasks) => {
+                assert_eq!(tasks[0].owns, vec!["crates/vanora-core".to_owned()]);
+                assert_eq!(tasks[1].owns, vec!["crates/vanora-tui".to_owned()]);
+            }
+            _ => panic!("expected parallel"),
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_lane_ownership() {
+        let error = parse_subagent_invocation(&json!({
+            "agent": "worker",
+            "task": "core",
+            "owns": [1]
+        }))
+        .expect_err("owns must be strings");
+        assert!(error.to_string().contains("owns"));
+    }
 }
