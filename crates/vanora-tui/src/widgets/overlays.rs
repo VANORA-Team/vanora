@@ -3088,7 +3088,9 @@ mod tests {
             "the streamed call paints the bash card: {collapsed:?}"
         );
         assert!(
-            collapsed.iter().all(|row| !row.contains("[preparing tool]")),
+            collapsed
+                .iter()
+                .all(|row| !row.contains("[preparing tool]")),
             "no preparing placeholder remains: {collapsed:?}"
         );
 
