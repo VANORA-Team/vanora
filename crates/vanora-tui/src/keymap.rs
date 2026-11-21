@@ -1380,10 +1380,6 @@ impl KeymapCell {
         keymap
     }
 
-    /// A counter that changes whenever the keymap is reloaded.
-    pub(crate) fn revision(&self) -> u64 {
-        self.lock().revision
-    }
 }
 
 #[cfg(test)]

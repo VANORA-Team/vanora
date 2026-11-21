@@ -8,10 +8,7 @@
 //! renderer refuses (`null`) or an art wider than the available space returns `None` so the caller
 //! can fall back.
 
-use std::{
-    cell::RefCell,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::cell::RefCell;
 
 use ratatui::{
     style::Style,
@@ -54,14 +51,6 @@ globalThis.__vanoraRenderMermaid = (source) => {
 };
 "#;
 
-/// How many engines this process has built; the tests assert a thread builds at most one.
-static ENGINES_BUILT: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(super) fn engines_built() -> usize {
-    ENGINES_BUILT.load(Ordering::Relaxed)
-}
-
 thread_local! {
     /// The thread's engine, built on first use. `RefCell` is why the engine is per thread: a
     /// QuickJS runtime may not be entered from two threads at once.
@@ -92,7 +81,6 @@ impl Engine {
             ctx.eval::<(), _>(BUNDLE).ok()?;
             ctx.eval::<(), _>(ENTRY_POINT).ok()
         })?;
-        ENGINES_BUILT.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             context,
             _runtime: runtime,

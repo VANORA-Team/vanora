@@ -345,12 +345,12 @@ impl MainScreenRenderer {
         output.push_str(if append_start { "\r\n" } else { "\r" });
 
         let render_end = last_changed.min(lines.len() - 1);
-        for index in first_changed..=render_end {
-            if index > first_changed {
+        for (offset, line) in lines[first_changed..=render_end].iter().enumerate() {
+            if offset > 0 {
                 output.push_str("\r\n");
             }
             output.push_str(ERASE_LINE);
-            output.push_str(&lines[index]);
+            output.push_str(line);
         }
         let mut final_cursor_row = render_end;
         if self.previous_lines.len() > lines.len() {
