@@ -361,6 +361,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_helpers_compose_scripts() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": r#"
+                phase("scan");
+                const doubled = await pipeline([1, 2, 3], async (value) => value * 2);
+                const values = await parallel([Promise.resolve("a"), "b"]);
+                return { doubled, values };
+            "#}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("## phase: scan"), "{}", result.content);
+        assert!(result.content.contains("[2,4,6]"), "{}", result.content);
+        assert!(result.content.contains("[\"a\",\"b\"]"), "{}", result.content);
+    }
+
+    #[tokio::test]
     async fn start_finishes_within_the_yield_window() {
         set_codemode_worker_limit(16);
         let mut host = TestHost::new();

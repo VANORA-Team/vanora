@@ -109,3 +109,11 @@ on its own worker thread. Scripts can call `goal` and `todo`; state changes are
 persisted when the cell result is consumed, using the same session entries as
 direct calls. Completed synchronous state changes are still applied even if the
 script later fails.
+
+## Workflow helpers
+
+`agent(input)`, `parallel(tasks)`, `pipeline(items, mapper)`, and `phase(name)`
+are available in every script. `agent` calls `tools.subagent`; `parallel` waits
+for an array of promises; `pipeline` runs a mapper over items one at a time;
+`phase` prints a `## phase: <name>` marker. Intermediate results stay in script
+variables and only the final value and output reach the parent conversation.

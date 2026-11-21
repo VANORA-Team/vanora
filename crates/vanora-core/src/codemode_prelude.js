@@ -315,6 +315,25 @@ for (const item of __manifest) {
 }
 Object.freeze(tools);
 Object.freeze(ALL_TOOLS);
+async function agent(input) {
+    if (typeof input === "string") return tools.subagent({ agent: "default", task: input });
+    return tools.subagent(input);
+}
+async function parallel(tasks) {
+    if (!Array.isArray(tasks)) throw new TypeError("parallel expects an array");
+    return Promise.all(tasks);
+}
+async function pipeline(items, mapper) {
+    if (!Array.isArray(items)) throw new TypeError("pipeline expects an array");
+    if (typeof mapper !== "function") throw new TypeError("pipeline expects a function");
+    const results = [];
+    for (const item of items) results.push(await mapper(item));
+    return results;
+}
+function phase(name) {
+    if (__finished) return;
+    text("## phase: " + String(name));
+}
 const __comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
 function __guard(target, label, names, hint) {
     return new Proxy(target, {
@@ -338,6 +357,10 @@ function __guard(target, label, names, hint) {
 }
 const toolsProxy = __guard(tools, "tools", ALL_TOOLS.map((tool) => tool.name), "ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.");
 Object.defineProperty(globalThis, "tools", { value: toolsProxy, enumerable: true });
+Object.defineProperty(globalThis, "agent", { value: agent, enumerable: true });
+Object.defineProperty(globalThis, "parallel", { value: parallel, enumerable: true });
+Object.defineProperty(globalThis, "pipeline", { value: pipeline, enumerable: true });
+Object.defineProperty(globalThis, "phase", { value: phase, enumerable: true });
 Object.defineProperty(globalThis, "ALL_TOOLS", { value: ALL_TOOLS, enumerable: true });
 Object.defineProperty(globalThis, "console", { value: console, enumerable: true });
 Object.defineProperty(globalThis, "text", { value: text, enumerable: true });
