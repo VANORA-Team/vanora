@@ -9581,96 +9581,54 @@ impl TerminationSignal {
     }
 }
 
-/// The terminal events one loop iteration applies, oldest first.
+/// The next terminal event for this loop iteration.
 ///
-/// The loop paints at most one frame per iteration and a frame is a frame deadline away, so a
-/// burst of keys applied one per iteration arrives at the frame rate. A batch applies the key
-/// presses the terminal already delivered before the next paint instead.
-///
-/// The batch keeps one event past the first key when that event is another key press, up to
-/// `MAX_DRAINED_KEY_EVENTS`. The first event that is not a plain key press (a mouse event, a
-/// paste, a resize, a focus change, a key release) ends the batch and is pushed back for the
-/// next iteration. An empty queue yields an empty batch.
+/// The startup palette bytes come first, then whatever a handler put back, then one event read
+/// from the terminal: a burst of keys is applied one key per frame instead of all before one
+/// paint, so holding a key still moves the selection step by step and nothing keeps moving after
+/// the key is released. A pointer drag is folded into its newest sample because the handlers
+/// place the pointer by position.
 fn drain_terminal_events(
     deferred: &mut VecDeque<Event>,
     pending_input: &mut VecDeque<u8>,
-    max_events: usize,
 ) -> Result<Vec<Event>> {
-    let mut events = Vec::new();
     // The bytes the startup palette query cached are the oldest input, then the events a handler
-    // put back.
-    while events.len() < max_events {
-        let Some(event) = pending_input_event(pending_input) else {
-            break;
-        };
-        events.push(event);
+    // put back, then whatever the terminal delivered.
+    if let Some(event) = pending_input_event(pending_input) {
+        return Ok(vec![event]);
     }
-    while let Some(event) = deferred.pop_front() {
-        if events.len() >= max_events || !is_applied_key(&event) {
-            deferred.push_front(event);
-            return Ok(events);
-        }
-        events.push(event);
+    if let Some(event) = deferred.pop_front() {
+        return Ok(vec![event]);
     }
-    while events.len() < max_events {
-        if !event::poll(Duration::ZERO).context("poll terminal input")? {
-            break;
-        }
-        let pending = event::read().context("read terminal input")?;
-        // A pointer that reports every cell would otherwise queue one frame per sample: a drag
-        // would trail the pointer and keep moving after the button is released. The handlers
-        // place the pointer by position, so only the newest sample is worth painting; anything
-        // else waiting ends the batch and is handled next.
-        if is_pointer_motion(&pending) {
-            let mut latest = pending;
-            let mut queued = None;
-            for _ in 0..MAX_COALESCED_MOTION {
-                if !event::poll(Duration::ZERO).context("poll terminal input")? {
+    if !event::poll(Duration::ZERO).context("poll terminal input")? {
+        return Ok(Vec::new());
+    }
+    let event = event::read().context("read terminal input")?;
+    // A pointer that reports every cell would otherwise queue one frame per sample: a drag would
+    // trail the pointer and keep moving after the button is released. The handlers place the
+    // pointer by position, so only the newest sample is worth painting.
+    if is_pointer_motion(&event) {
+        let mut latest = event;
+        for _ in 0..MAX_COALESCED_MOTION {
+            if !event::poll(Duration::ZERO).context("poll terminal input")? {
+                break;
+            }
+            let pending = event::read().context("read terminal input")?;
+            match coalesce_pointer_motion(pending) {
+                Ok(newest) => latest = newest,
+                Err(queued_event) => {
+                    deferred.push_front(queued_event);
                     break;
                 }
-                let pending = event::read().context("read terminal input")?;
-                match coalesce_pointer_motion(pending) {
-                    Ok(newest) => latest = newest,
-                    Err(queued_event) => {
-                        queued = Some(queued_event);
-                        break;
-                    }
-                }
             }
-            if let Some(queued) = queued {
-                deferred.push_front(queued);
-            }
-            if events.is_empty() {
-                events.push(latest);
-            } else {
-                deferred.push_front(latest);
-            }
-            break;
         }
-        if !is_applied_key(&pending) {
-            if events.is_empty() {
-                events.push(pending);
-            } else {
-                deferred.push_front(pending);
-            }
-            break;
-        }
-        events.push(pending);
+        return Ok(vec![latest]);
     }
-    Ok(events)
+    Ok(vec![event])
 }
 
 /// The most motion samples one loop iteration folds into a single paint.
 const MAX_COALESCED_MOTION: usize = 256;
-
-/// The most key presses one loop iteration applies before it paints.
-const MAX_DRAINED_KEY_EVENTS: usize = 32;
-
-/// Whether `event` is a key press the input handlers apply: a press or an autorepeat, never a
-/// release, and never anything that is not a key.
-fn is_applied_key(event: &Event) -> bool {
-    matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release)
-}
 
 /// Whether `event` moves the pointer without changing the buttons or the wheel.
 fn is_pointer_motion(event: &Event) -> bool {
@@ -10585,19 +10543,9 @@ pub async fn run() -> Result<()> {
             changed = true;
         }
 
-        for terminal_event in drain_terminal_events(
-            &mut deferred_terminal_events,
-            &mut pending_input,
-            // A prompt editor or an open candidate list paints once per keystroke, so a batch
-            // would swallow the intermediate positions and look frozen.
-            if tabs[active_tab].app.prompt_autocomplete_menu.is_some()
-                || matches!(tabs[active_tab].app.state, RunState::Editing)
-            {
-                1
-            } else {
-                MAX_DRAINED_KEY_EVENTS
-            },
-        )? {
+        for terminal_event in
+            drain_terminal_events(&mut deferred_terminal_events, &mut pending_input)?
+        {
             // Every terminal event repaints the frame, except a left drag that repeats the cell
             // or the scrollbar row the pointer already covers: that paints the frame that is
             // already on screen.
@@ -30365,37 +30313,25 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         deferred.push_back(mouse);
-        let batch = drain_terminal_events(
-            &mut deferred,
-            &mut pending_input,
-            MAX_DRAINED_KEY_EVENTS,
-        )
-        .expect("a queued batch needs no terminal");
-        assert_eq!(batch, ['a', 'b', 'c'].map(key_press));
-        assert_eq!(
-            deferred.len(),
-            1,
-            "the first event that is not a key press is pushed back"
-        );
+        let batch = drain_terminal_events(&mut deferred, &mut pending_input)
+            .expect("a queued event needs no terminal");
+        assert_eq!(batch, [key_press('a')], "one event per iteration");
+        assert_eq!(deferred.len(), 3, "the rest stays queued in order");
     }
 
     #[test]
-    fn terminal_events_apply_at_most_one_burst_of_keys() {
+    fn terminal_events_apply_one_key_per_iteration() {
         let mut pending_input = VecDeque::new();
         let mut deferred: VecDeque<Event> = (0..40)
             .map(|index| key_press(char::from(b'a' + index)))
             .collect();
-        let batch = drain_terminal_events(
-            &mut deferred,
-            &mut pending_input,
-            MAX_DRAINED_KEY_EVENTS,
-        )
-        .expect("a queued batch needs no terminal");
-        assert_eq!(batch.len(), MAX_DRAINED_KEY_EVENTS);
-        assert_eq!(deferred.len(), 40 - MAX_DRAINED_KEY_EVENTS);
+        let batch = drain_terminal_events(&mut deferred, &mut pending_input)
+            .expect("a queued event needs no terminal");
+        assert_eq!(batch, [key_press('a')], "a burst never collapses into one frame");
+        assert_eq!(deferred.len(), 39);
         assert_eq!(
             deferred.front(),
-            Some(&key_press(char::from(b'a' + MAX_DRAINED_KEY_EVENTS as u8))),
+            Some(&key_press('b')),
             "the keys the batch did not reach stay queued in order"
         );
     }
