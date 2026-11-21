@@ -1187,11 +1187,10 @@ mod tests {
         wrap_text,
     };
 
+    // One shared initializer: a second `Once` that picks a different palette wins the race
+    // against the other test modules and leaves colour assertions reading the wrong theme.
     fn init_theme() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let _ = crate::theme::initialize(None);
-        });
+        crate::widgets::init_test_theme();
     }
 
     #[test]

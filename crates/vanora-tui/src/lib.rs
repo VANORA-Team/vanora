@@ -18347,14 +18347,12 @@ fn repeats_transcript_drag(event: &Event, app: &App, rows: &TranscriptRows) -> b
 /// Extracting it walks every document row, which is what makes a repaint expensive: a drag repaints
 /// at pointer rate while the document stays the same, so the plain text of its rows and the text and
 /// padding of its selectable rows are kept until the painted lines change.
-/// The built overlay rows and the fingerprint of every input that produced them.
+/// The built document rows and the fingerprint of every input that produced them.
 #[derive(Default)]
 struct OverlayRowsCache {
     /// The rows that stay in the scrolling document, keyed by the streamed calls and interaction.
     document: Option<(u64, Vec<Line<'static>>)>,
-    /// The dock rows and their mouse hits, keyed by the pickers and the frame geometry.
-    dock: Option<(u64, Vec<Line<'static>>, widgets::overlays::DockPickerRows)>,
-    /// How many builds reused one of the cached row sets.
+    /// How many document builds reused the cached rows.
     #[cfg(test)]
     hits: u64,
 }
@@ -32572,16 +32570,32 @@ mod tests {
         let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
         let (top, bottom) = editor_box_rows(&rows);
 
+        // The menu reserves its tallest size while open, so the box offset follows the
+        // reservation rather than the number of candidates.
+        let reserved = app.autocomplete_max_visible.max(1) + 1;
         assert_eq!(
-            bottom + 3,
+            bottom + reserved,
             closed_bottom,
-            "the box moves up by the menu rows above the footer"
+            "the box moves up by the rows the menu reserves"
         );
         assert_eq!(
             drawn.painted_rows + 1,
             top,
             "the transcript still ends on the row above the box"
         );
+        // Shrinking the list must not move the box: that resize is what made the dock flicker.
+        app.prompt_autocomplete_menu
+            .as_mut()
+            .expect("menu open")
+            .items
+            .truncate(1);
+        let (one_row, _) = draw_rows(&app, &tabs, 80, 24);
+        assert_eq!(
+            editor_box_rows(&one_row).1,
+            bottom,
+            "one candidate reserves the same rows as three"
+        );
+
         for index in 0..3 {
             assert!(
                 rows[bottom + 1 + index].contains(&format!("label-{index}")),

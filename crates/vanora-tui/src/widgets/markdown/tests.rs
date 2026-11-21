@@ -862,6 +862,7 @@ fn markdown_mermaid_fences_paint_every_grammar_through_the_transcript() {
 fn markdown_mermaid_roles_use_distinct_theme_colors() {
     init_test_theme();
     // Frontmatter title plus a labelled flowchart edge exercises every role at once.
+    init_test_theme();
     let art = super::lovely_mermaid::render(
         "---\ntitle: Kinds\n---\ngraph TD\n  A[Start] -->|go| B[End]\n",
         80,
