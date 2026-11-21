@@ -2599,7 +2599,6 @@ impl Transcript {
             blocks: &cache.blocks,
             line_starts: &cache.line_starts,
             plain: &cache.plain,
-            revision: cache.revision,
             tool_detail_lines: &cache.tool_detail_lines,
             user_prompt_lines: &cache.user_prompt_lines,
             thinking_hit_lines: &cache.thinking_hit_lines,
@@ -3435,8 +3434,6 @@ pub(crate) struct RenderedTranscript<'a> {
     line_starts: &'a [usize],
     /// The visible text of every cached row, indexed by transcript line.
     plain: &'a Arc<Vec<String>>,
-    /// Cache revision the rows were built at; a repaint of the same revision paints the same rows.
-    revision: u64,
     tool_detail_lines: &'a [(u64, usize)],
     user_prompt_lines: &'a [usize],
     thinking_hit_lines: &'a [(usize, usize)],
@@ -3504,11 +3501,6 @@ impl RenderedTranscript<'_> {
     /// The visible text of every cached row, shared rather than rebuilt for a frame.
     pub(crate) fn plain(&self) -> &Arc<Vec<String>> {
         self.plain
-    }
-
-    /// The cache revision these rows were built at.
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
     }
 }
 
@@ -4791,7 +4783,6 @@ struct App {
     transcript_scroll_activity: Option<Instant>,
     /// The text the last transcript paint extracted from the document, reused while a frame paints
     /// the same lines.
-    painted_transcript: RefCell<PaintedTranscript>,
     /// The overlay rows the last frame built, with the state they were built from, so a frame with
     /// nothing new to show reuses them instead of sanitizing, styling and wrapping them again.
     pending_interactions: VecDeque<UiInteractionRequest>,
@@ -5660,7 +5651,6 @@ impl App {
             transcript_scrollbar_drag: false,
             transcript_scrollbar_grab: 0,
             transcript_scroll_activity: None,
-            painted_transcript: RefCell::new(PaintedTranscript::default()),
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -18390,23 +18380,6 @@ fn repeats_transcript_drag(event: &Event, app: &App, rows: &TranscriptRows) -> b
         None => true,
     }
 }
-
-/// The text the last transcript paint extracted from the document, reused while a frame paints the
-/// same lines.
-///
-/// Extracting it walks every document row, which is what makes a repaint expensive: a drag repaints
-/// at pointer rate while the document stays the same, so the plain text of its rows and the text and
-/// padding of its selectable rows are kept until the painted lines change.
-#[derive(Default)]
-struct PaintedTranscript {
-    /// Fingerprint of the document, selectable window and geometry the cached rows were cut from.
-    window: Option<u64>,
-    /// Text of the selectable rows, indexed from the window's first row.
-    rows: Vec<String>,
-    /// Blank columns in front of each cached row, indexed like `rows`.
-    pads: Vec<u16>,
-}
-
 /// The visible text of `line`, dropping the zero-width terminal sequences a span may carry.
 fn line_text(line: &Line<'_>) -> String {
     let mut text = String::new();
@@ -18783,20 +18756,6 @@ impl<'a> TranscriptLines<'a> {
             .map(|rendered| Arc::clone(rendered.plain()))
             .unwrap_or_default()
     }
-
-    /// The identity of the rows this frame paints.
-    ///
-    /// The render cache revision covers the cached transcript, and the opening rows and the overlay
-    /// are rebuilt from live state every frame but never exceed a screenful, so only their text is
-    /// folded in here. Two frames with the same identity paint the same rows.
-    fn identity(&self) -> u64 {
-        let revision = self
-            .cached
-            .map_or(0, |rendered| rendered.revision().wrapping_add(1));
-        let mut hash = fingerprint_len(FINGERPRINT_OFFSET, revision as usize);
-        hash = fingerprint_len(hash, self.prefix.len());
-        fingerprint_rows(hash, &self.prefix, &self.extra)
-    }
 }
 
 /// The plain text of every document row a frame painted, in document order.
@@ -18848,36 +18807,6 @@ impl TranscriptText {
             .chain(self.extra.iter())
             .map(String::as_str)
     }
-}
-
-/// The FNV-1a offset and prime the transcript fingerprint folds the painted rows with: the
-/// fingerprint is only compared between frames, so it has to be cheap, not cryptographic.
-const FINGERPRINT_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FINGERPRINT_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-fn fingerprint_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FINGERPRINT_PRIME);
-    }
-    hash
-}
-
-/// Folds `value` into `hash`, so a change in a count alone still changes the fingerprint.
-fn fingerprint_len(hash: u64, value: usize) -> u64 {
-    fingerprint_bytes(hash, &(value as u64).to_le_bytes())
-}
-
-/// Folds the text of the opening and overlay rows into `hash`; they never exceed a screenful.
-fn fingerprint_rows(mut hash: u64, prefix: &[Line<'static>], extra: &[Line<'static>]) -> u64 {
-    for line in prefix.iter().chain(extra) {
-        hash = fingerprint_len(hash, line.spans.len());
-        for span in &line.spans {
-            hash = fingerprint_len(hash, span.content.len());
-            hash = fingerprint_bytes(hash, span.content.as_bytes());
-        }
-    }
-    hash
 }
 
 /// Wraps the rows appended after the transcript body so they join the cached lines exactly as
@@ -19119,11 +19048,6 @@ fn draw_transcript_lines(
     if app.search.is_some() {
         hits.transcript_text = Some(TranscriptText::from_lines(lines));
     }
-    // The selectable row text costs a walk over the painted window; a frame that only moves the
-    // selection highlight or a dragged scrollbar repaints the same rows, so the text the last
-    // frame extracted is reused until the identity or the geometry changes.
-    let document = lines.identity();
-    let mut painted = app.painted_transcript.borrow_mut();
     // The open search highlights the columns each occurrence covers, with the current one
     // strongest. The rows are restyled on the way to the screen only; the cached lines keep their
     // spans.
@@ -19167,17 +19091,6 @@ fn draw_transcript_lines(
         }
     }
     let visible = end.saturating_sub(start).min(output_rows);
-    // The selectable rows are cut from the document and the window, so the same fingerprint and
-    // window geometry means the rows the last frame extracted are the rows this frame paints.
-    let window_key = selectable.then(|| {
-        let mut key = fingerprint_len(document, start);
-        key = fingerprint_len(key, visible);
-        key = fingerprint_len(key, transcript_start);
-        key = fingerprint_len(key, left_pad);
-        key = fingerprint_len(key, usize::from(frame.area().width));
-        fingerprint_len(key, usize::from(window.image_protocol.is_enabled()))
-    });
-    let reuse_rows = window_key.is_some_and(|key| painted.window == Some(key));
     let mut row = 0;
     while row < visible {
         let preview = window
@@ -19251,12 +19164,10 @@ fn draw_transcript_lines(
                 frame.area().width,
                 &mut hits.hyperlinks,
             );
-            if !reuse_rows {
-                hits.transcript.rows.push(line_text(&line));
-                hits.transcript
-                    .pads
-                    .push(pad.min(usize::from(u16::MAX)) as u16);
-            }
+            hits.transcript.rows.push(line_text(&line));
+            hits.transcript
+                .pads
+                .push(pad.min(usize::from(u16::MAX)) as u16);
         }
         paint_line(frame, screen_row, line);
         if let Some(rendered) = rendered
@@ -19285,16 +19196,6 @@ fn draw_transcript_lines(
             }
         }
         row += 1;
-    }
-    if selectable {
-        if reuse_rows {
-            hits.transcript.rows.clone_from(&painted.rows);
-            hits.transcript.pads.clone_from(&painted.pads);
-        } else if let Some(key) = window_key {
-            painted.window = Some(key);
-            painted.rows.clone_from(&hits.transcript.rows);
-            painted.pads.clone_from(&hits.transcript.pads);
-        }
     }
     let scrollbar_visible = widgets::scrollbar::is_visible(
         app.scrollbar_mode,
