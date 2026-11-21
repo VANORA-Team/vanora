@@ -30181,7 +30181,6 @@ mod tests {
         let batch = drain_terminal_events(
             &mut deferred,
             &mut pending_input,
-            &std::sync::mpsc::channel().1,
             MAX_DRAINED_KEY_EVENTS,
         )
         .expect("a queued batch needs no terminal");
@@ -30202,7 +30201,6 @@ mod tests {
         let batch = drain_terminal_events(
             &mut deferred,
             &mut pending_input,
-            &std::sync::mpsc::channel().1,
             MAX_DRAINED_KEY_EVENTS,
         )
         .expect("a queued batch needs no terminal");
