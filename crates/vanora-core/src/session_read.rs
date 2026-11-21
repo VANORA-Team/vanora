@@ -55,7 +55,10 @@ impl Drop for CompactionActivityGuard<'_> {
 
 #[derive(Clone)]
 pub(crate) enum SessionReadSource {
-    Persistent { store: SessionStore, id: SessionId },
+    Persistent {
+        store: SessionStore,
+        id: SessionId,
+    },
     Memory {
         snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
         /// The id the session will be stored under, absent when no session file will exist.
@@ -921,15 +924,16 @@ mod tests {
     #[test]
     fn export_jsonl_rejects_in_memory_sessions() {
         let reader = SessionReadHandle {
-            source: SessionReadSource::Memory { snapshot: Arc::new(Mutex::new(
-                vanora_session::SessionSnapshot {
+            source: SessionReadSource::Memory {
+                snapshot: Arc::new(Mutex::new(vanora_session::SessionSnapshot {
                     id: SessionId::new(),
                     created_at_ms: 0,
                     metadata: SessionMetadata::empty(),
                     entries: Vec::new(),
                     active_leaf: None,
-                },
-            )), id: None },
+                })),
+                id: None,
+            },
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
         };

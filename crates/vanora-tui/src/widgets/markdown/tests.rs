@@ -798,19 +798,23 @@ fn markdown_mermaid_renders_pi_grammars() {
     // Every grammar pi renders; `None` from today's engine would fall back to the source block.
     let cases = [
         ("sequenceDiagram\n  Alice->>Bob: hello", '┌', '▶'),
-        ("classDiagram\n  class Animal {\n    +name\n  }\n  Animal <|-- Dog", '┌', '│'),
+        (
+            "classDiagram\n  class Animal {\n    +name\n  }\n  Animal <|-- Dog",
+            '┌',
+            '│',
+        ),
         (
             "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Done: go",
             '╭',
             '│',
         ),
         ("erDiagram\n  CUSTOMER ||--o{ ORDER : places", '┌', '│'),
+        ("pie\n  \"Dogs\" : 40\n  \"Cats\" : 60", '█', '░'),
         (
-            "pie\n  \"Dogs\" : 40\n  \"Cats\" : 60",
-            '█',
-            '░',
+            "timeline\n  title History\n  2020 : start\n  2021 : more",
+            '─',
+            'H',
         ),
-        ("timeline\n  title History\n  2020 : start\n  2021 : more", '─', 'H'),
         (
             "gitGraph\n  commit\n  branch dev\n  checkout dev\n  commit",
             '●',
@@ -824,8 +828,7 @@ fn markdown_mermaid_renders_pi_grammars() {
         assert!(!art.trim().is_empty(), "{source:?} painted nothing");
         assert!(art.contains(first), "{source:?} missing {first:?}:\n{art}");
         assert!(
-            art.chars()
-                .any(|c| "│┌┐└┘─╭╮╰╯●█░".contains(c)),
+            art.chars().any(|c| "│┌┐└┘─╭╮╰╯●█░".contains(c)),
             "{source:?} painted no box or connector characters:\n{art}"
         );
     }
@@ -877,7 +880,10 @@ fn markdown_mermaid_roles_use_distinct_theme_colors() {
         .into_iter()
         .zip(expected)
     {
-        assert!(painted.contains(&color), "{token} never painted: {painted:?}");
+        assert!(
+            painted.contains(&color),
+            "{token} never painted: {painted:?}"
+        );
     }
     let unique = expected
         .into_iter()

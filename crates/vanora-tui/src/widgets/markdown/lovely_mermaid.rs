@@ -81,13 +81,12 @@ impl Engine {
         runtime.set_max_stack_size(1024 * 1024);
         let context = Context::full(&runtime).ok()?;
         context.with(|ctx| {
-            let graphemes =
-                Function::new(ctx.clone(), |text: String| -> Vec<String> {
-                    UnicodeSegmentation::graphemes(text.as_str(), true)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .ok()?;
+            let graphemes = Function::new(ctx.clone(), |text: String| -> Vec<String> {
+                UnicodeSegmentation::graphemes(text.as_str(), true)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .ok()?;
             ctx.globals().set("__vanoraGraphemes", graphemes).ok()?;
             ctx.eval::<(), _>(GRAPHEME_POLYFILL).ok()?;
             ctx.eval::<(), _>(BUNDLE).ok()?;
@@ -104,10 +103,7 @@ impl Engine {
     fn render(&self, source: &str) -> Option<String> {
         self.context.with(|ctx| {
             let render: Function = ctx.globals().get("__vanoraRenderMermaid").ok()?;
-            render
-                .call::<_, Option<String>>((source,))
-                .ok()
-                .flatten()
+            render.call::<_, Option<String>>((source,)).ok().flatten()
         })
     }
 }
@@ -212,7 +208,12 @@ mod tests {
         assert!(art.len() > 1, "{art:?}");
         let text = art
             .iter()
-            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
             .collect::<Vec<String>>()
             .join("\n");
         assert!(text.contains('┌') && text.contains('▶'), "{text}");
