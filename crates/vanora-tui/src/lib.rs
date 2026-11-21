@@ -30188,7 +30188,12 @@ mod tests {
         });
         deferred.push_back(mouse);
         let batch =
-            drain_terminal_events(&mut deferred, &mut pending_input, MAX_DRAINED_KEY_EVENTS)
+            drain_terminal_events(
+                &mut deferred,
+                &mut pending_input,
+                &std::sync::mpsc::channel().1,
+                MAX_DRAINED_KEY_EVENTS,
+            )
                 .expect("a queued batch needs no terminal");
         assert_eq!(batch, ['a', 'b', 'c'].map(key_press));
         assert_eq!(
@@ -30205,7 +30210,12 @@ mod tests {
             .map(|index| key_press(char::from(b'a' + index)))
             .collect();
         let batch =
-            drain_terminal_events(&mut deferred, &mut pending_input, MAX_DRAINED_KEY_EVENTS)
+            drain_terminal_events(
+                &mut deferred,
+                &mut pending_input,
+                &std::sync::mpsc::channel().1,
+                MAX_DRAINED_KEY_EVENTS,
+            )
                 .expect("a queued batch needs no terminal");
         assert_eq!(batch.len(), MAX_DRAINED_KEY_EVENTS);
         assert_eq!(deferred.len(), 40 - MAX_DRAINED_KEY_EVENTS);
