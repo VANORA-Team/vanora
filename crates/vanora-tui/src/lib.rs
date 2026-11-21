@@ -95,7 +95,7 @@ use vanora_core::{
 use vanora_protocol::{
     CompactResult, InteractionKind as RpcInteractionKind,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
-    InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
+    InteractionResponseType, MAX_SESSION_HISTORY_PAGE_ENTRIES, MAX_WEBSOCKET_MESSAGE_BYTES,
     PermissionDecision as RpcPermissionDecision, PermissionPreset as RpcPermissionPreset,
     PlanDecision as RpcPlanDecision, QueuedInputResult, RpcCommand, RpcCycleDirection,
     RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
@@ -1151,6 +1151,9 @@ struct ToolCallDetails {
     name: String,
     input: Value,
     output: Option<String>,
+    /// The `\n` bytes in `output`, kept as the deltas arrive so the tail trim does not recount the
+    /// output on every one of them.
+    output_newlines: usize,
     preview_details: Option<Value>,
     result_details: Option<Value>,
     finished: bool,
@@ -1191,7 +1194,70 @@ struct ScopedModelsEditorItem {
 struct ModelPicker {
     items: Vec<PromptAutocompleteItem>,
     query: LineEditor,
+    /// The position in `items` of every row the picker shows, in display order. Rebuilt on open
+    /// and whenever the query, scope or items change, never per frame.
+    filtered: Vec<usize>,
     selected: usize,
+}
+
+impl ModelPicker {
+    /// Builds a picker whose rows are the items `query` and the scope keep, in display order.
+    fn new(
+        items: Vec<PromptAutocompleteItem>,
+        query: LineEditor,
+        selected: usize,
+        scope: ModelScope,
+        scoped_models: &[ScopedModel],
+        current_model: Option<&str>,
+        default_model: Option<&str>,
+    ) -> Self {
+        let filtered = filtered_model_picker_indices(
+            &items,
+            &query,
+            scope,
+            scoped_models,
+            current_model,
+            default_model,
+        );
+        Self {
+            items,
+            query,
+            filtered,
+            selected,
+        }
+    }
+
+    /// Rebuilds `filtered` after the query, scope or items changed.
+    fn refilter(
+        &mut self,
+        scope: ModelScope,
+        scoped_models: &[ScopedModel],
+        current_model: Option<&str>,
+        default_model: Option<&str>,
+    ) {
+        self.filtered = filtered_model_picker_indices(
+            &self.items,
+            &self.query,
+            scope,
+            scoped_models,
+            current_model,
+            default_model,
+        );
+    }
+
+    /// The item a `filtered` position shows.
+    fn filtered_item(&self, position: usize) -> Option<&PromptAutocompleteItem> {
+        self.filtered
+            .get(position)
+            .and_then(|index| self.items.get(*index))
+    }
+
+    /// The position of `value` in the rows the picker shows.
+    fn filtered_position(&self, value: &str) -> Option<usize> {
+        self.filtered
+            .iter()
+            .position(|index| self.items[*index].value == value)
+    }
 }
 
 /// The model picker's list scope: every authenticated model, or only the session's scoped models.
@@ -1260,6 +1326,9 @@ struct ThinkingPicker {
 
 struct SessionPicker {
     items: Vec<SessionPickerItem>,
+    /// The position in `items` of every row the picker shows, in display order. Rebuilt on open
+    /// and whenever the query, scope, filters, sort or items change, never per frame.
+    filtered: Vec<usize>,
     selected: usize,
     rename: Option<SessionRenameEditor>,
     query: LineEditor,
@@ -1307,6 +1376,51 @@ impl SessionPickerItem {
     }
 }
 
+impl SessionPicker {
+    /// Builds a picker whose rows are every listed session, newest first.
+    fn new(
+        items: Vec<SessionPickerItem>,
+        current_dir: Option<PathBuf>,
+        current_session: Option<SessionId>,
+    ) -> Self {
+        let mut picker = Self {
+            filtered: Vec::new(),
+            items,
+            selected: 0,
+            rename: None,
+            query: LineEditor::default(),
+            scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
+            current_dir,
+            current_session,
+            show_path: false,
+            named_only: false,
+        };
+        picker.refilter();
+        picker
+    }
+
+    /// Rebuilds `filtered` after the query, scope, filters, sort or items changed.
+    fn refilter(&mut self) {
+        self.filtered = filtered_session_picker_indices(
+            &self.items,
+            &self.query,
+            self.scope,
+            self.current_dir.as_deref(),
+            self.sort,
+            self.named_only,
+        );
+    }
+
+    /// The item a `filtered` position shows.
+    fn filtered_item(&self, position: usize) -> Option<&SessionPickerItem> {
+        self.filtered
+            .get(position)
+            .and_then(|index| self.items.get(*index))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SessionScope {
     All,
@@ -1348,6 +1462,43 @@ impl SessionSort {
 /// directory, `named_only` keeps the sessions the user named, and a non-empty query keeps the
 /// names or ids that contain it, case-insensitively.
 /// `Recent` keeps the store's newest-first order; `Name` sorts by lowercased name.
+fn filtered_session_picker_indices(
+    items: &[SessionPickerItem],
+    query: &str,
+    scope: SessionScope,
+    current_dir: Option<&Path>,
+    sort: SessionSort,
+    named_only: bool,
+) -> Vec<usize> {
+    let query = query.to_lowercase();
+    let mut filtered = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| match scope {
+            SessionScope::All => true,
+            SessionScope::Current => current_dir.is_none_or(|dir| item.cwd.as_deref() == Some(dir)),
+        })
+        .filter(|(_, item)| !named_only || item.is_named())
+        .filter(|(_, item)| {
+            query.is_empty()
+                || item.name.to_lowercase().contains(&query)
+                || item.id.to_string().to_lowercase().contains(&query)
+        })
+        .collect::<Vec<_>>();
+    if sort == SessionSort::Name {
+        filtered.sort_by_cached_key(|(_, item)| item.name.to_lowercase());
+    }
+    filtered
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>()
+}
+
+/// The session items the picker shows, in display order.
+///
+/// The picker itself reads its cached `filtered` indices; the tests that compare against the
+/// frozen renderer still build the list here.
+#[cfg_attr(not(test), allow(dead_code))]
 fn filtered_session_picker_items<'a>(
     items: &'a [SessionPickerItem],
     query: &str,
@@ -1356,24 +1507,10 @@ fn filtered_session_picker_items<'a>(
     sort: SessionSort,
     named_only: bool,
 ) -> Vec<&'a SessionPickerItem> {
-    let query = query.to_lowercase();
-    let mut filtered = items
-        .iter()
-        .filter(|item| match scope {
-            SessionScope::All => true,
-            SessionScope::Current => current_dir.is_none_or(|dir| item.cwd.as_deref() == Some(dir)),
-        })
-        .filter(|item| !named_only || item.is_named())
-        .filter(|item| {
-            query.is_empty()
-                || item.name.to_lowercase().contains(&query)
-                || item.id.to_string().to_lowercase().contains(&query)
-        })
-        .collect::<Vec<_>>();
-    if sort == SessionSort::Name {
-        filtered.sort_by_cached_key(|item| item.name.to_lowercase());
-    }
-    filtered
+    filtered_session_picker_indices(items, query, scope, current_dir, sort, named_only)
+        .into_iter()
+        .map(|index| &items[index])
+        .collect()
 }
 
 fn unix_now_ms() -> u64 {
@@ -1996,12 +2133,40 @@ impl Transcript {
         *revision = revision.wrapping_add(1);
     }
 
+    /// Escapes every reserved marker so it paints as text, in one pass instead of one rewrite per
+    /// marker prefix: streaming text pays this on every delta.
     fn escape_reserved_markers(value: &str) -> String {
-        value
-            .replace(TOOL_DETAIL_MARKER_PREFIX, "\u{e000}vanora-text:")
-            .replace(TRANSCRIPT_IMAGE_MARKER_PREFIX, "\u{e000}vanora-text:")
-            .replace(MARKDOWN_MARKER_PREFIX, "\u{e000}vanora-text:")
-            .replace(TRANSCRIPT_THEME_STYLE_MARKER_PREFIX, "\u{e000}vanora-text:")
+        const ESCAPED_PREFIX: &str = "\u{e000}vanora-text:";
+        const PREFIXES: [&str; 4] = [
+            TOOL_DETAIL_MARKER_PREFIX,
+            TRANSCRIPT_IMAGE_MARKER_PREFIX,
+            MARKDOWN_MARKER_PREFIX,
+            TRANSCRIPT_THEME_STYLE_MARKER_PREFIX,
+        ];
+        if !value.contains(TRANSCRIPT_MARKER_LEAD) {
+            return value.to_owned();
+        }
+        let mut escaped = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(index) = rest.find(TRANSCRIPT_MARKER_LEAD) {
+            let (before, from_lead) = rest.split_at(index);
+            escaped.push_str(before);
+            match PREFIXES
+                .iter()
+                .find(|prefix| from_lead.starts_with(**prefix))
+            {
+                Some(prefix) => {
+                    escaped.push_str(ESCAPED_PREFIX);
+                    rest = &from_lead[prefix.len()..];
+                }
+                None => {
+                    escaped.push(TRANSCRIPT_MARKER_LEAD);
+                    rest = &from_lead[TRANSCRIPT_MARKER_LEAD.len_utf8()..];
+                }
+            }
+        }
+        escaped.push_str(rest);
+        escaped
     }
 
     fn push(&mut self, value: char) {
@@ -2063,6 +2228,7 @@ impl Transcript {
                         name: name.clone(),
                         input: input.clone(),
                         output: None,
+                        output_newlines: 0,
                         preview_details: None,
                         result_details: None,
                         finished: false,
@@ -2119,6 +2285,7 @@ impl Transcript {
         let Some(detail) = self.tool_details.get_mut(&detail_id) else {
             return false;
         };
+        detail.output_newlines = output.bytes().filter(|byte| *byte == b'\n').count();
         detail.output = Some(output);
         if detail.name == "edit" {
             if is_error {
@@ -2155,11 +2322,15 @@ impl Transcript {
         };
         if truncated {
             detail.output = Some(String::new());
+            detail.output_newlines = 0;
             detail.output_truncated = true;
         }
         let output = detail.output.get_or_insert_with(String::new);
         output.push_str(delta);
-        detail.output_truncated |= trim_tool_output_tail(output);
+        detail.output_newlines = detail
+            .output_newlines
+            .saturating_add(delta.bytes().filter(|byte| *byte == b'\n').count());
+        detail.output_truncated |= trim_tool_output_tail(output, &mut detail.output_newlines);
         self.note_detail_change(detail_id);
         true
     }
@@ -4204,7 +4375,27 @@ fn bash_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) ->
         .unwrap_or_else(|| sanitize_single_line(&detail.name))
 }
 
-fn trim_tool_output_tail(output: &mut String) -> bool {
+/// The `lines()` count of an output whose `\n` bytes are already counted.
+fn tool_output_line_count(output: &str, newlines: usize) -> usize {
+    if output.is_empty() {
+        0
+    } else if output.ends_with('\n') {
+        newlines
+    } else {
+        newlines.saturating_add(1)
+    }
+}
+
+/// How many `\n` bytes `output` holds; the one scan a fresh output needs.
+fn count_output_newlines(output: &str) -> usize {
+    output.bytes().filter(|byte| *byte == b'\n').count()
+}
+
+/// Trims the streamed tool output to the newest bytes and lines.
+///
+/// `newlines` is the number of `\n` bytes in `output`, tracked as the deltas arrive, so the check
+/// costs a comparison instead of a walk over up to `MAX_TOOL_OUTPUT_UPDATE_BYTES` on every delta.
+fn trim_tool_output_tail(output: &mut String, newlines: &mut usize) -> bool {
     let mut removed_output = false;
     if output.len() > MAX_TOOL_OUTPUT_UPDATE_BYTES {
         let mut start = output.len() - MAX_TOOL_OUTPUT_UPDATE_BYTES;
@@ -4214,23 +4405,25 @@ fn trim_tool_output_tail(output: &mut String) -> bool {
         if let Some(newline) = output[start..].find('\n') {
             start += newline + 1;
         }
+        *newlines = newlines.saturating_sub(count_output_newlines(&output[..start]));
         output.drain(..start);
         removed_output = true;
     }
 
-    let excess_lines = output
-        .lines()
-        .count()
-        .saturating_sub(MAX_TOOL_OUTPUT_UPDATE_LINES);
+    let excess_lines =
+        tool_output_line_count(output, *newlines).saturating_sub(MAX_TOOL_OUTPUT_UPDATE_LINES);
     if excess_lines > 0 {
         let mut start = 0;
+        let mut removed_newlines = 0usize;
         for _ in 0..excess_lines {
             let Some(newline) = output[start..].find('\n') else {
                 break;
             };
             start += newline + 1;
+            removed_newlines += 1;
         }
         if start > 0 {
+            *newlines = newlines.saturating_sub(removed_newlines);
             output.drain(..start);
             removed_output = true;
         }
@@ -4546,6 +4739,9 @@ struct App {
     /// The text the last transcript paint extracted from the document, reused while a frame paints
     /// the same lines.
     painted_transcript: RefCell<PaintedTranscript>,
+    /// The overlay rows the last frame built, with the state they were built from, so a frame with
+    /// nothing new to show reuses them instead of sanitizing, styling and wrapping them again.
+    overlay_rows: RefCell<OverlayRowsCache>,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<PendingRemotePrompt>,
     remote_turn_uncertain: bool,
@@ -4585,6 +4781,28 @@ struct App {
     queue_modes_initialized: bool,
     workspace_root: Option<PathBuf>,
     bash_running: bool,
+}
+
+#[cfg(test)]
+impl App {
+    /// A model picker whose rows match `query` and this app's model scope, for tests that seed
+    /// the picker directly instead of opening it.
+    fn model_picker_with(
+        &self,
+        items: Vec<PromptAutocompleteItem>,
+        query: LineEditor,
+        selected: usize,
+    ) -> ModelPicker {
+        ModelPicker::new(
+            items,
+            query,
+            selected,
+            self.model_picker_scope,
+            &self.scoped_models,
+            self.current_model_value.as_deref(),
+            self.default_model_value.as_deref(),
+        )
+    }
 }
 
 struct AccessPanel {
@@ -5344,6 +5562,7 @@ impl App {
             transcript_scrollbar_grab: 0,
             transcript_scroll_activity: None,
             painted_transcript: RefCell::new(PaintedTranscript::default()),
+            overlay_rows: RefCell::new(OverlayRowsCache::default()),
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -5445,41 +5664,9 @@ impl App {
 
     fn selected_model_picker_value(&self) -> Option<String> {
         let picker = self.model_picker.as_ref()?;
-        let filtered = filtered_model_picker_items(
-            &picker.items,
-            &picker.query,
-            self.model_picker_scope,
-            &self.scoped_models,
-            self.current_model_value.as_deref(),
-            self.default_model_value.as_deref(),
-        );
-        filtered.get(picker.selected).map(|item| item.value.clone())
-    }
-
-    fn model_picker_selected_index(
-        &self,
-        items: &[PromptAutocompleteItem],
-        value: Option<&str>,
-    ) -> usize {
-        let Some(picker) = self.model_picker.as_ref() else {
-            return 0;
-        };
-        let filtered = filtered_model_picker_items(
-            items,
-            &picker.query,
-            self.model_picker_scope,
-            &self.scoped_models,
-            self.current_model_value.as_deref(),
-            self.default_model_value.as_deref(),
-        );
-        value
-            .and_then(|value| filtered.iter().position(|item| item.value == value))
-            .or_else(|| {
-                self.current_model_value
-                    .as_deref()
-                    .and_then(|current| filtered.iter().position(|item| item.value == current))
-            })
-            .unwrap_or(0)
+        picker
+            .filtered_item(picker.selected)
+            .map(|item| item.value.clone())
     }
 
     fn apply_model_catalog_refresh(
@@ -5502,7 +5689,13 @@ impl App {
         }
         match result {
             Ok(items) => {
+                // The refresh lands while the picker may be open: keep the row the user is on by
+                // its value, and keep the index (clamped) when the catalog dropped that model.
                 let selected = self.selected_model_picker_value();
+                let old_index = self
+                    .model_picker
+                    .as_ref()
+                    .map_or(0, |picker| picker.selected);
                 let old_items = std::mem::take(&mut self.model_autocomplete_items);
                 self.model_autocomplete_items = merge_model_autocomplete_items(
                     old_items,
@@ -5511,10 +5704,18 @@ impl App {
                     self.current_model_value.as_deref(),
                 );
                 let picker_items = self.model_autocomplete_items.clone();
-                let selected = self.model_picker_selected_index(&picker_items, selected.as_deref());
                 if let Some(picker) = self.model_picker.as_mut() {
                     picker.items = picker_items;
-                    picker.selected = selected;
+                    picker.refilter(
+                        self.model_picker_scope,
+                        &self.scoped_models,
+                        self.current_model_value.as_deref(),
+                        self.default_model_value.as_deref(),
+                    );
+                    picker.selected = selected
+                        .as_deref()
+                        .and_then(|value| picker.filtered_position(value))
+                        .unwrap_or_else(|| old_index.min(picker.filtered.len().saturating_sub(1)));
                 }
                 self.status = "Model catalog refreshed".to_owned();
             }
@@ -5581,6 +5782,23 @@ impl App {
                 .any(|candidate| candidate.value == item.value)
             {
                 self.model_autocomplete_items.push(item);
+            }
+            // The new current model leads the empty-query rows and carries the `✓`, so an open
+            // picker rebuilds its filtered list without waiting for a keystroke.
+            let selected = self.selected_model_picker_value();
+            if let Some(picker) = self.model_picker.as_mut() {
+                picker.refilter(
+                    self.model_picker_scope,
+                    &self.scoped_models,
+                    self.current_model_value.as_deref(),
+                    self.default_model_value.as_deref(),
+                );
+                if let Some(position) = selected
+                    .as_deref()
+                    .and_then(|value| picker.filtered_position(value))
+                {
+                    picker.selected = position;
+                }
             }
         }
         if self.remote_access.is_none()
@@ -10808,17 +11026,10 @@ pub async fn run() -> Result<()> {
                                             {
                                                 picker.items.remove(index);
                                             }
-                                            let remaining = filtered_session_picker_items(
-                                                &picker.items,
-                                                &picker.query,
-                                                picker.scope,
-                                                picker.current_dir.as_deref(),
-                                                picker.sort,
-                                                picker.named_only,
-                                            )
-                                            .len();
-                                            picker.selected =
-                                                picker.selected.min(remaining.saturating_sub(1));
+                                            picker.refilter();
+                                            picker.selected = picker
+                                                .selected
+                                                .min(picker.filtered.len().saturating_sub(1));
                                         }
                                         tabs[active_tab].app.status =
                                             format!("Deleted session {session_id}");
@@ -12983,6 +13194,8 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
 
         match run_remote_session_connection(RemoteConnectionParams {
             tab_id,
+            session_id: &session_id,
+            client: &client,
             writer,
             reader,
             prompt_rx: &mut prompt_rx,
@@ -13396,6 +13609,8 @@ async fn request_agent_settings_refresh(
 
 struct RemoteConnectionParams<'a> {
     tab_id: usize,
+    session_id: &'a str,
+    client: &'a RemoteServerClient,
     writer: RemoteSessionWriter,
     reader: RemoteSessionReader,
     prompt_rx: &'a mut mpsc::UnboundedReceiver<TuiPrompt>,
@@ -13432,6 +13647,8 @@ struct RemoteConnectionParams<'a> {
 async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Result<()> {
     let RemoteConnectionParams {
         tab_id,
+        session_id,
+        client,
         mut writer,
         mut reader,
         prompt_rx,
@@ -13515,6 +13732,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
         writer
             .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
                 id: Some(history_id.clone()),
+                limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
             }))
             .await?;
     }
@@ -14015,6 +14233,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                         writer
                             .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
                                 id: Some(history_id.clone()),
+                                limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
                             }))
                             .await?;
                         writer
@@ -14077,22 +14296,19 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             resync_in_progress = false;
                         }
                         let history = if response.success {
-                            response
-                                .data
-                                .as_ref()
-                                .and_then(|data| data.get("messages"))
-                                .and_then(serde_json::Value::as_array)
-                                .map(|messages| {
-                                    (
-                                        remote_transcript_from_messages(messages),
-                                        last_assistant_text_from_entries(messages),
-                                    )
-                                })
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "server returned an unsupported get_messages response"
-                                    )
-                                })
+                            match response.data.as_ref() {
+                                Some(data) => remote_history_messages(client, session_id, data)
+                                    .await
+                                    .map(|messages| {
+                                        (
+                                            remote_transcript_from_messages(&messages),
+                                            last_assistant_text_from_entries(&messages),
+                                        )
+                                    }),
+                                None => Err(anyhow::anyhow!(
+                                    "server returned an unsupported get_messages response"
+                                )),
+                            }
                         } else {
                             Err(anyhow::anyhow!(
                                 "server could not load session history: {}",
@@ -14386,6 +14602,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 writer
                                     .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
                                         id: Some(id),
+                                        limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
                                     }))
                                     .await?;
                             }
@@ -15093,6 +15310,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 writer
                                     .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
                                         id: Some(history_id),
+                                        limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
                                     }))
                                     .await?;
                                 let state_id = format!("t{tab_id}-{}", *next_command_id);
@@ -15183,6 +15401,56 @@ fn last_assistant_text_from_entries(messages: &[serde_json::Value]) -> Option<St
         }
     }
     last_text
+}
+
+/// Read the active-branch transcript, fetching older pages while the server
+/// reports an `olderBefore` anchor. The recent page is authoritative for the
+/// branch tail; older pages only contribute message entries.
+async fn remote_history_messages(
+    client: &RemoteServerClient,
+    session_id: &str,
+    history: &serde_json::Value,
+) -> Result<Vec<serde_json::Value>> {
+    let messages = history
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .context("server returned an unsupported get_messages response")?;
+    let mut older = history
+        .get("olderBefore")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if older.is_none() {
+        return Ok(messages.clone());
+    }
+    let mut older_pages = Vec::new();
+    while let Some(before) = older.take() {
+        let page = client
+            .session_history_before(session_id, &before, MAX_SESSION_HISTORY_PAGE_ENTRIES)
+            .await?;
+        older_pages.push(remote_page_messages(&page.entries));
+        older = page.older_before;
+    }
+    Ok(order_remote_history(older_pages, messages))
+}
+
+fn remote_page_messages(entries: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    entries
+        .iter()
+        .filter(|entry| entry["kind"] == "message")
+        .filter_map(|entry| entry.get("data").cloned())
+        .collect()
+}
+
+fn order_remote_history(
+    older_pages: Vec<Vec<serde_json::Value>>,
+    recent: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    let mut ordered = Vec::new();
+    for mut page in older_pages.into_iter().rev() {
+        ordered.append(&mut page);
+    }
+    ordered.extend(recent.iter().cloned());
+    ordered
 }
 
 fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript {
@@ -17974,6 +18242,18 @@ fn repeats_transcript_drag(event: &Event, app: &App, rows: &TranscriptRows) -> b
 /// Extracting it walks every document row, which is what makes a repaint expensive: a drag repaints
 /// at pointer rate while the document stays the same, so the plain text of its rows and the text and
 /// padding of its selectable rows are kept until the painted lines change.
+/// The built overlay rows and the fingerprint of every input that produced them.
+#[derive(Default)]
+struct OverlayRowsCache {
+    /// The rows that stay in the scrolling document, keyed by the streamed calls and interaction.
+    document: Option<(u64, Vec<Line<'static>>)>,
+    /// The dock rows and their mouse hits, keyed by the pickers and the frame geometry.
+    dock: Option<(u64, Vec<Line<'static>>, widgets::overlays::DockPickerRows)>,
+    /// How many builds reused one of the cached row sets.
+    #[cfg(test)]
+    hits: u64,
+}
+
 #[derive(Default)]
 struct PaintedTranscript {
     /// Fingerprint of the document, selectable window and geometry the cached rows were cut from.
@@ -20367,16 +20647,25 @@ fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         }
         BracketedPasteTarget::ModelPicker => {
             let pasted = single_line_paste(text);
-            if let Some(picker) = app.model_picker.as_mut() {
+            let mut picker = app.model_picker.take();
+            if let Some(picker) = picker.as_mut() {
                 picker.query.insert(&pasted);
+                picker.refilter(
+                    app.model_picker_scope,
+                    &app.scoped_models,
+                    app.current_model_value.as_deref(),
+                    app.default_model_value.as_deref(),
+                );
                 picker.selected = 0;
             }
+            app.model_picker = picker;
             false
         }
         BracketedPasteTarget::SessionPicker => {
             let pasted = single_line_paste(text);
             if let Some(picker) = app.session_picker.as_mut() {
                 picker.query.insert(&pasted);
+                picker.refilter();
                 picker.selected = 0;
             }
             false
@@ -20707,6 +20996,7 @@ mod tests {
             name: "bash".to_owned(),
             input: json!({ "command": command }),
             output: None,
+            output_newlines: 0,
             preview_details: None,
             result_details: None,
             finished: true,
@@ -20843,6 +21133,7 @@ mod tests {
             name: name.to_owned(),
             input,
             output: None,
+            output_newlines: 0,
             preview_details: None,
             result_details: None,
             finished: true,
@@ -21468,11 +21759,8 @@ mod tests {
     #[test]
     fn alt_enter_and_alt_up_stay_out_of_pickers_and_interactions() {
         let mut picker_app = test_app();
-        picker_app.model_picker = Some(ModelPicker {
-            items: Vec::new(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        picker_app.model_picker =
+            Some(picker_app.model_picker_with(Vec::new(), LineEditor::default(), 0));
         assert!(!matches!(
             handle_key(
                 &mut picker_app,
@@ -21493,11 +21781,8 @@ mod tests {
         let mut compaction = test_app();
         compaction.state = RunState::Running;
         compaction.manual_compaction_pending = true;
-        compaction.model_picker = Some(ModelPicker {
-            items: Vec::new(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        compaction.model_picker =
+            Some(compaction.model_picker_with(Vec::new(), LineEditor::default(), 0));
         assert!(matches!(
             handle_key(
                 &mut compaction,
@@ -24105,11 +24390,7 @@ mod tests {
         ));
 
         let mut app = test_app();
-        app.model_picker = Some(ModelPicker {
-            items: Vec::new(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        app.model_picker = Some(app.model_picker_with(Vec::new(), LineEditor::default(), 0));
         assert!(matches!(
             handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
             Action::None
@@ -24150,11 +24431,7 @@ mod tests {
         assert_eq!(app.prompt, "hello\nworld");
 
         let mut app = test_app();
-        app.model_picker = Some(ModelPicker {
-            items: Vec::new(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        app.model_picker = Some(app.model_picker_with(Vec::new(), LineEditor::default(), 0));
         assert!(!route_bracketed_paste(&mut app, "gpt\r\n4"));
         assert_eq!(
             app.model_picker
@@ -24178,19 +24455,7 @@ mod tests {
         assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
 
         let mut app = test_app();
-        app.session_picker = Some(SessionPicker {
-            items: Vec::new(),
-            selected: 0,
-            rename: None,
-            query: LineEditor::default(),
-            scope: SessionScope::All,
-            pending_delete: None,
-            sort: SessionSort::Recent,
-            current_dir: None,
-            current_session: None,
-            show_path: false,
-            named_only: false,
-        });
+        app.session_picker = Some(SessionPicker::new(Vec::new(), None, None));
         assert_eq!(
             bracketed_paste_target(&app),
             BracketedPasteTarget::SessionPicker
@@ -27065,14 +27330,14 @@ mod tests {
         .unwrap();
         let mut app = test_app();
         app.keymap = keymap::KeymapCell::new(Some(path.clone()));
-        app.model_picker = Some(ModelPicker {
-            items: vec![
+        app.model_picker = Some(app.model_picker_with(
+            vec![
                 prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
                 prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
             ],
-            query: LineEditor::default(),
-            selected: 0,
-        });
+            LineEditor::default(),
+            0,
+        ));
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
         handle_key(&mut app, key(KeyCode::F(2)), 80);
@@ -27090,11 +27355,11 @@ mod tests {
             Action::SelectModel(value) if value == "openai/gpt-5"
         ));
 
-        app.model_picker = Some(ModelPicker {
-            items: vec![prompt_model_autocomplete_item("openai", "gpt-5", None)],
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        app.model_picker = Some(app.model_picker_with(
+            vec![prompt_model_autocomplete_item("openai", "gpt-5", None)],
+            LineEditor::default(),
+            0,
+        ));
         handle_key(&mut app, key(KeyCode::F(5)), 80);
         assert!(app.model_picker.is_none());
         let _ = std::fs::remove_file(path);
@@ -27168,18 +27433,60 @@ mod tests {
     }
 
     #[test]
+    fn model_info_rebuilds_the_open_picker_rows_for_the_current_model() {
+        let mut app = test_app();
+        app.model_autocomplete_items = vec![
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+            prompt_model_autocomplete_item("google", "gemini", Some("Gemini")),
+        ];
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.model_picker = Some(app.model_picker_with(
+            app.model_autocomplete_items.clone(),
+            LineEditor::default(),
+            1,
+        ));
+        let selected_value = |app: &App| {
+            let picker = app.model_picker.as_ref().expect("the picker stays open");
+            picker
+                .filtered_item(picker.selected)
+                .map(|item| item.value.clone())
+        };
+        assert_eq!(selected_value(&app).as_deref(), Some("anthropic/claude"));
+
+        // A model change lands from an async event: the open picker rebuilds its rows at once, so
+        // the new current model leads them without a keystroke.
+        app.update_model_info(&json!({
+            "provider": "google",
+            "id": "gemini",
+            "name": "Gemini"
+        }));
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(
+            picker.filtered_item(0).map(|item| item.value.as_str()),
+            Some("google/gemini"),
+            "the new current model leads the empty-query rows"
+        );
+        assert_eq!(
+            selected_value(&app).as_deref(),
+            Some("anthropic/claude"),
+            "the rebuilt rows keep the row the user is on"
+        );
+    }
+
+    #[test]
     fn model_picker_query_edits_at_the_cursor() {
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
         let mut app = test_app();
         app.current_model_value = Some("openai/gpt-5".to_owned());
-        app.model_picker = Some(ModelPicker {
-            items: vec![
+        app.model_picker = Some(app.model_picker_with(
+            vec![
                 prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
                 prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
             ],
-            query: LineEditor::at_end("gpt"),
-            selected: 1,
-        });
+            LineEditor::at_end("gpt"),
+            1,
+        ));
 
         // Left moves the cursor back and the next character inserts in the middle; Delete removes
         // the grapheme after the cursor.
@@ -27252,11 +27559,11 @@ mod tests {
             prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
             prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
         ];
-        app.model_picker = Some(ModelPicker {
-            items: app.model_autocomplete_items.clone(),
-            query: LineEditor::at_end("gpt"),
-            selected: 1,
-        });
+        app.model_picker = Some(app.model_picker_with(
+            app.model_autocomplete_items.clone(),
+            LineEditor::at_end("gpt"),
+            1,
+        ));
         let selected_before = app.selected_model_picker_value().unwrap();
         let request = app.begin_model_catalog_refresh().unwrap();
         assert_eq!(request.provider, "openai");
@@ -27290,6 +27597,58 @@ mod tests {
     }
 
     #[test]
+    fn model_picker_catalog_refresh_clamps_a_vanished_selection() {
+        let mut app = test_app();
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.model_autocomplete_items = vec![
+            prompt_model_autocomplete_item("openai", "gpt-3", Some("GPT-3")),
+            prompt_model_autocomplete_item("openai", "gpt-4", Some("GPT-4")),
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("openai", "gpt-6", Some("GPT-6")),
+        ];
+        let mut picker = app.model_picker_with(
+            app.model_autocomplete_items.clone(),
+            LineEditor::at_end("gpt"),
+            0,
+        );
+        let old_index = picker
+            .filtered_position("openai/gpt-4")
+            .expect("the selected model is in the old catalog");
+        picker.selected = old_index;
+        app.model_picker = Some(picker);
+
+        let request = app.begin_model_catalog_refresh().unwrap();
+        app.handle_worker_event(UiEvent::ModelCatalogRefreshed {
+            request_id: request.request_id,
+            provider: request.provider,
+            result: Ok(vec![prompt_model_autocomplete_item(
+                "openai",
+                "gpt-7",
+                Some("GPT-7"),
+            )]),
+        });
+
+        let picker = app.model_picker.as_ref().expect("the picker stays open");
+        assert!(
+            picker.filtered_position("openai/gpt-4").is_none(),
+            "the refreshed catalog dropped the selected model"
+        );
+        assert!(
+            !picker.filtered.is_empty(),
+            "the current model keeps the list non-empty"
+        );
+        assert_eq!(
+            picker.selected,
+            old_index.min(picker.filtered.len() - 1),
+            "a vanished selection keeps its index clamped into the new list"
+        );
+        assert!(
+            app.selected_model_picker_value().is_some(),
+            "the clamped row still names a model"
+        );
+    }
+
+    #[test]
     fn model_catalog_refresh_failure_keeps_the_old_items() {
         let mut app = test_app();
         app.current_model_value = Some("openai/gpt-5".to_owned());
@@ -27297,11 +27656,11 @@ mod tests {
             prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
             prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
         ];
-        app.model_picker = Some(ModelPicker {
-            items: app.model_autocomplete_items.clone(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        app.model_picker = Some(app.model_picker_with(
+            app.model_autocomplete_items.clone(),
+            LineEditor::default(),
+            0,
+        ));
         let old_items = app.model_autocomplete_items.clone();
         let request = app.begin_model_catalog_refresh().unwrap();
         app.apply_model_catalog_refresh(
@@ -27327,11 +27686,11 @@ mod tests {
             prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
             prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
         ];
-        app.model_picker = Some(ModelPicker {
-            items: app.model_autocomplete_items.clone(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        app.model_picker = Some(app.model_picker_with(
+            app.model_autocomplete_items.clone(),
+            LineEditor::default(),
+            0,
+        ));
 
         let first = app.begin_model_catalog_refresh().unwrap();
         assert!(app.begin_model_catalog_refresh().is_none());
@@ -27383,11 +27742,11 @@ mod tests {
             "gpt-5",
             Some("GPT-5"),
         )];
-        app.model_picker = Some(ModelPicker {
-            items: app.model_autocomplete_items.clone(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        app.model_picker = Some(app.model_picker_with(
+            app.model_autocomplete_items.clone(),
+            LineEditor::default(),
+            0,
+        ));
         let request = app.begin_model_catalog_refresh().unwrap();
         let old_items = app.model_autocomplete_items.clone();
         app.model_picker = None;
@@ -27412,11 +27771,7 @@ mod tests {
     #[test]
     fn ctrl_s_without_a_model_match_keeps_the_picker_open() {
         let mut app = test_app();
-        app.model_picker = Some(ModelPicker {
-            items: Vec::new(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        app.model_picker = Some(app.model_picker_with(Vec::new(), LineEditor::default(), 0));
         assert!(matches!(
             handle_key(
                 &mut app,
@@ -27459,19 +27814,11 @@ mod tests {
     fn session_picker_rename_dispatches_for_the_selected_session() {
         let mut app = test_app();
         let id = SessionId::new();
-        app.session_picker = Some(SessionPicker {
-            items: vec![session_item(id, "old", None)],
-            selected: 0,
-            rename: None,
-            query: LineEditor::default(),
-            scope: SessionScope::All,
-            pending_delete: None,
-            sort: SessionSort::Recent,
-            current_dir: None,
-            current_session: None,
-            show_path: false,
-            named_only: false,
-        });
+        app.session_picker = Some(SessionPicker::new(
+            vec![session_item(id, "old", None)],
+            None,
+            None,
+        ));
         assert!(matches!(
             handle_key(
                 &mut app,
@@ -27506,19 +27853,7 @@ mod tests {
         items: Vec<SessionPickerItem>,
         current_dir: Option<PathBuf>,
     ) -> SessionPicker {
-        SessionPicker {
-            items,
-            selected: 0,
-            rename: None,
-            query: LineEditor::default(),
-            scope: SessionScope::All,
-            pending_delete: None,
-            sort: SessionSort::Recent,
-            current_dir,
-            current_session: None,
-            show_path: false,
-            named_only: false,
-        }
+        SessionPicker::new(items, current_dir, None)
     }
 
     fn session_item(id: SessionId, name: &str, cwd: Option<&str>) -> SessionPickerItem {
@@ -27737,6 +28072,7 @@ mod tests {
         ));
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
         app.session_picker.as_mut().unwrap().query = LineEditor::at_end("beta");
+        app.session_picker.as_mut().unwrap().refilter();
 
         // Left and a character insert in the middle; Delete removes the grapheme after the cursor.
         for _ in 0..2 {
@@ -27753,6 +28089,7 @@ mod tests {
         let mut picker = session_picker_with(Vec::new(), None);
         picker.selected = 1;
         picker.query = LineEditor::at_end("one two");
+        picker.refilter();
         app.session_picker = Some(picker);
         handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
         assert_eq!(app.session_picker.as_ref().unwrap().query.cursor, 0);
@@ -27772,6 +28109,7 @@ mod tests {
 
         // A paste lands at the cursor, and the picker's own keys keep working.
         app.session_picker.as_mut().unwrap().query = LineEditor::at_end("ac");
+        app.session_picker.as_mut().unwrap().refilter();
         handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
         assert!(!route_bracketed_paste(&mut app, "b\nc"));
         assert_eq!(app.session_picker.as_ref().unwrap().query, "ab cc");
@@ -28063,6 +28401,7 @@ mod tests {
 
         // The loop above left the named filter on; the delete checks use unnamed fixtures.
         app.session_picker.as_mut().unwrap().named_only = false;
+        app.session_picker.as_mut().unwrap().refilter();
 
         // Ctrl+Backspace is the non-invasive delete: a query with text keeps it as a backspace.
         handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::NONE), 80);
@@ -31001,34 +31340,27 @@ mod tests {
     }
 
     fn model_picker_state(count: usize) -> ModelPicker {
+        let items = (0..count)
+            .map(|index| PromptAutocompleteItem {
+                value: format!("test-provider/model-{index}"),
+                label: format!("model {index}"),
+                description: format!("Model {index}"),
+                is_directory: false,
+            })
+            .collect::<Vec<_>>();
+        // An empty query orders every model by the provider and the lowercased value.
+        let mut filtered = (0..items.len()).collect::<Vec<_>>();
+        filtered.sort_by_key(|index| items[*index].value.to_lowercase());
         ModelPicker {
-            items: (0..count)
-                .map(|index| PromptAutocompleteItem {
-                    value: format!("test-provider/model-{index}"),
-                    label: format!("model {index}"),
-                    description: format!("Model {index}"),
-                    is_directory: false,
-                })
-                .collect(),
+            items,
             query: LineEditor::default(),
+            filtered,
             selected: 0,
         }
     }
 
     fn session_picker_state() -> SessionPicker {
-        SessionPicker {
-            items: Vec::new(),
-            selected: 0,
-            rename: None,
-            query: LineEditor::default(),
-            scope: SessionScope::All,
-            pending_delete: None,
-            sort: SessionSort::Recent,
-            current_dir: None,
-            current_session: None,
-            show_path: false,
-            named_only: false,
-        }
+        SessionPicker::new(Vec::new(), None, None)
     }
 
     fn settings_picker_state() -> SettingsPicker {
@@ -32473,6 +32805,116 @@ mod tests {
         assert!(!transcript.text.contains("vanora-image"));
     }
 
+    /// The four sequential rewrites [`Transcript::escape_reserved_markers`] replaced, kept as the
+    /// oracle the one-pass scan must match byte for byte.
+    fn escape_reserved_markers_reference(value: &str) -> String {
+        value
+            .replace(TOOL_DETAIL_MARKER_PREFIX, "\u{e000}vanora-text:")
+            .replace(TRANSCRIPT_IMAGE_MARKER_PREFIX, "\u{e000}vanora-text:")
+            .replace(MARKDOWN_MARKER_PREFIX, "\u{e000}vanora-text:")
+            .replace(TRANSCRIPT_THEME_STYLE_MARKER_PREFIX, "\u{e000}vanora-text:")
+    }
+
+    #[test]
+    fn escape_reserved_markers_matches_the_four_rewrites() {
+        let lead = TRANSCRIPT_MARKER_LEAD;
+        let cases = [
+            String::new(),
+            "plain text".to_owned(),
+            format!("{lead}vanora-text:already escaped"),
+            format!("{TOOL_DETAIL_MARKER_PREFIX}1{TOOL_DETAIL_MARKER_SUFFIX}"),
+            format!("a{TRANSCRIPT_IMAGE_MARKER_PREFIX}0 b"),
+            format!("{MARKDOWN_MARKER_PREFIX}0{MARKDOWN_START_MARKER}{MARKDOWN_END_MARKER}"),
+            format!("{TRANSCRIPT_THEME_STYLE_MARKER_PREFIX}accent\u{e001}x"),
+            format!(
+                "{TOOL_DETAIL_MARKER_PREFIX}1{TRANSCRIPT_IMAGE_MARKER_PREFIX}2{MARKDOWN_MARKER_PREFIX}3{TRANSCRIPT_THEME_STYLE_MARKER_PREFIX}4"
+            ),
+            format!("{lead}vanora-unknown:{lead}vanora-text:{lead}"),
+            format!("mid {MARKDOWN_MARKER_PREFIX}0 and {TRANSCRIPT_IMAGE_MARKER_PREFIX}1 end"),
+        ];
+        for case in cases {
+            assert_eq!(
+                Transcript::escape_reserved_markers(&case),
+                escape_reserved_markers_reference(&case),
+                "the one-pass escape matches the four rewrites for {case:?}"
+            );
+        }
+    }
+
+    /// The trim rewritten to recount the whole output every time, kept as the oracle the
+    /// incrementally counted trim must match.
+    fn trim_tool_output_tail_reference(output: &mut String) -> bool {
+        let mut removed_output = false;
+        if output.len() > MAX_TOOL_OUTPUT_UPDATE_BYTES {
+            let mut start = output.len() - MAX_TOOL_OUTPUT_UPDATE_BYTES;
+            while !output.is_char_boundary(start) {
+                start += 1;
+            }
+            if let Some(newline) = output[start..].find('\n') {
+                start += newline + 1;
+            }
+            output.drain(..start);
+            removed_output = true;
+        }
+        let excess_lines = output
+            .lines()
+            .count()
+            .saturating_sub(MAX_TOOL_OUTPUT_UPDATE_LINES);
+        if excess_lines > 0 {
+            let mut start = 0;
+            for _ in 0..excess_lines {
+                let Some(newline) = output[start..].find('\n') else {
+                    break;
+                };
+                start += newline + 1;
+            }
+            if start > 0 {
+                output.drain(..start);
+                removed_output = true;
+            }
+        }
+        removed_output
+    }
+
+    #[test]
+    fn trim_tool_output_tail_matches_the_recount_and_tracks_newlines() {
+        let mut counted = String::new();
+        let mut counted_newlines = 0usize;
+        let mut reference = String::new();
+        let long_line = "x".repeat(4_000);
+        let long_block = (0..40)
+            .map(|line| format!("line {line} {long_line}\n"))
+            .collect::<String>();
+        let deltas = [
+            "",
+            "one\n",
+            "two without a newline",
+            "\nthree\n\n",
+            &long_block,
+            "tail\n",
+            &long_block,
+            "no newline at the end",
+        ];
+        for delta in deltas {
+            counted.push_str(delta);
+            counted_newlines += count_output_newlines(delta);
+            reference.push_str(delta);
+            let trimmed = trim_tool_output_tail(&mut counted, &mut counted_newlines);
+            let expected = trim_tool_output_tail_reference(&mut reference);
+            assert_eq!(trimmed, expected, "the same trim decision");
+            assert_eq!(counted, reference, "the same trimmed bytes");
+            assert_eq!(
+                counted_newlines,
+                count_output_newlines(&counted),
+                "the tracked newline count stays exact"
+            );
+            assert!(
+                counted.lines().count() <= MAX_TOOL_OUTPUT_UPDATE_LINES,
+                "the line cap holds"
+            );
+        }
+    }
+
     #[test]
     fn half_block_text_is_not_mistaken_for_a_thumbnail() {
         init_test_theme();
@@ -32491,5 +32933,27 @@ mod tests {
 
         assert!(images.is_empty(), "the cells carry no pixel colours");
         assert_eq!(row_symbols(&buffer, 0), " ▀▀▀▀               ");
+    }
+
+    #[test]
+    fn remote_history_pages_are_reassembled_oldest_first_and_only_messages() {
+        let older = remote_page_messages(&[
+            json!({"kind": "message", "data": {"type": "user", "payload": "one"}}),
+            json!({"kind": "todo_state", "data": {"items": []}}),
+            json!({"kind": "message", "data": {"type": "assistant", "payload": "two"}}),
+        ]);
+        assert_eq!(older.len(), 2);
+        assert_eq!(older[0]["payload"], "one");
+        assert_eq!(older[1]["payload"], "two");
+
+        let recent = [json!({"type": "user", "payload": "three"})];
+        let ordered = order_remote_history(vec![older], &recent);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|message| message["payload"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
     }
 }

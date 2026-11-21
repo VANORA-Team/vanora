@@ -40,13 +40,34 @@ pub(super) fn tool_exposure_for(config: &McpServerConfig, tool_name: &str) -> Mc
 }
 
 /// Pi treats `*` in a `toolExposure` key as matching any characters.
-fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
-    let source = pattern
-        .split('*')
-        .map(regex::escape)
-        .collect::<Vec<_>>()
-        .join(".*");
-    regex::Regex::new(&format!("^{source}$")).is_ok_and(|regex| regex.is_match(tool_name))
+///
+/// `*` matches zero or more characters other than `\n` (the default `.`
+/// behavior of the regex this replaces); every other character is literal.
+/// Byte-level matching is equivalent to character matching because both inputs
+/// are valid UTF-8, so a literal can only line up on character boundaries.
+pub(super) fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
+    let name = tool_name.as_bytes();
+    let mut reachable = vec![false; name.len() + 1];
+    reachable[0] = true;
+    for &token in pattern.as_bytes() {
+        let mut next = vec![false; name.len() + 1];
+        if token == b'*' {
+            let mut active = false;
+            for index in 0..=name.len() {
+                active |= reachable[index];
+                next[index] = active;
+                if name.get(index) == Some(&b'\n') {
+                    active = false;
+                }
+            }
+        } else {
+            for index in 1..=name.len() {
+                next[index] = reachable[index - 1] && name[index - 1] == token;
+            }
+        }
+        reachable = next;
+    }
+    reachable[name.len()]
 }
 
 /// `mcp__<server>__<tool>` sanitized to `[A-Za-z0-9_]`. Names that do not fit in

@@ -8,7 +8,7 @@ use std::{
 
 use super::{
     PluginError, PluginErrorCode, PluginManager, PluginManifest, PluginResult,
-    trust::compute_plugin_hash,
+    trust::{compute_plugin_hash, compute_plugin_hash_uncached},
 };
 use crate::settings::VanoraSettings;
 
@@ -105,7 +105,9 @@ fn is_trusted(plugin: &DiscoveredPlugin, config: &DiscoveryConfig<'_>) -> Plugin
     if config.trust_project {
         return Ok(true);
     }
-    let hash = compute_plugin_hash(&plugin.root)?;
+    // The display cache only proves the tree looked unchanged by size and
+    // mtime; loading a plugin must hash the bytes it is about to execute.
+    let hash = compute_plugin_hash_uncached(&plugin.root)?;
     Ok(config
         .settings
         .trusted_plugins
@@ -355,5 +357,43 @@ mod tests {
 
         config.trust_project = true;
         assert!(is_trusted(&discovered[0], &config).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_decision_ignores_a_stale_display_hash() {
+        let workspace = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        let project = write_plugin(&workspace.path().join(".vanora/plugins"), "project");
+        let index = project.join("index.js");
+
+        // Populate the display cache with the approved bytes.
+        let approved = compute_plugin_hash(&project).unwrap();
+        let trusted = VanoraSettings {
+            trusted_plugins: [(String::from("project"), approved.clone())].into(),
+            ..VanoraSettings::default()
+        };
+        let config = DiscoveryConfig {
+            workspace: workspace.path(),
+            user_config_dir: user.path(),
+            settings: &trusted,
+            cli_plugins: &[],
+            trust_project: false,
+        };
+        let discovered = discover(&config);
+        assert!(is_trusted(&discovered[0], &config).unwrap());
+
+        // Same length and the original mtime: the display cache still returns
+        // the approved digest, but the trust decision must hash the new bytes.
+        let original = fs::metadata(&index).unwrap().modified().unwrap();
+        let mut changed = fs::read(&index).unwrap();
+        changed[0] = b'M';
+        fs::write(&index, &changed).unwrap();
+        let handle = fs::File::options().write(true).open(&index).unwrap();
+        handle.set_modified(original).unwrap();
+
+        assert_eq!(compute_plugin_hash(&project).unwrap(), approved);
+        let discovered = discover(&config);
+        assert!(!is_trusted(&discovered[0], &config).unwrap());
     }
 }

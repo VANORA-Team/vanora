@@ -80,6 +80,10 @@ struct Inner {
     connection: Mutex<Connection>,
     _owner_lock: File,
     changes: watch::Sender<u64>,
+    // Test-only count of committed transactions. It pins that one task phase
+    // commits its checkpoint and every staged entry in a single commit.
+    #[cfg(test)]
+    commits: std::sync::atomic::AtomicU64,
 }
 
 /// SQLite-backed Durable state. A store takes an exclusive process lock for
@@ -171,6 +175,8 @@ impl DurableStore {
             connection: Mutex::new(connection),
             _owner_lock: owner_lock,
             changes,
+            #[cfg(test)]
+            commits: std::sync::atomic::AtomicU64::new(0),
         })))
     }
 
@@ -822,6 +828,17 @@ impl DurableStore {
         })
     }
 
+    /// Persist a task's next checkpoint, its staged transcript entries, child
+    /// tasks, and submission settlements in one SQLite transaction.
+    ///
+    /// The database uses `PRAGMA synchronous=FULL`, so the commit is fsynced
+    /// before this returns and one phase costs one durable commit. A crash
+    /// before the commit loses the checkpoint and every entry staged in that
+    /// phase together; a crash after it recovers all of them together. That
+    /// trade-off is why entries are staged through `TaskRuntime::append_entry`
+    /// and committed here instead of being appended individually: a partially
+    /// applied phase could pair a checkpoint with only some of the transcript
+    /// entries that produced it.
     pub(crate) fn commit_task_phase(
         &self,
         id: DurableTaskId,
@@ -1149,6 +1166,11 @@ impl DurableStore {
             .map_err(|_| anyhow::anyhow!("Durable SQLite connection lock was poisoned"))
     }
 
+    #[cfg(test)]
+    fn committed_transactions(&self) -> u64 {
+        self.0.commits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn transaction<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1156,6 +1178,10 @@ impl DurableStore {
         let result = operation(&transaction)?;
         let next_seq = read_next_seq(&transaction)?;
         transaction.commit()?;
+        #[cfg(test)]
+        self.0
+            .commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if next_seq != previous_seq {
             self.0
                 .changes
@@ -1921,4 +1947,90 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_durable_task_phase_commits_every_staged_entry_in_one_transaction() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store =
+            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
+        let conversation = store
+            .create_conversation(None, None)
+            .expect("create conversation");
+        let pending = store
+            .create_task(TaskCreate {
+                conversation_id: conversation.id,
+                request_id: None,
+                kind: "test.phase".to_owned(),
+                version: 1,
+                input: serde_json::json!({}),
+                initial_checkpoint: serde_json::json!({"step": 0}),
+                owner: None,
+                background: false,
+                abandon_on_restart: false,
+            })
+            .expect("create task");
+        let running = store
+            .claim_task(
+                &pending,
+                1,
+                serde_json::json!({}),
+                serde_json::json!({"step": 0}),
+            )
+            .expect("claim task")
+            .expect("pending task was claimed");
+        let first_id = store.reserve_entry_id().expect("reserve first entry");
+        let second_id = store.reserve_entry_id().expect("reserve second entry");
+        let entries = vec![
+            EntryRecord {
+                id: first_id,
+                conversation_id: conversation.id,
+                kind: "message".to_owned(),
+                model: None,
+                data: Some(serde_json::json!({"type": "user", "payload": "one"})),
+                head: None,
+                edits: Vec::new(),
+                by_task_id: Some(running.id),
+            },
+            EntryRecord {
+                id: second_id,
+                conversation_id: conversation.id,
+                kind: "message".to_owned(),
+                model: None,
+                data: Some(serde_json::json!({"type": "assistant", "payload": "two"})),
+                head: Some(first_id),
+                edits: Vec::new(),
+                by_task_id: Some(running.id),
+            },
+        ];
+        let next = TaskState::Running {
+            checkpoint: serde_json::json!({"step": 1}),
+            wake: None,
+        };
+
+        let before = store.committed_transactions();
+        let committed = store
+            .commit_task_phase(running.id, next.clone(), entries, Vec::new(), Vec::new())
+            .expect("commit the task phase");
+
+        assert_eq!(
+            store.committed_transactions() - before,
+            1,
+            "one task phase must commit its entries and checkpoint in one transaction"
+        );
+        assert_eq!(committed.state, next);
+        assert_eq!(
+            store
+                .entries(conversation.id)
+                .expect("read entries")
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![first_id, second_id]
+        );
+    }
 }

@@ -329,10 +329,15 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
-    /// Read messages on the selected session branch.
+    /// Read messages on the selected session branch. Without `limit` the
+    /// full branch is returned; `limit` requests one recent history page.
     GetMessages {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// Maximum entries in the returned recent page. Omitted for the full
+        /// branch so older clients keep their existing behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     /// Read user messages from persisted entries for branch selection.
     GetForkMessages {
@@ -401,7 +406,7 @@ impl RpcCommand {
             | Self::Clone { id }
             | Self::SwitchSession { id, .. }
             | Self::GetState { id }
-            | Self::GetMessages { id }
+            | Self::GetMessages { id, .. }
             | Self::GetForkMessages { id }
             | Self::GetEntries { id, .. }
             | Self::GetTree { id }
@@ -687,6 +692,15 @@ fn is_false(value: &bool) -> bool {
 pub struct GetMessagesResult {
     #[serde(default)]
     pub messages: Vec<Value>,
+    /// Set when older messages remain on the active branch. The value is an
+    /// entry ID to pass as the exclusive `before` anchor to the session
+    /// history endpoint.
+    #[serde(
+        rename = "olderBefore",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub older_before: Option<String>,
 }
 
 /// One user message that can be selected as a fork point.

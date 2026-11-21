@@ -2180,12 +2180,13 @@ fn session_read_response(
                 }),
             )
         }
-        RpcCommand::GetMessages { id } => (
+        RpcCommand::GetMessages { id, .. } => (
             id.clone(),
             "get_messages",
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(GetMessagesResult {
                     messages: pi_agent_messages(snapshot.messages)?,
+                    older_before: None,
                 })?)
             }),
         ),

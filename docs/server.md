@@ -1155,14 +1155,20 @@ time and every inbound RPC; revocation closes the connection.
 
 Clients can rebuild persisted state with `get_tree`, or fetch persisted
 entries after a known entry ID with `get_entries` (`since` is exclusive).
-`get_messages` reads the active conversation branch, `get_fork_messages`
-returns non-empty user entries with entry IDs, `get_entries` returns entries
-in append order, and `get_tree` returns the parent-linked entry tree and active
-leaf. If the tree exceeds the JSON nesting limit, `get_tree` returns a failed
-RPC response and the connection stays open. Use `get_entries` with `since`
-for incremental reads, or the HTTP snapshot for full flat history at an event
-cursor. These queries expose persisted state. The in-memory journal covers
-transient stream and lifecycle events only while retained.
+`get_messages` reads the active conversation branch. It accepts an optional
+`limit` from 1 through 200; when present it returns only that recent history
+page (also bounded to about 1 MiB of encoded entries) and sets `olderBefore` to
+the page's first entry ID when older messages remain. Fetch those older entries
+with `GET /v2/sessions/{session_id}/history?before={olderBefore}`. Without
+`limit` the full branch is returned, so an older v4 client keeps its existing
+behavior. `get_fork_messages` returns non-empty user entries with entry IDs,
+`get_entries` returns entries in append order, and `get_tree` returns the
+parent-linked entry tree and active leaf. If the tree exceeds the JSON nesting
+limit, `get_tree` returns a failed RPC response and the connection stays open.
+Use `get_entries` with `since` for incremental reads, or the HTTP snapshot for
+full flat history at an event cursor. These queries expose persisted state. The
+in-memory journal covers transient stream and lifecycle events only while
+retained.
 
 Context compaction is persisted as a Pi-shaped `compaction` entry with
 `summary`, `firstKeptEntryId`, `tokensBefore`, optional `details` and `usage`,

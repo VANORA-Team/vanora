@@ -1334,6 +1334,8 @@ fn parse_override(value: &Value) -> Result<Vec<KeyChord>, String> {
 struct KeymapState {
     path: Option<PathBuf>,
     keymap: Arc<Keymap>,
+    /// Bumped by every reload, so a cached frame can tell that the displayed keys changed.
+    revision: u64,
 }
 
 /// Shared, lazily reloadable keymap used by every tab in this TUI process.
@@ -1352,7 +1354,11 @@ impl KeymapCell {
     pub(crate) fn new(path: Option<PathBuf>) -> Self {
         let keymap = Arc::new(Keymap::load(path.as_deref()));
         Self {
-            state: Arc::new(Mutex::new(KeymapState { path, keymap })),
+            state: Arc::new(Mutex::new(KeymapState {
+                path,
+                keymap,
+                revision: 0,
+            })),
         }
     }
 
@@ -1370,7 +1376,13 @@ impl KeymapCell {
         let mut state = self.lock();
         let keymap = Arc::new(Keymap::load(state.path.as_deref()));
         state.keymap = Arc::clone(&keymap);
+        state.revision = state.revision.wrapping_add(1);
         keymap
+    }
+
+    /// A counter that changes whenever the keymap is reloaded.
+    pub(crate) fn revision(&self) -> u64 {
+        self.lock().revision
     }
 }
 

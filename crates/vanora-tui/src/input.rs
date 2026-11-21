@@ -2139,20 +2139,7 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .map(|picker| picker.items.len()),
         PickerMouseTarget::Theme => app.theme_picker.as_ref().map(|picker| picker.items.len()),
         PickerMouseTarget::Permissions => app.permission_preset_picker.as_ref().map(|_| 4),
-        PickerMouseTarget::Session => {
-            let picker = app.session_picker.as_ref()?;
-            Some(
-                filtered_session_picker_items(
-                    &picker.items,
-                    &picker.query,
-                    picker.scope,
-                    picker.current_dir.as_deref(),
-                    picker.sort,
-                    picker.named_only,
-                )
-                .len(),
-            )
-        }
+        PickerMouseTarget::Session => Some(app.session_picker.as_ref()?.filtered.len()),
         PickerMouseTarget::Tree | PickerMouseTarget::Fork => {
             app.branch_picker.as_ref().map(|picker| picker.items.len())
         }
@@ -2164,20 +2151,7 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .trust_picker
             .as_ref()
             .map(|_| TRUST_PICKER_OPTIONS.len()),
-        PickerMouseTarget::Model => {
-            let picker = app.model_picker.as_ref()?;
-            Some(
-                filtered_model_picker_items(
-                    &picker.items,
-                    &picker.query,
-                    app.model_picker_scope,
-                    &app.scoped_models,
-                    app.current_model_value.as_deref(),
-                    app.default_model_value.as_deref(),
-                )
-                .len(),
-            )
-        }
+        PickerMouseTarget::Model => Some(app.model_picker.as_ref()?.filtered.len()),
         PickerMouseTarget::ScopedModels => app
             .scoped_models_editor
             .as_ref()
@@ -2695,38 +2669,39 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         if key.code == KeyCode::Tab {
             if !app.scoped_models.is_empty() {
                 app.model_picker_scope = app.model_picker_scope.toggle();
-                let current = app.current_model_value.as_deref();
-                picker.selected = {
-                    let filtered = filtered_model_picker_items(
-                        &picker.items,
-                        &picker.query,
-                        app.model_picker_scope,
-                        &app.scoped_models,
-                        current,
-                        app.default_model_value.as_deref(),
-                    );
-                    filtered
-                        .iter()
-                        .position(|item| Some(item.value.as_str()) == current)
-                        .unwrap_or(0)
-                };
+                picker.refilter(
+                    app.model_picker_scope,
+                    &app.scoped_models,
+                    app.current_model_value.as_deref(),
+                    app.default_model_value.as_deref(),
+                );
+                picker.selected = app
+                    .current_model_value
+                    .as_deref()
+                    .and_then(|current| picker.filtered_position(current))
+                    .unwrap_or(0);
             }
             app.model_picker = Some(picker);
             return Action::None;
         }
-        let filtered = filtered_model_picker_items(
-            &picker.items,
-            &picker.query,
-            app.model_picker_scope,
-            &app.scoped_models,
-            app.current_model_value.as_deref(),
-            app.default_model_value.as_deref(),
-        );
         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            let value = filtered.get(picker.selected).map(|item| item.value.clone());
-            drop(filtered);
+            let value = picker
+                .filtered_item(picker.selected)
+                .map(|item| item.value.clone());
             match value {
-                Some(value) => save_default_model_value(app, &theme::settings_path(), &value),
+                Some(value) => {
+                    save_default_model_value(app, &theme::settings_path(), &value);
+                    // The saved default reorders the rows and answers a `default` query.
+                    picker.refilter(
+                        app.model_picker_scope,
+                        &app.scoped_models,
+                        app.current_model_value.as_deref(),
+                        app.default_model_value.as_deref(),
+                    );
+                    picker.selected = picker.filtered_position(&value).unwrap_or_else(|| {
+                        picker.selected.min(picker.filtered.len().saturating_sub(1))
+                    });
+                }
                 None => app.status = "No matching models".to_owned(),
             }
             app.model_picker = Some(picker);
@@ -2736,24 +2711,25 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         match key.code {
             KeyCode::Up => {
                 picker.selected = if picker.selected == 0 {
-                    filtered.len().saturating_sub(1)
+                    picker.filtered.len().saturating_sub(1)
                 } else {
                     picker.selected - 1
                 };
             }
             KeyCode::Down => {
-                picker.selected = if filtered.is_empty() {
+                picker.selected = if picker.filtered.is_empty() {
                     0
                 } else {
-                    (picker.selected + 1) % filtered.len()
+                    (picker.selected + 1) % picker.filtered.len()
                 };
             }
             KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
             KeyCode::PageDown => {
-                picker.selected = (picker.selected + 10).min(filtered.len().saturating_sub(1));
+                picker.selected =
+                    (picker.selected + 10).min(picker.filtered.len().saturating_sub(1));
             }
             KeyCode::Enter => {
-                if let Some(item) = filtered.get(picker.selected) {
+                if let Some(item) = picker.filtered_item(picker.selected) {
                     app.cancel_model_catalog_refresh();
                     return Action::SelectModel(item.value.clone());
                 }
@@ -2768,9 +2744,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         // Only a query edit resets the selection; moving the query cursor keeps it.
         if changed {
+            picker.refilter(
+                app.model_picker_scope,
+                &app.scoped_models,
+                app.current_model_value.as_deref(),
+                app.default_model_value.as_deref(),
+            );
             picker.selected = 0;
         }
-        drop(filtered);
         app.model_picker = Some(picker);
         return Action::None;
     }
@@ -3068,16 +3049,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
-        let filtered = filtered_session_picker_items(
-            &picker.items,
-            &picker.query,
-            picker.scope,
-            picker.current_dir.as_deref(),
-            picker.sort,
-            picker.named_only,
-        );
         if keymap.matches(&key, keymap::SESSION_RENAME) {
-            if let Some(item) = filtered.get(picker.selected).copied() {
+            if let Some(item) = picker.filtered_item(picker.selected) {
                 let current_name = if item.name == "(unnamed)" {
                     String::new()
                 } else {
@@ -3092,15 +3065,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             } else {
                 app.status = "No session selected to rename".to_owned();
             }
-            drop(filtered);
             app.session_picker = Some(picker);
             return Action::None;
         }
         if keymap.matches(&key, keymap::SESSION_TOGGLE_SORT) {
             picker.sort = picker.sort.toggle();
+            picker.refilter();
             picker.selected = 0;
             app.status = format!("Sorting sessions by {}", picker.sort.label());
-            drop(filtered);
             app.session_picker = Some(picker);
             return Action::None;
         }
@@ -3111,12 +3083,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             } else {
                 "Showing session ages".to_owned()
             };
-            drop(filtered);
             app.session_picker = Some(picker);
             return Action::None;
         }
         if keymap.matches(&key, keymap::SESSION_TOGGLE_NAMED_FILTER) {
             picker.named_only = !picker.named_only;
+            picker.refilter();
             picker.selected = 0;
             let named = picker.items.iter().filter(|item| item.is_named()).count();
             app.status = if !picker.named_only {
@@ -3129,7 +3101,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     if named == 1 { "" } else { "s" }
                 )
             };
-            drop(filtered);
             app.session_picker = Some(picker);
             return Action::None;
         }
@@ -3138,13 +3109,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         if keymap.matches(&key, keymap::SESSION_DELETE)
             || (keymap.matches(&key, keymap::SESSION_DELETE_NONINVASIVE) && picker.query.is_empty())
         {
-            if let Some(item) = filtered.get(picker.selected).copied() {
+            if let Some(item) = picker.filtered_item(picker.selected) {
                 picker.pending_delete = Some(item.id);
                 app.status = "Delete session? Enter confirm · Esc cancel".to_owned();
             } else {
                 app.status = "No session selected to delete".to_owned();
             }
-            drop(filtered);
             app.session_picker = Some(picker);
             return Action::None;
         }
@@ -3152,18 +3122,21 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         match key.code {
             KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
             KeyCode::Down => {
-                picker.selected = (picker.selected + 1).min(filtered.len().saturating_sub(1));
+                picker.selected =
+                    (picker.selected + 1).min(picker.filtered.len().saturating_sub(1));
             }
             KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
             KeyCode::PageDown => {
-                picker.selected = (picker.selected + 10).min(filtered.len().saturating_sub(1));
+                picker.selected =
+                    (picker.selected + 10).min(picker.filtered.len().saturating_sub(1));
             }
             KeyCode::Tab => {
                 picker.scope = picker.scope.toggle();
+                picker.refilter();
                 picker.selected = 0;
             }
             KeyCode::Enter => {
-                if let Some(item) = filtered.get(picker.selected).copied() {
+                if let Some(item) = picker.filtered_item(picker.selected) {
                     app.status = format!("Resuming session {}…", item.id);
                     return Action::ResumeTab(item.id);
                 }
@@ -3179,9 +3152,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         // Only a query edit resets the selection; moving the query cursor keeps it.
         if changed {
+            picker.refilter();
             picker.selected = 0;
         }
-        drop(filtered);
         app.session_picker = Some(picker);
         return Action::None;
     }

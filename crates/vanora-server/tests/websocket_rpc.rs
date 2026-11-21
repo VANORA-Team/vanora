@@ -274,6 +274,7 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
             id: Some("history".to_owned()),
+            limit: None,
         }))
         .await
         .expect("request transcript");

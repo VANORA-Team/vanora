@@ -237,6 +237,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
             "owner-messages",
             RpcCommand::GetMessages {
                 id: Some("owner-messages".to_owned()),
+                limit: None,
             },
         )
         .await;
@@ -245,6 +246,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
             "full-messages",
             RpcCommand::GetMessages {
                 id: Some("full-messages".to_owned()),
+                limit: None,
             },
         )
         .await;
@@ -253,6 +255,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
             "view-messages",
             RpcCommand::GetMessages {
                 id: Some("view-messages".to_owned()),
+                limit: None,
             },
         )
         .await;

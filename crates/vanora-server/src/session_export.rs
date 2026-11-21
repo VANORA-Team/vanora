@@ -1,4 +1,5 @@
 use std::io::{self, BufWriter, Write};
+use std::sync::Arc;
 
 use axum::{
     body::{Body, Bytes},
@@ -51,7 +52,7 @@ pub(super) async fn download_html(
     Ok(response)
 }
 
-fn html_body(snapshot: SessionSnapshot) -> Body {
+fn html_body(snapshot: Arc<SessionSnapshot>) -> Body {
     let (sender, receiver) = mpsc::channel(BUFFERED_CHUNKS);
     let render = tokio::task::spawn_blocking(move || {
         let mut output = BufWriter::with_capacity(CHUNK_BYTES, HtmlChunks(sender));

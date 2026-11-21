@@ -439,7 +439,18 @@ fn project_snapshot(
             tree: Vec::new(),
             leaf_id: response.entries.leaf_id.clone(),
         };
-        (GetMessagesResult { messages }, tree, Some(response.entries))
+        let older_before = response
+            .recent_history
+            .as_ref()
+            .and_then(|history| history.older_before.clone());
+        (
+            GetMessagesResult {
+                messages,
+                older_before,
+            },
+            tree,
+            Some(response.entries),
+        )
     } else {
         project_full_history(response.entries, response.state.message_count)?
     };
@@ -545,7 +556,10 @@ fn project_full_history(
     };
 
     Ok((
-        GetMessagesResult { messages },
+        GetMessagesResult {
+            messages,
+            older_before: None,
+        },
         GetTreeResult { tree, leaf_id },
         flat_entries,
     ))
@@ -1119,6 +1133,7 @@ async fn start_legacy_snapshot(
         RpcCommand::GetState { id: Some(state_id) },
         RpcCommand::GetMessages {
             id: Some(messages_id),
+            limit: None,
         },
         RpcCommand::GetTree { id: Some(tree_id) },
     ] {

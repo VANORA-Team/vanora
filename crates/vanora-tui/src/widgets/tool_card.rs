@@ -2302,6 +2302,7 @@ mod tests {
             name: name.to_owned(),
             input,
             output: None,
+            output_newlines: 0,
             preview_details: None,
             result_details: None,
             finished: true,

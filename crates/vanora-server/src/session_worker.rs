@@ -20,11 +20,11 @@ use vanora_protocol::{
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
     InteractionKind as ProtocolInteractionKind, InteractionReplyStatus, InteractionRequestMessage,
     InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
-    InteractionResponse as ProtocolInteractionResponse, MAX_RPC_TREE_JSON_DEPTH, PROTOCOL_VERSION,
-    RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcSessionState, RpcThinkingLevel, SessionBashSummary, SessionRecentHistory, SessionRunOutcome,
-    SessionRunSummary, SessionSettingChange, SessionSnapshotResponse, SessionStatsTokens,
-    StreamingBehavior,
+    InteractionResponse as ProtocolInteractionResponse, MAX_RPC_TREE_JSON_DEPTH,
+    MAX_SESSION_HISTORY_PAGE_ENTRIES, PROTOCOL_VERSION, RpcCommand, RpcCycleDirection,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
+    SessionBashSummary, SessionRecentHistory, SessionRunOutcome, SessionRunSummary,
+    SessionSettingChange, SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior,
 };
 
 use crate::compaction_activity::CompactionEvents;
@@ -2212,12 +2212,29 @@ fn session_read_response(
                 ))?)
             }),
         ),
-        RpcCommand::GetMessages { id } => (
+        RpcCommand::GetMessages { id, limit } => (
             id.clone(),
             "get_messages",
-            session_read_value(reader, |snapshot| {
+            session_read_with_handle(reader, |reader| {
+                let limit = *limit;
+                let (messages, older_before) = match limit {
+                    Some(limit) => {
+                        let limit = NonZeroUsize::new(limit)
+                            .filter(|limit| limit.get() <= MAX_SESSION_HISTORY_PAGE_ENTRIES)
+                            .with_context(|| {
+                                format!(
+                                    "get_messages limit must be between 1 and {MAX_SESSION_HISTORY_PAGE_ENTRIES}"
+                                )
+                            })?;
+                        let (snapshot, older_before) =
+                            reader.load_recent_active(limit, session_history::TARGET_PAGE_BYTES)?;
+                        (snapshot.messages, older_before.map(|id| id.to_string()))
+                    }
+                    None => (reader.load_flat()?.messages, None),
+                };
                 Ok(serde_json::to_value(GetMessagesResult {
-                    messages: snapshot.messages,
+                    messages,
+                    older_before,
                 })?)
             }),
         ),
@@ -2314,6 +2331,15 @@ fn session_read_value(
     let reader =
         reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
     build(reader.load_flat()?)
+}
+
+fn session_read_with_handle(
+    reader: Option<&SessionReadHandle>,
+    build: impl FnOnce(&SessionReadHandle) -> Result<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let reader =
+        reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
+    build(reader)
 }
 
 /// Add Pi's label-entry discriminator and fields to the server's otherwise

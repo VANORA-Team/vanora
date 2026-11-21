@@ -501,19 +501,7 @@ pub(crate) fn open_session_picker(
         app.status = "No saved sessions found".to_owned();
         return;
     }
-    app.session_picker = Some(SessionPicker {
-        items,
-        selected: 0,
-        rename: None,
-        query: LineEditor::default(),
-        scope: SessionScope::All,
-        pending_delete: None,
-        sort: SessionSort::Recent,
-        current_dir,
-        current_session,
-        show_path: false,
-        named_only: false,
-    });
+    app.session_picker = Some(SessionPicker::new(items, current_dir, current_session));
     app.status = "Resume session".to_owned();
 }
 
@@ -3442,18 +3430,23 @@ fn model_picker_priority(
     )
 }
 
-pub(crate) fn filtered_model_picker_items<'a>(
-    items: &'a [PromptAutocompleteItem],
+/// The positions of the model items the picker shows, in display order.
+///
+/// The picker keeps these indices and rebuilds them only when its query, scope or items change, so
+/// drawing a frame or pressing a key does not filter and sort the whole catalog again.
+pub(crate) fn filtered_model_picker_indices(
+    items: &[PromptAutocompleteItem],
     query: &str,
     scope: ModelScope,
     scoped_models: &[ScopedModel],
     current_model: Option<&str>,
     default_model: Option<&str>,
-) -> Vec<&'a PromptAutocompleteItem> {
+) -> Vec<usize> {
     let query = query.trim();
     let active = items
         .iter()
-        .filter(|item| match scope {
+        .enumerate()
+        .filter(|(_, item)| match scope {
             ModelScope::All => true,
             ModelScope::Scoped => scoped_models
                 .iter()
@@ -3462,26 +3455,29 @@ pub(crate) fn filtered_model_picker_items<'a>(
         .collect::<Vec<_>>();
     if query.is_empty() {
         let mut ordered = active;
-        ordered.sort_by(|left, right| {
+        ordered.sort_by(|(_, left), (_, right)| {
             model_picker_priority(left, current_model, default_model).cmp(&model_picker_priority(
                 right,
                 current_model,
                 default_model,
             ))
         });
-        return ordered;
+        return ordered
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
     }
     let mut matches = active
         .iter()
-        .filter_map(|item| {
+        .filter_map(|(index, item)| {
             autocomplete_fuzzy_score(&model_picker_search_text(item, default_model), query)
-                .map(|score| (score, item.value.to_lowercase(), *item))
+                .map(|score| (score, item.value.to_lowercase(), *index))
         })
         .collect::<Vec<_>>();
     matches.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     let matched = matches
         .into_iter()
-        .map(|(_, _, item)| item)
+        .map(|(_, _, index)| index)
         .collect::<Vec<_>>();
     if !is_default_model_query(query) {
         return matched;
@@ -3489,14 +3485,41 @@ pub(crate) fn filtered_model_picker_items<'a>(
     // A `default` query answers with the default model ahead of the fuzzy matches.
     let mut ordered = active
         .into_iter()
-        .filter(|item| Some(item.value.as_str()) == default_model)
+        .filter(|(_, item)| Some(item.value.as_str()) == default_model)
+        .map(|(index, _)| index)
         .collect::<Vec<_>>();
     ordered.extend(
         matched
             .into_iter()
-            .filter(|item| Some(item.value.as_str()) != default_model),
+            .filter(|index| Some(items[*index].value.as_str()) != default_model),
     );
     ordered
+}
+
+/// The model items the picker shows, in display order.
+///
+/// The picker itself reads its cached `filtered` indices; the tests that compare against the
+/// frozen renderer still build the list here.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn filtered_model_picker_items<'a>(
+    items: &'a [PromptAutocompleteItem],
+    query: &str,
+    scope: ModelScope,
+    scoped_models: &[ScopedModel],
+    current_model: Option<&str>,
+    default_model: Option<&str>,
+) -> Vec<&'a PromptAutocompleteItem> {
+    filtered_model_picker_indices(
+        items,
+        query,
+        scope,
+        scoped_models,
+        current_model,
+        default_model,
+    )
+    .into_iter()
+    .map(|index| &items[index])
+    .collect()
 }
 
 fn model_switch_blocker(app: &App) -> Option<String> {
@@ -3536,26 +3559,22 @@ pub(crate) fn open_model_picker(app: &mut App) {
         ModelScope::Scoped
     };
     app.default_model_value = preferences::default_model(&theme::settings_path());
-    let selected = {
-        let filtered = filtered_model_picker_items(
-            &items,
-            "",
-            scope,
-            &app.scoped_models,
-            app.current_model_value.as_deref(),
-            app.default_model_value.as_deref(),
-        );
-        app.current_model_value
-            .as_deref()
-            .and_then(|current| filtered.iter().position(|item| item.value == current))
-            .unwrap_or(0)
-    };
-    app.model_picker_scope = scope;
-    app.model_picker = Some(ModelPicker {
+    let mut picker = ModelPicker::new(
         items,
-        query: LineEditor::default(),
-        selected,
-    });
+        LineEditor::default(),
+        0,
+        scope,
+        &app.scoped_models,
+        app.current_model_value.as_deref(),
+        app.default_model_value.as_deref(),
+    );
+    picker.selected = app
+        .current_model_value
+        .as_deref()
+        .and_then(|current| picker.filtered_position(current))
+        .unwrap_or(0);
+    app.model_picker_scope = scope;
+    app.model_picker = Some(picker);
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
     app.status = "Select a model".to_owned();

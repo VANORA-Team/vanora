@@ -22,7 +22,7 @@ use super::{
     },
     tools::{
         limit_mcp_output, mcp_result_content_for_tool, normalize_mcp_input_schema, sha256_prefix,
-        tool_exposure_for, truncate_middle, unique_tool_name,
+        tool_exposure_for, tool_pattern_matches, truncate_middle, unique_tool_name,
     },
     transport::{HttpTransportState, McpClient, McpHttpClient, McpStdioClient, ProgressState},
 };
@@ -90,6 +90,46 @@ fn tool_exposure_matches_exact_names_then_wildcard_patterns_in_order() {
         tool_exposure_for(&no_overrides, "anything"),
         McpToolExposure::Codemode
     );
+}
+
+#[test]
+fn tool_pattern_matches_treats_regex_metacharacters_literally() {
+    assert!(tool_pattern_matches("a.b", "a.b"));
+    assert!(!tool_pattern_matches("a.b", "axb"));
+    assert!(tool_pattern_matches("a+b", "a+b"));
+    assert!(!tool_pattern_matches("a+b", "aab"));
+    assert!(tool_pattern_matches("a(b)[c]{d}", "a(b)[c]{d}"));
+    assert!(tool_pattern_matches("a|b^c$d\\e", "a|b^c$d\\e"));
+    assert!(!tool_pattern_matches("a|b", "a"));
+    assert!(!tool_pattern_matches("a.b", "ab"));
+}
+
+#[test]
+fn tool_pattern_matches_places_stars_at_the_middle_and_both_ends() {
+    assert!(tool_pattern_matches("del*e", "delete"));
+    assert!(tool_pattern_matches("del*e", "dele"));
+    assert!(!tool_pattern_matches("del*e", "delete!"));
+    assert!(tool_pattern_matches("*mid*", "xmidy"));
+    assert!(tool_pattern_matches("*mid*", "mid"));
+    assert!(tool_pattern_matches("*mid*", "midmid"));
+    assert!(!tool_pattern_matches("*mid*", "xmi"));
+    assert!(tool_pattern_matches("*", ""));
+    assert!(tool_pattern_matches("*", "anything"));
+    assert!(tool_pattern_matches("*é", "café"));
+}
+
+#[test]
+fn tool_pattern_matches_requires_an_empty_name_for_an_empty_pattern() {
+    assert!(tool_pattern_matches("", ""));
+    assert!(!tool_pattern_matches("", "a"));
+    assert!(!tool_pattern_matches("", " "));
+}
+
+#[test]
+fn tool_pattern_matches_stars_do_not_span_newlines() {
+    assert!(!tool_pattern_matches("*", "\n"));
+    assert!(!tool_pattern_matches("a*b", "a\nb"));
+    assert!(tool_pattern_matches("a*\nb", "a\nb"));
 }
 
 #[test]

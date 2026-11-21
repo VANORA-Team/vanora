@@ -3,7 +3,13 @@
 //! This is the Rust runtime's local provider catalog. Pi owns login; literal,
 //! environment-template, and command API keys use the same value syntax as Pi.
 
-use std::{collections::BTreeMap, env, fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    env, fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
+};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -216,6 +222,69 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// One parsed model file, valid while its size and modification time match.
+struct CachedFileValue<T> {
+    len: u64,
+    modified: Option<SystemTime>,
+    value: Arc<T>,
+}
+
+/// Process-wide cache of parsed model files.
+///
+/// Startup and the model picker load `~/.vanora/models.json` and
+/// `~/.vanora/models-store.json` repeatedly. Reusing the parsed value when a
+/// file's size and mtime are unchanged avoids re-reading and re-parsing it.
+struct ParsedFileCache<T> {
+    entries: OnceLock<Mutex<HashMap<PathBuf, CachedFileValue<T>>>>,
+}
+
+impl<T> ParsedFileCache<T> {
+    const fn new() -> Self {
+        Self {
+            entries: OnceLock::new(),
+        }
+    }
+
+    fn entries(&self) -> &Mutex<HashMap<PathBuf, CachedFileValue<T>>> {
+        self.entries.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn cached(&self, path: &Path, metadata: &fs::Metadata) -> Option<Arc<T>> {
+        let modified = metadata.modified().ok()?;
+        let entries = self
+            .entries()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.get(path)?;
+        (entry.len == metadata.len() && entry.modified == Some(modified))
+            .then(|| Arc::clone(&entry.value))
+    }
+
+    fn store(&self, path: &Path, metadata: &fs::Metadata, value: T) -> Arc<T> {
+        let value = Arc::new(value);
+        let Ok(modified) = metadata.modified() else {
+            return value;
+        };
+        let entry = CachedFileValue {
+            len: metadata.len(),
+            modified: Some(modified),
+            value: Arc::clone(&value),
+        };
+        self.entries()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_path_buf(), entry);
+        value
+    }
+}
+
+fn same_file_stamp(current: &fs::Metadata, expected: &fs::Metadata) -> bool {
+    current.len() == expected.len() && current.modified().ok() == expected.modified().ok()
+}
+
+static MODELS_JSON_CACHE: ParsedFileCache<ModelConfig> = ParsedFileCache::new();
+static MODEL_STORE_CACHE: ParsedFileCache<BTreeMap<String, Value>> = ParsedFileCache::new();
+
 /// Parsed provider configuration. It follows Pi's provider and chat-model
 /// fields; OAuth login and extension callbacks are not configured here.
 #[derive(Clone, Debug, Default)]
@@ -241,12 +310,15 @@ impl ModelConfig {
     }
 
     /// Load one models.json file. A missing path or file yields an empty config.
+    ///
+    /// The parsed configuration is cached until the file's size or mtime
+    /// changes, so repeated loads skip reading and parsing it.
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
         let Some(path) = path else {
             return Ok(Self::default());
         };
-        let contents = match fs::read_to_string(&path) {
-            Ok(contents) => contents,
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
@@ -255,6 +327,20 @@ impl ModelConfig {
                     .with_context(|| format!("read model configuration {}", path.display()));
             }
         };
+        if let Some(config) = MODELS_JSON_CACHE.cached(&path, &metadata) {
+            return Ok((*config).clone());
+        }
+        let config = Self::parse(&path)?;
+        if fs::metadata(&path).is_ok_and(|current| same_file_stamp(&current, &metadata)) {
+            let config = MODELS_JSON_CACHE.store(&path, &metadata, config);
+            return Ok((*config).clone());
+        }
+        Ok(config)
+    }
+
+    fn parse(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("read model configuration {}", path.display()))?;
         let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
         let contents = strip_json_comments(contents);
         let file: ModelsFile = serde_json::from_str(&contents)
@@ -1131,6 +1217,59 @@ where
     }
 }
 
+/// Read the cached model catalog store, reusing a parsed copy while the file's
+/// size and modification time are unchanged.
+///
+/// A missing file is an empty store that may be persisted. An unreadable or
+/// malformed file keeps the prior behavior: the error is reported on stderr,
+/// the store is empty, and nothing is persisted.
+fn load_model_catalog_store(store_path: &Path) -> (BTreeMap<String, Value>, bool) {
+    let metadata = match fs::metadata(store_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (BTreeMap::new(), true);
+        }
+        Err(error) => {
+            eprintln!(
+                "vanora: cannot read model catalog cache {}: {error}",
+                store_path.display()
+            );
+            return (BTreeMap::new(), false);
+        }
+    };
+    if let Some(store) = MODEL_STORE_CACHE.cached(store_path, &metadata) {
+        return ((*store).clone(), true);
+    }
+    match fs::read(store_path) {
+        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, Value>>(&bytes) {
+            Ok(store) => {
+                if fs::metadata(store_path)
+                    .is_ok_and(|current| same_file_stamp(&current, &metadata))
+                {
+                    let store = MODEL_STORE_CACHE.store(store_path, &metadata, store);
+                    return ((*store).clone(), true);
+                }
+                (store, true)
+            }
+            Err(error) => {
+                eprintln!(
+                    "vanora: cannot parse model catalog cache {}: {error}",
+                    store_path.display()
+                );
+                (BTreeMap::new(), false)
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), true),
+        Err(error) => {
+            eprintln!(
+                "vanora: cannot read model catalog cache {}: {error}",
+                store_path.display()
+            );
+            (BTreeMap::new(), false)
+        }
+    }
+}
+
 async fn refresh_provider_model_catalog_inner(
     provider_id: &str,
     credential: Option<&str>,
@@ -1150,26 +1289,7 @@ async fn refresh_provider_model_catalog_inner(
     };
     let data_dir = PathBuf::from(home).join(".vanora");
     let store_path = data_dir.join("models-store.json");
-    let (mut store, can_persist) = match std::fs::read(&store_path) {
-        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
-            Ok(store) => (store, true),
-            Err(error) => {
-                eprintln!(
-                    "vanora: cannot parse model catalog cache {}: {error}",
-                    store_path.display()
-                );
-                (BTreeMap::new(), false)
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), true),
-        Err(error) => {
-            eprintln!(
-                "vanora: cannot read model catalog cache {}: {error}",
-                store_path.display()
-            );
-            (BTreeMap::new(), false)
-        }
-    };
+    let (mut store, can_persist) = load_model_catalog_store(&store_path);
     let stored = store.get(provider_id).cloned().and_then(|value| {
         match parse_remote_model_catalog_cache(provider_id, value) {
             Ok(cache) => Some(cache),
@@ -1266,8 +1386,6 @@ async fn refresh_provider_model_catalog_inner(
 
 async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: Option<&str>) {
     let use_bundled_catalog = radius_gateway_uses_default_catalog(gateway);
-    let mut store = BTreeMap::new();
-    let mut can_persist = false;
     let store_paths = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(|home| {
@@ -1275,30 +1393,15 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
             let store_path = data_dir.join("models-store.json");
             (data_dir, store_path)
         });
-
-    if let Some((_, store_path)) = &store_paths {
-        match std::fs::read(store_path) {
-            Ok(bytes) => {
-                match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
-                    Ok(stored) => {
-                        store = stored;
-                        can_persist = true;
-                    }
-                    Err(error) => eprintln!(
-                        "vanora: cannot parse model catalog cache {}: {error}",
-                        store_path.display()
-                    ),
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => can_persist = true,
-            Err(error) => eprintln!(
-                "vanora: cannot read model catalog cache {}: {error}",
-                store_path.display()
-            ),
+    let (mut store, can_persist) = match &store_paths {
+        Some((_, store_path)) => load_model_catalog_store(store_path),
+        None => {
+            eprintln!(
+                "vanora: cannot locate the home directory; Radius models will not be persisted"
+            );
+            (BTreeMap::new(), false)
         }
-    } else {
-        eprintln!("vanora: cannot locate the home directory; Radius models will not be persisted");
-    }
+    };
 
     let stored = store.get("radius").cloned().and_then(|value| {
         match parse_remote_model_catalog_cache("radius", value) {
@@ -1420,7 +1523,11 @@ fn persist_model_catalog_store(
         .with_context(|| format!("create model catalog directory {}", data_dir.display()))?;
     let contents = serde_json::to_vec_pretty(store).context("serialize model catalog cache")?;
     std::fs::write(store_path, contents)
-        .with_context(|| format!("write model catalog cache {}", store_path.display()))
+        .with_context(|| format!("write model catalog cache {}", store_path.display()))?;
+    if let Ok(metadata) = fs::metadata(store_path) {
+        MODEL_STORE_CACHE.store(store_path, &metadata, store.clone());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1471,6 +1578,131 @@ mod model_config_tests {
         let file = write_models("{\"providers\": {");
         let error = ModelConfig::load(Some(file.path().to_path_buf())).unwrap_err();
         assert!(error.to_string().contains("parse model configuration"));
+    }
+
+    #[test]
+    fn failed_parse_reports_the_same_error_on_every_load() {
+        let file = write_models("{\"providers\": {");
+        let first = ModelConfig::load(Some(file.path().to_path_buf())).unwrap_err();
+        let second = ModelConfig::load(Some(file.path().to_path_buf())).unwrap_err();
+        assert_eq!(first.to_string(), second.to_string());
+        assert!(second.to_string().contains("parse model configuration"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_config_cache_reuses_the_parsed_file_until_size_or_mtime_changes() {
+        use std::time::Duration;
+
+        const FIRST: &str = r#"{"providers":{"aa":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m"}]}}}"#;
+        const SECOND: &str = r#"{"providers":{"bb":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m"}]}}}"#;
+
+        let file = write_models(FIRST);
+        let path = file.path().to_path_buf();
+        let first = ModelConfig::load(Some(path.clone())).unwrap();
+        assert_eq!(first.provider_ids().collect::<Vec<_>>(), ["aa"]);
+        let original = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Same length and the same mtime: the cached parse is reused.
+        std::fs::write(&path, SECOND).unwrap();
+        let handle = std::fs::File::options().write(true).open(&path).unwrap();
+        handle.set_modified(original).unwrap();
+        let reused = ModelConfig::load(Some(path.clone())).unwrap();
+        assert_eq!(reused.provider_ids().collect::<Vec<_>>(), ["aa"]);
+
+        // A changed mtime invalidates the cache.
+        handle
+            .set_modified(original + Duration::from_secs(1))
+            .unwrap();
+        let changed = ModelConfig::load(Some(path)).unwrap();
+        assert_eq!(changed.provider_ids().collect::<Vec<_>>(), ["bb"]);
+    }
+
+    #[test]
+    fn malformed_model_store_keeps_the_existing_error_behavior() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models-store.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let (store, can_persist) = load_model_catalog_store(&path);
+        assert!(store.is_empty());
+        assert!(!can_persist);
+    }
+
+    #[test]
+    fn malformed_model_store_is_not_cached() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models-store.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        for _ in 0..2 {
+            let (store, can_persist) = load_model_catalog_store(&path);
+            assert!(store.is_empty());
+            assert!(!can_persist);
+        }
+
+        // The failed parse must not be cached: fixing the file is observed.
+        std::fs::write(&path, r#"{"fixed":{"models":[]}}"#).unwrap();
+        let (store, can_persist) = load_model_catalog_store(&path);
+        assert!(can_persist);
+        assert!(store.contains_key("fixed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_model_catalog_store_updates_the_cached_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models-store.json");
+        std::fs::write(&path, r#"{"first":{"models":[]}}"#).unwrap();
+        let (mut store, can_persist) = load_model_catalog_store(&path);
+        assert!(can_persist);
+        assert!(store.contains_key("first"));
+
+        store.insert("second".to_owned(), serde_json::json!({"models": []}));
+        persist_model_catalog_store(directory.path(), &path, &store).unwrap();
+        let persisted = std::fs::metadata(&path).unwrap();
+
+        // Replace the file with an unparsable decoy of the same length and
+        // restore the persisted mtime: only the write-through cache can return
+        // the two-entry store after this.
+        let decoy = vec![b' '; std::fs::read(&path).unwrap().len()];
+        std::fs::write(&path, decoy).unwrap();
+        let handle = std::fs::File::options().write(true).open(&path).unwrap();
+        handle.set_modified(persisted.modified().unwrap()).unwrap();
+
+        let (cached, can_persist) = load_model_catalog_store(&path);
+        assert!(can_persist);
+        assert_eq!(cached.len(), 2);
+        assert!(cached.contains_key("second"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_store_cache_reuses_the_parsed_file_until_size_or_mtime_changes() {
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models-store.json");
+        std::fs::write(&path, r#"{"first":{"models":[]}}"#).unwrap();
+        let (first, can_persist) = load_model_catalog_store(&path);
+        assert!(can_persist);
+        assert!(first.contains_key("first"));
+        let original = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Same length and the same mtime: the cached parse is reused.
+        std::fs::write(&path, r#"{"other":{"models":[]}}"#).unwrap();
+        let handle = std::fs::File::options().write(true).open(&path).unwrap();
+        handle.set_modified(original).unwrap();
+        let (reused, can_persist) = load_model_catalog_store(&path);
+        assert!(can_persist);
+        assert!(reused.contains_key("first"));
+        assert!(!reused.contains_key("other"));
+
+        // A changed mtime invalidates the cache.
+        handle
+            .set_modified(original + Duration::from_secs(1))
+            .unwrap();
+        let (changed, can_persist) = load_model_catalog_store(&path);
+        assert!(can_persist);
+        assert!(changed.contains_key("other"));
     }
 
     #[test]

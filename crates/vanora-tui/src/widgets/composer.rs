@@ -184,6 +184,10 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
 ///
 /// Every entry collapses to one visual row, so the area keeps the queue visible without
 /// reflowing the editor. An empty queue yields no rows, leaving the layout unchanged.
+/// The message rows the queued block always reserves while the queue is non-empty, so the editor,
+/// the status row and the transcript do not move when the second or third message arrives.
+const PENDING_MESSAGE_ROWS: usize = 3;
+
 pub(crate) fn pending_rows(
     app: &App,
     steering: &[String],
@@ -193,15 +197,21 @@ pub(crate) fn pending_rows(
     if steering.is_empty() && follow_up.is_empty() {
         return Vec::new();
     }
-    let mut rows = Vec::with_capacity(steering.len() + follow_up.len() + 2);
+    let mut rows = Vec::with_capacity(PENDING_MESSAGE_ROWS + 2);
     rows.push(text::line(Vec::new()));
+    let mut message_rows = 0;
     for (label, messages) in [("Steering", steering), ("Follow-up", follow_up)] {
-        rows.extend(
-            messages.iter().map(|message| {
-                dim_row(format!("{label}: {}", sanitize_single_line(message)), width)
-            }),
-        );
+        for message in messages {
+            rows.push(dim_row(
+                format!("{label}: {}", sanitize_single_line(message)),
+                width,
+            ));
+            message_rows += 1;
+        }
     }
+    // The block keeps the height it has for a full queue, so a docked message does not resize the
+    // dock and the rows below it.
+    rows.extend((message_rows..PENDING_MESSAGE_ROWS).map(|_| text::line(Vec::new())));
     let keys = app.keymap.current();
     rows.push(dim_row(
         format!(
@@ -363,10 +373,9 @@ mod tests {
     use super::*;
     use crate::{
         AccessPanel, BranchPicker, BranchPickerKind, DurablePanel, DurableTaskDetail,
-        InteractionKind, LineEditor, ModelPicker, RemoteAccess, RemoteCreatedGrant,
-        RemoteDurableTask, RemoteGrantPermission, RemoteSessionGrant, ScopedModelsEditor,
-        SessionId, SessionPicker, SessionScope, SessionSort, SettingsPicker, ThemePicker,
-        UiInteractionRequest,
+        InteractionKind, LineEditor, RemoteAccess, RemoteCreatedGrant, RemoteDurableTask,
+        RemoteGrantPermission, RemoteSessionGrant, ScopedModelsEditor, SessionId, SessionPicker,
+        SettingsPicker, ThemePicker, UiInteractionRequest,
         widgets::{
             equivalence::{assert_same_row, assert_same_rows, test_app},
             init_test_theme,
@@ -620,7 +629,7 @@ mod tests {
         let steering = vec!["a\nb\tc".to_owned(), "x".repeat(200)];
         for width in [20usize, 40, 120] {
             let rows = pending_rows(&app, &steering, &[], width);
-            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.len(), PENDING_MESSAGE_ROWS + 2);
             for row in &rows {
                 let rendered = row_text(row);
                 assert!(
@@ -632,7 +641,27 @@ mod tests {
             assert_eq!(row_text(&rows[1]), "Steering: a b c");
             assert_eq!(display_width(&row_text(&rows[2])), width);
             assert!(row_text(&rows[2]).ends_with('…'));
+            for row in &rows[3..=PENDING_MESSAGE_ROWS] {
+                assert_eq!(row_text(row), "", "the short queue keeps the block height");
+            }
         }
+    }
+
+    #[test]
+    fn pending_rows_keep_the_dock_stable_for_one_to_three_messages() {
+        init_test_theme();
+        let app = test_app();
+        let short = vec!["one".to_owned()];
+        let full = vec!["one".to_owned(), "two".to_owned(), "three".to_owned()];
+        let heights = [&short[..], &full[..1], &full[..2], &full[..3]]
+            .into_iter()
+            .map(|messages| pending_rows(&app, messages, &[], 80).len())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            heights,
+            vec![PENDING_MESSAGE_ROWS + 2; 4],
+            "one to three queued messages take the same dock rows"
+        );
     }
 
     fn row_text(line: &Line<'static>) -> String {
@@ -773,11 +802,8 @@ mod tests {
         });
 
         let mut model_picker = test_app();
-        model_picker.model_picker = Some(ModelPicker {
-            items: Vec::new(),
-            query: LineEditor::default(),
-            selected: 0,
-        });
+        model_picker.model_picker =
+            Some(model_picker.model_picker_with(Vec::new(), LineEditor::default(), 0));
         let mut theme_picker = test_app();
         theme_picker.theme_picker = Some(ThemePicker {
             items: Vec::new(),
@@ -789,19 +815,7 @@ mod tests {
             selected: 0,
         });
         let mut session_picker = test_app();
-        session_picker.session_picker = Some(SessionPicker {
-            items: Vec::new(),
-            selected: 0,
-            rename: None,
-            query: LineEditor::default(),
-            scope: SessionScope::All,
-            pending_delete: None,
-            sort: SessionSort::Recent,
-            current_dir: None,
-            current_session: None,
-            show_path: false,
-            named_only: false,
-        });
+        session_picker.session_picker = Some(SessionPicker::new(Vec::new(), None, None));
         let branch_picker = |kind: BranchPickerKind| {
             let mut app = test_app();
             app.branch_picker = Some(BranchPicker {

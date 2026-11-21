@@ -11,7 +11,9 @@ use vanora_client::{
     RemoteSessionUpdate,
 };
 use vanora_core::{EntryId, SessionId, SessionMetadata, SessionStore, ThinkingSelection};
-use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+use vanora_protocol::{
+    MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcInputRecord, RpcOutputRecord,
+};
 use vanora_server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-history-test-token";
@@ -327,6 +329,130 @@ async fn assert_recovery_and_live_event(
     .expect("receive event after recent history recovery");
     writer.close().await.expect("close owner connection");
     coordinator.close().await.expect("close coordinator");
+}
+
+#[tokio::test]
+async fn older_history_pages_reload_after_an_append_invalidates_the_parsed_cache() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let session = create_session(&store, "Cache invalidation");
+    let session_id = session.to_string();
+    append_message(&store, session, "first");
+    let second = append_message(&store, session, "second");
+    let third = append_message(&store, session, "third");
+
+    let server = TestServer::start(directory.path()).await;
+    let owner = server.client(OWNER_TOKEN);
+
+    // Warm the parsed snapshot cache for this session.
+    let page = owner
+        .session_history_before(&session_id, &third.to_string(), 1)
+        .await
+        .expect("read a page before the cache is warm");
+    assert_page_entries(&page.entries, &[second]);
+
+    // A new entry changes the file stamp, so the next page must parse again.
+    let fourth = append_message(&store, session, "fourth");
+    let page = owner
+        .session_history_before(&session_id, &fourth.to_string(), 1)
+        .await
+        .expect("read a page after an external append");
+    assert_page_entries(&page.entries, &[third]);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn get_messages_returns_the_recent_history_page_with_an_older_anchor() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let session = create_session(&store, "Bounded messages");
+    let session_id = session.to_string();
+    let total = MAX_SESSION_HISTORY_PAGE_ENTRIES + 20;
+    let page_start = total - MAX_SESSION_HISTORY_PAGE_ENTRIES;
+    let ids = (0..total)
+        .map(|index| append_message(&store, session, &format!("message {index}")))
+        .collect::<Vec<_>>();
+
+    let server = TestServer::start(directory.path()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let (mut writer, mut reader) = owner
+        .connect_session(&session_id)
+        .await
+        .expect("connect to the session")
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
+            id: Some("history".to_owned()),
+            limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
+        }))
+        .await
+        .expect("request get_messages");
+    let response = loop {
+        match timeout(WAIT, reader.receive_record())
+            .await
+            .expect("get_messages timeout")
+            .expect("read a websocket record")
+            .expect("the server closed the websocket")
+        {
+            RpcOutputRecord::Response(response) if response.id.as_deref() == Some("history") => {
+                break response;
+            }
+            _ => {}
+        }
+    };
+    assert!(response.success, "{response:?}");
+    let data = response.data.expect("get_messages data");
+    let messages = data["messages"].as_array().expect("message array");
+    assert_eq!(messages.len(), MAX_SESSION_HISTORY_PAGE_ENTRIES);
+    assert_eq!(
+        messages.first().expect("first message")["payload"],
+        format!("message {page_start}")
+    );
+    assert_eq!(
+        messages.last().expect("last message")["payload"],
+        format!("message {}", total - 1)
+    );
+    let older_before = data["olderBefore"].as_str().expect("older anchor");
+    assert_eq!(older_before, ids[page_start].to_string());
+
+    let older = owner
+        .session_history_before(&session_id, older_before, MAX_SESSION_HISTORY_PAGE_ENTRIES)
+        .await
+        .expect("fetch the page before the anchor");
+    assert_eq!(older.older_before, None);
+    assert_page_entries(&older.entries, &ids[..page_start]);
+
+    // Absent `limit` keeps the pre-patch full-branch response for older clients.
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
+            id: Some("full".to_owned()),
+            limit: None,
+        }))
+        .await
+        .expect("request the full branch");
+    let response = loop {
+        match timeout(WAIT, reader.receive_record())
+            .await
+            .expect("full get_messages timeout")
+            .expect("read a websocket record")
+            .expect("the server closed the websocket")
+        {
+            RpcOutputRecord::Response(response) if response.id.as_deref() == Some("full") => {
+                break response;
+            }
+            _ => {}
+        }
+    };
+    assert!(response.success, "{response:?}");
+    let data = response.data.expect("full get_messages data");
+    assert_eq!(
+        data["messages"].as_array().expect("full messages").len(),
+        total
+    );
+    assert!(data.get("olderBefore").is_none());
+
+    server.stop().await;
 }
 
 fn create_session(store: &SessionStore, name: &str) -> SessionId {

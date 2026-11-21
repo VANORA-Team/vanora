@@ -18,29 +18,47 @@ use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
     MODEL_CATALOG_REFRESH_FAILED, ModelScope, PermissionPreset, PickerMouseActivate,
     PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget, SessionPicker,
-    SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, display_width,
-    distinct_model_name, filtered_model_picker_items, filtered_session_picker_items, keymap, login,
-    model_picker_identity, permission_preset_description, permission_preset_label,
-    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
-    scoped_selection_label, session_picker_item_label, session_picker_item_stats,
-    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
-    widgets::text,
+    SessionPickerItem, SessionScope, SessionSort, TRUST_PICKER_OPTIONS, ThinkingSelection, TreeRow,
+    display_width, distinct_model_name, keymap, login, model_picker_identity,
+    permission_preset_description, permission_preset_label, sanitize_single_line,
+    sanitize_terminal_text, scoped_selection_is_enabled, scoped_selection_label,
+    session_picker_item_label, session_picker_item_stats, settings_row_value,
+    streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms, widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
+///
+/// The document half is cached; the dock half is only present beside a base panel, and that frame
+/// already keeps the pickers closed.
 pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    push_document_blocks(&mut lines, app);
+    let mut lines = transcript_document(app);
     push_dock_blocks(&mut lines, app, width);
     lines
 }
 
 /// The rows the transcript document appends after the history: the streamed tool calls and the
 /// agent interaction prompt. The pickers and the login panel are not part of the document.
+///
+/// The rows are built only when the streamed calls or the interaction prompt changed; a frame that
+/// repaints the same state copies the cached rows.
 pub(crate) fn transcript_document(app: &App) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    push_document_blocks(&mut lines, app);
-    lines
+    let key = document_fingerprint(app);
+    let mut cache = app.overlay_rows.borrow_mut();
+    let cached = cache
+        .document
+        .as_ref()
+        .and_then(|(cached_key, rows)| (*cached_key == key).then(|| rows.clone()));
+    if let Some(rows) = cached {
+        #[cfg(test)]
+        {
+            cache.hits += 1;
+        }
+        return rows;
+    }
+    let mut rows = Vec::new();
+    push_document_blocks(&mut rows, app);
+    cache.document = Some((key, rows.clone()));
+    rows
 }
 
 /// The picker and login rows the dock fixes between the transcript and the editor, so opening a
@@ -51,13 +69,37 @@ pub(crate) fn transcript_dock(
     width: u16,
     output_width: usize,
 ) -> (Vec<Line<'static>>, DockPickerRows) {
+    // The login panel owns a worker and its own phase state, which this cache does not key on; a
+    // login frame is rare, so it builds its rows instead.
+    if app.login.is_some() {
+        return dock_rows(app, width, output_width);
+    }
+    let key = dock_fingerprint(app, width, output_width);
+    let mut cache = app.overlay_rows.borrow_mut();
+    let cached = cache.dock.as_ref().and_then(|(cached_key, rows, hits)| {
+        (*cached_key == key).then(|| (rows.clone(), hits.clone()))
+    });
+    if let Some((rows, hits)) = cached {
+        #[cfg(test)]
+        {
+            cache.hits += 1;
+        }
+        return (rows, hits);
+    }
+    let (rows, hits) = dock_rows(app, width, output_width);
+    cache.dock = Some((key, rows.clone(), hits.clone()));
+    (rows, hits)
+}
+
+/// Builds the dock rows and their mouse hits from the live picker state.
+fn dock_rows(app: &App, width: u16, output_width: usize) -> (Vec<Line<'static>>, DockPickerRows) {
     let mut lines = Vec::new();
     let rows = push_dock_blocks(&mut lines, app, width);
     wrap_dock_rows(&lines, rows, output_width)
 }
 
 /// The dock rows a picker paints and the rows a mouse press selects an item on, in dock rows.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DockPickerRows {
     /// The dock row span of every shown picker panel.
     panels: Vec<(std::ops::Range<usize>, PickerMouseTarget)>,
@@ -133,6 +175,351 @@ fn wrap_dock_rows(
         .filter_map(|(dock_row, row)| Some((start_of(*dock_row)?, *row)))
         .collect();
     (wrapped, DockPickerRows { panels, items })
+}
+
+/// A running FNV-1a fingerprint of the live state one overlay build reads.
+///
+/// The fingerprint is compared between frames, so it has to be cheap; it never has to be
+/// cryptographic. Every builder input is folded in, so a change the fingerprint misses would leave
+/// stale rows on screen.
+struct OverlayFingerprint(u64);
+
+impl OverlayFingerprint {
+    fn new() -> Self {
+        Self(crate::FINGERPRINT_OFFSET)
+    }
+
+    fn len(self, value: usize) -> Self {
+        Self(crate::fingerprint_len(self.0, value))
+    }
+
+    fn bytes(self, value: &[u8]) -> Self {
+        Self(crate::fingerprint_bytes(self.0, value))
+    }
+
+    fn str(self, value: &str) -> Self {
+        self.len(value.len()).bytes(value.as_bytes())
+    }
+
+    fn bool(self, value: bool) -> Self {
+        self.len(usize::from(value))
+    }
+
+    fn u64(self, value: u64) -> Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    fn opt_u64(self, value: Option<u64>) -> Self {
+        match value {
+            Some(value) => self.bool(true).u64(value),
+            None => self.bool(false),
+        }
+    }
+
+    fn opt_str(self, value: Option<&str>) -> Self {
+        match value {
+            Some(value) => self.bool(true).str(value),
+            None => self.bool(false),
+        }
+    }
+
+    fn path(self, value: &Path) -> Self {
+        self.str(&value.to_string_lossy())
+    }
+
+    fn opt_path(self, value: Option<&Path>) -> Self {
+        match value {
+            Some(value) => self.bool(true).path(value),
+            None => self.bool(false),
+        }
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn fingerprint_autocomplete_item(
+    f: OverlayFingerprint,
+    item: &crate::PromptAutocompleteItem,
+) -> OverlayFingerprint {
+    f.str(&item.value)
+        .str(&item.label)
+        .str(&item.description)
+        .bool(item.is_directory)
+}
+
+fn fingerprint_session_item(f: OverlayFingerprint, item: &SessionPickerItem) -> OverlayFingerprint {
+    f.str(&item.id.to_string())
+        .str(&item.name)
+        .opt_str(item.display_name.as_deref())
+        .len(item.entries)
+        .opt_path(item.cwd.as_deref())
+        .opt_u64(item.last_message_at_ms)
+        .opt_path(item.path.as_deref())
+}
+
+fn fingerprint_session_picker(f: OverlayFingerprint, picker: &SessionPicker) -> OverlayFingerprint {
+    let mut f = f.len(picker.items.len());
+    for item in &picker.items {
+        f = fingerprint_session_item(f, item);
+    }
+    f = f
+        .str(&picker.query.query)
+        .len(picker.query.cursor)
+        .len(match picker.scope {
+            SessionScope::All => 0,
+            SessionScope::Current => 1,
+        })
+        .len(match picker.sort {
+            SessionSort::Recent => 0,
+            SessionSort::Name => 1,
+        })
+        .bool(picker.named_only)
+        .bool(picker.show_path)
+        .opt_str(picker.pending_delete.map(|id| id.to_string()).as_deref())
+        .opt_str(picker.current_session.map(|id| id.to_string()).as_deref())
+        .opt_path(picker.current_dir.as_deref());
+    match &picker.rename {
+        Some(rename) => f
+            .str(&rename.session_id.to_string())
+            .str(&rename.name)
+            .len(rename.cursor),
+        None => f.bool(false),
+    }
+}
+
+fn fingerprint_tree_row(f: OverlayFingerprint, row: &TreeRow) -> OverlayFingerprint {
+    let mut f = f
+        .str(&row.prefix)
+        .str(row.fold_marker)
+        .bool(row.on_active_path)
+        .opt_str(row.label.as_deref())
+        .opt_str(row.label_timestamp.as_deref());
+    for run in &row.content {
+        f = f.str(&run.text).opt_str(run.foreground);
+    }
+    f
+}
+
+fn fingerprint_branch_item(
+    f: OverlayFingerprint,
+    item: &crate::BranchPickerItem,
+) -> OverlayFingerprint {
+    let f = f
+        .opt_str(item.prompt.as_deref())
+        .opt_str(item.entry_id.map(|id| id.to_string()).as_deref())
+        .len(match item.point {
+            crate::BranchPoint::Current => 0,
+            crate::BranchPoint::At(None) => 1,
+            crate::BranchPoint::At(Some(_)) => 2,
+        });
+    let f = match item.point {
+        crate::BranchPoint::At(Some(id)) => f.str(&id.to_string()),
+        _ => f,
+    };
+    match &item.row {
+        BranchPickerRow::Fork(message) => f.bool(true).str(message),
+        BranchPickerRow::Tree(row) => fingerprint_tree_row(f.bool(false), row),
+    }
+}
+
+fn fingerprint_branch_picker(f: OverlayFingerprint, picker: &BranchPicker) -> OverlayFingerprint {
+    let mut f = f
+        .len(match picker.kind {
+            BranchPickerKind::Fork => 0,
+            BranchPickerKind::Tree => 1,
+        })
+        .len(picker.selected)
+        .len(picker.items.len());
+    for item in &picker.items {
+        f = fingerprint_branch_item(f, item);
+    }
+    if let Some(tree) = &picker.tree {
+        f = f
+            .str(tree.filter.status_label())
+            .bool(tree.show_label_timestamps)
+            .str(&tree.search_query.query)
+            .len(tree.search_query.cursor);
+    }
+    f
+}
+
+fn fingerprint_trust_picker(
+    f: OverlayFingerprint,
+    picker: &crate::TrustPicker,
+) -> OverlayFingerprint {
+    let mut f = f
+        .path(&picker.workspace)
+        .bool(picker.session_trusted)
+        .len(picker.selected)
+        .str(trust_saved_decision_label(picker));
+    for plugin in &picker.plugins {
+        f = f.str(&plugin.name).bool(plugin.trusted);
+    }
+    f
+}
+
+fn document_fingerprint(app: &App) -> u64 {
+    let keymap = app.keymap.current();
+    let mut f = OverlayFingerprint::new()
+        .bool(app.access_panel.is_some())
+        .bool(app.durable_panel.is_some())
+        .bool(app.show_streaming_tool_details)
+        .str(&keymap.display_keys(keymap::TOOLS_EXPAND))
+        .str(&theme::active_name())
+        .len(app.streaming_tool_calls.len());
+    for (index, call) in &app.streaming_tool_calls {
+        f = f.len(*index).str(&call.name).str(&call.arguments);
+    }
+    f = f
+        .bool(app.current_interaction().is_some())
+        .len(app.interaction_choice);
+    if let Some(request) = app.current_interaction() {
+        match request.kind() {
+            InteractionKind::Question { question, choices } => {
+                f = f.len(0).str(question).len(choices.len());
+                for choice in choices {
+                    f = f.str(choice);
+                }
+            }
+            InteractionKind::Permission { tool_name, input } => {
+                let input = serde_json::to_string(input).unwrap_or_default();
+                f = f.len(1).str(tool_name).str(&input);
+            }
+            InteractionKind::PlanApproval { plan } => {
+                f = f.len(2).str(plan);
+            }
+        }
+    }
+    f.finish()
+}
+
+fn dock_fingerprint(app: &App, width: u16, output_width: usize) -> u64 {
+    let mut f = OverlayFingerprint::new()
+        .len(usize::from(width))
+        .len(output_width)
+        .u64(app.keymap.revision())
+        .str(&theme::active_name());
+    f = match &app.thinking_picker {
+        Some(picker) => {
+            let mut f = f.bool(true).len(picker.selected).len(picker.items.len());
+            for item in &picker.items {
+                f = fingerprint_autocomplete_item(f, item);
+            }
+            f.str(thinking_selection_label(app.thinking_selection))
+        }
+        None => f.bool(false),
+    };
+    f = match &app.theme_picker {
+        Some(picker) => {
+            let mut f = f.bool(true).len(picker.selected).len(picker.items.len());
+            for item in &picker.items {
+                f = f.str(item);
+            }
+            f.str(&theme::active_setting())
+        }
+        None => f.bool(false),
+    };
+    f = match &app.permission_preset_picker {
+        Some(picker) => f.bool(true).len(picker.selected).str(
+            app.permission_preset
+                .map(permission_preset_label)
+                .unwrap_or_default(),
+        ),
+        None => f.bool(false),
+    };
+    f = match &app.session_picker {
+        Some(picker) => fingerprint_session_picker(f.bool(true), picker)
+            // The row ages change on a minute boundary.
+            .u64(unix_now_ms() / 60_000),
+        None => f.bool(false),
+    };
+    f = match &app.branch_picker {
+        Some(picker) => fingerprint_branch_picker(f.bool(true), picker),
+        None => f.bool(false),
+    };
+    f = f.bool(app.tree_label_edit.is_some());
+    if let Some(editor) = &app.tree_label_edit {
+        f = f
+            .str(&editor.target.to_string())
+            .str(&editor.text)
+            .len(editor.cursor);
+    }
+    f = match &app.settings_picker {
+        // The settings list never shows together with the pickers it opens.
+        Some(picker)
+            if app.model_picker.is_none()
+                && app.theme_picker.is_none()
+                && app.thinking_picker.is_none() =>
+        {
+            let mut f = f.bool(true).len(picker.items.len()).len(picker.selected);
+            for row in &picker.items {
+                f = f
+                    .str(row.label())
+                    .str(&crate::settings_row_value(app, *row));
+            }
+            f
+        }
+        _ => f.bool(false),
+    };
+    f = match &app.trust_picker {
+        Some(picker) => fingerprint_trust_picker(f.bool(true), picker),
+        None => f.bool(false),
+    };
+    f = match &app.model_picker {
+        Some(picker) => {
+            let mut f = f
+                .bool(true)
+                .len(picker.selected)
+                .len(picker.items.len())
+                .str(&picker.query.query)
+                .len(picker.query.cursor)
+                .len(match app.model_picker_scope {
+                    ModelScope::All => 0,
+                    ModelScope::Scoped => 1,
+                })
+                .bool(app.scoped_models.is_empty())
+                .opt_str(app.current_model_value.as_deref())
+                .opt_str(app.default_model_value.as_deref())
+                .bool(app.model_catalog_refresh.is_some())
+                .str(&app.status)
+                .len(picker.filtered.len());
+            for index in &picker.filtered {
+                f = f.len(*index);
+            }
+            for item in &picker.items {
+                f = fingerprint_autocomplete_item(f, item);
+            }
+            f
+        }
+        None => f.bool(false),
+    };
+    f = match &app.scoped_models_editor {
+        Some(editor) => {
+            let mut f = f.bool(true).len(editor.selected).len(editor.items.len());
+            for item in &editor.items {
+                f = f
+                    .str(&item.key)
+                    .str(&item.provider)
+                    .str(&item.model_id)
+                    .str(&item.name)
+                    .bool(item.current);
+            }
+            match &editor.enabled_ids {
+                Some(ids) => {
+                    f = f.bool(true).len(ids.len());
+                    for id in ids {
+                        f = f.str(id);
+                    }
+                    f
+                }
+                None => f.bool(false),
+            }
+        }
+        None => f.bool(false),
+    };
+    f.finish()
 }
 
 /// Appends the rows that stay in the scrolling document.
@@ -1107,14 +1494,7 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
             text::plain(sanitize_single_line(after)),
         ]));
     }
-    let filtered = filtered_session_picker_items(
-        &picker.items,
-        &picker.query,
-        picker.scope,
-        picker.current_dir.as_deref(),
-        picker.sort,
-        picker.named_only,
-    );
+    let filtered = &picker.filtered;
     if filtered.is_empty() {
         rows.push(runs_row(session_picker_empty_runs(app, picker, width)));
     }
@@ -1124,7 +1504,7 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
         .selected
         .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
         .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-    for (index, item) in filtered
+    for (index, item_index) in filtered
         .iter()
         .enumerate()
         .skip(start)
@@ -1133,7 +1513,7 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
         rows.push_item(
             [runs_row(session_picker_row_runs(
                 picker,
-                item,
+                &picker.items[*item_index],
                 index == picker.selected,
                 now_ms,
                 width,
@@ -1916,14 +2296,7 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
         rows.push(model_picker_scope_row(app.model_picker_scope));
     }
     rows.push(runs_row(query_row_runs(&picker.query, width, true)));
-    let filtered = filtered_model_picker_items(
-        &picker.items,
-        &picker.query,
-        app.model_picker_scope,
-        &app.scoped_models,
-        app.current_model_value.as_deref(),
-        app.default_model_value.as_deref(),
-    );
+    let filtered = &picker.filtered;
     if filtered.is_empty() {
         rows.push(muted_row("  No matching models"));
     } else {
@@ -1932,14 +2305,19 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
             .selected
             .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
             .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-        for (index, item) in filtered
+        for (index, item_index) in filtered
             .iter()
             .enumerate()
             .skip(start)
             .take(VISIBLE_PICKER_ITEMS)
         {
             rows.push_item(
-                [model_picker_row(app, item, index == picker.selected, width)],
+                [model_picker_row(
+                    app,
+                    &picker.items[*item_index],
+                    index == picker.selected,
+                    width,
+                )],
                 index,
             );
         }
@@ -1952,7 +2330,11 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
         }
         rows.push(muted_row(format!(
             "  Model Name: {}",
-            model_picker_display_name(filtered[picker.selected])
+            model_picker_display_name(
+                picker
+                    .filtered_item(picker.selected)
+                    .expect("the selected model row is in the filtered list")
+            )
         )));
     }
     match model_picker_refresh_status(app) {
@@ -2100,12 +2482,13 @@ mod tests {
     use crate::widgets::{equivalence, init_test_theme, text};
     use crate::{
         BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, EntryId, InteractionKind,
-        ModelCatalogRefreshRequest, ModelPicker, ModelScope, PromptAutocompleteItem, RunState,
-        ScopedModel, ScopedModelsEditor, ScopedModelsEditorItem, SessionId, SessionPicker,
-        SessionPickerItem, SessionRenameEditor, SessionScope, SessionSort, SessionTreeFilter,
-        SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall, ThemePicker,
-        ThinkingLevel, ThinkingPicker, TreeLabelEditor, TreeRow, TreeTextRun, TrustPicker,
-        UiInteractionRequest, overlay_lines, scoped_model_key, wrap_text,
+        ModelCatalogRefreshRequest, ModelScope, PromptAutocompleteItem, RunState, ScopedModel,
+        ScopedModelsEditor, ScopedModelsEditorItem, SessionId, SessionPicker, SessionPickerItem,
+        SessionRenameEditor, SessionScope, SessionSort, SessionTreeFilter, SessionTreeState,
+        SettingsPicker, SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
+        TreeLabelEditor, TreeRow, TreeTextRun, TrustPicker, UiInteractionRequest,
+        filtered_model_picker_items, filtered_session_picker_items, overlay_lines,
+        scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -2182,19 +2565,10 @@ mod tests {
         selected: usize,
         rename: Option<SessionRenameEditor>,
     ) -> SessionPicker {
-        SessionPicker {
-            items,
-            selected,
-            rename,
-            query: LineEditor::default(),
-            scope: SessionScope::All,
-            pending_delete: None,
-            sort: SessionSort::Recent,
-            current_dir: None,
-            current_session: None,
-            show_path: false,
-            named_only: false,
-        }
+        let mut picker = SessionPicker::new(items, None, None);
+        picker.selected = selected;
+        picker.rename = rename;
+        picker
     }
 
     /// One tree row for the overlay fixtures: the given indentation and the entry text painted
@@ -2405,8 +2779,11 @@ mod tests {
                 }
                 let mut picker = session_picker_state(items, 10, None);
                 picker.query = LineEditor::at_end("session");
+                picker.refilter();
                 picker.scope = SessionScope::Current;
+                picker.refilter();
                 picker.current_dir = Some(PathBuf::from("/work/project"));
+                picker.refilter();
                 app.session_picker = Some(picker);
             }),
         );
@@ -2442,6 +2819,7 @@ mod tests {
             app_with(|app| {
                 let mut picker = session_picker_state(session_items(2), 0, None);
                 picker.named_only = true;
+                picker.refilter();
                 app.session_picker = Some(picker);
             }),
         );
@@ -2454,7 +2832,9 @@ mod tests {
                 }
                 let mut picker = session_picker_state(items, 0, None);
                 picker.scope = SessionScope::Current;
+                picker.refilter();
                 picker.current_dir = Some(PathBuf::from("/work/project"));
+                picker.refilter();
                 app.session_picker = Some(picker);
             }),
         );
@@ -2595,42 +2975,36 @@ mod tests {
                 format!("model picker selected {label}"),
                 app_with(|app| {
                     app.current_model_value = Some("test-provider/model-1".to_owned());
-                    app.model_picker = Some(ModelPicker {
-                        items: model_items(3),
-                        query: LineEditor::default(),
+                    app.model_picker = Some(app.model_picker_with(
+                        model_items(3),
+                        LineEditor::default(),
                         selected,
-                    });
+                    ));
                 }),
             );
         }
         push(
             "model picker with no matches".to_owned(),
             app_with(|app| {
-                app.model_picker = Some(ModelPicker {
-                    items: model_items(3),
-                    query: LineEditor::at_end("zzzz"),
-                    selected: 0,
-                });
+                app.model_picker =
+                    Some(app.model_picker_with(model_items(3), LineEditor::at_end("zzzz"), 0));
             }),
         );
         push(
             "model picker scrolled".to_owned(),
             app_with(|app| {
-                app.model_picker = Some(ModelPicker {
-                    items: model_items(11),
-                    query: LineEditor::default(),
-                    selected: 10,
-                });
+                app.model_picker =
+                    Some(app.model_picker_with(model_items(11), LineEditor::default(), 10));
             }),
         );
         push(
             "model picker without descriptions".to_owned(),
             app_with(|app| {
-                app.model_picker = Some(ModelPicker {
-                    items: vec![model_item("test-provider/model-0", "")],
-                    query: LineEditor::default(),
-                    selected: 0,
-                });
+                app.model_picker = Some(app.model_picker_with(
+                    vec![model_item("test-provider/model-0", "")],
+                    LineEditor::default(),
+                    0,
+                ));
             }),
         );
         push(
@@ -2639,32 +3013,26 @@ mod tests {
                 app.scoped_models =
                     scoped_models(&["test-provider/model-0", "test-provider/model-2"]);
                 app.model_picker_scope = ModelScope::Scoped;
-                app.model_picker = Some(ModelPicker {
-                    items: model_items(4),
-                    query: LineEditor::default(),
-                    selected: 1,
-                });
+                app.model_picker =
+                    Some(app.model_picker_with(model_items(4), LineEditor::default(), 1));
             }),
         );
         push(
             "model picker all beside a scope".to_owned(),
             app_with(|app| {
                 app.scoped_models = scoped_models(&["test-provider/model-1"]);
-                app.model_picker = Some(ModelPicker {
-                    items: model_items(4),
-                    query: LineEditor::at_end("model"),
-                    selected: 2,
-                });
+                app.model_picker =
+                    Some(app.model_picker_with(model_items(4), LineEditor::at_end("model"), 2));
             }),
         );
         push(
             "model picker with a long filter".to_owned(),
             app_with(|app| {
-                app.model_picker = Some(ModelPicker {
-                    items: model_items(3),
-                    query: LineEditor::at_end("x".repeat(100)),
-                    selected: 0,
-                });
+                app.model_picker = Some(app.model_picker_with(
+                    model_items(3),
+                    LineEditor::at_end("x".repeat(100)),
+                    0,
+                ));
             }),
         );
 
@@ -2814,11 +3182,8 @@ mod tests {
                     selected: 0,
                 });
                 app.current_model_value = Some("test-provider/model-1".to_owned());
-                app.model_picker = Some(ModelPicker {
-                    items: model_items(4),
-                    query: LineEditor::at_end("model"),
-                    selected: 3,
-                });
+                app.model_picker =
+                    Some(app.model_picker_with(model_items(4), LineEditor::at_end("model"), 3));
                 app.scoped_models_editor = Some(ScopedModelsEditor {
                     items: scoped_items(12),
                     selected: 11,
@@ -2879,6 +3244,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn rows_text(rows: &[Line<'static>]) -> Vec<String> {
+        rows.iter().map(row_text).collect()
+    }
+
+    #[test]
+    fn overlay_rows_are_reused_until_their_inputs_change() {
+        init_test_theme();
+        let mut app = app_with(|app| {
+            app.model_picker =
+                Some(app.model_picker_with(model_items(3), LineEditor::default(), 0));
+            app.show_streaming_tool_details = true;
+            app.streaming_tool_calls
+                .insert(0, streaming_call("call", "bash", "{}"));
+        });
+
+        let first = rows_text(&transcript_dock(&app, 80, 80).0);
+        let second = rows_text(&transcript_dock(&app, 80, 80).0);
+        assert_eq!(first, second, "the same picker state paints the same dock");
+        assert_eq!(
+            app.overlay_rows.borrow().hits,
+            1,
+            "the second build reuses the cached dock rows"
+        );
+        let wider = rows_text(&transcript_dock(&app, 120, 120).0);
+        assert_ne!(
+            first, wider,
+            "a width change rebuilds the wrapped dock rows"
+        );
+
+        let first = rows_text(&transcript_document(&app));
+        let second = rows_text(&transcript_document(&app));
+        assert_eq!(first, second);
+        assert_eq!(
+            app.overlay_rows.borrow().hits,
+            2,
+            "the unchanged document reuses its rows"
+        );
+
+        app.streaming_tool_calls
+            .get_mut(&0)
+            .expect("the streamed call")
+            .arguments
+            .push_str("\"command\":\"make\"");
+        let changed = rows_text(&transcript_document(&app));
+        assert_ne!(first, changed, "a tool-call delta rebuilds the document");
+        assert_eq!(
+            app.overlay_rows.borrow().hits,
+            2,
+            "no hit was counted for the rebuild"
+        );
+
+        let before = rows_text(&transcript_dock(&app, 80, 80).0);
+        app.model_picker.as_mut().expect("the picker").selected = 1;
+        let after = rows_text(&transcript_dock(&app, 80, 80).0);
+        assert_ne!(before, after, "a selection change rebuilds the dock");
+    }
+
+    #[test]
+    fn a_current_model_change_rebuilds_the_dock_rows() {
+        let mut app = app_with(|app| {
+            app.model_picker =
+                Some(app.model_picker_with(model_items(3), LineEditor::default(), 0));
+            app.current_model_value = Some("test-provider/model-0".to_owned());
+        });
+        let before = rows_text(&transcript_dock(&app, 80, 80).0);
+        let _ = rows_text(&transcript_dock(&app, 80, 80).0);
+        assert_eq!(
+            app.overlay_rows.borrow().hits,
+            1,
+            "the unchanged current model reuses the cached dock rows"
+        );
+
+        app.current_model_value = Some("test-provider/model-1".to_owned());
+        let after = rows_text(&transcript_dock(&app, 80, 80).0);
+        assert_ne!(before, after, "the check mark follows the current model");
+        assert_eq!(
+            app.overlay_rows.borrow().hits,
+            1,
+            "a current model change rebuilds the dock instead of reusing it"
+        );
     }
 
     #[test]
@@ -3094,11 +3541,8 @@ mod tests {
         init_test_theme();
         let app = app_with(|app| {
             app.default_model_value = Some("test-provider/model-1".to_owned());
-            app.model_picker = Some(ModelPicker {
-                items: model_items(3),
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(3), LineEditor::default(), 0));
         });
         let rows = model_picker(&app, 80);
         let default_row = rows
@@ -3122,11 +3566,11 @@ mod tests {
 
         let app = app_with(|app| {
             app.default_model_value = Some("test-provider/model-0".to_owned());
-            app.model_picker = Some(ModelPicker {
-                items: vec![model_item("test-provider/model-0", "")],
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker = Some(app.model_picker_with(
+                vec![model_item("test-provider/model-0", "")],
+                LineEditor::default(),
+                0,
+            ));
         });
         let rows = model_picker(&app, 80);
         assert!(
@@ -3147,15 +3591,15 @@ mod tests {
         let app = app_with(|app| {
             app.current_model_value = Some("test-provider/model-0".to_owned());
             app.default_model_value = Some("test-provider/model-1".to_owned());
-            app.model_picker = Some(ModelPicker {
-                items: vec![
+            app.model_picker = Some(app.model_picker_with(
+                vec![
                     model_item("test-provider/model-0", "Model 0"),
                     model_item("test-provider/model-1", "Fancy Model"),
                     model_item("test-provider/org/model-2", "Org Model 2"),
                 ],
-                query: LineEditor::default(),
-                selected: 1,
-            });
+                LineEditor::default(),
+                1,
+            ));
         });
         let rows = model_picker(&app, 80);
 
@@ -3180,11 +3624,8 @@ mod tests {
     fn model_picker_tail_rows_show_the_selected_model_name() {
         init_test_theme();
         let app = app_with(|app| {
-            app.model_picker = Some(ModelPicker {
-                items: model_items(3),
-                query: LineEditor::default(),
-                selected: 1,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(3), LineEditor::default(), 1));
         });
         let rows = model_picker(&app, 80);
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
@@ -3206,11 +3647,7 @@ mod tests {
         );
 
         let app = app_with(|app| {
-            app.model_picker = Some(ModelPicker {
-                items: Vec::new(),
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker = Some(app.model_picker_with(Vec::new(), LineEditor::default(), 0));
         });
         let rows = model_picker(&app, 80);
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
@@ -3232,11 +3669,8 @@ mod tests {
                 request_id: 1,
                 provider: "test-provider".to_owned(),
             });
-            app.model_picker = Some(ModelPicker {
-                items: model_items(2),
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(2), LineEditor::default(), 0));
         });
         let rows = model_picker(&app, 80);
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
@@ -3252,11 +3686,8 @@ mod tests {
 
         let app = app_with(|app| {
             app.status = "Model catalog refresh failed: network unavailable".to_owned();
-            app.model_picker = Some(ModelPicker {
-                items: model_items(2),
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(2), LineEditor::default(), 0));
         });
         let rows = model_picker(&app, 80);
         let failed = rows
@@ -3278,11 +3709,8 @@ mod tests {
     fn model_picker_warns_without_a_scoped_model_list() {
         init_test_theme();
         let app = app_with(|app| {
-            app.model_picker = Some(ModelPicker {
-                items: model_items(2),
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(2), LineEditor::default(), 0));
         });
         let rows = model_picker(&app, 120);
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
@@ -3307,11 +3735,8 @@ mod tests {
         let app = app_with(|app| {
             app.scoped_models = scoped_models(&["test-provider/model-0", "test-provider/model-1"]);
             app.model_picker_scope = ModelScope::All;
-            app.model_picker = Some(ModelPicker {
-                items: model_items(2),
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(2), LineEditor::default(), 0));
         });
         let rows = model_picker(&app, 80);
         assert_eq!(row_text(&rows[2]), "Scope: all | scoped");
@@ -3327,11 +3752,8 @@ mod tests {
     fn model_picker_filter_row_renders_a_block_cursor_and_clips_to_width() {
         init_test_theme();
         let app = app_with(|app| {
-            app.model_picker = Some(ModelPicker {
-                items: model_items(3),
-                query: LineEditor::at_end("mod"),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(3), LineEditor::at_end("mod"), 0));
         });
         let rows = model_picker(&app, 80);
         let row = query_row(&rows);
@@ -3345,11 +3767,8 @@ mod tests {
         );
 
         let app = app_with(|app| {
-            app.model_picker = Some(ModelPicker {
-                items: model_items(3),
-                query: LineEditor::at_end("x".repeat(100)),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(3), LineEditor::at_end("x".repeat(100)), 0));
         });
         let rows = model_picker(&app, 20);
         let row = query_row(&rows);
@@ -3378,11 +3797,8 @@ mod tests {
         init_test_theme();
 
         let model = app_with(|app| {
-            app.model_picker = Some(ModelPicker {
-                items: model_items(2),
-                query: LineEditor::at("abc", 1),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(2), LineEditor::at("abc", 1), 0));
         });
         let rows = model_picker(&model, 40);
         let row = query_row(&rows);
@@ -3396,6 +3812,7 @@ mod tests {
         let session = app_with(|app| {
             let mut picker = session_picker_state(session_items(2), 0, None);
             picker.query = LineEditor::at("abc", 1);
+            picker.refilter();
             app.session_picker = Some(picker);
         });
         let rows = session_picker(&session, 40);
@@ -3426,11 +3843,8 @@ mod tests {
         let long = "0123456789".repeat(6);
 
         let model = app_with(|app| {
-            app.model_picker = Some(ModelPicker {
-                items: model_items(2),
-                query: LineEditor::at_end(long.clone()),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(2), LineEditor::at_end(long.clone()), 0));
         });
         let rows = model_picker(&model, 20);
         let row = query_row(&rows);
@@ -3448,11 +3862,8 @@ mod tests {
         );
 
         let model = app_with(|app| {
-            app.model_picker = Some(ModelPicker {
-                items: model_items(2),
-                query: LineEditor::at(long.clone(), 0),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(2), LineEditor::at(long.clone(), 0), 0));
         });
         let rows = model_picker(&model, 20);
         let row = query_row(&rows);
@@ -3466,6 +3877,7 @@ mod tests {
         let session = app_with(|app| {
             let mut picker = session_picker_state(session_items(2), 0, None);
             picker.query = LineEditor::at_end(long.clone());
+            picker.refilter();
             app.session_picker = Some(picker);
         });
         let rows = session_picker(&session, 20);
@@ -3496,11 +3908,8 @@ mod tests {
         let app = app_with(|app| {
             app.scoped_models = scoped_models(&["test-provider/model-0", "test-provider/model-2"]);
             app.model_picker_scope = ModelScope::Scoped;
-            app.model_picker = Some(ModelPicker {
-                items: model_items(4),
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(4), LineEditor::default(), 0));
         });
         let rows = model_picker(&app, 80);
         assert_eq!(row_text(&rows[2]), "Scope: all | scoped");
@@ -3532,8 +3941,11 @@ mod tests {
         }
         let mut picker = session_picker_state(items, 0, None);
         picker.query = LineEditor::at_end("SESSION 2");
+        picker.refilter();
         picker.scope = SessionScope::Current;
+        picker.refilter();
         picker.current_dir = Some(PathBuf::from("/work/project"));
+        picker.refilter();
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 80);
@@ -3556,6 +3968,7 @@ mod tests {
         init_test_theme();
         let mut picker = session_picker_state(session_items(1), 0, None);
         picker.scope = SessionScope::Current;
+        picker.refilter();
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 100);
@@ -3592,7 +4005,9 @@ mod tests {
         init_test_theme();
         let mut picker = session_picker_state(session_items(1), 0, None);
         picker.sort = SessionSort::Name;
+        picker.refilter();
         picker.named_only = true;
+        picker.refilter();
         let app = app_with(|app| app.session_picker = Some(picker));
         let header = row_text(&session_picker(&app, 120)[1]);
         assert!(
@@ -3798,6 +4213,7 @@ mod tests {
         init_test_theme();
         let mut picker = session_picker_state(session_items(2), 0, None);
         picker.named_only = true;
+        picker.refilter();
         let app = app_with(|app| app.session_picker = Some(picker));
         assert_eq!(
             row_text(&session_picker(&app, 80)[5]),
@@ -3807,7 +4223,9 @@ mod tests {
 
         let mut picker = session_picker_state(session_items(2), 0, None);
         picker.scope = SessionScope::Current;
+        picker.refilter();
         picker.current_dir = Some(PathBuf::from("/work/project"));
+        picker.refilter();
         let app = app_with(|app| app.session_picker = Some(picker));
         assert_eq!(
             row_text(&session_picker(&app, 80)[5]),
@@ -4338,11 +4756,8 @@ mod tests {
 
         let model = app_with(|app| {
             app.scoped_models = scoped_models(&["test-provider/model-0"]);
-            app.model_picker = Some(ModelPicker {
-                items: model_items(3),
-                query: LineEditor::default(),
-                selected: 0,
-            });
+            app.model_picker =
+                Some(app.model_picker_with(model_items(3), LineEditor::default(), 0));
         });
         let rows = model_picker(&model, 240);
         assert_panel_hint(

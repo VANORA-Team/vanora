@@ -9,9 +9,18 @@ use axum::{
 use axum_server::tls_rustls::RustlsConfig;
 use serde::Deserialize;
 use serde_json::json;
-use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    num::NonZeroUsize,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 use tokio::{net::TcpListener, sync::broadcast, sync::oneshot};
-use vanora_core::{EntryId, ImageContent, SessionForkPosition, SessionId, SessionSnapshot};
+use vanora_core::{
+    EntryId, ImageContent, SessionForkPosition, SessionId, SessionSnapshot, SessionStore,
+};
 use vanora_protocol::{PROTOCOL_VERSION, SessionArchiveResponse};
 
 use crate::access::{AuthenticatedPrincipal, active_grant_for_connection};
@@ -26,6 +35,7 @@ use crate::durable::{
     get_durable_submission, get_durable_task, list_durable_tasks, submit_durable_task,
 };
 use crate::remote::session_websocket;
+use crate::sync::mutex_lock;
 use crate::{session_export, session_history, session_requests};
 
 use anyhow::Context;
@@ -35,6 +45,9 @@ use std::time::Duration;
 pub(crate) const SESSION_ERROR_CODE_HEADER: &str = "x-vanora-error-code";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// Parsed saved-session snapshots kept for repeated history pages. Each entry
+/// is one full session, so the bound stays small.
+const SAVED_SESSION_CACHE_ENTRIES: usize = 4;
 
 /// Identify terminal access failures and retryable restoration errors.
 pub(crate) fn session_access_error_response(error: SessionAccessError) -> Response {
@@ -87,6 +100,7 @@ pub(crate) struct ServerState {
     pub(crate) owner_token: Arc<str>,
     pub(crate) grants: Arc<SessionGrantStore>,
     pub(crate) grant_revocations: broadcast::Sender<SessionGrantId>,
+    saved_sessions: Arc<Mutex<SavedSessionCache>>,
 }
 
 impl ServerState {
@@ -219,6 +233,7 @@ async fn serve_inner(
         owner_token: Arc::from(owner_token),
         grants: Arc::new(grants),
         grant_revocations,
+        saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
     };
     let shutdown_signal = shutdown_signal()?;
     let mut app = Router::new()
@@ -722,16 +737,13 @@ pub(crate) async fn read_saved_http_session<T: Send + 'static>(
     state: &ServerState,
     principal: &AuthenticatedPrincipal,
     session_id: SessionId,
-    read: impl FnOnce(SessionSnapshot) -> Result<T, SessionHttpError> + Send + 'static,
+    read: impl FnOnce(Arc<SessionSnapshot>) -> Result<T, SessionHttpError> + Send + 'static,
 ) -> Result<T, SessionHttpError> {
     let sessions = state.sessions.clone();
+    let saved_sessions = Arc::clone(&state.saved_sessions);
     let result = tokio::task::spawn_blocking(move || {
         ensure_active_saved_session(&sessions, session_id)?;
-        let snapshot = sessions
-            .store
-            .load(session_id)
-            .map_err(SessionAccessError::from)
-            .map_err(saved_session_access_error)?;
+        let snapshot = cached_saved_snapshot(&sessions.store, &saved_sessions, session_id)?;
         read(snapshot)
     })
     .await;
@@ -739,6 +751,118 @@ pub(crate) async fn read_saved_http_session<T: Send + 'static>(
     recheck_session_grant(principal, session_id, &state.grants)?;
     ensure_active_saved_session(&state.sessions, session_id)?;
     result.map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))?
+}
+
+/// Statistics identifying the exact saved file a snapshot was parsed from.
+///
+/// Every writer appends to or atomically replaces the JSONL file, so a length
+/// or modification-time change means the next page must be parsed again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SavedFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl SavedFileStamp {
+    fn read(path: &std::path::Path) -> std::io::Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct SavedSessionCache {
+    entries: HashMap<SessionId, CachedSavedSession>,
+    order: VecDeque<SessionId>,
+}
+
+struct CachedSavedSession {
+    stamp: SavedFileStamp,
+    snapshot: Arc<SessionSnapshot>,
+}
+
+impl SavedSessionCache {
+    fn get(
+        &mut self,
+        session_id: SessionId,
+        stamp: SavedFileStamp,
+    ) -> Option<Arc<SessionSnapshot>> {
+        let cached = self.entries.get(&session_id)?;
+        if cached.stamp != stamp {
+            self.remove(session_id);
+            return None;
+        }
+        let snapshot = Arc::clone(&cached.snapshot);
+        self.touch(session_id);
+        Some(snapshot)
+    }
+
+    fn insert(
+        &mut self,
+        session_id: SessionId,
+        stamp: SavedFileStamp,
+        snapshot: Arc<SessionSnapshot>,
+    ) {
+        self.entries
+            .insert(session_id, CachedSavedSession { stamp, snapshot });
+        self.touch(session_id);
+        while self.entries.len() > SAVED_SESSION_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn invalidate(&mut self, session_id: SessionId) {
+        self.remove(session_id);
+    }
+
+    fn touch(&mut self, session_id: SessionId) {
+        self.order.retain(|cached| *cached != session_id);
+        self.order.push_back(session_id);
+    }
+
+    fn remove(&mut self, session_id: SessionId) {
+        self.entries.remove(&session_id);
+        self.order.retain(|cached| *cached != session_id);
+    }
+}
+
+/// Load one saved session, reusing its parsed snapshot while the file is
+/// unchanged. The stamps are read before and after the locked `SessionStore::load`
+/// and must match; a concurrent append therefore skips the cache instead of
+/// caching a snapshot under the wrong file state.
+fn cached_saved_snapshot(
+    store: &SessionStore,
+    cache: &Mutex<SavedSessionCache>,
+    session_id: SessionId,
+) -> Result<Arc<SessionSnapshot>, SessionHttpError> {
+    let path = store.session_path(session_id);
+    let stamp = SavedFileStamp::read(&path).ok();
+    if let Some(stamp) = stamp
+        && let Some(snapshot) = mutex_lock(cache).get(session_id, stamp)
+    {
+        return Ok(snapshot);
+    }
+    if stamp.is_none() {
+        mutex_lock(cache).invalidate(session_id);
+    }
+    let snapshot = store
+        .load(session_id)
+        .map_err(SessionAccessError::from)
+        .map_err(saved_session_access_error)?;
+    let snapshot = Arc::new(snapshot);
+    if let Some(stamp) = stamp
+        && SavedFileStamp::read(&path).ok() == Some(stamp)
+    {
+        mutex_lock(cache).insert(session_id, stamp, Arc::clone(&snapshot));
+    }
+    Ok(snapshot)
 }
 
 fn ensure_active_saved_session(
@@ -794,5 +918,122 @@ pub(crate) fn ensure_session_exists(
         Ok(())
     } else {
         Err(StatusCode::NOT_FOUND)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use vanora_core::SessionMetadata;
+
+    fn snapshot(id: SessionId) -> Arc<SessionSnapshot> {
+        Arc::new(SessionSnapshot {
+            id,
+            created_at_ms: 0,
+            metadata: SessionMetadata::new(json!({})),
+            entries: Vec::new(),
+            active_leaf: None,
+        })
+    }
+
+    fn stamp(len: u64) -> SavedFileStamp {
+        SavedFileStamp {
+            len,
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn saved_history_cache_reuses_a_snapshot_until_its_file_stamp_changes() {
+        let mut cache = SavedSessionCache::default();
+        let session_id = SessionId::new();
+        let cached = snapshot(session_id);
+        cache.insert(session_id, stamp(10), Arc::clone(&cached));
+
+        let reused = cache
+            .get(session_id, stamp(10))
+            .expect("unchanged file reuses the parsed snapshot");
+        assert!(Arc::ptr_eq(&reused, &cached));
+        assert!(
+            cache.get(session_id, stamp(11)).is_none(),
+            "a changed file stamp invalidates the cached snapshot"
+        );
+        assert!(
+            cache.get(session_id, stamp(10)).is_none(),
+            "the invalidated snapshot is not served again"
+        );
+    }
+
+    #[test]
+    fn saved_history_cache_keeps_the_most_recent_sessions_within_its_bound() {
+        let mut cache = SavedSessionCache::default();
+        let sessions = (0..=SAVED_SESSION_CACHE_ENTRIES)
+            .map(|_| SessionId::new())
+            .collect::<Vec<_>>();
+        for session_id in &sessions[..SAVED_SESSION_CACHE_ENTRIES] {
+            cache.insert(*session_id, stamp(1), snapshot(*session_id));
+        }
+        assert!(
+            cache
+                .get(sessions[0], stamp(1))
+                .is_some_and(|snapshot| snapshot.id == sessions[0]),
+            "reading an entry refreshes it"
+        );
+
+        cache.insert(
+            sessions[SAVED_SESSION_CACHE_ENTRIES],
+            stamp(1),
+            snapshot(sessions[SAVED_SESSION_CACHE_ENTRIES]),
+        );
+
+        assert!(
+            cache.get(sessions[0], stamp(1)).is_some(),
+            "the recently read session survives eviction"
+        );
+        assert!(
+            cache.get(sessions[1], stamp(1)).is_none(),
+            "the least recently used session is evicted"
+        );
+        assert_eq!(cache.entries.len(), SAVED_SESSION_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn saved_history_cache_reuses_the_snapshot_through_the_request_path() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = SessionStore::project(directory.path());
+        let session = store
+            .create(SessionMetadata::new(json!({})))
+            .expect("create session");
+        store
+            .append(
+                session.id,
+                "message",
+                json!({"type": "user", "payload": "one"}),
+            )
+            .expect("append first message");
+        let cache = Mutex::new(SavedSessionCache::default());
+
+        let first = cached_saved_snapshot(&store, &cache, session.id)
+            .unwrap_or_else(|_| panic!("first load failed"));
+        let second = cached_saved_snapshot(&store, &cache, session.id)
+            .unwrap_or_else(|_| panic!("cached load failed"));
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "an unchanged file reuses the parsed snapshot without loading it again"
+        );
+
+        store
+            .append(
+                session.id,
+                "message",
+                json!({"type": "user", "payload": "two"}),
+            )
+            .expect("append second message");
+        let third = cached_saved_snapshot(&store, &cache, session.id)
+            .unwrap_or_else(|_| panic!("reload failed"));
+        assert!(!Arc::ptr_eq(&second, &third));
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(third.entries.len(), 2);
     }
 }
