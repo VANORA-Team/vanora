@@ -6674,6 +6674,7 @@ fn pi_select_actions_route_picker_navigation_and_confirmation() {
 
 #[test]
 fn model_picker_tab_toggles_scope_when_scoped_models_exist() {
+    init_test_theme();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let items = || {
         vec![
