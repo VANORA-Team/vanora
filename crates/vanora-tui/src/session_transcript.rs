@@ -145,43 +145,33 @@ pub(crate) fn transcript_from_snapshot(
     Ok(transcript)
 }
 
-/// Width of the dim rules that frame a summary card. The transcript is a text buffer without a
-/// known terminal width, so a card uses a fixed rule instead of drawing to the live width.
-pub(crate) const SUMMARY_CARD_RULE_WIDTH: usize = 60;
-
-/// Appends a summary entry as a card: dim rule, coloured title, markdown summary, optional dim
-/// details, dim rule.
+/// Appends a summary entry as pi's collapsible card: the marker that names the card and its
+/// entry, the markdown summary the open card shows, and the end marker.
+///
+/// The card's rows are rendered from the markers at paint time, so its collapsed and expanded
+/// shapes both come from the same stored text.
 pub(crate) fn append_summary_card(
     transcript: &mut Transcript,
-    title: &str,
-    title_color: &str,
-    details: &str,
+    kind: SummaryCardKind,
+    id: EntryId,
+    tokens_before: u64,
     summary: &str,
-    empty_notice: &str,
 ) {
     if !transcript.is_empty() && !transcript.ends_with('\n') {
         transcript.push('\n');
     }
     transcript.push('\n');
-    let rule = "─".repeat(SUMMARY_CARD_RULE_WIDTH);
-    transcript.push_theme_style("dim", None, &rule);
-    transcript.push('\n');
-    transcript.push_theme_style(title_color, None, title);
-    transcript.push('\n');
-    if summary.trim().is_empty() {
-        transcript.push_theme_style("dim", None, empty_notice);
-        transcript.push('\n');
-    } else {
+    transcript.begin_theme_style("customMessageText", Some("customMessageBg"));
+    transcript.push_escaped_str(&summary_card_marker(kind, tokens_before, id));
+    let summary = sanitize_terminal_text(summary);
+    if !summary.trim().is_empty() {
         transcript.begin_markdown();
-        transcript.push_str(&sanitize_terminal_text(summary));
+        transcript.push_str(&summary);
         transcript.end_markdown();
         transcript.push('\n');
     }
-    if !details.is_empty() {
-        transcript.push_theme_style("dim", None, details);
-        transcript.push('\n');
-    }
-    transcript.push_theme_style("dim", None, &rule);
+    transcript.push_escaped_str(SUMMARY_CARD_END_MARKER);
+    transcript.end_theme_style();
     transcript.push('\n');
 }
 
@@ -192,23 +182,12 @@ pub(crate) fn append_branch_summary(
     let Some(data) = BranchSummaryData::from_entry(entry) else {
         return;
     };
-    let mut details = format!("from {}", sanitize_single_line(&data.from_id));
-    if let Some(total_tokens) = data
-        .usage
-        .as_ref()
-        .and_then(|usage| usage.get("total_tokens"))
-        .and_then(serde_json::Value::as_u64)
-        .filter(|tokens| *tokens > 0)
-    {
-        details.push_str(&format!(" · {total_tokens} tokens"));
-    }
     append_summary_card(
         transcript,
-        "[branch summary]",
-        "warning",
-        &details,
+        SummaryCardKind::Branch,
+        entry.id,
+        0,
         &data.summary,
-        "Branch summary with no text summary.",
     );
 }
 
@@ -219,21 +198,12 @@ pub(crate) fn append_compaction_summary(
     let Some(data) = CompactionEntryData::from_entry(entry) else {
         return;
     };
-    let details = if data.tokens_before > 0 {
-        format!(
-            "estimated context before compaction: {} tokens",
-            data.tokens_before
-        )
-    } else {
-        String::new()
-    };
     append_summary_card(
         transcript,
-        "[compaction summary]",
-        "accent",
-        &details,
+        SummaryCardKind::Compaction,
+        entry.id,
+        data.tokens_before,
         &data.summary,
-        "Provider-native compaction with no text summary.",
     );
 }
 

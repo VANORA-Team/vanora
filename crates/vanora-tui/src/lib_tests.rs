@@ -426,6 +426,8 @@ fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
         workspace_root: None,
         hide_thinking: false,
         toggled_thinking: &app.toggled_thinking_runs,
+        summary_cards_expanded: false,
+        toggled_summary_cards: &HashSet::new(),
         tool_details_key: "Ctrl+O",
     };
     let (bands, rows, hits) = transcript.with_rendered(&request, |rendered| {
@@ -514,6 +516,8 @@ fn cached_user_prompt_lines_open_each_band_run() {
                 workspace_root: None,
                 hide_thinking: false,
                 toggled_thinking: &toggled,
+                summary_cards_expanded: false,
+                toggled_summary_cards: &HashSet::new(),
                 tool_details_key: "Ctrl+O",
             },
             |rendered| {
@@ -1000,6 +1004,8 @@ fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
         workspace_root: None,
         hide_thinking: false,
         toggled_thinking: &app.toggled_thinking_runs,
+        summary_cards_expanded: false,
+        toggled_summary_cards: &HashSet::new(),
         tool_details_key: "Ctrl+O",
     };
     let expanded = app.transcript.with_rendered(&expanded_request, |rendered| {
@@ -1024,6 +1030,8 @@ fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
         workspace_root: None,
         hide_thinking: false,
         toggled_thinking: &app.toggled_thinking_runs,
+        summary_cards_expanded: false,
+        toggled_summary_cards: &HashSet::new(),
         tool_details_key: "Ctrl+O",
     };
     let collapsed = app
@@ -1154,6 +1162,8 @@ fn thinking_rows(
             workspace_root: None,
             hide_thinking,
             toggled_thinking: toggled,
+            summary_cards_expanded: false,
+            toggled_summary_cards: &HashSet::new(),
             tool_details_key: "Ctrl+O",
         },
         |rendered| {
@@ -1458,6 +1468,11 @@ fn legacy_render_transcript(
                 in_thinking = false;
                 rest = &rest[THINKING_END_MARKER.len()..];
             }
+            // The oracle predates summary cards and its transcripts never carry them: the
+            // marker scan above does not look for their markers.
+            TranscriptMarkerKind::SummaryCardStart | TranscriptMarkerKind::SummaryCardEnd => {
+                unreachable!("the frozen oracle does not render summary cards")
+            }
             TranscriptMarkerKind::ThemeStyle => {
                 if rest.starts_with(TRANSCRIPT_THEME_STYLE_END_MARKER) {
                     if let Some(start) = band_start.take() {
@@ -1568,6 +1583,8 @@ fn user_message_rows_paint_a_full_width_band() {
                 workspace_root: None,
                 hide_thinking: false,
                 toggled_thinking: &HashSet::new(),
+                summary_cards_expanded: false,
+                toggled_summary_cards: &HashSet::new(),
                 tool_details_key: "Ctrl+O",
             },
             |rendered| {
@@ -1704,6 +1721,8 @@ fn render_cache_assert_matches_legacy(
             workspace_root: None,
             hide_thinking,
             toggled_thinking: &HashSet::new(),
+            summary_cards_expanded: false,
+            toggled_summary_cards: &HashSet::new(),
             tool_details_key: "Ctrl+O",
         },
         |rendered| {
@@ -1886,6 +1905,8 @@ fn cached_render_matches_the_legacy_renderer_for_every_key() {
                                 workspace_root: None,
                                 hide_thinking,
                                 toggled_thinking: &HashSet::new(),
+                                summary_cards_expanded: false,
+                                toggled_summary_cards: &HashSet::new(),
                                 tool_details_key: "Ctrl+O",
                             },
                             |rendered| {
@@ -1939,6 +1960,8 @@ fn cached_lines_match_wrapping_the_legacy_render() {
                                 workspace_root: None,
                                 hide_thinking,
                                 toggled_thinking: &HashSet::new(),
+                                summary_cards_expanded: false,
+                                toggled_summary_cards: &HashSet::new(),
                                 tool_details_key: "Ctrl+O",
                             },
                             |rendered| {
@@ -2012,6 +2035,8 @@ fn cached_rows(transcript: &Transcript, width: usize) -> Vec<Line<'static>> {
             workspace_root: None,
             hide_thinking: false,
             toggled_thinking: &HashSet::new(),
+            summary_cards_expanded: false,
+            toggled_summary_cards: &HashSet::new(),
             tool_details_key: "Ctrl+O",
         },
         |rendered| {
@@ -2204,6 +2229,8 @@ fn transcript_view_lines_match_wrapping_the_concatenated_body() {
                 workspace_root: None,
                 hide_thinking: false,
                 toggled_thinking: &HashSet::new(),
+                summary_cards_expanded: false,
+                toggled_summary_cards: &HashSet::new(),
                 tool_details_key: "Ctrl+O",
             };
             for overlay in &overlays {
@@ -2280,6 +2307,8 @@ fn cached_tool_detail_lines_follow_transcript_order() {
             workspace_root: None,
             hide_thinking: false,
             toggled_thinking: &HashSet::new(),
+            summary_cards_expanded: false,
+            toggled_summary_cards: &HashSet::new(),
             tool_details_key: "Ctrl+O",
         },
         |rendered| {
@@ -2332,6 +2361,8 @@ fn tool_card_cache_reuses_the_cards_a_rebuild_does_not_change() {
                 workspace_root: None,
                 hide_thinking: false,
                 toggled_thinking: &toggled,
+                summary_cards_expanded: false,
+                toggled_summary_cards: &HashSet::new(),
                 tool_details_key: "Ctrl+O",
             },
             |rendered| {
@@ -5961,55 +5992,38 @@ fn tool_summary_paths_shorten_home_and_workspace_without_changing_input() {
     assert!(bash.input.get("command").and_then(Value::as_str).is_some());
 }
 
-#[test]
-fn compaction_entries_render_in_transcripts_and_session_trees() {
-    let user = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
-        parent_id: None,
-        created_at_ms: 0,
-        kind: "message".to_owned(),
-        data: json!({"type": "user", "payload": "earlier prompt"}),
+/// The rendered rows of `app`'s transcript with its summary-card state, the styled rows, and the
+/// click target of every row a summary card occupies.
+fn render_summary_cards(app: &App) -> (Vec<String>, Vec<Line<'static>>, Vec<(EntryId, usize)>) {
+    let tool_details_key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
+    let request = TranscriptRenderRequest {
+        expanded: &app.expanded_tool_details,
+        all_tool_details_expanded: app.all_tool_details_expanded,
+        focused: None,
+        width: 80,
+        workspace_root: None,
+        hide_thinking: !app.show_thinking_blocks,
+        toggled_thinking: &app.toggled_thinking_runs,
+        summary_cards_expanded: app.summary_cards_expanded,
+        toggled_summary_cards: &app.toggled_summary_cards,
+        tool_details_key: &tool_details_key,
     };
-    let compaction = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
-        parent_id: Some(user.id),
-        created_at_ms: 1,
-        kind: COMPACTION_ENTRY_KIND.to_owned(),
-        data: json!({
-            "summary": "checkpoint summary text",
-            "firstKeptEntryId": user.id.to_string(),
-            "tokensBefore": 12_345,
-            "details": {"kind": "vanora_compaction_checkpoint"},
-            "fromHook": false
-        }),
-    };
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
-        created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
-        active_leaf: Some(compaction.id),
-        entries: vec![user, compaction],
-    };
-
-    let transcript = transcript_from_snapshot(&snapshot).unwrap();
-    assert!(transcript.text.contains("[compaction summary]"));
-    assert!(
-        transcript
-            .text
-            .contains("estimated context before compaction: 12345 tokens")
-    );
-    assert!(transcript.text.contains("checkpoint summary text"));
-
-    let (text, _) = session_tree_entry_text(
-        COMPACTION_ENTRY_KIND,
-        &json!({"summary": "checkpoint summary text", "tokensBefore": 12_345}),
-        &HashMap::new(),
-    );
-    assert_eq!(text, "compaction: checkpoint summary text");
+    app.transcript.with_rendered(&request, |rendered| {
+        let lines = (0..rendered.line_count())
+            .map(|index| rendered.line(index).clone())
+            .collect::<Vec<_>>();
+        let rows = lines.iter().map(line_text).collect::<Vec<_>>();
+        (rows, lines, rendered.summary_card_hit_lines().to_vec())
+    })
 }
 
-#[test]
-fn branch_summary_and_compaction_render_as_ordered_summary_cards() {
+/// An assistant reply followed by a branch summary and a compaction checkpoint, in transcript
+/// order, with the ids of the two summary entries.
+fn summary_card_snapshot() -> (
+    vanora_core::SessionSnapshot,
+    vanora_core::EntryId,
+    vanora_core::EntryId,
+) {
     let user = vanora_core::SessionEntry {
         id: vanora_core::EntryId::new(),
         parent_id: None,
@@ -6056,70 +6070,83 @@ fn branch_summary_and_compaction_render_as_ordered_summary_cards() {
             "fromHook": false
         }),
     };
+    let branch_id = branch_summary.id;
+    let compaction_id = compaction.id;
     let snapshot = vanora_core::SessionSnapshot {
         id: vanora_core::SessionId::new(),
         created_at_ms: 0,
         metadata: vanora_core::SessionMetadata::empty(),
-        active_leaf: Some(compaction.id),
-        entries: vec![user, assistant, branch_summary.clone(), compaction],
+        active_leaf: Some(compaction_id),
+        entries: vec![user, assistant, branch_summary, compaction],
     };
-
-    let transcript = transcript_from_snapshot(&snapshot).unwrap();
-    let text = &transcript.text;
-    let rule = "─".repeat(SUMMARY_CARD_RULE_WIDTH);
-    let rule_offsets = text
-        .match_indices(&rule)
-        .map(|(offset, _)| offset)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        rule_offsets.len(),
-        4,
-        "one top and bottom rule per card: {text}"
-    );
-
-    let branch_title = text.find("[branch summary]").expect("branch card title");
-    let branch_from = text
-        .find(&format!(
-            "from {}",
-            branch_summary.data["fromId"].as_str().unwrap()
-        ))
-        .expect("branch card source entry");
-    let branch_tokens = text.find("· 15 tokens").expect("branch card tokens");
-    let branch_body = text
-        .find("branch summary text")
-        .expect("branch summary body");
-    let compaction_title = text
-        .find("[compaction summary]")
-        .expect("compaction card title");
-    let compaction_tokens = text
-        .find("estimated context before compaction: 12345 tokens")
-        .expect("compaction card tokens");
-    let compaction_body = text
-        .find("checkpoint summary text")
-        .expect("compaction summary body");
-    let reply = text.find("earlier reply").expect("assistant reply");
-
-    assert!(reply < rule_offsets[0], "branch card opens after the reply");
-    assert!(rule_offsets[0] < branch_title);
-    assert!(branch_title < branch_body);
-    assert!(branch_body < branch_from);
-    assert!(branch_from < branch_tokens);
-    assert!(
-        branch_tokens < rule_offsets[1],
-        "branch card closes after its details"
-    );
-    assert!(rule_offsets[1] < compaction_title);
-    assert!(compaction_title < compaction_body);
-    assert!(compaction_body < compaction_tokens);
-    assert!(
-        compaction_tokens < rule_offsets[3],
-        "compaction card closes after its details"
-    );
-    assert!(text.ends_with('\n'));
+    (snapshot, branch_id, compaction_id)
 }
 
 #[test]
-fn empty_summary_cards_render_fallback_notices() {
+fn compaction_entries_render_in_transcripts_and_session_trees() {
+    init_test_theme();
+    let (snapshot, _, _) = summary_card_snapshot();
+    let transcript = transcript_from_snapshot(&snapshot).unwrap();
+    assert!(transcript.text.contains("checkpoint summary text"));
+
+    let mut app = test_app();
+    app.transcript = transcript;
+    let (rows, _, _) = render_summary_cards(&app);
+    let text = rows.join("\n");
+    assert!(text.contains("[compaction]"));
+    assert!(text.contains("Compacted from 12345 tokens (ctrl+o to expand)"));
+    assert!(
+        !text.contains("checkpoint summary text"),
+        "the card starts collapsed: {text}"
+    );
+
+    let (text, _) = session_tree_entry_text(
+        COMPACTION_ENTRY_KIND,
+        &json!({"summary": "checkpoint summary text", "tokensBefore": 12_345}),
+        &HashMap::new(),
+    );
+    assert_eq!(text, "compaction: checkpoint summary text");
+}
+
+#[test]
+fn branch_summary_and_compaction_render_as_ordered_summary_cards() {
+    init_test_theme();
+    let (snapshot, _, _) = summary_card_snapshot();
+    let mut app = test_app();
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+    app.toggle_all_tool_details();
+
+    let (rows, _, _) = render_summary_cards(&app);
+    let text = rows.join("\n");
+    let reply = text.find("earlier reply").expect("assistant reply");
+    let branch_title = text.find("[branch]").expect("branch card title");
+    let branch_heading = text.find("Branch Summary").expect("branch card heading");
+    let branch_body = text
+        .find("branch summary text")
+        .expect("branch summary body");
+    let compaction_title = text.find("[compaction]").expect("compaction card title");
+    let compaction_heading = text
+        .find("Compacted from 12345 tokens")
+        .expect("compaction card heading");
+    let compaction_body = text
+        .find("checkpoint summary text")
+        .expect("compaction summary body");
+
+    assert!(reply < branch_title, "branch card opens after the reply");
+    assert!(branch_title < branch_heading);
+    assert!(branch_heading < branch_body);
+    assert!(branch_body < compaction_title);
+    assert!(compaction_title < compaction_heading);
+    assert!(compaction_heading < compaction_body);
+    assert!(!text.contains('\u{2500}'), "no rule frames the cards");
+    assert!(!text.contains("estimated context before compaction"));
+    assert!(!text.contains("from root"));
+    assert!(!text.contains("total_tokens"));
+}
+
+#[test]
+fn empty_summary_cards_render_only_their_labels() {
+    init_test_theme();
     let branch_summary = vanora_core::SessionEntry {
         id: vanora_core::EntryId::new(),
         parent_id: None,
@@ -6141,19 +6168,220 @@ fn empty_summary_cards_render_fallback_notices() {
         active_leaf: Some(compaction.id),
         entries: vec![branch_summary, compaction],
     };
+    let mut app = test_app();
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
 
-    let transcript = transcript_from_snapshot(&snapshot).unwrap();
-    let text = &transcript.text;
-    assert_eq!(
-        text.matches(&"─".repeat(SUMMARY_CARD_RULE_WIDTH)).count(),
-        4
+    let (rows, _, _) = render_summary_cards(&app);
+    let collapsed = rows.join("\n");
+    assert!(collapsed.contains("[branch]"));
+    assert!(collapsed.contains("Branch summary (ctrl+o to expand)"));
+    assert!(collapsed.contains("[compaction]"));
+    assert!(
+        collapsed.contains("Compacted (ctrl+o to expand)"),
+        "a compaction without a token count uses pi's fallback: {collapsed}"
     );
-    assert!(text.contains("[branch summary]"));
-    assert!(text.contains("from root"));
-    assert!(text.contains("Branch summary with no text summary."));
-    assert!(text.contains("[compaction summary]"));
-    assert!(text.contains("Provider-native compaction with no text summary."));
-    assert!(!text.contains("estimated context before compaction"));
+    assert!(!collapsed.contains("from root"));
+
+    app.toggle_all_tool_details();
+    let (rows, _, _) = render_summary_cards(&app);
+    let expanded = rows.join("\n");
+    assert!(expanded.contains("[branch]"));
+    assert!(expanded.contains("Branch Summary"));
+    assert!(expanded.contains("[compaction]"));
+    assert!(expanded.contains("Compacted"));
+    assert!(
+        !expanded.contains("with no text summary"),
+        "an empty card shows no invented fallback prose: {expanded}"
+    );
+}
+
+#[test]
+fn summary_cards_collapse_by_default_and_expand_per_card() {
+    init_test_theme();
+    let (snapshot, branch_id, compaction_id) = summary_card_snapshot();
+    let mut app = test_app();
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+
+    let (rows, _, _) = render_summary_cards(&app);
+    let collapsed = rows.join("\n");
+    assert!(collapsed.contains("[branch]"));
+    assert!(collapsed.contains("Branch summary (ctrl+o to expand)"));
+    assert!(collapsed.contains("[compaction]"));
+    assert!(collapsed.contains("Compacted from 12345 tokens (ctrl+o to expand)"));
+    assert!(!collapsed.contains("Branch Summary"));
+    assert!(!collapsed.contains("branch summary text"));
+    assert!(!collapsed.contains("checkpoint summary text"));
+
+    app.toggle_summary_card(compaction_id);
+    let (rows, _, _) = render_summary_cards(&app);
+    let expanded = rows.join("\n");
+    assert!(expanded.contains("[compaction]"));
+    assert!(expanded.contains("Compacted from 12345 tokens"));
+    assert!(expanded.contains("checkpoint summary text"));
+    assert!(
+        expanded.contains("Branch summary (ctrl+o to expand)"),
+        "the other card stays collapsed: {expanded}"
+    );
+    assert!(!expanded.contains("branch summary text"));
+    assert!(!app.toggled_summary_cards.contains(&branch_id));
+
+    app.toggle_summary_card(compaction_id);
+    let (rows, _, _) = render_summary_cards(&app);
+    assert_eq!(
+        rows.join("\n"),
+        collapsed,
+        "a second click on the card collapses it again"
+    );
+    assert!(app.toggled_summary_cards.is_empty());
+}
+
+#[test]
+fn the_expand_key_opens_every_summary_card() {
+    init_test_theme();
+    let (snapshot, _, compaction_id) = summary_card_snapshot();
+    let mut app = test_app();
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+
+    app.toggle_all_tool_details();
+    assert!(app.summary_cards_expanded);
+    let (rows, _, _) = render_summary_cards(&app);
+    let expanded = rows.join("\n");
+    assert!(expanded.contains("checkpoint summary text"));
+    assert!(expanded.contains("branch summary text"));
+
+    app.toggle_summary_card(compaction_id);
+    let (rows, _, _) = render_summary_cards(&app);
+    let flipped = rows.join("\n");
+    assert!(
+        !flipped.contains("checkpoint summary text"),
+        "a click flips one card against the open default: {flipped}"
+    );
+    assert!(flipped.contains("branch summary text"));
+
+    app.toggle_summary_card(compaction_id);
+    app.toggle_all_tool_details();
+    assert!(!app.summary_cards_expanded);
+    let (rows, _, _) = render_summary_cards(&app);
+    let collapsed = rows.join("\n");
+    assert!(collapsed.contains("Compacted from 12345 tokens (ctrl+o to expand)"));
+    assert!(collapsed.contains("Branch summary (ctrl+o to expand)"));
+}
+
+#[test]
+fn summary_card_rows_paint_the_custom_message_background() {
+    init_test_theme();
+    let (snapshot, _, _) = summary_card_snapshot();
+    let mut app = test_app();
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+    let background = theme::bg("customMessageBg").bg;
+
+    let (_, lines, _) = render_summary_cards(&app);
+    let label = lines
+        .iter()
+        .find(|line| line_text(line).contains("[compaction]"))
+        .expect("the collapsed compaction label row");
+    assert!(
+        label.spans.iter().all(|span| span.style.bg == background),
+        "the collapsed card paints the custom message background"
+    );
+
+    app.toggle_all_tool_details();
+    let (_, lines, _) = render_summary_cards(&app);
+    let body = lines
+        .iter()
+        .find(|line| line_text(line).contains("checkpoint summary text"))
+        .expect("the open compaction body row");
+    assert!(
+        body.spans.iter().all(|span| span.style.bg == background),
+        "the open card's markdown body keeps the custom message background"
+    );
+}
+
+#[test]
+fn every_row_of_a_summary_card_is_a_click_target() {
+    init_test_theme();
+    let (snapshot, branch_id, compaction_id) = summary_card_snapshot();
+    let mut app = test_app();
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+
+    let (rows, _, hits) = render_summary_cards(&app);
+    let label_row = rows
+        .iter()
+        .position(|row| row.contains("[compaction]"))
+        .expect("the compaction label row");
+    let summary_row = rows
+        .iter()
+        .position(|row| row.contains("Compacted from 12345 tokens"))
+        .expect("the compaction summary row");
+    assert!(hits.contains(&(compaction_id, label_row)));
+    assert!(hits.contains(&(compaction_id, summary_row)));
+    assert_eq!(
+        hits.iter()
+            .filter(|(card, _)| *card == compaction_id)
+            .count(),
+        3,
+        "a collapsed card's label, blank, and summary rows all toggle it"
+    );
+    assert!(hits.iter().any(|(card, _)| *card == branch_id));
+
+    app.toggle_all_tool_details();
+    let (rows, _, hits) = render_summary_cards(&app);
+    let body_row = rows
+        .iter()
+        .position(|row| row.contains("checkpoint summary text"))
+        .expect("the compaction body row");
+    assert!(
+        hits.contains(&(compaction_id, body_row)),
+        "the open card's body rows toggle it too"
+    );
+}
+
+#[test]
+fn clicking_a_summary_card_toggles_that_card() {
+    init_test_theme();
+    let (snapshot, branch_id, compaction_id) = summary_card_snapshot();
+    let mut app = test_app();
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+    app.copy_on_select = true;
+    app.transcript_selection = Some(TranscriptSelection {
+        dragged: false,
+        ..drag_selection((4, 1), (4, 1))
+    });
+    let rows = selection_rows(&[" [compaction]"], 1, 20);
+
+    assert!(apply_transcript_release(&mut app, &rows, &[], &[], &[(compaction_id, 4)]).is_none());
+    assert!(app.toggled_summary_cards.contains(&compaction_id));
+    assert!(!app.toggled_summary_cards.contains(&branch_id));
+
+    app.transcript_selection = Some(TranscriptSelection {
+        dragged: false,
+        ..drag_selection((4, 1), (4, 1))
+    });
+    assert!(apply_transcript_release(&mut app, &rows, &[], &[], &[(compaction_id, 4)]).is_none());
+    assert!(
+        app.toggled_summary_cards.is_empty(),
+        "a second click collapses the card"
+    );
+}
+
+#[test]
+fn summary_card_hint_names_the_configured_expand_key_in_lowercase() {
+    init_test_theme();
+    let path = std::env::temp_dir().join(format!(
+        "vanora-tui-summary-card-keymap-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&path, r#"{"app.tools.expand":"ctrl+n"}"#).unwrap();
+    let (snapshot, _, _) = summary_card_snapshot();
+    let mut app = test_app();
+    app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+
+    let (rows, _, _) = render_summary_cards(&app);
+    let text = rows.join("\n");
+    assert!(text.contains("Compacted from 12345 tokens (ctrl+n to expand)"));
+    assert!(text.contains("Branch summary (ctrl+n to expand)"));
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -9614,7 +9842,7 @@ fn copy_on_select_keeps_the_drag_selection_highlighted() {
     };
 
     assert_eq!(
-        apply_transcript_release(&mut app, &rows, &[], &[]).as_deref(),
+        apply_transcript_release(&mut app, &rows, &[], &[], &[]).as_deref(),
         Some("one\ntwo")
     );
     assert_eq!(
@@ -9626,7 +9854,7 @@ fn copy_on_select_keeps_the_drag_selection_highlighted() {
 
     app.copy_on_select = false;
     assert!(
-        apply_transcript_release(&mut app, &rows, &[], &[]).is_none(),
+        apply_transcript_release(&mut app, &rows, &[], &[], &[]).is_none(),
         "copy-on-select off copies nothing on release"
     );
     assert_eq!(
@@ -9654,7 +9882,7 @@ fn a_release_without_a_drag_toggles_its_row_and_ends_the_selection() {
         ..Default::default()
     };
 
-    assert!(apply_transcript_release(&mut app, &rows, &[], &[(3, 4)]).is_none());
+    assert!(apply_transcript_release(&mut app, &rows, &[], &[(3, 4)], &[]).is_none());
     assert_eq!(app.transcript_selection, None);
     assert!(
         app.toggled_thinking_runs.contains(&3),
@@ -9848,7 +10076,7 @@ fn a_triple_click_selects_the_whole_painted_row() {
         )
     );
     assert_eq!(
-        apply_transcript_release(&mut app, &rows, &[], &[]).as_deref(),
+        apply_transcript_release(&mut app, &rows, &[], &[], &[]).as_deref(),
         Some("three")
     );
 }
@@ -9865,7 +10093,7 @@ fn a_double_click_release_copies_its_word_and_skips_the_row_toggle() {
         .expect("the double click keeps its selection");
     assert_eq!((selection.anchor.column, selection.cursor.column), (5, 7));
     assert_eq!(
-        apply_transcript_release(&mut app, &rows, &[(9, 4)], &[(3, 4)]).as_deref(),
+        apply_transcript_release(&mut app, &rows, &[(9, 4)], &[(3, 4)], &[]).as_deref(),
         Some("two")
     );
     assert!(
@@ -9898,7 +10126,7 @@ fn a_single_click_still_toggles_the_tool_detail_it_landed_on() {
             .dragged
     );
     assert_eq!(
-        apply_transcript_release(&mut app, &rows, &[(id, 4)], &[]),
+        apply_transcript_release(&mut app, &rows, &[(id, 4)], &[], &[]),
         None
     );
     assert!(
@@ -12639,6 +12867,8 @@ fn a_tool_card_preview_paints_thumbnail_cells_the_placement_can_read() {
                 workspace_root: None,
                 hide_thinking: false,
                 toggled_thinking: &HashSet::new(),
+                summary_cards_expanded: false,
+                toggled_summary_cards: &HashSet::new(),
                 tool_details_key: "ctrl+o",
             },
             |rendered| {
@@ -12677,6 +12907,8 @@ fn an_inline_message_preview_paints_rows_the_placement_can_read() {
             workspace_root: None,
             hide_thinking: false,
             toggled_thinking: &HashSet::new(),
+            summary_cards_expanded: false,
+            toggled_summary_cards: &HashSet::new(),
             tool_details_key: "ctrl+o",
         },
         |rendered| {

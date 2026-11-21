@@ -180,12 +180,14 @@ pub(crate) fn apply_transcript_mouse_drag(
 ///
 /// Pi keeps a drag selection highlighted after copying it, so the selection survives the release
 /// and only a new press, the wheel, or a window change drops it. A release without a drag is a
-/// click: it still toggles the tool detail or thinking run it landed on and ends the selection.
+/// click: it still toggles the tool detail, thinking run, or summary card it landed on and ends the
+/// selection.
 pub(crate) fn apply_transcript_release(
     app: &mut App,
     rows: &TranscriptRows,
     tool_detail_rows: &[(u64, u16)],
     thinking_run_rows: &[(usize, u16)],
+    summary_card_rows: &[(EntryId, u16)],
 ) -> Option<String> {
     let selection = app.transcript_selection?;
     if selection.dragged {
@@ -207,6 +209,11 @@ pub(crate) fn apply_transcript_release(
         .find(|(_, row)| *row == selection.anchor.row)
     {
         app.toggle_thinking_run(*run);
+    } else if let Some((card, _)) = summary_card_rows
+        .iter()
+        .find(|(_, row)| *row == selection.anchor.row)
+    {
+        app.toggle_summary_card(*card);
     }
     None
 }

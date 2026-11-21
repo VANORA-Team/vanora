@@ -246,6 +246,14 @@ pub(crate) fn draw_transcript_lines(
                     .push((*run, row.min(usize::from(u16::MAX)) as u16));
             }
         }
+        for (card, line) in rendered.summary_card_hit_lines() {
+            let line = lines.document_line(*line);
+            if line >= start && line < end {
+                let row = transcript_start.saturating_add(line.saturating_sub(start));
+                hits.summary_cards
+                    .push((*card, row.min(usize::from(u16::MAX)) as u16));
+            }
+        }
     }
     let visible = end.saturating_sub(start).min(output_rows);
     let mut row = 0;
@@ -670,6 +678,8 @@ pub(crate) fn draw(
             workspace_root: app.workspace_root.as_deref(),
             hide_thinking: !app.show_thinking_blocks,
             toggled_thinking: &app.toggled_thinking_runs,
+            summary_cards_expanded: app.summary_cards_expanded,
+            toggled_summary_cards: &app.toggled_summary_cards,
             tool_details_key: &tool_details_key,
         };
         let mut rows = TranscriptHitRows::default();
@@ -695,6 +705,7 @@ pub(crate) fn draw(
     };
     let tool_detail_rows = hits.tool_details;
     let thinking_run_rows = hits.thinking_runs;
+    let summary_card_rows = hits.summary_cards;
     let images = hits.images;
     let transcript_rows = hits.transcript;
     let hyperlinks = hits.hyperlinks;
@@ -819,6 +830,7 @@ pub(crate) fn draw(
     DrawnRows {
         tool_details: tool_detail_rows,
         thinking_runs: thinking_run_rows,
+        summary_cards: summary_card_rows,
         images,
         tabs: tab_hits,
         transcript: transcript_rows,

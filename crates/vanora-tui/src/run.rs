@@ -772,6 +772,7 @@ pub async fn run() -> Result<()> {
             // Hit rows are the ones the terminal is currently showing.
             let tool_detail_rows = &last_rows.tool_details;
             let thinking_run_rows = &last_rows.thinking_runs;
+            let summary_card_rows = &last_rows.summary_cards;
             let tab_hits = &last_rows.tabs;
             let transcript_rows = &last_rows.transcript;
             let hyperlink_hits = &last_rows.hyperlinks;
@@ -2425,6 +2426,7 @@ pub async fn run() -> Result<()> {
                             transcript_rows,
                             tool_detail_rows,
                             thinking_run_rows,
+                            summary_card_rows,
                         ) {
                             tabs[active_tab].app.status =
                                 "Copying transcript selection…".to_owned();

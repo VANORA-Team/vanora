@@ -2200,6 +2200,10 @@ const CLIPBOARD_COPY_FAILED_FLASH: &str = "Copy failed";
 const USER_MESSAGE_BACKGROUND_TOKEN: &str = "userMessageBg";
 const THINKING_START_MARKER: &str = "\u{e000}vanora-thinking:start\u{e001}";
 const THINKING_END_MARKER: &str = "\u{e000}vanora-thinking:end\u{e001}";
+/// A collapsible compaction or branch summary card; the payload after the prefix is
+/// `<kind>:<tokensBefore>:<entry id>`.
+const SUMMARY_CARD_START_MARKER_PREFIX: &str = "\u{e000}vanora-summary-card:";
+const SUMMARY_CARD_END_MARKER: &str = "\u{e000}vanora-summary-card:end\u{e001}";
 /// How many rendered tool cards the transcript keeps; a long session paints many more.
 const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
 const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
@@ -2241,11 +2245,12 @@ impl Transcript {
     /// marker prefix: streaming text pays this on every delta.
     fn escape_reserved_markers(value: &str) -> String {
         const ESCAPED_PREFIX: &str = "\u{e000}vanora-text:";
-        const PREFIXES: [&str; 4] = [
+        const PREFIXES: [&str; 5] = [
             TOOL_DETAIL_MARKER_PREFIX,
             TRANSCRIPT_IMAGE_MARKER_PREFIX,
             MARKDOWN_MARKER_PREFIX,
             TRANSCRIPT_THEME_STYLE_MARKER_PREFIX,
+            SUMMARY_CARD_START_MARKER_PREFIX,
         ];
         if !value.contains(TRANSCRIPT_MARKER_LEAD) {
             return value.to_owned();
@@ -2625,6 +2630,7 @@ impl Transcript {
         toggled_thinking: &HashSet<usize>,
         tool_details_key: &str,
     ) -> (String, Option<usize>, Vec<(u64, usize)>) {
+        let toggled_summary_cards = HashSet::new();
         let request = TranscriptRenderRequest {
             expanded: expanded_details,
             all_tool_details_expanded: false,
@@ -2633,6 +2639,8 @@ impl Transcript {
             workspace_root,
             hide_thinking,
             toggled_thinking,
+            summary_cards_expanded: false,
+            toggled_summary_cards: &toggled_summary_cards,
             tool_details_key,
         };
         let key = RenderKey::new(&request);
@@ -2675,6 +2683,7 @@ impl Transcript {
             tool_detail_lines: &cache.tool_detail_lines,
             user_prompt_lines: &cache.user_prompt_lines,
             thinking_hit_lines: &cache.thinking_hit_lines,
+            summary_card_hit_lines: &cache.summary_card_hit_lines,
             focused_line: cache.focused_line,
         })
     }
@@ -2744,6 +2753,7 @@ impl Transcript {
             in_user_message_band: false,
             carried_style: CarriedStyle::default(),
             thinking: ThinkingParsePoint::default(),
+            summary_card: None,
             blocks,
             text_len: self.text.len(),
             text_revision: self.text_revision,
@@ -2751,6 +2761,7 @@ impl Transcript {
             tool_detail_lines: Vec::new(),
             user_prompt_lines: Vec::new(),
             thinking_hit_lines: Vec::new(),
+            summary_card_hit_lines: Vec::new(),
             focused_line: None,
         };
         cache.adopt_tail_state();
@@ -2770,6 +2781,7 @@ impl Transcript {
             in_user_message_band: cache.in_user_message_band,
             carried_style: cache.carried_style,
             thinking: cache.thinking,
+            summary_card: cache.summary_card,
             accumulated_ends_with_newline: cache.blocks.last().is_some_and(|block| {
                 block
                     .content
@@ -2877,6 +2889,7 @@ impl Transcript {
             in_user_message_band: block.in_user_message_band_before,
             carried_style: block.carried_style_before,
             thinking: block.thinking_before,
+            summary_card: block.summary_card_before,
             accumulated_ends_with_newline,
         };
         let blocks = self.parse_transcript_blocks(
@@ -3021,6 +3034,10 @@ struct RenderKey {
     hide_thinking: bool,
     /// Thinking runs whose visibility is flipped from `hide_thinking`, sorted.
     toggled_thinking: Vec<usize>,
+    /// Whether summary cards start expanded; their own toggles flip that default.
+    summary_cards_expanded: bool,
+    /// Summary cards whose expansion is flipped from `summary_cards_expanded`, sorted by id.
+    toggled_summary_cards: Vec<EntryId>,
     tool_details_key: String,
     workspace_root: Option<PathBuf>,
     expanded: Vec<u64>,
@@ -3034,10 +3051,20 @@ impl RenderKey {
         expanded.sort_unstable();
         let mut toggled = request.toggled_thinking.iter().copied().collect::<Vec<_>>();
         toggled.sort_unstable();
+        // `EntryId` has no ordering of its own; the ids sort by their text so the key stays stable
+        // across the unordered set it was read from.
+        let mut toggled_summary_cards = request
+            .toggled_summary_cards
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        toggled_summary_cards.sort_by_key(EntryId::to_string);
         Self {
             width: request.width,
             hide_thinking: request.hide_thinking,
             toggled_thinking: toggled,
+            summary_cards_expanded: request.summary_cards_expanded,
+            toggled_summary_cards,
             tool_details_key: request.tool_details_key.to_owned(),
             workspace_root: request.workspace_root.map(Path::to_path_buf),
             expanded,
@@ -3053,6 +3080,12 @@ impl RenderKey {
     /// Whether thinking run `run` renders its content, `hide_thinking` flipped by its own toggle.
     fn shows_thinking_content(&self, run: usize) -> bool {
         !self.hide_thinking != self.toggled_thinking.binary_search(&run).is_ok()
+    }
+
+    /// Whether summary card `card` renders its content, `summary_cards_expanded` flipped by its
+    /// own toggle.
+    fn shows_summary_card_content(&self, card: EntryId) -> bool {
+        self.summary_cards_expanded != self.toggled_summary_cards.contains(&card)
     }
 }
 
@@ -3103,6 +3136,9 @@ struct CachedBlock {
     thinking_before: ThinkingParsePoint,
     /// The thinking run this block's rows belong to, when they belong to one.
     thinking_run: Option<usize>,
+    /// The summary card whose rows this block belongs to, when they belong to one.
+    summary_card_before: Option<EntryId>,
+    summary_card: Option<EntryId>,
 }
 
 /// The block currently being accumulated by the parser. Blocks close on row boundaries, so every
@@ -3119,6 +3155,8 @@ struct OpenBlock {
     carried_style_before: CarriedStyle,
     thinking_before: ThinkingParsePoint,
     thinking_run: Option<usize>,
+    summary_card_before: Option<EntryId>,
+    summary_card: Option<EntryId>,
 }
 
 impl CachedBlock {
@@ -3146,6 +3184,8 @@ impl OpenBlock {
             hide_thinking: key.hide_thinking,
             thinking_before: self.thinking_before,
             thinking_run: self.thinking_run,
+            summary_card_before: self.summary_card_before,
+            summary_card: self.summary_card,
             tools: self.tools,
         }
     }
@@ -3222,6 +3262,7 @@ struct TranscriptBlockStart {
     in_user_message_band: bool,
     carried_style: CarriedStyle,
     thinking: ThinkingParsePoint,
+    summary_card: Option<EntryId>,
 }
 
 /// One parsed fragment of the transcript text: its rows and the tools it carries.
@@ -3235,6 +3276,7 @@ struct TranscriptAtom {
     rows: Vec<Line<'static>>,
     tools: Vec<CachedToolDetail>,
     thinking_run: Option<usize>,
+    summary_card: Option<EntryId>,
 }
 
 impl TranscriptAtom {
@@ -3246,6 +3288,7 @@ impl TranscriptAtom {
             rows: Vec::new(),
             tools: Vec::new(),
             thinking_run: None,
+            summary_card: None,
         }
     }
 
@@ -3266,6 +3309,8 @@ struct TranscriptParseState {
     in_markdown: bool,
     carried_style: CarriedStyle,
     thinking: ThinkingParsePoint,
+    /// The summary card the parser is inside, when the markers opened one.
+    summary_card: Option<EntryId>,
     /// Whether the rendered output emitted so far ends with a newline. Closing an open code fence
     /// depends on the accumulated output, not on the fragment being built.
     accumulated_ends_with_newline: bool,
@@ -3287,6 +3332,7 @@ struct RenderCache {
     in_user_message_band: bool,
     carried_style: CarriedStyle,
     thinking: ThinkingParsePoint,
+    summary_card: Option<EntryId>,
     text_len: usize,
     text_revision: u64,
     /// `line_starts[i]` is the first line index of block `i`; the last entry is the total.
@@ -3296,6 +3342,8 @@ struct RenderCache {
     user_prompt_lines: Vec<usize>,
     /// Every transcript line a thinking run occupies, so a click anywhere on the run toggles it.
     thinking_hit_lines: Vec<(usize, usize)>,
+    /// Every transcript line a summary card occupies, so a click anywhere on the card toggles it.
+    summary_card_hit_lines: Vec<(EntryId, usize)>,
     focused_line: Option<usize>,
 }
 
@@ -3310,6 +3358,7 @@ impl RenderCache {
                 self.in_user_message_band = block.in_user_message_band_before;
                 self.carried_style = block.carried_style_before;
                 self.thinking = block.thinking_before;
+                self.summary_card = block.summary_card_before;
             }
             None => {
                 self.consumed = self.text_len;
@@ -3318,6 +3367,7 @@ impl RenderCache {
                 self.in_user_message_band = false;
                 self.carried_style = CarriedStyle::default();
                 self.thinking = ThinkingParsePoint::default();
+                self.summary_card = None;
             }
         }
     }
@@ -3326,14 +3376,15 @@ impl RenderCache {
         self.refresh_summaries_from(0);
     }
 
-    /// Recomputes the line prefix sums and the tool, user-prompt, and thinking line indexes from
-    /// `from` onwards.
+    /// Recomputes the line prefix sums and the tool, user-prompt, thinking, and summary-card line
+    /// indexes from `from` onwards.
     fn refresh_summaries_from(&mut self, from: usize) {
         let from = from.min(self.blocks.len());
         let mut line_starts = std::mem::take(&mut self.line_starts);
         let mut tool_detail_lines = std::mem::take(&mut self.tool_detail_lines);
         let mut user_prompt_lines = std::mem::take(&mut self.user_prompt_lines);
         let mut thinking_hit_lines = std::mem::take(&mut self.thinking_hit_lines);
+        let mut summary_card_hit_lines = std::mem::take(&mut self.summary_card_hit_lines);
         line_starts.truncate(from + 1);
         if line_starts.is_empty() {
             line_starts.push(0);
@@ -3342,6 +3393,7 @@ impl RenderCache {
         tool_detail_lines.retain(|(_, tool_line)| *tool_line < line);
         user_prompt_lines.retain(|prompt_line| *prompt_line < line);
         thinking_hit_lines.retain(|(_, hit_line)| *hit_line < line);
+        summary_card_hit_lines.retain(|(_, hit_line)| *hit_line < line);
         if self.focused_line.is_some_and(|focused| focused >= line) {
             self.focused_line = None;
         }
@@ -3378,6 +3430,11 @@ impl RenderCache {
                 let rows = self.blocks[index].lines.len();
                 thinking_hit_lines.extend((line..line.saturating_add(rows)).map(|row| (run, row)));
             }
+            if let Some(card) = self.blocks[index].summary_card {
+                let rows = self.blocks[index].lines.len();
+                summary_card_hit_lines
+                    .extend((line..line.saturating_add(rows)).map(|row| (card, row)));
+            }
             line = line.saturating_add(self.blocks[index].lines.len());
             line_starts.push(line);
         }
@@ -3385,6 +3442,7 @@ impl RenderCache {
         self.tool_detail_lines = tool_detail_lines;
         self.user_prompt_lines = user_prompt_lines;
         self.thinking_hit_lines = thinking_hit_lines;
+        self.summary_card_hit_lines = summary_card_hit_lines;
     }
 }
 
@@ -3397,6 +3455,8 @@ pub(crate) struct TranscriptRenderRequest<'a> {
     pub(crate) workspace_root: Option<&'a Path>,
     pub(crate) hide_thinking: bool,
     pub(crate) toggled_thinking: &'a HashSet<usize>,
+    pub(crate) summary_cards_expanded: bool,
+    pub(crate) toggled_summary_cards: &'a HashSet<EntryId>,
     pub(crate) tool_details_key: &'a str,
 }
 
@@ -3408,6 +3468,7 @@ pub(crate) struct RenderedTranscript<'a> {
     tool_detail_lines: &'a [(u64, usize)],
     user_prompt_lines: &'a [usize],
     thinking_hit_lines: &'a [(usize, usize)],
+    summary_card_hit_lines: &'a [(EntryId, usize)],
     focused_line: Option<usize>,
 }
 
@@ -3465,6 +3526,11 @@ impl RenderedTranscript<'_> {
         self.thinking_hit_lines
     }
 
+    /// Transcript lines each summary card occupies, in transcript order.
+    pub(crate) fn summary_card_hit_lines(&self) -> &[(EntryId, usize)] {
+        self.summary_card_hit_lines
+    }
+
     pub(crate) fn focused_line(&self) -> Option<usize> {
         self.focused_line
     }
@@ -3510,6 +3576,7 @@ impl Transcript {
                     };
                     let mut atom = TranscriptAtom::new(chunk_start, segment_end, kind);
                     atom.thinking_run = state.thinking.current;
+                    atom.summary_card = state.summary_card;
                     let chunk_end = append_transcript_piece(
                         &mut atom,
                         text,
@@ -3541,6 +3608,7 @@ impl Transcript {
             };
             let mut atom = TranscriptAtom::new(marker_start, marker_start, kind);
             atom.thinking_run = state.thinking.current;
+            atom.summary_card = state.summary_card;
             match marker_kind {
                 TranscriptMarkerKind::MarkdownStart => {
                     append_markdown_closer(
@@ -3677,6 +3745,57 @@ impl Transcript {
                     atom.thinking_run = None;
                     atom.text_end = marker_start + THINKING_END_MARKER.len();
                 }
+                TranscriptMarkerKind::SummaryCardStart => {
+                    let marker_body = &marker_rest[SUMMARY_CARD_START_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        // Unterminated marker: the rest of the text renders literally.
+                        append_transcript_piece(
+                            &mut atom,
+                            marker_rest,
+                            0,
+                            marker_rest.len(),
+                            state.in_markdown,
+                            &mut state.markdown,
+                            width,
+                            state.thinking.current.is_some(),
+                            false,
+                        );
+                        atom.text_end = limit;
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = limit;
+                        continue;
+                    };
+                    atom.text_end = marker_start
+                        + SUMMARY_CARD_START_MARKER_PREFIX.len()
+                        + marker_end
+                        + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+                    match summary_card_from_marker(&marker_body[..marker_end]) {
+                        Some(card) if key.shows_summary_card_content(card.id) => {
+                            atom.summary_card = Some(card.id);
+                            state.summary_card = Some(card.id);
+                            atom.append(&summary_card_expanded_header_rows(&card));
+                        }
+                        Some(card) => {
+                            // A collapsed card renders as its label and one summary row, so the
+                            // whole card is consumed here.
+                            atom.summary_card = Some(card.id);
+                            atom.append(&summary_card_collapsed_rows(&card, &key.tool_details_key));
+                            let after_marker = &text[atom.text_end..limit];
+                            atom.text_end = match after_marker.find(SUMMARY_CARD_END_MARKER) {
+                                Some(end) => atom.text_end + end + SUMMARY_CARD_END_MARKER.len(),
+                                None => limit,
+                            };
+                        }
+                        None => {
+                            atom.append(&widgets::text::raw_rows("[invalid summary card marker]"))
+                        }
+                    }
+                }
+                TranscriptMarkerKind::SummaryCardEnd => {
+                    state.summary_card = None;
+                    atom.summary_card = None;
+                    atom.text_end = marker_start + SUMMARY_CARD_END_MARKER.len();
+                }
                 TranscriptMarkerKind::ThemeStyle => {
                     if marker_rest.starts_with(TRANSCRIPT_THEME_STYLE_END_MARKER) {
                         state.in_user_message_band = false;
@@ -3728,6 +3847,7 @@ impl Transcript {
             let start = transcript_block_start(&open, state);
             let mut atom = TranscriptAtom::new(limit, limit, TranscriptBlockKind::Markdown);
             atom.thinking_run = state.thinking.current;
+            atom.summary_card = state.summary_card;
             append_markdown_closer(
                 &mut atom,
                 &state.markdown,
@@ -3760,6 +3880,7 @@ fn transcript_block_start(
         in_user_message_band: state.in_user_message_band,
         carried_style: state.carried_style,
         thinking: state.thinking,
+        summary_card: state.summary_card,
     })
 }
 
@@ -3803,6 +3924,8 @@ fn push_transcript_atom(
                 carried_style_before: start.carried_style,
                 thinking_before: start.thinking,
                 thinking_run: atom.thinking_run,
+                summary_card_before: start.summary_card,
+                summary_card: atom.summary_card,
             });
         }
         Some(block) => {
@@ -3816,6 +3939,7 @@ fn push_transcript_atom(
             block.content.append(rows, band);
             block.text_end = atom.text_end;
             block.thinking_run = block.thinking_run.or(atom.thinking_run);
+            block.summary_card = block.summary_card.or(atom.summary_card);
         }
     }
     if open.as_ref().is_some_and(|block| {
@@ -3927,6 +4051,11 @@ fn next_transcript_marker(text: &str) -> Option<(usize, TranscriptMarkerKind)> {
             TranscriptMarkerKind::ThinkingStart
         } else if rest.starts_with(THINKING_END_MARKER) {
             TranscriptMarkerKind::ThinkingEnd
+        } else if rest.starts_with(SUMMARY_CARD_END_MARKER) {
+            // The end marker shares the start prefix, so it is matched first.
+            TranscriptMarkerKind::SummaryCardEnd
+        } else if rest.starts_with(SUMMARY_CARD_START_MARKER_PREFIX) {
+            TranscriptMarkerKind::SummaryCardStart
         } else {
             cursor = position + TRANSCRIPT_MARKER_LEAD.len_utf8();
             continue;
@@ -3942,6 +4071,128 @@ fn tool_detail_marker(detail_id: u64) -> String {
 
 fn transcript_image_marker(index: usize) -> String {
     format!("{TRANSCRIPT_IMAGE_MARKER_PREFIX}{index}{TOOL_DETAIL_MARKER_SUFFIX}")
+}
+
+/// The marker that opens one collapsible summary card in the transcript text.
+fn summary_card_marker(kind: SummaryCardKind, tokens_before: u64, id: EntryId) -> String {
+    format!(
+        "{SUMMARY_CARD_START_MARKER_PREFIX}{}:{tokens_before}:{id}{TOOL_DETAIL_MARKER_SUFFIX}",
+        kind.marker_name()
+    )
+}
+
+/// The card a summary marker names, as the parser reads it back from the text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SummaryCard {
+    kind: SummaryCardKind,
+    tokens_before: u64,
+    id: EntryId,
+}
+
+/// Which summary a card carries; the two share pi's collapsible card and differ in their label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SummaryCardKind {
+    Compaction,
+    Branch,
+}
+
+impl SummaryCardKind {
+    fn marker_name(self) -> &'static str {
+        match self {
+            Self::Compaction => "compaction",
+            Self::Branch => "branch",
+        }
+    }
+
+    fn from_marker_name(name: &str) -> Option<Self> {
+        match name {
+            "compaction" => Some(Self::Compaction),
+            "branch" => Some(Self::Branch),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Compaction => "[compaction]",
+            Self::Branch => "[branch]",
+        }
+    }
+
+    /// pi's collapsed line: a compaction names the tokens it replaced, a branch summary does not.
+    fn collapsed_title(self, tokens_before: u64) -> String {
+        match self {
+            Self::Compaction if tokens_before > 0 => {
+                format!("Compacted from {tokens_before} tokens")
+            }
+            Self::Compaction => "Compacted".to_owned(),
+            Self::Branch => "Branch summary".to_owned(),
+        }
+    }
+
+    /// pi's markdown heading above the summary body.
+    fn heading(self, tokens_before: u64) -> String {
+        match self {
+            Self::Branch => "Branch Summary".to_owned(),
+            Self::Compaction => self.collapsed_title(tokens_before),
+        }
+    }
+}
+
+/// Reads the `<kind>:<tokensBefore>:<entry id>` payload between the marker prefix and suffix.
+fn summary_card_from_marker(marker: &str) -> Option<SummaryCard> {
+    let mut fields = marker.splitn(3, ':');
+    let kind = SummaryCardKind::from_marker_name(fields.next()?)?;
+    let tokens_before = fields.next()?.parse::<u64>().ok()?;
+    let id = fields.next()?.parse::<EntryId>().ok()?;
+    Some(SummaryCard {
+        kind,
+        tokens_before,
+        id,
+    })
+}
+
+/// The card rows of a collapsed summary: pi's bold label, a blank row, then its one-line summary
+/// and the key that opens it.
+fn summary_card_collapsed_rows(card: &SummaryCard, expand_key: &str) -> Vec<Line<'static>> {
+    let label = widgets::text::line(vec![widgets::text::span(
+        theme::fg("customMessageLabel").add_modifier(Modifier::BOLD),
+        card.kind.label(),
+    )]);
+    let text_style = theme::fg("customMessageText");
+    let summary = widgets::text::line(vec![
+        widgets::text::span(
+            text_style,
+            format!("{} (", card.kind.collapsed_title(card.tokens_before)),
+        ),
+        widgets::text::span(theme::fg("dim"), expand_key.to_lowercase()),
+        widgets::text::span(text_style, " to expand)"),
+    ]);
+    vec![
+        label,
+        widgets::text::line(Vec::new()),
+        summary,
+        widgets::text::line(Vec::new()),
+    ]
+}
+
+/// The rows an open summary card starts with: pi's bold label, a blank row, and the bold heading
+/// above the markdown body that follows them.
+fn summary_card_expanded_header_rows(card: &SummaryCard) -> Vec<Line<'static>> {
+    let label = widgets::text::line(vec![widgets::text::span(
+        theme::fg("customMessageLabel").add_modifier(Modifier::BOLD),
+        card.kind.label(),
+    )]);
+    let heading = widgets::text::line(vec![widgets::text::span(
+        theme::fg("customMessageText").add_modifier(Modifier::BOLD),
+        card.kind.heading(card.tokens_before),
+    )]);
+    vec![
+        label,
+        widgets::text::line(Vec::new()),
+        heading,
+        widgets::text::line(Vec::new()),
+    ]
 }
 
 fn append_user_transcript_message(
@@ -4655,6 +4906,11 @@ struct App {
     startup_resources: Vec<(String, Vec<String>)>,
     /// Thinking runs whose visibility is flipped from `show_thinking_blocks`, by run index.
     toggled_thinking_runs: HashSet<usize>,
+    /// Whether summary cards start expanded; the expand key flips this default with the tool
+    /// cards, the way pi's `toolOutputExpanded` opens every expandable component at once.
+    summary_cards_expanded: bool,
+    /// Summary cards whose expansion is flipped from `summary_cards_expanded`, by entry id.
+    toggled_summary_cards: HashSet<EntryId>,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
     prompt_undo: Vec<PromptSnapshot>,
@@ -5557,6 +5813,8 @@ impl App {
             wheel_scroll_lines: tui_preferences.fullscreen_wheel_scroll_lines,
             startup_resources: Vec::new(),
             toggled_thinking_runs: HashSet::new(),
+            summary_cards_expanded: false,
+            toggled_summary_cards: HashSet::new(),
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -7801,6 +8059,7 @@ impl App {
                 self.transcript.replace_history(session_header, history);
                 self.expanded_tool_details.clear();
                 self.toggled_thinking_runs.clear();
+                self.toggled_summary_cards.clear();
                 self.tool_detail_focus = None;
                 self.reveal_focused_tool_detail = false;
                 if let Some(prompt) = self.pending_remote_prompt.as_ref() {
@@ -8152,10 +8411,13 @@ impl App {
             .and_then(|index| self.tool_detail_ids().get(index).copied())
     }
 
-    /// Flips every tool card at once; F4 still browses and flips one card at a time.
+    /// Flips every tool card and summary card at once; F4 still browses and flips one tool card
+    /// at a time.
     fn toggle_all_tool_details(&mut self) {
         self.all_tool_details_expanded = !self.all_tool_details_expanded;
         self.expanded_tool_details.clear();
+        self.summary_cards_expanded = self.all_tool_details_expanded;
+        self.toggled_summary_cards.clear();
         self.show_streaming_tool_details = self.all_tool_details_expanded;
         let key = self.keymap.current().display_keys(keymap::TOOLS_EXPAND);
         self.status = if self.all_tool_details_expanded {
@@ -8247,6 +8509,13 @@ impl App {
         } else {
             "Thinking hidden · Click to show".to_owned()
         };
+    }
+
+    /// Flips one summary card against the global `summary_cards_expanded` default.
+    fn toggle_summary_card(&mut self, card: EntryId) {
+        if !self.toggled_summary_cards.remove(&card) {
+            self.toggled_summary_cards.insert(card);
+        }
     }
 
     fn set_focused_tool_detail_expanded(&mut self, expanded: bool) {
@@ -9326,6 +9595,8 @@ fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
         workspace_root: app.workspace_root.as_deref(),
         hide_thinking: !app.show_thinking_blocks,
         toggled_thinking: &app.toggled_thinking_runs,
+        summary_cards_expanded: app.summary_cards_expanded,
+        toggled_summary_cards: &app.toggled_summary_cards,
         tool_details_key: &tool_details_key,
     };
     let mut document_prefix = widgets::header::header(app);
@@ -10925,6 +11196,8 @@ struct DrawnRows {
     tool_details: Vec<(u64, u16)>,
     /// Screen row of every visible thinking-run row, with its run index.
     thinking_runs: Vec<(usize, u16)>,
+    /// Screen row of every visible summary-card row, with its entry id.
+    summary_cards: Vec<(EntryId, u16)>,
     /// The screen rectangle and painted cells of every visible image preview.
     images: Vec<ImagePlacement>,
     tabs: Vec<TabHit>,
@@ -10974,6 +11247,7 @@ impl JumpToLatestHit {
 struct TranscriptHitRows {
     tool_details: Vec<(u64, u16)>,
     thinking_runs: Vec<(usize, u16)>,
+    summary_cards: Vec<(EntryId, u16)>,
     /// Every visible image preview the frame left for the graphics protocol to draw.
     images: Vec<ImagePlacement>,
     /// The selectable transcript rows and their geometry, empty when nothing was selectable.
@@ -11605,6 +11879,8 @@ enum TranscriptMarkerKind {
     ThemeStyle,
     ThinkingStart,
     ThinkingEnd,
+    SummaryCardStart,
+    SummaryCardEnd,
 }
 
 /// Appends one piece of a transcript segment to the atom being parsed and returns the offset just
