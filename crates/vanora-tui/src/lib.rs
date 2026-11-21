@@ -2600,7 +2600,6 @@ impl Transcript {
         f(&RenderedTranscript {
             blocks: &cache.blocks,
             line_starts: &cache.line_starts,
-            plain: &cache.plain,
             tool_detail_lines: &cache.tool_detail_lines,
             user_prompt_lines: &cache.user_prompt_lines,
             thinking_hit_lines: &cache.thinking_hit_lines,
@@ -2666,7 +2665,6 @@ impl Transcript {
         );
         let mut cache = RenderCache {
             key: key.clone(),
-            plain: Arc::new(Vec::new()),
             revision: 0,
             consumed: self.text.len(),
             markdown: MarkdownLayout::default(),
@@ -3022,9 +3020,6 @@ struct CachedBlock {
     content: BlockRows,
     /// `content` wrapped to the render width, with the user message band painted.
     lines: Vec<Line<'static>>,
-    /// The visible text of `lines`, one entry per row, kept so a search can read the document
-    /// without extracting it again.
-    plain: Vec<String>,
     markdown_before: MarkdownLayout,
     in_markdown_before: bool,
     in_user_message_band_before: bool,
@@ -3055,10 +3050,9 @@ struct OpenBlock {
 }
 
 impl CachedBlock {
-    /// Re-wraps the block's rows and refreshes the text a search reads from them.
+    /// Re-wraps the block's rows at the current width.
     fn set_lines(&mut self, width: usize, is_last: bool) {
         self.lines = wrap_transcript_block_lines(&self.content, width, is_last);
-        self.plain = block_plain(&self.lines);
     }
 }
 
@@ -3070,7 +3064,6 @@ impl OpenBlock {
             text_end: self.text_end,
             kind: self.kind,
             content: self.content,
-            plain: block_plain(&lines),
             lines,
             markdown_before: self.markdown_before,
             in_markdown_before: self.in_markdown_before,
@@ -3213,10 +3206,6 @@ struct RenderCache {
     key: RenderKey,
     /// Blocks covering `0..consumed`, plus the open tail block that starts at `consumed`.
     blocks: Vec<CachedBlock>,
-    /// The visible text of every cached row, indexed by transcript line. It is spliced forward
-    /// from the first rebuilt block, so streaming a token only walks the block it changed, and the
-    /// render revision below is the frame identity a caller compares instead of the rows.
-    plain: Arc<Vec<String>>,
     /// Bumped whenever the cached rows or their text change, so a caller can tell a repaint of the
     /// same document from a frame that has to read it again.
     revision: u64,
@@ -3284,12 +3273,7 @@ impl RenderCache {
         if self.focused_line.is_some_and(|focused| focused >= line) {
             self.focused_line = None;
         }
-        // The text of the rows before `from` is unchanged, so only the rebuilt tail is read again.
-        // While a search holds its own reference the vec is shared and this copies once, which is
-        // why the frame only asks for it while the search is open.
         self.revision = self.revision.wrapping_add(1);
-        let plaintext = Arc::make_mut(&mut self.plain);
-        plaintext.truncate(line);
         // The band can open in the block before `from`; only its first row is a prompt start.
         let mut in_user_band = from
             .checked_sub(1)
@@ -3322,11 +3306,9 @@ impl RenderCache {
                 let rows = self.blocks[index].lines.len();
                 thinking_hit_lines.extend((line..line.saturating_add(rows)).map(|row| (run, row)));
             }
-            plaintext.extend(self.blocks[index].plain.iter().cloned());
             line = line.saturating_add(self.blocks[index].lines.len());
             line_starts.push(line);
         }
-        debug_assert_eq!(plaintext.len(), line);
         self.line_starts = line_starts;
         self.tool_detail_lines = tool_detail_lines;
         self.user_prompt_lines = user_prompt_lines;
@@ -3351,7 +3333,6 @@ pub(crate) struct RenderedTranscript<'a> {
     blocks: &'a [CachedBlock],
     line_starts: &'a [usize],
     /// The visible text of every cached row, indexed by transcript line.
-    plain: &'a Arc<Vec<String>>,
     tool_detail_lines: &'a [(u64, usize)],
     user_prompt_lines: &'a [usize],
     thinking_hit_lines: &'a [(usize, usize)],
@@ -3414,11 +3395,6 @@ impl RenderedTranscript<'_> {
 
     pub(crate) fn focused_line(&self) -> Option<usize> {
         self.focused_line
-    }
-
-    /// The visible text of every cached row, shared rather than rebuilt for a frame.
-    pub(crate) fn plain(&self) -> &Arc<Vec<String>> {
-        self.plain
     }
 }
 
@@ -18415,12 +18391,6 @@ fn line_text(line: &Line<'_>) -> String {
     }
     text
 }
-
-/// The visible text of every row of one rendered block.
-fn block_plain(lines: &[Line<'static>]) -> Vec<String> {
-    lines.iter().map(line_text).collect()
-}
-
 /// The text of `text` that covers the display-column cells `start..=end`.
 fn slice_display_columns(text: &str, start: usize, end: usize) -> String {
     let mut selected = String::new();
@@ -18828,20 +18798,12 @@ impl<'a> TranscriptLines<'a> {
             .get(index.saturating_sub(cached_lines))
             .unwrap_or(&widgets::text::EMPTY_LINE)
     }
-
-    /// The text of the cached transcript rows, shared rather than copied.
-    fn cached_plain(&self) -> Arc<Vec<String>> {
-        self.cached
-            .map(|rendered| Arc::clone(rendered.plain()))
-            .unwrap_or_default()
-    }
 }
 
 /// The plain text of every document row a frame painted, in document order.
 ///
-/// The opening rows and the rows appended after the cached transcript belong to the frame and are
-/// rebuilt with it; the cached rows are shared with the render cache, so a frame that reports the
-/// text costs an `Arc` clone instead of a walk over the whole transcript.
+/// Every row of the document reports its text when the frame is built, so a search reads the text
+/// the frame already has instead of walking the transcript again.
 #[derive(Clone, Default)]
 pub(crate) struct TranscriptText {
     prefix: Vec<String>,
@@ -18851,9 +18813,15 @@ pub(crate) struct TranscriptText {
 
 impl TranscriptText {
     fn from_lines(lines: &TranscriptLines<'_>) -> Self {
+        let prefix: Vec<String> = lines.prefix.iter().map(line_text).collect();
+        let cached_rows = lines.cached.map_or(0, RenderedTranscript::line_count);
         Self {
-            prefix: lines.prefix.iter().map(line_text).collect(),
-            cached: lines.cached_plain(),
+            prefix: prefix.clone(),
+            cached: Arc::new(
+                (0..cached_rows)
+                    .map(|index| line_text(lines.line(prefix.len() + index)))
+                    .collect(),
+            ),
             extra: lines.extra.iter().map(line_text).collect(),
         }
     }
