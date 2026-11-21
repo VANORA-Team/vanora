@@ -1971,6 +1971,11 @@ async fn run_subagents(
             })?;
     }
 
+    for task in &tasks {
+        if let Some(definition) = definitions.get(&task.agent) {
+            crate::subagents::validate_definition_isolation(definition)?;
+        }
+    }
     let requested_project_agents = tasks
         .iter()
         .filter(|task| project_agent_names.contains(&task.agent))
@@ -2197,6 +2202,26 @@ async fn execute_subagent_work(
     cancellation: CancellationToken,
     inbox: Option<&AgentQueueHandle>,
 ) -> Result<(String, bool)> {
+    let unisolated = invocation_tasks(&invocation).iter().all(|task| {
+        definitions
+            .get(&task.agent)
+            .is_some_and(|definition| definition.isolation == crate::SubagentIsolation::None)
+    });
+    if unisolated {
+        return execute_unisolated_work(
+            invocation,
+            definitions,
+            root,
+            workspace,
+            command_executor,
+            config,
+            permission_mode,
+            interaction,
+            cancellation,
+            inbox,
+        )
+        .await;
+    }
     let managed_root = config
         .agent_user_dir
         .parent()
@@ -2319,6 +2344,50 @@ async fn execute_subagent_work(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn execute_unisolated_work(
+    invocation: SubagentInvocation,
+    definitions: BTreeMap<String, SubagentDefinition>,
+    root: PathBuf,
+    workspace: ToolWorkspace,
+    command_executor: Arc<dyn ToolCommandExecutor>,
+    config: SubagentConfig,
+    permission_mode: PermissionMode,
+    interaction: Option<InteractionClient>,
+    cancellation: CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
+) -> Result<(String, bool)> {
+    let results = execute_subagent_invocation(&invocation, |task| {
+        let definition = definitions.get(&task.agent).cloned();
+        let root = root.clone();
+        let workspace = workspace.clone();
+        let command_executor = Arc::clone(&command_executor);
+        let config = config.clone();
+        let interaction = interaction.clone();
+        let cancellation = cancellation.clone();
+        async move {
+            let definition = definition
+                .ok_or_else(|| anyhow::anyhow!("subagent {:?} was not found", task.agent))?;
+            run_one_subagent(
+                task,
+                definition,
+                &root,
+                &workspace,
+                &command_executor,
+                None,
+                &config,
+                permission_mode,
+                interaction.as_ref(),
+                &cancellation,
+                inbox,
+            )
+            .await
+        }
+    })
+    .await?;
+    Ok(format_subagent_results(results, &definitions, &config))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_isolated_subagent_task(
     task: SubagentTask,
     definition: SubagentDefinition,
@@ -2336,7 +2405,7 @@ async fn run_isolated_subagent_task(
         &child_root,
         &child_workspace,
         isolated.command_executor(),
-        isolated.worktree_root(),
+        Some(isolated.worktree_root()),
         config,
         permission_mode,
         interaction,
@@ -2558,7 +2627,7 @@ async fn run_one_subagent(
     child_root: &Path,
     child_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
-    worktree_root: &Path,
+    worktree_root: Option<&Path>,
     config: &SubagentConfig,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
@@ -2583,13 +2652,20 @@ async fn run_one_subagent(
     let provider =
         config.provider_client(Some(&config.resolve_subagent_model(&definition).model))?;
     let parent_system_prompt = strip_subagent_catalog(&config.system_prompt);
+    let isolation = match worktree_root {
+        Some(worktree_root) => format!(
+            "Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original parent checkout, use absolute paths outside this worktree, or merge changes into the parent checkout. The parent receives the branch and diff for review.",
+            worktree_root.display(),
+            child_root.display()
+        ),
+        None => format!(
+            "You are running read-only in the parent working tree at {}. Do not edit files or run side-effecting commands; report findings only.",
+            child_root.display()
+        ),
+    };
     let system_prompt = format!(
-        "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original parent checkout, use absolute paths outside this worktree, or merge changes into the parent checkout. The parent receives the branch and diff for review. This is not an OS sandbox: Bash/process can access Git history, the parent checkout via absolute paths or `git -C`, and external resources. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
-        parent_system_prompt,
-        definition.name,
-        definition.description,
-        worktree_root.display(),
-        child_root.display(),
+        "{}\n\nYou are subagent {:?}. {}\n{}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. This is not an OS sandbox: Bash/process can access Git history, the parent checkout via absolute paths or `git -C`, and external resources. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
+        parent_system_prompt, definition.name, definition.description, isolation,
     );
     let system_prompt = if definition.instructions.is_empty() {
         system_prompt

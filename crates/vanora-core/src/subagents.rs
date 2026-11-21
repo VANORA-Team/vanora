@@ -112,6 +112,15 @@ fn resolved_or_parent(
         }
     }
 }
+/// How a subagent's working tree is isolated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubagentIsolation {
+    #[default]
+    Worktree,
+    /// Read-only definitions may use the parent working tree directly.
+    None,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubagentDefinition {
     /// Stable identifier. Currently this is the validated frontmatter `name`.
@@ -124,6 +133,7 @@ pub struct SubagentDefinition {
     pub tools: Vec<String>,
     /// Optional provider model selector.
     pub model: Option<String>,
+    pub isolation: SubagentIsolation,
     /// Instructions from the Markdown body after the frontmatter.
     pub instructions: String,
 }
@@ -137,6 +147,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             description: "Use for independent general-purpose work when no specialized role fits.".to_owned(),
             tools: Vec::new(),
             model: None,
+            isolation: SubagentIsolation::Worktree,
             instructions: "Complete the assigned task independently. Inspect before changing, keep the diff minimal, and report what changed and how it was checked. Do not merge into the parent checkout.".to_owned(),
         },
         SubagentDefinition {
@@ -149,6 +160,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .map(str::to_owned)
                 .collect(),
             model: None,
+            isolation: SubagentIsolation::Worktree,
             instructions: "Implement the assigned change in your worktree. Read the surrounding code first, keep the diff minimal, and run focused checks. Report changed files and test results. Do not merge into the parent checkout.".to_owned(),
         },
         SubagentDefinition {
@@ -161,6 +173,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .map(str::to_owned)
                 .collect(),
             model: None,
+            isolation: SubagentIsolation::Worktree,
             instructions: "Stay read-only. Trace the real execution path, cite files and symbols, and report risks. Do not edit files.".to_owned(),
         },
         SubagentDefinition {
@@ -173,6 +186,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .map(str::to_owned)
                 .collect(),
             model: None,
+            isolation: SubagentIsolation::Worktree,
             instructions: "Review without editing. Lead with concrete correctness, regression, and missing-test findings. Avoid style-only comments.".to_owned(),
         },
     ]
@@ -251,6 +265,42 @@ fn read_scope(
     Ok(())
 }
 
+fn parse_isolation(value: Option<&str>, path: &Path) -> Result<SubagentIsolation> {
+    match value.map(str::trim) {
+        None | Some("") | Some("worktree") => Ok(SubagentIsolation::Worktree),
+        Some("none") => Ok(SubagentIsolation::None),
+        Some(other) => bail!(
+            "invalid subagent isolation {other:?} in {}; expected `worktree` or `none`",
+            path.display()
+        ),
+    }
+}
+
+/// `isolation: none` is only allowed for a non-empty, fully read-only tool set.
+pub fn validate_definition_isolation(definition: &SubagentDefinition) -> Result<()> {
+    if definition.isolation != SubagentIsolation::None {
+        return Ok(());
+    }
+    if definition.tools.is_empty() {
+        bail!(
+            "subagent {:?} uses isolation `none` but does not list tools; list only read-only tools",
+            definition.id
+        );
+    }
+    const READ_ONLY: &[&str] = &["read", "grep", "find", "ls", "lsp", "lsp_diagnostics"];
+    if let Some(tool) = definition
+        .tools
+        .iter()
+        .find(|tool| !READ_ONLY.contains(&tool.as_str()))
+    {
+        bail!(
+            "subagent {:?} uses isolation `none` with non-read-only tool {tool:?}",
+            definition.id
+        );
+    }
+    Ok(())
+}
+
 fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
     let source = fs::read_to_string(path)
         .with_context(|| format!("read subagent definition {}", path.display()))?;
@@ -286,6 +336,7 @@ fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
         description,
         tools: fields.tools.unwrap_or_default(),
         model: fields.model.filter(|model| !model.trim().is_empty()),
+        isolation: parse_isolation(fields.isolation.as_deref(), path)?,
         instructions: instructions.trim().to_owned(),
     })
 }
@@ -319,6 +370,7 @@ struct ParsedFields {
     description: Option<String>,
     tools: Option<Vec<String>>,
     model: Option<String>,
+    isolation: Option<String>,
 }
 
 fn parse_frontmatter(frontmatter: &str) -> Result<ParsedFields> {
@@ -348,7 +400,10 @@ fn parse_frontmatter(frontmatter: &str) -> Result<ParsedFields> {
             bail!("frontmatter contains an empty key");
         }
 
-        let recognized = matches!(key, "name" | "description" | "tools" | "model");
+        let recognized = matches!(
+            key,
+            "name" | "description" | "tools" | "model" | "isolation"
+        );
         if recognized && !seen.insert(key.to_owned()) {
             bail!("frontmatter contains duplicate `{key}` fields");
         }
@@ -364,6 +419,7 @@ fn parse_frontmatter(frontmatter: &str) -> Result<ParsedFields> {
                 }
             }
             "model" => fields.model = Some(parse_scalar(value)?),
+            "isolation" => fields.isolation = Some(parse_scalar(value)?),
             "tools" => {
                 if value.is_empty() {
                     let mut tools = Vec::new();
@@ -925,6 +981,36 @@ mod tests {
         );
     }
     #[test]
+    fn isolation_none_requires_read_only_tools() {
+        let mut definition = builtin_agents().pop().expect("a built-in");
+        definition.isolation = SubagentIsolation::None;
+        assert!(validate_definition_isolation(&definition).is_ok());
+        definition.tools.push("write".to_owned());
+        assert!(validate_definition_isolation(&definition).is_err());
+        definition.tools = Vec::new();
+        assert!(validate_definition_isolation(&definition).is_err());
+    }
+
+    #[test]
+    fn parses_isolation_none() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        write_agent(&user, "reader", "Read-only")?;
+        fs::write(
+            user.join("reader.md"),
+            "---\nname: reader\ndescription: Read-only\ntools: [read]\nisolation: none\n---\nRead.\n",
+        )?;
+        let definitions =
+            discover_agents(&user, directory.path().join("project"), AgentScope::User)?;
+        let reader = definitions
+            .iter()
+            .find(|definition| definition.id == "reader")
+            .expect("reader");
+        assert_eq!(reader.isolation, SubagentIsolation::None);
+        Ok(())
+    }
+
+    #[test]
     fn catalog_lists_builtins_one_line_each() {
         let catalog = available_subagents_prompt(&builtin_agents());
         assert!(catalog.starts_with("<available_subagents>"));
@@ -944,6 +1030,7 @@ mod tests {
                 description: format!("first line\nsecond line {}", "x".repeat(400)),
                 tools: Vec::new(),
                 model: None,
+                isolation: SubagentIsolation::Worktree,
                 instructions: String::new(),
             })
             .collect::<Vec<_>>();

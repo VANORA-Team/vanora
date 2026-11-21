@@ -76,3 +76,6 @@ worktree is created.
 
 `subagent({action:"list"})` reports built-in roles. `/tasks` in the TUI lists
 live and finished runs with their agents, models, and status.
+A definition may set `isolation: none` to run without a worktree. This is only
+accepted when `tools` is a non-empty read-only list (`read`, `grep`, `find`,
+`ls`, `lsp`, `lsp_diagnostics`). The default is `isolation: worktree`.

@@ -188,8 +188,9 @@ pub use subagent_runtime::{
     MAX_SUBAGENT_TASKS, SubagentExecutionResult, execute_subagent_invocation,
 };
 pub use subagents::{
-    AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentModelSource, SubagentModels,
-    SubagentRoleModel, available_subagents_prompt, discover_agents, strip_subagent_catalog,
+    AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation, SubagentModelSource,
+    SubagentModels, SubagentRoleModel, available_subagents_prompt, discover_agents,
+    strip_subagent_catalog, validate_definition_isolation,
 };
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
