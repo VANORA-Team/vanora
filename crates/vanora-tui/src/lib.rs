@@ -6403,7 +6403,7 @@ impl App {
             AgentEvent::TextDelta { text } => {
                 self.finish_streaming_thinking();
                 self.append_streaming_text(&text);
-                self.follow_output();
+                self.follow_stream_output();
             }
             AgentEvent::AssistantStream { event } => {
                 self.handle_assistant_stream_event(event);
@@ -6416,7 +6416,7 @@ impl App {
                 self.finish_assistant_markdown();
                 self.transcript.record_tool_start(id, name.clone(), input);
                 self.status = format!("Running tool: {}", sanitize_terminal_text(&name));
-                self.follow_output();
+                self.follow_stream_output();
             }
             AgentEvent::ToolCallOutput {
                 id,
@@ -6424,12 +6424,12 @@ impl App {
                 truncated,
             } => {
                 if self.transcript.record_tool_output(&id, &delta, truncated) {
-                    self.follow_output();
+                    self.follow_stream_output();
                 }
             }
             AgentEvent::ToolCallPreview { id, details } => {
                 if self.transcript.record_tool_preview(&id, details) {
-                    self.follow_output();
+                    self.follow_stream_output();
                 }
             }
             AgentEvent::ToolCallEnd {
@@ -6469,7 +6469,7 @@ impl App {
                 } else {
                     format!("Tool completed: {}", sanitize_terminal_text(&name))
                 };
-                self.follow_output();
+                self.follow_stream_output();
             }
             AgentEvent::GoalTodoStateChanged { goal, todos } => {
                 self.goal_state = goal;
@@ -6505,7 +6505,7 @@ impl App {
                         sanitize_terminal_text(&message)
                     ));
                     self.status = format!("Turn {turn} failed");
-                    self.follow_output();
+                    self.follow_stream_output();
                 } else {
                     let status = if tool_calls == 0 {
                         format!("Turn {turn} complete")
@@ -6625,7 +6625,7 @@ impl App {
             }
             _ => {}
         }
-        self.follow_output();
+        self.follow_stream_output();
     }
 
     fn start_streaming_thinking(&mut self, content_index: usize) {
@@ -8257,6 +8257,14 @@ impl App {
 
     fn follow_output(&mut self) {
         self.scroll_from_bottom = 0;
+    }
+
+    /// Follow streamed model output only while the reader is already at the bottom and is not
+    /// selecting text. An explicit scroll-up or drag must not be pulled back by a delta.
+    fn follow_stream_output(&mut self) {
+        if self.scroll_from_bottom == 0 && self.transcript_selection.is_none() {
+            self.follow_output();
+        }
     }
 
     /// Keeps the `Auto` scrollbar on screen for [`widgets::scrollbar::AUTO_HIDE_DELAY`] after a
