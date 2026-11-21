@@ -356,7 +356,36 @@ impl Runtime {
         let cancellation = CancellationToken::new();
         let mut abort = context.cancellation.clone();
         // No frontend is attached to a Durable task, so permission prompts and
-        // questions fail closed instead of being auto-approved.
+        // questions fail closed instead of being auto-approved. A rule that allows a
+        // state-changing tool assumes a prompt exists, so ask mode refuses those here instead of
+        // running them silently.
+        if state.permission.preset == crate::permissions::PermissionPreset::AskForApproval
+            && !matches!(
+                crate::permissions::classify_tool(&tool_call.name, &tool_call.input),
+                crate::permissions::ToolCapability::ReadOnly
+                    | crate::permissions::ToolCapability::State
+            )
+        {
+            let reason = format!(
+                "tool {:?} requires permission, but a Durable task has no frontend to ask",
+                tool_call.name
+            );
+            let message = agent::tool_result_message_with_blocks_and_details(
+                &tool_call,
+                reason,
+                true,
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            );
+            return Ok(DurableToolResult {
+                output: json!({ "details": null, "durationMs": null, "aborted": false }),
+                is_error: true,
+                model: vec![serde_json::to_value(&message)?],
+            });
+        }
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_goal = |_goal: &GoalState| Ok(());
         let mut persist_todos = |_todos: &TodoState| Ok(());
