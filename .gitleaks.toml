@@ -1,0 +1,9 @@
+[allowlist]
+description = "Build output and known non-secret literals"
+paths = [
+  '''^target/''',
+]
+regexes = [
+  '''oauth-2025-04-20,oidc-federation-2026-04-01''',
+  '''replace-with-at-least-32-visible-ascii-characters''',
+]

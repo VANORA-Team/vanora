@@ -39,11 +39,12 @@ VANORA_PROVIDER=anthropic vanora serve --model <model-id> --tool-dir .
 `--listen` defaults to `127.0.0.1:7717` and accepts a numeric socket address.
 Loopback listeners use HTTP unless TLS is explicitly configured. A non-loopback
 listener requires both a PEM certificate chain and its matching private key;
-Vanora loads and validates them before binding the socket. For example:
+Vanora loads and validates them before binding the socket. Set
+`VANORA_SERVER_TOKEN` to at least 32 visible ASCII characters. For example:
 
 ```sh
 VANORA_PROVIDER=anthropic \
-VANORA_SERVER_TOKEN='replace-with-at-least-32-visible-ascii-characters' \
+VANORA_SERVER_TOKEN='change-me' \
 vanora serve --model <model-id> --tool-dir /srv/vanora \
   --listen 0.0.0.0:7717 \
   --tls-cert /etc/letsencrypt/live/vanora.example/fullchain.pem \

@@ -655,7 +655,7 @@ async fn send_federation_exchange(
     );
     request_headers.insert(
         reqwest::header::HeaderName::from_static("anthropic-beta"),
-        reqwest::header::HeaderValue::from_static("oauth-2025-04-20,oidc-federation-2026-04-01"),
+        reqwest::header::HeaderValue::from_static("oauth-2025-04-20,oidc-federation-2026-04-01"), // gitleaks:allow
     );
     if !user_agent.is_empty() {
         request_headers.insert(
