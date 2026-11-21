@@ -189,6 +189,8 @@ pub(crate) struct BackgroundSubagentTaskSpec {
     pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owns: Vec<String>,
+    #[serde(default)]
+    pub context: crate::SubagentContext,
 }
 
 /// Caller-supplied metadata persisted before a background job is spawned.
@@ -222,6 +224,7 @@ impl BackgroundSubagentStart {
                     prompt: task.task,
                     cwd: task.cwd,
                     owns: task.owns,
+                    context: task.context,
                 })
                 .collect(),
             parent_session_id,
@@ -264,6 +267,7 @@ impl PersistedBackgroundSubagentTask {
                     ),
                     cwd: task.cwd,
                     owns: task.owns,
+                    context: task.context,
                 })
                 .collect(),
             parent_session_id: start.parent_session_id,
@@ -1304,12 +1308,14 @@ mod background_persistence_tests {
                     prompt: "Review the change".to_owned(),
                     cwd: None,
                     owns: Vec::new(),
+                    context: crate::SubagentContext::Fresh,
                 },
                 BackgroundSubagentTaskSpec {
                     agent: "tester".to_owned(),
                     prompt: "Test {previous}".to_owned(),
                     cwd: Some(PathBuf::from("crates/vanora-core")),
                     owns: Vec::new(),
+                    context: crate::SubagentContext::Fresh,
                 },
             ],
             parent_session_id: parent_session_id.map(str::to_owned),

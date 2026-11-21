@@ -168,7 +168,9 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         "properties":{
             "agent":{"type":"string"},
             "task":{"type":"string"},
-            "cwd":{"type":"string"}
+            "cwd":{"type":"string"},
+            "owns":{"type":"array","items":{"type":"string"}},
+            "context":{"type":"string","enum":["fresh","fork"]}
         },
         "required":["agent","task"],
         "additionalProperties":false
@@ -455,7 +457,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".to_owned(),
-            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. Each configured agent's description says when it applies; choose by description and delegate proactively without waiting for the user to ask. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed. Built-in roles are `default`, `worker`, `explorer`, and `reviewer`; their models resolve from the `subagents` settings before the parent model.".to_owned(),
+            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Set a task's `context` to `fork` to inherit the parent conversation; the default is `fresh`. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. Each configured agent's description says when it applies; choose by description and delegate proactively without waiting for the user to ask. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed. Built-in roles are `default`, `worker`, `explorer`, and `reviewer`; their models resolve from the `subagents` settings before the parent model.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -467,6 +469,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "agent":{"type":"string"},
                     "task":{"type":"string"},
                     "cwd":{"type":"string"},
+                    "owns":{"type":"array","items":{"type":"string"}},
+                    "context":{"type":"string","enum":["fresh","fork"]},
                     "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "agentScope":{"type":"string","enum":["user","project","both"]}
@@ -474,13 +478,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "oneOf":[
                     {"properties":{"action":{"const":"list"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"additionalProperties":false},
                     {"properties":{"action":{"const":"workspaces"}},"required":["action"],"additionalProperties":false},
-                    {"properties":{"action":{"const":"start"},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"oneOf":[{"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},{"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["chain"]}]}},{"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["tasks"]}]}}],"additionalProperties":false},
+                    {"properties":{"action":{"const":"start"},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"owns":{"type":"array","items":{"type":"string"}},"context":{"type":"string","enum":["fresh","fork"]},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"oneOf":[{"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},{"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["chain"]}]}},{"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["tasks"]}]}}],"additionalProperties":false},
                     {"properties":{"action":{"const":"status"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"wait"},"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"cancel"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"result"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"message"},"taskId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["action","taskId","message"],"additionalProperties":false},
-                    {"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["agent","task"],"not":{"required":["action"]},"additionalProperties":false},
+                    {"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"owns":{"type":"array","items":{"type":"string"}},"context":{"type":"string","enum":["fresh","fork"]},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["agent","task"],"not":{"required":["action"]},"additionalProperties":false},
                     {"properties":{"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["tasks"],"not":{"required":["action"]},"additionalProperties":false},
                     {"properties":{"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["chain"],"not":{"required":["action"]},"additionalProperties":false}
                 ],
@@ -2611,7 +2615,16 @@ async fn run_one_subagent(
         .trim_end()
     );
 
-    let mut messages = Vec::new();
+    let mut messages = if task.context == crate::SubagentContext::Fork {
+        config
+            .fork_messages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut child_goal = GoalState::default();
     let mut child_todos = TodoState::default();
     let mut session_allowed_tools = HashSet::new();
@@ -3978,6 +3991,7 @@ mod subagent_list_tests {
             agent_user_dir: root.join("user-agents"),
             agent_project_dir: root.join("project-agents"),
             subagent_models: Default::default(),
+            fork_messages: Default::default(),
             request_options: crate::ProviderRequestOptions::default(),
             provider_overrides: HashMap::new(),
             codemode_mode: crate::CodeModeMode::On,
@@ -4071,6 +4085,7 @@ mod subagent_result_tests {
             agent_user_dir: root.join("user-agents"),
             agent_project_dir: root.join("project-agents"),
             subagent_models: Default::default(),
+            fork_messages: Default::default(),
             request_options: crate::ProviderRequestOptions::default(),
             provider_overrides: HashMap::new(),
             codemode_mode: crate::CodeModeMode::On,

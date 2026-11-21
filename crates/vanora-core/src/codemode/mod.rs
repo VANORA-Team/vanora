@@ -134,6 +134,7 @@ mod tests {
                 agent_user_dir: root.join("agent"),
                 agent_project_dir: root.join("project"),
                 subagent_models: Default::default(),
+                fork_messages: Default::default(),
                 request_options: ProviderRequestOptions::default(),
                 provider_overrides: HashMap::new(),
                 codemode_mode: crate::CodeModeMode::On,

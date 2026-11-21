@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::subagents::AgentScope;
@@ -27,6 +28,15 @@ pub struct ParsedSubagentInvocation {
     pub agent_scope: AgentScope,
 }
 
+/// Whether a child starts from the parent conversation or from scratch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentContext {
+    #[default]
+    Fresh,
+    Fork,
+}
+
 /// One requested subagent task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubagentTask {
@@ -35,6 +45,7 @@ pub struct SubagentTask {
     pub cwd: Option<PathBuf>,
     /// Repository-relative paths this lane expects to own. Advisory only.
     pub owns: Vec<String>,
+    pub context: SubagentContext,
 }
 
 /// Parse a single, parallel, or chained subagent invocation.
@@ -53,6 +64,7 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
             "task",
             "cwd",
             "owns",
+            "context",
             "tasks",
             "chain",
             "agentScope",
@@ -64,7 +76,8 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
     let single_present = object.contains_key("agent")
         || object.contains_key("task")
         || object.contains_key("cwd")
-        || object.contains_key("owns");
+        || object.contains_key("owns")
+        || object.contains_key("context");
     let parallel_present = object.contains_key("tasks");
     let chain_present = object.contains_key("chain");
     let mode_count = single_present as usize + parallel_present as usize + chain_present as usize;
@@ -118,7 +131,7 @@ fn parse_task_list(value: &Value, field: &str) -> Result<Vec<SubagentTask>> {
             let object = value
                 .as_object()
                 .ok_or_else(|| anyhow::anyhow!("{context} must be a JSON object"))?;
-            allow_fields(object, &["agent", "task", "cwd", "owns"])
+            allow_fields(object, &["agent", "task", "cwd", "owns", "context"])
                 .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
             parse_task(object, &context)
         })
@@ -147,11 +160,22 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         Some(_) => bail!("{context}.owns must be an array of strings"),
     };
 
+    let context = match object.get("context") {
+        None => SubagentContext::Fresh,
+        Some(Value::String(context)) => match context.as_str() {
+            "fresh" => SubagentContext::Fresh,
+            "fork" => SubagentContext::Fork,
+            _ => bail!("{context}.context must be `fresh` or `fork`"),
+        },
+        Some(_) => bail!("{context}.context must be `fresh` or `fork`"),
+    };
+
     Ok(SubagentTask {
         agent,
         task,
         cwd,
         owns,
+        context,
     })
 }
 
@@ -209,6 +233,29 @@ mod tests {
             }
             _ => panic!("expected parallel"),
         }
+    }
+
+    #[test]
+    fn parses_fork_context() {
+        let parsed = parse_subagent_invocation(&json!({
+            "agent": "worker",
+            "task": "continue",
+            "context": "fork"
+        }))
+        .expect("parse");
+        match parsed.invocation {
+            SubagentInvocation::Single(task) => {
+                assert_eq!(task.context, SubagentContext::Fork);
+            }
+            _ => panic!("expected a single task"),
+        }
+        let error = parse_subagent_invocation(&json!({
+            "agent": "worker",
+            "task": "continue",
+            "context": "other"
+        }))
+        .expect_err("invalid context");
+        assert!(error.to_string().contains("context"));
     }
 
     #[test]

@@ -984,6 +984,21 @@ pub(crate) async fn run_prompt(
     }
 }
 
+fn subagent_requests_fork(input: &Value) -> bool {
+    fn is_fork(value: &Value) -> bool {
+        value.get("context").and_then(Value::as_str) == Some("fork")
+    }
+    is_fork(input)
+        || input
+            .get("tasks")
+            .and_then(Value::as_array)
+            .is_some_and(|tasks| tasks.iter().any(is_fork))
+        || input
+            .get("chain")
+            .and_then(Value::as_array)
+            .is_some_and(|chain| chain.iter().any(is_fork))
+}
+
 /// Run one agent pass for a session, draining its prompt queue between turns.
 pub(crate) async fn run_prompt_with_queue(
     context: PromptRunContext<'_>,
@@ -1758,6 +1773,15 @@ async fn run_prompt_inner(
             return Ok(RunPromptOutcome::Completed(false));
         }
 
+        if tool_calls
+            .iter()
+            .any(|call| call.name == "subagent" && subagent_requests_fork(&call.input))
+        {
+            *subagent_config
+                .fork_messages
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(messages.clone());
+        }
         let mut tool_result_values = Vec::new();
         let mut overflow_recovery_indices = if recoverable_length {
             vec![assistant_message_index]

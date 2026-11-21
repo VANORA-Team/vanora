@@ -395,8 +395,9 @@ impl AgentSession {
         self.invalidate_context_usage();
     }
 
-    /// Install settings used by plugin `ctx.settings.get`.
+    /// Install settings used by plugin `ctx.settings.get` and subagent roles.
     pub fn set_settings(&mut self, settings: Arc<VanoraSettings>) {
+        self.subagent_config.subagent_models = settings.subagents.clone();
         self.settings = Some(settings);
     }
 

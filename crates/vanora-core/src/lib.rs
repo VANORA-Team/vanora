@@ -180,7 +180,8 @@ pub use settings::{
 };
 pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{
-    ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,
+    ParsedSubagentInvocation, SubagentContext, SubagentInvocation, SubagentTask,
+    parse_subagent_invocation,
 };
 pub use subagent_runtime::{
     MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS, MAX_PARALLEL_SUBAGENTS,

@@ -58,3 +58,21 @@ is.
 A malformed or unreadable store is ignored with a warning rather than blocking
 the session. Writes are best effort: a persistence failure emits a warning and
 does not prevent the background job from running.
+
+## Task options
+
+Each task in `tasks` or `chain` accepts `owns` and `context`.
+
+- `owns` lists repository-relative paths or prefixes the lane expects to change.
+  Overlapping values produce a warning; they do not block the run.
+- `context: "fork"` starts the child from the parent conversation instead of a
+  fresh context. The default is `fresh`. Forked children still cannot start
+  subagents.
+
+Ignored files can be copied into a child worktree by listing them in
+`.worktreeinclude` at the repository root. At most eight child agents run at
+once across a session; a new run that would exceed the cap fails before its
+worktree is created.
+
+`subagent({action:"list"})` reports built-in roles. `/tasks` in the TUI lists
+live and finished runs with their agents, models, and status.

@@ -312,6 +312,9 @@ pub(crate) struct SubagentConfig {
     pub google_cloud_location: Option<String>,
     pub agent_user_dir: PathBuf,
     pub agent_project_dir: PathBuf,
+    pub subagent_models: SubagentModels,
+    /// Conversation snapshot captured when a tool call asks for a forked child.
+    pub fork_messages: std::sync::Arc<Mutex<Option<Vec<crate::model::Message>>>>,
     pub request_options: ProviderRequestOptions,
     pub provider_overrides: HashMap<String, RuntimeProviderOverrides>,
     pub codemode_mode: CodeModeMode,
@@ -334,6 +337,8 @@ impl SubagentConfig {
             google_cloud_location: config.google_cloud_location.clone(),
             agent_user_dir: config.agent_user_dir.clone(),
             agent_project_dir: config.agent_project_dir.clone(),
+            subagent_models: SubagentModels::default(),
+            fork_messages: std::sync::Arc::new(Mutex::new(None)),
             request_options: config.request_options.clone(),
             provider_overrides: HashMap::new(),
             codemode_mode: CodeModeMode::On,
@@ -341,6 +346,37 @@ impl SubagentConfig {
             tool_execution_mode: config.tool_execution_mode,
             system_prompt: agent::default_system_prompt().to_owned(),
         }
+    }
+
+    pub(crate) fn resolve_subagent_model(
+        &self,
+        definition: &SubagentDefinition,
+    ) -> ResolvedSubagentModel {
+        self.subagent_models
+            .resolve(&definition.id, definition.model.as_deref(), &self.model)
+    }
+
+    pub(crate) fn validate_subagent_model(&self, resolved: &ResolvedSubagentModel) -> Result<()> {
+        if resolved.model == self.model {
+            return Ok(());
+        }
+        let configured = self.provider.configured_runtime().is_some_and(|runtime| {
+            runtime
+                .models
+                .iter()
+                .any(|model| model.id == resolved.model)
+        });
+        if configured
+            || crate::model_catalog::find_model(self.provider.id(), &resolved.model).is_some()
+        {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "subagent model {:?} ({}) is not in the {} model catalog",
+            resolved.model,
+            resolved.source.label(),
+            self.provider.id()
+        )
     }
 
     pub(crate) fn provider_overrides_map(
