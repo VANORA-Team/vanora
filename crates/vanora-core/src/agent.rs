@@ -1175,15 +1175,15 @@ where
         let (provider_id, api, model_id) = provider.history_identity();
         let assistant_timestamp = unix_timestamp_ms();
         let provider_thinking_level = provider.provider_thinking_level(request_options);
-        sink(AgentEvent::MessageStart {
-            message: pending_pi_assistant_event_value(
-                provider_id,
-                api,
-                model_id,
-                provider_thinking_level,
-                assistant_timestamp,
-            )?,
-        })?;
+        // Pi emits the assistant start when the provider stream starts, not
+        // before the request, so the snapshot carries the provider's effort.
+        let pending_assistant_start = pending_pi_assistant_event_value(
+            provider_id,
+            api,
+            model_id,
+            provider_thinking_level,
+            assistant_timestamp,
+        )?;
         let mut streamed_text = String::new();
         let sink_ref = Mutex::new(&mut *sink);
         let sink_error = Mutex::new(None::<String>);
@@ -1223,8 +1223,33 @@ where
                 Ok(())
             };
             let mut on_stream_event = |event| {
+                if matches!(&event, AssistantStreamEvent::Start)
+                    && !stream_started.swap(true, Ordering::Relaxed)
+                {
+                    if sink_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                    {
+                        return Err(anyhow::anyhow!("agent event sink already failed"));
+                    }
+                    let result = (sink_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner))(
+                        AgentEvent::MessageStart {
+                            message: pending_assistant_start.clone(),
+                        },
+                    );
+                    if let Err(error) = result {
+                        *sink_error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(format!("{error:#}"));
+                        return Err(error);
+                    }
+                }
                 match &event {
-                    AssistantStreamEvent::Start => stream_started.store(true, Ordering::Relaxed),
+                    AssistantStreamEvent::Start => {}
                     AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
                         stream_terminal.store(true, Ordering::Relaxed)
                     }
@@ -1286,7 +1311,7 @@ where
                 messages,
                 streamed_text,
                 turn,
-                true,
+                stream_started.load(Ordering::Relaxed),
                 Some(assistant_timestamp),
                 provider,
                 Vec::new(),
@@ -1372,6 +1397,11 @@ where
         );
         let assistant_message_index = messages.len();
         let assistant_event_value = assistant_message.pi_event_value(unix_timestamp_ms())?;
+        if !stream_started.swap(true, Ordering::Relaxed) {
+            sink(AgentEvent::MessageStart {
+                message: pending_assistant_start.clone(),
+            })?;
+        }
         if let Err(error) = append_message(messages, assistant_message, persist) {
             // The streamed response is complete, but it is not part of the
             // durable transcript. Keep it out of the active context so the next
