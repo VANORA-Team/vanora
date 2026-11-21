@@ -1,0 +1,834 @@
+use super::*;
+
+pub(crate) fn paint_line(frame: &mut Frame, row: usize, line: Line<'static>) {
+    let area = frame.area();
+    let row = row.min(usize::from(u16::MAX)) as u16;
+    if row >= area.height {
+        return;
+    }
+    paint::paint_text_line(frame.buffer_mut(), row, &line);
+}
+
+/// Paints `line` into `row` starting at `column`, leaving the cells before it alone.
+///
+/// A row that floats over the document must not blank the columns beside it the way
+/// [`paint_line`] blanks its whole row.
+pub(crate) fn paint_line_at(frame: &mut Frame, row: usize, column: usize, line: &Line<'static>) {
+    let area = frame.area();
+    let (Ok(row), Ok(column)) = (u16::try_from(row), u16::try_from(column)) else {
+        return;
+    };
+    if row >= area.height || column >= area.width {
+        return;
+    }
+    let width = area.width.saturating_sub(column);
+    frame.buffer_mut().set_line(column, row, line, width);
+}
+
+/// Paints `app`'s live flash against the top-right corner of the first document row.
+///
+/// The pinned tab strip keeps row 0, so the flash takes the row below it, over whatever an
+/// overlay painted there. Pi draws the message in reverse video with one blank cell on each side.
+pub(crate) fn paint_flash(frame: &mut Frame, app: &App) {
+    let Some(flash) = app.flash.as_ref() else {
+        return;
+    };
+    let width = usize::from(frame.area().width);
+    if width == 0 || frame.area().height < 2 {
+        return;
+    }
+    let (text, text_width) = truncate_fragment_to_width(&format!(" {} ", flash.message), width);
+    if text_width == 0 {
+        return;
+    }
+    let line = text::line(vec![text::span(
+        Style::default().add_modifier(Modifier::REVERSED),
+        text,
+    )]);
+    paint_line_at(frame, 1, width.saturating_sub(text_width), &line);
+}
+
+/// Paints pi's jump-to-latest label over the last transcript row while the reader is scrolled away
+/// from the end, and reports the cells a press lands on.
+///
+/// The label is centered in the transcript's text width and cut short of the scrollbar column, so
+/// it never hides the track the pointer may be dragging. An open search or a picker owns the
+/// keyboard and the rows around the label, so neither leaves it on screen.
+pub(crate) fn paint_jump_to_latest(
+    frame: &mut Frame,
+    app: &App,
+    row: usize,
+    left_pad: usize,
+    text_width: usize,
+) -> Option<JumpToLatestHit> {
+    if app.scroll_from_bottom == 0
+        || app.search.is_some()
+        || app.transcript_overlay_blocks_selection()
+    {
+        return None;
+    }
+    let key = app.keymap.current().display_keys(keymap::ALT_SCREEN_BOTTOM);
+    let label = format!(" ↓ Jump to latest message · {key} ");
+    let label_width = display_width(&label);
+    let column = left_pad.saturating_add(text_width.saturating_sub(label_width) / 2);
+    let right_edge = widgets::scrollbar::transcript_column(frame.area().width, app.scrollbar_mode)
+        .map_or(left_pad.saturating_add(text_width), usize::from);
+    let (text, width) = truncate_fragment_to_width(&label, right_edge.saturating_sub(column));
+    if width == 0 {
+        return None;
+    }
+    let line = text::line(vec![text::span(
+        theme::style(Some("text"), Some("selectedBg")),
+        text,
+    )]);
+    paint_line_at(frame, row, column, &line);
+    Some(JumpToLatestHit {
+        row: u16::try_from(row).ok()?,
+        column: u16::try_from(column).ok()?,
+        width: u16::try_from(width).ok()?,
+    })
+}
+
+/// The rows the dock gives the footer at `height`.
+///
+/// Pi's dock shrinks the footer instead of switching it off: two rows while the terminal can hold
+/// them, one row (the pwd) when it can hold only one, and no row under five.
+pub(crate) fn footer_rows_for_height(height: u16) -> usize {
+    match height {
+        0..=4 => 0,
+        5 => 1,
+        _ => 2,
+    }
+}
+
+/// The left column and the width of the floating search box.
+///
+/// Pi anchors the box in the top-right corner, one column in from the right edge, as wide as 40% of
+/// the terminal but never narrower than 32 columns.
+pub(crate) fn search_box_area(width: usize) -> (usize, usize) {
+    let box_width = (width * 2 / 5).max(32).min(width.saturating_sub(2)).max(3);
+    (width.saturating_sub(box_width + 1), box_width)
+}
+
+/// The border-coloured rule that closes the progress panel inside the document.
+pub(crate) fn rule_row(width: usize) -> Line<'static> {
+    widgets::text::line(vec![widgets::text::span(
+        theme::fg("border"),
+        "─".repeat(width),
+    )])
+}
+
+/// Wrapped transcript rows for the chat area: the rows that open the document (the header line and
+/// the progress summary), the cached transcript lines, and the text appended after them (streamed
+/// tool calls, interaction prompts, pickers, the login panel).
+///
+/// The three parts scroll as one document, so the opening rows count towards the line count that
+/// the transcript window, the scrollbar, and the scroll state work with.
+pub(crate) fn overlay_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
+    overlay_rows_starts(lines, width).0
+}
+
+/// [`overlay_lines`] with the row the wrapped rows of every source row start on.
+///
+/// `starts` has one entry per source row, and the rows that were dropped share the start of the
+/// row after them, so `starts[source]..starts[source + 1]` is the span the source row paints in.
+pub(crate) fn overlay_rows_starts(
+    lines: &[Line<'static>],
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<usize>) {
+    let dropped = usize::from(
+        lines
+            .first()
+            .is_some_and(|first| widgets::text::line_width(first) == 0),
+    );
+    let mut wrapped = Vec::new();
+    let mut starts = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        starts.push(wrapped.len());
+        if index < dropped {
+            continue;
+        }
+        wrapped.extend(widgets::text::wrap_lines(std::slice::from_ref(line), width));
+    }
+    (wrapped, starts)
+}
+
+/// Paints one transcript line into its screen row, with the output padding in front of it.
+pub(crate) fn draw_transcript_lines(
+    frame: &mut Frame,
+    app: &App,
+    lines: &TranscriptLines<'_>,
+    rendered: Option<&RenderedTranscript<'_>>,
+    window: TranscriptWindow,
+) -> TranscriptHitRows {
+    let total = lines.line_count();
+    let output_rows = window.rows;
+    let left_pad = window.left_pad;
+    let transcript_start = window.start_row;
+    let selectable = window.selectable;
+    let (scroll_from_bottom, scroll) = if app.durable_panel.is_some() {
+        (app.scroll_from_bottom, TranscriptScroll::Transcript)
+    } else if app.show_todos {
+        (
+            app.todos_scroll_from_bottom
+                .min(total.saturating_sub(output_rows)),
+            TranscriptScroll::Todos,
+        )
+    } else if app.show_goal {
+        (
+            app.goal_scroll_from_bottom
+                .min(total.saturating_sub(output_rows)),
+            TranscriptScroll::Goal,
+        )
+    } else {
+        (app.scroll_from_bottom, TranscriptScroll::Transcript)
+    };
+    let mut end = total.saturating_sub(scroll_from_bottom);
+    let mut start = end.saturating_sub(output_rows);
+    if app.reveal_focused_tool_detail
+        && let Some(focused_line) = rendered
+            .and_then(|rendered| rendered.focused_line())
+            .map(|line| lines.document_line(line))
+        && (focused_line < start || focused_line >= end)
+    {
+        start = focused_line;
+        end = (start + output_rows).min(total);
+    }
+    let mut hits = TranscriptHitRows::default();
+    let selection = app
+        .transcript_selection
+        .filter(|selection| selectable && selection.window_start == start);
+    hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
+    hits.document_rows = total;
+    // Only an open search reads the document text, and the cached rows already carry theirs, so
+    // the frame reports it then and leaves the render cache the only owner of the rows otherwise.
+    if app.search.is_some() {
+        hits.transcript_text = Some(TranscriptText::from_lines(lines));
+    }
+    // The open search highlights the columns each occurrence covers, with the current one
+    // strongest. The rows are restyled on the way to the screen only; the cached lines keep their
+    // spans.
+    let search_highlights = app
+        .search
+        .as_ref()
+        .filter(|search| !search.matches.is_empty())
+        .map(|search| visible_search_highlights(search, start, end));
+    let mut search_highlight = 0usize;
+    if selectable {
+        hits.transcript.first_row = transcript_start.min(usize::from(u16::MAX)) as u16;
+        hits.transcript.first_line = start;
+        hits.transcript.left_pad = left_pad.min(usize::from(u16::MAX)) as u16;
+        hits.transcript.width = usize::from(frame.area().width)
+            .saturating_sub(left_pad.saturating_mul(2))
+            .min(usize::from(u16::MAX)) as u16;
+    }
+    if let Some(rendered) = rendered {
+        // A prompt jump walks the whole document, not just the rows this window painted, so a
+        // prompt above or below the window is still reachable. The band paints every row of a
+        // user message, and only the row that opens a run of band rows is a prompt start, which
+        // the cache records once per rebuild instead of this frame scanning the rows again.
+        for prompt_line in rendered.user_prompt_lines() {
+            hits.user_prompts.push(lines.document_line(*prompt_line));
+        }
+        for (detail_id, line) in rendered.tool_detail_lines() {
+            let line = lines.document_line(*line);
+            if line >= start && line < end {
+                let row = transcript_start.saturating_add(line.saturating_sub(start));
+                hits.tool_details
+                    .push((*detail_id, row.min(usize::from(u16::MAX)) as u16));
+            }
+        }
+        for (run, line) in rendered.thinking_hit_lines() {
+            let line = lines.document_line(*line);
+            if line >= start && line < end {
+                let row = transcript_start.saturating_add(line.saturating_sub(start));
+                hits.thinking_runs
+                    .push((*run, row.min(usize::from(u16::MAX)) as u16));
+            }
+        }
+    }
+    let visible = end.saturating_sub(start).min(output_rows);
+    let mut row = 0;
+    while row < visible {
+        let preview = window
+            .image_protocol
+            .is_enabled()
+            .then(|| preview_run(lines, start, row, visible))
+            .flatten()
+            .and_then(|run| {
+                let area = preview_area(&run, transcript_start + row, left_pad);
+                let fits = area.x.saturating_add(area.width) <= frame.area().width;
+                fits.then_some((run, area))
+            });
+        if let Some((run, area)) = preview {
+            for offset in 0..run.rows {
+                paint_transcript_row(
+                    frame,
+                    lines,
+                    start + row + offset,
+                    area.y.saturating_add(offset as u16),
+                    left_pad,
+                );
+                blank_preview_cells(frame, area, offset as u16);
+            }
+            hits.images.push(ImagePlacement {
+                area,
+                cells: run.cells,
+            });
+            row += run.rows;
+            continue;
+        }
+        let document_line = start + row;
+        let pad = lines.row_pad(document_line, left_pad);
+        let mut line = lines.line(document_line).clone();
+        if let Some(highlights) = &search_highlights {
+            // The highlights carry document columns, so they go on before the row's left pad.
+            while search_highlight < highlights.len()
+                && highlights[search_highlight].document_row < document_line
+            {
+                search_highlight += 1;
+            }
+            let first = search_highlight;
+            while search_highlight < highlights.len()
+                && highlights[search_highlight].document_row == document_line
+            {
+                search_highlight += 1;
+            }
+            let row_highlights = &highlights[first..search_highlight];
+            if !row_highlights.is_empty() {
+                line = highlight_search_match_columns(line, row_highlights);
+            }
+        }
+        if pad > 0 {
+            line.spans
+                .insert(0, text::span(Style::default(), " ".repeat(pad)));
+        }
+        let screen_row = transcript_start + row;
+        if let Some(selection) = selection
+            && let Some((start_column, end_column)) = selection_columns(
+                &selection,
+                screen_row.min(usize::from(u16::MAX)) as u16,
+                pad,
+                usize::from(hits.transcript.width),
+            )
+        {
+            line = highlight_selection_columns(line, start_column, end_column);
+        }
+        if selectable {
+            line_hyperlink_hits(
+                &line,
+                screen_row.min(usize::from(u16::MAX)) as u16,
+                frame.area().width,
+                &mut hits.hyperlinks,
+            );
+            hits.transcript.rows.push(line_text(&line));
+            hits.transcript
+                .pads
+                .push(pad.min(usize::from(u16::MAX)) as u16);
+        }
+        paint_line(frame, screen_row, line);
+        if let Some(rendered) = rendered
+            && let Some(cached_line) = document_line.checked_sub(lines.prefix.len())
+            && cached_line < rendered.line_count()
+            && rendered.line_is_band(cached_line)
+        {
+            let first = cached_line == 0 || !rendered.line_is_band(cached_line - 1);
+            let last =
+                cached_line + 1 >= rendered.line_count() || !rendered.line_is_band(cached_line + 1);
+            let mut markers = String::new();
+            if first {
+                markers.push_str(OSC133_ZONE_START);
+            }
+            if last {
+                markers.push_str(OSC133_ZONE_END);
+                markers.push_str(OSC133_ZONE_FINAL);
+            }
+            if !markers.is_empty() {
+                paint::prepend_cell_prefix(
+                    frame.buffer_mut(),
+                    screen_row.min(usize::from(u16::MAX)) as u16,
+                    0,
+                    &markers,
+                );
+            }
+        }
+        row += 1;
+    }
+    let scrollbar_visible = widgets::scrollbar::is_visible(
+        app.scrollbar_mode,
+        output_rows,
+        total,
+        Instant::now(),
+        app.transcript_scroll_activity,
+        app.transcript_scrollbar_drag,
+    );
+    if let Some(column) =
+        widgets::scrollbar::transcript_column(frame.area().width, app.scrollbar_mode)
+    {
+        widgets::scrollbar::paint(
+            frame.buffer_mut(),
+            transcript_start,
+            column,
+            output_rows,
+            total,
+            start,
+            scrollbar_visible,
+            app.transcript_scrollbar_drag,
+        );
+        // A press on that column drags the track, which scrolls the window this paint follows.
+        if scrollbar_visible {
+            let thumb =
+                widgets::scrollbar::thumb_rows(output_rows, total, start).unwrap_or(0..output_rows);
+            hits.transcript.scrollbar = Some(TranscriptScrollbar {
+                column,
+                first_row: transcript_start.min(usize::from(u16::MAX)) as u16,
+                rows: output_rows.min(usize::from(u16::MAX)) as u16,
+                thumb_start: thumb.start.min(usize::from(u16::MAX)) as u16,
+                thumb_rows: (thumb.end - thumb.start).min(usize::from(u16::MAX)) as u16,
+                max_offset: total.saturating_sub(output_rows),
+                scroll,
+            });
+        }
+    }
+    hits
+}
+
+/// The wrap width of the transcript document: the area width minus both output paddings and, in
+/// `Always` mode, the column the scrollbar reserves at the right edge.
+///
+/// `Auto` paints over the last content column instead of reserving one, so it never changes the
+/// layout of a document that fits.
+pub(crate) fn transcript_output_width(
+    area_width: usize,
+    output_padding: usize,
+    mode: preferences::ScrollbarMode,
+) -> usize {
+    let scrollbar = usize::from(mode == preferences::ScrollbarMode::Always && area_width > 1);
+    area_width
+        .saturating_sub(output_padding * 2 + scrollbar)
+        .max(1)
+}
+
+/// Paints the visible transcript window and reports the screen row of every visible tool block and
+/// every visible row of a thinking run.
+///
+/// When `selectable` is set, the painted rows are also reported as the text and geometry a mouse
+/// drag selection covers, and a live selection is highlighted with the `selectedBg` token.
+///
+/// The window's right edge carries the scrollbar while `app`'s mode shows it: `Auto` only for a
+/// moment after the rows scroll, `Always` for as long as the window has rows.
+pub(crate) fn draw(
+    app: &App,
+    tabs: &[Tab],
+    active_tab: usize,
+    frame: &mut Frame,
+    image_protocol: ImageProtocol,
+) -> DrawnRows {
+    let area = frame.area();
+    let (width, height) = (area.width, area.height);
+    let safe_width = usize::from(width.max(1));
+    let safe_height = height.max(1);
+    let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
+        && app.access_panel.is_none()
+        && app.login.is_none()
+        && app.model_picker.is_none()
+        && app.theme_picker.is_none()
+        && app.session_picker.is_none()
+        && app.settings_picker.is_none()
+        && app.trust_picker.is_none()
+        && app.branch_picker.is_none()
+        && app.scoped_models_editor.is_none()
+        && app.durable_panel.is_none()
+        && !app.show_todos
+        && !app.show_goal
+        && !app.is_view_only()
+        && !app.has_pending_session_operation();
+    let editor_padding = app.editor_padding_x.min(3);
+    let output_padding = app.output_pad.min(1);
+    let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
+    let overlay_width = output_width.min(usize::from(u16::MAX)) as u16;
+    let prompt_input_width = safe_width.saturating_sub(editor_padding * 2).max(1);
+    let interaction_label_width = display_width("? ");
+    let interaction_input_width = safe_width
+        .saturating_sub(interaction_label_width + editor_padding * 2)
+        .max(1);
+    let prompt_layout =
+        editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, prompt_input_width));
+    let interaction_layout = (app.state == RunState::AwaitingInteraction
+        && app.access_panel.is_none()
+        && app.login.is_none()
+        && app.model_picker.is_none()
+        && app.theme_picker.is_none()
+        && app.session_picker.is_none()
+        && app.settings_picker.is_none()
+        && app.trust_picker.is_none()
+        && app.branch_picker.is_none()
+        && app.scoped_models_editor.is_none()
+        && app.durable_panel.is_none()
+        && !app.show_todos
+        && !app.show_goal
+        && !app.is_view_only()
+        && app
+            .current_interaction()
+            .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. })))
+    .then(|| {
+        layout_prompt_input(
+            &app.interaction_input,
+            app.interaction_cursor,
+            interaction_input_width,
+        )
+    });
+    let footer_rows = footer_rows_for_height(safe_height);
+    // The queued-message area sits above the editor's top border, so its rows come out of the dock
+    // the same way the input and autocomplete rows do.
+    let pending_lines = tabs
+        .get(active_tab)
+        .and_then(|tab| tab.queue_control.as_ref())
+        .map(|queue| queue.snapshot())
+        .map_or_else(
+            || {
+                widgets::composer::pending_rows(
+                    app,
+                    &app.remote_queue_steering,
+                    &app.remote_queue_follow_up,
+                    safe_width,
+                )
+            },
+            |queued| {
+                widgets::composer::pending_rows(
+                    app,
+                    &queued.steering,
+                    &queued.follow_up,
+                    safe_width,
+                )
+            },
+        );
+    let pending_rows = pending_lines.len();
+    let footer_start_row = usize::from(safe_height).saturating_sub(footer_rows);
+    // The dock's fixed rows: the pinned tab strip, the editor's two borders, the queued messages,
+    // and the footer. The transcript keeps at least one row above them, so the input and the
+    // autocomplete menu grow out of what is left.
+    let max_editor_content = usize::from(safe_height)
+        .saturating_sub(1 + 2 + footer_rows + pending_rows + 1)
+        .max(1);
+    let max_input_rows = (usize::from(safe_height) / 3).max(5);
+    let requested_input_rows = prompt_layout
+        .as_ref()
+        .or(interaction_layout.as_ref())
+        .map_or(1, |layout| layout.lines.len());
+    let input_rows = requested_input_rows
+        .min(max_input_rows)
+        .min(max_editor_content);
+    let (_prompt_scroll, hidden_above, hidden_below) =
+        prompt_layout.as_ref().map_or((0, 0, 0), |layout| {
+            let scroll = layout
+                .cursor_row
+                .saturating_sub(input_rows.saturating_sub(1));
+            (
+                scroll,
+                scroll,
+                layout.lines.len().saturating_sub(scroll + input_rows),
+            )
+        });
+    // The list reserves its tallest size while it is open. Squeezing it to the number of
+    // candidates moves the dock and every transcript row above it, so one keystroke that changes
+    // the count repaints the whole screen and the list appears to flicker.
+    let requested_autocomplete_rows = if editing_prompt {
+        app.prompt_autocomplete_menu
+            .as_ref()
+            .map_or(0, |_| app.autocomplete_max_visible.max(1) + 1)
+    } else {
+        0
+    };
+    let autocomplete_rows =
+        requested_autocomplete_rows.min(max_editor_content.saturating_sub(input_rows));
+    // The autocomplete menu grows below the editor's bottom border, outside the box, the way Pi
+    // draws it under the editor rows. The dock still owns those rows, so the box and the menu move
+    // up together instead of the box growing taller.
+    let autocomplete_start_row = footer_start_row.saturating_sub(autocomplete_rows);
+    let editor_bottom_row = autocomplete_start_row.saturating_sub(1);
+    let editor_top_row = editor_bottom_row.saturating_sub(input_rows + 1);
+    let pending_start_row = editor_top_row.saturating_sub(pending_rows);
+    let editor_content_start = editor_top_row.saturating_add(1);
+    let base_lines = if let Some(panel) = &app.durable_panel {
+        Some(render_durable_panel(panel))
+    } else {
+        app.access_panel.as_ref().map(render_access_panel)
+    };
+    // An open access or durable panel takes precedence over the TODO panel; input handling keeps
+    // both combinations unreachable today.
+    let todos_body = app.show_todos && app.durable_panel.is_none();
+    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
+    // The plain transcript branch owns the document rows; an access, durable, TODO, or goal panel
+    // replaces them and leaves no transcript row for the jump-to-latest label to sit on.
+    let transcript_document_visible = base_lines.is_none() && !todos_body && !goal_body;
+    // The tab strip is the only pinned row. Everything between it and the dock is one document
+    // that scrolls, so the header rows and the progress summary scroll away with the history.
+    let transcript_start = 1usize;
+    // An open picker or login panel is docked above the queued messages and the editor instead of
+    // being appended to the document, so scrolling the history cannot carry it off the screen.
+    // The rows come out of the transcript window, which keeps at least one row of history.
+    let (dock_overlay, dock_picker_rows) = if base_lines.is_none() && !todos_body && !goal_body {
+        widgets::overlays::transcript_dock(app, overlay_width, output_width)
+    } else {
+        (Vec::new(), widgets::overlays::DockPickerRows::default())
+    };
+    let dock_overlay_rows = dock_overlay
+        .len()
+        .min(pending_start_row.saturating_sub(transcript_start + 1));
+    let dock_overlay_start_row = pending_start_row.saturating_sub(dock_overlay_rows);
+    // The picker rows are the rows this frame paints, so a press only hits a row that is on
+    // screen and a closed picker leaves no hits behind.
+    let picker_hits = dock_picker_rows.screen_hits(dock_overlay_start_row, dock_overlay_rows);
+    // No row is reserved for a status line or a rule: the transcript runs down to the row above the
+    // docked panel or the queued messages, and the editor's top border follows them directly.
+    let chat_bottom_row = dock_overlay_start_row.saturating_sub(1);
+    let keymap = app.keymap.current();
+    let (tab_strip, tab_hits) =
+        widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
+    paint_line(frame, 0, tab_strip);
+    let mut document_prefix = widgets::header::header(app);
+    document_prefix.push(widgets::progress::progress_summary(app));
+    if app.show_progress_details && !app.show_todos && !app.show_goal {
+        let panel_lines = widgets::progress::progress_panel(app);
+        if !panel_lines.is_empty() {
+            document_prefix.extend(panel_lines);
+            document_prefix.push(rule_row(safe_width));
+        }
+    }
+    // The transcript owns every row between the tab strip and the dock, the row the removed bottom
+    // rule used to hold included.
+    let output_rows = chat_bottom_row
+        .saturating_add(1)
+        .saturating_sub(transcript_start)
+        .max(1);
+
+    let hits = if let Some(base_lines) = base_lines {
+        let mut content = base_lines;
+        let overlay = widgets::overlays::transcript_overlay(app, overlay_width);
+        widgets::text::append_rows(&mut content, &overlay);
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&content, output_width),
+        );
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+                selectable: false,
+            },
+        )
+    } else if todos_body {
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&render_todos_panel(app), output_width),
+        );
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+                selectable: false,
+            },
+        )
+    } else if goal_body {
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&render_goal_panel(app), output_width),
+        );
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+                selectable: false,
+            },
+        )
+    } else {
+        let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
+        let request = TranscriptRenderRequest {
+            expanded: &app.expanded_tool_details,
+            all_tool_details_expanded: app.all_tool_details_expanded,
+            focused: app.focused_tool_detail_id(),
+            width: output_width,
+            workspace_root: app.workspace_root.as_deref(),
+            hide_thinking: !app.show_thinking_blocks,
+            toggled_thinking: &app.toggled_thinking_runs,
+            tool_details_key: &tool_details_key,
+        };
+        let mut rows = TranscriptHitRows::default();
+        app.transcript.with_rendered(&request, |rendered| {
+            let overlay_lines =
+                overlay_lines(&widgets::overlays::transcript_document(app), output_width);
+            let lines = TranscriptLines::with_cached(document_prefix, rendered, overlay_lines);
+            rows = draw_transcript_lines(
+                frame,
+                app,
+                &lines,
+                Some(rendered),
+                TranscriptWindow {
+                    start_row: transcript_start,
+                    rows: output_rows,
+                    left_pad: output_padding,
+                    image_protocol,
+                    selectable: !app.transcript_overlay_blocks_selection(),
+                },
+            );
+        });
+        rows
+    };
+    let tool_detail_rows = hits.tool_details;
+    let thinking_run_rows = hits.thinking_runs;
+    let images = hits.images;
+    let transcript_rows = hits.transcript;
+    let hyperlinks = hits.hyperlinks;
+    let transcript_text = hits.transcript_text;
+    let user_prompt_rows = hits.user_prompts;
+    let selection_expired = hits.selection_expired;
+    let jump_to_latest = transcript_document_visible
+        .then(|| {
+            // The label sits on the last row the window really painted, which is the last row of
+            // the document while it is shorter than the window.
+            let visible = hits
+                .document_rows
+                .saturating_sub(app.scroll_from_bottom)
+                .min(output_rows)
+                .max(1);
+            let row = transcript_start.saturating_add(visible).saturating_sub(1);
+            paint_jump_to_latest(frame, app, row, output_padding, output_width)
+        })
+        .flatten();
+    if let Some(search) = &app.search {
+        // The search box floats over the document in the top-right corner of the screen: it holds
+        // no dock row, so opening the search moves neither the transcript nor the editor, and it
+        // paints after the transcript so the document shows through beside it.
+        let (column, box_width) = search_box_area(safe_width);
+        for (offset, line) in widgets::status::search_box(search, box_width)
+            .into_iter()
+            .enumerate()
+        {
+            // The pinned tab strip holds row 0, so the box starts on the first document row.
+            paint_line_at(frame, 1 + offset, column, &line);
+        }
+    }
+
+    // The dock clips an open picker from the bottom: a panel taller than the rows left above the
+    // editor keeps its first rows instead of painting over the footer.
+    for (offset, line) in dock_overlay
+        .iter()
+        .take(dock_overlay_rows)
+        .cloned()
+        .enumerate()
+    {
+        let mut line = line;
+        if output_padding > 0 {
+            line.spans
+                .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
+        }
+        paint_line(frame, dock_overlay_start_row.saturating_add(offset), line);
+    }
+    for (offset, line) in pending_lines.into_iter().enumerate() {
+        paint_line(frame, pending_start_row.saturating_add(offset), line);
+    }
+
+    paint_line(
+        frame,
+        editor_top_row,
+        widgets::composer::editor_top_border(app, safe_width, hidden_above),
+    );
+    paint_line(
+        frame,
+        editor_bottom_row,
+        widgets::composer::editor_bottom_border(app, safe_width, hidden_below),
+    );
+
+    let input_row = editor_content_start;
+    for row in 0..input_rows {
+        paint_line(
+            frame,
+            editor_content_start.saturating_add(row),
+            widgets::text::EMPTY_LINE.clone(),
+        );
+    }
+    if let Some(hint) = widgets::composer::hint_row(app) {
+        paint_line(frame, input_row, hint);
+    } else {
+        match app.state {
+            RunState::Editing | RunState::Running => {
+                if let Some(layout) = &prompt_layout {
+                    let rows =
+                        widgets::composer::prompt_rows(layout, input_rows, prompt_input_width);
+                    for (offset, line) in widgets::composer::pad_rows_left(rows, editor_padding)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        paint_line(frame, editor_content_start.saturating_add(offset), line);
+                    }
+                }
+            }
+            RunState::AwaitingInteraction => {
+                if let Some(layout) = &interaction_layout {
+                    let rows = widgets::composer::interaction_rows(
+                        layout,
+                        input_rows,
+                        interaction_input_width,
+                    );
+                    for (offset, line) in widgets::composer::pad_rows_left(rows, editor_padding)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        paint_line(frame, editor_content_start.saturating_add(offset), line);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (offset, line) in widgets::composer::autocomplete_rows(app, autocomplete_rows, safe_width)
+        .into_iter()
+        .enumerate()
+    {
+        paint_line(frame, autocomplete_start_row.saturating_add(offset), line);
+    }
+    if footer_rows > 0 {
+        let lines = widgets::footer::footer_lines(app, tabs, active_tab, safe_width);
+        // Pi clips the footer from the top: the pwd row is the one that survives the first shrink.
+        for (offset, line) in lines.into_iter().take(footer_rows).enumerate() {
+            paint_line(frame, footer_start_row.saturating_add(offset), line);
+        }
+    }
+    // The flash is the last layer, the way pi composites it after every overlay: a copy
+    // confirmation stays visible even over an open picker.
+    paint_flash(frame, app);
+    DrawnRows {
+        tool_details: tool_detail_rows,
+        thinking_runs: thinking_run_rows,
+        images,
+        tabs: tab_hits,
+        transcript: transcript_rows,
+        hyperlinks,
+        picker: picker_hits,
+        jump_to_latest,
+        painted_rows: output_rows,
+        document_rows: hits.document_rows,
+        transcript_text,
+        user_prompt_rows,
+        selection_expired,
+    }
+}
