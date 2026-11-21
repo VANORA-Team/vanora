@@ -1446,10 +1446,169 @@ pub(crate) enum ClipboardPayload {
     Error(String),
 }
 
-fn write_clipboard_system(text: &str) -> std::result::Result<(), String> {
+/// The most bytes one clipboard copy hands to a backend. A terminal drops an
+/// OSC 52 sequence past roughly 100 KB, and the local helpers are no faster with
+/// more text, so every copy source clips here before any write starts.
+const MAX_CLIPBOARD_BYTES: usize = 100_000;
+
+/// The offset `MAX_CLIPBOARD_BYTES` falls back to so it never splits a UTF-8
+/// character, or `None` when `text` already fits.
+fn clipboard_byte_limit(text: &str) -> Option<usize> {
+    if text.len() <= MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    let mut end = MAX_CLIPBOARD_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(end)
+}
+
+/// Truncates `text` in place to `MAX_CLIPBOARD_BYTES` on a character boundary
+/// and reports whether it dropped bytes.
+fn truncate_clipboard_text(text: &mut String) -> bool {
+    match clipboard_byte_limit(text) {
+        Some(end) => {
+            text.truncate(end);
+            true
+        }
+        None => false,
+    }
+}
+
+/// One local executable that copies stdin into the system clipboard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ClipboardTool {
+    program: &'static str,
+    args: &'static [&'static str],
+}
+
+/// The local helpers to try, in order, once arboard cannot reach the system
+/// clipboard.
+#[cfg(target_os = "linux")]
+fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
+    let wayland = env::var_os("WAYLAND_DISPLAY").is_some()
+        || env::var_os("XDG_SESSION_TYPE")
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .is_some_and(|value| value.eq_ignore_ascii_case("wayland"));
+    linux_clipboard_tools(wayland)
+}
+
+/// The Linux chain. `wl-copy` only reaches a Wayland compositor, and the X11
+/// helpers still work under XWayland, so they follow it instead of replacing it.
+#[cfg(target_os = "linux")]
+fn linux_clipboard_tools(wayland: bool) -> Vec<ClipboardTool> {
+    let mut tools = Vec::new();
+    if wayland {
+        tools.push(ClipboardTool {
+            program: "wl-copy",
+            args: &[],
+        });
+    }
+    tools.push(ClipboardTool {
+        program: "xclip",
+        args: &["-selection", "clipboard"],
+    });
+    tools.push(ClipboardTool {
+        program: "xsel",
+        args: &["--clipboard", "--input"],
+    });
+    tools.push(ClipboardTool {
+        program: "termux-clipboard-set",
+        args: &[],
+    });
+    tools
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
+    vec![ClipboardTool {
+        program: "pbcopy",
+        args: &[],
+    }]
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
+    vec![ClipboardTool {
+        program: "clip",
+        args: &[],
+    }]
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
+    Vec::new()
+}
+
+/// Runs each helper until one takes `text`. The error names every helper tried,
+/// because a bare "system clipboard unavailable" cannot be debugged.
+fn write_clipboard_with_tools(
+    tools: &[ClipboardTool],
+    text: &str,
+    mut write: impl FnMut(&ClipboardTool, &str) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    if tools.is_empty() {
+        return Err("no local clipboard helper is available on this platform".to_owned());
+    }
+    let mut failures = Vec::new();
+    for tool in tools {
+        match write(tool, text) {
+            Ok(()) => return Ok(()),
+            Err(error) => failures.push(format!("{} ({error})", tool.program)),
+        }
+    }
+    Err(format!(
+        "local clipboard helpers failed: {}",
+        failures.join(", ")
+    ))
+}
+
+/// Writes `text` to `tool`'s stdin without a shell, so the payload arrives byte
+/// for byte and no helper argument is ever re-parsed.
+fn run_clipboard_tool(tool: &ClipboardTool, text: &str) -> std::result::Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(tool.program)
+        .args(tool.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not start: {error}"))?;
+    let written = match child.stdin.as_mut() {
+        Some(stdin) => stdin.write_all(text.as_bytes()),
+        None => Ok(()),
+    };
+    // Every helper copies until stdin closes, so the pipe is closed before waiting.
+    let _ = child.stdin.take();
+    let status = child
+        .wait()
+        .map_err(|error| format!("could not wait for the helper: {error}"))?;
+    if !status.success() {
+        return Err(format!("exited with {status}"));
+    }
+    written.map_err(|error| format!("could not write the payload: {error}"))
+}
+
+fn write_clipboard_with_arboard(text: &str) -> std::result::Result<(), String> {
     arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
         .map_err(|error| error.to_string())
+}
+
+/// Writes `text` to the system clipboard: arboard first, because it is a real
+/// clipboard owner, then the platform's local helpers, because arboard has no
+/// backend on a bare X11 or Wayland session without a clipboard manager.
+fn write_clipboard_system(text: &str) -> std::result::Result<(), String> {
+    match write_clipboard_with_arboard(text) {
+        Ok(()) => Ok(()),
+        Err(arboard_error) => {
+            let tools = clipboard_fallback_tools();
+            write_clipboard_with_tools(&tools, text, run_clipboard_tool)
+                .map_err(|fallback_error| format!("{arboard_error}; {fallback_error}"))
+        }
+    }
 }
 
 /// How OSC 52 has to be wrapped so it reaches the outer terminal: tmux and GNU
@@ -1489,20 +1648,30 @@ fn osc52_sequence(transport: Osc52Transport, text: &str) -> String {
 }
 
 /// Writes one OSC 52 sequence and flushes it, so the copy reaches the terminal
-/// before the next frame repaints.
+/// before the next frame repaints. The text is clipped to `MAX_CLIPBOARD_BYTES`
+/// before encoding, because a terminal drops a longer sequence; the flag says
+/// whether that clipping happened.
 fn write_osc52_to(
     writer: &mut impl Write,
     transport: Osc52Transport,
     text: &str,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
+    let (text, truncated) = match clipboard_byte_limit(text) {
+        Some(end) => (&text[..end], true),
+        None => (text, false),
+    };
     writer
         .write_all(osc52_sequence(transport, text).as_bytes())
         .and_then(|()| writer.flush())
+        .map(|()| truncated)
         .map_err(|error| format!("OSC 52 clipboard write failed: {error}"))
 }
 
+/// The OSC 52 fallback the UI status calls after a system clipboard failure.
 pub(crate) fn write_osc52_clipboard(text: &str) -> std::result::Result<(), String> {
-    write_osc52_to(&mut io::stdout().lock(), terminal_osc52_transport(), text)
+    // Every copy path clips before this fallback runs, so the status only needs
+    // to know whether the terminal write worked.
+    write_osc52_to(&mut io::stdout().lock(), terminal_osc52_transport(), text).map(|_| ())
 }
 
 /// Plan approval choices in panel order, paired with their panel label.
@@ -1714,6 +1883,14 @@ pub(crate) fn request_clipboard_paste(
     }
 }
 
+/// Applies the clipboard limit to one copy request. Every source — assistant
+/// message, prompt input, and transcript selection — passes through here, so no
+/// copy can hand a backend an unbounded payload.
+fn clipboard_copy_request(mut text: String, truncated: bool) -> (String, bool) {
+    let clipped = truncate_clipboard_text(&mut text);
+    (text, truncated || clipped)
+}
+
 pub(crate) fn spawn_clipboard_copy(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     tab_id: usize,
@@ -1721,6 +1898,7 @@ pub(crate) fn spawn_clipboard_copy(
     truncated: bool,
     source: ClipboardCopySource,
 ) {
+    let (text, truncated) = clipboard_copy_request(text, truncated);
     let event_tx = event_tx.clone();
     tokio::spawn(async move {
         let write_text = text.clone();
@@ -1806,7 +1984,7 @@ pub(crate) fn handle_tui_copy_command(
         },
         None => app.last_assistant_text.clone(),
     };
-    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+    let Some(mut text) = text.filter(|text| !text.trim().is_empty()) else {
         app.status = match read_error {
             Some(error) => format!("Could not read the last message: {error}"),
             None => "No assistant message to copy".to_owned(),
@@ -1814,17 +1992,7 @@ pub(crate) fn handle_tui_copy_command(
         clear_submitted_command(app, prompt);
         return true;
     };
-    const MAX_COPY_BYTES: usize = 100_000;
-    let (text, truncated) = if text.len() > MAX_COPY_BYTES {
-        let mut end = MAX_COPY_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        (&text[..end], true)
-    } else {
-        (text.as_str(), false)
-    };
-    let text = text.to_owned();
+    let truncated = truncate_clipboard_text(&mut text);
     app.status = "Copying last assistant message…".to_owned();
     spawn_clipboard_copy(
         event_tx,
@@ -1842,26 +2010,17 @@ pub(crate) fn handle_prompt_input_copy(
     tab_id: usize,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
-    let text = app.expanded_prompt();
+    let mut text = app.expanded_prompt();
     if text.is_empty() {
         app.status = "Prompt input is empty · nothing to copy".to_owned();
         return;
     }
-    const MAX_COPY_BYTES: usize = 100_000;
-    let (text, truncated) = if text.len() > MAX_COPY_BYTES {
-        let mut end = MAX_COPY_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        (&text[..end], true)
-    } else {
-        (text.as_str(), false)
-    };
+    let truncated = truncate_clipboard_text(&mut text);
     app.status = "Copying the whole prompt input…".to_owned();
     spawn_clipboard_copy(
         event_tx,
         tab_id,
-        text.to_owned(),
+        text,
         truncated,
         ClipboardCopySource::PromptInput,
     );
@@ -4373,9 +4532,9 @@ mod tests {
 
     #[test]
     fn osc52_encodes_a_maximum_copy_as_one_unbroken_sequence() {
-        // MAX_COPY_BYTES of UTF-8 text: the payload is the largest a copy can hand over.
+        // MAX_CLIPBOARD_BYTES of UTF-8 text: the payload is the largest a copy can hand over.
         let text = "ä".repeat(50_000);
-        assert_eq!(text.len(), 100_000);
+        assert_eq!(text.len(), MAX_CLIPBOARD_BYTES);
         let encoded = STANDARD.encode(text.as_bytes());
         assert_eq!(
             osc52_sequence(Osc52Transport::Terminal, &text),
@@ -4407,7 +4566,10 @@ mod tests {
     #[test]
     fn osc52_write_flushes_the_wrapped_sequence() {
         let mut writer = RecordingWriter::default();
-        write_osc52_to(&mut writer, Osc52Transport::Screen, "hi").unwrap();
+        assert!(
+            !write_osc52_to(&mut writer, Osc52Transport::Screen, "hi").unwrap(),
+            "a short payload is not truncated"
+        );
         assert_eq!(writer.written, b"\x1bP\x1b]52;c;aGk=\x07\x1b\\");
         assert_eq!(writer.flushes, 1);
     }
@@ -4419,6 +4581,223 @@ mod tests {
             error.starts_with("OSC 52 clipboard write failed"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn osc52_write_clips_the_payload_to_the_text_limit() {
+        let text = "a".repeat(MAX_CLIPBOARD_BYTES + 1);
+        let mut writer = RecordingWriter::default();
+        assert!(
+            write_osc52_to(&mut writer, Osc52Transport::Terminal, &text).unwrap(),
+            "an oversized payload is reported as truncated"
+        );
+        assert_eq!(
+            String::from_utf8(writer.written.clone()).unwrap(),
+            osc52_sequence(Osc52Transport::Terminal, &text[..MAX_CLIPBOARD_BYTES])
+        );
+        assert_eq!(writer.flushes, 1, "a clipped payload is still flushed once");
+
+        let exact = "ä".repeat(MAX_CLIPBOARD_BYTES / 2);
+        let mut writer = RecordingWriter::default();
+        assert!(!write_osc52_to(&mut writer, Osc52Transport::Terminal, &exact).unwrap());
+        assert_eq!(
+            String::from_utf8(writer.written).unwrap(),
+            osc52_sequence(Osc52Transport::Terminal, &exact)
+        );
+    }
+
+    #[test]
+    fn osc52_clips_an_oversized_payload_on_a_character_boundary() {
+        let mut payload = "a".repeat(MAX_CLIPBOARD_BYTES - 1);
+        payload.push('€');
+        assert_eq!(payload.len(), MAX_CLIPBOARD_BYTES + 2);
+
+        let mut writer = RecordingWriter::default();
+        assert!(write_osc52_to(&mut writer, Osc52Transport::Terminal, &payload).unwrap());
+        let written = String::from_utf8(writer.written).unwrap();
+        let encoded = written
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|rest| rest.strip_suffix('\x07'))
+            .expect("one bare OSC 52 sequence");
+        let decoded = STANDARD.decode(encoded).unwrap();
+        assert_eq!(
+            decoded,
+            "a".repeat(MAX_CLIPBOARD_BYTES - 1).into_bytes(),
+            "the three-byte character must be dropped whole, not split"
+        );
+    }
+
+    #[test]
+    fn osc52_keeps_the_tmux_and_screen_wrappers_around_a_clipped_payload() {
+        let payload = "a".repeat(MAX_CLIPBOARD_BYTES + 16);
+        let clipped = &payload[..MAX_CLIPBOARD_BYTES];
+
+        let mut writer = RecordingWriter::default();
+        write_osc52_to(&mut writer, Osc52Transport::Tmux, &payload).unwrap();
+        assert_eq!(
+            String::from_utf8(writer.written).unwrap(),
+            osc52_sequence(Osc52Transport::Tmux, clipped)
+        );
+        assert!(
+            osc52_sequence(Osc52Transport::Tmux, clipped).starts_with("\x1bPtmux;\x1b\x1b]52;c;"),
+            "tmux still needs the doubled-escape passthrough for a clipped payload"
+        );
+
+        let mut writer = RecordingWriter::default();
+        write_osc52_to(&mut writer, Osc52Transport::Screen, &payload).unwrap();
+        assert_eq!(
+            String::from_utf8(writer.written).unwrap(),
+            osc52_sequence(Osc52Transport::Screen, clipped)
+        );
+        assert!(
+            osc52_sequence(Osc52Transport::Screen, clipped).starts_with("\x1bP\x1b]52;c;"),
+            "screen still needs the passthrough for a clipped payload"
+        );
+    }
+
+    #[test]
+    fn clipboard_text_is_clipped_on_a_character_boundary() {
+        let mut text = "a".repeat(MAX_CLIPBOARD_BYTES - 1);
+        text.push('€');
+        assert!(truncate_clipboard_text(&mut text));
+        assert_eq!(text.len(), MAX_CLIPBOARD_BYTES - 1);
+        assert!(text.ends_with('a'), "the split character is gone whole");
+
+        let mut exact = "a".repeat(MAX_CLIPBOARD_BYTES);
+        assert!(!truncate_clipboard_text(&mut exact));
+        assert_eq!(exact.len(), MAX_CLIPBOARD_BYTES);
+    }
+
+    #[test]
+    fn clipboard_copy_request_clips_every_source_to_the_limit() {
+        let exact = "ä".repeat(MAX_CLIPBOARD_BYTES / 2);
+        assert_eq!(clipboard_copy_request(exact.clone(), false), (exact, false));
+
+        // A transcript selection arrives with no limit of its own.
+        let long = "ä".repeat(MAX_CLIPBOARD_BYTES);
+        let (text, truncated) = clipboard_copy_request(long, false);
+        assert_eq!(text.len(), MAX_CLIPBOARD_BYTES);
+        assert_eq!(text.chars().count(), MAX_CLIPBOARD_BYTES / 2);
+        assert!(truncated, "an oversized selection is reported as truncated");
+
+        let (_, truncated) = clipboard_copy_request("hi".to_owned(), true);
+        assert!(truncated, "a truncation the caller reported stays reported");
+    }
+
+    fn clipboard_tool_programs(tools: &[ClipboardTool]) -> Vec<&'static str> {
+        tools.iter().map(|tool| tool.program).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_fallback_chain_puts_wl_copy_first_only_on_wayland() {
+        assert_eq!(
+            clipboard_tool_programs(&linux_clipboard_tools(true)),
+            ["wl-copy", "xclip", "xsel", "termux-clipboard-set"]
+        );
+        assert_eq!(
+            clipboard_tool_programs(&linux_clipboard_tools(false)),
+            ["xclip", "xsel", "termux-clipboard-set"],
+            "xclip, xsel, and termux still cover X11, XWayland, and Android"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_fallback_chain_passes_the_clipboard_flags_to_the_x11_helpers() {
+        let tools = linux_clipboard_tools(false);
+        let args = |program: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.program == program)
+                .unwrap_or_else(|| panic!("{program} is missing from the chain"))
+                .args
+        };
+        assert_eq!(args("xclip"), ["-selection", "clipboard"]);
+        assert_eq!(args("xsel"), ["--clipboard", "--input"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clipboard_fallback_chain_uses_pbcopy_on_macos() {
+        assert_eq!(
+            clipboard_tool_programs(&clipboard_fallback_tools()),
+            ["pbcopy"]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn clipboard_fallback_chain_uses_clip_on_windows() {
+        assert_eq!(
+            clipboard_tool_programs(&clipboard_fallback_tools()),
+            ["clip"]
+        );
+    }
+
+    #[test]
+    fn clipboard_fallback_stops_at_the_first_helper_that_takes_the_text() {
+        let tools = [
+            ClipboardTool {
+                program: "first",
+                args: &[],
+            },
+            ClipboardTool {
+                program: "second",
+                args: &[],
+            },
+            ClipboardTool {
+                program: "third",
+                args: &[],
+            },
+        ];
+        let mut attempts = Vec::new();
+        let result = write_clipboard_with_tools(&tools, "payload", |tool, text| {
+            attempts.push((tool.program, text.to_owned()));
+            if tool.program == "second" {
+                Ok(())
+            } else {
+                Err("no display".to_owned())
+            }
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            attempts,
+            [
+                ("first", "payload".to_owned()),
+                ("second", "payload".to_owned()),
+            ],
+            "the chain stops once a helper takes the text"
+        );
+    }
+
+    #[test]
+    fn clipboard_fallback_error_names_every_helper_it_tried() {
+        let tools = [
+            ClipboardTool {
+                program: "wl-copy",
+                args: &[],
+            },
+            ClipboardTool {
+                program: "xclip",
+                args: &["-selection", "clipboard"],
+            },
+        ];
+        let error = write_clipboard_with_tools(&tools, "payload", |tool, data| {
+            assert_eq!(data, "payload");
+            Err(format!("could not start {}", tool.program))
+        })
+        .unwrap_err();
+        for program in ["wl-copy", "xclip"] {
+            assert!(error.contains(program), "{program} is missing from {error}");
+        }
+        assert!(error.contains("could not start xclip"), "{error}");
+    }
+
+    #[test]
+    fn clipboard_fallback_without_a_helper_reports_that_none_exists() {
+        let error = write_clipboard_with_tools(&[], "payload", |_, _| Ok(())).unwrap_err();
+        assert!(error.contains("no local clipboard helper"), "{error}");
     }
 
     fn temp_keybindings_path(name: &str) -> PathBuf {
