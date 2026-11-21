@@ -20,8 +20,8 @@ use crate::{
     PermissionPreset, PickerMouseActivate, PickerMouseHits, PickerMousePanel, PickerMouseRow,
     PickerMouseTarget, SCOPED_MODELS_VISIBLE, ScopedModelsEditor, ScopedModelsEditorItem,
     SessionPicker, SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection,
-    display_width, distinct_model_name, filtered_scoped_models_indices, keymap, login,
-    model_picker_identity, model_thinking_level_choices, permission_preset_description,
+    ToolCallDetails, display_width, distinct_model_name, filtered_scoped_models_indices, keymap,
+    login, model_picker_identity, model_thinking_level_choices, permission_preset_description,
     permission_preset_label, sanitize_single_line, sanitize_terminal_text,
     scoped_selection_is_enabled, session_picker_item_label, session_picker_item_stats,
     settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
@@ -33,7 +33,7 @@ use crate::{
 /// The document half is cached; the dock half is only present beside a base panel, and that frame
 /// already keeps the pickers closed.
 pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
-    let mut lines = transcript_document(app);
+    let mut lines = transcript_document(app, width);
     push_dock_blocks(&mut lines, app, width);
     lines
 }
@@ -43,9 +43,9 @@ pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
 ///
 /// The rows describe only the current turn's streamed calls and one interaction prompt, so a frame
 /// builds them from state like every other overlay.
-pub(crate) fn transcript_document(app: &App) -> Vec<Line<'static>> {
+pub(crate) fn transcript_document(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut rows = Vec::new();
-    push_document_blocks(&mut rows, app);
+    push_document_blocks(&mut rows, app, width);
     rows
 }
 
@@ -151,11 +151,11 @@ fn wrap_dock_rows(
 }
 /// The fingerprint of every input the dock rows read, one section per picker.
 /// Appends the rows that stay in the scrolling document.
-fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App) {
+fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) {
     // An open access or durable panel replaces the transcript body and takes over the rows below
     // it, so the streamed calls and the interaction prompt are not shown with it.
     if app.access_panel.is_none() && app.durable_panel.is_none() {
-        push_block(lines, streaming_tool_calls(app));
+        push_block(lines, streaming_tool_calls(app, width));
         push_block(lines, interaction(app));
     }
 }
@@ -475,31 +475,41 @@ fn plain_rows(content: &str) -> Vec<Line<'static>> {
     styled_rows(theme::style(None, None), content)
 }
 
-fn streaming_tool_calls(app: &App) -> Vec<Line<'static>> {
-    let title_style = theme::style(Some("toolTitle"), Some("toolPendingBg"));
+fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
     let details_key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
     let mut rows = Vec::new();
     for call in app.streaming_tool_calls.values() {
         if !rows.is_empty() {
             rows.push(blank_row());
         }
-        let name = sanitize_terminal_text(&call.name);
-        if app.show_streaming_tool_details {
-            rows.push(text::line(vec![text::span(
-                title_style,
-                format!("[preparing tool] {name} · Hide details ({details_key})"),
-            )]));
-            let arguments = streaming_arguments_preview(&call.arguments);
-            rows.extend(styled_rows(
-                theme::style(Some("toolOutput"), Some("toolPendingBg")),
-                &sanitize_terminal_text(&arguments),
-            ));
-        } else {
-            rows.push(text::line(vec![text::span(
-                title_style,
-                format!("[preparing tool] {name} · Show details ({details_key})"),
-            )]));
-        }
+        // A partial JSON argument cannot be parsed as a value; the card still paints the call's
+        // title and pending background, and the raw arguments stay available in the detail view.
+        let input = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let detail = ToolCallDetails {
+            name: call.name.clone(),
+            input,
+            output: None,
+            output_newlines: 0,
+            preview_details: Some(serde_json::json!({
+                "arguments": streaming_arguments_preview(&call.arguments)
+            })),
+            result_details: None,
+            finished: false,
+            output_truncated: false,
+            image_previews: Vec::new(),
+            is_error: false,
+            duration_ms: None,
+        };
+        rows.extend(super::tool_card::render_with_inset(
+            &detail,
+            app.show_streaming_tool_details,
+            false,
+            usize::from(width.max(1)),
+            app.workspace_root.as_deref(),
+            &details_key,
+            app.output_pad.min(1),
+        ));
     }
     block(rows)
 }
@@ -3063,6 +3073,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_streaming_tool_call_paints_its_tool_card_without_a_preparing_block() {
+        init_test_theme();
+        let mut app = app_with(|app| {
+            app.streaming_tool_calls.insert(
+                0,
+                streaming_call("call-1", "bash", "{\"command\":\"cargo test\"}"),
+            );
+        });
+        let collapsed = rows_text(&transcript_document(&app, 80));
+        assert!(
+            collapsed.iter().any(|row| row.contains("$ cargo test")),
+            "the streamed call paints the bash card: {collapsed:?}"
+        );
+        assert!(
+            collapsed.iter().all(|row| !row.contains("[preparing tool]")),
+            "no preparing placeholder remains: {collapsed:?}"
+        );
+
+        app.show_streaming_tool_details = true;
+        let expanded = rows_text(&transcript_document(&app, 80));
+        assert!(
+            expanded.iter().any(|row| row.contains("Tool details")),
+            "the expanded card opens its details: {expanded:?}"
+        );
+    }
+
     fn rows_text(rows: &[Line<'static>]) -> Vec<String> {
         rows.iter().map(row_text).collect()
     }
@@ -3084,8 +3121,8 @@ mod tests {
         let wider = rows_text(&transcript_dock(&app, 120, 120).0);
         assert_ne!(first, wider, "a width change changes the wrapped dock rows");
 
-        let first = rows_text(&transcript_document(&app));
-        let second = rows_text(&transcript_document(&app));
+        let first = rows_text(&transcript_document(&app, 80));
+        let second = rows_text(&transcript_document(&app, 80));
         assert_eq!(first, second, "the same state paints the same document");
 
         app.streaming_tool_calls
@@ -3093,7 +3130,7 @@ mod tests {
             .expect("the streamed call")
             .arguments
             .push_str("\"command\":\"make\"");
-        let changed = rows_text(&transcript_document(&app));
+        let changed = rows_text(&transcript_document(&app, 80));
         assert_ne!(first, changed, "a tool-call delta rebuilds the document");
 
         let before = rows_text(&transcript_dock(&app, 80, 80).0);
@@ -5065,40 +5102,9 @@ mod tests {
     fn legacy_transcript_overlay(app: &App, width: u16) -> String {
         let mut overlay = String::new();
         if app.access_panel.is_none() && app.durable_panel.is_none() {
-            for call in app.streaming_tool_calls.values() {
-                if app.show_streaming_tool_details {
-                    let arguments = streaming_arguments_preview(&call.arguments);
-                    overlay.push_str(&format!(
-                        "\n{}\n{}\n",
-                        theme::styled(
-                            Some("toolTitle"),
-                            Some("toolPendingBg"),
-                            &format!(
-                                "[preparing tool] {} · Hide details ({})",
-                                sanitize_terminal_text(&call.name),
-                                app.keymap.current().display_keys(keymap::TOOLS_EXPAND)
-                            )
-                        ),
-                        theme::styled(
-                            Some("toolOutput"),
-                            Some("toolPendingBg"),
-                            &sanitize_terminal_text(&arguments)
-                        )
-                    ));
-                } else {
-                    overlay.push_str(&format!(
-                        "\n{}\n",
-                        theme::styled(
-                            Some("toolTitle"),
-                            Some("toolPendingBg"),
-                            &format!(
-                                "[preparing tool] {} · Show details ({})",
-                                sanitize_terminal_text(&call.name),
-                                app.keymap.current().display_keys(keymap::TOOLS_EXPAND)
-                            )
-                        )
-                    ));
-                }
+            let rows = streaming_tool_calls(app, width);
+            if !rows.is_empty() {
+                overlay.push_str(&text::to_ansi(&rows));
             }
         }
         if app.access_panel.is_none()
