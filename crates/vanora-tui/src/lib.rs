@@ -1206,8 +1206,12 @@ impl ScopedModelOption {
     }
 }
 
+/// The scoped-models editor's visible rows, pi's `maxVisible`; a page step moves by it.
+pub(crate) const SCOPED_MODELS_VISIBLE: usize = 8;
+
 struct ScopedModelsEditor {
     items: Vec<ScopedModelsEditorItem>,
+    /// The position in the rows the editor's own search row keeps, not in `items`.
     selected: usize,
     enabled_ids: Option<Vec<String>>,
     dirty: bool,
@@ -4713,6 +4717,8 @@ struct App {
     scoped_models: Vec<ScopedModel>,
     scoped_model_options: Vec<ScopedModelOption>,
     scoped_models_editor: Option<ScopedModelsEditor>,
+    /// The scoped-models editor's search row; `/scoped-models` resets it on open.
+    scoped_models_query: LineEditor,
     durable_panel: Option<DurablePanel>,
     pending_resume_session: Option<SessionId>,
     branch_picker: Option<BranchPicker>,
@@ -5579,6 +5585,7 @@ impl App {
             scoped_models: Vec::new(),
             scoped_model_options: Vec::new(),
             scoped_models_editor: None,
+            scoped_models_query: LineEditor::default(),
             durable_panel: None,
             pending_resume_session: None,
             branch_picker: None,
@@ -20707,6 +20714,7 @@ fn is_ascii_word_character(ch: char) -> bool {
 enum BracketedPasteTarget {
     Login,
     ModelPicker,
+    ScopedModels,
     SessionPicker,
     TreeSearch,
     Search,
@@ -20724,6 +20732,9 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     }
     if app.model_picker.is_some() {
         return BracketedPasteTarget::ModelPicker;
+    }
+    if app.scoped_models_editor.is_some() {
+        return BracketedPasteTarget::ScopedModels;
     }
     if app
         .session_picker
@@ -20748,7 +20759,6 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.settings_picker.is_some()
         || app.trust_picker.is_some()
         || app.branch_picker.is_some()
-        || app.scoped_models_editor.is_some()
         || app.durable_panel.is_some()
         || app.tool_detail_focus.is_some()
         || app.show_todos
@@ -20789,6 +20799,12 @@ fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             app.model_picker = picker;
             false
         }
+        BracketedPasteTarget::ScopedModels => {
+            let pasted = single_line_paste(text);
+            app.scoped_models_query.insert(&pasted);
+            clamp_scoped_models_selection(app);
+            false
+        }
         BracketedPasteTarget::SessionPicker => {
             let pasted = single_line_paste(text);
             if let Some(picker) = app.session_picker.as_mut() {
@@ -20825,6 +20841,15 @@ fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         }
         BracketedPasteTarget::Ignored => false,
     }
+}
+
+/// Keeps the scoped-models selection on a row after the search query changed.
+fn clamp_scoped_models_selection(app: &mut App) {
+    let Some(editor) = app.scoped_models_editor.as_mut() else {
+        return;
+    };
+    let filtered = filtered_scoped_models_indices(&editor.items, &app.scoped_models_query);
+    editor.selected = editor.selected.min(filtered.len().saturating_sub(1));
 }
 
 /// A bracketed paste as the single line a query row can hold: its line breaks become spaces.
@@ -24208,7 +24233,7 @@ mod tests {
             Some(vec!["anthropic/claude".to_owned()]),
         );
 
-        // Ctrl+X clears the scope, and Space turns the selected row back on.
+        // Ctrl+X clears the scope, and Enter turns the selected row back on.
         handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
@@ -24222,7 +24247,7 @@ mod tests {
         assert!(app.status.contains("none selected"), "{}", app.status);
         handle_key(
             &mut app,
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             80,
         );
         assert_eq!(
@@ -24230,7 +24255,7 @@ mod tests {
             Some(vec!["anthropic/claude".to_owned()])
         );
 
-        // Ctrl+A enables every model; Enter then toggles the selected row like Space.
+        // Ctrl+A enables every model; Enter then toggles the selected row.
         handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
@@ -24262,6 +24287,11 @@ mod tests {
             app.scoped_models_editor.as_ref().unwrap().enabled_ids,
             Some(vec!["openai/gpt".to_owned()])
         );
+        assert_eq!(
+            app.scoped_models_query.as_str(),
+            "acsx",
+            "plain keys edit the search row instead of the scope"
+        );
 
         // Esc closes and the dirty flag reports that the saved scope is behind.
         let action = handle_key(
@@ -24271,10 +24301,65 @@ mod tests {
         );
         assert!(matches!(action, Action::None));
         assert!(app.scoped_models_editor.is_none());
+        assert!(app.scoped_models_query.is_empty());
         assert!(
             app.status.contains("not saved with Ctrl+S"),
             "{}",
             app.status
+        );
+    }
+
+    #[test]
+    fn scoped_models_editor_search_filters_rows_and_clamps_the_selection() {
+        let mut app = scoped_editor_app(
+            &[
+                ("anthropic", "claude"),
+                ("openai", "gpt"),
+                ("anthropic", "haiku"),
+            ],
+            None,
+        );
+        app.scoped_models_editor.as_mut().unwrap().selected = 2;
+
+        // Typing filters by id, and a selection past the matches clamps to the last match.
+        for character in "claude".chars() {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        let editor = app.scoped_models_editor.as_ref().expect("the editor is open");
+        assert_eq!(
+            filtered_scoped_models_indices(&editor.items, &app.scoped_models_query),
+            [0],
+            "only the claude row matches the query"
+        );
+        assert_eq!(
+            editor.selected, 0,
+            "the selection clamps onto the matching row"
+        );
+
+        // Enter toggles the filtered row, not the row the unfiltered index pointed at.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        );
+        assert_eq!(
+            app.scoped_models_editor.as_ref().unwrap().enabled_ids,
+            Some(vec!["openai/gpt".to_owned(), "anthropic/haiku".to_owned()]),
+            "the filtered row is the one toggled"
+        );
+
+        // The provider and the name are search text too, not only the id.
+        app.scoped_models_query.clear();
+        app.scoped_models_query.insert("haiku");
+        let editor = app.scoped_models_editor.as_ref().expect("the editor is open");
+        assert_eq!(
+            filtered_scoped_models_indices(&editor.items, &app.scoped_models_query),
+            [2],
+            "the name and the provider take part in the match"
         );
     }
 
@@ -24724,7 +24809,16 @@ mod tests {
             enabled_ids: None,
             dirty: false,
         });
-        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+        assert_eq!(
+            bracketed_paste_target(&app),
+            BracketedPasteTarget::ScopedModels
+        );
+        assert!(!route_bracketed_paste(&mut app, "gpt\r\n4"));
+        assert_eq!(
+            app.scoped_models_query.as_str(),
+            "gpt 4",
+            "the scope search row takes the paste's line break as a space"
+        );
 
         let mut app = test_app();
         app.durable_panel = Some(DurablePanel {

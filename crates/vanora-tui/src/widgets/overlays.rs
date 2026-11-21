@@ -17,11 +17,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
     MODEL_CATALOG_REFRESH_FAILED, ModelScope, PermissionPreset, PickerMouseActivate,
-    PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget, SessionPicker,
-    SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, display_width,
-    distinct_model_name, keymap, login, model_picker_identity, permission_preset_description,
-    permission_preset_label, sanitize_single_line, sanitize_terminal_text,
-    scoped_selection_is_enabled, scoped_selection_label, session_picker_item_label,
+    PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget, SCOPED_MODELS_VISIBLE,
+    ScopedModelsEditor, ScopedModelsEditorItem, SessionPicker, SessionPickerItem, SessionScope,
+    TRUST_PICKER_OPTIONS, ThinkingSelection, display_width, distinct_model_name,
+    filtered_scoped_models_indices, keymap, login, model_picker_identity,
+    permission_preset_description, permission_preset_label, sanitize_single_line,
+    sanitize_terminal_text, scoped_selection_is_enabled, session_picker_item_label,
     session_picker_item_stats, settings_row_value, streaming_arguments_preview, theme,
     thinking_selection_label, unix_now_ms, widgets::text,
 };
@@ -2015,10 +2016,99 @@ fn scoped_models_subtitle(app: &App) -> String {
     )
 }
 
-/// The scoped-models editor footer: toggle rows, bulk-select, reorder, and save.
+/// pi's title over the scope editor: the accent colour and bold, without the rules the other
+/// pickers put around their titles.
+fn scoped_models_title_runs() -> Vec<RowRun> {
+    let mut title = row_run(Some("accent"), "Model Configuration");
+    title.bold = true;
+    vec![title]
+}
+
+/// One scoped-models row: the cursor, the check, the id, the distinct name, and the provider.
+///
+/// The id, the cursor and the check take the accent colour on the selected row; the name and the
+/// provider stay muted, the way pi paints the row.
+fn scoped_models_row_runs(
+    item: &ScopedModelsEditorItem,
+    enabled: bool,
+    selected: bool,
+    width: u16,
+) -> Vec<RowRun> {
+    let mut runs = Vec::new();
+    runs.push(if selected {
+        row_run(Some("accent"), SELECT_CURSOR)
+    } else {
+        row_run(None, "  ")
+    });
+    runs.push(if enabled {
+        row_run(Some("accent"), "✓ ")
+    } else {
+        row_run(None, "  ")
+    });
+    let id = sanitize_single_line(&item.model_id);
+    runs.push(if selected {
+        row_run(Some("accent"), id)
+    } else {
+        row_run(None, id)
+    });
+    if let Some(name) = distinct_model_name(&item.key, &item.name) {
+        runs.push(row_run(
+            Some("muted"),
+            format!(" ({})", sanitize_single_line(name)),
+        ));
+    }
+    runs.push(row_run(
+        Some("muted"),
+        format!(" [{}]", sanitize_single_line(&item.provider)),
+    ));
+    clip_runs(runs, usize::from(width.max(1)))
+}
+
+/// The name the editor's tail row shows: the catalog name, or the model id when it has none.
+fn scoped_models_model_name(item: &ScopedModelsEditorItem) -> String {
+    let name = sanitize_single_line(&item.name);
+    if name.is_empty() {
+        sanitize_single_line(&item.model_id)
+    } else {
+        name
+    }
+}
+
+/// The enabled count the footer ends with; `None` is the implicit all-models scope.
+fn scoped_models_enabled_count(editor: &ScopedModelsEditor) -> String {
+    let total = editor.items.len();
+    let enabled = match editor.enabled_ids.as_deref() {
+        None => total,
+        Some(ids) => editor
+            .items
+            .iter()
+            .filter(|item| ids.iter().any(|id| *id == item.key))
+            .count(),
+    };
+    format!("{enabled}/{total} enabled")
+}
+
+/// pi's combined footer row: every scope action, the enabled count, and the unsaved mark.
+fn scoped_models_footer_runs(
+    app: &App,
+    editor: &ScopedModelsEditor,
+    width: u16,
+) -> Vec<RowRun> {
+    let content = format!(
+        "{} · {}",
+        hint_content(app, &scoped_models_hints()),
+        scoped_models_enabled_count(editor)
+    );
+    let mut runs = vec![row_run(Some("dim"), content)];
+    if editor.dirty {
+        runs.push(row_run(Some("warning"), " (unsaved)"));
+    }
+    clip_runs(runs, usize::from(width.max(1)))
+}
+
+/// The scoped-models editor footer: toggle rows, bulk-select, reorder, save, and close.
 fn scoped_models_hints() -> Vec<PickerHint> {
     vec![
-        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
         (&[keymap::SELECT_CONFIRM], "toggle"),
         (&[keymap::MODELS_ENABLE_ALL], "all"),
         (&[keymap::MODELS_CLEAR_ALL], "clear"),
@@ -2041,59 +2131,51 @@ fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {
     let Some(editor) = &app.scoped_models_editor else {
         return PickerBlock::default();
     };
+    let filtered = filtered_scoped_models_indices(&editor.items, &app.scoped_models_query);
+    let selected = editor.selected.min(filtered.len().saturating_sub(1));
     let mut rows = PickerBlock::new([
-        header_row("── Model scope ──"),
+        runs_row(scoped_models_title_runs()),
         muted_row(scoped_models_subtitle(app)),
+        runs_row(query_row_runs(&app.scoped_models_query, width, true)),
     ]);
-    const VISIBLE_MODELS: usize = 10;
-    let start = editor
-        .selected
-        .saturating_sub(VISIBLE_MODELS / 2)
-        .min(editor.items.len().saturating_sub(VISIBLE_MODELS));
-    for (index, item) in editor
-        .items
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(VISIBLE_MODELS)
-    {
-        let checked = if scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key) {
-            "✓"
-        } else {
-            " "
-        };
-        let label = format!("{checked} {}", item.model_id);
-        let mut parts = Vec::new();
-        if !item.name.is_empty() && item.name != item.model_id {
-            parts.push(sanitize_single_line(&item.name));
+    if filtered.is_empty() {
+        rows.push(muted_row("  No matching models"));
+    } else {
+        let start = selected
+            .saturating_sub(SCOPED_MODELS_VISIBLE / 2)
+            .min(filtered.len().saturating_sub(SCOPED_MODELS_VISIBLE));
+        for (position, item_index) in filtered
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(start)
+            .take(SCOPED_MODELS_VISIBLE)
+        {
+            let item = &editor.items[item_index];
+            let enabled = scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key);
+            rows.push_item(
+                [runs_row(scoped_models_row_runs(
+                    item,
+                    enabled,
+                    position == selected,
+                    width,
+                ))],
+                position,
+            );
         }
-        parts.push(format!("[{}]", item.provider));
-        if item.current {
-            parts.push("current".to_owned());
+        if filtered.len() > SCOPED_MODELS_VISIBLE {
+            rows.push(muted_row(format!(
+                "  ({}/{})",
+                selected + 1,
+                filtered.len()
+            )));
         }
-        let description = parts.join(" · ");
-        rows.push_item(
-            [select_row(
-                &label,
-                &description,
-                index == editor.selected,
-                width,
-            )],
-            index,
-        );
-    }
-    if editor.items.len() > VISIBLE_MODELS {
         rows.push(muted_row(format!(
-            "  ({}/{})",
-            editor.selected + 1,
-            editor.items.len()
+            "  Model Name: {}",
+            scoped_models_model_name(&editor.items[filtered[selected]])
         )));
     }
-    rows.push(muted_row(format!(
-        "  {}",
-        scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
-    )));
-    rows.push(hint_row(app, width, &scoped_models_hints()));
+    rows.push(runs_row(scoped_models_footer_runs(app, editor, width)));
     rows
 }
 
@@ -4541,9 +4623,19 @@ mod tests {
             ],
         );
         assert!(
-            row_text(&rows[3]).starts_with("→ "),
+            row_text(&rows[4]).starts_with("→ "),
             "the scoped-models list keeps the select cursor: {:?}",
+            row_text(&rows[4])
+        );
+        assert_eq!(row_text(&rows[1]), "Model Configuration");
+        assert!(
+            row_text(&rows[3]).starts_with("> "),
+            "the search row sits between the title and the list: {:?}",
             row_text(&rows[3])
+        );
+        assert!(
+            rows.iter().any(|row| row_text(row) == "  Model Name: Model 0"),
+            "the list tail names the selected model"
         );
 
         for (label, panel) in [
@@ -5333,62 +5425,61 @@ mod tests {
             overlay.push_str(&legacy_hint_row(app, width, &model_picker_hints(app)));
         }
         if let Some(editor) = &app.scoped_models_editor {
-            overlay.push_str(&theme::foreground("accent", "\n── Model scope ──\n"));
+            let filtered = filtered_scoped_models_indices(&editor.items, &app.scoped_models_query);
+            let selected = editor.selected.min(filtered.len().saturating_sub(1));
+            overlay.push('\n');
+            overlay.push_str(&legacy_row(&scoped_models_title_runs()));
+            overlay.push('\n');
             overlay.push_str(&theme::foreground(
                 "muted",
                 &format!("{}\n", scoped_models_subtitle(app)),
             ));
-            const VISIBLE_MODELS: usize = 10;
-            let start = editor
-                .selected
-                .saturating_sub(VISIBLE_MODELS / 2)
-                .min(editor.items.len().saturating_sub(VISIBLE_MODELS));
-            for (index, item) in editor
-                .items
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(VISIBLE_MODELS)
-            {
-                let checked =
-                    if scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key) {
-                        "✓"
-                    } else {
-                        " "
-                    };
-                let label = format!("{checked} {}", item.model_id);
-                let mut parts = Vec::new();
-                if !item.name.is_empty() && item.name != item.model_id {
-                    parts.push(sanitize_single_line(&item.name));
+            overlay.push_str(&legacy_row(&query_row_runs(
+                &app.scoped_models_query,
+                width,
+                true,
+            )));
+            overlay.push('\n');
+            if filtered.is_empty() {
+                overlay.push_str(&theme::foreground("muted", "  No matching models\n"));
+            } else {
+                let start = selected
+                    .saturating_sub(SCOPED_MODELS_VISIBLE / 2)
+                    .min(filtered.len().saturating_sub(SCOPED_MODELS_VISIBLE));
+                for (position, item_index) in filtered
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .skip(start)
+                    .take(SCOPED_MODELS_VISIBLE)
+                {
+                    let item = &editor.items[item_index];
+                    let enabled =
+                        scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key);
+                    overlay.push_str(&legacy_row(&scoped_models_row_runs(
+                        item,
+                        enabled,
+                        position == selected,
+                        width,
+                    )));
+                    overlay.push('\n');
                 }
-                parts.push(format!("[{}]", item.provider));
-                if item.current {
-                    parts.push("current".to_owned());
+                if filtered.len() > SCOPED_MODELS_VISIBLE {
+                    overlay.push_str(&theme::foreground(
+                        "muted",
+                        &format!("  ({}/{})\n", selected + 1, filtered.len()),
+                    ));
                 }
-                let description = parts.join(" · ");
-                overlay.push_str(&legacy_select_row(
-                    SELECT_CURSOR,
-                    &label,
-                    &description,
-                    index == editor.selected,
-                    width,
-                ));
-                overlay.push('\n');
-            }
-            if editor.items.len() > VISIBLE_MODELS {
                 overlay.push_str(&theme::foreground(
                     "muted",
-                    &format!("  ({}/{})\n", editor.selected + 1, editor.items.len()),
+                    &format!(
+                        "  Model Name: {}\n",
+                        scoped_models_model_name(&editor.items[filtered[selected]])
+                    ),
                 ));
             }
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!(
-                    "  {}\n",
-                    scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
-                ),
-            ));
-            overlay.push_str(&legacy_hint_row(app, width, &scoped_models_hints()));
+            overlay.push_str(&legacy_row(&scoped_models_footer_runs(app, editor, width)));
+            overlay.push('\n');
         }
         if let Some(panel) = login::render_panel(app) {
             overlay.push_str(&text::to_ansi(&panel));

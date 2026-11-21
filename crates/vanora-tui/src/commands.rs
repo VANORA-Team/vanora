@@ -2711,6 +2711,7 @@ fn open_scoped_models_editor(app: &mut App) {
         enabled_ids,
         dirty: false,
     });
+    app.scoped_models_query = LineEditor::default();
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
     app.status = format!("Model scope · {label}");
@@ -3547,6 +3548,42 @@ pub(crate) fn distinct_model_name<'a>(value: &str, name: &'a str) -> Option<&'a 
     } else {
         Some(name)
     }
+}
+
+/// The positions in the scoped-models editor's rows the query keeps, in row order.
+///
+/// A row matches on its id, provider and name, the text pi's scope selector searches. An empty
+/// query keeps every row, and the rows stay in scope order, so a filter never reorders the scope.
+pub(crate) fn filtered_scoped_models_indices(
+    items: &[ScopedModelsEditorItem],
+    query: &str,
+) -> Vec<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return (0..items.len()).collect();
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            autocomplete_fuzzy_score(&scoped_models_search_text(item), query).is_some()
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// pi's search text for one scoped model: the id, the provider, the joined key and the name.
+fn scoped_models_search_text(item: &ScopedModelsEditorItem) -> String {
+    let name = item.name.trim();
+    let name = if name.is_empty() {
+        String::new()
+    } else {
+        format!(" {name}")
+    };
+    format!(
+        "{} {} {} {} {}{}",
+        item.model_id, item.provider, item.key, item.provider, item.model_id, name
+    )
 }
 
 /// pi's search text for one model: the provider and the id separately and joined, the name, and

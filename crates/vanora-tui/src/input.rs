@@ -2152,10 +2152,9 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .as_ref()
             .map(|_| TRUST_PICKER_OPTIONS.len()),
         PickerMouseTarget::Model => Some(app.model_picker.as_ref()?.filtered.len()),
-        PickerMouseTarget::ScopedModels => app
-            .scoped_models_editor
-            .as_ref()
-            .map(|editor| editor.items.len()),
+        PickerMouseTarget::ScopedModels => app.scoped_models_editor.as_ref().map(|editor| {
+            filtered_scoped_models_indices(&editor.items, &app.scoped_models_query).len()
+        }),
     }
 }
 
@@ -2359,6 +2358,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             .iter()
             .map(|item| item.key.clone())
             .collect::<Vec<_>>();
+        let filtered = filtered_scoped_models_indices(&editor.items, &app.scoped_models_query);
 
         if keymap.matches(&action_key, keymap::MODELS_SAVE) {
             let save =
@@ -2383,9 +2383,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::ApplyScopedModels(Vec::new());
         }
         if keymap.matches(&action_key, keymap::MODELS_TOGGLE_PROVIDER) {
-            let provider = editor
-                .items
+            let provider = filtered
                 .get(editor.selected)
+                .and_then(|index| editor.items.get(*index))
                 .map(|item| item.provider.clone());
             if let Some(provider) = provider {
                 let provider_ids = editor
@@ -2424,14 +2424,15 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             None
         };
         if let Some(up) = reorder {
-            let selected = editor.selected;
             let target = if up {
-                selected.checked_sub(1)
+                editor.selected.checked_sub(1)
             } else {
-                (selected + 1 < editor.items.len()).then_some(selected + 1)
+                (editor.selected + 1 < filtered.len()).then_some(editor.selected + 1)
             };
-            if let Some(target) = target {
-                editor.items.swap(selected, target);
+            let from = filtered.get(editor.selected).copied();
+            let to = target.and_then(|target| filtered.get(target).copied());
+            if let (Some(from), Some(to), Some(target)) = (from, to, target) {
+                editor.items.swap(from, to);
                 editor.selected = target;
                 // The rows are the order the save and the session cycle use, so the picks follow
                 // the rows; an implicit "all enabled" selection becomes the explicit row list.
@@ -2452,7 +2453,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.scoped_models = scope.clone();
                 app.status = format!(
                     "Model scope · {} moved {} · {}",
-                    editor.items[target].model_id,
+                    editor.items[to].model_id,
                     if up { "up" } else { "down" },
                     scoped_selection_label(editor.enabled_ids.as_deref(), row_ids.len())
                 );
@@ -2461,7 +2462,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Esc => {
+                app.scoped_models_query.clear();
                 app.status = if editor.dirty {
                     format!(
                         "Closed model scope editor · session changes are active but not saved with {}",
@@ -2472,26 +2474,29 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 };
                 return Action::None;
             }
-            KeyCode::Up | KeyCode::Char('k') if !row_ids.is_empty() => {
+            KeyCode::Up if !filtered.is_empty() => {
                 editor.selected = if editor.selected == 0 {
-                    row_ids.len() - 1
+                    filtered.len() - 1
                 } else {
                     editor.selected - 1
                 };
             }
-            KeyCode::Down | KeyCode::Char('j') if !row_ids.is_empty() => {
-                editor.selected = (editor.selected + 1) % row_ids.len();
+            KeyCode::Down if !filtered.is_empty() => {
+                editor.selected = (editor.selected + 1) % filtered.len();
             }
             KeyCode::PageUp => {
-                editor.selected = editor.selected.saturating_sub(10);
+                editor.selected = editor.selected.saturating_sub(SCOPED_MODELS_VISIBLE);
             }
             KeyCode::PageDown => {
-                editor.selected = (editor.selected + 10).min(row_ids.len().saturating_sub(1));
+                editor.selected = (editor.selected + SCOPED_MODELS_VISIBLE)
+                    .min(filtered.len().saturating_sub(1));
             }
-            KeyCode::Home => editor.selected = 0,
-            KeyCode::End => editor.selected = row_ids.len().saturating_sub(1),
-            KeyCode::Enter | KeyCode::Char(' ') if row_ids.get(editor.selected).is_some() => {
-                let key = row_ids[editor.selected].clone();
+            KeyCode::Enter => {
+                let Some(item_index) = filtered.get(editor.selected).copied() else {
+                    app.scoped_models_editor = Some(editor);
+                    return Action::None;
+                };
+                let key = editor.items[item_index].key.clone();
                 editor.enabled_ids =
                     scoped_editor_toggle(editor.enabled_ids.as_deref(), &row_ids, &key);
                 editor.dirty = true;
@@ -2507,7 +2512,22 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.scoped_models_editor = Some(editor);
                 return Action::ApplyScopedModels(scope);
             }
-            _ => {}
+            _ => {
+                // Every other key edits the search row: typing, Left/Right, Home/End,
+                // Backspace/Delete and the kill keys, exactly as the prompt editor runs them.
+                if edit_query_line(
+                    &mut app.scoped_models_query,
+                    &mut app.prompt_kill_ring,
+                    &keymap,
+                    &key,
+                ) {
+                    let filtered = filtered_scoped_models_indices(
+                        &editor.items,
+                        &app.scoped_models_query,
+                    );
+                    editor.selected = editor.selected.min(filtered.len().saturating_sub(1));
+                }
+            }
         }
         app.scoped_models_editor = Some(editor);
         return Action::None;
