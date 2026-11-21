@@ -147,7 +147,8 @@ pub use session_read::{
 };
 pub use settings::{
     CompactionModelOverride, ProviderRetrySettings, VanoraSettings, clear_enabled_models,
-    clear_enabled_models_at, persist_enabled_models, persist_enabled_models_at, user_settings_path,
+    clear_enabled_models_at, persist_enabled_models, persist_enabled_models_at,
+    persist_model_thinking_level_at, read_model_thinking_levels_at, user_settings_path,
 };
 pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{

@@ -16,15 +16,16 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
-    MODEL_CATALOG_REFRESH_FAILED, ModelScope, PermissionPreset, PickerMouseActivate,
-    PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget, SCOPED_MODELS_VISIBLE,
-    ScopedModelsEditor, ScopedModelsEditorItem, SessionPicker, SessionPickerItem, SessionScope,
-    TRUST_PICKER_OPTIONS, ThinkingSelection, display_width, distinct_model_name,
-    filtered_scoped_models_indices, keymap, login, model_picker_identity,
-    permission_preset_description, permission_preset_label, sanitize_single_line,
-    sanitize_terminal_text, scoped_selection_is_enabled, session_picker_item_label,
-    session_picker_item_stats, settings_row_value, streaming_arguments_preview, theme,
-    thinking_selection_label, unix_now_ms, widgets::text,
+    MODEL_CATALOG_REFRESH_FAILED, ModelScope, ModelThinkingLevelChoice, ModelThinkingStage,
+    PermissionPreset, PickerMouseActivate, PickerMouseHits, PickerMousePanel, PickerMouseRow,
+    PickerMouseTarget, SCOPED_MODELS_VISIBLE, ScopedModelsEditor, ScopedModelsEditorItem,
+    SessionPicker, SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection,
+    display_width, distinct_model_name, filtered_scoped_models_indices, keymap, login,
+    model_picker_identity, model_thinking_level_choices, permission_preset_description,
+    permission_preset_label, sanitize_single_line, sanitize_terminal_text,
+    scoped_selection_is_enabled, session_picker_item_label, session_picker_item_stats,
+    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
+    widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -208,6 +209,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseActivate::Toggle,
         settings_picker_block(app, width),
     );
+    push_block(lines, block(model_thinking_picker_block(app, width).rows));
     push_picker_block(
         lines,
         &mut rows,
@@ -1765,7 +1767,11 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         return PickerBlock::default();
     };
     // The settings list never shows together with the pickers it opens.
-    if app.model_picker.is_some() || app.theme_picker.is_some() || app.thinking_picker.is_some() {
+    if app.model_picker.is_some()
+        || app.theme_picker.is_some()
+        || app.thinking_picker.is_some()
+        || app.model_thinking_picker.is_some()
+    {
         return PickerBlock::default();
     }
     let mut rows = PickerBlock::new([header_row("── Settings ──")]);
@@ -1802,8 +1808,9 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
     }
     if let Some(row) = picker.items.get(picker.selected) {
         rows.push(blank_row());
+        let description = row.description_for(app);
         rows.extend(
-            settings_description_lines(row.description(), width)
+            settings_description_lines(&description, width)
                 .into_iter()
                 .map(dim_row),
         );
@@ -1813,6 +1820,107 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         &settings_hint_content(app),
         usize::from(width.max(1)),
     )));
+    rows
+}
+
+/// The per-model thinking picker's model-list footer: choose a model or go back.
+fn model_thinking_model_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::SELECT_CONFIRM], "choose"),
+        (&[keymap::SELECT_CANCEL], "back"),
+    ]
+}
+
+/// The per-model thinking picker's level-list footer: save a level or go back.
+fn model_thinking_level_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::SELECT_CONFIRM], "save"),
+        (&[keymap::SELECT_CANCEL], "back"),
+    ]
+}
+
+/// The two-stage per-model thinking picker: first a model, then its thinking level.
+fn model_thinking_picker_block(app: &App, width: u16) -> PickerBlock {
+    let Some(picker) = &app.model_thinking_picker else {
+        return PickerBlock::default();
+    };
+    let levels = match &picker.stage {
+        ModelThinkingStage::Models => None,
+        ModelThinkingStage::Levels { model } => Some(model),
+    };
+    let title = match levels {
+        Some(model) => format!("── Default thinking level for {model} ──"),
+        None => "── Default thinking level per model ──".to_owned(),
+    };
+    let mut rows = PickerBlock::new([header_row(title)]);
+    match levels {
+        None => {
+            if picker.models.is_empty() {
+                rows.push(muted_row("No models available"));
+                rows.push(muted_row(
+                    "Log in to a provider or configure an API key first",
+                ));
+            } else {
+                for (index, model) in picker.models.iter().enumerate() {
+                    let overridden = picker.overrides.get(&model.value).copied();
+                    let label = if overridden.is_some() {
+                        format!("✓ {}", model.value)
+                    } else {
+                        format!("  {}", model.value)
+                    };
+                    let description = match overridden {
+                        Some(level) => format!("override {}", thinking_selection_label(level)),
+                        None => model.description.clone(),
+                    };
+                    rows.push_item(
+                        [select_row(
+                            &label,
+                            &description,
+                            index == picker.selected,
+                            width,
+                        )],
+                        index,
+                    );
+                }
+            }
+            rows.push(hint_row(app, width, &model_thinking_model_hints()));
+        }
+        Some(model) => {
+            let current = picker.overrides.get(model).copied();
+            for (index, choice) in model_thinking_level_choices(model, &picker.overrides)
+                .iter()
+                .enumerate()
+            {
+                let (label, description) = match choice {
+                    ModelThinkingLevelChoice::Level(selection) => {
+                        let name = thinking_selection_label(*selection);
+                        let label = if current == Some(*selection) {
+                            format!("✓ {name}")
+                        } else {
+                            format!("  {name}")
+                        };
+                        (label, thinking_level_description(name).to_owned())
+                    }
+                    ModelThinkingLevelChoice::ClearOverride => (
+                        "  (clear override)".to_owned(),
+                        "Revert to the global default".to_owned(),
+                    ),
+                };
+                rows.push_item(
+                    [select_row(
+                        &label,
+                        &description,
+                        index == picker.selected,
+                        width,
+                    )],
+                    index,
+                );
+            }
+            rows.push(hint_row(app, width, &model_thinking_level_hints()));
+        }
+    }
     rows
 }
 
@@ -5300,6 +5408,7 @@ mod tests {
             && app.model_picker.is_none()
             && app.theme_picker.is_none()
             && app.thinking_picker.is_none()
+            && app.model_thinking_picker.is_none()
         {
             overlay.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
             let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
@@ -5333,7 +5442,8 @@ mod tests {
             }
             if let Some(row) = picker.items.get(picker.selected) {
                 overlay.push('\n');
-                for line in settings_description_lines(row.description(), width) {
+                let description = row.description_for(app);
+                for line in settings_description_lines(&description, width) {
                     overlay.push_str(&theme::foreground("dim", &format!("{line}\n")));
                 }
             }

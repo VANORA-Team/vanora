@@ -2445,6 +2445,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::CopyOnSelect,
         SettingsRow::WheelScroll,
         SettingsRow::Mermaid,
+        SettingsRow::ModelThinking,
         SettingsRow::CodeIndent,
     ]
 }
@@ -2452,6 +2453,17 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
 /// How a boolean setting prints, the spelling the settings files and pi both use.
 pub(crate) fn bool_value(value: bool) -> &'static str {
     if value { "true" } else { "false" }
+}
+
+/// The `Default thinking level per model` value: how many models carry an override.
+pub(crate) fn model_thinking_overrides_summary(
+    overrides: &BTreeMap<String, ThinkingSelection>,
+) -> String {
+    match overrides.len() {
+        0 => "none".to_owned(),
+        1 => "1 model".to_owned(),
+        count => format!("{count} models"),
+    }
 }
 
 pub(crate) fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
@@ -2530,6 +2542,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
             .as_str()
             .to_owned(),
         SettingsRow::Mermaid => preferences::current().markdown_mermaid.as_str().to_owned(),
+        SettingsRow::ModelThinking => model_thinking_overrides_summary(&app.model_thinking_levels),
         SettingsRow::CodeIndent => {
             format!("{:?}", preferences::markdown_code_block_indent())
         }
@@ -2542,6 +2555,42 @@ pub(crate) fn open_settings_picker(app: &mut App) {
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
     app.status = "Settings".to_owned();
+}
+
+/// Open the per-model thinking picker against the user settings file.
+pub(crate) fn open_model_thinking_picker(app: &mut App) {
+    open_model_thinking_picker_at(app, theme::settings_path());
+}
+
+/// Open the per-model thinking picker against an explicit settings file.
+pub(crate) fn open_model_thinking_picker_at(app: &mut App, settings_path: PathBuf) {
+    let (overrides, read_error) = match vanora_core::read_model_thinking_levels_at(&settings_path) {
+        Ok(overrides) => (overrides, None),
+        Err(error) => (
+            BTreeMap::new(),
+            Some(format!(
+                "Could not read model thinking overrides: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            )),
+        ),
+    };
+    let models = app.model_autocomplete_items.clone();
+    let selected = app
+        .current_model_value
+        .as_deref()
+        .and_then(|current| models.iter().position(|model| model.value == current))
+        .unwrap_or(0);
+    app.model_thinking_levels = overrides.clone();
+    app.model_thinking_picker = Some(ModelThinkingPicker {
+        settings_path,
+        models,
+        overrides,
+        stage: ModelThinkingStage::Models,
+        selected,
+    });
+    app.cancel_prompt_autocomplete();
+    app.scroll_from_bottom = 0;
+    app.status = read_error.unwrap_or_else(|| "Default thinking level per model".to_owned());
 }
 
 pub(crate) fn handle_tui_settings_command(app: &mut App, prompt: &str) -> bool {

@@ -1549,6 +1549,9 @@ pub async fn run() -> Result<()> {
                                 SettingsRow::Theme => {
                                     handle_tui_theme_command(&mut tabs[active_tab].app, "/theme");
                                 }
+                                SettingsRow::ModelThinking => {
+                                    open_model_thinking_picker(&mut tabs[active_tab].app);
+                                }
                                 SettingsRow::TuiMode => {
                                     let value =
                                         app_tui_preferences(&tabs[active_tab].app).next_tui_mode();

@@ -26,6 +26,7 @@ mod widgets;
 mod workers;
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
@@ -1363,6 +1364,52 @@ struct ThinkingPicker {
     selected: usize,
 }
 
+/// The two-list `/settings` picker that edits per-model thinking overrides.
+struct ModelThinkingPicker {
+    /// The settings file the picker reads on open and writes on confirm.
+    settings_path: PathBuf,
+    /// The configured models, whose `value` is the `provider/model` settings key.
+    models: Vec<PromptAutocompleteItem>,
+    /// The overrides read when the picker opened and updated after each write.
+    overrides: BTreeMap<String, ThinkingSelection>,
+    stage: ModelThinkingStage,
+    selected: usize,
+}
+
+/// The list [`ModelThinkingPicker`] is showing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ModelThinkingStage {
+    Models,
+    Levels { model: String },
+}
+
+/// The thinking levels the per-model override picker offers, in effort order.
+const MODEL_THINKING_LEVEL_NAMES: [&str; 7] =
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// One row of the per-model thinking level list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModelThinkingLevelChoice {
+    Level(ThinkingSelection),
+    ClearOverride,
+}
+
+/// The level list for `model`: every level, then the clear row when an override exists.
+fn model_thinking_level_choices(
+    model: &str,
+    overrides: &BTreeMap<String, ThinkingSelection>,
+) -> Vec<ModelThinkingLevelChoice> {
+    let mut choices = MODEL_THINKING_LEVEL_NAMES
+        .iter()
+        .filter_map(|name| parse_thinking_level_name(name))
+        .map(ModelThinkingLevelChoice::Level)
+        .collect::<Vec<_>>();
+    if overrides.contains_key(model) {
+        choices.push(ModelThinkingLevelChoice::ClearOverride);
+    }
+    choices
+}
+
 struct SessionPicker {
     items: Vec<SessionPickerItem>,
     /// The position in `items` of every row the picker shows, in display order. Rebuilt on open
@@ -1964,6 +2011,7 @@ enum SettingsRow {
     CopyOnSelect,
     WheelScroll,
     Mermaid,
+    ModelThinking,
     CodeIndent,
 }
 
@@ -2000,6 +2048,7 @@ impl SettingsRow {
             Self::CopyOnSelect => "Copy on select",
             Self::WheelScroll => "Wheel scroll lines",
             Self::Mermaid => "Mermaid diagrams",
+            Self::ModelThinking => "Default thinking level per model",
             Self::CodeIndent => "Code block indent",
         }
     }
@@ -2066,7 +2115,21 @@ impl SettingsRow {
             Self::Mermaid => {
                 "Render supported mermaid fences as diagrams, or keep them as code blocks"
             }
+            Self::ModelThinking => {
+                "Override the default thinking level for specific models; Shift+Tab cycles in-session"
+            }
             Self::CodeIndent => "Indentation in front of fenced code lines",
+        }
+    }
+
+    /// The description with the app's current keybindings, for rows whose copy names a key.
+    fn description_for(self, app: &App) -> Cow<'static, str> {
+        match self {
+            Self::ModelThinking => Cow::Owned(format!(
+                "Override the default thinking level for specific models. {} cycles in-session.",
+                app.keymap.current().display_keys(keymap::THINKING_CYCLE)
+            )),
+            _ => Cow::Borrowed(self.description()),
         }
     }
 }
@@ -4617,6 +4680,8 @@ struct App {
     pending_paste_autocomplete: bool,
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
+    /// The per-model thinking levels loaded with the session settings.
+    model_thinking_levels: BTreeMap<String, ThinkingSelection>,
     prompt_resource_items: Vec<PromptAutocompleteItem>,
     current_model_value: Option<String>,
     /// The `defaultModel` setting last read from or written to the user settings file.
@@ -4713,6 +4778,7 @@ struct App {
     theme_picker: Option<ThemePicker>,
     permission_preset_picker: Option<PermissionPresetPicker>,
     thinking_picker: Option<ThinkingPicker>,
+    model_thinking_picker: Option<ModelThinkingPicker>,
     login: Option<login::LoginUi>,
     session_picker: Option<SessionPicker>,
     /// The newest `/resume` listing; rows from a superseded request are dropped.
@@ -4882,6 +4948,7 @@ impl Tab {
         });
         app.task_completion_notification_mode = settings.task_completion_notification_mode;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
+        app.model_thinking_levels = settings.settings.model_thinking_levels.clone();
         app.scoped_model_options = scoped_model_options;
         app.scoped_models = session.scoped_models().to_vec();
         app.prompt_resource_items = prompt_resource_items;
@@ -5514,6 +5581,7 @@ impl App {
             pending_paste_autocomplete: false,
             model_autocomplete_items: Vec::new(),
             thinking_autocomplete_items: Vec::new(),
+            model_thinking_levels: BTreeMap::new(),
             prompt_resource_items: Vec::new(),
             current_model_value: None,
             default_model_value: None,
@@ -5582,6 +5650,7 @@ impl App {
             theme_picker: None,
             permission_preset_picker: None,
             thinking_picker: None,
+            model_thinking_picker: None,
             login: None,
             session_picker: None,
             session_picker_request_id: 0,
@@ -5753,6 +5822,7 @@ impl App {
             || self.theme_picker.is_some()
             || self.permission_preset_picker.is_some()
             || self.thinking_picker.is_some()
+            || self.model_thinking_picker.is_some()
             || self.session_picker.is_some()
             || self.settings_picker.is_some()
             || self.trust_picker.is_some()

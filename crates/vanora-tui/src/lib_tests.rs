@@ -3804,6 +3804,7 @@ fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection()
 
 #[test]
 fn settings_picker_survives_child_picker_cancel() {
+    init_test_theme();
     let mut app = test_app();
     app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
         "test-provider",
@@ -5330,10 +5331,11 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CopyOnSelect,
             SettingsRow::WheelScroll,
             SettingsRow::Mermaid,
+            SettingsRow::ModelThinking,
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 31);
+    assert_eq!(available_settings_rows(&app).len(), 32);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
@@ -5394,6 +5396,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         "ask"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::Mermaid), "streaming");
+    assert_eq!(settings_row_value(&app, SettingsRow::ModelThinking), "none");
     assert_eq!(settings_row_value(&app, SettingsRow::CodeIndent), "\"  \"");
     app.show_thinking_blocks = false;
     app.show_cache_miss_notices = true;
@@ -5454,6 +5457,264 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         expires_at_ms: None,
     });
     assert_eq!(available_settings_rows(&app), vec![SettingsRow::Theme]);
+}
+
+fn model_thinking_test_app() -> App {
+    let mut app = test_app();
+    app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
+        "anthropic",
+        "claude",
+        Some("Claude"),
+    )];
+    app.current_model_value = Some("anthropic/claude".to_owned());
+    app
+}
+
+fn open_model_thinking_from_settings(app: &mut App) {
+    open_settings_picker(app);
+    let row = available_settings_rows(app)
+        .iter()
+        .position(|row| *row == SettingsRow::ModelThinking)
+        .expect("the settings list offers per-model thinking");
+    app.settings_picker
+        .as_mut()
+        .expect("settings open")
+        .selected = row;
+    handle_key(app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+}
+
+#[test]
+fn settings_lists_the_model_thinking_row_and_its_override_count() {
+    let mut app = test_app();
+    let rows = available_settings_rows(&app);
+    let row = rows
+        .iter()
+        .position(|row| *row == SettingsRow::ModelThinking)
+        .expect("the settings list offers per-model thinking");
+    assert_eq!(
+        SettingsRow::ModelThinking.label(),
+        "Default thinking level per model"
+    );
+    assert_eq!(rows[row - 1], SettingsRow::Mermaid);
+    assert_eq!(rows[row + 1], SettingsRow::CodeIndent);
+    assert_eq!(settings_row_value(&app, SettingsRow::ModelThinking), "none");
+
+    app.model_thinking_levels.insert(
+        "anthropic/claude".to_owned(),
+        ThinkingSelection::Level(ThinkingLevel::High),
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::ModelThinking),
+        "1 model"
+    );
+    app.model_thinking_levels
+        .insert("openai/gpt".to_owned(), ThinkingSelection::Off);
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::ModelThinking),
+        "2 models"
+    );
+}
+
+#[test]
+fn settings_enter_opens_the_model_thinking_picker() {
+    init_test_theme();
+    let mut app = model_thinking_test_app();
+    open_model_thinking_from_settings(&mut app);
+    assert!(app.settings_picker.is_some());
+    assert!(matches!(
+        app.model_thinking_picker.as_ref().unwrap().stage,
+        ModelThinkingStage::Models
+    ));
+}
+
+#[test]
+fn model_thinking_picker_writes_a_level_and_clears_the_override() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = model_thinking_test_app();
+    open_settings_picker(&mut app);
+    open_model_thinking_picker_at(&mut app, path.clone());
+    assert!(app.settings_picker.is_some());
+    assert!(matches!(
+        app.model_thinking_picker.as_ref().unwrap().stage,
+        ModelThinkingStage::Models
+    ));
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+    assert!(matches!(
+        app.model_thinking_picker.as_ref().unwrap().stage,
+        ModelThinkingStage::Levels { .. }
+    ));
+    for _ in 0..4 {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            80,
+        );
+    }
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+
+    assert!(matches!(
+        app.model_thinking_picker.as_ref().unwrap().stage,
+        ModelThinkingStage::Models
+    ));
+    assert_eq!(
+        vanora_core::read_model_thinking_levels_at(&path).unwrap(),
+        BTreeMap::from([(
+            "anthropic/claude".to_owned(),
+            ThinkingSelection::Level(ThinkingLevel::High),
+        )])
+    );
+    assert_eq!(
+        app.model_thinking_levels.get("anthropic/claude"),
+        Some(&ThinkingSelection::Level(ThinkingLevel::High))
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""theme":"dark""#)
+    );
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+        80,
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+
+    assert!(
+        vanora_core::read_model_thinking_levels_at(&path)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(app.model_thinking_levels.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        r#"{"theme":"dark"}"#
+    );
+    assert!(app.settings_picker.is_some());
+}
+
+#[test]
+fn model_thinking_picker_escape_steps_back_through_models_to_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = model_thinking_test_app();
+    open_settings_picker(&mut app);
+    open_model_thinking_picker_at(&mut app, path);
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+    assert!(matches!(
+        app.model_thinking_picker.as_ref().unwrap().stage,
+        ModelThinkingStage::Levels { .. }
+    ));
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        80,
+    );
+    assert!(matches!(
+        app.model_thinking_picker.as_ref().unwrap().stage,
+        ModelThinkingStage::Models
+    ));
+    assert!(app.settings_picker.is_some());
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        80,
+    );
+    assert!(app.model_thinking_picker.is_none());
+    assert!(app.settings_picker.is_some());
+}
+
+#[test]
+fn model_thinking_picker_shows_the_empty_model_state() {
+    init_test_theme();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = test_app();
+    open_model_thinking_picker_at(&mut app, path);
+    assert!(
+        app.model_thinking_picker
+            .as_ref()
+            .unwrap()
+            .models
+            .is_empty()
+    );
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+    assert!(matches!(
+        app.model_thinking_picker.as_ref().unwrap().stage,
+        ModelThinkingStage::Models
+    ));
+    assert_eq!(app.status, "No models available");
+
+    let rendered = text::to_ansi(&widgets::overlays::transcript_overlay(&app, 80));
+    assert!(rendered.contains("No models available"), "{rendered}");
+    assert!(
+        rendered.contains("Log in to a provider or configure an API key first"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn model_thinking_picker_keeps_the_panel_when_saving_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::create_dir_all(&path).unwrap();
+    let mut app = model_thinking_test_app();
+    open_model_thinking_picker_at(&mut app, path);
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+
+    assert!(matches!(
+        app.model_thinking_picker.as_ref().unwrap().stage,
+        ModelThinkingStage::Levels { .. }
+    ));
+    assert!(
+        app.status.contains("Could not save thinking level"),
+        "{}",
+        app.status
+    );
 }
 
 #[test]

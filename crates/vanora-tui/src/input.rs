@@ -15,6 +15,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.theme_picker.is_some()
         || app.permission_preset_picker.is_some()
         || app.thinking_picker.is_some()
+        || app.model_thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
         || app.trust_picker.is_some()
@@ -2774,6 +2775,148 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return Action::None;
     }
 
+    // The per-model thinking picker opens from /settings and leaves the settings list underneath,
+    // so it must receive keys until it steps back to the model list or closes to settings.
+    if let Some(mut picker) = app.model_thinking_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match picker.stage.clone() {
+            ModelThinkingStage::Models => {
+                let len = picker.models.len();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                        picker.selected = if picker.selected == 0 {
+                            len - 1
+                        } else {
+                            picker.selected - 1
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                        picker.selected = (picker.selected + 1) % len;
+                    }
+                    KeyCode::PageUp => {
+                        picker.selected = picker.selected.saturating_sub(10);
+                    }
+                    KeyCode::PageDown => {
+                        picker.selected = (picker.selected + 10).min(len.saturating_sub(1));
+                    }
+                    KeyCode::Home => picker.selected = 0,
+                    KeyCode::End => picker.selected = len.saturating_sub(1),
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(model) = picker.models.get(picker.selected) {
+                            let selected = picker
+                                .overrides
+                                .get(&model.value)
+                                .and_then(|override_level| {
+                                    MODEL_THINKING_LEVEL_NAMES.iter().position(|name| {
+                                        parse_thinking_level_name(name) == Some(*override_level)
+                                    })
+                                })
+                                .unwrap_or(0);
+                            picker.stage = ModelThinkingStage::Levels {
+                                model: model.value.clone(),
+                            };
+                            picker.selected = selected;
+                        } else {
+                            app.status = "No models available".to_owned();
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        app.status = "Settings".to_owned();
+                        return Action::None;
+                    }
+                    _ => {}
+                }
+            }
+            ModelThinkingStage::Levels { model } => {
+                let choices = model_thinking_level_choices(&model, &picker.overrides);
+                let len = choices.len();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                        picker.selected = if picker.selected == 0 {
+                            len - 1
+                        } else {
+                            picker.selected - 1
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                        picker.selected = (picker.selected + 1) % len;
+                    }
+                    KeyCode::PageUp => {
+                        picker.selected = picker.selected.saturating_sub(10);
+                    }
+                    KeyCode::PageDown => {
+                        picker.selected = (picker.selected + 10).min(len.saturating_sub(1));
+                    }
+                    KeyCode::Home => picker.selected = 0,
+                    KeyCode::End => picker.selected = len.saturating_sub(1),
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        let Some(choice) = choices.get(picker.selected).copied() else {
+                            app.model_thinking_picker = Some(picker);
+                            return Action::None;
+                        };
+                        let selection = match choice {
+                            ModelThinkingLevelChoice::Level(selection) => Some(selection),
+                            ModelThinkingLevelChoice::ClearOverride => None,
+                        };
+                        match vanora_core::persist_model_thinking_level_at(
+                            &picker.settings_path,
+                            &model,
+                            selection,
+                        ) {
+                            Ok(()) => {
+                                match selection {
+                                    Some(selection) => {
+                                        picker.overrides.insert(model.clone(), selection);
+                                    }
+                                    None => {
+                                        picker.overrides.remove(&model);
+                                    }
+                                }
+                                app.model_thinking_levels = picker.overrides.clone();
+                                let selected = picker
+                                    .models
+                                    .iter()
+                                    .position(|item| item.value == model)
+                                    .unwrap_or(0);
+                                picker.stage = ModelThinkingStage::Models;
+                                picker.selected = selected;
+                                app.status = match selection {
+                                    Some(selection) => format!(
+                                        "Default thinking level for {model}: {}",
+                                        thinking_selection_label(selection)
+                                    ),
+                                    None => {
+                                        format!("Cleared thinking level override for {model}")
+                                    }
+                                };
+                            }
+                            Err(error) => {
+                                app.status = format!(
+                                    "Could not save thinking level for {model}: {}",
+                                    sanitize_terminal_text(&format!("{error:#}"))
+                                );
+                                app.model_thinking_picker = Some(picker);
+                                return Action::None;
+                            }
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        let selected = picker
+                            .models
+                            .iter()
+                            .position(|item| item.value == model)
+                            .unwrap_or(0);
+                        picker.stage = ModelThinkingStage::Models;
+                        picker.selected = selected;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        app.model_thinking_picker = Some(picker);
+        return Action::None;
+    }
+
     // The theme selector opens from this picker and leaves it underneath, so it must receive keys
     // until it closes; otherwise this branch would consume its navigation and cancel.
     if app.theme_picker.is_none()
@@ -2809,6 +2952,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         SettingsRow::Theme => {
                             app.settings_picker = Some(picker);
                             handle_tui_theme_command(app, "/theme");
+                            return Action::None;
+                        }
+                        SettingsRow::ModelThinking => {
+                            app.settings_picker = Some(picker);
+                            open_model_thinking_picker(app);
                             return Action::None;
                         }
                         _ => {

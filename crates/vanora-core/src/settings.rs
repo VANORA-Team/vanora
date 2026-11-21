@@ -9,7 +9,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -722,6 +722,123 @@ pub fn clear_enabled_models_at(path: &Path) -> Result<()> {
         .with_context(|| format!("clear enabledModels in {}", path.display()))
 }
 
+/// Read the per-model thinking overrides from an explicit settings file.
+///
+/// A missing file or a missing `modelThinkingLevels` object reads as empty.
+/// Invalid entries are reported and skipped, matching [`VanoraSettings::load`].
+pub fn read_model_thinking_levels_at(path: &Path) -> Result<BTreeMap<String, ThinkingSelection>> {
+    let Some(text) = read_settings_text(path)? else {
+        return Ok(BTreeMap::new());
+    };
+    let (_, body) = split_settings_bom(&text);
+    let fields = parse_settings_object(body, path)?;
+    let Some(levels) = fields.get("modelThinkingLevels") else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(levels) = levels.as_object() else {
+        return Ok(BTreeMap::new());
+    };
+
+    let mut levels_by_model = BTreeMap::new();
+    for (model, value) in levels {
+        if let Some(level) = read_setting(
+            path,
+            &format!("modelThinkingLevels[{model}]"),
+            Some(value),
+            "off, minimal, low, medium, high, xhigh, or max",
+            read_thinking_level,
+        ) {
+            levels_by_model.insert(model.clone(), level);
+        }
+    }
+    Ok(levels_by_model)
+}
+
+/// Persist or remove one `modelThinkingLevels` entry in an explicit settings
+/// file. `None` removes the model's override and drops the section when it
+/// becomes empty.
+///
+/// Other keys, unknown keys, and their original formatting are preserved. The
+/// file is replaced atomically only after the complete new document validates.
+pub fn persist_model_thinking_level_at(
+    path: &Path,
+    model: &str,
+    level: Option<ThinkingSelection>,
+) -> Result<()> {
+    ensure!(!model.trim().is_empty(), "model key must not be empty");
+    let encoded = level.map(thinking_selection_setting_value).transpose()?;
+    edit_model_thinking_level(path, model, encoded.as_deref())
+        .with_context(|| format!("save modelThinkingLevels[{model}] in {}", path.display()))
+}
+
+fn edit_model_thinking_level(path: &Path, model: &str, encoded: Option<&str>) -> Result<()> {
+    let existing = read_settings_text(path)?;
+    let (bom, body) = match existing.as_deref() {
+        Some(text) => split_settings_bom(text),
+        None => {
+            if encoded.is_none() {
+                return Ok(());
+            }
+            ("", "{\n}\n")
+        }
+    };
+    validate_settings_object(body, path)?;
+
+    let object = scan_top_level_object(body)?;
+    let mut levels = object
+        .members
+        .iter()
+        .rev()
+        .find(|member| member.key == "modelThinkingLevels")
+        .and_then(|member| {
+            serde_json::from_str::<Value>(&body[member.value_start..member.value_end]).ok()
+        })
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    match encoded {
+        Some(encoded) => {
+            levels.insert(model.to_owned(), Value::String(encoded.to_owned()));
+        }
+        None => {
+            if levels.shift_remove(model).is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    let edited = if levels.is_empty() {
+        remove_top_level_member(body, "modelThinkingLevels")?
+    } else {
+        let encoded = serde_json::to_string(&Value::Object(levels))
+            .context("serialize modelThinkingLevels")?;
+        Some(set_top_level_member(body, "modelThinkingLevels", &encoded)?)
+    };
+    let Some(edited) = edited else {
+        return Ok(());
+    };
+    validate_settings_object(&edited, path).context("validate updated settings")?;
+
+    let mut content = String::with_capacity(bom.len() + edited.len());
+    content.push_str(bom);
+    content.push_str(&edited);
+    write_settings_file(path, &content)
+}
+
+fn thinking_selection_setting_value(selection: ThinkingSelection) -> Result<String> {
+    let value = match selection {
+        ThinkingSelection::Unspecified => {
+            bail!("the provider default is not a per-model thinking level")
+        }
+        ThinkingSelection::Off => return Ok("off".to_owned()),
+        ThinkingSelection::Level(level) => level,
+    };
+    serde_json::to_value(value)
+        .context("serialize thinking level")?
+        .as_str()
+        .map(str::to_owned)
+        .context("serialize thinking level")
+}
+
 fn edit_enabled_models(path: &Path, models: Option<&[String]>) -> Result<()> {
     let existing = read_settings_text(path)?;
     let (bom, body) = match existing.as_deref() {
@@ -794,24 +911,25 @@ fn read_settings_text(path: &Path) -> Result<Option<String>> {
 }
 
 fn validate_settings_object(body: &str, path: &Path) -> Result<()> {
+    parse_settings_object(body, path).map(|_| ())
+}
+
+fn parse_settings_object(body: &str, path: &Path) -> Result<Map<String, Value>> {
     let value: Value =
         serde_json::from_str(body).with_context(|| format!("parse {} as JSON", path.display()))?;
-    ensure!(
-        value.is_object(),
-        "{} must contain a JSON object",
-        path.display()
-    );
-    Ok(())
+    let Value::Object(fields) = value else {
+        anyhow::bail!("{} must contain a JSON object", path.display());
+    };
+    Ok(fields)
 }
 
 fn set_enabled_models(body: &str, encoded: &str) -> Result<String> {
+    set_top_level_member(body, "enabledModels", encoded)
+}
+
+fn set_top_level_member(body: &str, key: &str, encoded: &str) -> Result<String> {
     let object = scan_top_level_object(body)?;
-    if let Some(member) = object
-        .members
-        .iter()
-        .rev()
-        .find(|member| member.key == "enabledModels")
-    {
+    if let Some(member) = object.members.iter().rev().find(|member| member.key == key) {
         let mut updated = String::with_capacity(body.len() + encoded.len());
         updated.push_str(&body[..member.value_start]);
         updated.push_str(encoded);
@@ -824,11 +942,15 @@ fn set_enabled_models(body: &str, encoded: &str) -> Result<String> {
         let multiline = body[..object.close_brace].contains('\n');
         updated.push_str(&body[..=object.open_brace]);
         if multiline {
-            updated.push_str("\n  \"enabledModels\": ");
+            updated.push_str("\n  \"");
+            updated.push_str(key);
+            updated.push_str("\": ");
             updated.push_str(encoded);
             updated.push('\n');
         } else {
-            updated.push_str("\"enabledModels\": ");
+            updated.push('"');
+            updated.push_str(key);
+            updated.push_str("\": ");
             updated.push_str(encoded);
         }
         updated.push_str(&body[object.close_brace..]);
@@ -845,18 +967,24 @@ fn set_enabled_models(body: &str, encoded: &str) -> Result<String> {
     } else {
         updated.push_str(", ");
     }
-    updated.push_str("\"enabledModels\": ");
+    updated.push('"');
+    updated.push_str(key);
+    updated.push_str("\": ");
     updated.push_str(encoded);
     updated.push_str(&body[last.value_end..]);
     Ok(updated)
 }
 
 fn remove_enabled_models(body: &str) -> Result<Option<String>> {
+    remove_top_level_member(body, "enabledModels")
+}
+
+fn remove_top_level_member(body: &str, key: &str) -> Result<Option<String>> {
     let object = scan_top_level_object(body)?;
     let targets = object
         .members
         .iter()
-        .filter(|member| member.key == "enabledModels")
+        .filter(|member| member.key == key)
         .collect::<Vec<_>>();
     if targets.is_empty() {
         return Ok(None);
@@ -2281,6 +2409,109 @@ mod tests {
                 r#"{"theme":"dark", "enabledModels": ["anthropic/*"]}"#
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn persisting_model_thinking_levels_preserves_other_keys_and_formatting() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            concat!(
+                "{\n",
+                "  \"theme\":\"dark\",\n",
+                "  \"modelThinkingLevels\":{\"anthropic/claude\":\"low\"},\n",
+                "  \"unknown\":{\"nested\":[1,2,{\"keep\":true}]}\n",
+                "}\n",
+            ),
+        )?;
+
+        persist_model_thinking_level_at(
+            &path,
+            "openai/gpt",
+            Some(ThinkingSelection::Level(ThinkingLevel::High)),
+        )?;
+
+        let saved = fs::read_to_string(&path)?;
+        for preserved in [
+            r#""theme":"dark""#,
+            r#""modelThinkingLevels":{"anthropic/claude":"low","openai/gpt":"high"}"#,
+            r#""unknown":{"nested":[1,2,{"keep":true}]}"#,
+        ] {
+            assert!(saved.contains(preserved), "missing {preserved} in {saved}");
+        }
+        assert_eq!(
+            read_model_thinking_levels_at(&path)?,
+            BTreeMap::from([
+                (
+                    "anthropic/claude".to_owned(),
+                    ThinkingSelection::Level(ThinkingLevel::Low),
+                ),
+                (
+                    "openai/gpt".to_owned(),
+                    ThinkingSelection::Level(ThinkingLevel::High),
+                ),
+            ])
+        );
+
+        let settings = VanoraSettings::load(&workspace, directory.path());
+        assert_eq!(
+            settings.default_thinking_selection_for_model("openai", "gpt"),
+            Some(ThinkingSelection::Level(ThinkingLevel::High))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_model_thinking_levels_keeps_other_overrides_and_unknown_keys() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            r#"{"modelThinkingLevels":{"anthropic/claude":"high","openai/gpt":"off"},"theme":"light","unknown":[1,2]}"#,
+        )?;
+
+        persist_model_thinking_level_at(&path, "anthropic/claude", None)?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            r#"{"modelThinkingLevels":{"openai/gpt":"off"},"theme":"light","unknown":[1,2]}"#
+        );
+        assert_eq!(
+            read_model_thinking_levels_at(&path)?,
+            BTreeMap::from([("openai/gpt".to_owned(), ThinkingSelection::Off)])
+        );
+
+        persist_model_thinking_level_at(&path, "openai/gpt", None)?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            r#"{"theme":"light","unknown":[1,2]}"#
+        );
+        assert!(read_model_thinking_levels_at(&path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn model_thinking_level_writes_refuse_the_provider_default() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        let original = r#"{"theme":"dark"}"#;
+        write_settings(path.clone(), original)?;
+
+        let error = persist_model_thinking_level_at(
+            &path,
+            "anthropic/claude",
+            Some(ThinkingSelection::Unspecified),
+        )
+        .expect_err("the provider default is not a per-model override");
+        assert!(
+            format!("{error:#}").contains("provider default"),
+            "unexpected error: {error:#}"
+        );
+        assert_eq!(fs::read_to_string(&path)?, original);
         Ok(())
     }
 
