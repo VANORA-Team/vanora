@@ -12627,7 +12627,8 @@ fn remote_history_pages_are_reassembled_oldest_first_and_only_messages() {
 #[test]
 fn debug_log_lists_rendered_rows_with_widths_and_the_session_state() {
     let mut app = test_app();
-    app.last_transcript_text = TranscriptText::from_rows(vec!["hello".to_owned(), "世界".to_owned()]);
+    app.last_transcript_text =
+        TranscriptText::from_rows(vec!["hello".to_owned(), "世界".to_owned()]);
     app.current_model_value = Some("openai/gpt-5".to_owned());
     let log = commands::debug_log_contents(&app, 80, 24);
 

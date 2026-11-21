@@ -2126,10 +2126,7 @@ pub(crate) fn debug_log_contents(app: &App, width: u16, height: u16) -> String {
     );
     for (index, row) in rows.iter().enumerate() {
         let escaped = serde_json::to_string(row).unwrap_or_else(|_| "\"\"".to_owned());
-        output.push_str(&format!(
-            "[{index}] (w={}) {escaped}\n",
-            display_width(row)
-        ));
+        output.push_str(&format!("[{index}] (w={}) {escaped}\n", display_width(row)));
     }
     output.push_str("\n=== Session ===\n");
     if let Some(model) = app.current_model_value.as_deref() {
@@ -2139,7 +2136,12 @@ pub(crate) fn debug_log_contents(app: &App, width: u16, height: u16) -> String {
     output
 }
 
-fn write_debug_log(path: &std::path::Path, app: &App, width: u16, height: u16) -> std::io::Result<()> {
+fn write_debug_log(
+    path: &std::path::Path,
+    app: &App,
+    width: u16,
+    height: u16,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
