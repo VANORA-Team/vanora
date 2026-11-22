@@ -25,7 +25,6 @@ model_reasoning_effort = "high"
 permission_mode = "read-only"
 max_turns = 12
 isolation = "worktree"
-background = false
 
 developer_instructions = """
 Read the diff and report defects. Do not edit files.
@@ -38,7 +37,6 @@ allowlist is resolved. `isolation` is `worktree` (default) or `none`; `none` is
 accepted only when `tools` is a non-empty read-only list (`read`, `grep`,
 `find`, `ls`, `lsp`, `lsp_diagnostics`, `web_fetch`, `web_search`).
 `permission_mode` is `default`, `accept-edits`, `plan`, or `read-only`.
-`background = true` makes `agent` start background work by default.
 
 Child agents cannot invoke orchestration tools (`agent`, task tools,
 `workflow`, `list_agents`, `agent_workspaces`); a definition that names one is
