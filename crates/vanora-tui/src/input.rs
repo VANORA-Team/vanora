@@ -1785,7 +1785,7 @@ async fn prompt_path_suggestions(
         Some(entries) => entries,
         None => {
             let workspace_path = ToolPath::new(root.to_string_lossy().into_owned());
-            let walk = match LocalToolFileSystem
+            let walk = match LocalToolFileSystem::default()
                 .walk_entries(&workspace_path, MAX_WALK_ENTRIES)
                 .await
             {
