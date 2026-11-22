@@ -195,15 +195,20 @@ pub(crate) fn draw_transcript_lines(
         end = (start + output_rows).min(total);
     }
     let mut hits = TranscriptHitRows::default();
-    let selection = app
-        .transcript_selection
-        .filter(|selection| selectable && selection.window_start == start);
+    let selection = app.transcript_selection.filter(|_| selectable);
     hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
     hits.document_rows = total;
-    // Only an open search reads the document text, and the cached rows already carry theirs, so
-    // the frame reports it then and leaves the render cache the only owner of the rows otherwise.
-    if app.search.is_some() {
-        hits.transcript_text = Some(TranscriptText::from_lines(lines));
+    // Only an open search and a live selection read the document text. The cached rows already
+    // carry theirs, so the frame reports the search's copy and keeps the selection's copy beside
+    // the window geometry, which is what a copy reads.
+    if app.search.is_some() || selection.is_some() {
+        let text = TranscriptText::from_lines(lines);
+        if app.search.is_some() {
+            hits.transcript_text = Some(text.clone());
+        }
+        if selection.is_some() {
+            hits.transcript.document = Some(text);
+        }
     }
     // The open search highlights the columns each occurrence covers, with the current one
     // strongest. The rows are restyled on the way to the screen only; the cached lines keep their
@@ -217,6 +222,7 @@ pub(crate) fn draw_transcript_lines(
     if selectable {
         hits.transcript.first_row = transcript_start.min(usize::from(u16::MAX)) as u16;
         hits.transcript.first_line = start;
+        hits.transcript.prefix_rows = lines.prefix.len();
         hits.transcript.left_pad = left_pad.min(usize::from(u16::MAX)) as u16;
         hits.transcript.width = usize::from(frame.area().width)
             .saturating_sub(left_pad.saturating_mul(2))
@@ -315,7 +321,7 @@ pub(crate) fn draw_transcript_lines(
         if let Some(selection) = selection
             && let Some((start_column, end_column)) = selection_columns(
                 &selection,
-                screen_row.min(usize::from(u16::MAX)) as u16,
+                document_line,
                 pad,
                 usize::from(hits.transcript.width),
             )
@@ -330,9 +336,6 @@ pub(crate) fn draw_transcript_lines(
                 &mut hits.hyperlinks,
             );
             hits.transcript.rows.push(line_text(&line));
-            hits.transcript
-                .pads
-                .push(pad.min(usize::from(u16::MAX)) as u16);
         }
         paint_line(frame, screen_row, line);
         if let Some(rendered) = rendered
@@ -527,7 +530,7 @@ pub(crate) fn draw(
     let input_rows = requested_input_rows
         .min(max_input_rows)
         .min(max_editor_content);
-    let (_prompt_scroll, hidden_above, hidden_below) =
+    let (prompt_scroll, hidden_above, hidden_below) =
         prompt_layout.as_ref().map_or((0, 0, 0), |layout| {
             let scroll = layout
                 .cursor_row
@@ -558,6 +561,14 @@ pub(crate) fn draw(
     let editor_top_row = editor_bottom_row.saturating_sub(input_rows + 1);
     let pending_start_row = editor_top_row.saturating_sub(pending_rows);
     let editor_content_start = editor_top_row.saturating_add(1);
+    // The prompt rows the frame paints, reported so a press can map its cell back to the prompt.
+    let prompt_input = prompt_layout.as_ref().map(|_| EditorInputHit {
+        first_row: editor_content_start.min(usize::from(u16::MAX)) as u16,
+        rows: input_rows,
+        padding: editor_padding,
+        width: prompt_input_width,
+        scroll: prompt_scroll,
+    });
     let base_lines = if let Some(panel) = &app.durable_panel {
         Some(render_durable_panel(panel))
     } else {
@@ -684,8 +695,13 @@ pub(crate) fn draw(
         };
         let mut rows = TranscriptHitRows::default();
         app.transcript.with_rendered(&request, |rendered| {
-            let overlay_lines =
-                overlay_lines(&widgets::overlays::transcript_document(app, u16::try_from(output_width).unwrap_or(u16::MAX)), output_width);
+            let overlay_lines = overlay_lines(
+                &widgets::overlays::transcript_document(
+                    app,
+                    u16::try_from(output_width).unwrap_or(u16::MAX),
+                ),
+                output_width,
+            );
             let lines = TranscriptLines::with_cached(document_prefix, rendered, overlay_lines);
             rows = draw_transcript_lines(
                 frame,
@@ -836,6 +852,7 @@ pub(crate) fn draw(
         transcript: transcript_rows,
         hyperlinks,
         picker: picker_hits,
+        editor_input: prompt_input,
         jump_to_latest,
         painted_rows: output_rows,
         document_rows: hits.document_rows,

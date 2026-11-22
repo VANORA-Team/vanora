@@ -5041,8 +5041,10 @@ struct App {
     /// The transcript rows the last painted frame had room for, which is what a page step
     /// scrolls by.
     transcript_rows: usize,
-    /// The transcript drag selection, in screen cells of the last painted frame.
+    /// The transcript drag selection, in document rows and columns.
     transcript_selection: Option<TranscriptSelection>,
+    /// Set while a transcript drag past the window edge scrolls one row per interval.
+    transcript_autoscroll: Option<TranscriptAutoScroll>,
     /// The last left press that started a transcript selection, which counts the clicks a double
     /// or triple click needs.
     transcript_last_click: Option<TranscriptClick>,
@@ -5936,6 +5938,7 @@ impl App {
             scroll_from_bottom: 0,
             transcript_rows: 10,
             transcript_selection: None,
+            transcript_autoscroll: None,
             transcript_last_click: None,
             search: None,
             search_pending_refresh: false,
@@ -8887,6 +8890,33 @@ impl App {
         }
     }
 
+    /// Places the prompt cursor at the grapheme boundary nearest the clicked input cell.
+    fn place_prompt_cursor(&mut self, hit: EditorInputHit, mouse: MouseEvent) {
+        if !hit.contains(mouse) {
+            return;
+        }
+        let layout = layout_prompt_input(&self.prompt, self.cursor, hit.width);
+        let visible_row = usize::from(mouse.row - hit.first_row);
+        let line_index = (hit.scroll + visible_row).min(layout.lines.len().saturating_sub(1));
+        let target = usize::from(mouse.column).saturating_sub(hit.padding);
+        let target = layout
+            .lines
+            .get(line_index)
+            .map_or(0, |line| target.min(display_width(line)));
+        self.cursor = layout
+            .cursor_positions
+            .iter()
+            .enumerate()
+            .filter(|(_, (row, _))| *row == line_index)
+            .min_by_key(|(_, (_, column))| column.abs_diff(target))
+            .map(|(index, _)| index)
+            .unwrap_or_else(|| layout.cursor_positions.len().saturating_sub(1));
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+        self.reset_prompt_action();
+        self.exit_prompt_history_browsing();
+    }
+
     fn move_prompt_cursor_to_line_start(&mut self) {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let cursor = self.cursor.min(graphemes.len());
@@ -11286,6 +11316,8 @@ struct DrawnRows {
     hyperlinks: Vec<HyperlinkHit>,
     /// The docked picker rows the frame painted, empty when no picker is open.
     picker: PickerMouseHits,
+    /// The prompt input rows the frame painted, so a click maps back to a prompt cell.
+    editor_input: Option<EditorInputHit>,
     /// The jump-to-latest label the frame composited over the last transcript row.
     jump_to_latest: Option<JumpToLatestHit>,
     /// The transcript rows the frame had room for.
@@ -11317,6 +11349,32 @@ impl JumpToLatestHit {
             && mouse.column >= self.column
             && usize::from(mouse.column)
                 < usize::from(self.column).saturating_add(usize::from(self.width))
+    }
+}
+
+/// The prompt input rows the frame painted, with the geometry that maps a click back to a
+/// grapheme of the prompt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EditorInputHit {
+    /// Screen row of the first visible input row.
+    first_row: u16,
+    /// Input rows the frame painted.
+    rows: usize,
+    /// Blank columns between the editor edge and the input text.
+    padding: usize,
+    /// Text width of an input row.
+    width: usize,
+    /// Prompt row painted on `first_row`.
+    scroll: usize,
+}
+
+impl EditorInputHit {
+    /// Whether a press at `mouse` lands on an input cell rather than a border, hint or dock row.
+    fn contains(self, mouse: MouseEvent) -> bool {
+        mouse.row >= self.first_row
+            && usize::from(mouse.row - self.first_row) < self.rows
+            && usize::from(mouse.column) >= self.padding
+            && usize::from(mouse.column) < self.padding + self.width
     }
 }
 
@@ -11360,10 +11418,11 @@ struct TranscriptWindow {
     selectable: bool,
 }
 
-/// One transcript cell in terminal coordinates, as reported by a mouse event.
+/// One transcript cell in document coordinates: the transcript document row and the display
+/// column within that row's text area.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TranscriptCell {
-    row: u16,
+    document_row: usize,
     column: u16,
 }
 
@@ -11380,6 +11439,10 @@ struct TranscriptClick {
 /// pi's `DOUBLE_CLICK_INTERVAL_MS`.
 const TRANSCRIPT_MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// The gap between the one-row scrolls of a drag held past the transcript edge, pi's selection
+/// auto-scroll interval.
+const TRANSCRIPT_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Characters that keep two word characters in one double-click selection, so paths, dotted
 /// names, identifiers and addresses select whole: pi's `TERMINAL_WORD_SELECTION_JOINERS` plus
 /// `'`, `:` and `@`.
@@ -11394,11 +11457,11 @@ struct TranscriptWordSegment {
     selectable: bool,
 }
 
-/// A drag selection over the transcript: the press cell, the latest pointer cell, and the top
-/// transcript line the window showed when the drag started.
+/// A drag selection over the transcript: the press cell and the latest pointer cell, both in
+/// document coordinates, so scrolling or streamed output never moves the selected text.
 ///
-/// The selection is painted with the `selectedBg` token and is dropped as soon as the transcript
-/// window scrolls, so a stale window start is the signal that it must go.
+/// The selection is painted with the `selectedBg` token and is dropped only when the transcript
+/// stops being selectable (an overlay takes the rows away).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TranscriptSelection {
     anchor: TranscriptCell,
@@ -11407,18 +11470,31 @@ struct TranscriptSelection {
     /// selects a word or row, so a click without movement keeps its tool/thinking toggle
     /// behaviour.
     dragged: bool,
-    window_start: usize,
 }
 
 impl TranscriptSelection {
     /// The two ends ordered top-to-bottom, left-to-right.
     fn ordered(&self) -> (TranscriptCell, TranscriptCell) {
-        if (self.anchor.row, self.anchor.column) <= (self.cursor.row, self.cursor.column) {
+        if (self.anchor.document_row, self.anchor.column)
+            <= (self.cursor.document_row, self.cursor.column)
+        {
             (self.anchor, self.cursor)
         } else {
             (self.cursor, self.anchor)
         }
     }
+}
+
+/// A transcript drag held past the window edge: which way to scroll and the pointer column the
+/// selection edge follows while it does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranscriptAutoScroll {
+    /// `-1` scrolls toward the start of the document, `1` toward its end.
+    direction: i8,
+    /// Pointer column, clamped to each edge row's text area before it becomes the selection end.
+    column: u16,
+    /// When the next one-row scroll is due.
+    at: Instant,
 }
 
 /// The visible transcript rows of the last painted frame, with the geometry that maps a screen
@@ -11427,7 +11503,7 @@ impl TranscriptSelection {
 struct TranscriptRows {
     /// Screen row of the first entry in `rows`.
     first_row: u16,
-    /// Transcript line index that `first_row` shows; a changed window start invalidates a drag.
+    /// Transcript document row that `first_row` shows.
     first_line: usize,
     /// Columns of left output padding before the first text column.
     left_pad: u16,
@@ -11435,10 +11511,12 @@ struct TranscriptRows {
     width: u16,
     /// Text of every painted row, escape sequences dropped, indexed from `first_row`.
     rows: Vec<String>,
-    /// Blank columns in front of each entry of `rows`, indexed from `first_row`. A row without an
-    /// entry here is padded like the whole window; the document's opening rows carry their own
-    /// margins instead.
-    pads: Vec<u16>,
+    /// Document rows before the padded body, whose own margins already align them with it; every
+    /// other document row carries the window's left pad.
+    prefix_rows: usize,
+    /// The plain text of every document row, set while a selection needs to copy rows outside the
+    /// painted window.
+    document: Option<TranscriptText>,
     /// The scrollbar the window drew beside its rows, when a press can drag it.
     scrollbar: Option<TranscriptScrollbar>,
 }
@@ -11539,15 +11617,11 @@ impl TranscriptScrollbar {
 impl TranscriptRows {
     /// The cell under a press, or `None` when the press lands outside the painted transcript rows.
     fn cell(&self, row: u16, column: u16) -> Option<TranscriptCell> {
-        if self.rows.is_empty() || row < self.first_row {
-            return None;
-        }
-        let last_row = self
-            .first_row
-            .saturating_add(self.rows.len().saturating_sub(1) as u16);
-        (row <= last_row).then(|| TranscriptCell {
-            row,
-            column: self.column(row, column),
+        let index = self.window_index_at_row(row)?;
+        let document_row = self.first_line + index;
+        Some(TranscriptCell {
+            document_row,
+            column: self.column(document_row, column),
         })
     }
 
@@ -11560,47 +11634,109 @@ impl TranscriptRows {
         let last_row = self
             .first_row
             .saturating_add(self.rows.len().saturating_sub(1) as u16);
-        let row = row.clamp(self.first_row, last_row);
+        let index = usize::from(row.clamp(self.first_row, last_row) - self.first_row);
+        let document_row = self.first_line + index;
         Some(TranscriptCell {
-            row,
-            column: self.column(row, column),
+            document_row,
+            column: self.column(document_row, column),
         })
     }
 
-    fn column(&self, row: u16, column: u16) -> u16 {
-        let pad = self.pad(row);
+    /// The index into `rows` of the painted row that starts on screen row `row`.
+    fn window_index_at_row(&self, row: u16) -> Option<usize> {
+        let index = usize::from(row.checked_sub(self.first_row)?);
+        (index < self.rows.len()).then_some(index)
+    }
+
+    /// The last screen row the painted window covers.
+    fn last_screen_row(&self) -> Option<u16> {
+        (!self.rows.is_empty()).then(|| {
+            self.first_row
+                .saturating_add(self.rows.len().saturating_sub(1) as u16)
+        })
+    }
+
+    /// The index into `rows` of `document_row`, when the painted window covers it.
+    fn window_index(&self, document_row: usize) -> Option<usize> {
+        let index = document_row.checked_sub(self.first_line)?;
+        (index < self.rows.len()).then_some(index)
+    }
+
+    /// The screen row that paints `document_row`, when the painted window covers it.
+    fn screen_row(&self, document_row: usize) -> Option<u16> {
+        let index = self.window_index(document_row)?;
+        Some(self.first_row.saturating_add(u16::try_from(index).ok()?))
+    }
+
+    fn column(&self, document_row: usize, column: u16) -> u16 {
+        let pad = self.pad_for(document_row);
         column.clamp(pad, pad.saturating_add(self.width.saturating_sub(1)))
     }
 
-    /// The blank columns in front of the row painted on screen row `row`.
-    fn pad(&self, row: u16) -> u16 {
-        self.pad_at(usize::from(row.saturating_sub(self.first_row)))
+    /// The blank columns in front of `document_row`.
+    fn pad_for(&self, document_row: usize) -> u16 {
+        if document_row < self.prefix_rows {
+            0
+        } else {
+            self.left_pad
+        }
     }
 
-    fn pad_at(&self, index: usize) -> u16 {
-        self.pads.get(index).copied().unwrap_or(self.left_pad)
-    }
-
-    /// The selected text: each covered row sliced to the selected columns, trailing spaces
-    /// stripped, and the rows joined with newlines.
+    /// The selected text: each covered document row sliced to the selected columns, trailing
+    /// spaces stripped, and the rows joined with newlines.
+    ///
+    /// The full document text is reported while a selection exists, so a selection that reached
+    /// rows outside the painted window still copies from the document. The window rows stand in
+    /// for a press and release that both land before the first frame with that selection.
     fn selected_text(&self, selection: &TranscriptSelection) -> Option<String> {
+        match &self.document {
+            Some(document) => self.selected_document_text(selection, document),
+            None => self.selected_window_text(selection),
+        }
+    }
+
+    fn selected_document_text(
+        &self,
+        selection: &TranscriptSelection,
+        document: &TranscriptText,
+    ) -> Option<String> {
         let (first, last) = selection.ordered();
-        if self.rows.is_empty() || first.row < self.first_row {
-            return None;
+        let mut selected = Vec::with_capacity(last.document_row - first.document_row + 1);
+        for document_row in first.document_row..=last.document_row {
+            let text = document.line(document_row)?;
+            let pad = usize::from(self.pad_for(document_row));
+            let start = if document_row == first.document_row {
+                usize::from(first.column)
+            } else {
+                pad
+            };
+            let end = if document_row == last.document_row {
+                usize::from(last.column)
+            } else {
+                pad + usize::from(self.width).saturating_sub(1)
+            };
+            let selected_row = if end < pad {
+                String::new()
+            } else {
+                slice_display_columns(text, start.saturating_sub(pad), end.saturating_sub(pad))
+            };
+            selected.push(selected_row.trim_end_matches(' ').to_owned());
         }
-        let first_index = usize::from(first.row - self.first_row);
-        let last_index = usize::from(last.row - self.first_row);
-        if last_index >= self.rows.len() {
-            return None;
-        }
-        let last_pad = usize::from(self.pad_at(last_index));
+        Some(selected.join("\n"))
+    }
+
+    fn selected_window_text(&self, selection: &TranscriptSelection) -> Option<String> {
+        let (first, last) = selection.ordered();
+        let first_index = self.window_index(first.document_row)?;
+        let last_index = self.window_index(last.document_row)?;
+        let last_pad = usize::from(self.pad_for(last.document_row));
         let last_column = last_pad + usize::from(self.width).saturating_sub(1);
         let mut selected = Vec::with_capacity(last_index - first_index + 1);
         for index in first_index..=last_index {
             let start = if index == first_index {
                 usize::from(first.column)
             } else {
-                usize::from(self.pad_at(index))
+                usize::from(self.pad_for(self.first_line + index))
             };
             let end = if index == last_index {
                 usize::from(last.column)
@@ -11629,11 +11765,9 @@ impl TranscriptRows {
 
     /// The columns a double click on `cell` selects: the word under the cell, extended through the
     /// joiner characters that keep a path, identifier or address together. Both ends are inclusive
-    /// screen columns of `cell.row`, and a cell past the row's text selects no word.
+    /// display columns of `cell.document_row`, and a cell past the row's text selects no word.
     fn word_bounds(&self, cell: TranscriptCell) -> Option<(u16, u16)> {
-        let text = self
-            .rows
-            .get(usize::from(cell.row.checked_sub(self.first_row)?))?;
+        let text = self.rows.get(self.window_index(cell.document_row)?)?;
         let mut segments: Vec<TranscriptWordSegment> = Vec::new();
         let mut column = 0usize;
         for grapheme in text.graphemes(true) {
@@ -11669,15 +11803,12 @@ impl TranscriptRows {
         Some((u16::try_from(start).ok()?, u16::try_from(end - 1).ok()?))
     }
 
-    /// The columns a triple click on screen row `row` selects: everything from the row's left pad
+    /// The columns a triple click on `document_row` selects: everything from the row's left pad
     /// to the last column the window can select, so the copy keeps the row's whole text. Both ends
-    /// are inclusive screen columns.
-    fn line_bounds(&self, row: u16) -> Option<(u16, u16)> {
-        let index = usize::from(row.checked_sub(self.first_row)?);
-        if index >= self.rows.len() {
-            return None;
-        }
-        let start = self.pad(row);
+    /// are inclusive display columns.
+    fn line_bounds(&self, document_row: usize) -> Option<(u16, u16)> {
+        self.window_index(document_row)?;
+        let start = self.pad_for(document_row);
         Some((start, start.saturating_add(self.width.saturating_sub(1))))
     }
 }
@@ -11795,12 +11926,26 @@ impl TranscriptText {
         self.lines().collect()
     }
 
-    /// Every row of the text, in document order.
+    /// The text of every row, in document order.
     pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
         self.prefix
             .iter()
             .chain(self.cached.iter())
             .chain(self.extra.iter())
+            .map(String::as_str)
+    }
+
+    /// The text of one document row, or `None` when the document has no such row.
+    fn line(&self, index: usize) -> Option<&str> {
+        if index < self.prefix.len() {
+            return self.prefix.get(index).map(String::as_str);
+        }
+        let index = index - self.prefix.len();
+        if index < self.cached.len() {
+            return self.cached.get(index).map(String::as_str);
+        }
+        self.extra
+            .get(index - self.cached.len())
             .map(String::as_str)
     }
 }

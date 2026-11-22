@@ -48,17 +48,17 @@ pub(crate) fn transcript_press_selection(
 ) -> TranscriptSelection {
     let range = match transcript_click_count(app, cell, now) {
         2 => rows.word_bounds(cell),
-        3 => rows.line_bounds(cell.row),
+        3 => rows.line_bounds(cell.document_row),
         _ => None,
     };
     let (anchor, cursor, dragged) = match range {
         Some((start, end)) => (
             TranscriptCell {
-                row: cell.row,
+                document_row: cell.document_row,
                 column: start,
             },
             TranscriptCell {
-                row: cell.row,
+                document_row: cell.document_row,
                 column: end,
             },
             true,
@@ -69,7 +69,6 @@ pub(crate) fn transcript_press_selection(
         anchor,
         cursor,
         dragged,
-        window_start: rows.first_line,
     }
 }
 
@@ -176,6 +175,111 @@ pub(crate) fn apply_transcript_mouse_drag(
     true
 }
 
+/// Schedules the one-row scroll a drag keeps running while the pointer is past the transcript's
+/// top or bottom edge, and stops it as soon as the pointer is back on the painted rows.
+pub(crate) fn update_transcript_autoscroll(
+    app: &mut App,
+    rows: &TranscriptRows,
+    mouse: MouseEvent,
+    now: Instant,
+) {
+    let Some(selection) = app.transcript_selection else {
+        app.transcript_autoscroll = None;
+        return;
+    };
+    let Some(last_row) = rows.last_screen_row() else {
+        app.transcript_autoscroll = None;
+        return;
+    };
+    if !selection.dragged {
+        app.transcript_autoscroll = None;
+        return;
+    }
+    let direction = if mouse.row < rows.first_row {
+        -1
+    } else if mouse.row > last_row {
+        1
+    } else {
+        0
+    };
+    if direction == 0 {
+        app.transcript_autoscroll = None;
+        return;
+    }
+    match &mut app.transcript_autoscroll {
+        // The pointer kept its direction, so a horizontal move only changes the column the
+        // selection edge follows without restarting the interval.
+        Some(state) if state.direction == direction => state.column = mouse.column,
+        _ => {
+            app.transcript_autoscroll = Some(TranscriptAutoScroll {
+                direction,
+                column: mouse.column,
+                at: now + TRANSCRIPT_AUTOSCROLL_INTERVAL,
+            });
+        }
+    }
+}
+
+/// Scrolls the transcript one row and extends the selection to the new edge row when the drag's
+/// auto-scroll interval has passed. Returns whether the frame changed.
+///
+/// The scroll stops at either end of the document instead of spinning on a window that cannot
+/// move.
+pub(crate) fn advance_transcript_autoscroll(
+    app: &mut App,
+    rows: &TranscriptRows,
+    document_rows: usize,
+    now: Instant,
+) -> bool {
+    let Some(state) = app.transcript_autoscroll else {
+        return false;
+    };
+    if now < state.at {
+        return false;
+    }
+    let Some(selection) = app.transcript_selection else {
+        app.transcript_autoscroll = None;
+        return false;
+    };
+    if rows.rows.is_empty() {
+        app.transcript_autoscroll = None;
+        return false;
+    }
+    let window = rows.rows.len();
+    let max_scroll = document_rows.saturating_sub(window);
+    let current = app.scroll_from_bottom.min(max_scroll);
+    let next = if state.direction < 0 {
+        (current + 1).min(max_scroll)
+    } else {
+        current.saturating_sub(1)
+    };
+    if next == current {
+        app.transcript_autoscroll = None;
+        return false;
+    }
+    app.scroll_from_bottom = next;
+    let top = document_rows.saturating_sub(next).saturating_sub(window);
+    let document_row = if state.direction < 0 {
+        top
+    } else {
+        document_rows.saturating_sub(next).saturating_sub(1)
+    };
+    let column = rows.column(document_row, state.column);
+    app.transcript_selection = Some(TranscriptSelection {
+        cursor: TranscriptCell {
+            document_row,
+            column,
+        },
+        dragged: true,
+        ..selection
+    });
+    app.transcript_autoscroll = Some(TranscriptAutoScroll {
+        at: now + TRANSCRIPT_AUTOSCROLL_INTERVAL,
+        ..state
+    });
+    true
+}
+
 /// Applies one left release to the transcript and returns the text copy-on-select copies.
 ///
 /// Pi keeps a drag selection highlighted after copying it, so the selection survives the release
@@ -189,6 +293,7 @@ pub(crate) fn apply_transcript_release(
     thinking_run_rows: &[(usize, u16)],
     summary_card_rows: &[(EntryId, u16)],
 ) -> Option<String> {
+    app.transcript_autoscroll = None;
     let selection = app.transcript_selection?;
     if selection.dragged {
         if !app.copy_on_select {
@@ -199,20 +304,12 @@ pub(crate) fn apply_transcript_release(
             .filter(|text| !text.trim().is_empty());
     }
     app.transcript_selection = None;
-    if let Some((detail_id, _)) = tool_detail_rows
-        .iter()
-        .find(|(_, row)| *row == selection.anchor.row)
-    {
+    let anchor_row = rows.screen_row(selection.anchor.document_row)?;
+    if let Some((detail_id, _)) = tool_detail_rows.iter().find(|(_, row)| *row == anchor_row) {
         app.toggle_tool_detail_by_id(*detail_id);
-    } else if let Some((run, _)) = thinking_run_rows
-        .iter()
-        .find(|(_, row)| *row == selection.anchor.row)
-    {
+    } else if let Some((run, _)) = thinking_run_rows.iter().find(|(_, row)| *row == anchor_row) {
         app.toggle_thinking_run(*run);
-    } else if let Some((card, _)) = summary_card_rows
-        .iter()
-        .find(|(_, row)| *row == selection.anchor.row)
-    {
+    } else if let Some((card, _)) = summary_card_rows.iter().find(|(_, row)| *row == anchor_row) {
         app.toggle_summary_card(*card);
     }
     None
@@ -458,24 +555,25 @@ pub(crate) fn flush_search_run(
 }
 
 /// The display-column range a selection covers on one screen row, or `None` when the row lies
-/// outside the drag.
+/// outside the drag. `document_row` is the row being painted, `left_pad` its own left margin, and
+/// `width` the window's text width.
 pub(crate) fn selection_columns(
     selection: &TranscriptSelection,
-    row: u16,
+    document_row: usize,
     left_pad: usize,
     width: usize,
 ) -> Option<(usize, usize)> {
     let (first, last) = selection.ordered();
-    if row < first.row || row > last.row {
+    if document_row < first.document_row || document_row > last.document_row {
         return None;
     }
     let last_column = left_pad.saturating_add(width).saturating_sub(1);
-    let start = if row == first.row {
+    let start = if document_row == first.document_row {
         usize::from(first.column)
     } else {
         left_pad
     };
-    let end = if row == last.row {
+    let end = if document_row == last.document_row {
         usize::from(last.column)
     } else {
         last_column

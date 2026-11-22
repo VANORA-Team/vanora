@@ -793,6 +793,7 @@ pub async fn run() -> Result<()> {
                 {
                     if key.code == KeyCode::Esc {
                         tabs[active_tab].app.transcript_selection = None;
+                        tabs[active_tab].app.transcript_autoscroll = None;
                     }
                     let input_width = usize::from(width.max(1));
                     let tab_id = tabs[active_tab].id;
@@ -2309,6 +2310,7 @@ pub async fn run() -> Result<()> {
                         // Every press drops the previous drag; a press in the transcript starts a
                         // new one, and a press without motion keeps today's click behaviour.
                         tabs[active_tab].app.transcript_selection = None;
+                        tabs[active_tab].app.transcript_autoscroll = None;
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
                         tabs[active_tab].app.transcript_scrollbar_grab = 0;
                         // A docked picker keeps a press on its own rows: the press selected the
@@ -2368,6 +2370,12 @@ pub async fn run() -> Result<()> {
                             if let Err(error) = open_url(&hit.url) {
                                 tabs[active_tab].app.status = error;
                             }
+                        } else if let Some(editor) = last_rows.editor_input
+                            && editor.contains(mouse)
+                        {
+                            // A press on the prompt input places the cursor at its cell, the
+                            // gesture pi synthesizes from a click without movement.
+                            tabs[active_tab].app.place_prompt_cursor(editor, mouse);
                         } else {
                             match transcript_press(transcript_rows, mouse) {
                                 TranscriptPress::Scrollbar => {
@@ -2411,6 +2419,12 @@ pub async fn run() -> Result<()> {
                         ) {
                             changed = true;
                         }
+                        update_transcript_autoscroll(
+                            &mut tabs[active_tab].app,
+                            transcript_rows,
+                            mouse,
+                            Instant::now(),
+                        );
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         // The release ends a scrollbar drag and leaves the selection to the copy
@@ -2419,6 +2433,7 @@ pub async fn run() -> Result<()> {
                         if tabs[active_tab].app.transcript_scrollbar_drag {
                             tabs[active_tab].app.mark_transcript_scroll(Instant::now());
                         }
+                        tabs[active_tab].app.transcript_autoscroll = None;
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
                         tabs[active_tab].app.transcript_scrollbar_grab = 0;
                         if let Some(text) = apply_transcript_release(
@@ -2492,6 +2507,16 @@ pub async fn run() -> Result<()> {
         }
 
         let flash_now = Instant::now();
+        // A drag held past the transcript edge scrolls one row per interval; the loop's existing
+        // 50 ms idle tick is the timer, so no busy loop is needed.
+        if advance_transcript_autoscroll(
+            &mut tabs[active_tab].app,
+            &last_rows.transcript,
+            last_rows.document_rows,
+            flash_now,
+        ) {
+            changed = true;
+        }
         for tab in &mut tabs {
             if tab.app.expire_flash(flash_now) {
                 changed = true;
@@ -2628,10 +2653,10 @@ pub async fn run() -> Result<()> {
                         })
                         .context("draw TUI")?;
                 }
-                // The frame dropped a selection whose transcript window moved (a scroll, or
-                // streamed output while following) or whose overlay took the rows away.
+                // The frame dropped a selection whose overlay took the rows away.
                 if last_rows.selection_expired {
                     tabs[active_tab].app.transcript_selection = None;
+                    tabs[active_tab].app.transcript_autoscroll = None;
                 }
                 // The frame is where the transcript's size is known: remember the painted rows so
                 // a page step scrolls a screenful, and keep the offset inside the document so the

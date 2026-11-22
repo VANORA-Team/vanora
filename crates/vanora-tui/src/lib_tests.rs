@@ -3788,10 +3788,15 @@ fn clipboard_paste_prefers_images_and_handles_failures() {
 #[test]
 fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection() {
     let selection = TranscriptSelection {
-        anchor: TranscriptCell { row: 2, column: 4 },
-        cursor: TranscriptCell { row: 3, column: 1 },
+        anchor: TranscriptCell {
+            document_row: 2,
+            column: 4,
+        },
+        cursor: TranscriptCell {
+            document_row: 3,
+            column: 1,
+        },
         dragged: true,
-        window_start: 0,
     };
     let mut app = test_app();
     app.transcript_selection = Some(selection);
@@ -9548,18 +9553,17 @@ fn left_drag(row: u16, column: u16) -> MouseEvent {
     mouse_event(MouseEventKind::Drag(MouseButton::Left), row, column)
 }
 
-fn drag_selection(anchor: (u16, u16), cursor: (u16, u16)) -> TranscriptSelection {
+fn drag_selection(anchor: (usize, u16), cursor: (usize, u16)) -> TranscriptSelection {
     TranscriptSelection {
         anchor: TranscriptCell {
-            row: anchor.0,
+            document_row: anchor.0,
             column: anchor.1,
         },
         cursor: TranscriptCell {
-            row: cursor.0,
+            document_row: cursor.0,
             column: cursor.1,
         },
         dragged: true,
-        window_start: 0,
     }
 }
 
@@ -9567,11 +9571,10 @@ fn drag_selection(anchor: (u16, u16), cursor: (u16, u16)) -> TranscriptSelection
 fn a_drag_across_rows_copies_them_with_trailing_spaces_stripped() {
     let rows = TranscriptRows {
         first_row: 4,
-        first_line: 10,
+        first_line: 4,
         left_pad: 1,
         width: 6,
         rows: vec![" one   ".to_owned(), " two   ".to_owned()],
-        pads: Vec::new(),
         ..Default::default()
     };
 
@@ -9586,21 +9589,26 @@ fn a_drag_across_rows_copies_them_with_trailing_spaces_stripped() {
 fn a_drag_past_the_window_clamps_to_the_edge_rows_and_columns() {
     let rows = TranscriptRows {
         first_row: 4,
-        first_line: 10,
+        first_line: 4,
         left_pad: 1,
         width: 5,
         rows: vec![" abc ".to_owned(), " def ".to_owned()],
-        pads: Vec::new(),
         ..Default::default()
     };
 
     assert_eq!(
         rows.clamped_cell(0, 0),
-        Some(TranscriptCell { row: 4, column: 1 })
+        Some(TranscriptCell {
+            document_row: 4,
+            column: 1
+        })
     );
     assert_eq!(
         rows.clamped_cell(99, 99),
-        Some(TranscriptCell { row: 5, column: 5 })
+        Some(TranscriptCell {
+            document_row: 5,
+            column: 5
+        })
     );
     assert_eq!(
         rows.cell(6, 2),
@@ -9633,6 +9641,7 @@ fn the_selection_highlight_uses_the_selected_background_only_on_covered_cells() 
 
 #[test]
 fn selection_row_text_drops_embedded_terminal_sequences() {
+    init_test_theme();
     let linked = text::line(vec![text::span(
         theme::fg("mdLink"),
         "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\!",
@@ -9724,7 +9733,7 @@ fn a_drag_selection_keeps_its_highlight_across_frames() {
 }
 
 #[test]
-fn a_scrolled_or_non_selectable_window_expires_the_selection() {
+fn a_non_selectable_window_expires_the_selection() {
     init_test_theme();
     let mut app = test_app();
     app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
@@ -9738,21 +9747,51 @@ fn a_scrolled_or_non_selectable_window_expires_the_selection() {
         false,
         ImageProtocol::Off,
     );
+
     assert!(panel.selection_expired);
     assert!(panel.transcript.rows.is_empty());
+}
 
-    app.scroll_from_bottom = 2;
-    let (_, scrolled) = draw_transcript_window_with(
-        &app,
-        &text::raw_rows(&"line\n".repeat(20)),
-        20,
-        6,
-        6,
-        1,
-        true,
-        ImageProtocol::Off,
+#[test]
+fn scrolling_the_window_keeps_the_selection_after_a_cached_frame() {
+    init_test_theme();
+    let rows: String = (0..20).map(|row| format!("row {row}\n")).collect();
+    let body = text::raw_rows(&rows);
+    let mut app = test_app();
+    let (_, first) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+    let selection = TranscriptSelection {
+        anchor: TranscriptCell {
+            document_row: first.transcript.first_line + 1,
+            column: 1,
+        },
+        cursor: TranscriptCell {
+            document_row: first.transcript.first_line + 2,
+            column: 2,
+        },
+        dragged: true,
+    };
+    app.transcript_selection = Some(selection);
+    let (_, selected) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+    let copied = selected.transcript.selected_text(&selection);
+    assert!(copied.as_deref().is_some_and(|text| !text.is_empty()));
+
+    app.scroll_from_bottom = 4;
+    let (_, scrolled) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+
+    assert!(!scrolled.selection_expired, "a scroll keeps the selection");
+    assert_ne!(scrolled.transcript.first_line, first.transcript.first_line);
+    assert_ne!(
+        scrolled.transcript.rows, first.transcript.rows,
+        "the rows are still cut from the window the frame paints"
     );
-    assert!(scrolled.selection_expired);
+    assert_eq!(
+        scrolled.transcript.selected_text(&selection),
+        copied,
+        "the same document cells still copy the same text"
+    );
 }
 
 /// A key press the input handlers apply, for the terminal-event batch tests.
@@ -9805,7 +9844,7 @@ fn a_drag_that_repeats_the_selection_cell_repaints_nothing() {
     app.transcript_selection = Some(selection);
     let rows = TranscriptRows {
         first_row: 4,
-        first_line: 10,
+        first_line: 4,
         left_pad: 1,
         width: 5,
         rows: vec![" abc ".to_owned(), " def ".to_owned()],
@@ -9834,7 +9873,7 @@ fn copy_on_select_keeps_the_drag_selection_highlighted() {
     app.transcript_selection = Some(selection);
     let rows = TranscriptRows {
         first_row: 4,
-        first_line: 10,
+        first_line: 4,
         left_pad: 1,
         width: 6,
         rows: vec![" one   ".to_owned(), " two   ".to_owned()],
@@ -9875,7 +9914,7 @@ fn a_release_without_a_drag_toggles_its_row_and_ends_the_selection() {
     app.transcript_selection = Some(selection);
     let rows = TranscriptRows {
         first_row: 4,
-        first_line: 10,
+        first_line: 4,
         left_pad: 1,
         width: 6,
         rows: vec![" one   ".to_owned()],
@@ -9895,11 +9934,10 @@ fn a_release_without_a_drag_toggles_its_row_and_ends_the_selection() {
 fn selection_rows(rows: &[&str], left_pad: u16, width: u16) -> TranscriptRows {
     TranscriptRows {
         first_row: 4,
-        first_line: 10,
+        first_line: 4,
         left_pad,
         width,
         rows: rows.iter().map(|row| (*row).to_owned()).collect(),
-        pads: Vec::new(),
         ..Default::default()
     }
 }
@@ -9924,17 +9962,26 @@ fn a_double_click_selects_the_word_under_the_cell() {
     let rows = selection_rows(&[" foo-bar_baz qux"], 1, 30);
 
     assert_eq!(
-        rows.word_bounds(TranscriptCell { row: 4, column: 6 }),
+        rows.word_bounds(TranscriptCell {
+            document_row: 4,
+            column: 6
+        }),
         Some((1, 11)),
         "the joiner characters keep one word"
     );
     assert_eq!(
-        rows.word_bounds(TranscriptCell { row: 4, column: 14 }),
+        rows.word_bounds(TranscriptCell {
+            document_row: 4,
+            column: 14
+        }),
         Some((13, 15)),
         "whitespace ends the word"
     );
     assert_eq!(
-        rows.word_bounds(TranscriptCell { row: 4, column: 20 }),
+        rows.word_bounds(TranscriptCell {
+            document_row: 4,
+            column: 20
+        }),
         None,
         "a cell past the row text selects no word"
     );
@@ -9952,27 +9999,42 @@ fn a_double_click_joins_paths_addresses_and_contractions() {
     );
 
     assert_eq!(
-        rows.word_bounds(TranscriptCell { row: 4, column: 5 }),
+        rows.word_bounds(TranscriptCell {
+            document_row: 4,
+            column: 5
+        }),
         Some((1, 13)),
         "a path, its extension and a line number select whole"
     );
     assert_eq!(
-        rows.word_bounds(TranscriptCell { row: 4, column: 20 }),
+        rows.word_bounds(TranscriptCell {
+            document_row: 4,
+            column: 20
+        }),
         Some((15, 30)),
         "an address selects whole"
     );
     assert_eq!(
-        rows.word_bounds(TranscriptCell { row: 4, column: 34 }),
+        rows.word_bounds(TranscriptCell {
+            document_row: 4,
+            column: 34
+        }),
         Some((32, 35)),
         "an apostrophe joins a contraction"
     );
     assert_eq!(
-        rows.word_bounds(TranscriptCell { row: 5, column: 6 }),
+        rows.word_bounds(TranscriptCell {
+            document_row: 5,
+            column: 6
+        }),
         Some((1, 11)),
         "a Windows path selects whole"
     );
     assert_eq!(
-        rows.word_bounds(TranscriptCell { row: 5, column: 14 }),
+        rows.word_bounds(TranscriptCell {
+            document_row: 5,
+            column: 14
+        }),
         Some((13, 14)),
         "a plus joins a sign and its number"
     );
@@ -9984,13 +10046,23 @@ fn a_double_click_needs_the_same_cell() {
     let mut app = test_app();
     let start = Instant::now();
 
-    let first =
-        transcript_press_selection(&mut app, &rows, TranscriptCell { row: 4, column: 2 }, start);
+    let first = transcript_press_selection(
+        &mut app,
+        &rows,
+        TranscriptCell {
+            document_row: 4,
+            column: 2,
+        },
+        start,
+    );
     assert!(!first.dragged);
     let adjacent = transcript_press_selection(
         &mut app,
         &rows,
-        TranscriptCell { row: 4, column: 3 },
+        TranscriptCell {
+            document_row: 4,
+            column: 3,
+        },
         start + Duration::from_millis(100),
     );
     assert!(
@@ -10000,7 +10072,10 @@ fn a_double_click_needs_the_same_cell() {
     let same = transcript_press_selection(
         &mut app,
         &rows,
-        TranscriptCell { row: 4, column: 3 },
+        TranscriptCell {
+            document_row: 4,
+            column: 3,
+        },
         start + Duration::from_millis(200),
     );
     assert!(
@@ -10010,8 +10085,14 @@ fn a_double_click_needs_the_same_cell() {
     assert_eq!(
         (same.anchor, same.cursor),
         (
-            TranscriptCell { row: 4, column: 1 },
-            TranscriptCell { row: 4, column: 5 }
+            TranscriptCell {
+                document_row: 4,
+                column: 1
+            },
+            TranscriptCell {
+                document_row: 4,
+                column: 5
+            }
         )
     );
 }
@@ -10021,7 +10102,10 @@ fn a_press_after_the_multi_click_interval_starts_a_new_click_sequence() {
     let rows = selection_rows(&[" alpha beta"], 1, 20);
     let mut app = test_app();
     let start = Instant::now();
-    let cell = TranscriptCell { row: 4, column: 2 };
+    let cell = TranscriptCell {
+        document_row: 4,
+        column: 2,
+    };
 
     assert!(!transcript_press_selection(&mut app, &rows, cell, start).dragged);
     assert!(
@@ -10048,12 +10132,26 @@ fn a_fourth_click_on_the_same_cell_is_a_plain_click_again() {
     let rows = selection_rows(&[" alpha beta"], 1, 20);
     let mut app = test_app();
 
-    click_transcript(&mut app, &rows, TranscriptCell { row: 4, column: 2 }, 4);
+    click_transcript(
+        &mut app,
+        &rows,
+        TranscriptCell {
+            document_row: 4,
+            column: 2,
+        },
+        4,
+    );
     let selection = app
         .transcript_selection
         .expect("the fourth press keeps a selection");
     assert!(!selection.dragged, "the count wraps back to a plain click");
-    assert_eq!(selection.anchor, TranscriptCell { row: 4, column: 2 });
+    assert_eq!(
+        selection.anchor,
+        TranscriptCell {
+            document_row: 4,
+            column: 2
+        }
+    );
 }
 
 #[test]
@@ -10062,7 +10160,15 @@ fn a_triple_click_selects_the_whole_painted_row() {
     let mut app = test_app();
     app.copy_on_select = true;
 
-    click_transcript(&mut app, &rows, TranscriptCell { row: 5, column: 2 }, 3);
+    click_transcript(
+        &mut app,
+        &rows,
+        TranscriptCell {
+            document_row: 5,
+            column: 2,
+        },
+        3,
+    );
     assert_eq!(rows.line_bounds(5), Some((1, 8)));
     let selection = app
         .transcript_selection
@@ -10070,8 +10176,14 @@ fn a_triple_click_selects_the_whole_painted_row() {
     assert_eq!(
         (selection.anchor, selection.cursor, selection.dragged),
         (
-            TranscriptCell { row: 5, column: 1 },
-            TranscriptCell { row: 5, column: 8 },
+            TranscriptCell {
+                document_row: 5,
+                column: 1
+            },
+            TranscriptCell {
+                document_row: 5,
+                column: 8
+            },
             true
         )
     );
@@ -10087,7 +10199,15 @@ fn a_double_click_release_copies_its_word_and_skips_the_row_toggle() {
     let mut app = test_app();
     app.copy_on_select = true;
 
-    click_transcript(&mut app, &rows, TranscriptCell { row: 4, column: 6 }, 2);
+    click_transcript(
+        &mut app,
+        &rows,
+        TranscriptCell {
+            document_row: 4,
+            column: 6,
+        },
+        2,
+    );
     let selection = app
         .transcript_selection
         .expect("the double click keeps its selection");
@@ -10119,7 +10239,15 @@ fn a_single_click_still_toggles_the_tool_detail_it_landed_on() {
     push_tool_call(&mut app.transcript, "call-1", "echo one", "one");
     let id = app.transcript.tool_detail_ids_in_order()[0];
 
-    click_transcript(&mut app, &rows, TranscriptCell { row: 4, column: 2 }, 1);
+    click_transcript(
+        &mut app,
+        &rows,
+        TranscriptCell {
+            document_row: 4,
+            column: 2,
+        },
+        1,
+    );
     assert!(
         !app.transcript_selection
             .expect("the press starts a selection")
@@ -10145,7 +10273,7 @@ fn a_drag_onto_a_new_cell_repaints_the_selection_once() {
     app.transcript_selection = Some(drag_selection((4, 1), (5, 3)));
     let rows = TranscriptRows {
         first_row: 4,
-        first_line: 10,
+        first_line: 4,
         left_pad: 1,
         width: 5,
         rows: vec![" abc ".to_owned(), " def ".to_owned()],
@@ -10158,7 +10286,13 @@ fn a_drag_onto_a_new_cell_repaints_the_selection_once() {
     let selection = app
         .transcript_selection
         .expect("the drag keeps the selection");
-    assert_eq!(selection.cursor, TranscriptCell { row: 5, column: 4 });
+    assert_eq!(
+        selection.cursor,
+        TranscriptCell {
+            document_row: 5,
+            column: 4
+        }
+    );
     assert!(selection.dragged);
     assert!(
         !apply_transcript_mouse_drag(&mut app, &rows, moved),
@@ -10229,19 +10363,25 @@ fn a_released_drag_copies_the_same_text_after_a_cached_frame() {
 }
 
 #[test]
-fn scrolling_the_window_expires_the_selection_after_a_cached_frame() {
+fn scrolling_the_window_keeps_the_selection() {
     init_test_theme();
     let rows: String = (0..20).map(|row| format!("row {row}\n")).collect();
     let body = text::raw_rows(&rows);
     let mut app = test_app();
     let (_, first) =
         draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
-    app.transcript_selection = Some(TranscriptSelection {
-        anchor: TranscriptCell { row: 1, column: 1 },
-        cursor: TranscriptCell { row: 2, column: 2 },
+    let selection = TranscriptSelection {
+        anchor: TranscriptCell {
+            document_row: first.transcript.first_line + 1,
+            column: 1,
+        },
+        cursor: TranscriptCell {
+            document_row: first.transcript.first_line + 2,
+            column: 2,
+        },
         dragged: true,
-        window_start: first.transcript.first_line,
-    });
+    };
+    app.transcript_selection = Some(selection);
     let (_, selected) =
         draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
     assert!(!selected.selection_expired);
@@ -10251,15 +10391,247 @@ fn scrolling_the_window_expires_the_selection_after_a_cached_frame() {
     let (_, scrolled) =
         draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
 
-    assert!(
-        scrolled.selection_expired,
-        "a window that scrolled drops the selection even when the document is unchanged"
-    );
+    assert!(!scrolled.selection_expired, "a scroll keeps the selection");
     assert_ne!(scrolled.transcript.first_line, first.transcript.first_line);
     assert_ne!(
         scrolled.transcript.rows, first.transcript.rows,
-        "the reused rows are still cut from the window the frame paints"
+        "the rows are still cut from the window the frame paints"
     );
+    assert_eq!(
+        scrolled.transcript.selected_text(&selection),
+        selected.transcript.selected_text(&selection)
+    );
+}
+
+#[test]
+fn streamed_rows_keep_the_selection_and_its_text() {
+    init_test_theme();
+    let mut app = test_app();
+    let before: String = (0..10).map(|row| format!("row {row}\n")).collect();
+    let (_, first) = draw_transcript_window_with(
+        &app,
+        &text::raw_rows(&before),
+        20,
+        6,
+        4,
+        1,
+        true,
+        ImageProtocol::Off,
+    );
+    let selection = TranscriptSelection {
+        anchor: TranscriptCell {
+            document_row: first.transcript.first_line + 1,
+            column: 1,
+        },
+        cursor: TranscriptCell {
+            document_row: first.transcript.first_line + 2,
+            column: 2,
+        },
+        dragged: true,
+    };
+    app.transcript_selection = Some(selection);
+    let (_, selected) = draw_transcript_window_with(
+        &app,
+        &text::raw_rows(&before),
+        20,
+        6,
+        4,
+        1,
+        true,
+        ImageProtocol::Off,
+    );
+    let copied = selected
+        .transcript
+        .selected_text(&selection)
+        .expect("the selection copies from the document");
+
+    let after = format!("{before}row 10\nrow 11\nrow 12\n");
+    let (_, appended) = draw_transcript_window_with(
+        &app,
+        &text::raw_rows(&after),
+        20,
+        6,
+        4,
+        1,
+        true,
+        ImageProtocol::Off,
+    );
+
+    assert!(
+        !appended.selection_expired,
+        "streamed output never clears the selection"
+    );
+    assert_ne!(
+        appended.transcript.first_line, first.transcript.first_line,
+        "the follow-bottom window moved with the appended rows"
+    );
+    assert_eq!(
+        appended.transcript.selected_text(&selection).as_deref(),
+        Some(copied.as_str()),
+        "the selection still covers the rows it was dragged over"
+    );
+}
+
+#[test]
+fn a_selection_copies_document_rows_outside_the_window() {
+    init_test_theme();
+    let mut app = test_app();
+    let rows: String = (0..20).map(|row| format!("row {row}\n")).collect();
+    let (_, first) = draw_transcript_window_with(
+        &app,
+        &text::raw_rows(&rows),
+        20,
+        6,
+        4,
+        1,
+        true,
+        ImageProtocol::Off,
+    );
+    assert!(
+        first.transcript.first_line > 5,
+        "the window sits below the rows the selection covers"
+    );
+    let selection = drag_selection((1, 1), (5, 2));
+    app.transcript_selection = Some(selection);
+    let (_, hits) = draw_transcript_window_with(
+        &app,
+        &text::raw_rows(&rows),
+        20,
+        6,
+        4,
+        1,
+        true,
+        ImageProtocol::Off,
+    );
+
+    assert_eq!(
+        hits.transcript.selected_text(&selection).as_deref(),
+        Some("row 1\nrow 2\nrow 3\nrow 4\nro"),
+        "the copy reads the full document, not only the painted window"
+    );
+}
+
+#[test]
+fn selection_columns_follow_each_document_rows_padding() {
+    let selection = drag_selection((0, 0), (2, 3));
+
+    assert_eq!(
+        selection_columns(&selection, 0, 0, 10),
+        Some((0, 9)),
+        "an opening row with no left pad is covered from its first column"
+    );
+    assert_eq!(
+        selection_columns(&selection, 1, 1, 10),
+        Some((1, 10)),
+        "a body row starts at its own left pad"
+    );
+    assert_eq!(selection_columns(&selection, 2, 1, 10), Some((1, 3)));
+    assert_eq!(selection_columns(&selection, 3, 1, 10), None);
+}
+
+#[test]
+fn a_selection_across_opening_and_body_rows_copies_each_rows_padding() {
+    let rows = TranscriptRows {
+        first_row: 0,
+        first_line: 0,
+        prefix_rows: 1,
+        left_pad: 1,
+        width: 10,
+        rows: vec!["header".to_owned(), " body".to_owned(), " next".to_owned()],
+        document: Some(TranscriptText::from_rows(vec![
+            "header".to_owned(),
+            "body".to_owned(),
+            "next".to_owned(),
+        ])),
+        ..Default::default()
+    };
+    let selection = drag_selection((0, 0), (1, 2));
+
+    assert_eq!(
+        rows.selected_text(&selection).as_deref(),
+        Some("header\nbo"),
+        "the opening row keeps no pad while the body row starts at the window pad"
+    );
+}
+
+#[test]
+fn a_drag_past_the_window_edge_scrolls_one_row_per_interval() {
+    init_test_theme();
+    let mut app = test_app();
+    app.scroll_from_bottom = 5;
+    let body = text::raw_rows(&"row\n".repeat(20));
+    let (_, hits) = draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+    let start = Instant::now();
+    let selection = drag_selection(
+        (hits.transcript.first_line + 1, 1),
+        (hits.transcript.first_line + 2, 2),
+    );
+    app.transcript_selection = Some(selection);
+
+    let below = mouse_event(
+        MouseEventKind::Drag(MouseButton::Left),
+        hits.transcript
+            .last_screen_row()
+            .expect("the window paints rows")
+            .saturating_add(1),
+        3,
+    );
+    update_transcript_autoscroll(&mut app, &hits.transcript, below, start);
+    assert!(app.transcript_autoscroll.is_some());
+
+    assert!(
+        !advance_transcript_autoscroll(
+            &mut app,
+            &hits.transcript,
+            hits.document_rows,
+            start + TRANSCRIPT_AUTOSCROLL_INTERVAL - Duration::from_millis(1),
+        ),
+        "the edge scroll waits for the interval"
+    );
+    assert_eq!(app.scroll_from_bottom, 5);
+
+    assert!(advance_transcript_autoscroll(
+        &mut app,
+        &hits.transcript,
+        hits.document_rows,
+        start + TRANSCRIPT_AUTOSCROLL_INTERVAL,
+    ));
+    assert_eq!(app.scroll_from_bottom, 4, "one row scrolled down");
+    assert_eq!(
+        app.transcript_selection
+            .expect("the drag keeps its selection")
+            .cursor
+            .document_row,
+        hits.document_rows - app.scroll_from_bottom - 1,
+        "the selection edge follows the new bottom row"
+    );
+
+    let inside = mouse_event(
+        MouseEventKind::Drag(MouseButton::Left),
+        hits.transcript.first_row + 1,
+        3,
+    );
+    update_transcript_autoscroll(&mut app, &hits.transcript, inside, start);
+    assert!(
+        app.transcript_autoscroll.is_none(),
+        "the pointer back inside the window stops the edge scroll"
+    );
+}
+
+#[test]
+fn a_release_stops_the_edge_scroll() {
+    let mut app = test_app();
+    app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+    app.transcript_autoscroll = Some(TranscriptAutoScroll {
+        direction: -1,
+        column: 1,
+        at: Instant::now(),
+    });
+    let rows = selection_rows(&[" one ", " two "], 1, 6);
+
+    apply_transcript_release(&mut app, &rows, &[], &[], &[]);
+
+    assert!(app.transcript_autoscroll.is_none());
 }
 
 #[test]
@@ -10342,7 +10714,10 @@ fn a_press_on_the_scrollbar_column_grabs_the_track_instead_of_selecting_text() {
             &hits.transcript,
             mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 5)
         ),
-        TranscriptPress::Selection(TranscriptCell { row: 3, column: 5 })
+        TranscriptPress::Selection(TranscriptCell {
+            document_row: 18,
+            column: 5
+        })
     );
     assert_eq!(
         transcript_press(
@@ -10528,7 +10903,10 @@ fn only_the_scrollbar_modes_that_draw_a_track_grab_the_margin() {
     );
     assert_eq!(
         transcript_press(&hidden.transcript, press),
-        TranscriptPress::Selection(TranscriptCell { row: 3, column: 18 }),
+        TranscriptPress::Selection(TranscriptCell {
+            document_row: 18,
+            column: 18
+        }),
         "without a track the margin stays part of the transcript"
     );
 }
@@ -12339,6 +12717,50 @@ fn the_input_keeps_five_rows_and_grows_to_a_third_of_the_terminal() {
             "the cursor row stays visible in a {height}-row terminal"
         );
     }
+}
+
+#[test]
+fn a_click_on_the_prompt_places_the_cursor_at_its_cell() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.set_prompt("one\ntwo".to_owned());
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let editor = drawn
+        .editor_input
+        .expect("the editing frame reports its input rows");
+    assert!(
+        !editor.contains(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            editor.first_row.saturating_sub(1),
+            u16::try_from(editor.padding + 2).expect("a narrow padding"),
+        )),
+        "a press on the row above the input is not an input cell"
+    );
+
+    let first_line = mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        editor.first_row,
+        u16::try_from(editor.padding + 2).expect("a narrow padding"),
+    );
+    app.place_prompt_cursor(editor, first_line);
+    assert_eq!(app.cursor, 2, "the click maps to the first line's column");
+
+    let second_line = mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        editor.first_row + 1,
+        u16::try_from(editor.padding + 2).expect("a narrow padding"),
+    );
+    app.place_prompt_cursor(editor, second_line);
+    assert_eq!(
+        app.cursor, 6,
+        "the click maps through the newline to the second line"
+    );
 }
 
 #[test]
