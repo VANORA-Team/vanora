@@ -144,6 +144,8 @@ pub struct SubagentStepSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
@@ -170,6 +172,7 @@ fn steps_from_specs(
             cwd: task.cwd.clone(),
             status,
             model: task.model.clone(),
+            model_source: task.model_source.clone(),
             branch: None,
             output: None,
             error: None,
@@ -193,6 +196,8 @@ pub(crate) struct BackgroundSubagentTaskSpec {
     pub context: crate::SubagentContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
 }
@@ -230,6 +235,7 @@ impl BackgroundSubagentStart {
                     owns: task.owns,
                     context: task.context,
                     model: None,
+                    model_source: None,
                     schema: task.schema,
                 })
                 .collect(),
@@ -275,6 +281,7 @@ impl PersistedBackgroundSubagentTask {
                     owns: task.owns,
                     context: task.context,
                     model: task.model,
+                    model_source: task.model_source,
                     schema: task.schema,
                 })
                 .collect(),
@@ -1318,6 +1325,7 @@ mod background_persistence_tests {
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
                     model: None,
+                    model_source: None,
                     schema: None,
                 },
                 BackgroundSubagentTaskSpec {
@@ -1327,6 +1335,7 @@ mod background_persistence_tests {
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
                     model: None,
+                    model_source: None,
                     schema: None,
                 },
             ],
@@ -1536,11 +1545,13 @@ mod background_persistence_tests {
         let manager = BackgroundSubagentManager::new();
         let mut start = test_start(BackgroundSubagentKind::Single, None);
         start.tasks[0].model = Some("worker-model".to_owned());
+        start.tasks[0].model_source = Some("project".to_owned());
         let registration = manager.begin_run(start, false).expect("run");
         let snapshot = manager
             .snapshot(registration.run.task_id())
             .expect("snapshot");
         assert_eq!(snapshot.steps[0].model.as_deref(), Some("worker-model"));
+        assert_eq!(snapshot.steps[0].model_source.as_deref(), Some("project"));
     }
 
     #[test]

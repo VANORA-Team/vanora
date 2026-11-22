@@ -133,6 +133,8 @@ impl Default for VanoraSettings {
             session_defaults: SessionDefaults::default(),
             provider_retry: ProviderRetrySettings::default(),
             task_completion_notification_mode: TaskCompletionNotificationMode::default(),
+            subagents: SubagentModels::default(),
+            subagent_notify_parent: false,
             codemode_workers: None,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             preferred_transport: PreferredTransport::Auto,

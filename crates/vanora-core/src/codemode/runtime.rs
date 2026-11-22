@@ -237,6 +237,44 @@ fn cell_registry() -> &'static Mutex<CellRegistry> {
     CELL_REGISTRY.get_or_init(|| Mutex::new(CellRegistry::default()))
 }
 
+/// One running or finished background codemode cell, for `/workflows`.
+#[derive(Clone, Debug)]
+pub struct WorkflowCellSnapshot {
+    pub id: String,
+    pub running: bool,
+    pub elapsed_ms: u64,
+    pub output: String,
+}
+
+pub(crate) fn workflow_cells() -> Vec<WorkflowCellSnapshot> {
+    let registry = cell_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cells = registry
+        .cells
+        .values()
+        .map(|record| {
+            let shared = record
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            WorkflowCellSnapshot {
+                id: record.id.clone(),
+                running: shared.outcome.is_none(),
+                elapsed_ms: record
+                    .started_at
+                    .elapsed()
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+                output: shared.partial_output.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+    cells.sort_by(|left, right| left.id.cmp(&right.id));
+    cells
+}
+
 fn register_cell(
     cancellation: CancellationToken,
     abort: tokio::task::AbortHandle,

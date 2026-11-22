@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::tools::ToolResult;
 
+pub use self::runtime::WorkflowCellSnapshot;
 pub(crate) use self::{
     declarations::{apply_model_tool_descriptions, create_description, search_tool_specs},
     runtime::{
