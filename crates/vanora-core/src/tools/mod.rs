@@ -559,7 +559,6 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "run_id":{"type":"string","minLength":1},
                     "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000}
                 },
-                "required":["action"],
                 "additionalProperties":false
             }),
             constrained_sampling: None,
@@ -1045,6 +1044,9 @@ where
                             .unwrap_or(120_000)
                     };
                     let input = json!({"cell_id": run_id, "yield_time_ms": yield_time});
+                    if action == "status" {
+                        return crate::codemode::cell_status(&input);
+                    }
                     return Box::pin(crate::codemode::execute_wait(
                         &input,
                         permission_mode_for(permissions),
@@ -4636,6 +4638,14 @@ mod flat_tool_tests {
         assert!(
             !names.contains("subagent"),
             "the subagent umbrella must be gone"
+        );
+        let workflow = super::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "workflow")
+            .expect("workflow");
+        assert!(
+            workflow.input_schema.get("required").is_none(),
+            "workflow must default to start"
         );
     }
 }

@@ -252,7 +252,22 @@ pub(crate) async fn search(input: &Value, cancellation: &CancellationToken) -> R
     if !response.status().is_success() {
         bail!("web_search returned HTTP {}", response.status());
     }
-    let value: Value = response.json().await.context("parse web_search response")?;
+    if let Some(length) = response.content_length()
+        && length > MAX_BYTES as u64
+    {
+        bail!(
+            "web_search response exceeds {} MiB",
+            MAX_BYTES / (1024 * 1024)
+        );
+    }
+    let body = response.bytes().await.context("read web_search response")?;
+    if body.len() > MAX_BYTES {
+        bail!(
+            "web_search response exceeds {} MiB",
+            MAX_BYTES / (1024 * 1024)
+        );
+    }
+    let value: Value = serde_json::from_slice(&body).context("parse web_search response")?;
     format_search_results(&value)
 }
 

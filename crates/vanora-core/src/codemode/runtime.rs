@@ -517,7 +517,15 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
     if workflow {
-        const WORKFLOW_TOOLS: &[&str] = &["agent", "read", "grep", "find", "ls"];
+        const WORKFLOW_TOOLS: &[&str] = &[
+            "agent",
+            "read",
+            "grep",
+            "find",
+            "ls",
+            "web_fetch",
+            "web_search",
+        ];
         definitions.retain(|tool| WORKFLOW_TOOLS.contains(&tool.name.as_str()));
     } else {
         definitions.extend(
@@ -855,6 +863,26 @@ fn unknown_cell_result(cell_id: &str) -> ToolResult {
     error_result(format!(
         "tool error: unknown or expired CodeMode cell {cell_id:?}; it may have finished and been pruned, or it was terminated"
     ))
+}
+
+/// Read a cell's status without claiming its outcome or applying effects.
+pub(crate) fn cell_status(input: &Value) -> ToolResult {
+    let Some(cell_id) = input.get("cell_id").and_then(Value::as_str) else {
+        return error_result("workflow status requires a string field `run_id`");
+    };
+    let Some(record) = lookup_cell(cell_id) else {
+        return unknown_cell_result(cell_id);
+    };
+    let outcome = record
+        .shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .outcome
+        .clone();
+    match outcome {
+        Some(outcome) => outcome.result.clone(),
+        None => running_cell_result(&record),
+    }
 }
 
 fn running_cell_result(record: &CellRecord) -> ToolResult {

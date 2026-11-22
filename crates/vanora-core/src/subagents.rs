@@ -314,7 +314,16 @@ pub fn validate_definition_isolation(definition: &SubagentDefinition) -> Result<
             definition.id
         );
     }
-    const READ_ONLY: &[&str] = &["read", "grep", "find", "ls", "lsp", "lsp_diagnostics"];
+    const READ_ONLY: &[&str] = &[
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "lsp",
+        "lsp_diagnostics",
+        "web_fetch",
+        "web_search",
+    ];
     if let Some(tool) = definition
         .tools
         .iter()
@@ -583,6 +592,12 @@ mod tests {
     fn isolation_none_requires_read_only_tools() {
         let mut definition = builtin_agents().pop().expect("a built-in");
         definition.isolation = SubagentIsolation::None;
+        assert!(validate_definition_isolation(&definition).is_ok());
+        definition.tools = vec![
+            "read".to_owned(),
+            "web_fetch".to_owned(),
+            "web_search".to_owned(),
+        ];
         assert!(validate_definition_isolation(&definition).is_ok());
         definition.tools.push("write".to_owned());
         assert!(validate_definition_isolation(&definition).is_err());

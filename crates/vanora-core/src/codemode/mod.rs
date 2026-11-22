@@ -20,8 +20,8 @@ use crate::tools::ToolResult;
 pub(crate) use self::{
     declarations::{apply_model_tool_descriptions, create_description, search_tool_specs},
     runtime::{
-        execute, execute_terminate, execute_wait, normalize_codemode_workers,
-        set_codemode_worker_limit,
+        cell_status, execute, execute_terminate, execute_wait, normalize_codemode_workers,
+        set_codemode_worker_limit, workflow_cells,
     },
 };
 
@@ -381,8 +381,14 @@ mod tests {
         .await;
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("\"read\""), "{}", result.content);
+        assert!(result.content.contains("\"agent\""), "{}", result.content);
         assert!(
-            result.content.contains("\"agent\""),
+            result.content.contains("\"web_fetch\""),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("\"web_search\""),
             "{}",
             result.content
         );
