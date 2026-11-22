@@ -297,6 +297,8 @@ where
 pub(crate) fn is_permanent_provider_limit_error(error_text: &str) -> bool {
     // Mirrors pi-ai's NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN: subscription,
     // quota, and billing limits reset over hours, so retrying them is pointless.
+    // A bare 429 is retryable backoff, not a usage limit; only quota or billing
+    // wording marks a goal usage-limited.
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
         Regex::new(concat!(
@@ -1787,6 +1789,9 @@ where
                     "read" | "grep" | "find" | "ls" | "write" | "edit" | "bash" | "process" | "ask"
                 ) || call.name.starts_with("mcp__")
             });
+        // The budget is checked before each tool execution, but the wrap-up
+        // developer message waits until the turn's tool results exist.
+        let mut budget_wrap_up_pending = false;
         if stop_reason.as_deref() == Some("length") {
             // Reject the entire truncated call batch before dispatch selection.
             // Streaming parsers can salvage a complete-looking call from a
@@ -1844,6 +1849,10 @@ where
                 }
             }
         } else if parallel_tool_batch {
+            if limit_goal_at_budget(goal, persist_goal)? {
+                budget_wrap_up_pending = true;
+            }
+            let batch_started_at = Instant::now();
             let cancelled = execute_parallel_tool_batch(
                 &tool_calls,
                 &request_tool_names,
@@ -1863,6 +1872,7 @@ where
                 sink,
             )
             .await?;
+            goal.record_usage(0, batch_started_at.elapsed().as_secs());
             if cancelled {
                 finish_cancelled_after_tool_turn(
                     messages,
@@ -1983,6 +1993,10 @@ where
 
                 let previous_goal = goal.clone();
                 let previous_todos = todos.clone();
+                if limit_goal_at_budget(goal, persist_goal)? {
+                    budget_wrap_up_pending = true;
+                }
+                let tool_started_at = Instant::now();
                 let mut tool_execution_started_at = None;
                 let settles_before_cancel = settles_before_cancel(call);
                 let result = {
@@ -2028,6 +2042,7 @@ where
                         }
                     }
                 };
+                goal.record_usage(0, tool_started_at.elapsed().as_secs());
                 let Some(mut result) = result else {
                     let duration_ms = tool_execution_started_at.map(|started_at| {
                         started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
@@ -2093,7 +2108,10 @@ where
                 let mut state_persisted = false;
                 if call.name == "goal" && *goal != previous_goal {
                     match persist_goal(goal) {
-                        Ok(()) => state_persisted = true,
+                        Ok(()) => {
+                            state_persisted = true;
+                            goal.mark_persisted();
+                        }
                         Err(error) => {
                             *goal = previous_goal;
                             result.content =
@@ -2147,7 +2165,11 @@ where
             }
         }
 
-        enforce_goal_budget(goal, messages, persist, persist_goal)?;
+        if budget_wrap_up_pending {
+            append_goal_budget_wrap_up(goal, messages, persist)?;
+        } else {
+            enforce_goal_budget(goal, messages, persist, persist_goal)?;
+        }
 
         if cancellation.is_cancelled() {
             finish_cancelled_after_tool_turn(
@@ -3053,10 +3075,34 @@ fn enforce_goal_budget(
     persist: &mut impl FnMut(&Message) -> Result<()>,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
 ) -> Result<()> {
-    if !goal.budget_exhausted() || !goal.limit_for_budget() {
+    if !limit_goal_at_budget(goal, persist_goal)? {
         return Ok(());
     }
+    append_goal_budget_wrap_up(goal, messages, persist)
+}
+
+/// Mark an active goal budget-limited as soon as usage reaches the budget.
+///
+/// The caller defers the single wrap-up developer message until after the
+/// turn's tool results; a developer message between assistant tool calls and
+/// their results is invalid wire format.
+fn limit_goal_at_budget(
+    goal: &mut GoalState,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+) -> Result<bool> {
+    if !goal.budget_exhausted() || !goal.limit_for_budget() {
+        return Ok(false);
+    }
     persist_goal(goal)?;
+    goal.mark_persisted();
+    Ok(true)
+}
+
+fn append_goal_budget_wrap_up(
+    goal: &GoalState,
+    messages: &mut Vec<Message>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+) -> Result<()> {
     let Some(current) = goal.current() else {
         return Ok(());
     };
@@ -3254,6 +3300,19 @@ mod compaction_event_tests {
         assert!(result.is_err());
         assert_eq!(messages.len(), 1);
         assert!(matches!(&messages[0], Message::User(text) if text == "Earlier prompt"));
+    }
+
+    #[test]
+    fn bare_429_is_retryable_and_quota_wording_is_usage_limited() {
+        assert!(!is_permanent_provider_limit_error("429 Too Many Requests"));
+        assert!(!is_permanent_provider_limit_error(
+            "rate limit reached, please retry"
+        ));
+        assert!(is_permanent_provider_limit_error("quota exceeded"));
+        assert!(is_permanent_provider_limit_error("insufficient_quota"));
+        assert!(is_permanent_provider_limit_error(
+            "billing hard limit reached"
+        ));
     }
 
     #[test]

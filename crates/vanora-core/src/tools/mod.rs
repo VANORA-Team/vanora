@@ -869,7 +869,7 @@ where
                 }
             }
         }
-        "goal" => goal.execute_model_action(&call.input),
+        "goal" => execute_goal_action(goal, &call.input),
         "todo" => todos.execute(&call.input),
         "codemode_wait" => {
             return Box::pin(crate::codemode::execute_wait(
@@ -2604,6 +2604,17 @@ fn error_result(message: String) -> ToolResult {
     finalize_tool_result(ToolResult::text(message, true))
 }
 
+/// Run a model-requested goal action under the session's goal policy.
+///
+/// An ephemeral session has nowhere to persist the goal, so the model cannot
+/// create state that would silently disappear after the turn.
+fn execute_goal_action(goal: &mut GoalState, input: &Value) -> Result<String> {
+    if !goal.policy.persisted {
+        bail!("goal actions require a persisted session; start without --no-session to set a goal");
+    }
+    goal.execute_model_action(input)
+}
+
 fn normalize_glob_pattern(pattern: &str) -> String {
     let pattern = if cfg!(windows) {
         pattern.replace('\\', "/")
@@ -3577,6 +3588,24 @@ mod tool_alignment_tests {
                 "{name} returned {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn goal_actions_require_a_persisted_session() {
+        let mut goal = GoalState::default();
+        goal.policy.persisted = false;
+        let error = execute_goal_action(
+            &mut goal,
+            &json!({"action": "set", "title": "Ephemeral work"}),
+        )
+        .expect_err("an ephemeral session cannot persist a goal");
+        assert!(error.to_string().contains("persisted session"), "{error:#}");
+        assert!(goal.current().is_none());
+
+        goal.policy.persisted = true;
+        execute_goal_action(&mut goal, &json!({"action": "set", "title": "Saved work"}))
+            .expect("a persisted session accepts goal actions");
+        assert_eq!(goal.current().unwrap().title, "Saved work");
     }
 
     #[tokio::test]

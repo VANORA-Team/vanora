@@ -104,6 +104,8 @@ pub struct VanoraSettings {
     /// Whether `warnings.anthropicExtraUsage` warns when an Anthropic subscription
     /// credential may draw from paid extra usage.
     pub anthropic_extra_usage_warning: bool,
+    /// Upper bound for a goal's `token_budget`, from `maxGoalTokenBudget`.
+    pub max_goal_token_budget: Option<u64>,
 }
 
 impl Default for VanoraSettings {
@@ -128,6 +130,7 @@ impl Default for VanoraSettings {
             preferred_transport: PreferredTransport::Auto,
             enable_install_telemetry: true,
             anthropic_extra_usage_warning: true,
+            max_goal_token_budget: None,
         }
     }
 }
@@ -388,6 +391,15 @@ impl VanoraSettings {
             read_http_idle_timeout_ms,
         ) {
             self.http_idle_timeout_ms = timeout_ms;
+        }
+        if let Some(budget) = read_setting(
+            path,
+            "maxGoalTokenBudget",
+            fields.get("maxGoalTokenBudget"),
+            "a positive integer",
+            read_safe_positive_integer,
+        ) {
+            self.max_goal_token_budget = Some(budget);
         }
         if let Some(transport) = read_setting(
             path,
@@ -724,6 +736,10 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 fn read_safe_non_negative_integer(value: &Value) -> Option<u64> {
     value.as_u64().filter(|value| *value <= MAX_SAFE_INTEGER)
+}
+
+fn read_safe_positive_integer(value: &Value) -> Option<u64> {
+    read_safe_non_negative_integer(value).filter(|value| *value > 0)
 }
 
 fn read_http_idle_timeout_ms(value: &Value) -> Option<u64> {
@@ -2663,6 +2679,34 @@ mod tests {
         assert_eq!(options.max_retries, Some(5));
         assert_eq!(options.max_retry_delay_ms, Some(15000));
         assert_eq!(options.timeout_ms, Some(240000));
+        Ok(())
+    }
+
+    #[test]
+    fn max_goal_token_budget_requires_a_positive_integer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"maxGoalTokenBudget": 250000}"#,
+        )?;
+        assert_eq!(
+            VanoraSettings::load(&workspace, &user).max_goal_token_budget,
+            Some(250000)
+        );
+
+        for invalid in ["0", "-1", "\"many\""] {
+            write_settings(
+                user.join("settings.json"),
+                &format!(r#"{{"maxGoalTokenBudget": {invalid}}}"#),
+            )?;
+            assert_eq!(
+                VanoraSettings::load(&workspace, &user).max_goal_token_budget,
+                None,
+                "{invalid} must be ignored"
+            );
+        }
         Ok(())
     }
 

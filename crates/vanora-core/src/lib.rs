@@ -53,7 +53,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, str::FromStr};
 use tokio::sync::watch;
 
@@ -88,7 +88,7 @@ pub use classifier::{
     ClassifierUsageCost,
 };
 pub use export_html::{export_saved_session_html, write_session_html};
-pub use goal::{Goal, GoalState, GoalStatus};
+pub use goal::{Goal, GoalPolicy, GoalState, GoalStatus};
 pub use interaction::{
     InteractionClient, InteractionEvent, InteractionIdAllocator, InteractionKind,
     InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -1691,6 +1691,17 @@ pub struct GoalActionResult {
     pub goal: GoalState,
 }
 
+/// Whether a completed turn produced at least one successful tool result.
+///
+/// Activity comes from Pi's camelCase `isError` field on each tool result, not
+/// from the tool-call count: a turn whose calls were all rejected or failed
+/// made no observable progress.
+fn turn_had_tool_activity(tool_results: &[Value]) -> bool {
+    tool_results
+        .iter()
+        .any(|result| result.get("isError").and_then(Value::as_bool) == Some(false))
+}
+
 /// Result returned after a manual headless context compaction.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2276,6 +2287,8 @@ fn decode_persisted_session(
             _ => {}
         }
     }
+    let mut goal: GoalState = goal;
+    goal.mark_persisted();
     let retry_excluded_messages = message_entry_ids
         .iter()
         .enumerate()
@@ -4237,6 +4250,19 @@ impl AgentSession {
     /// goal exists: only a completed goal can be replaced. `edit` changes the
     /// objective of the current goal and keeps its identity and status.
     pub fn apply_goal_action(&mut self, input: &serde_json::Value) -> Result<GoalActionResult> {
+        if self.persistence.is_none() {
+            anyhow::bail!(
+                "goal actions require a persisted session; start without --no-session to set a goal"
+            );
+        }
+        self.goal.policy = GoalPolicy {
+            persisted: true,
+            token_budget_cap: self
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.max_goal_token_budget),
+        };
+        let token_budget_cap = self.goal.policy.token_budget_cap;
         let mut input = input.clone();
         let object = input
             .as_object_mut()
@@ -4263,11 +4289,23 @@ impl AgentSession {
                     .map(str::trim)
                     .filter(|title| !title.is_empty())
                     .map(str::to_owned);
+                if let Some(objective) = objective.as_deref() {
+                    crate::goal::validate_goal_title(objective)?;
+                }
                 let token_budget = match input.get("token_budget") {
                     None => None,
                     Some(serde_json::Value::Null) => Some(None),
                     Some(value) => match value.as_u64().filter(|budget| *budget > 0) {
-                        Some(budget) => Some(Some(budget)),
+                        Some(budget) => {
+                            if let Some(cap) = token_budget_cap
+                                && budget > cap
+                            {
+                                anyhow::bail!(
+                                    "goal token budget {budget} exceeds the configured maximum of {cap}"
+                                );
+                            }
+                            Some(Some(budget))
+                        }
                         None => anyhow::bail!("goal token budget must be a positive integer"),
                     },
                 };
@@ -4323,6 +4361,9 @@ impl AgentSession {
         {
             self.goal = previous;
             return Err(error.context("could not persist goal state"));
+        }
+        if self.goal != previous {
+            self.goal.mark_persisted();
         }
         Ok(GoalActionResult {
             message,
@@ -4661,6 +4702,15 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        // Model goal actions may create state the session cannot persist (an
+        // ephemeral --no-session run) or exceed a configured budget cap.
+        self.goal.policy = GoalPolicy {
+            persisted: self.persistence.is_some(),
+            token_budget_cap: self
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.max_goal_token_budget),
+        };
         self.refresh_request_session_id();
         let session_id = self
             .read_snapshot
@@ -4742,15 +4792,18 @@ impl AgentSession {
                     turn_finished.store(false, Ordering::Relaxed);
                 }
                 AgentEvent::TurnEnd {
-                    turn, tool_calls, ..
+                    turn, tool_results, ..
                 } => {
                     current_turn.store((*turn).saturating_add(1), Ordering::Relaxed);
                     turn_finished.store(true, Ordering::Relaxed);
                     pass_turns.fetch_add(1, Ordering::Relaxed);
-                    if *tool_calls == 0 {
-                        pass_trailing_empty.fetch_add(1, Ordering::Relaxed);
-                    } else {
+                    // A turn counts as activity only when a tool result
+                    // succeeded; denied, failed, or absent tool calls leave the
+                    // goal audit empty.
+                    if turn_had_tool_activity(tool_results) {
                         pass_trailing_empty.store(0, Ordering::Relaxed);
+                    } else {
+                        pass_trailing_empty.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 AgentEvent::MessageStart { message }
@@ -4922,7 +4975,6 @@ impl AgentSession {
             // The empty-turn guard counts only runtime-started turns.
             let mut automatic_pass = false;
             loop {
-                let pass_started = Instant::now();
                 pass_turns.store(0, Ordering::Relaxed);
                 pass_trailing_empty.store(0, Ordering::Relaxed);
                 if pending_switch.has_pending() {
@@ -5029,6 +5081,7 @@ impl AgentSession {
                     // explicitly instead of the runtime continuing silently.
                     if goal.active().is_some() && goal.pause().is_ok() {
                         persist_goal(goal)?;
+                        goal.mark_persisted();
                         tracked_sink(AgentEvent::GoalTodoStateChanged {
                             goal: goal.clone(),
                             todos: todos.clone(),
@@ -5067,15 +5120,28 @@ impl AgentSession {
                     && !sink_failed.load(Ordering::Relaxed)
                     && !permission.plan.is_active()
                 {
-                    let elapsed = pass_started.elapsed().as_secs();
-                    let turns = pass_turns.swap(0, Ordering::Relaxed) as u32;
-                    let trailing_empty = pass_trailing_empty.swap(0, Ordering::Relaxed) as u32;
-                    goal.record_usage(0, elapsed);
-                    let blocked = automatic_pass && goal.note_automatic_turns(turns, trailing_empty);
-                    if !automatic_pass && turns > 0 && trailing_empty < turns {
-                        goal.reset_empty_turns();
+                    let mut turns = pass_turns.swap(0, Ordering::Relaxed) as u32;
+                    let mut trailing_empty =
+                        pass_trailing_empty.swap(0, Ordering::Relaxed) as u32;
+                    // A pass that failed before producing a model turn still
+                    // counts toward the empty/failed-turn audit, otherwise a
+                    // provider that fails every request continues forever.
+                    if turns == 0 {
+                        turns = 1;
+                        trailing_empty = 1;
                     }
-                    persist_goal(goal)?;
+                    // Usage is already current from per-response tokens and
+                    // per-tool seconds; this pass only advances the audits.
+                    let blocked = turns > 0
+                        && goal.note_goal_pass(
+                            if automatic_pass { turns } else { 0 },
+                            turns,
+                            trailing_empty,
+                        );
+                    if goal.persistence_due() {
+                        persist_goal(goal)?;
+                        goal.mark_persisted();
+                    }
                     tracked_sink(AgentEvent::GoalTodoStateChanged {
                         goal: goal.clone(),
                         todos: todos.clone(),
@@ -5119,11 +5185,13 @@ impl AgentSession {
 
             Err(error) => {
                 let message = format!("{error:#}");
-                if self.goal.active().is_some()
-                    && crate::agent::is_permanent_provider_limit_error(&message)
-                    && self
-                        .goal
-                        .limit_for_usage(Some("provider usage limit reached".to_owned()))
+                // A cancelled pass pauses the goal even when the failure text
+                // also resembles a provider usage limit.
+                let usage_limited = !cancellation.is_cancelled()
+                    && crate::agent::is_permanent_provider_limit_error(&message);
+                if self
+                    .goal
+                    .note_failed_pass(cancellation.is_cancelled(), usage_limited)
                 {
                     let persisted = serde_json::to_value(&self.goal).is_ok_and(|data| {
                         append_session_entry(
@@ -5134,6 +5202,9 @@ impl AgentSession {
                         )
                         .is_ok()
                     });
+                    if persisted {
+                        self.goal.mark_persisted();
+                    }
                     if persisted && !sink_failed.load(Ordering::Relaxed) {
                         let _ = tracked_sink(AgentEvent::GoalTodoStateChanged {
                             goal: self.goal.clone(),
@@ -5769,6 +5840,53 @@ module.exports = function (vanora) {
     }
 
     #[test]
+    fn ephemeral_sessions_reject_goal_actions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let error = session
+            .apply_goal_action(&json!({"action": "set", "objective": "Ephemeral work"}))
+            .expect_err("an ephemeral session cannot persist a goal");
+        assert!(error.to_string().contains("persisted session"), "{error:#}");
+        assert!(session.goal_state().current().is_none());
+    }
+
+    #[test]
+    fn configured_goal_budget_cap_limits_frontend_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session = AgentSession::create(run_config(directory.path()), store).unwrap();
+        session.set_settings(Arc::new(VanoraSettings {
+            max_goal_token_budget: Some(5000),
+            ..VanoraSettings::default()
+        }));
+        let error = session
+            .apply_goal_action(&json!({
+                "action": "set",
+                "objective": "Too expensive",
+                "token_budget": 5001
+            }))
+            .expect_err("budget above the configured cap must be rejected");
+        assert!(
+            error.to_string().contains("configured maximum of 5000"),
+            "{error:#}"
+        );
+        session
+            .apply_goal_action(&json!({
+                "action": "set",
+                "objective": "At the cap",
+                "token_budget": 5000
+            }))
+            .expect("budget at the configured cap is accepted");
+        let error = session
+            .apply_goal_action(&json!({"action": "edit", "token_budget": 5001}))
+            .expect_err("edit above the configured cap must be rejected");
+        assert!(
+            error.to_string().contains("configured maximum of 5000"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn image_auto_resize_defaults_on_and_can_be_toggled() {
         let directory = tempfile::tempdir().unwrap();
         let session = AgentSession::new(run_config(directory.path())).unwrap();
@@ -5921,7 +6039,8 @@ module.exports = function (vanora) {
     #[test]
     fn frontend_goal_actions_persist_and_accept_codex_objective_keys() {
         let directory = tempfile::tempdir().unwrap();
-        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session = AgentSession::create(run_config(directory.path()), store).unwrap();
         assert!(session.goal_state().current().is_none());
 
         let result = session
@@ -8290,7 +8409,7 @@ mod branch_navigation_tests {
     }
 
     #[tokio::test]
-    async fn goal_continuation_uses_developer_turns_and_blocks_after_three_empty_ones() {
+    async fn goal_continuation_uses_developer_turns_and_counts_the_user_pass() {
         let directory = tempfile::tempdir().unwrap();
         let transport = Arc::new(SummaryTransport::new("idle"));
         let mut session = goal_session(directory.path(), &transport);
@@ -8302,16 +8421,18 @@ mod branch_navigation_tests {
 
         let goal = session.goal_state().current().expect("goal").clone();
         assert_eq!(goal.status, GoalStatus::Blocked);
-        assert_eq!(goal.tokens_used, 480);
+        assert_eq!(goal.tokens_used, 360);
+        assert_eq!(goal.automatic_turns, 2);
         assert!(
             events
                 .iter()
                 .any(|event| matches!(event, AgentEvent::GoalTodoStateChanged { .. }))
         );
 
-        // The user turn plus three automatic continuation turns.
+        // The empty user pass counts toward the three-turn audit, so two
+        // automatic continuation turns finish it.
         let bodies = request_bodies(&transport);
-        assert_eq!(bodies.len(), 4, "{bodies:?}");
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
         for body in bodies.iter().skip(1) {
             let request: Value = serde_json::from_str(body).expect("request json");
             let input = request["input"].as_array().expect("input items");
@@ -8335,7 +8456,7 @@ mod branch_navigation_tests {
             );
         }
 
-        // Continuations stay out of the transcript: one user turn, three
+        // Continuations stay out of the transcript: one user turn, two
         // developer turns.
         let user_turns = session
             .messages
@@ -8353,7 +8474,55 @@ mod branch_navigation_tests {
             .filter(|message| matches!(message, model::Message::Developer { .. }))
             .count();
         assert_eq!(user_turns, 1);
-        assert_eq!(developer_turns, 3);
+        assert_eq!(developer_turns, 2);
+    }
+
+    #[test]
+    fn goal_activity_requires_a_successful_tool_result() {
+        assert!(!turn_had_tool_activity(&[]));
+        assert!(!turn_had_tool_activity(&[json!({"isError": true})]));
+        assert!(!turn_had_tool_activity(&[
+            json!({"isError": true}),
+            json!({"content": "no result flag"})
+        ]));
+        assert!(turn_had_tool_activity(&[
+            json!({"isError": true}),
+            json!({"isError": false})
+        ]));
+    }
+
+    #[tokio::test]
+    async fn goal_persistence_only_writes_contract_changes_and_usage_steps() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Throttled writes"}))
+            .unwrap();
+        let set_entries = session
+            .read_snapshot
+            .lock()
+            .unwrap()
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == "goal_state")
+            .count();
+
+        prompt_session(&mut session).await;
+
+        let entries = session
+            .read_snapshot
+            .lock()
+            .unwrap()
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == "goal_state")
+            .count();
+        // The set wrote one entry. Intermediate passes stay below 1000 tokens
+        // and 30 seconds; only the final blocked status adds a checkpoint.
+        assert_eq!(entries, set_entries + 1, "goal_state entries");
     }
 
     #[tokio::test]

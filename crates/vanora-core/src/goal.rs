@@ -17,6 +17,39 @@ use serde_json::{Map, Value};
 /// [`GoalStatus::Blocked`].
 pub const EMPTY_AUTOMATIC_TURN_LIMIT: u8 = 3;
 
+/// Maximum objective length accepted by `set` and `edit`.
+pub const MAX_GOAL_TITLE_CHARS: usize = 4000;
+
+/// Token growth since the last persisted snapshot that forces a
+/// `goal_state` session entry.
+pub const GOAL_PERSIST_TOKEN_STEP: u64 = 1000;
+
+/// Elapsed seconds since the last persisted snapshot that forces a
+/// `goal_state` session entry.
+pub const GOAL_PERSIST_SECONDS_STEP: u64 = 30;
+
+/// Runtime policy for goal mutations, supplied by the owning session.
+///
+/// The policy is not serialized: it describes the environment that applies a
+/// mutation, not the durable goal contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoalPolicy {
+    /// Whether the session persists goal state. Ephemeral sessions reject
+    /// model goal actions because the result could not survive a restart.
+    pub persisted: bool,
+    /// Optional upper bound for `token_budget`, from `maxGoalTokenBudget`.
+    pub token_budget_cap: Option<u64>,
+}
+
+impl Default for GoalPolicy {
+    fn default() -> Self {
+        Self {
+            persisted: true,
+            token_budget_cap: None,
+        }
+    }
+}
+
 /// One outcome contract attached to a Vanora session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
@@ -125,6 +158,13 @@ pub struct GoalState {
     /// starts a fresh empty-turn audit.
     #[serde(skip)]
     pub empty_turns: u8,
+    /// Runtime policy for model-initiated mutations.
+    #[serde(skip)]
+    pub policy: GoalPolicy,
+    /// Goal snapshot at the last successful `goal_state` append, used to
+    /// throttle persistence without losing in-memory usage.
+    #[serde(skip)]
+    persisted: Option<Goal>,
 }
 
 impl GoalState {
@@ -187,25 +227,47 @@ impl GoalState {
         true
     }
 
-    /// Count one automatic continuation turn and block the goal after
-    /// [`EMPTY_AUTOMATIC_TURN_LIMIT`] turns in a row without tool activity.
+    /// Count one goal pass for the automatic-turn cap and the empty-turn audit.
+    ///
+    /// `automatic_turns` is the number of turns the runtime started by itself in
+    /// this pass, so a user-triggered pass contributes none. `trailing_empty`
+    /// counts the consecutive turns at the end of the pass without a successful
+    /// tool result; it accumulates across every goal pass because the blocked
+    /// audit covers user and automatic turns alike.
     ///
     /// Returns `true` when this call blocked the goal.
-    pub fn note_automatic_turns(&mut self, turns: u32, trailing_empty_turns: u32) -> bool {
-        let trailing_empty_turns =
-            trailing_empty_turns.min(u32::from(EMPTY_AUTOMATIC_TURN_LIMIT)) as u8;
+    pub fn note_goal_pass(
+        &mut self,
+        automatic_turns: u32,
+        turns: u32,
+        trailing_empty: u32,
+    ) -> bool {
+        if turns == 0 {
+            return false;
+        }
+        let turns = turns.min(u32::from(u8::MAX)) as u8;
+        let trailing_empty = trailing_empty
+            .min(u32::from(turns))
+            .min(u32::from(EMPTY_AUTOMATIC_TURN_LIMIT)) as u8;
+        // A pass whose every turn was empty continues the previous empty run;
+        // a pass with activity resets the audit to its own trailing empty turns.
+        let empty_turns = if trailing_empty == turns {
+            self.empty_turns.saturating_add(trailing_empty)
+        } else {
+            trailing_empty
+        };
         let (cap_reached, empty_reached) = {
             let Some(goal) = self.goal.as_mut().filter(|goal| goal.status.continues()) else {
                 return false;
             };
-            goal.automatic_turns = goal.automatic_turns.saturating_add(turns);
+            goal.automatic_turns = goal.automatic_turns.saturating_add(automatic_turns);
             (
                 goal.automatic_turn_limit
                     .is_some_and(|limit| goal.automatic_turns >= limit),
-                trailing_empty_turns >= EMPTY_AUTOMATIC_TURN_LIMIT,
+                empty_turns >= EMPTY_AUTOMATIC_TURN_LIMIT,
             )
         };
-        self.empty_turns = trailing_empty_turns;
+        self.empty_turns = empty_turns;
         if cap_reached {
             let limit = self
                 .current()
@@ -215,15 +277,41 @@ impl GoalState {
         }
         if empty_reached {
             return self.mark_blocked(Some(
-                "automatic continuation produced no tool activity three turns in a row".to_owned(),
+                "goal turns produced no tool activity three turns in a row".to_owned(),
             ));
         }
         false
     }
 
-    /// Forget how many automatic turns in a row ended without tool activity.
-    pub fn reset_empty_turns(&mut self) {
-        self.empty_turns = 0;
+    /// Record that the current state was appended to the session.
+    pub fn mark_persisted(&mut self) {
+        self.persisted = self.goal.clone();
+    }
+
+    /// Whether the current state has changed enough to append a `goal_state`
+    /// session entry.
+    ///
+    /// Contract changes (status, title, token budget, automatic turn limit, or
+    /// progress) persist immediately. Usage-only changes are throttled to keep
+    /// long automatic runs from appending a checkpoint on every pass; the
+    /// in-memory counters stay current regardless.
+    pub fn persistence_due(&self) -> bool {
+        let Some(current) = self.goal.as_ref() else {
+            return self.persisted.is_some();
+        };
+        let Some(last) = self.persisted.as_ref() else {
+            return true;
+        };
+        last.status != current.status
+            || last.title != current.title
+            || last.token_budget != current.token_budget
+            || last.automatic_turn_limit != current.automatic_turn_limit
+            || last.progress != current.progress
+            || current.tokens_used.saturating_sub(last.tokens_used) >= GOAL_PERSIST_TOKEN_STEP
+            || current
+                .time_used_seconds
+                .saturating_sub(last.time_used_seconds)
+                >= GOAL_PERSIST_SECONDS_STEP
     }
 
     /// Move an active goal to [`GoalStatus::Blocked`].
@@ -272,11 +360,17 @@ impl GoalState {
                     );
                 }
                 let title = nonempty_string(object, "title")?;
+                validate_goal_title(title)?;
                 let description = optional_string(object, "description")?;
                 let success_criteria = optional_string(object, "success_criteria")?;
                 let verification = optional_string(object, "verification")?;
                 let constraints = optional_string(object, "constraints")?;
                 let token_budget = optional_positive_integer(object, "token_budget")?;
+                if let (Some(cap), Some(budget)) = (self.policy.token_budget_cap, token_budget)
+                    && budget > cap
+                {
+                    bail!("goal token budget {budget} exceeds the configured maximum of {cap}");
+                }
                 let automatic_turn_limit = optional_positive_u32(object, "automatic_turn_limit")?;
                 let id = self.allocate_id()?;
                 self.goal = Some(Goal {
@@ -322,9 +416,10 @@ impl GoalState {
                 goal.summary = summary;
                 goal.completion_evidence = Some(evidence.clone());
                 goal.status = GoalStatus::Completed;
+                let usage = usage_line(goal);
                 let summary = goal.summary.as_deref().unwrap_or(&goal.title);
                 Ok(format!(
-                    "Goal #{} completed: {summary}\nEvidence: {evidence}",
+                    "Goal #{} completed: {summary}\nEvidence: {evidence}\nFinal usage: {usage}",
                     goal.id
                 ))
             }
@@ -386,6 +481,23 @@ impl GoalState {
             }
             _ => self.execute(input),
         }
+    }
+
+    /// Apply the terminal status for a pass that failed or was cancelled.
+    ///
+    /// User cancellation wins over the provider classifier: an interrupted
+    /// active goal is paused so the user explicitly resumes it, even when the
+    /// failure text also looks like a usage limit. Only quota or billing
+    /// wording reaches the usage branch; a bare 429 is retryable and never
+    /// marks the goal usage-limited.
+    pub fn note_failed_pass(&mut self, cancelled: bool, usage_limited: bool) -> bool {
+        if cancelled {
+            return self.pause().is_ok();
+        }
+        if usage_limited {
+            return self.limit_for_usage(Some("provider usage limit reached".to_owned()));
+        }
+        false
     }
 
     /// Pause an active goal under user control.
@@ -537,6 +649,15 @@ pub fn continuation_prompt(goal: &Goal) -> String {
     )
 }
 
+/// Reject objectives longer than [`MAX_GOAL_TITLE_CHARS`].
+pub fn validate_goal_title(title: &str) -> Result<()> {
+    let length = title.chars().count();
+    if length > MAX_GOAL_TITLE_CHARS {
+        bail!("goal objective is {length} characters; the maximum is {MAX_GOAL_TITLE_CHARS}");
+    }
+    Ok(())
+}
+
 /// Render the message the runtime sends when the goal spends its token budget.
 pub fn budget_wrap_up_prompt(goal: &Goal) -> String {
     format!(
@@ -668,6 +789,12 @@ fn format_goal(goal: &Goal) -> String {
     }
     output.push_str("\nUsage: ");
     output.push_str(&usage_line(goal));
+    if let Some(budget) = goal.token_budget {
+        output.push_str(&format!(
+            "\nRemaining tokens: {}",
+            budget.saturating_sub(goal.tokens_used)
+        ));
+    }
     if let Some(limit) = goal.automatic_turn_limit {
         output.push_str(&format!(
             "\nAutomatic turns: {}/{}",
@@ -765,29 +892,58 @@ mod tests {
     }
 
     #[test]
-    fn three_empty_automatic_turns_block_the_goal() {
+    fn three_empty_turns_in_a_row_block_the_goal() {
         let mut state = GoalState::default();
         set_goal(&mut state);
-        assert!(!state.note_automatic_turns(1, 1));
-        assert!(!state.note_automatic_turns(1, 2));
-        assert!(!state.note_automatic_turns(2, 0));
-        assert!(!state.note_automatic_turns(1, 1));
-        assert!(!state.note_automatic_turns(1, 2));
-        assert!(state.note_automatic_turns(1, 3));
+        assert!(!state.note_goal_pass(1, 1, 1));
+        assert!(!state.note_goal_pass(1, 1, 1));
+        assert!(state.note_goal_pass(1, 1, 1));
         assert_eq!(state.current().unwrap().status, GoalStatus::Blocked);
         assert!(state.active().is_none());
+    }
+
+    #[test]
+    fn user_pass_counts_toward_the_empty_turn_audit() {
+        let mut state = GoalState::default();
+        set_goal(&mut state);
+
+        // The user-triggered pass starts the audit but is not an automatic turn.
+        assert!(!state.note_goal_pass(0, 1, 1));
+        assert_eq!(state.current().unwrap().automatic_turns, 0);
+        assert_eq!(state.empty_turns, 1);
+
+        // Two automatic passes finish the three-turn audit.
+        assert!(!state.note_goal_pass(1, 1, 1));
+        assert_eq!(state.current().unwrap().automatic_turns, 1);
+        assert!(state.note_goal_pass(1, 1, 1));
+        let goal = state.current().unwrap();
+        assert_eq!(goal.status, GoalStatus::Blocked);
+        assert_eq!(goal.automatic_turns, 2);
+    }
+
+    #[test]
+    fn tool_activity_resets_the_empty_turn_audit() {
+        let mut state = GoalState::default();
+        set_goal(&mut state);
+        state.note_goal_pass(0, 1, 1);
+        // A three-turn pass whose last turn succeeded clears the earlier run.
+        assert!(!state.note_goal_pass(1, 3, 0));
+        assert_eq!(state.empty_turns, 0);
+        assert!(!state.note_goal_pass(1, 1, 1));
+        assert_eq!(state.empty_turns, 1);
     }
 
     #[test]
     fn resumed_goal_restarts_the_empty_turn_audit() {
         let mut state = GoalState::default();
         set_goal(&mut state);
-        state.note_automatic_turns(1, 1);
-        state.note_automatic_turns(1, 2);
+        state.note_goal_pass(1, 1, 1);
+        state.note_goal_pass(1, 1, 1);
         state.resume().expect_err("active goal is not resumable");
         state.mark_blocked(Some("needs credentials".to_owned()));
         state.resume().expect("resume blocked goal");
         assert_eq!(state.empty_turns, 0);
+        assert_eq!(state.current().unwrap().automatic_turns, 0);
         assert_eq!(state.current().unwrap().status, GoalStatus::Active);
         assert!(state.current().unwrap().blocker.is_none());
     }
@@ -823,6 +979,23 @@ mod tests {
     }
 
     #[test]
+    fn user_cancellation_pauses_before_a_usage_limit_is_applied() {
+        let mut cancelled = GoalState::default();
+        set_goal(&mut cancelled);
+        assert!(cancelled.note_failed_pass(true, true));
+        assert_eq!(
+            cancelled.current().unwrap().status,
+            GoalStatus::Paused,
+            "cancellation pauses the goal"
+        );
+
+        let mut limited = GoalState::default();
+        set_goal(&mut limited);
+        assert!(limited.note_failed_pass(false, true));
+        assert_eq!(limited.current().unwrap().status, GoalStatus::UsageLimited);
+    }
+
+    #[test]
     fn automatic_turn_cap_blocks_the_goal() {
         let mut state = GoalState::default();
         state
@@ -832,9 +1005,9 @@ mod tests {
                 "automatic_turn_limit": 2
             }))
             .expect("set capped goal");
-        assert!(!state.note_automatic_turns(1, 0));
+        assert!(!state.note_goal_pass(1, 1, 0));
         assert_eq!(state.current().unwrap().automatic_turns, 1);
-        assert!(state.note_automatic_turns(1, 0));
+        assert!(state.note_goal_pass(1, 1, 0));
         let goal = state.current().unwrap();
         assert_eq!(goal.status, GoalStatus::Blocked);
         assert_eq!(goal.automatic_turns, 2);
@@ -854,7 +1027,7 @@ mod tests {
             .expect("set goal");
         state.record_usage(120, 1);
         assert!(state.limit_for_budget());
-        state.note_automatic_turns(1, 0);
+        state.note_goal_pass(1, 1, 0);
         state.goal.as_mut().unwrap().token_budget = Some(500);
 
         let message = state.resume().expect("resume with a raised budget");
@@ -911,5 +1084,100 @@ mod tests {
         // Usage lives in the continuation prompt so the request prefix stays stable.
         assert!(!context.contains("tokens"));
         assert!(context.contains("continues this goal automatically"));
+    }
+
+    #[test]
+    fn goal_titles_are_limited_to_4000_characters() {
+        let mut accepted = GoalState::default();
+        let longest = "x".repeat(MAX_GOAL_TITLE_CHARS);
+        accepted
+            .execute(&json!({"action": "set", "title": longest}))
+            .expect("longest accepted objective");
+
+        let mut state = GoalState::default();
+        let too_long = "x".repeat(MAX_GOAL_TITLE_CHARS + 1);
+        let error = state
+            .execute(&json!({"action": "set", "title": too_long}))
+            .expect_err("oversized objective must be rejected");
+        assert!(error.to_string().contains("4000"), "{error:#}");
+    }
+
+    #[test]
+    fn configured_token_budget_cap_limits_model_sets() {
+        let mut state = GoalState::default();
+        state.policy.token_budget_cap = Some(5000);
+        let error = state
+            .execute(&json!({
+                "action": "set",
+                "title": "Too expensive",
+                "token_budget": 5001
+            }))
+            .expect_err("budget above the configured cap must be rejected");
+        assert!(
+            error.to_string().contains("configured maximum of 5000"),
+            "{error:#}"
+        );
+        state
+            .execute(&json!({
+                "action": "set",
+                "title": "At the cap",
+                "token_budget": 5000
+            }))
+            .expect("budget at the configured cap is accepted");
+    }
+
+    #[test]
+    fn goal_get_reports_remaining_tokens() {
+        let mut state = GoalState::default();
+        state
+            .execute(&json!({"action": "set", "title": "Bounded", "token_budget": 900}))
+            .expect("set goal");
+        state.record_usage(400, 12);
+        let output = state.execute(&json!({"action": "get"})).expect("get goal");
+        assert!(output.contains("Remaining tokens: 500"), "{output}");
+    }
+
+    #[test]
+    fn complete_reports_the_final_usage() {
+        let mut state = GoalState::default();
+        set_goal(&mut state);
+        state.record_usage(400, 12);
+        let output = state
+            .execute(&json!({"action": "complete", "evidence": "tests pass"}))
+            .expect("complete goal");
+        assert!(
+            output.ends_with("Final usage: 12s elapsed, 400 tokens"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn goal_persistence_is_throttled_to_contract_changes_and_usage_steps() {
+        let mut state = GoalState::default();
+        state.mark_persisted();
+        assert!(!state.persistence_due());
+
+        set_goal(&mut state);
+        assert!(state.persistence_due(), "a new goal must persist");
+        state.mark_persisted();
+        assert!(!state.persistence_due());
+
+        // Usage below both thresholds stays in memory only.
+        state.record_usage(999, 29);
+        assert!(!state.persistence_due());
+        state.record_usage(1, 0);
+        assert!(state.persistence_due(), "1000 tokens must persist");
+        state.mark_persisted();
+        state.record_usage(0, 30);
+        assert!(state.persistence_due(), "30 seconds must persist");
+        state.mark_persisted();
+
+        // Contract fields persist immediately.
+        state
+            .execute(&json!({"action": "update", "progress": "halfway"}))
+            .expect("update progress");
+        assert!(state.persistence_due(), "progress changes must persist");
+        state.mark_persisted();
+        assert!(!state.persistence_due());
     }
 }
