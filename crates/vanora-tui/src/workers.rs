@@ -225,15 +225,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         SessionSettingRequest::Workflows => {
                             let _ = event_tx.send((tab_id, UiEvent::WorkflowCells(Vec::new())));
                         }
-                        SessionSettingRequest::TeamMessage { .. } => {
-                            let _ = event_tx.send((
-                                tab_id,
-                                UiEvent::SubagentMessageResult(
-                                    "Connection was lost before the team message was sent."
-                                        .to_owned(),
-                                ),
-                            ));
-                        }
                         SessionSettingRequest::Team => {
                             let _ = event_tx.send((
                                 tab_id,
@@ -247,15 +238,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                             let _ = event_tx.send((
                                 tab_id,
                                 UiEvent::SubagentMessageResult(
-                                    "Team messaging is unavailable in remote sessions.".to_owned(),
-                                ),
-                            ));
-                        }
-                        SessionSettingRequest::TeamMessage { .. } => {
-                            let _ = event_tx.send((
-                                tab_id,
-                                UiEvent::SubagentMessageResult(
-                                    "Team messaging is unavailable in remote sessions.".to_owned(),
+                                    "Connection was lost before the team message was sent."
+                                        .to_owned(),
                                 ),
                             ));
                         }
