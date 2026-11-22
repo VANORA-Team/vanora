@@ -3093,7 +3093,9 @@ fn subagent_start(
     );
     for (spec, task) in start.tasks.iter_mut().zip(tasks.iter()) {
         if let Some(definition) = definitions.get(&task.agent) {
-            spec.model = Some(config.resolve_subagent_model(definition).model);
+            let resolved = config.resolve_subagent_model(definition);
+            spec.model = Some(resolved.model);
+            spec.model_source = Some(resolved.source.label().to_owned());
         }
     }
     start
