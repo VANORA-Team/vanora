@@ -3211,6 +3211,52 @@ mod tool_alignment_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn process_start_returns_before_the_command_finishes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let started_at = std::time::Instant::now();
+        let start = run_process(
+            &json!({"action": "start", "command": "sleep 5"}),
+            &root,
+            &executor,
+            &cancellation,
+            "call-process-start-elapsed",
+            &mut emit,
+        )
+        .await?;
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "process start waited for the command: {elapsed:?}"
+        );
+        assert!(
+            start.content.contains("is running"),
+            "start reported {:?}",
+            start.content
+        );
+        let session_id = process_session_id(&start.content);
+        let terminated = run_process(
+            &json!({"action": "terminate", "sessionId": session_id}),
+            &root,
+            &executor,
+            &cancellation,
+            "call-process-start-terminate",
+            &mut emit,
+        )
+        .await?;
+        assert!(
+            !terminated.content.contains("is running"),
+            "terminate left the session running: {:?}",
+            terminated.content
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn process_reads_keep_a_split_utf8_sequence() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
