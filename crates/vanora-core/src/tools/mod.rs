@@ -510,8 +510,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_message".to_owned(),
-            description: "Queue steering or follow-up input for a running subagent task.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["taskId","message"],"additionalProperties":false}),
+            description: "Queue steering or follow-up input for a running subagent task, or for another independent session by session id.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"session":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["message"],"oneOf":[{"required":["taskId"]},{"required":["session"]}],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
@@ -1198,6 +1198,30 @@ where
             };
         }
         "send_message" => {
+            if let Some(target) = call.input.get("session").and_then(Value::as_str) {
+                let Some(root) = subagent_config
+                    .agent_user_dir
+                    .parent()
+                    .map(|parent| parent.join("team"))
+                else {
+                    return error_result("team messaging has no data directory".to_owned());
+                };
+                let Some(message) = call.input.get("message").and_then(Value::as_str) else {
+                    return error_result("send_message requires a message".to_owned());
+                };
+                let mode = call
+                    .input
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("follow_up");
+                return match crate::team::send(&root, session_id, target, message, mode) {
+                    Ok(()) => finalize_tool_result(ToolResult::text(
+                        format!("Queued a message for team session {target}."),
+                        false,
+                    )),
+                    Err(error) => error_result(format!("team message failed: {error:#}")),
+                };
+            }
             return match Box::pin(run_task_tool(
                 "message",
                 &call.input,
@@ -1235,7 +1259,21 @@ where
             ))
             .await
             {
-                Ok((content, is_error)) => {
+                Ok((mut content, is_error)) => {
+                    if let Some(root) = subagent_config
+                        .agent_user_dir
+                        .parent()
+                        .map(|parent| parent.join("team"))
+                        && let Ok(sessions) = crate::team::list(&root)
+                    {
+                        content.push_str("\n\nTeam sessions:");
+                        if sessions.is_empty() {
+                            content.push_str("\n- (none)");
+                        }
+                        for session in sessions {
+                            content.push_str(&format!("\n- {}", session.id));
+                        }
+                    }
                     finalize_tool_result(ToolResult::text(content, is_error))
                 }
                 Err(error) => error_result(format!("tool error: {error:#}")),

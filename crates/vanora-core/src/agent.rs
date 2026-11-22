@@ -1062,6 +1062,17 @@ async fn run_prompt_inner(
         persist_retry_exclusion,
         mut sink,
     } = callbacks;
+    let team_root = (!session_id.is_empty())
+        .then(|| {
+            subagent_config
+                .agent_user_dir
+                .parent()
+                .map(|parent| parent.join("team"))
+        })
+        .flatten();
+    if let Some(root) = &team_root {
+        let _ = crate::team::register(root, session_id);
+    }
     let mut tool_specs = current_model_tool_specs(
         messages,
         mcp,
@@ -1090,6 +1101,28 @@ async fn run_prompt_inner(
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = start_turn;
     loop {
+        if let Some(queue) = queue
+            && let Some(root) = &team_root
+        {
+            for message in crate::team::drain(root, session_id).unwrap_or_default() {
+                if message.mode == "steer" {
+                    queue.steer(message.text);
+                } else {
+                    queue.follow_up(message.text);
+                }
+            }
+        }
+        if let Some(queue) = queue
+            && let Some(root) = &team_root
+        {
+            for message in crate::team::drain(root, session_id).unwrap_or_default() {
+                if message.mode == "steer" {
+                    queue.steer(message.text);
+                } else {
+                    queue.follow_up(message.text);
+                }
+            }
+        }
         if let Some(pending) = pending_switch
             && pending.has_pending()
             && queued_for_turn.is_empty()
