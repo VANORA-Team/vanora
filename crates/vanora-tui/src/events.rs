@@ -51,6 +51,9 @@ pub(crate) enum UiEvent {
         result: ModelCatalogRefreshResult,
     },
     Agent(AgentEvent),
+    WorkflowCells(Vec<WorkflowCellSnapshot>),
+    SubagentMessageResult(String),
+    SubagentRuns(Vec<BackgroundSubagentSnapshot>),
     AgentState {
         goal: GoalState,
         todos: TodoState,
@@ -592,6 +595,13 @@ pub(crate) enum SessionSettingRequest {
     Plan(serde_json::Value),
     /// Apply a user-requested permission preset through the owning session.
     PermissionPreset(PermissionPreset),
+    /// Return the current workflow cells to the requesting tab.
+    Workflows,
+    /// Deliver steering input to a running subagent task.
+    SubagentMessage {
+        task_id: String,
+        message: String,
+    },
 }
 
 pub(crate) struct PendingRemotePrompt {

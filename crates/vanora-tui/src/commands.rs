@@ -283,6 +283,70 @@ pub(crate) fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
+pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/tasks") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let argument = argument.trim();
+    if argument.eq_ignore_ascii_case("close") {
+        app.show_tasks = false;
+        app.sidebar_dismissed = true;
+        app.tasks_scroll_from_bottom = 0;
+        app.status = "Closed subagent runs".to_owned();
+    } else if argument.is_empty() {
+        app.show_tasks = true;
+        app.show_workflows = false;
+        app.sidebar_dismissed = false;
+        app.unread_subagent_runs.clear();
+        app.tasks_scroll_from_bottom = 0;
+        app.show_todos = false;
+        app.show_goal = false;
+        app.status = "Subagent runs · ↑/↓ scroll · Esc close".to_owned();
+    } else {
+        app.status = "Usage: /tasks or /tasks close".to_owned();
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+pub(crate) fn handle_tui_workflows_command(
+    app: &mut App,
+    setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
+    prompt: &str,
+) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/workflows") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let argument = argument.trim();
+    if argument.eq_ignore_ascii_case("close") {
+        app.show_workflows = false;
+        app.workflows_scroll_from_bottom = 0;
+        app.status = "Closed workflow cells".to_owned();
+    } else if argument.is_empty() {
+        app.show_workflows = true;
+        app.show_tasks = false;
+        app.show_todos = false;
+        app.show_goal = false;
+        app.workflows_scroll_from_bottom = 0;
+        app.status = "Workflow cells · ↑/↓ scroll · Esc close".to_owned();
+        if let Some(tx) = setting_tx {
+            let _ = tx.send(SessionSettingRequest::Workflows);
+        }
+    } else {
+        app.status = "Usage: /workflows or /workflows close".to_owned();
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
 pub(crate) const GOAL_USAGE: &str =
     "Usage: /goal [--tokens <n>] [--turns <n>] [<objective>|clear|edit|pause|resume]";
 

@@ -87,6 +87,45 @@ impl App {
                 self.queue_modes_initialized = true;
             }
             UiEvent::Agent(event) => self.handle_agent_event(event),
+            UiEvent::WorkflowCells(cells) => self.workflow_cells = cells,
+            UiEvent::SubagentMessageResult(message) => self.status = message,
+            UiEvent::SubagentRuns(runs) => {
+                let was_running = self
+                    .subagent_runs
+                    .iter()
+                    .filter(|run| {
+                        !matches!(
+                            run.status,
+                            BackgroundSubagentStatus::Completed
+                                | BackgroundSubagentStatus::Failed
+                                | BackgroundSubagentStatus::Cancelled
+                                | BackgroundSubagentStatus::Interrupted
+                        )
+                    })
+                    .map(|run| run.task_id.clone())
+                    .collect::<HashSet<_>>();
+                for run in &runs {
+                    if matches!(
+                        run.status,
+                        BackgroundSubagentStatus::Completed
+                            | BackgroundSubagentStatus::Failed
+                            | BackgroundSubagentStatus::Cancelled
+                            | BackgroundSubagentStatus::Interrupted
+                    ) && was_running.contains(&run.task_id)
+                    {
+                        self.unread_subagent_runs.insert(run.task_id.clone());
+                        self.status = format!(
+                            "Subagent run {} {}",
+                            run.steps
+                                .first()
+                                .map(|step| step.agent.as_str())
+                                .unwrap_or(run.task_id.as_str()),
+                            run_status_label(run.status)
+                        );
+                    }
+                }
+                self.subagent_runs = runs;
+            }
             UiEvent::AgentState {
                 goal,
                 todos,

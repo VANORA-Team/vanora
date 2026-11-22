@@ -1228,6 +1228,16 @@ pub async fn run() -> Result<()> {
                             // dispatches it. Up/Down then steps through the sent messages.
                             tabs[active_tab].app.add_prompt_history(&prompt);
                             let setting_tx = tabs[active_tab].setting_tx.clone();
+                            if let Some(task_id) = tabs[active_tab].app.subagent_steer.take() {
+                                let _ = setting_tx.send(SessionSettingRequest::SubagentMessage {
+                                    task_id,
+                                    message: prompt,
+                                });
+                                tabs[active_tab].app.status = "Steering subagent…".to_owned();
+                                tabs[active_tab].app.clear_prompt_text();
+                                tabs[active_tab].app.cursor = 0;
+                                continue;
+                            }
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             let session_reader = tabs[active_tab].session_reader.clone();
                             let session_id = tabs[active_tab].session_id;
@@ -1239,6 +1249,12 @@ pub async fn run() -> Result<()> {
                                 SessionMode::Local(_) => None,
                             };
                             if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_tasks_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_workflows_command(
+                                    &mut tabs[active_tab].app,
+                                    Some(&setting_tx),
+                                    &prompt,
+                                )
                                 || handle_tui_plan_command(
                                     &mut tabs[active_tab].app,
                                     Some(&setting_tx),

@@ -240,6 +240,24 @@ pub(crate) fn draw_transcript_lines(
     let selectable = window.selectable;
     let (scroll_from_bottom, scroll) = if app.durable_panel.is_some() {
         (app.scroll_from_bottom, TranscriptScroll::Transcript)
+    } else if app.show_tasks {
+        (
+            app.tasks_scroll_from_bottom
+                .min(total.saturating_sub(output_rows)),
+            TranscriptScroll::Tasks,
+        )
+    } else if app.sidebar_preview.is_some() {
+        (
+            app.sidebar_preview_scroll_from_bottom
+                .min(total.saturating_sub(output_rows)),
+            TranscriptScroll::Preview,
+        )
+    } else if app.show_workflows {
+        (
+            app.workflows_scroll_from_bottom
+                .min(total.saturating_sub(output_rows)),
+            TranscriptScroll::Workflows,
+        )
     } else if app.show_todos {
         (
             app.todos_scroll_from_bottom
@@ -655,13 +673,19 @@ pub(crate) fn draw(
     });
     let base_lines = if let Some(panel) = &app.durable_panel {
         Some(render_durable_panel(panel))
+    } else if let Some(panel) = app.access_panel.as_ref() {
+        Some(render_access_panel(panel))
+    } else if app.sidebar_preview.is_some() {
+        Some(crate::render_sidebar_preview(app))
     } else {
-        app.access_panel.as_ref().map(render_access_panel)
+        None
     };
     // An open access or durable panel takes precedence over the TODO panel; input handling keeps
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
+    let tasks_body = app.show_tasks && app.durable_panel.is_none();
+    let workflows_body = app.show_workflows && app.durable_panel.is_none();
     // The plain transcript branch owns the document rows; an access, durable, TODO, or goal panel
     // replaces them and leaves no transcript row for the jump-to-latest label to sit on.
     let transcript_document_visible = base_lines.is_none() && !todos_body && !goal_body;
@@ -713,6 +737,42 @@ pub(crate) fn draw(
         let lines = TranscriptLines::from_text(
             document_prefix,
             widgets::text::wrap_lines(&content, output_width),
+        );
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+                selectable: false,
+            },
+        )
+    } else if tasks_body {
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&crate::render_tasks_panel(app), output_width),
+        );
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+                selectable: false,
+            },
+        )
+    } else if workflows_body {
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&crate::render_workflows_panel(app), output_width),
         );
         draw_transcript_lines(
             frame,
@@ -934,6 +994,47 @@ pub(crate) fn draw(
     // The flash is the last layer, the way pi composites it after every overlay: a copy
     // confirmation stays visible even over an open picker.
     paint_flash(frame, app);
+    let sidebar_visible = crate::subagent_sidebar_visible(app, width);
+    if !sidebar_visible && width < 100 && !app.subagent_runs.is_empty() {
+        let running = app
+            .subagent_runs
+            .iter()
+            .filter(|run| !crate::subagent_run_terminal(run.status))
+            .count();
+        let completed = app
+            .subagent_runs
+            .iter()
+            .filter(|run| run.status == crate::BackgroundSubagentStatus::Completed)
+            .count();
+        paint_line(
+            frame,
+            footer_start_row,
+            text::line(vec![text::span(
+                theme::fg("dim"),
+                format!("{running} running · {completed} completed · /tasks"),
+            )]),
+        );
+    }
+    if sidebar_visible {
+        let sidebar_width = 34u16.min(width / 3);
+        let bottom = footer_start_row.min(usize::from(height)).saturating_sub(1);
+        if sidebar_width > 0 && bottom > 1 {
+            let area = Rect::new(
+                width.saturating_sub(sidebar_width),
+                1,
+                sidebar_width,
+                (bottom - 1) as u16,
+            );
+            frame.render_widget(ratatui::widgets::Clear, area);
+            let block = ratatui::widgets::Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .title("runs");
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(crate::render_tasks_panel(app)).block(block),
+                area,
+            );
+        }
+    }
     DrawnRows {
         tool_details: tool_detail_rows,
         thinking_runs: thinking_run_rows,

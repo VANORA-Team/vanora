@@ -2349,6 +2349,156 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         app.search_pending_refresh = true;
         return Action::None;
     }
+    if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if !app.subagent_runs.is_empty() {
+            app.sidebar_focused = !app.sidebar_focused;
+            app.sidebar_preview = None;
+            app.sidebar_preview_scroll_from_bottom = 0;
+        }
+        return Action::None;
+    }
+    if app.sidebar_focused {
+        if app.sidebar_preview.is_some() {
+            if key.code == KeyCode::Esc {
+                app.sidebar_preview = None;
+                app.sidebar_preview_scroll_from_bottom = 0;
+                return Action::None;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.sidebar_preview_scroll_from_bottom =
+                        app.sidebar_preview_scroll_from_bottom.saturating_add(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.sidebar_preview_scroll_from_bottom =
+                        app.sidebar_preview_scroll_from_bottom.saturating_sub(1);
+                }
+                KeyCode::PageUp => {
+                    app.sidebar_preview_scroll_from_bottom =
+                        app.sidebar_preview_scroll_from_bottom.saturating_add(5);
+                }
+                KeyCode::PageDown => {
+                    app.sidebar_preview_scroll_from_bottom =
+                        app.sidebar_preview_scroll_from_bottom.saturating_sub(5);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+        let runs = crate::sorted_subagent_runs(app);
+        let current = app
+            .sidebar_selected
+            .as_deref()
+            .and_then(|id| runs.iter().position(|run| run.task_id == id))
+            .unwrap_or(0);
+        match key.code {
+            KeyCode::Esc => {
+                app.sidebar_focused = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let next = current.saturating_sub(1);
+                app.sidebar_selected = runs.get(next).map(|run| run.task_id.clone());
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = (current + 1).min(runs.len().saturating_sub(1));
+                app.sidebar_selected = runs.get(next).map(|run| run.task_id.clone());
+            }
+            KeyCode::Enter => {
+                app.sidebar_preview = Some(
+                    runs.get(current)
+                        .and_then(|run| run.output.clone())
+                        .unwrap_or_else(|| "No output yet.".to_owned()),
+                );
+                app.sidebar_preview_scroll_from_bottom = 0;
+            }
+            KeyCode::Char('s') => {
+                let target = runs.get(current).map(|run| {
+                    (
+                        run.task_id.clone(),
+                        matches!(
+                            run.status,
+                            vanora_core::BackgroundSubagentStatus::Running
+                                | vanora_core::BackgroundSubagentStatus::Cancelling
+                        ),
+                    )
+                });
+                if let Some((task_id, true)) = target {
+                    app.subagent_steer = Some(task_id.clone());
+                    app.sidebar_focused = false;
+                    app.sidebar_preview = None;
+                    app.status = format!("Steer {task_id} · type a message");
+                }
+            }
+            _ => {}
+        }
+        return Action::None;
+    }
+    if app.subagent_steer.is_some() && key.code == KeyCode::Esc {
+        app.subagent_steer = None;
+        app.status = "Steer cancelled".to_owned();
+        return Action::None;
+    }
+    if app.show_tasks {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.show_tasks = false;
+            app.sidebar_dismissed = true;
+            app.tasks_scroll_from_bottom = 0;
+            app.status = "Closed subagent runs".to_owned();
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.tasks_scroll_from_bottom = app.tasks_scroll_from_bottom.saturating_add(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.tasks_scroll_from_bottom = app.tasks_scroll_from_bottom.saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                app.tasks_scroll_from_bottom = app.tasks_scroll_from_bottom.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                app.tasks_scroll_from_bottom = app.tasks_scroll_from_bottom.saturating_sub(5);
+            }
+            KeyCode::Home => app.tasks_scroll_from_bottom = usize::MAX,
+            KeyCode::End => app.tasks_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
+    if app.show_workflows {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.show_workflows = false;
+            app.workflows_scroll_from_bottom = 0;
+            app.status = "Closed workflow cells".to_owned();
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.workflows_scroll_from_bottom =
+                    app.workflows_scroll_from_bottom.saturating_add(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.workflows_scroll_from_bottom =
+                    app.workflows_scroll_from_bottom.saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                app.workflows_scroll_from_bottom =
+                    app.workflows_scroll_from_bottom.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                app.workflows_scroll_from_bottom =
+                    app.workflows_scroll_from_bottom.saturating_sub(5);
+            }
+            KeyCode::Home => app.workflows_scroll_from_bottom = usize::MAX,
+            KeyCode::End => app.workflows_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
     if app.show_todos {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))

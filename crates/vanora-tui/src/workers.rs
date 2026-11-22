@@ -222,6 +222,18 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                     match request {
                         // Remote tabs submit prompts on their own channel.
                         SessionSettingRequest::Prompt(_) => {}
+                        SessionSettingRequest::Workflows => {
+                            let _ = event_tx.send((tab_id, UiEvent::WorkflowCells(Vec::new())));
+                        }
+                        SessionSettingRequest::SubagentMessage { .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::SubagentMessageResult(
+                                    "Connection was lost before the subagent message was sent."
+                                        .to_owned(),
+                                ),
+                            ));
+                        }
                         SessionSettingRequest::RefreshAgentSettings { sync_id } => {
                             pending_agent_settings_refreshes.insert(sync_id);
                         }
@@ -795,6 +807,19 @@ pub(crate) async fn run_remote_session_connection(
                     match setting {
                         // Remote tabs submit prompts on their own channel.
                         SessionSettingRequest::Prompt(_) => {}
+                        SessionSettingRequest::Workflows => {
+                            let _ = event_tx
+                                .send((tab_id, UiEvent::WorkflowCells(Vec::new())));
+                        }
+                        SessionSettingRequest::SubagentMessage { .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::SubagentMessageResult(
+                                    "Subagent messaging is unavailable in remote sessions."
+                                        .to_owned(),
+                                ),
+                            ));
+                        }
                         SessionSettingRequest::RefreshAgentSettings { sync_id } => {
                             request_agent_settings_refresh(
                                 tab_id,
@@ -3026,12 +3051,24 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         event_tx,
     } = params;
     send_agent_state(tab_id, &session, &event_tx)?;
+    let mut runs_rx = session.subscribe_subagent_runs();
     let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
     let mut queue_channel_open = true;
     let mut dequeue_channel_open = true;
     let mut setting_channel_open = true;
     loop {
         let run = tokio::select! {
+            // This loop drives a remote session: prompts arrive on the remote channel below, so
+            // there is no local prompt receiver to select on here.
+            changed = runs_rx.changed(), if runs_channel_open => {
+                if changed.is_ok() {
+                    let runs = runs_rx.borrow_and_update().clone();
+                    event_tx
+                        .send((tab_id, UiEvent::SubagentRuns(runs)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+                None
+            },
             request = queue_rx.recv(), if queue_channel_open => {
                 if let Some(request) = request {
                     let queue = session.queue_handle();
@@ -3068,6 +3105,30 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                         SessionSettingRequest::Prompt(prompt) => {
                             queued_prompt = Some(prompt);
                         }
+                        SessionSettingRequest::Workflows => {
+                            let cells = session.workflow_cells();
+                            event_tx
+                                .send((tab_id, UiEvent::WorkflowCells(cells)))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::SubagentMessage { task_id, message } => {
+                            let result = match session.message_subagent_run(&task_id, message) {
+                                Ok(vanora_core::BackgroundSubagentMessageOutcome::Accepted) => {
+                                    "Subagent message queued.".to_owned()
+                                }
+                                Ok(vanora_core::BackgroundSubagentMessageOutcome::NotRunning(
+                                    status,
+                                )) => format!("Subagent task is {status:?}."),
+                                Ok(vanora_core::BackgroundSubagentMessageOutcome::Interrupted) => {
+                                    "Subagent task was interrupted.".to_owned()
+                                }
+                                Err(error) => format!("Subagent message failed: {error:#}"),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::SubagentMessageResult(result)))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+
                         SessionSettingRequest::Name(request) => {
                             let changed = request.name.is_some();
                             let result = if let Some(name) = request.name.as_deref() {
