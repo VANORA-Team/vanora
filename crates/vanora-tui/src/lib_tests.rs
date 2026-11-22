@@ -13830,4 +13830,44 @@ fn session_query_quotes_keep_a_phrase_together() {
         false,
     );
     assert_eq!(filtered, [0], "the quoted phrase keeps its word order");
+
+#[test]
+    fn windows_keys_dispatch_through_the_keymap() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        let windows_app = || {
+            let mut app = test_app();
+            app.keymap = keymap::KeymapCell::on_platform(keymap::KeybindingPlatform::Windows, None);
+            app
+        };
+
+        let mut app = windows_app();
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::CONTROL), 80),
+            Action::CycleModel(ModelCycleDirection::Forward)
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::ALT), 80),
+            Action::CycleModel(ModelCycleDirection::Backward)
+        ));
+
+        // Ctrl+F also moves the cursor right, but in the editor it opens the search, and the
+        // search closes on it again.
+        app.set_prompt("draft".to_owned());
+        handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80);
+        assert!(app.search.is_some(), "ctrl+f opens the search");
+        handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80);
+        assert!(app.search.is_none(), "ctrl+f closes the search");
+        assert_eq!(app.prompt, "draft");
+
+        let mut app = windows_app();
+        app.state = RunState::Running;
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('q'), KeyModifiers::CONTROL), 80),
+            Action::QueueFollowUp
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('q'), KeyModifiers::ALT), 80),
+            Action::Dequeue
+        ));
+    }
 }

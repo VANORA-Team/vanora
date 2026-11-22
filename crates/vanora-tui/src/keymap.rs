@@ -1025,8 +1025,15 @@ pub(crate) struct Keymap {
 }
 
 impl Keymap {
+    /// The host's built-in keys. The app goes through [`KeymapCell`], which picks the platform.
+    #[cfg(test)]
     pub(crate) fn defaults() -> Self {
-        Self::from_definitions(definitions())
+        Self::platform_defaults(keybinding_platform())
+    }
+
+    /// The built-in keys `platform` starts from before any user overrides.
+    fn platform_defaults(platform: KeybindingPlatform) -> Self {
+        Self::from_definitions(definitions_for(platform))
     }
 
     fn from_definitions(definitions: Vec<KeyBindingDefinition>) -> Self {
@@ -1051,15 +1058,24 @@ impl Keymap {
         }
     }
 
+    /// The host's built-in keys with the overrides in the file at `path` applied.
+    #[cfg(test)]
     pub(crate) fn load(path: Option<&Path>) -> Self {
+        Self::load_on(keybinding_platform(), path)
+    }
+
+    /// The keys `platform` binds by default with the overrides in the file at `path` applied.
+    fn load_on(platform: KeybindingPlatform, path: Option<&Path>) -> Self {
         let Some(path) = path else {
-            return Self::defaults();
+            return Self::platform_defaults(platform);
         };
         match fs::read_to_string(path) {
-            Ok(text) => Self::from_json_text(&text, path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::defaults(),
+            Ok(text) => Self::from_json_text(platform, &text, path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::platform_defaults(platform)
+            }
             Err(error) => {
-                let mut keymap = Self::defaults();
+                let mut keymap = Self::platform_defaults(platform);
                 keymap.diagnostics.push(format!(
                     "could not read keybindings from {}: {error}",
                     path.display()
@@ -1069,8 +1085,8 @@ impl Keymap {
         }
     }
 
-    fn from_json_text(text: &str, path: &Path) -> Self {
-        let mut keymap = Self::defaults();
+    fn from_json_text(platform: KeybindingPlatform, text: &str, path: &Path) -> Self {
+        let mut keymap = Self::platform_defaults(platform);
         let parsed = match serde_json::from_str::<Value>(text) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -1332,6 +1348,8 @@ fn parse_override(value: &Value) -> Result<Vec<KeyChord>, String> {
 }
 
 struct KeymapState {
+    /// The platform whose built-in keys a reload starts from.
+    platform: KeybindingPlatform,
     path: Option<PathBuf>,
     keymap: Arc<Keymap>,
     /// Bumped by every reload, so a cached frame can tell that the displayed keys changed.
@@ -1352,9 +1370,16 @@ impl Default for KeymapCell {
 
 impl KeymapCell {
     pub(crate) fn new(path: Option<PathBuf>) -> Self {
-        let keymap = Arc::new(Keymap::load(path.as_deref()));
+        Self::on_platform(keybinding_platform(), path)
+    }
+
+    /// A keymap that starts from `platform`'s built-in keys rather than the host's, so tests can
+    /// press the same keys on every host.
+    pub(crate) fn on_platform(platform: KeybindingPlatform, path: Option<PathBuf>) -> Self {
+        let keymap = Arc::new(Keymap::load_on(platform, path.as_deref()));
         Self {
             state: Arc::new(Mutex::new(KeymapState {
+                platform,
                 path,
                 keymap,
                 revision: 0,
@@ -1374,7 +1399,7 @@ impl KeymapCell {
 
     pub(crate) fn reload(&self) -> Arc<Keymap> {
         let mut state = self.lock();
-        let keymap = Arc::new(Keymap::load(state.path.as_deref()));
+        let keymap = Arc::new(Keymap::load_on(state.platform, state.path.as_deref()));
         state.keymap = Arc::clone(&keymap);
         state.revision = state.revision.wrapping_add(1);
         keymap
@@ -1536,7 +1561,7 @@ mod tests {
             "treeFoldOrUp": "f7",
             "interrupt": "f8"
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["F2"]);
         assert_eq!(keymap.action_keys(EDITOR_CURSOR_WORD_LEFT), ["Ctrl+Alt+B"]);
         assert_eq!(keymap.action_keys(APP_CLEAR), ["Ctrl+Q"]);
@@ -1558,7 +1583,7 @@ mod tests {
             "tui.input.submit": "f3",
             "undo": "f4"
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["F3"]);
         assert_eq!(keymap.action_keys(EDITOR_UNDO), ["F4"]);
     }
@@ -1573,7 +1598,7 @@ mod tests {
             "app.session.rename": "f5",
             "not.a.real.action": "f6"
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(TREE_EDIT_LABEL), ["F2"]);
         assert_eq!(keymap.action_keys(TREE_TOGGLE_LABEL_TIMESTAMP), ["F4"]);
         assert_eq!(keymap.action_keys(SESSION_RENAME), ["F5"]);
@@ -1604,7 +1629,7 @@ mod tests {
             "tui.select.confirm": "f5",
             "tui.input.submit": "f6"
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(APP_CLEAR), ["F2"]);
         assert_eq!(keymap.action_keys(APP_EXIT), ["F3"]);
         assert_eq!(keymap.action_keys(EDITOR_UNDO), ["F4"]);
@@ -1653,7 +1678,7 @@ mod tests {
             "tui.altScreen.lineUp": "alt+k",
             "tui.altScreen.halfPageDown": []
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(ALT_SCREEN_BOTTOM), ["Ctrl+Shift+End"]);
         assert_eq!(keymap.action_keys(ALT_SCREEN_LINE_UP), ["Alt+K"]);
         assert!(keymap.action_keys(ALT_SCREEN_HALF_PAGE_DOWN).is_empty());
@@ -1792,7 +1817,7 @@ mod tests {
             "app.tools.expand": "f3",
             "vanora.tab.new": []
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         let groups = hotkey_groups(&keymap);
 
         assert_eq!(
@@ -1818,7 +1843,7 @@ mod tests {
             "vanora.tab.new": [],
             "not.an.action": "ctrl+y"
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(TOOLS_EXPAND), ["Ctrl+N"]);
         assert_eq!(keymap.action_keys(THINKING_TOGGLE), ["F2", "Ctrl+Shift+T"]);
         assert!(keymap.action_keys(TAB_NEW).is_empty());
@@ -1838,7 +1863,7 @@ mod tests {
             "app.message.copy": ["ctrl+x", 42],
             "app.model.select": 7
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(TOOLS_EXPAND), ["Ctrl+O"]);
         assert_eq!(keymap.action_keys(MESSAGE_COPY), ["Ctrl+X"]);
         assert_eq!(keymap.action_keys(MODEL_SELECT), ["Ctrl+L"]);
@@ -1884,7 +1909,7 @@ mod tests {
             "app.tools.expand": "ctrl+x",
             "app.thinking.toggle": "ctrl+x"
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         let conflicts = keymap.conflicts();
         assert!(
             conflicts.iter().any(|warning| {
@@ -2044,7 +2069,7 @@ mod tests {
             "app.session.toggleSort": "f3",
             "app.session.deleteNoninvasive": []
         }"#;
-        let keymap = Keymap::from_json_text(text, &path);
+        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(SESSION_TOGGLE_SORT), ["F3"]);
         assert!(keymap.action_keys(SESSION_DELETE_NONINVASIVE).is_empty());
         assert!(keymap.diagnostics().is_empty());
