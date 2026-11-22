@@ -225,6 +225,15 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         SessionSettingRequest::Workflows => {
                             let _ = event_tx.send((tab_id, UiEvent::WorkflowCells(Vec::new())));
                         }
+                        SessionSettingRequest::Team => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::TeamSnapshot {
+                                    sessions: Vec::new(),
+                                    tasks: Vec::new(),
+                                },
+                            ));
+                        }
                         SessionSettingRequest::SubagentMessage { .. } => {
                             let _ = event_tx.send((
                                 tab_id,
@@ -810,6 +819,15 @@ pub(crate) async fn run_remote_session_connection(
                         SessionSettingRequest::Workflows => {
                             let _ = event_tx
                                 .send((tab_id, UiEvent::WorkflowCells(Vec::new())));
+                        }
+                        SessionSettingRequest::Team => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::TeamSnapshot {
+                                    sessions: Vec::new(),
+                                    tasks: Vec::new(),
+                                },
+                            ));
                         }
                         SessionSettingRequest::SubagentMessage { .. } => {
                             let _ = event_tx.send((
@@ -3109,6 +3127,17 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             let cells = session.workflow_cells();
                             event_tx
                                 .send((tab_id, UiEvent::WorkflowCells(cells)))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::Team => {
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::TeamSnapshot {
+                                        sessions: session.team_sessions(),
+                                        tasks: session.team_tasks(),
+                                    },
+                                ))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::SubagentMessage { task_id, message } => {

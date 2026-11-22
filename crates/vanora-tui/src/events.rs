@@ -54,6 +54,10 @@ pub(crate) enum UiEvent {
     WorkflowCells(Vec<WorkflowCellSnapshot>),
     SubagentMessageResult(String),
     SubagentRuns(Vec<BackgroundSubagentSnapshot>),
+    TeamSnapshot {
+        sessions: Vec<TeamSession>,
+        tasks: Vec<TeamTask>,
+    },
     AgentState {
         goal: GoalState,
         todos: TodoState,
@@ -602,6 +606,8 @@ pub(crate) enum SessionSettingRequest {
         task_id: String,
         message: String,
     },
+    /// Return team sessions and shared tasks to the requesting tab.
+    Team,
 }
 
 pub(crate) struct PendingRemotePrompt {

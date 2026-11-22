@@ -343,6 +343,10 @@ pub(crate) struct App {
     pub(crate) subagent_steer: Option<String>,
     pub(crate) sidebar_preview_scroll_from_bottom: usize,
     pub(crate) tasks_scroll_from_bottom: usize,
+    pub(crate) team_sessions: Vec<TeamSession>,
+    pub(crate) team_tasks: Vec<TeamTask>,
+    pub(crate) show_team: bool,
+    pub(crate) team_scroll_from_bottom: usize,
     pub(crate) tree_label_edit: Option<TreeLabelEditor>,
     /// The newest post-navigation transcript re-read; snapshots from a superseded
     /// read are dropped instead of replacing fresher history.
@@ -600,6 +604,10 @@ impl App {
             subagent_steer: None,
             sidebar_preview_scroll_from_bottom: 0,
             tasks_scroll_from_bottom: 0,
+            team_sessions: Vec::new(),
+            team_tasks: Vec::new(),
+            show_team: false,
+            team_scroll_from_bottom: 0,
             tree_label_edit: None,
             transcript_refresh_id: 0,
             pending_branch: None,

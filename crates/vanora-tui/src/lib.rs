@@ -129,7 +129,7 @@ use vanora_core::{
     RunConfig, ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill,
     SkillCatalog, TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel,
     ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
-    SubagentStepStatus, ToolPath, VanoraSettings, WorkflowCellSnapshot, format_http_idle_timeout,
+    SubagentStepStatus, TaskCompletionNotificationMode, TeamSession, TeamTask, TaskCompletionOutcome, ThinkingLevel, ToolPath, VanoraSettings, WorkflowCellSnapshot, format_http_idle_timeout,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -351,6 +351,82 @@ pub(crate) fn task_label(prompt: &str) -> String {
         label.push('…');
     }
     label
+}
+
+pub(crate) fn render_sidebar_preview(app: &App) -> Vec<Line<'static>> {
+    let mut lines = vec![text::line(vec![
+        text::span(theme::fg("dim"), "•"),
+        text::plain(" "),
+        text::span(theme::fg("text"), "Subagent output"),
+    ])];
+    match app.sidebar_preview.as_deref() {
+        Some(output) if !output.trim().is_empty() => {
+            for line in output.lines() {
+                lines.push(text::line(vec![text::plain(line.to_owned())]));
+            }
+        }
+        _ => lines.push(text::line(vec![
+            text::plain("  "),
+            text::span(theme::fg("dim"), "└ (no output yet)"),
+        ])),
+    }
+    lines
+}
+
+pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
+    let mut lines = vec![text::line(vec![
+        text::span(theme::fg("dim"), "•"),
+        text::plain(" "),
+        text::span(theme::fg("text"), "Team"),
+        text::plain(format!(
+            "  {} session(s) · {} task(s)",
+            app.team_sessions.len(),
+            app.team_tasks.len()
+        )),
+    ])];
+    lines.push(text::line(vec![
+        text::span(theme::fg("accent"), "Sessions"),
+    ]));
+    if app.team_sessions.is_empty() {
+        lines.push(text::line(vec![
+            text::plain("  "),
+            text::span(theme::fg("dim"), "└ (no registered sessions)"),
+        ]));
+    }
+    for session in &app.team_sessions {
+        lines.push(text::line(vec![
+            text::plain("  "),
+            text::plain(session.id.clone()),
+        ]));
+    }
+    lines.push(text::line(vec![
+        text::span(theme::fg("accent"), "Tasks"),
+    ]));
+    if app.team_tasks.is_empty() {
+        lines.push(text::line(vec![
+            text::plain("  "),
+            text::span(theme::fg("dim"), "└ (no shared tasks)"),
+        ]));
+    }
+    for task in &app.team_tasks {
+        lines.push(text::line(vec![
+            text::plain("  "),
+            text::span(theme::fg("text"), task.status.clone()),
+            text::plain(format!(
+                "  {}  {}  owner={}",
+                task.id,
+                task.title,
+                task.owner.as_deref().unwrap_or("-")
+            )),
+        ]));
+        if !task.depends_on.is_empty() {
+            lines.push(text::line(vec![
+                text::plain("    "),
+                text::span(theme::fg("dim"), format!("depends: {}", task.depends_on.join(", "))),
+            ]));
+        }
+    }
+    lines
 }
 
 pub(crate) fn render_sidebar_preview(app: &App) -> Vec<Line<'static>> {

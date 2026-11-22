@@ -240,6 +240,12 @@ pub(crate) fn draw_transcript_lines(
     let selectable = window.selectable;
     let (scroll_from_bottom, scroll) = if app.durable_panel.is_some() {
         (app.scroll_from_bottom, TranscriptScroll::Transcript)
+    } else if app.show_team {
+        (
+            app.team_scroll_from_bottom
+                .min(total.saturating_sub(output_rows)),
+            TranscriptScroll::Team,
+        )
     } else if app.show_tasks {
         (
             app.tasks_scroll_from_bottom
@@ -686,6 +692,7 @@ pub(crate) fn draw(
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
     let tasks_body = app.show_tasks && app.durable_panel.is_none();
     let workflows_body = app.show_workflows && app.durable_panel.is_none();
+    let team_body = app.show_team && app.durable_panel.is_none();
     // The plain transcript branch owns the document rows; an access, durable, TODO, or goal panel
     // replaces them and leaves no transcript row for the jump-to-latest label to sit on.
     let transcript_document_visible = base_lines.is_none() && !todos_body && !goal_body;
@@ -737,6 +744,24 @@ pub(crate) fn draw(
         let lines = TranscriptLines::from_text(
             document_prefix,
             widgets::text::wrap_lines(&content, output_width),
+        );
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+                selectable: false,
+            },
+        )
+    } else if team_body {
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&crate::render_team_panel(app), output_width),
         );
         draw_transcript_lines(
             frame,

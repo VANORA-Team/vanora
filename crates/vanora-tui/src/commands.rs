@@ -313,6 +313,41 @@ pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
+pub(crate) fn handle_tui_team_command(
+    app: &mut App,
+    setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
+    prompt: &str,
+) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/team") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let argument = argument.trim();
+    if argument.eq_ignore_ascii_case("close") {
+        app.show_team = false;
+        app.team_scroll_from_bottom = 0;
+        app.status = "Closed team view".to_owned();
+    } else if argument.is_empty() {
+        app.show_team = true;
+        app.show_tasks = false;
+        app.show_workflows = false;
+        app.show_todos = false;
+        app.show_goal = false;
+        app.team_scroll_from_bottom = 0;
+        app.status = "Team · ↑/↓ scroll · Esc close".to_owned();
+        if let Some(tx) = setting_tx {
+            let _ = tx.send(SessionSettingRequest::Team);
+        }
+    } else {
+        app.status = "Usage: /team or /team close".to_owned();
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
 pub(crate) fn handle_tui_workflows_command(
     app: &mut App,
     setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,

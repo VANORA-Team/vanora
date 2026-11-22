@@ -2438,6 +2438,34 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         app.status = "Steer cancelled".to_owned();
         return Action::None;
     }
+    if app.show_team {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.show_team = false;
+            app.team_scroll_from_bottom = 0;
+            app.status = "Closed team view".to_owned();
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.team_scroll_from_bottom = app.team_scroll_from_bottom.saturating_add(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.team_scroll_from_bottom = app.team_scroll_from_bottom.saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                app.team_scroll_from_bottom = app.team_scroll_from_bottom.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                app.team_scroll_from_bottom = app.team_scroll_from_bottom.saturating_sub(5);
+            }
+            KeyCode::Home => app.team_scroll_from_bottom = usize::MAX,
+            KeyCode::End => app.team_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
     if app.show_tasks {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))

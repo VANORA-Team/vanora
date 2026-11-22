@@ -302,6 +302,7 @@ pub(crate) enum TranscriptScroll {
     Tasks,
     Workflows,
     Preview,
+    Team,
 }
 
 impl TranscriptScroll {
@@ -313,6 +314,7 @@ impl TranscriptScroll {
             Self::Tasks => app.tasks_scroll_from_bottom,
             Self::Workflows => app.workflows_scroll_from_bottom,
             Self::Preview => app.sidebar_preview_scroll_from_bottom,
+            Self::Team => app.team_scroll_from_bottom,
         }
     }
 
@@ -324,6 +326,7 @@ impl TranscriptScroll {
             Self::Tasks => app.tasks_scroll_from_bottom = rows,
             Self::Workflows => app.workflows_scroll_from_bottom = rows,
             Self::Preview => app.sidebar_preview_scroll_from_bottom = rows,
+            Self::Team => app.team_scroll_from_bottom = rows,
         }
     }
 }

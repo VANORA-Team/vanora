@@ -1255,6 +1255,11 @@ pub async fn run() -> Result<()> {
                                     Some(&setting_tx),
                                     &prompt,
                                 )
+                                || handle_tui_team_command(
+                                    &mut tabs[active_tab].app,
+                                    Some(&setting_tx),
+                                    &prompt,
+                                )
                                 || handle_tui_plan_command(
                                     &mut tabs[active_tab].app,
                                     Some(&setting_tx),
