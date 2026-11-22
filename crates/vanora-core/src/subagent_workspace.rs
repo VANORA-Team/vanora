@@ -565,7 +565,6 @@ fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<P
         .context("subagent isolation requires a Git repository with an existing commit")?
         .trim()
         .to_owned();
-    reject_submodules(&repo_root)?;
     let parent_relative = parent_root
         .strip_prefix(&repo_root)
         .context("configured tool directory is outside Git root")?;
@@ -760,6 +759,20 @@ fn create_worktree_snapshot_with_scope(
             Some(&format!("{error:#}")),
         );
         return Err(error).context("copy .worktreeinclude files into the isolated worktree");
+    }
+    if let Err(error) = copy_submodule_contents(&repo_root, &worktree_root) {
+        let _ = write_manifest(
+            &container,
+            &repo_root,
+            &parent_root,
+            &worktree_root,
+            &branch,
+            &snapshot_commit,
+            "setup_failed",
+            None,
+            Some(&format!("{error:#}")),
+        );
+        return Err(error).context("copy Git submodule contents into the isolated worktree");
     }
     if let Err(error) = write_manifest(
         &container,
@@ -1037,13 +1050,60 @@ fn is_private_snapshot_path(path: &[u8]) -> bool {
     })
 }
 
-fn reject_submodules(repo_root: &Path) -> Result<()> {
+fn submodule_paths(repo_root: &Path) -> Result<Vec<PathBuf>> {
     let entries = git_output(repo_root, ["ls-files", "--stage", "-z"])?;
-    if entries
+    Ok(submodule_paths_from_index(&entries))
+}
+
+fn submodule_paths_from_index(entries: &[u8]) -> Vec<PathBuf> {
+    entries
         .split(|byte| *byte == 0)
-        .any(|entry| entry.starts_with(b"160000 "))
+        .filter_map(|entry| {
+            let entry = std::str::from_utf8(entry).ok()?;
+            let (metadata, path) = entry.split_once('\t')?;
+            metadata.starts_with("160000 ").then(|| PathBuf::from(path))
+        })
+        .collect()
+}
+
+/// Copy the working trees of initialized submodules into the child checkout as
+/// plain files. The gitlink itself stays in Git; removing `.git` means the
+/// child does not get a nested repository, its hooks, or its configuration.
+fn copy_submodule_contents(repo_root: &Path, worktree_root: &Path) -> Result<()> {
+    for relative in submodule_paths(repo_root)? {
+        let source = repo_root.join(&relative);
+        if !source.is_dir() {
+            continue;
+        }
+        copy_submodule_directory(&source, &worktree_root.join(&relative))?;
+    }
+    Ok(())
+}
+
+fn copy_submodule_directory(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)
+        .with_context(|| format!("create copied submodule directory {}", to.display()))?;
+    for entry in
+        fs::read_dir(from).with_context(|| format!("read submodule directory {}", from.display()))?
     {
-        bail!("subagent isolation currently refuses repositories with Git submodules");
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        let target = to.join(&name);
+        if file_type.is_dir() {
+            copy_submodule_directory(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &target).with_context(|| {
+                format!(
+                    "copy submodule file {} to {}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
+        }
     }
     Ok(())
 }
@@ -2699,5 +2759,139 @@ mod tests {
             .flat_map(|entry| fs::read_dir(entry.unwrap().path()).into_iter().flatten())
             .count();
         assert_eq!(containers, 0, "no subagent container remains");
+    }
+}
+
+#[cfg(test)]
+mod worktree_include_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn repository() -> (tempfile::TempDir, PathBuf) {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        fs::create_dir_all(&target).expect("workspace parent");
+        let root = tempfile::Builder::new()
+            .prefix("worktree-include-")
+            .tempdir_in(&target)
+            .expect("test root");
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).expect("repository");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(repo.join("tracked.txt"), "tracked\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "ignored.txt\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+        (root, repo)
+    }
+
+    #[test]
+    fn recognises_submodule_gitlinks() {
+        let entries = b"100644 abc 0\tREADME.md\0160000 def 0\tvendor/dep\0";
+        assert_eq!(
+            submodule_paths_from_index(entries),
+            vec![PathBuf::from("vendor/dep")]
+        );
+    }
+
+    #[test]
+    fn copies_ignored_files_listed_in_worktreeinclude() -> Result<()> {
+        let (root, repository) = repository();
+        fs::write(repository.join("ignored.txt"), "fixture\n").unwrap();
+        let prepared = create_worktree_snapshot(&repository, &root.path().join("managed"))?;
+        assert_eq!(
+            fs::read_to_string(prepared.worktree_root.join("ignored.txt"))?,
+            "fixture\n"
+        );
+        assert!(prepared.worktree_root.join("tracked.txt").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_files_are_absent_without_an_entry() -> Result<()> {
+        let (root, repository) = repository();
+        fs::write(repository.join(".worktreeinclude"), "").unwrap();
+        fs::write(repository.join("ignored.txt"), "fixture\n").unwrap();
+        let prepared = create_worktree_snapshot(&repository, &root.path().join("managed"))?;
+        assert!(!prepared.worktree_root.join("ignored.txt").exists());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod command_guard_tests {
+    use super::*;
+    use crate::tool_command::LocalToolCommandExecutor;
+
+    fn guard() -> GuardedToolCommandExecutor {
+        GuardedToolCommandExecutor {
+            inner: std::sync::Arc::new(LocalToolCommandExecutor::default()),
+            worktree_root: PathBuf::from("/work/tree"),
+            forbidden_roots: vec![PathBuf::from("/parent/repo")],
+        }
+    }
+
+    #[test]
+    fn detects_build_commands() {
+        assert!(is_build_command("cargo test --all"));
+        assert!(is_build_command("rustc --version"));
+        assert!(is_build_command("make check"));
+        assert!(!is_build_command("cat Cargo.toml"));
+        assert!(!is_build_command("git status"));
+    }
+
+    #[test]
+    fn blocks_parent_checkout_and_unverifiable_git() {
+        let guard = guard();
+        let cwd = ToolPath::new("/work/tree/src");
+        assert!(guard.check_request("cargo test", &cwd).is_ok());
+        assert!(guard.check_request("git status", &cwd).is_ok());
+        assert!(
+            guard
+                .check_request("cat /parent/repo/Cargo.toml", &cwd)
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_request("git -C /parent/repo status", &cwd)
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_request("git --git-dir /parent/repo/.git status", &cwd)
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_request("git --git-dir .git status", &cwd)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn requires_the_worktree_as_the_working_directory() {
+        let guard = guard();
+        assert!(
+            guard
+                .check_request("cargo test", &ToolPath::new("/work/other"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_request("cargo test", &ToolPath::new("/work/tree/../other"))
+                .is_err()
+        );
     }
 }
