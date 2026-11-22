@@ -188,6 +188,27 @@ mod tests {
     }
 
     #[test]
+    fn tasks_are_created_claimed_and_dependency_gated() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = create_task(directory.path(), "lead", "first", "", &[])?;
+        let second = create_task(
+            directory.path(),
+            "lead",
+            "second",
+            "",
+            std::slice::from_ref(&first.id),
+        )?;
+        assert!(claim_task(directory.path(), &second.id, "worker").is_err());
+        update_task(directory.path(), &first.id, Some("completed"), None, None, None)?;
+        assert_eq!(
+            claim_task(directory.path(), &second.id, "worker")?.owner.as_deref(),
+            Some("worker")
+        );
+        assert_eq!(list_tasks(directory.path())?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn unknown_session_is_refused() -> Result<()> {
         let directory = tempfile::tempdir()?;
         register(directory.path(), "session-a")?;
@@ -196,4 +217,185 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct TeamTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub details: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub created_by: String,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TaskStore {
+    next_id: u64,
+    #[serde(default)]
+    tasks: Vec<TeamTask>,
+}
+
+pub(crate) const TASK_STATUSES: &[&str] = &["pending", "in_progress", "completed", "blocked"];
+
+fn tasks_path(root: &Path) -> PathBuf {
+    root.join("tasks.json")
+}
+
+struct TaskLock {
+    path: PathBuf,
+}
+
+impl TaskLock {
+    fn acquire(root: &Path) -> Result<Self> {
+        fs::create_dir_all(root)
+            .with_context(|| format!("create team directory {}", root.display()))?;
+        let path = root.join("tasks.lock");
+        for _ in 0..100 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("lock team tasks {}", path.display()));
+                }
+            }
+        }
+        bail!("timed out locking team tasks at {}", path.display())
+    }
+}
+
+impl Drop for TaskLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn read_tasks(root: &Path) -> Result<TaskStore> {
+    match fs::read(tasks_path(root)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("parse team tasks"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TaskStore::default()),
+        Err(error) => Err(error).context("read team tasks"),
+    }
+}
+
+fn write_tasks(root: &Path, store: &TaskStore) -> Result<()> {
+    let path = tasks_path(root);
+    let temporary = root.join("tasks.json.tmp");
+    fs::write(&temporary, serde_json::to_vec(store)?)
+        .with_context(|| format!("write team tasks {}", temporary.display()))?;
+    fs::rename(&temporary, &path).context("publish team tasks")
+}
+
+pub(crate) fn create_task(
+    root: &Path,
+    creator: &str,
+    title: &str,
+    details: &str,
+    depends_on: &[String],
+) -> Result<TeamTask> {
+    if title.trim().is_empty() {
+        bail!("team task title must not be empty");
+    }
+    let _lock = TaskLock::acquire(root)?;
+    let mut store = read_tasks(root)?;
+    store.next_id = store.next_id.saturating_add(1);
+    let task = TeamTask {
+        id: format!("team-{}", store.next_id),
+        title: title.trim().to_owned(),
+        details: details.to_owned(),
+        status: "pending".to_owned(),
+        owner: None,
+        depends_on: depends_on.to_vec(),
+        created_by: creator.to_owned(),
+        updated_at: now(),
+    };
+    store.tasks.push(task.clone());
+    write_tasks(root, &store)?;
+    Ok(task)
+}
+
+pub(crate) fn update_task(
+    root: &Path,
+    id: &str,
+    status: Option<&str>,
+    owner: Option<&str>,
+    title: Option<&str>,
+    details: Option<&str>,
+) -> Result<TeamTask> {
+    if let Some(status) = status
+        && !TASK_STATUSES.contains(&status)
+    {
+        bail!("unknown team task status {status:?}");
+    }
+    let _lock = TaskLock::acquire(root)?;
+    let mut store = read_tasks(root)?;
+    let task = store
+        .tasks
+        .iter_mut()
+        .find(|task| task.id == id)
+        .with_context(|| format!("team task {id:?} was not found"))?;
+    if let Some(status) = status {
+        task.status = status.to_owned();
+    }
+    if let Some(owner) = owner {
+        task.owner = Some(owner.to_owned());
+    }
+    if let Some(title) = title {
+        task.title = title.to_owned();
+    }
+    if let Some(details) = details {
+        task.details = details.to_owned();
+    }
+    task.updated_at = now();
+    let task = task.clone();
+    write_tasks(root, &store)?;
+    Ok(task)
+}
+
+pub(crate) fn claim_task(root: &Path, id: &str, owner: &str) -> Result<TeamTask> {
+    let _lock = TaskLock::acquire(root)?;
+    let mut store = read_tasks(root)?;
+    let completed = store
+        .tasks
+        .iter()
+        .filter(|task| task.status == "completed")
+        .map(|task| task.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let task = store
+        .tasks
+        .iter_mut()
+        .find(|task| task.id == id)
+        .with_context(|| format!("team task {id:?} was not found"))?;
+    if task.owner.is_some() {
+        bail!("team task {id:?} is already owned by {:?}", task.owner);
+    }
+    if task.status != "pending" {
+        bail!("team task {id:?} is {:?}, not pending", task.status);
+    }
+    if let Some(dependency) = task
+        .depends_on
+        .iter()
+        .find(|dependency| !completed.contains(*dependency))
+    {
+        bail!("team task {id:?} is blocked by {dependency:?}");
+    }
+    task.owner = Some(owner.to_owned());
+    task.status = "in_progress".to_owned();
+    task.updated_at = now();
+    let task = task.clone();
+    write_tasks(root, &store)?;
+    Ok(task)
+}
+
+pub(crate) fn list_tasks(root: &Path) -> Result<Vec<TeamTask>> {
+    let _lock = TaskLock::acquire(root)?;
+    Ok(read_tasks(root)?.tasks)
 }

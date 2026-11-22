@@ -551,6 +551,34 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
+            name: "team_task_create".to_owned(),
+            description: "Create a shared team task. Team sessions use this list to coordinate; subagent runs use task_list instead.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"title":{"type":"string","minLength":1},"details":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "team_task_update".to_owned(),
+            description: "Update a shared team task's status, owner, title, or details.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"owner":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"details":{"type":"string"}},"required":["id"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "team_task_claim".to_owned(),
+            description: "Claim a pending, unowned shared team task whose dependencies are complete.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "team_task_list".to_owned(),
+            description: "List shared team tasks, their owners, status, and dependencies.".to_owned(),
+            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
             name: "workflow".to_owned(),
             description: "Run or manage an orchestration script with `agent`, `parallel`, `pipeline`, `phase`, and read-only file tools. `start` returns a run id; `status`, `result`, and `cancel` use it. Scripts receive `args` and cannot write files or run shell commands.".to_owned(),
             input_schema: json!({
@@ -639,6 +667,10 @@ pub(crate) const ORCHESTRATION_TOOL_NAMES: &[&str] = &[
     "agent_workspaces",
     "workflow",
     "subagent",
+    "team_task_create",
+    "team_task_update",
+    "team_task_claim",
+    "team_task_list",
 ];
 
 pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result<Vec<ToolSpec>> {
@@ -1299,6 +1331,81 @@ where
                     finalize_tool_result(ToolResult::text(content, is_error))
                 }
                 Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        "team_task_create" | "team_task_update" | "team_task_claim" | "team_task_list" => {
+            let Some(root) = subagent_config
+                .agent_user_dir
+                .parent()
+                .map(|parent| parent.join("team"))
+            else {
+                return error_result("team tasks have no data directory".to_owned());
+            };
+            let result = match call.name.as_str() {
+                "team_task_create" => {
+                    let Some(title) = call.input.get("title").and_then(Value::as_str) else {
+                        return error_result("team_task_create requires a title".to_owned());
+                    };
+                    let details = call
+                        .input
+                        .get("details")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let depends_on = call
+                        .input
+                        .get("depends_on")
+                        .and_then(Value::as_array)
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    crate::team::create_task(&root, session_id, title, details, &depends_on)
+                        .map(|task| format!("Created {}: {}", task.id, task.title))
+                }
+                "team_task_update" => {
+                    let Some(id) = call.input.get("id").and_then(Value::as_str) else {
+                        return error_result("team_task_update requires an id".to_owned());
+                    };
+                    let status = call.input.get("status").and_then(Value::as_str);
+                    let owner = call.input.get("owner").and_then(Value::as_str);
+                    let title = call.input.get("title").and_then(Value::as_str);
+                    let details = call.input.get("details").and_then(Value::as_str);
+                    crate::team::update_task(&root, id, status, owner, title, details)
+                        .map(|task| format!("Updated {}: {} ({})", task.id, task.title, task.status))
+                }
+                "team_task_claim" => {
+                    let Some(id) = call.input.get("id").and_then(Value::as_str) else {
+                        return error_result("team_task_claim requires an id".to_owned());
+                    };
+                    crate::team::claim_task(&root, id, session_id)
+                        .map(|task| format!("Claimed {}: {}", task.id, task.title))
+                }
+                _ => crate::team::list_tasks(&root).map(|tasks| {
+                    let mut output = format!("Team tasks ({})", tasks.len());
+                    for task in tasks {
+                        output.push_str(&format!(
+                            "\n- {}  {}  {}  owner={}  depends={}",
+                            task.id,
+                            task.status,
+                            task.title,
+                            task.owner.as_deref().unwrap_or("-"),
+                            if task.depends_on.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                task.depends_on.join(",")
+                            }
+                        ));
+                    }
+                    output
+                }),
+            };
+            return match result {
+                Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+                Err(error) => error_result(format!("team task failed: {error:#}")),
             };
         }
         "task_list" => {
