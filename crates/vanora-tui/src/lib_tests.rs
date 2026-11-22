@@ -8110,7 +8110,9 @@ fn session_picker_sort_toggle_cycles_threaded_recent_and_name() {
     assert_eq!(SessionSort::Threaded.label(), "Threaded");
     assert_eq!(SessionSort::Threaded.toggle(), SessionSort::Recent);
     assert_eq!(SessionSort::Recent.toggle(), SessionSort::Name);
-    assert_eq!(SessionSort::Name.toggle(), SessionSort::Threaded);
+    assert_eq!(SessionSort::Name.toggle(), SessionSort::Fuzzy);
+    assert_eq!(SessionSort::Fuzzy.toggle(), SessionSort::Threaded);
+    assert_eq!(SessionSort::Fuzzy.label(), "Fuzzy");
 }
 
 #[test]

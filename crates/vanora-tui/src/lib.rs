@@ -1529,6 +1529,7 @@ enum SessionSort {
     Threaded,
     Recent,
     Name,
+    Fuzzy,
 }
 
 impl SessionSort {
@@ -1536,7 +1537,8 @@ impl SessionSort {
         match self {
             Self::Threaded => Self::Recent,
             Self::Recent => Self::Name,
-            Self::Name => Self::Threaded,
+            Self::Name => Self::Fuzzy,
+            Self::Fuzzy => Self::Threaded,
         }
     }
 
@@ -1545,6 +1547,7 @@ impl SessionSort {
             Self::Threaded => "Threaded",
             Self::Recent => "Recent",
             Self::Name => "Name",
+            Self::Fuzzy => "Fuzzy",
         }
     }
 }
@@ -1602,6 +1605,26 @@ fn filtered_session_picker_indices(
                 .map(|(index, _)| index)
                 .collect::<Vec<_>>()
         }
+        SessionSort::Fuzzy if !query.is_empty() => {
+            let query = query.strip_prefix("re:").unwrap_or(&query);
+            filtered.sort_by(|left, right| {
+                let score = |item: &SessionPickerItem| {
+                    autocomplete_fuzzy_score(&format!("{} {}", item.name, item.id), query)
+                        .unwrap_or(usize::MIN)
+                };
+                score(&right.1)
+                    .cmp(&score(&left.1))
+                    .then_with(|| left.1.name.cmp(&right.1.name))
+            });
+            filtered
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        }
+        SessionSort::Fuzzy => filtered
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>(),
         SessionSort::Threaded => {
             let indices = filtered
                 .into_iter()
