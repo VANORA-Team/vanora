@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -46,6 +46,8 @@ pub struct SubagentTask {
     /// Repository-relative paths this lane expects to own. Advisory only.
     pub owns: Vec<String>,
     pub context: SubagentContext,
+    /// Optional JSON schema for the final output.
+    pub schema: Option<Value>,
 }
 
 /// Parse a single, parallel, or chained subagent invocation.
@@ -65,6 +67,7 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
             "cwd",
             "owns",
             "context",
+            "schema",
             "tasks",
             "chain",
             "agentScope",
@@ -77,7 +80,8 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
         || object.contains_key("task")
         || object.contains_key("cwd")
         || object.contains_key("owns")
-        || object.contains_key("context");
+        || object.contains_key("context")
+        || object.contains_key("schema");
     let parallel_present = object.contains_key("tasks");
     let chain_present = object.contains_key("chain");
     let mode_count = single_present as usize + parallel_present as usize + chain_present as usize;
@@ -131,8 +135,11 @@ fn parse_task_list(value: &Value, field: &str) -> Result<Vec<SubagentTask>> {
             let object = value
                 .as_object()
                 .ok_or_else(|| anyhow::anyhow!("{context} must be a JSON object"))?;
-            allow_fields(object, &["agent", "task", "cwd", "owns", "context"])
-                .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
+            allow_fields(
+                object,
+                &["agent", "task", "cwd", "owns", "context", "schema"],
+            )
+            .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
             parse_task(object, &context)
         })
         .collect()
@@ -160,7 +167,7 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         Some(_) => bail!("{context}.owns must be an array of strings"),
     };
 
-    let context = match object.get("context") {
+    let agent_context = match object.get("context") {
         None => SubagentContext::Fresh,
         Some(Value::String(context)) => match context.as_str() {
             "fresh" => SubagentContext::Fresh,
@@ -170,12 +177,19 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         Some(_) => bail!("{context}.context must be `fresh` or `fork`"),
     };
 
+    let schema = match object.get("schema") {
+        None => None,
+        Some(Value::Object(_)) => object.get("schema").cloned(),
+        Some(_) => bail!("{context}.schema must be a JSON object"),
+    };
+
     Ok(SubagentTask {
         agent,
         task,
         cwd,
         owns,
-        context,
+        context: agent_context,
+        schema,
     })
 }
 
@@ -212,6 +226,67 @@ fn allow_fields(object: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Validate a child's final text against the subset of JSON Schema used by
+/// the `schema` task option.
+pub(crate) fn validate_structured_output(text: &str, schema: &Value) -> Result<()> {
+    let value: Value = serde_json::from_str(text).context("subagent output is not valid JSON")?;
+    validate_schema_value(&value, schema)
+        .context("subagent output does not match the requested schema")
+}
+
+fn validate_schema_value(value: &Value, schema: &Value) -> Result<()> {
+    if let Some(types) = schema.get("type") {
+        let matches = |kind: &str| match kind {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => false,
+        };
+        let accepted = match types {
+            Value::String(kind) => matches(kind),
+            Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).any(matches),
+            _ => true,
+        };
+        if !accepted {
+            bail!("expected type {types}");
+        }
+    }
+    if let Some(options) = schema.get("enum").and_then(Value::as_array)
+        && !options.contains(value)
+    {
+        bail!("value is not one of the allowed enum values");
+    }
+    if let Some(required) = schema.get("required").and_then(Value::as_array)
+        && let Some(object) = value.as_object()
+    {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !object.contains_key(key) {
+                bail!("missing required property {key:?}");
+            }
+        }
+    }
+    if let (Some(properties), Some(object)) = (
+        schema.get("properties").and_then(Value::as_object),
+        value.as_object(),
+    ) {
+        for (key, child) in properties {
+            if let Some(value) = object.get(key) {
+                validate_schema_value(value, child)?;
+            }
+        }
+    }
+    if let (Some(items), Some(array)) = (schema.get("items"), value.as_array()) {
+        for item in array {
+            validate_schema_value(item, items)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +308,45 @@ mod tests {
             }
             _ => panic!("expected parallel"),
         }
+    }
+
+    #[test]
+    fn parses_task_schema() {
+        let parsed = parse_subagent_invocation(&json!({
+            "agent": "worker",
+            "task": "return json",
+            "schema": {"type": "object", "required": ["status"]}
+        }))
+        .expect("parse");
+        match parsed.invocation {
+            SubagentInvocation::Single(task) => {
+                assert!(task.schema.is_some());
+            }
+            _ => panic!("expected a single task"),
+        }
+        let error = parse_subagent_invocation(&json!({
+            "agent": "worker",
+            "task": "return json",
+            "schema": "not an object"
+        }))
+        .expect_err("invalid schema");
+        assert!(error.to_string().contains("schema"));
+    }
+
+    #[test]
+    fn validates_structured_output_against_the_schema() {
+        let schema = json!({
+            "type": "object",
+            "required": ["status"],
+            "properties": {
+                "status": {"type": "string"},
+                "count": {"type": "integer"}
+            }
+        });
+        assert!(validate_structured_output(r#"{"status":"ok","count":2}"#, &schema).is_ok());
+        assert!(validate_structured_output("plain text", &schema).is_err());
+        assert!(validate_structured_output(r#"{"count":2}"#, &schema).is_err());
+        assert!(validate_structured_output(r#"{"status":2}"#, &schema).is_err());
     }
 
     #[test]

@@ -170,7 +170,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             "task":{"type":"string"},
             "cwd":{"type":"string"},
             "owns":{"type":"array","items":{"type":"string"}},
-            "context":{"type":"string","enum":["fresh","fork"]}
+            "context":{"type":"string","enum":["fresh","fork"]},
+            "schema":{"type":"object"}
         },
         "required":["agent","task"],
         "additionalProperties":false
@@ -478,14 +479,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "oneOf":[
                     {"properties":{"action":{"const":"list"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"additionalProperties":false},
                     {"properties":{"action":{"const":"workspaces"}},"required":["action"],"additionalProperties":false},
-                    {"properties":{"action":{"const":"start"},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"owns":{"type":"array","items":{"type":"string"}},"context":{"type":"string","enum":["fresh","fork"]},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"oneOf":[{"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},{"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["chain"]}]}},{"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["tasks"]}]}}],"additionalProperties":false},
+                    {"properties":{"action":{"const":"start"},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"owns":{"type":"array","items":{"type":"string"}},"context":{"type":"string","enum":["fresh","fork"]},"schema":{"type":"object"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"oneOf":[{"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},{"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["chain"]}]}},{"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["tasks"]}]}}],"additionalProperties":false},
                     {"properties":{"action":{"const":"status"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"wait"},"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"cancel"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"result"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"message"},"taskId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["action","taskId","message"],"additionalProperties":false},
-                    {"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"owns":{"type":"array","items":{"type":"string"}},"context":{"type":"string","enum":["fresh","fork"]},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["agent","task"],"not":{"required":["action"]},"additionalProperties":false},
-                    {"properties":{"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["tasks"],"not":{"required":["action"]},"additionalProperties":false},
+                    {"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"owns":{"type":"array","items":{"type":"string"}},"context":{"type":"string","enum":["fresh","fork"]},"schema":{"type":"object"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["agent","task"],"not":{"required":["action"]},"additionalProperties":false},                    {"properties":{"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["tasks"],"not":{"required":["action"]},"additionalProperties":false},
                     {"properties":{"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["chain"],"not":{"required":["action"]},"additionalProperties":false}
                 ],
                 "additionalProperties":false
@@ -2703,6 +2703,14 @@ async fn run_one_subagent(
         )
         .trim_end()
     );
+    let schema = task.schema.clone();
+    let system_prompt = match &schema {
+        Some(schema) => format!(
+            "{system_prompt}\n\nReturn only a JSON value matching this schema. Do not wrap it in prose or a code fence:\n{}",
+            serde_json::to_string_pretty(schema)?
+        ),
+        None => system_prompt,
+    };
 
     let mut messages = if task.context == crate::SubagentContext::Fork {
         config
@@ -2771,7 +2779,7 @@ async fn run_one_subagent(
         bail!("subagent execution cancelled");
     }
 
-    messages
+    let output = messages
         .iter()
         .rev()
         .find_map(|message| match message {
@@ -2780,7 +2788,11 @@ async fn run_one_subagent(
             } if tool_calls.is_empty() => Some(text.clone()),
             _ => None,
         })
-        .context("subagent completed without a final assistant response")
+        .context("subagent completed without a final assistant response")?;
+    if let Some(schema) = &schema {
+        crate::subagent_request::validate_structured_output(&output, schema)?;
+    }
+    Ok(output)
 }
 
 fn error_result(message: String) -> ToolResult {

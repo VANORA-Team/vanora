@@ -193,6 +193,8 @@ pub(crate) struct BackgroundSubagentTaskSpec {
     pub context: crate::SubagentContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
 }
 
 /// Caller-supplied metadata persisted before a background job is spawned.
@@ -228,6 +230,7 @@ impl BackgroundSubagentStart {
                     owns: task.owns,
                     context: task.context,
                     model: None,
+                    schema: task.schema,
                 })
                 .collect(),
             parent_session_id,
@@ -272,6 +275,7 @@ impl PersistedBackgroundSubagentTask {
                     owns: task.owns,
                     context: task.context,
                     model: task.model,
+                    schema: task.schema,
                 })
                 .collect(),
             parent_session_id: start.parent_session_id,
@@ -1314,6 +1318,7 @@ mod background_persistence_tests {
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
                     model: None,
+                    schema: None,
                 },
                 BackgroundSubagentTaskSpec {
                     agent: "tester".to_owned(),
@@ -1322,6 +1327,7 @@ mod background_persistence_tests {
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
                     model: None,
+                    schema: None,
                 },
             ],
             parent_session_id: parent_session_id.map(str::to_owned),
