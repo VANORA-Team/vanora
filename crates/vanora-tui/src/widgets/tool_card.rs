@@ -5,7 +5,7 @@
 //! falls back to its JSON arguments. Both are rows of spans, so the transcript
 //! wraps and paints them without re-parsing ANSI.
 
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use ratatui::{
     style::{Color, Style},
@@ -435,8 +435,15 @@ fn file_url(raw_path: &str, workspace_root: Option<&Path>) -> Option<String> {
     } else {
         workspace_root?.join(path)
     };
-    let mut url = String::from("file://");
-    for byte in absolute.to_string_lossy().bytes() {
+    let absolute = absolute.to_string_lossy();
+    let (start, path) = if cfg!(windows) {
+        let (start, path) = windows_url_parts(&absolute);
+        (start, Cow::Owned(path))
+    } else {
+        (String::new(), absolute)
+    };
+    let mut url = format!("file://{start}");
+    for byte in path.bytes() {
         match byte {
             b'/' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 url.push(char::from(byte));
@@ -445,6 +452,31 @@ fn file_url(raw_path: &str, workspace_root: Option<&Path>) -> Option<String> {
         }
     }
     Some(url)
+}
+
+/// Splits a Windows path into what follows `file://` unencoded and the path to percent-encode, the
+/// way Node's `pathToFileURL` writes it there: backslashes become slashes, `C:\x` becomes
+/// `/C:/x` with its drive colon kept, and `\\server\share\x` puts the server in the URL's host.
+/// A verbatim `\\?\` prefix is dropped first.
+fn windows_url_parts(path: &str) -> (String, String) {
+    let path = path.replace('\\', "/");
+    let path = match path.strip_prefix("//?/") {
+        Some(verbatim) => match verbatim.strip_prefix("UNC/") {
+            Some(unc) => format!("//{unc}"),
+            None => verbatim.to_owned(),
+        },
+        None => path,
+    };
+    if let Some(unc) = path.strip_prefix("//") {
+        let (server, rest) = unc.split_once('/').unwrap_or((unc, ""));
+        return (server.to_owned(), format!("/{rest}"));
+    }
+    match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+            (format!("/{}", &path[..2]), path[2..].to_owned())
+        }
+        _ => (String::new(), path),
+    }
 }
 
 /// The `file://` URL the call line links for read/edit/write, when the terminal can show links.
@@ -1901,6 +1933,14 @@ mod tests {
             "the URL percent-encodes the path: {:?}",
             linked.spans[2].content
         );
+        if cfg!(windows) {
+            let drive = tool_detail("read", json!({"path": r"C:\work\a b.rs"}));
+            assert_eq!(
+                path_link_url(&drive, None, true).as_deref(),
+                Some("file:///C:/work/a%20b.rs"),
+                "a Windows drive path links the way pathToFileURL writes it"
+            );
+        }
 
         let plain = link_title_path(
             tool_call_title(&spaced, Some(root)),
@@ -1935,6 +1975,39 @@ mod tests {
             let legacy = legacy_rows(&detail, false, false, 80, Some(root), "Ctrl+O", inset);
             assert_same_rows("linked read title", &rendered, &legacy, 80);
         }
+    }
+
+    #[test]
+    fn windows_paths_split_into_the_url_parts_node_writes() {
+        let parts = |path: &str| {
+            let (start, rest) = windows_url_parts(path);
+            format!("{start}|{rest}")
+        };
+        assert_eq!(parts(r"C:\work\src\lib.rs"), "/C:|/work/src/lib.rs");
+        assert_eq!(
+            parts(r"d:\work/mixed\a b.rs"),
+            "/d:|/work/mixed/a b.rs",
+            "either separator becomes a slash and the drive keeps its case"
+        );
+        assert_eq!(
+            parts(r"\\?\C:\work\lib.rs"),
+            "/C:|/work/lib.rs",
+            "a verbatim drive path drops its prefix"
+        );
+        assert_eq!(
+            parts(r"\\server\share\lib.rs"),
+            "server|/share/lib.rs",
+            "a UNC path puts the server in the host"
+        );
+        assert_eq!(
+            parts(r"\\?\UNC\server\share\lib.rs"),
+            "server|/share/lib.rs"
+        );
+        assert_eq!(
+            parts(r"/work\src/lib.rs"),
+            "|/work/src/lib.rs",
+            "a path without a drive keeps its root"
+        );
     }
 
     #[test]
