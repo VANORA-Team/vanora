@@ -4432,9 +4432,9 @@ fn session_info_splits_the_prompt_into_cached_and_uncached_tokens_and_reports_co
 
     let text = without_theme_markers(&transcript.text);
     assert!(text.contains("Input: 1,700"), "{text}");
-    assert!(text.contains("Cached: 600 (35.3%)"), "{text}");
+    assert!(text.contains("  Cached: 600 (35.3%)"), "{text}");
     assert!(
-        text.contains("Uncached: 1,100 (100 written to cache)"),
+        text.contains("  Uncached: 1,100 (100 written to cache)"),
         "{text}"
     );
     assert!(text.contains("Output: 200"), "{text}");
@@ -4457,8 +4457,8 @@ fn session_info_splits_the_prompt_into_cached_and_uncached_tokens_and_reports_co
     );
     let text = transcript.text.as_str();
     assert!(!text.contains("Cost"), "{text}");
-    assert!(!text.contains("Cached:"), "{text}");
-    assert!(!text.contains("Uncached:"), "{text}");
+    assert!(!text.contains("  Cached:"), "{text}");
+    assert!(!text.contains("  Uncached:"), "{text}");
 }
 
 #[test]

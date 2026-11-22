@@ -11013,7 +11013,7 @@ fn append_session_info(
     stats: &vanora_core::SessionStatsSnapshot,
 ) {
     fn line(transcript: &mut Transcript, label: &str, value: &str) {
-        transcript.begin_theme_style("muted", None);
+        transcript.begin_theme_style("dim", None);
         transcript.push_str(label);
         transcript.end_theme_style();
         transcript.push(' ');
@@ -11040,10 +11040,8 @@ fn append_session_info(
         );
     } else if let Some(path) = stats.session_file.as_deref() {
         line(transcript, "File:", &sanitize_single_line(path));
-    } else if stats.session_id.is_none() {
-        line(transcript, "File:", "In-memory");
     } else {
-        line(transcript, "Storage:", "Vanora session store");
+        line(transcript, "File:", "In-memory");
     }
     if let Some(id) = stats.session_id.as_deref() {
         line(transcript, "ID:", &sanitize_single_line(id));
@@ -11094,7 +11092,7 @@ fn append_session_info(
         let cache_rate = (stats.tokens.cache_read as f64 / prompt_tokens as f64) * 100.0;
         line(
             transcript,
-            "Cached:",
+            "  Cached:",
             &format!(
                 "{} ({cache_rate:.1}%)",
                 format_session_integer(stats.tokens.cache_read)
@@ -11111,7 +11109,7 @@ fn append_session_info(
         };
         line(
             transcript,
-            "Uncached:",
+            "  Uncached:",
             &format!("{}{written}", format_session_integer(uncached)),
         );
     }
