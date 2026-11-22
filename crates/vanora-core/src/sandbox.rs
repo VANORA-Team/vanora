@@ -198,6 +198,9 @@ impl SandboxExecutorConfig {
 /// Command executor backed by the OS sandbox.
 pub struct SandboxCommandExecutor {
     config: Arc<SandboxExecutorConfig>,
+    /// The mode new commands run under. Switching it leaves running sessions alone: a
+    /// process that already started keeps the confinement it was given.
+    mode: Arc<StdMutex<SandboxMode>>,
     sessions: Arc<StdMutex<HashMap<String, Arc<SandboxSession>>>>,
     next_session_id: AtomicU64,
     /// Used only for calls that passed the approval gate and requested
@@ -215,13 +218,18 @@ impl SandboxCommandExecutor {
         config.validate()?;
         // Probe the platform backend once so a missing runner or unavailable
         // sandbox falls back to the local executor at session construction.
-        build_sandbox(&config)?;
+        build_sandbox(&config, config.settings.mode)?;
         Ok(Self {
+            mode: Arc::new(StdMutex::new(config.settings.mode)),
             config: Arc::new(config),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             next_session_id: AtomicU64::new(0),
             local: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
         })
+    }
+
+    fn current_mode(&self) -> SandboxMode {
+        *self.mode.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn session(&self, id: &str) -> Result<Arc<SandboxSession>> {
@@ -286,9 +294,10 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             return self.local.execute(request);
         }
         let config = Arc::clone(&self.config);
+        let mode = self.current_mode();
         Box::pin(async move {
             let output = tokio::task::spawn_blocking(move || {
-                run_one_shot(&config, &request, OneShotCapture::Separate)
+                run_one_shot(&config, mode, &request, OneShotCapture::Separate)
             })
             .await
             .context("sandbox command task failed")??;
@@ -308,9 +317,10 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             return self.local.execute_combined(request);
         }
         let config = Arc::clone(&self.config);
+        let mode = self.current_mode();
         Box::pin(async move {
             let output = tokio::task::spawn_blocking(move || {
-                run_one_shot(&config, &request, OneShotCapture::Combined)
+                run_one_shot(&config, mode, &request, OneShotCapture::Combined)
             })
             .await
             .context("sandbox command task failed")??;
@@ -327,6 +337,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             return self.local.execute_combined_stream(request, on_output);
         }
         let config = Arc::clone(&self.config);
+        let mode = self.current_mode();
         Box::pin(async move {
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let stop = Arc::new(AtomicBool::new(false));
@@ -334,6 +345,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let worker = tokio::task::spawn_blocking(move || {
                 run_one_shot(
                     &config,
+                    mode,
                     &request,
                     OneShotCapture::Stream {
                         sender,
@@ -379,8 +391,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let working_directory = request.working_directory.clone();
             let tty = request.tty;
             let timeout = request.timeout;
+            let mode = self.current_mode();
             let session = tokio::task::spawn_blocking(move || -> Result<SandboxSession> {
-                let sandbox = build_sandbox(&config)?;
+                let sandbox = build_sandbox(&config, mode)?;
                 let command = sandbox_command(&config, &command, &working_directory, tty, timeout);
                 let handle = sandbox
                     .run(&command)
@@ -479,15 +492,25 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         })
     }
 
+    fn set_sandbox_mode(&self, mode: SandboxMode) -> bool {
+        // `danger-full-access` is not a sandbox: the caller has to swap in the local
+        // executor, which ends the running sessions.
+        if mode == SandboxMode::DangerFullAccess {
+            return false;
+        }
+        *self.mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+        true
+    }
+
     fn reset_sessions(&self) {
         self.cancel_all_sessions();
         self.local.reset_sessions();
     }
 }
 
-fn build_sandbox(config: &SandboxExecutorConfig) -> Result<Sandbox> {
-    let mut sandbox = SandboxConfig::new(&config.workspace_root)
-        .read_only(config.settings.mode == SandboxMode::ReadOnly);
+fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sandbox> {
+    let mut sandbox =
+        SandboxConfig::new(&config.workspace_root).read_only(mode == SandboxMode::ReadOnly);
     if let Some(runner) = &config.runner {
         sandbox = sandbox.runner(runner);
     }
@@ -606,10 +629,11 @@ impl OneShotSink {
 
 fn run_one_shot(
     config: &SandboxExecutorConfig,
+    mode: SandboxMode,
     request: &ToolCommandRequest,
     capture: OneShotCapture,
 ) -> Result<OneShotOutput> {
-    let sandbox = build_sandbox(config)?;
+    let sandbox = build_sandbox(config, mode)?;
     let command = sandbox_command(
         config,
         &request.command,

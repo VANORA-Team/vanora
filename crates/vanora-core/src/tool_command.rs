@@ -212,6 +212,13 @@ pub trait ToolCommandExecutor: Send + Sync {
     /// replaced. Remote executors should override this to enforce the same
     /// session boundary.
     fn reset_sessions(&self) {}
+
+    /// Switch the sandbox mode in place, keeping running command sessions alive, and
+    /// report whether the switch was possible. Executors that cannot change mode
+    /// without being rebuilt return false, and the caller replaces them instead.
+    fn set_sandbox_mode(&self, _mode: crate::SandboxMode) -> bool {
+        false
+    }
 }
 
 /// Local shell executor used by the CLI and as the default for headless
@@ -229,6 +236,12 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         _git_checkout: &Path,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
         Ok(Arc::new(Self::default()))
+    }
+
+    fn set_sandbox_mode(&self, mode: crate::SandboxMode) -> bool {
+        // A local executor can keep its sessions only while the session still wants an
+        // unconfined command runner.
+        mode == crate::SandboxMode::DangerFullAccess
     }
 
     fn reset_sessions(&self) {

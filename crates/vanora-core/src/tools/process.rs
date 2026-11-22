@@ -12,10 +12,16 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
 const MAX_PROCESS_WAIT: Duration = Duration::from_secs(300);
+
+/// How long `start` waits for initial output before it returns the session id.
+const PROCESS_START_WAIT: Duration = Duration::from_secs(10);
+
+/// How long `read` waits for new output. The call returns as soon as there is any.
+const PROCESS_READ_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) async fn run_process(
     input: &Value,
@@ -26,7 +32,6 @@ pub(super) async fn run_process(
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
     let action = string_arg(input, "action")?;
-    let wait = process_wait(input)?;
     match action {
         "start" => {
             validate_process_fields(
@@ -51,6 +56,7 @@ pub(super) async fn run_process(
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
                 result = executor.working_directory(root) => result?,
             };
+            let wait = process_wait(input, PROCESS_START_WAIT)?;
             let snapshot = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
@@ -72,6 +78,7 @@ pub(super) async fn run_process(
         "read" => {
             validate_process_fields(input, &["action", "sessionId", "waitMs"])?;
             let session_id = string_arg(input, "sessionId")?;
+            let wait = process_wait(input, PROCESS_READ_WAIT)?;
             let snapshot = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
@@ -104,9 +111,9 @@ pub(super) async fn run_process(
     }
 }
 
-fn process_wait(input: &Value) -> Result<Duration> {
+fn process_wait(input: &Value, default: Duration) -> Result<Duration> {
     match input.get("waitMs") {
-        None => Ok(Duration::from_secs(1)),
+        None => Ok(default),
         Some(value) => {
             let max_milliseconds = MAX_PROCESS_WAIT.as_millis();
             let milliseconds = value.as_u64().with_context(|| {
@@ -158,6 +165,11 @@ fn process_snapshot_result(
 pub(super) fn format_process_snapshot(
     mut snapshot: ToolCommandSessionSnapshot,
 ) -> (String, Option<String>, Option<Value>) {
+    let session_id = snapshot.id.clone();
+    let (status, exit_code) = match snapshot.status {
+        ToolCommandSessionStatus::Running => ("running", None),
+        ToolCommandSessionStatus::Exited { exit_code } => ("exited", exit_code),
+    };
     let combined = snapshot.combined_output_text.take().unwrap_or_else(|| {
         let bytes = snapshot.combined_output.take().unwrap_or_else(|| {
             let mut bytes = snapshot.stdout;
@@ -215,7 +227,7 @@ pub(super) fn format_process_snapshot(
             snapshot.id
         )),
     }
-    let details = if truncation.truncated || discarded_bytes > 0 {
+    let mut details = if truncation.truncated || discarded_bytes > 0 {
         truncation_details(
             usize::try_from(truncation.total_bytes)
                 .unwrap_or(usize::MAX)
@@ -228,8 +240,15 @@ pub(super) fn format_process_snapshot(
             }),
             "Process sessions retain only bounded recent output; discarded output was not saved.",
         )
+        .unwrap_or_else(|| json!({}))
     } else {
-        None
+        json!({})
     };
-    (output, output_for_event, details)
+    details["sessionId"] = json!(session_id);
+    details["status"] = json!(status);
+    details["exitCode"] = match exit_code {
+        Some(code) => json!(code),
+        None => Value::Null,
+    };
+    (output, output_for_event, Some(details))
 }

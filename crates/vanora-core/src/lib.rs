@@ -2349,7 +2349,9 @@ pub(crate) fn active_system_prompt(
     // sandbox exists but is bypassed must report it as inactive here rather
     // than leaving two sources of truth to disagree.
     let sandbox_active = boundary == crate::permissions::Boundary::InsideSandbox;
-    let context = permissions.context(boundary).with_sandbox_active(sandbox_active);
+    let context = permissions
+        .context(boundary)
+        .with_sandbox_active(sandbox_active);
     format!(
         "{with_plan}\n\n<permissions instructions>\n{}\n</permissions instructions>",
         crate::permissions::render_permissions_instructions(&context).trim_end()
@@ -2407,6 +2409,11 @@ fn rebuild_command_executor_for_session(
     permission: &mut SessionPermissions,
 ) -> SandboxMode {
     let sandbox_mode = permission.effective_sandbox_mode();
+    // A permission change updates the executor's mode in place, so commands already
+    // running keep the confinement they started with instead of being killed.
+    if command_executor.set_sandbox_mode(sandbox_mode) {
+        return sandbox_mode;
+    }
     let mut sandbox_active = false;
     let executor = build_command_executor(tool_dir, sandbox_mode, &mut sandbox_active);
     command_executor.reset_sessions();
