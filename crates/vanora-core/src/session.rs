@@ -1221,6 +1221,26 @@ impl AgentSession {
         self.background_subagents.subscribe()
     }
 
+    /// List independent sessions registered for team messaging.
+    pub fn team_sessions(&self) -> Vec<crate::team::TeamSession> {
+        self.subagent_config
+            .agent_user_dir
+            .parent()
+            .map(|parent| parent.join("team"))
+            .and_then(|root| crate::team::list(&root).ok())
+            .unwrap_or_default()
+    }
+
+    /// List shared team tasks.
+    pub fn team_tasks(&self) -> Vec<crate::team::TeamTask> {
+        self.subagent_config
+            .agent_user_dir
+            .parent()
+            .map(|parent| parent.join("team"))
+            .and_then(|root| crate::team::list_tasks(&root).ok())
+            .unwrap_or_default()
+    }
+
     /// Return the live codemode cells for the `/workflows` view.
     pub fn workflow_cells(&self) -> Vec<crate::codemode::WorkflowCellSnapshot> {
         crate::codemode::workflow_cells()

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 const SESSION_TTL_SECS: u64 = 300;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct TeamSession {
+pub struct TeamSession {
     pub id: String,
     pub updated_at: u64,
 }
@@ -199,9 +199,18 @@ mod tests {
             std::slice::from_ref(&first.id),
         )?;
         assert!(claim_task(directory.path(), &second.id, "worker").is_err());
-        update_task(directory.path(), &first.id, Some("completed"), None, None, None)?;
+        update_task(
+            directory.path(),
+            &first.id,
+            Some("completed"),
+            None,
+            None,
+            None,
+        )?;
         assert_eq!(
-            claim_task(directory.path(), &second.id, "worker")?.owner.as_deref(),
+            claim_task(directory.path(), &second.id, "worker")?
+                .owner
+                .as_deref(),
             Some("worker")
         );
         assert_eq!(list_tasks(directory.path())?.len(), 2);
@@ -212,15 +221,13 @@ mod tests {
     fn unknown_session_is_refused() -> Result<()> {
         let directory = tempfile::tempdir()?;
         register(directory.path(), "session-a")?;
-        assert!(
-            send(directory.path(), "session-a", "missing", "hello", "steer").is_err()
-        );
+        assert!(send(directory.path(), "session-a", "missing", "hello", "steer").is_err());
         Ok(())
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct TeamTask {
+pub struct TeamTask {
     pub id: String,
     pub title: String,
     #[serde(default)]
