@@ -1730,22 +1730,18 @@ async fn execute_shell_command(
     Ok((!value.is_empty()).then_some(value))
 }
 
+/// The Windows bash for `!command` values, found by the same lookup as the
+/// tools' shell (`crate::tool_shell`). Unlike the tools, these values also
+/// accept WSL's legacy launcher, which gets the command on standard input.
 #[cfg(windows)]
 fn configured_windows_bash() -> Option<(Command, bool)> {
-    let mut candidates = Vec::new();
-    if let Some(program_files) = env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(program_files).join("Git\\bin\\bash.exe"));
-    }
-    if let Some(program_files_x86) = env::var_os("ProgramFiles(x86)") {
-        candidates.push(PathBuf::from(program_files_x86).join("Git\\bin\\bash.exe"));
-    }
-    candidates.extend(
-        env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .map(|directory| directory.join("bash.exe")),
-    );
+    use crate::tool_shell::{is_legacy_wsl_bash_path, windows_bash_candidates};
 
-    let shell_path = candidates.into_iter().find(|path| path.exists())?;
-    let command_on_stdin = is_legacy_wsl_bash_path(&shell_path);
+    let shell_path = windows_bash_candidates(|name| env::var_os(name))
+        .into_iter()
+        .find(|path| path.exists())?;
+    let command_on_stdin =
+        is_legacy_wsl_bash_path(&shell_path, env::var_os("SystemRoot").as_deref());
     let mut shell = Command::new(&shell_path);
     if command_on_stdin {
         shell.arg("-s");
@@ -1753,36 +1749,6 @@ fn configured_windows_bash() -> Option<(Command, bool)> {
         shell.arg("-c");
     }
     Some((shell, command_on_stdin))
-}
-
-#[cfg(windows)]
-fn is_legacy_wsl_bash_path(path: &Path) -> bool {
-    fn normalized(path: &Path) -> String {
-        path.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    }
-
-    let path = normalized(path);
-    if let Some(system_root) = env::var_os("SystemRoot") {
-        let root = PathBuf::from(system_root);
-        return ["System32", "Sysnative"]
-            .iter()
-            .any(|directory| normalized(&root.join(directory).join("bash.exe")) == path);
-    }
-
-    [
-        "\\windows\\system32\\bash.exe",
-        "\\windows\\sysnative\\bash.exe",
-    ]
-    .iter()
-    .any(|suffix| {
-        path.len() == suffix.len() + 2
-            && path.as_bytes().get(1) == Some(&b':')
-            && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && path.ends_with(suffix)
-    })
 }
 
 #[cfg(windows)]

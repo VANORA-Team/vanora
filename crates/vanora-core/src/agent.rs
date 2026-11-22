@@ -37,7 +37,25 @@ use crate::{
     tools,
 };
 
-pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Use read to examine files instead of cat or sed. Use edit for targeted changes and batch changes to one file in one call. Use write only for new files or complete rewrites. Use ls to inspect a directory, find to locate paths by glob, and grep to search file contents; these file tools respect ignore rules and stay inside the working directory. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as its current directory. Use bash for short commands. Use process to start long-running commands that should keep running while you continue the conversation; read their output only when useful, and terminate sessions you started when they are no longer needed. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for the persistent objective of substantial multi-step work: define how success will be checked, record progress, and only complete it with concrete evidence. Pause, resume, or clear a goal only when the user explicitly asks. Use todo to keep an actionable checklist for work with multiple concrete steps, and update item statuses as work progresses. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
+/// The default system prompt before its sentence about the shell.
+const SYSTEM_PROMPT_BEFORE_SHELL: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Use read to examine files instead of cat or sed. Use edit for targeted changes and batch changes to one file in one call. Use write only for new files or complete rewrites. Use ls to inspect a directory, find to locate paths by glob, and grep to search file contents; these file tools respect ignore rules and stay inside the working directory. Explain the result clearly. File tools resolve paths inside the working directory.";
+
+/// The default system prompt after its sentence about the shell.
+const SYSTEM_PROMPT_AFTER_SHELL: &str = "Use bash for short commands. Use process to start long-running commands that should keep running while you continue the conversation; read their output only when useful, and terminate sessions you started when they are no longer needed. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for the persistent objective of substantial multi-step work: define how success will be checked, record progress, and only complete it with concrete evidence. Pause, resume, or clear a goal only when the user explicitly asks. Use todo to keep an actionable checklist for work with multiple concrete steps, and update item statuses as work progresses. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
+
+/// The system prompt used when no custom prompt replaces it. It names the
+/// shell that runs commands on this machine, as the tool descriptions do.
+pub(crate) fn default_system_prompt() -> &'static str {
+    static PROMPT: OnceLock<String> = OnceLock::new();
+    PROMPT.get_or_init(|| system_prompt_for_shell(crate::tool_shell::tool_shell()))
+}
+
+fn system_prompt_for_shell(shell: &crate::tool_shell::ToolShell) -> String {
+    format!(
+        "{SYSTEM_PROMPT_BEFORE_SHELL} {} {SYSTEM_PROMPT_AFTER_SHELL}",
+        shell.system_prompt_sentence()
+    )
+}
 
 pub(crate) fn build_system_prompt(
     custom_prompt: Option<&str>,
@@ -46,7 +64,7 @@ pub(crate) fn build_system_prompt(
 ) -> String {
     let mut prompt = custom_prompt
         .filter(|prompt| !prompt.is_empty())
-        .unwrap_or(SYSTEM_PROMPT)
+        .unwrap_or(default_system_prompt())
         .to_owned();
     for addition in append_system_prompt.iter().filter(|text| !text.is_empty()) {
         prompt.push_str("\n\n");
@@ -77,7 +95,7 @@ mod permissions_prompt_tests {
         // The block reflects per-turn sandbox state; baking it into the static
         // prompt would ship a stale answer after the sandbox changes.
         let built = build_system_prompt(None, &[], &[]);
-        for prompt in [SYSTEM_PROMPT, built.as_str()] {
+        for prompt in [default_system_prompt(), built.as_str()] {
             assert!(
                 !prompt.contains("<permissions instructions>"),
                 "static prompt must not embed the per-turn permissions block"
@@ -3216,5 +3234,31 @@ mod compaction_event_tests {
             "request_too_large",
             Some(&response)
         ));
+    }
+}
+
+#[cfg(test)]
+mod system_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn default_prompt_names_the_shell_that_runs_commands() {
+        let prompt = build_system_prompt(None, &[], &[]);
+        let sentence = crate::tool_shell::tool_shell().system_prompt_sentence();
+        assert!(prompt.contains(&sentence), "{prompt}");
+        assert!(
+            prompt.contains(&format!(
+                "inside the working directory. {sentence} Use bash for short commands."
+            )),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn custom_prompt_replaces_the_default() {
+        assert_eq!(
+            build_system_prompt(Some("Be brief."), &[], &[]),
+            "Be brief."
+        );
     }
 }

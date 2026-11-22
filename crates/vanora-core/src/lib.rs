@@ -45,6 +45,7 @@ mod tool_command;
 mod tool_fs;
 mod tool_image;
 mod tool_sampling;
+mod tool_shell;
 pub mod tools;
 
 use std::collections::{HashMap, VecDeque};
@@ -1083,7 +1084,7 @@ impl SubagentConfig {
             codemode_mode: CodeModeMode::On,
             codemode_inline_budget: None,
             tool_execution_mode: config.tool_execution_mode,
-            system_prompt: agent::SYSTEM_PROMPT.to_owned(),
+            system_prompt: agent::default_system_prompt().to_owned(),
         }
     }
 
@@ -6346,7 +6347,7 @@ module.exports = function (vanora) {
         let mut output = String::new();
         let result = resumed
             .execute_bash_rpc(
-                "pwd",
+                print_working_directory_command(),
                 true,
                 &mut |delta| {
                     output.push_str(delta);
@@ -6357,15 +6358,42 @@ module.exports = function (vanora) {
             .await
             .unwrap();
         assert_eq!(
-            result.output.trim(),
-            project.to_string_lossy(),
+            printed_directory(&result.output),
+            project,
             "bash must start in the session working directory"
         );
-        assert_eq!(output.trim(), project.to_string_lossy());
+        assert_eq!(printed_directory(&output), project);
 
         let explicit =
             AgentSession::resume_with_tool_dir(run_config(&elsewhere), store, id).unwrap();
         assert_eq!(explicit.tool_dir, elsewhere);
+    }
+
+    /// A command that prints the shell's working directory as a native path.
+    fn print_working_directory_command() -> &'static str {
+        #[cfg(windows)]
+        {
+            match crate::tool_shell::tool_shell().kind() {
+                crate::tool_shell::ToolShellKind::WindowsPowerShell => "(Get-Location).Path",
+                // Git Bash's `pwd` prints `/c/...`; `-W` prints `C:/...`.
+                _ => "pwd -W",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            "pwd"
+        }
+    }
+
+    /// The directory a shell printed. Windows spells one directory several
+    /// ways (`C:/x`, `C:\x`, `\\?\C:\x`), so there it is canonicalized.
+    fn printed_directory(output: &str) -> PathBuf {
+        let path = PathBuf::from(output.trim());
+        if cfg!(windows) {
+            path.canonicalize().unwrap_or(path)
+        } else {
+            path
+        }
     }
 
     fn vanora_core_session_cwd(store: &SessionStore, id: SessionId) -> Option<PathBuf> {

@@ -23,7 +23,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
-use crate::tool_fs::ToolPath;
+use crate::{tool_fs::ToolPath, tool_shell::tool_shell};
 
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_ACTIVE_SESSIONS: usize = 32;
@@ -766,21 +766,8 @@ where
     });
 }
 
-#[cfg(not(windows))]
 fn pty_command(command: &str) -> CommandBuilder {
-    let mut builder = CommandBuilder::new("bash");
-    builder.arg("-lc");
-    builder.arg(command);
-    builder
-}
-
-#[cfg(windows)]
-fn pty_command(command: &str) -> CommandBuilder {
-    let mut builder = CommandBuilder::new("powershell");
-    builder.arg("-NoProfile");
-    builder.arg("-Command");
-    builder.arg(command);
-    builder
+    tool_shell().pty_command(command)
 }
 
 fn spawn_pty_reader(mut reader: Box<dyn StdRead + Send>, session: Arc<LocalCommandSession>) {
@@ -1369,18 +1356,8 @@ fn local_path(path: &ToolPath) -> PathBuf {
     PathBuf::from(path.as_str())
 }
 
-#[cfg(not(windows))]
 fn shell_command(command: &str) -> Command {
-    let mut process = Command::new("bash");
-    process.arg("-lc").arg(command);
-    configure_process_group(&mut process);
-    process
-}
-
-#[cfg(windows)]
-fn shell_command(command: &str) -> Command {
-    let mut process = Command::new("powershell");
-    process.arg("-NoProfile").arg("-Command").arg(command);
+    let mut process = tool_shell().command(command);
     configure_process_group(&mut process);
     process
 }
@@ -1454,6 +1431,120 @@ mod tests {
             })
             .await?;
         assert_eq!(output.exit_code, Some(143));
+        Ok(())
+    }
+
+    /// The local executor runs commands in the shell that the tool
+    /// descriptions and the system prompt name, in the working directory.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_commands_run_in_the_shell_the_model_is_told_about() -> Result<()> {
+        use crate::tool_shell::ToolShellKind;
+
+        let kind = tool_shell().kind();
+        let command = match kind {
+            ToolShellKind::WindowsBash => "echo \"bash:${BASH_VERSION%%.*}\" && cat marker.txt",
+            ToolShellKind::WindowsPowerShell => {
+                "Write-Output \"powershell:$($PSVersionTable.PSEdition)\"; Get-Content marker.txt"
+            }
+            ToolShellKind::UnixBash => panic!("Windows resolved Unix bash"),
+        };
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("marker.txt"),
+            "in the working directory\n",
+        )?;
+        let output = LocalToolCommandExecutor::default()
+            .execute(ToolCommandRequest {
+                command: command.to_owned(),
+                working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
+                timeout: Some(Duration::from_secs(60)),
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.exit_code,
+            Some(0),
+            "stdout {stdout:?}, stderr {stderr:?}"
+        );
+        let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+        match kind {
+            ToolShellKind::WindowsBash => {
+                let version = lines[0].strip_prefix("bash:").unwrap_or_default();
+                assert!(version.parse::<u32>().is_ok(), "{stdout:?}");
+            }
+            _ => assert_eq!(lines[0], "powershell:Desktop", "{stdout:?}"),
+        }
+        assert_eq!(lines[1], "in the working directory", "{stdout:?}");
+        Ok(())
+    }
+
+    /// Git Bash writes UTF-8, which the executor decodes as such.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_bash_output_is_utf8() -> Result<()> {
+        if tool_shell().kind() != crate::tool_shell::ToolShellKind::WindowsBash {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let output = LocalToolCommandExecutor::default()
+            .execute(ToolCommandRequest {
+                command: "echo 中文 €".to_owned(),
+                working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
+                timeout: Some(Duration::from_secs(60)),
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        assert_eq!(String::from_utf8(output.stdout)?.trim(), "中文 €");
+        Ok(())
+    }
+
+    /// TTY sessions start the same shell through the PTY.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_tty_session_runs_the_tool_shell() -> Result<()> {
+        use crate::tool_shell::ToolShellKind;
+
+        let command = match tool_shell().kind() {
+            ToolShellKind::WindowsBash => "echo \"tty:${BASH_VERSION%%.*}\"",
+            _ => "Write-Output \"tty:$($PSVersionTable.PSEdition)\"",
+        };
+        let executor = LocalToolCommandExecutor::default();
+        let directory = tempfile::tempdir()?;
+        let mut snapshot = executor
+            .start_session(ToolCommandSessionStart {
+                command: command.to_owned(),
+                working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
+                initial_wait: Duration::from_millis(500),
+                timeout: Some(Duration::from_secs(60)),
+                tty: true,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        let id = snapshot.id.clone();
+        let mut text = snapshot.combined_output_text.clone().unwrap_or_default();
+        for _ in 0..40 {
+            if matches!(snapshot.status, ToolCommandSessionStatus::Exited { .. }) {
+                break;
+            }
+            snapshot = executor
+                .read_session(&id, Duration::from_millis(250))
+                .await?;
+            text.push_str(snapshot.combined_output_text.as_deref().unwrap_or_default());
+        }
+        let _ = executor.terminate_session(&id).await;
+        let expected = match tool_shell().kind() {
+            ToolShellKind::WindowsBash => "tty:",
+            _ => "tty:Desktop",
+        };
+        assert!(text.contains(expected), "tty output was {text:?}");
+        assert!(
+            matches!(snapshot.status, ToolCommandSessionStatus::Exited { .. }),
+            "{:?}",
+            snapshot.status
+        );
         Ok(())
     }
 }

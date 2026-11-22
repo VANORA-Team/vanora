@@ -162,6 +162,7 @@ fn limit_output_with_details(output: String) -> (String, Option<Value>) {
 }
 
 pub(crate) fn definitions() -> Vec<ToolSpec> {
+    let shell = crate::tool_shell::tool_shell();
     let subagent_task = json!({
         "type":"object",
         "properties":{
@@ -218,7 +219,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: "Run a shell command with the working directory as its current directory and wait for it to finish. Use this for commands that end on their own; put a command that should keep running (a server, a watch, an interactive program) in the process tool instead. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
+            description: format!("{} It waits for the command to finish. Use this for commands that end on their own; put a command that should keep running (a server, a watch, an interactive program) in the process tool instead. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
             input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -232,7 +233,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "read", "write", "terminate"]},
-                    "command": {"type": "string", "description": "Shell command to start."},
+                    "command": {"type": "string", "description": shell.process_command_description()},
                     "sessionId": {"type": "string", "description": "ID returned by process start."},
                     "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
                     "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Wait before yielding output. `start` defaults to 10000 ms, effective range 250-30000 ms; an empty `read` defaults to 5000 ms and may wait up to 300000 ms."},
