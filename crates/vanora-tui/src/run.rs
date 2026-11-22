@@ -951,13 +951,14 @@ pub async fn run() -> Result<()> {
             &terminal_rx,
         )? {
             // Every terminal event repaints the frame, except a left drag that repeats the cell
-            // or the scrollbar row the pointer already covers: that paints the frame that is
-            // already on screen.
-            changed |= !repeats_transcript_drag(
-                &terminal_event,
-                &tabs[active_tab].app,
-                &last_rows.transcript,
-            );
+            // or the scrollbar row the pointer already covers, and a pointer move that stays in
+            // the cell it already landed on: those paint the frame that is already on screen.
+            changed |= !repeats_pointer_cell(&terminal_event, &tabs[active_tab].app)
+                && !repeats_transcript_drag(
+                    &terminal_event,
+                    &tabs[active_tab].app,
+                    &last_rows.transcript,
+                );
             // Hit rows are the ones the terminal is currently showing.
             let tool_detail_rows = &last_rows.tool_details;
             let thinking_run_rows = &last_rows.thinking_runs;
@@ -972,6 +973,9 @@ pub async fn run() -> Result<()> {
                 }
                 Event::FocusLost => {
                     terminal_io.set_terminal_focused(false);
+                    // Pointer reports stop while the terminal is unfocused, so the hover it left
+                    // behind ends here; an `Auto` track then fades after the hide delay.
+                    set_pointer(&mut tabs[active_tab].app, &last_rows.transcript, None);
                 }
                 Event::Resize(columns, rows) => {
                     width = columns;
@@ -2769,6 +2773,15 @@ pub async fn run() -> Result<()> {
                         let tab_id = tabs[active_tab].id;
                         request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
                     }
+                    MouseEventKind::Moved => {
+                        // A bare pointer move follows the hover cell only: it starts no selection
+                        // or click and leaves the scroll offset alone.
+                        set_pointer(
+                            &mut tabs[active_tab].app,
+                            transcript_rows,
+                            Some((mouse.column, mouse.row)),
+                        );
+                    }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         // Scrolling changes the text under the highlight, so a prompt screen
                         // selection ends with the frame that painted it.
@@ -2856,7 +2869,9 @@ pub async fn run() -> Result<()> {
         }
         if terminal_io.generation() != seen_generation {
             // The terminal was left and re-entered (suspend, external editor), which
-            // always follows a terminal event, so the frame is already due.
+            // always follows a terminal event, so the frame is already due. No pointer report
+            // arrives while the terminal is gone, so the hover ends with the old generation.
+            set_pointer(&mut tabs[active_tab].app, &last_rows.transcript, None);
             dirty = true;
         }
         if dirty && clock.is_due(Instant::now()) {

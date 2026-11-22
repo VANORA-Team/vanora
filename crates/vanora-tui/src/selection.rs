@@ -336,6 +336,36 @@ pub(crate) fn repeats_transcript_drag(event: &Event, app: &App, rows: &Transcrip
         None => true,
     }
 }
+
+/// Moves the hover cell to `pointer` and marks scroll activity when the pointer leaves the
+/// scrollbar track.
+///
+/// A bare pointer report only follows the hover: it starts no selection, click, or scroll. Leaving
+/// the track keeps an `Auto` track for the hide delay a scroll gets, the way pi marks scroll
+/// activity when the hover ends.
+pub(crate) fn set_pointer(app: &mut App, rows: &TranscriptRows, pointer: Option<(u16, u16)>) {
+    let previous = app.pointer;
+    app.pointer = pointer;
+    let on_track = |(column, row): (u16, u16)| {
+        rows.scrollbar
+            .is_some_and(|scrollbar| scrollbar.hovered(column, row))
+    };
+    if previous.is_some_and(on_track) && !pointer.is_some_and(on_track) {
+        app.mark_transcript_scroll(Instant::now());
+    }
+}
+
+/// Whether `event` is a pointer move that stays in the cell the last report landed on, so the
+/// frame it would paint is already on screen.
+pub(crate) fn repeats_pointer_cell(event: &Event, app: &App) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse)
+            if matches!(mouse.kind, MouseEventKind::Moved)
+                && app.pointer == Some((mouse.column, mouse.row))
+    )
+}
+
 /// The visible text of `line`, dropping the zero-width terminal sequences a span may carry.
 pub(crate) fn line_text(line: &Line<'_>) -> String {
     let mut text = String::new();

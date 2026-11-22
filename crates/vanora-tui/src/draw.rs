@@ -365,6 +365,24 @@ pub(crate) fn draw_transcript_lines(
         }
         row += 1;
     }
+    let scrollbar_column =
+        widgets::scrollbar::transcript_column(frame.area().width, app.scrollbar_mode);
+    let thumb = widgets::scrollbar::thumb_rows(output_rows, total, start).unwrap_or(0..output_rows);
+    let scrollbar = scrollbar_column.map(|column| TranscriptScrollbar {
+        column,
+        first_row: transcript_start.min(usize::from(u16::MAX)) as u16,
+        rows: output_rows.min(usize::from(u16::MAX)) as u16,
+        thumb_start: thumb.start.min(usize::from(u16::MAX)) as u16,
+        thumb_rows: (thumb.end - thumb.start).min(usize::from(u16::MAX)) as u16,
+        max_offset: total.saturating_sub(output_rows),
+        scroll,
+    });
+    // The pointer resting on the track keeps an `Auto` track on screen, so the geometry exists
+    // before the visibility it decides, the way pi reveals a hidden auto track on hover.
+    let scrollbar_hovered = scrollbar.is_some_and(|scrollbar| {
+        app.pointer
+            .is_some_and(|(column, row)| scrollbar.hovered(column, row))
+    });
     let scrollbar_visible = widgets::scrollbar::is_visible(
         app.scrollbar_mode,
         output_rows,
@@ -372,14 +390,13 @@ pub(crate) fn draw_transcript_lines(
         Instant::now(),
         app.transcript_scroll_activity,
         app.transcript_scrollbar_drag,
+        scrollbar_hovered,
     );
-    if let Some(column) =
-        widgets::scrollbar::transcript_column(frame.area().width, app.scrollbar_mode)
-    {
+    if let Some(scrollbar) = scrollbar {
         widgets::scrollbar::paint(
             frame.buffer_mut(),
             transcript_start,
-            column,
+            scrollbar.column,
             output_rows,
             total,
             start,
@@ -388,17 +405,7 @@ pub(crate) fn draw_transcript_lines(
         );
         // A press on that column drags the track, which scrolls the window this paint follows.
         if scrollbar_visible {
-            let thumb =
-                widgets::scrollbar::thumb_rows(output_rows, total, start).unwrap_or(0..output_rows);
-            hits.transcript.scrollbar = Some(TranscriptScrollbar {
-                column,
-                first_row: transcript_start.min(usize::from(u16::MAX)) as u16,
-                rows: output_rows.min(usize::from(u16::MAX)) as u16,
-                thumb_start: thumb.start.min(usize::from(u16::MAX)) as u16,
-                thumb_rows: (thumb.end - thumb.start).min(usize::from(u16::MAX)) as u16,
-                max_offset: total.saturating_sub(output_rows),
-                scroll,
-            });
+            hits.transcript.scrollbar = Some(scrollbar);
         }
     }
     hits

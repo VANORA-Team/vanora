@@ -13942,6 +13942,172 @@ fn the_auto_scrollbar_activity_expires_after_the_hide_delay() {
 }
 
 #[test]
+fn mouse_tracking_reports_every_pointer_move_outside_a_multiplexer() {
+    assert_eq!(
+        mouse_tracking_sequence(false, false, false, "xterm-256color"),
+        "\x1b[?1003h\x1b[?1002h",
+        "all-motion tracking turns on so the hover sees every cell"
+    );
+}
+
+#[test]
+fn mouse_tracking_turns_all_motion_off_on_exit() {
+    assert_eq!(MOUSE_TRACKING_OFF, "\x1b[?1003l");
+}
+
+#[test]
+fn a_terminal_multiplexer_keeps_button_mouse_tracking() {
+    for (tmux, zellij, sty, term) in [
+        (true, false, false, "xterm-256color"),
+        (false, true, false, "xterm-256color"),
+        (false, false, true, "xterm-256color"),
+        (false, false, false, "tmux-256color"),
+        (false, false, false, "screen-256color"),
+    ] {
+        assert_eq!(
+            mouse_tracking_sequence(tmux, zellij, sty, term),
+            "\x1b[?1003l\x1b[?1002h",
+            "{term} forwards every motion report to its own panes, so 1003 stays off"
+        );
+    }
+}
+
+fn hover_test_rows() -> TranscriptRows {
+    TranscriptRows {
+        first_row: 0,
+        first_line: 0,
+        left_pad: 0,
+        width: 10,
+        rows: vec![" row ".to_owned()],
+        scrollbar: Some(TranscriptScrollbar {
+            column: 9,
+            first_row: 0,
+            rows: 6,
+            thumb_start: 0,
+            thumb_rows: 2,
+            max_offset: 30,
+            scroll: TranscriptScroll::Transcript,
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_mouse_move_only_updates_the_hover_cell() {
+    let mut app = test_app();
+    app.scroll_from_bottom = 3;
+    let rows = hover_test_rows();
+
+    set_pointer(&mut app, &rows, Some((4, 2)));
+
+    assert_eq!(app.pointer, Some((4, 2)));
+    assert!(
+        app.transcript_selection.is_none(),
+        "a pointer move starts no selection"
+    );
+    assert!(
+        !app.transcript_scrollbar_drag,
+        "a pointer move grabs nothing"
+    );
+    assert_eq!(
+        app.scroll_from_bottom, 3,
+        "a pointer move leaves the scroll offset alone"
+    );
+    assert!(
+        app.transcript_scroll_activity.is_none(),
+        "moving over the rows starts no hide delay"
+    );
+}
+
+#[test]
+fn a_mouse_move_that_stays_in_its_cell_repaints_nothing() {
+    let mut app = test_app();
+    app.pointer = Some((4, 2));
+
+    assert!(repeats_pointer_cell(
+        &Event::Mouse(mouse_event(MouseEventKind::Moved, 2, 4)),
+        &app
+    ));
+    assert!(!repeats_pointer_cell(
+        &Event::Mouse(mouse_event(MouseEventKind::Moved, 3, 4)),
+        &app
+    ));
+    assert!(
+        !repeats_pointer_cell(&Event::Mouse(left_drag(2, 4)), &app),
+        "a drag repeats through its own check"
+    );
+}
+
+#[test]
+fn hovering_the_scrollbar_shows_auto_without_a_scroll() {
+    init_test_theme();
+    let mut app = test_app();
+    let body = text::raw_rows(&"line\n".repeat(20));
+
+    let (_, hidden) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, false, ImageProtocol::Off);
+    assert!(
+        hidden.transcript.scrollbar.is_none(),
+        "without a scroll or a hover no track is drawn"
+    );
+
+    app.pointer = Some((19, 2));
+    let (hovered, hits) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, false, ImageProtocol::Off);
+    assert_eq!(
+        column_symbols(&hovered, 19),
+        "││││┃┃",
+        "the pointer on the track holds the auto track on screen"
+    );
+    assert!(
+        hits.transcript.scrollbar.is_some(),
+        "the hovered track reports the cells a press can grab"
+    );
+
+    app.pointer = Some((5, 2));
+    let (_, left) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, false, ImageProtocol::Off);
+    assert!(
+        left.transcript.scrollbar.is_none(),
+        "off the track and past the activity window nothing is drawn"
+    );
+}
+
+#[test]
+fn leaving_a_hovered_scrollbar_keeps_auto_visible_for_the_hide_delay() {
+    init_test_theme();
+    let mut app = test_app();
+    app.pointer = Some((19, 2));
+    let body = text::raw_rows(&"line\n".repeat(20));
+    let (_, hovered) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, false, ImageProtocol::Off);
+
+    set_pointer(&mut app, &hovered.transcript, Some((5, 2)));
+    assert!(
+        app.transcript_scroll_activity.is_some(),
+        "leaving the track starts the hide delay a scroll gets"
+    );
+    let (_, lingering) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, false, ImageProtocol::Off);
+    assert!(
+        lingering.transcript.scrollbar.is_some(),
+        "the track stays for the delay after the pointer leaves"
+    );
+
+    let left = app
+        .transcript_scroll_activity
+        .expect("leaving the track marked activity");
+    assert!(!app.expire_transcript_scroll_activity(left + Duration::from_millis(999)));
+    assert!(app.expire_transcript_scroll_activity(left + widgets::scrollbar::AUTO_HIDE_DELAY));
+    let (_, gone) =
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, false, ImageProtocol::Off);
+    assert!(
+        gone.transcript.scrollbar.is_none(),
+        "once the delay expires the auto track fades"
+    );
+}
+
+#[test]
 fn program_status_reports_a_run_with_the_session_name() {
     let mut app = test_app();
     app.session_name = Some("Fix login".to_owned());

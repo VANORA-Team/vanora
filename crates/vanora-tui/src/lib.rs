@@ -5426,6 +5426,9 @@ struct App {
     transcript_scrollbar_grab: usize,
     /// When the transcript last scrolled, which keeps the `Auto` scrollbar on screen briefly.
     transcript_scroll_activity: Option<Instant>,
+    /// The screen cell the newest pointer report landed on: a bare pointer move updates it and the
+    /// scrollbar hover reads it, so a `Moved` report never starts a selection or a click.
+    pointer: Option<(u16, u16)>,
     /// The text the last transcript paint extracted from the document, reused while a frame paints
     /// the same lines.
     /// The overlay rows the last frame built, with the state they were built from, so a frame with
@@ -6324,6 +6327,7 @@ impl App {
             transcript_scrollbar_drag: false,
             transcript_scrollbar_grab: 0,
             transcript_scroll_activity: None,
+            pointer: None,
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -9951,6 +9955,44 @@ impl TerminalIo {
     }
 }
 
+/// The mouse tracking modes fullscreen leaves on after crossterm's `EnableMouseCapture` outside a
+/// terminal multiplexer: all-motion tracking (1003) reports every pointer move, which the hover
+/// needs, while button-event tracking (1002) still reports drags and the wheel.
+const MOUSE_TRACKING_ALL_MOTION: &str = "\x1b[?1003h\x1b[?1002h";
+
+/// The modes inside a terminal multiplexer, which forwards pointer reports to its own panes: button
+/// drags and the wheel stay, and all-motion tracking stays off so pointing the mouse reports
+/// nothing.
+const MOUSE_TRACKING_BUTTON_MOTION: &str = "\x1b[?1003l\x1b[?1002h";
+
+/// The exit sequence that turns all-motion tracking off again before `DisableMouseCapture` drops
+/// the remaining mouse modes.
+const MOUSE_TRACKING_OFF: &str = "\x1b[?1003l";
+
+/// The mouse tracking sequence fullscreen writes after crossterm's `EnableMouseCapture`.
+///
+/// A bare terminal reports every pointer move (1003), which the scrollbar hover follows. Pi keeps
+/// 1002 only under `tmux`, `zellij`, and `screen`, where every report is forwarded through the
+/// multiplexer; this mirrors that choice.
+fn mouse_tracking_sequence(tmux: bool, zellij: bool, sty: bool, term: &str) -> &'static str {
+    let multiplexed =
+        tmux || zellij || sty || term.starts_with("tmux") || term.starts_with("screen");
+    if multiplexed {
+        MOUSE_TRACKING_BUTTON_MOTION
+    } else {
+        MOUSE_TRACKING_ALL_MOTION
+    }
+}
+
+fn terminal_mouse_tracking_sequence() -> &'static str {
+    mouse_tracking_sequence(
+        env::var_os("TMUX").is_some(),
+        env::var_os("ZELLIJ").is_some(),
+        env::var_os("STY").is_some(),
+        &env::var("TERM").unwrap_or_default().to_ascii_lowercase(),
+    )
+}
+
 impl TerminalSession {
     fn enter(tui_mode: preferences::TuiMode) -> Result<Self> {
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
@@ -10061,12 +10103,13 @@ impl TerminalSession {
         }
         #[cfg(unix)]
         // EnableMouseCapture turns on normal tracking (1000), button-event tracking (1002) and
-        // all-motion tracking (1003). Drag selection needs the motion events a held button
-        // reports, so keep 1002 on; 1003 stays off so pointing the mouse without a button held
-        // still reports nothing. Main-screen mode leaves the mouse to the terminal so its wheel
-        // and selection operate on the scrollback.
+        // all-motion tracking (1003). Fullscreen keeps drag and wheel reports and adds every
+        // pointer move outside a multiplexer, which is what the scrollbar hover reads; inside one
+        // the tracking stops at button drags, because a multiplexer forwards each report to its
+        // own panes. Main-screen mode leaves the mouse to the terminal so its wheel and selection
+        // operate on the scrollback.
         if tui_mode == preferences::TuiMode::Fullscreen
-            && let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002h"))
+            && let Err(error) = execute!(stdout, Print(terminal_mouse_tracking_sequence()))
         {
             restore_terminal(
                 tui_mode,
@@ -10074,8 +10117,7 @@ impl TerminalSession {
                 modify_other_keys_active,
                 &[],
             );
-            return Err(error)
-                .context("limit terminal mouse events to button drags and wheel input");
+            return Err(error).context("enable pointer-motion tracking for the scrollbar hover");
         }
         let mut state = self.terminal_io.lock();
         state.restored = false;
@@ -10121,6 +10163,10 @@ fn restore_terminal(
     let _ = write!(stdout, "\x1b[?1004l");
     let _ = execute!(stdout, DisableBracketedPaste);
     if tui_mode == preferences::TuiMode::Fullscreen {
+        // `DisableMouseCapture` already turns 1003 off; writing it first keeps the terminal from
+        // reporting every pointer move even if the remaining mouse modes outlive a failed restore.
+        #[cfg(unix)]
+        let _ = execute!(stdout, Print(MOUSE_TRACKING_OFF));
         let _ = execute!(stdout, DisableMouseCapture);
     }
     #[cfg(unix)]
@@ -12072,6 +12118,11 @@ impl TranscriptScrollbar {
     /// Whether a press on screen `row` lands on the track.
     fn contains(&self, row: u16) -> bool {
         row >= self.first_row && usize::from(row - self.first_row) < usize::from(self.rows)
+    }
+
+    /// Whether the pointer cell rests on the track, which keeps an `Auto` track on screen.
+    fn hovered(&self, column: u16, row: u16) -> bool {
+        column == self.column && self.contains(row)
     }
 
     /// Whether a press on screen `row` lands on the thumb rather than the bare track.

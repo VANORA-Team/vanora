@@ -58,9 +58,10 @@ pub(crate) fn thumb_rows(
 /// Whether `mode` draws a track for a window of `viewport_rows` rows over `total_rows`.
 ///
 /// `Auto` shows the track for [`AUTO_HIDE_DELAY`] after `last_activity` and hides it afterwards,
-/// `Always` keeps it while the viewport has rows, and `Hidden` never draws it. An `active` drag
-/// holds an `Auto` track on screen however long the pointer holds it. The caller passes `now` so
-/// the delay is testable without a timer.
+/// `Always` keeps it while the viewport has rows, and `Hidden` never draws it. An `active` drag or a
+/// `hovered` pointer holds an `Auto` track on screen however long it stays there. The caller passes
+/// `now` so the delay is testable without a timer.
+#[allow(clippy::too_many_arguments)] // Each state that holds the track is a separate input.
 pub(crate) fn is_visible(
     mode: ScrollbarMode,
     viewport_rows: usize,
@@ -68,6 +69,7 @@ pub(crate) fn is_visible(
     now: Instant,
     last_activity: Option<Instant>,
     active: bool,
+    hovered: bool,
 ) -> bool {
     if viewport_rows == 0 {
         return false;
@@ -76,6 +78,7 @@ pub(crate) fn is_visible(
         ScrollbarMode::Auto => {
             total_rows > viewport_rows
                 && (active
+                    || hovered
                     || last_activity
                         .is_some_and(|last| now.saturating_duration_since(last) < AUTO_HIDE_DELAY))
         }
@@ -214,7 +217,7 @@ mod tests {
         init_test_theme();
         let now = Instant::now();
         let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
-        let visible = is_visible(ScrollbarMode::Auto, 5, 5, now, Some(now), false);
+        let visible = is_visible(ScrollbarMode::Auto, 5, 5, now, Some(now), false, false);
 
         paint(&mut buffer, 0, 0, 5, 5, 0, visible, false);
 
@@ -241,6 +244,7 @@ mod tests {
             20,
             now,
             Some(now),
+            false,
             false
         ));
         assert!(is_visible(
@@ -249,6 +253,7 @@ mod tests {
             20,
             now + AUTO_HIDE_DELAY - Duration::from_millis(1),
             Some(now),
+            false,
             false
         ));
         assert!(!is_visible(
@@ -257,16 +262,76 @@ mod tests {
             20,
             now + AUTO_HIDE_DELAY,
             Some(now),
+            false,
             false
         ));
         assert!(
-            !is_visible(ScrollbarMode::Auto, 5, 20, now, None, false),
+            !is_visible(ScrollbarMode::Auto, 5, 20, now, None, false, false),
             "nothing scrolled yet, nothing to show"
         );
         assert!(
-            !is_visible(ScrollbarMode::Auto, 5, 5, now, Some(now), false),
+            !is_visible(ScrollbarMode::Auto, 5, 5, now, Some(now), false, false),
             "rows that fit never show a track"
         );
+    }
+
+    #[test]
+    fn a_hovered_track_shows_auto_without_a_scroll() {
+        let now = Instant::now();
+
+        assert!(
+            is_visible(ScrollbarMode::Auto, 5, 20, now, None, false, true),
+            "the pointer resting on the track is reason enough to show it"
+        );
+        assert!(
+            !is_visible(ScrollbarMode::Auto, 5, 5, now, None, false, true),
+            "rows that fit never show a track, hovered or not"
+        );
+        assert!(!is_visible(
+            ScrollbarMode::Hidden,
+            5,
+            20,
+            now,
+            None,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn leaving_a_hovered_track_falls_back_to_the_hide_delay() {
+        let now = Instant::now();
+
+        assert!(
+            is_visible(
+                ScrollbarMode::Auto,
+                5,
+                20,
+                now + AUTO_HIDE_DELAY * 10,
+                None,
+                false,
+                true
+            ),
+            "a hovered track stays however stale the last scroll is"
+        );
+        assert!(is_visible(
+            ScrollbarMode::Auto,
+            5,
+            20,
+            now + AUTO_HIDE_DELAY - Duration::from_millis(1),
+            Some(now),
+            false,
+            false
+        ));
+        assert!(!is_visible(
+            ScrollbarMode::Auto,
+            5,
+            20,
+            now + AUTO_HIDE_DELAY,
+            Some(now),
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -280,7 +345,8 @@ mod tests {
             20,
             much_later,
             Some(now),
-            true
+            true,
+            false
         ));
         assert!(!is_visible(
             ScrollbarMode::Auto,
@@ -288,6 +354,7 @@ mod tests {
             20,
             much_later,
             Some(now),
+            false,
             false
         ));
     }
@@ -301,6 +368,7 @@ mod tests {
             20,
             now,
             Some(now),
+            false,
             false
         ));
         assert!(!is_visible(
@@ -309,20 +377,38 @@ mod tests {
             5,
             now,
             Some(now),
+            false,
             false
         ));
-        assert!(!is_visible(ScrollbarMode::Auto, 5, 20, now, None, false));
-        assert!(is_visible(ScrollbarMode::Always, 5, 5, now, None, false));
+        assert!(!is_visible(
+            ScrollbarMode::Auto,
+            5,
+            20,
+            now,
+            None,
+            false,
+            false
+        ));
+        assert!(is_visible(
+            ScrollbarMode::Always,
+            5,
+            5,
+            now,
+            None,
+            false,
+            false
+        ));
         assert!(!is_visible(
             ScrollbarMode::Hidden,
             5,
             20,
             now,
             Some(now),
+            false,
             false
         ));
         assert!(
-            !is_visible(ScrollbarMode::Auto, 0, 20, now, Some(now), false),
+            !is_visible(ScrollbarMode::Auto, 0, 20, now, Some(now), false, false),
             "no rows, no track"
         );
     }
@@ -332,7 +418,7 @@ mod tests {
         init_test_theme();
         let now = Instant::now();
         let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
-        let visible = is_visible(ScrollbarMode::Hidden, 5, 20, now, Some(now), false);
+        let visible = is_visible(ScrollbarMode::Hidden, 5, 20, now, Some(now), false, false);
 
         paint(&mut buffer, 0, 0, 5, 20, 0, visible, false);
 
