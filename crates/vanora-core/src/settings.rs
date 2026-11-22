@@ -467,6 +467,9 @@ impl VanoraSettings {
         ) {
             self.plugins = Some(paths);
         }
+        if let Some(subagents) = fields.get("subagents") {
+            self.load_subagent_models(path, subagents, workspace.is_some());
+        }
         if let Some(enabled) = read_setting(
             path,
             "enableInstallTelemetry",
@@ -524,9 +527,6 @@ impl VanoraSettings {
             )
         {
             self.branch_summary_skip_prompt = skip_prompt;
-        }
-        if let Some(subagents) = fields.get("subagents") {
-            self.load_subagent_models(path, subagents, workspace.is_some());
         }
         if let Some(trusted) = fields.get("trustedPlugins") {
             match trusted.as_object() {
