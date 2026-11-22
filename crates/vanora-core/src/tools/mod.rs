@@ -1343,7 +1343,21 @@ where
             ))
             .await
             {
-                Ok((content, is_error)) => {
+                Ok((mut content, is_error)) => {
+                    if let Some(root) = subagent_config
+                        .agent_user_dir
+                        .parent()
+                        .map(|parent| parent.join("team"))
+                        && let Ok(sessions) = crate::team::list(&root)
+                    {
+                        content.push_str("\n\nTeam sessions:");
+                        if sessions.is_empty() {
+                            content.push_str("\n- (none)");
+                        }
+                        for session in sessions {
+                            content.push_str(&format!("\n- {}", session.id));
+                        }
+                    }
                     finalize_tool_result(ToolResult::text(content, is_error))
                 }
                 Err(error) => error_result(format!("tool error: {error:#}")),

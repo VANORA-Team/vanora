@@ -49,6 +49,7 @@ mod skills;
 pub mod subagent_request;
 pub mod subagent_runtime;
 mod subagent_workspace;
+mod team;
 pub mod subagents;
 mod team;
 pub mod todo;
