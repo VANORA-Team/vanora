@@ -4608,3 +4608,34 @@ mod subagent_result_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod flat_tool_tests {
+    use std::collections::HashSet;
+
+    #[test]
+    fn exposes_flat_orchestration_and_web_tools() {
+        let names = super::definitions()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<HashSet<_>>();
+        for name in [
+            "agent",
+            "task_list",
+            "task_get",
+            "task_stop",
+            "send_message",
+            "list_agents",
+            "agent_workspaces",
+            "workflow",
+            "web_fetch",
+            "web_search",
+        ] {
+            assert!(names.contains(name), "missing tool {name}");
+        }
+        assert!(
+            !names.contains("subagent"),
+            "the subagent umbrella must be gone"
+        );
+    }
+}
