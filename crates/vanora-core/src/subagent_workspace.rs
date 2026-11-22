@@ -2820,6 +2820,48 @@ mod worktree_include_tests {
     }
 
     #[test]
+    fn copies_initialized_submodule_contents_without_git() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let repo = directory.path().join("repo");
+        fs::create_dir_all(&repo)?;
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("README.md"), "base\n")?;
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let head = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()?
+                .stdout,
+        )?;
+        git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},vendor/dep", head.trim()),
+            ],
+        );
+        fs::create_dir_all(repo.join("vendor/dep"))?;
+        fs::write(repo.join("vendor/dep/file.txt"), "dependency\n")?;
+        fs::write(repo.join("vendor/dep/.git"), "gitdir: elsewhere\n")?;
+        let worktree = directory.path().join("worktree");
+        fs::create_dir_all(&worktree)?;
+        copy_submodule_contents(&repo, &worktree)?;
+        assert_eq!(
+            fs::read_to_string(worktree.join("vendor/dep/file.txt"))?,
+            "dependency\n"
+        );
+        assert!(!worktree.join("vendor/dep/.git").exists());
+        Ok(())
+    }
+
+    #[test]
     fn ignored_files_are_absent_without_an_entry() -> Result<()> {
         let (root, repository) = repository();
         fs::write(repository.join(".worktreeinclude"), "").unwrap();
