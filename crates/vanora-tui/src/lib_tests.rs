@@ -13607,3 +13607,29 @@ fn wheel_scrolls_the_visible_panel_at_the_configured_rate_and_keeps_a_selection(
         "the transcript offset stays put while the TODO panel is visible"
     );
 }
+
+#[test]
+fn session_query_regex_filters_names_and_ids_and_rejects_invalid_patterns() {
+    let alpha = SessionId::new();
+    let beta = SessionId::new();
+    let items = vec![
+        session_item(alpha, "alpha-notes", None),
+        session_item(beta, "beta-notes", None),
+    ];
+    let filtered = |query: &str| {
+        filtered_session_picker_indices(
+            &items,
+            query,
+            SessionScope::All,
+            None,
+            SessionSort::Recent,
+            false,
+        )
+    };
+    assert_eq!(filtered("re:^alpha"), [0]);
+    assert_eq!(filtered(&format!("re:{}", &beta.to_string()[..8])), [1]);
+    assert!(
+        filtered("re:[").is_empty(),
+        "an invalid regular expression matches nothing"
+    );
+}

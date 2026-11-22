@@ -1556,6 +1556,11 @@ fn filtered_session_picker_indices(
     sort: SessionSort,
     named_only: bool,
 ) -> Vec<usize> {
+    // pi's `re:` prefix searches names and IDs as a regular expression; an invalid expression
+    // matches nothing rather than silently falling back to a substring.
+    let regex = query
+        .strip_prefix("re:")
+        .map(|pattern| regex::Regex::new(pattern).ok());
     let query = query.to_lowercase();
     let mut filtered = items
         .iter()
@@ -1566,9 +1571,17 @@ fn filtered_session_picker_indices(
         })
         .filter(|(_, item)| !named_only || item.is_named())
         .filter(|(_, item)| {
-            query.is_empty()
-                || item.name.to_lowercase().contains(&query)
-                || item.id.to_string().to_lowercase().contains(&query)
+            if query.is_empty() {
+                return true;
+            }
+            let id = item.id.to_string();
+            match &regex {
+                Some(Some(regex)) => regex.is_match(&item.name) || regex.is_match(&id),
+                Some(None) => false,
+                None => {
+                    item.name.to_lowercase().contains(&query) || id.to_lowercase().contains(&query)
+                }
+            }
         })
         .collect::<Vec<_>>();
     if sort == SessionSort::Name {

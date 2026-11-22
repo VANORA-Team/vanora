@@ -23,6 +23,7 @@ tokio = { workspace = true, features = ["sync"] }
 unicode-width = "=0.2.2"
 unicode-segmentation.workspace = true
 uuid.workspace = true
+regex.workspace = true
 palette = { version = "=0.7.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
