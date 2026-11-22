@@ -764,6 +764,17 @@ pub struct SessionPermissions {
     pub sandbox_active: bool,
 }
 
+/// Filesystem reach derived from the active sandbox mode.
+///
+/// Approval policy decides whether a call is asked; this policy decides what
+/// the filesystem tools may resolve at all. Only full access removes the
+/// workspace boundary; read-only and workspace-write keep file tools rooted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FileAccess {
+    pub read_outside: bool,
+    pub write_outside: bool,
+}
+
 impl SessionPermissions {
     pub fn new(preset: PermissionPreset, rules: PermissionRules, sandbox_active: bool) -> Self {
         Self {
@@ -783,6 +794,17 @@ impl SessionPermissions {
             SandboxMode::ReadOnly
         } else {
             self.preset.sandbox_mode()
+        }
+    }
+
+    /// Filesystem reach implied by the effective sandbox mode.
+    pub fn file_access(&self) -> FileAccess {
+        match self.effective_sandbox_mode() {
+            SandboxMode::DangerFullAccess => FileAccess {
+                read_outside: true,
+                write_outside: true,
+            },
+            SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite => FileAccess::default(),
         }
     }
 
@@ -1700,6 +1722,30 @@ mod tests {
             serde_json::from_value::<PlanState>(json!({})).expect("empty plan state"),
             PlanState::default()
         );
+    }
+
+    #[test]
+    fn full_access_removes_the_filesystem_boundary() {
+        let full = SessionPermissions::new(
+            PermissionPreset::FullAccess,
+            PermissionRules::empty(),
+            false,
+        );
+        assert_eq!(
+            full.file_access(),
+            FileAccess {
+                read_outside: true,
+                write_outside: true
+            }
+        );
+        for preset in [
+            PermissionPreset::AskForApproval,
+            PermissionPreset::ApproveForMe,
+            PermissionPreset::ReadOnly,
+        ] {
+            let permissions = SessionPermissions::new(preset, PermissionRules::empty(), true);
+            assert_eq!(permissions.file_access(), FileAccess::default(), "{preset}");
+        }
     }
 
     #[test]
