@@ -5315,6 +5315,8 @@ struct App {
     transcript_rows: usize,
     /// The transcript drag selection, in document rows and columns.
     transcript_selection: Option<TranscriptSelection>,
+    /// The prompt screen selection: the grapheme ends of a drag inside the input rows.
+    prompt_selection: Option<PromptSelection>,
     /// Set while a transcript drag past the window edge scrolls one row per interval.
     transcript_autoscroll: Option<TranscriptAutoScroll>,
     /// The last left press that started a transcript selection, which counts the clicks a double
@@ -6227,6 +6229,7 @@ impl App {
             scroll_from_bottom: 0,
             transcript_rows: 10,
             transcript_selection: None,
+            prompt_selection: None,
             transcript_autoscroll: None,
             transcript_last_click: None,
             search: None,
@@ -9241,25 +9244,69 @@ impl App {
             return;
         }
         let layout = layout_prompt_input(&self.prompt, self.cursor, hit.width);
-        let visible_row = usize::from(mouse.row - hit.first_row);
-        let line_index = (hit.scroll + visible_row).min(layout.lines.len().saturating_sub(1));
-        let target = usize::from(mouse.column).saturating_sub(hit.padding);
-        let target = layout
-            .lines
-            .get(line_index)
-            .map_or(0, |line| target.min(display_width(line)));
-        self.cursor = layout
-            .cursor_positions
-            .iter()
-            .enumerate()
-            .filter(|(_, (row, _))| *row == line_index)
-            .min_by_key(|(_, (_, column))| column.abs_diff(target))
-            .map(|(index, _)| index)
-            .unwrap_or_else(|| layout.cursor_positions.len().saturating_sub(1));
+        self.cursor = prompt_grapheme_at(&layout, hit, mouse);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
         self.exit_prompt_history_browsing();
+    }
+
+    /// Places the prompt cursor at the clicked cell and starts a screen selection anchored there,
+    /// so a drag extends it and a release without motion stays the plain click it was.
+    fn begin_prompt_selection(&mut self, hit: EditorInputHit, mouse: MouseEvent) {
+        self.place_prompt_cursor(hit, mouse);
+        let anchor = self.cursor;
+        self.prompt_selection = Some(PromptSelection {
+            anchor,
+            cursor: anchor,
+            dragged: false,
+        });
+    }
+
+    /// Extends the open prompt selection to the grapheme nearest the dragged input cell and reports
+    /// whether the highlighted range changed.
+    fn apply_prompt_selection_drag(&mut self, hit: EditorInputHit, mouse: MouseEvent) -> bool {
+        if self.prompt_selection.is_none() {
+            return false;
+        }
+        let layout = layout_prompt_input(&self.prompt, self.cursor, hit.width);
+        let index = prompt_grapheme_at(&layout, hit, mouse);
+        let selection = self
+            .prompt_selection
+            .as_mut()
+            .expect("the prompt selection was checked above");
+        let changed = selection.cursor != index;
+        selection.cursor = index;
+        selection.dragged = true;
+        changed
+    }
+
+    /// Ends the prompt selection on a left release and returns the text copy-on-select copies.
+    ///
+    /// A release without a drag is the click that placed the cursor, so it drops the selection. A
+    /// drag keeps its highlight after the copy, the way pi leaves a copied screen selection up, so
+    /// Ctrl+X can copy it again when copy-on-select is off.
+    fn apply_prompt_selection_release(&mut self) -> Option<String> {
+        let selection = self.prompt_selection?;
+        if !selection.dragged {
+            self.prompt_selection = None;
+            return None;
+        }
+        if !self.copy_on_select {
+            return None;
+        }
+        self.selected_prompt_text()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    /// The text between the prompt selection's ends, or `None` when they cover no grapheme.
+    fn selected_prompt_text(&self) -> Option<String> {
+        let selection = self.prompt_selection?;
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let (first, last) = selection.ordered();
+        let first = first.min(graphemes.len());
+        let last = last.min(graphemes.len());
+        (first < last).then(|| graphemes[first..last].concat())
     }
 
     fn move_prompt_cursor_to_line_start(&mut self) {
@@ -10971,6 +11018,7 @@ enum Action {
     DeleteSession(SessionId),
     CopyLastMessage,
     CopyTranscriptSelection,
+    CopyPromptSelection,
     CopyPromptInput,
     SetTreeLabel {
         target: EntryId,
@@ -11821,6 +11869,32 @@ impl TranscriptSelection {
         if (self.anchor.document_row, self.anchor.column)
             <= (self.cursor.document_row, self.cursor.column)
         {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+}
+
+/// A screen selection over the prompt input: the grapheme boundaries the press landed on and the
+/// pointer dragged to, so the highlighted and copied text follows the editor's own text rather
+/// than screen cells.
+///
+/// The selection lives only while the editor offers it; a key, another press or a scroll drops it
+/// before it can address text that moved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PromptSelection {
+    anchor: usize,
+    cursor: usize,
+    /// Set once the pointer drags, so a press and release without motion stays a plain click that
+    /// places the cursor.
+    dragged: bool,
+}
+
+impl PromptSelection {
+    /// The two ends ordered low-to-high.
+    fn ordered(&self) -> (usize, usize) {
+        if self.anchor <= self.cursor {
             (self.anchor, self.cursor)
         } else {
             (self.cursor, self.anchor)
@@ -13320,6 +13394,63 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
         cursor_column,
         cursor_positions,
     }
+}
+
+/// The grapheme boundary of `layout` nearest the input cell `mouse` points at.
+///
+/// The row and column are clamped to the painted input rows, so a drag that leaves the editor
+/// still maps to its nearest edge instead of the layout's last row.
+fn prompt_grapheme_at(layout: &PromptLayout, hit: EditorInputHit, mouse: MouseEvent) -> usize {
+    let visible_row = usize::from(mouse.row.saturating_sub(hit.first_row))
+        .min(hit.rows.saturating_sub(1));
+    let line_index = (hit.scroll + visible_row).min(layout.lines.len().saturating_sub(1));
+    let target = usize::from(mouse.column).saturating_sub(hit.padding);
+    let target = layout
+        .lines
+        .get(line_index)
+        .map_or(0, |line| target.min(display_width(line)));
+    layout
+        .cursor_positions
+        .iter()
+        .enumerate()
+        .filter(|(_, (row, _))| *row == line_index)
+        .min_by_key(|(_, (_, column))| column.abs_diff(target))
+        .map(|(index, _)| index)
+        .unwrap_or_else(|| layout.cursor_positions.len().saturating_sub(1))
+}
+
+/// The display-column range, inclusive, that `selection` covers on one layout row, or `None` when
+/// the row carries none of the selected graphemes.
+///
+/// `cursor_positions` maps every grapheme to its row and start column, so the range follows the
+/// editor's own wrapping; zero-width graphemes and newlines mark no cell.
+pub(crate) fn prompt_selection_columns(
+    prompt: &str,
+    layout: &PromptLayout,
+    selection: &PromptSelection,
+    line_index: usize,
+) -> Option<(usize, usize)> {
+    let graphemes = prompt.graphemes(true).collect::<Vec<_>>();
+    let (first, last) = selection.ordered();
+    let last = last.min(graphemes.len());
+    let first = first.min(last);
+    let mut start: Option<usize> = None;
+    let mut end = 0usize;
+    for (index, grapheme) in graphemes.iter().enumerate().take(last).skip(first) {
+        let Some(&(row, column)) = layout.cursor_positions.get(index) else {
+            continue;
+        };
+        if row != line_index {
+            continue;
+        }
+        let width = grapheme_width(grapheme);
+        if width == 0 {
+            continue;
+        }
+        start = Some(start.map_or(column, |start| start.min(column)));
+        end = end.max(column + width);
+    }
+    start.map(|start| (start, end.saturating_sub(1)))
 }
 
 pub(crate) fn display_width(text: &str) -> usize {

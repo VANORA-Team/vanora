@@ -799,8 +799,16 @@ pub(crate) fn draw(
         match app.state {
             RunState::Editing | RunState::Running => {
                 if let Some(layout) = &prompt_layout {
-                    let rows =
-                        widgets::composer::prompt_rows(layout, input_rows, prompt_input_width);
+                    let selection = app
+                        .prompt_selection
+                        .as_ref()
+                        .map(|selection| (app.prompt.as_str(), selection));
+                    let rows = widgets::composer::prompt_rows(
+                        layout,
+                        input_rows,
+                        prompt_input_width,
+                        selection,
+                    );
                     for (offset, line) in widgets::composer::pad_rows_left(rows, editor_padding)
                         .into_iter()
                         .enumerate()

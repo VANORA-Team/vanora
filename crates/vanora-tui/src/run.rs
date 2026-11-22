@@ -1494,6 +1494,38 @@ pub async fn run() -> Result<()> {
                                 }
                             }
                         }
+                        Action::CopyPromptSelection => {
+                            let tab_id = tabs[active_tab].id;
+                            let text = tabs[active_tab]
+                                .app
+                                .selected_prompt_text()
+                                .filter(|text| !text.trim().is_empty());
+                            match text {
+                                Some(text) => {
+                                    tabs[active_tab].app.status =
+                                        "Copying prompt selection…".to_owned();
+                                    spawn_clipboard_copy(
+                                        &event_tx,
+                                        tab_id,
+                                        text,
+                                        false,
+                                        ClipboardCopySource::TranscriptSelection,
+                                    );
+                                }
+                                // The selection covered no text, so the key falls back to the
+                                // message it copies without a selection.
+                                None => {
+                                    let session_reader = tabs[active_tab].session_reader.clone();
+                                    handle_tui_copy_command(
+                                        &mut tabs[active_tab].app,
+                                        session_reader.as_ref(),
+                                        "/copy",
+                                        tab_id,
+                                        &event_tx,
+                                    );
+                                }
+                            }
+                        }
                         Action::CopyPromptInput => {
                             let tab_id = tabs[active_tab].id;
                             handle_prompt_input_copy(&mut tabs[active_tab].app, tab_id, &event_tx);
@@ -2534,6 +2566,7 @@ pub async fn run() -> Result<()> {
                         tabs[active_tab].app.transcript_autoscroll = None;
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
                         tabs[active_tab].app.transcript_scrollbar_grab = 0;
+                        tabs[active_tab].app.prompt_selection = None;
                         // A docked picker keeps a press on its own rows: the press selected the
                         // row, or it is the picker's confirm key, which runs through the key path
                         // on the next turn so the mouse and the keyboard share one activation.
@@ -2594,9 +2627,9 @@ pub async fn run() -> Result<()> {
                         } else if let Some(editor) = last_rows.editor_input
                             && editor.contains(mouse)
                         {
-                            // A press on the prompt input places the cursor at its cell, the
-                            // gesture pi synthesizes from a click without movement.
-                            tabs[active_tab].app.place_prompt_cursor(editor, mouse);
+                            // A press on the prompt input places the cursor at its cell and starts
+                            // the screen selection a drag extends.
+                            tabs[active_tab].app.begin_prompt_selection(editor, mouse);
                         } else {
                             match transcript_press(transcript_rows, mouse) {
                                 TranscriptPress::Scrollbar => {
@@ -2640,6 +2673,16 @@ pub async fn run() -> Result<()> {
                         ) {
                             changed = true;
                         }
+                        // A drag that started in the prompt extends its screen selection over the
+                        // input rows; the pointer may leave them and still maps to the nearest
+                        // edge.
+                        if let Some(editor) = last_rows.editor_input
+                            && tabs[active_tab]
+                                .app
+                                .apply_prompt_selection_drag(editor, mouse)
+                        {
+                            changed = true;
+                        }
                         update_transcript_autoscroll(
                             &mut tabs[active_tab].app,
                             transcript_rows,
@@ -2674,14 +2717,31 @@ pub async fn run() -> Result<()> {
                                 ClipboardCopySource::TranscriptSelection,
                             );
                         }
+                        if let Some(text) = tabs[active_tab].app.apply_prompt_selection_release()
+                        {
+                            tabs[active_tab].app.status =
+                                "Copying prompt selection…".to_owned();
+                            spawn_clipboard_copy(
+                                &event_tx,
+                                tabs[active_tab].id,
+                                text,
+                                false,
+                                ClipboardCopySource::TranscriptSelection,
+                            );
+                        }
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
                         // The press pastes, like Ctrl+V, and leaves a live transcript drag
-                        // selection to the paste path: only a left press drops the selection.
+                        // selection to the paste path: only a left press drops the selection. The
+                        // paste changes the prompt, so its screen selection cannot outlive it.
+                        tabs[active_tab].app.prompt_selection = None;
                         let tab_id = tabs[active_tab].id;
                         request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
                     }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        // Scrolling changes the text under the highlight, so a prompt screen
+                        // selection ends with the frame that painted it.
+                        tabs[active_tab].app.prompt_selection = None;
                         match handle_picker_mouse(
                             &mut tabs[active_tab].app,
                             &last_rows.picker,
@@ -2710,6 +2770,7 @@ pub async fn run() -> Result<()> {
                     _ => {}
                 },
                 Event::Paste(text) => {
+                    tabs[active_tab].app.prompt_selection = None;
                     let inserted_prompt = route_bracketed_paste(&mut tabs[active_tab].app, &text);
                     if inserted_prompt {
                         let tab_id = tabs[active_tab].id;

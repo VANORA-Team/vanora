@@ -13308,6 +13308,198 @@ fn a_click_on_the_prompt_places_the_cursor_at_its_cell() {
 }
 
 #[test]
+fn editor_mouse_press_and_drag_selects_prompt_text() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.copy_on_select = true;
+    app.set_prompt("hello world".to_owned());
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let editor = drawn
+        .editor_input
+        .expect("the editing frame reports its input rows");
+
+    let press = mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        editor.first_row,
+        u16::try_from(editor.padding).expect("the padding fits a column"),
+    );
+    app.begin_prompt_selection(editor, press);
+    assert_eq!(app.cursor, 0, "the press places the cursor at its cell");
+    assert_eq!(
+        app.prompt_selection,
+        Some(PromptSelection {
+            anchor: 0,
+            cursor: 0,
+            dragged: false,
+        })
+    );
+
+    let drag = mouse_event(
+        MouseEventKind::Drag(MouseButton::Left),
+        editor.first_row,
+        u16::try_from(editor.padding + 5).expect("the column fits"),
+    );
+    assert!(app.apply_prompt_selection_drag(editor, drag));
+    assert_eq!(
+        app.prompt_selection,
+        Some(PromptSelection {
+            anchor: 0,
+            cursor: 5,
+            dragged: true,
+        })
+    );
+    assert_eq!(app.selected_prompt_text().as_deref(), Some("hello"));
+    assert_eq!(
+        app.apply_prompt_selection_release().as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        app.prompt_selection,
+        Some(PromptSelection {
+            anchor: 0,
+            cursor: 5,
+            dragged: true,
+        }),
+        "the copy leaves the selection highlighted"
+    );
+}
+
+#[test]
+fn prompt_selection_highlights_the_dragged_range_with_selected_bg() {
+    init_test_theme();
+    let layout = layout_prompt_input("hello world", 0, 80);
+    let selection = PromptSelection {
+        anchor: 0,
+        cursor: 5,
+        dragged: true,
+    };
+    let rows = crate::widgets::composer::prompt_rows(
+        &layout,
+        1,
+        80,
+        Some(("hello world", &selection)),
+    );
+    let selected = theme::bg("selectedBg").bg;
+    let mut column = 0usize;
+    for span in &rows[0].spans {
+        for _ in 0..display_width(&span.content) {
+            if column < 5 {
+                assert_eq!(span.style.bg, selected, "column {column} is selected");
+            } else {
+                assert_ne!(span.style.bg, selected, "column {column} is not selected");
+            }
+            column += 1;
+        }
+    }
+}
+
+#[test]
+fn prompt_selection_click_without_drag_ends_the_selection() {
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.set_prompt("hello".to_owned());
+    app.prompt_selection = Some(PromptSelection {
+        anchor: 2,
+        cursor: 2,
+        dragged: false,
+    });
+
+    assert_eq!(
+        app.apply_prompt_selection_release(),
+        None,
+        "a press and release without motion copies nothing"
+    );
+    assert_eq!(
+        app.prompt_selection, None,
+        "the plain click that placed the cursor leaves no selection"
+    );
+}
+
+#[test]
+fn prompt_selection_is_cleared_by_keyboard_editing() {
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.set_prompt("hello".to_owned());
+    let selection = PromptSelection {
+        anchor: 0,
+        cursor: 3,
+        dragged: true,
+    };
+    app.prompt_selection = Some(selection);
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+        80,
+    );
+    assert_eq!(app.prompt_selection, None, "an edit drops the highlight");
+
+    app.prompt_selection = Some(selection);
+    handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80);
+    assert_eq!(app.prompt_selection, None, "Esc drops the highlight");
+}
+
+#[test]
+fn prompt_selection_stays_highlighted_when_copy_on_select_is_off() {
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.copy_on_select = false;
+    app.set_prompt("hello world".to_owned());
+    let selection = PromptSelection {
+        anchor: 0,
+        cursor: 5,
+        dragged: true,
+    };
+    app.prompt_selection = Some(selection);
+
+    assert_eq!(
+        app.apply_prompt_selection_release(),
+        None,
+        "copy-on-select off copies nothing on release"
+    );
+    assert_eq!(
+        app.prompt_selection,
+        Some(selection),
+        "the selection stays for Ctrl+X to copy"
+    );
+}
+
+#[test]
+fn ctrl_x_copies_the_prompt_selection_when_copy_on_select_is_off() {
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.copy_on_select = false;
+    app.set_prompt("hello world".to_owned());
+    let selection = PromptSelection {
+        anchor: 0,
+        cursor: 5,
+        dragged: true,
+    };
+    app.prompt_selection = Some(selection);
+
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::CopyPromptSelection
+    ));
+    assert_eq!(app.selected_prompt_text().as_deref(), Some("hello"));
+    assert_eq!(
+        app.prompt_selection,
+        Some(selection),
+        "the copy key leaves the highlight for another copy"
+    );
+}
+
+#[test]
 fn the_autocomplete_menu_paints_below_the_editor_box() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(

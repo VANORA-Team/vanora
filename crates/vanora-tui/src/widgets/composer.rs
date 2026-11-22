@@ -13,8 +13,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    AccessPanel, App, InteractionKind, PromptLayout, RemoteAccess, RemoteGrantPermission, RunState,
-    display_width, keymap, sanitize_single_line, theme, thinking_theme_token, widgets::text,
+    AccessPanel, App, InteractionKind, PromptLayout, PromptSelection, RemoteAccess,
+    RemoteGrantPermission, RunState, display_width, highlight_selection_columns, keymap,
+    prompt_selection_columns, sanitize_single_line, theme, thinking_theme_token, widgets::text,
 };
 
 /// The spinner glyphs the working-status border cycles through.
@@ -61,8 +62,23 @@ pub(crate) fn editor_bottom_border(app: &App, width: usize, hidden_below: usize)
 }
 
 /// The prompt input rows visible for `layout`, scrolled to the cursor row and padded to `width`.
-pub(crate) fn prompt_rows(layout: &PromptLayout, rows: usize, width: usize) -> Vec<Line<'static>> {
-    input_rows(layout, rows, width, theme::fg("text"), |_, _, _| "")
+///
+/// `selection` paints the prompt's screen selection with the `selectedBg` token; it never changes
+/// the text or the layout.
+pub(crate) fn prompt_rows(
+    layout: &PromptLayout,
+    rows: usize,
+    width: usize,
+    selection: Option<(&str, &PromptSelection)>,
+) -> Vec<Line<'static>> {
+    input_rows(
+        layout,
+        rows,
+        width,
+        theme::fg("text"),
+        |_, _, _| "",
+        selection,
+    )
 }
 
 /// Add `padding` blank columns to the left of each row.
@@ -97,6 +113,7 @@ pub(crate) fn interaction_rows(
                 "  "
             }
         },
+        None,
     )
 }
 
@@ -315,6 +332,7 @@ fn input_rows(
     width: usize,
     style: Style,
     label: impl Fn(usize, usize, usize) -> &'static str,
+    selection: Option<(&str, &PromptSelection)>,
 ) -> Vec<Line<'static>> {
     let scroll = layout.cursor_row.saturating_sub(rows.saturating_sub(1));
     let mut lines = Vec::new();
@@ -330,6 +348,15 @@ fn input_rows(
             render_prompt_line_with_fake_cursor(&line, layout.cursor_column, style)
         } else {
             (vec![text::span(style, line)], 0)
+        };
+        let spans = match selection
+            .and_then(|(prompt, selection)| {
+                prompt_selection_columns(prompt, layout, selection, line_index)
+            }) {
+            Some((start, end)) => {
+                highlight_selection_columns(text::line(spans), start, end).spans
+            }
+            None => spans,
         };
         let padding = width.saturating_sub(display_width(label) + line_width + cursor_width);
         let mut row = Vec::with_capacity(spans.len() + 2);
@@ -410,7 +437,7 @@ mod tests {
                     for rows in [1usize, 3, 8] {
                         assert_same_rows(
                             &format!("prompt {label} cursor {cursor} width {width} rows {rows}"),
-                            &prompt_rows(&layout, rows, width),
+                            &prompt_rows(&layout, rows, width, None),
                             &legacy_prompt_rows(&layout, rows, width),
                             width as u16,
                         );

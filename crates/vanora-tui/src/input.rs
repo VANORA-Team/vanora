@@ -831,11 +831,15 @@ fn editor_delete_char_forward(key: &KeyEvent, keymap: &keymap::Keymap) -> bool {
 /// Pi's `app.message.copy`: with copy-on-select off, a live transcript selection is what the key
 /// copies; otherwise it copies the last assistant message.
 fn message_copy_action(app: &App) -> Action {
-    if !app.copy_on_select && app.transcript_selection.is_some() {
-        Action::CopyTranscriptSelection
-    } else {
-        Action::CopyLastMessage
+    if !app.copy_on_select {
+        if app.prompt_selection.is_some() {
+            return Action::CopyPromptSelection;
+        }
+        if app.transcript_selection.is_some() {
+            return Action::CopyTranscriptSelection;
+        }
     }
+    Action::CopyLastMessage
 }
 
 fn prompt_jump_direction(key: &KeyEvent, keymap: &keymap::Keymap) -> Option<PromptJumpDirection> {
@@ -2198,6 +2202,16 @@ fn select_picker_row(app: &mut App, row: PickerMouseRow) -> Option<bool> {
 
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
+    // A prompt screen selection lives only until the next key: any edit, cursor move, submit,
+    // Esc, scroll or panel key must not leave a highlight behind. The one exception is the copy
+    // key that reads the selection while copy-on-select is off.
+    let copies_prompt_selection = !app.copy_on_select
+        && app.prompt_selection.is_some()
+        && prompt_editor_active(app)
+        && keymap.matches(&key, keymap::MESSAGE_COPY);
+    if !copies_prompt_selection {
+        app.prompt_selection = None;
+    }
     // Ctrl+C is the app's exit gesture, so it is counted before any panel, picker, or search
     // can consume it: the first press does what the state below decides (close the panel, clear
     // the draft, abort the command), and the second press inside the window quits. Nothing can
