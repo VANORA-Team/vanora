@@ -5,17 +5,43 @@ use std::{
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 
-use crate::{tool_command::ToolCommandExecutor, tool_fs::ToolWorkspace};
+use crate::{
+    tool_command::{
+        ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback,
+        ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
+    },
+    tool_fs::{ToolPath, ToolWorkspace},
+};
 
 const MAX_DELIVERY_PATCH_BYTES: u64 = 32 * 1024 * 1024;
+/// Worktrees kept on disk per repository; older terminal worktrees keep their
+/// manifest and patch but lose the checkout.
+const MAX_RETAINED_WORKTREES: usize = 15;
+/// Child build commands share this many permits in one process.
+const MAX_CONCURRENT_CHILD_BUILDS: usize = 2;
+static CHILD_BUILD_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+
+fn child_build_semaphore() -> &'static tokio::sync::Semaphore {
+    CHILD_BUILD_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_CHILD_BUILDS))
+}
+
+fn is_build_command(command: &str) -> bool {
+    command
+        .split_whitespace()
+        .any(|word| matches!(word, "cargo" | "rustc" | "make" | "ninja"))
+}
+const PRUNED_MARKER: &str = ".pruned";
 const SNAPSHOT_EXCLUDES: &[&str] = &[
     ":(exclude,glob)**/.vanora/sessions/**",
     ":(exclude,glob)**/.vanora/grants.sqlite*",
@@ -182,6 +208,12 @@ impl IsolatedSubagentWorkspace {
             None,
         )
         .context("record isolated subagent workspace start")?;
+        let guarded_executor: std::sync::Arc<dyn ToolCommandExecutor> =
+            std::sync::Arc::new(GuardedToolCommandExecutor {
+                inner: isolated_executor,
+                worktree_root: prepared.worktree_root.clone(),
+                forbidden_roots: vec![prepared.parent_root.clone(), prepared.repo_root.clone()],
+            });
 
         Ok(Self {
             state: std::sync::Arc::new(WorkspaceState {
@@ -194,7 +226,7 @@ impl IsolatedSubagentWorkspace {
                 snapshot_commit: prepared.snapshot_commit,
                 lifecycle: std::sync::atomic::AtomicU8::new(WORKSPACE_ACTIVE),
             }),
-            command_executor: isolated_executor,
+            command_executor: guarded_executor,
         })
     }
 
@@ -319,6 +351,189 @@ impl IsolatedSubagentWorkspace {
 
     pub(crate) fn worktree_root(&self) -> &Path {
         &self.state.worktree_root
+    }
+}
+
+/// Best-effort command guard for an isolated child. It rejects commands that
+/// name the parent checkout or use git redirection flags, and requires the
+/// working directory to stay inside the worktree. This is not an OS sandbox.
+struct GuardedToolCommandExecutor {
+    inner: std::sync::Arc<dyn ToolCommandExecutor>,
+    worktree_root: PathBuf,
+    forbidden_roots: Vec<PathBuf>,
+}
+
+impl GuardedToolCommandExecutor {
+    fn check_request(&self, command: &str, working_directory: &ToolPath) -> Result<()> {
+        let cwd = Path::new(working_directory.as_str());
+        if cwd
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            bail!("subagent command working directory contains `..`");
+        }
+        if !cwd.starts_with(&self.worktree_root) {
+            bail!(
+                "subagent command working directory {} is outside the isolated worktree",
+                cwd.display()
+            );
+        }
+        let command = command.replace('\\', "/");
+        for root in &self.forbidden_roots {
+            let root = root.to_string_lossy().replace('\\', "/");
+            if !root.is_empty() && command.contains(&root) {
+                bail!(
+                    "subagent command references the parent checkout at {root}; use paths inside the isolated worktree"
+                );
+            }
+        }
+        if command.contains("git")
+            && [
+                "-C",
+                "--git-dir",
+                "--work-tree",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "--git-common-dir",
+            ]
+            .iter()
+            .any(|flag| command.contains(flag))
+        {
+            bail!(
+                "subagent git redirection cannot be verified inside the isolated worktree; run git from the worktree instead"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl ToolCommandExecutor for GuardedToolCommandExecutor {
+    fn isolated_for(
+        &self,
+        local_root: &Path,
+        git_checkout: &Path,
+    ) -> Result<std::sync::Arc<dyn ToolCommandExecutor>> {
+        self.inner.isolated_for(local_root, git_checkout)
+    }
+
+    fn working_directory<'a>(&'a self, local_path: &'a Path) -> ToolCommandFuture<'a, ToolPath> {
+        self.inner.working_directory(local_path)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+    ) -> ToolCommandFuture<'a, ToolCommandOutput> {
+        let validation = self.check_request(&request.command, &request.working_directory);
+        let build = is_build_command(&request.command);
+        Box::pin(async move {
+            validation?;
+            let _permit = if build {
+                Some(
+                    child_build_semaphore()
+                        .acquire()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("child build semaphore closed"))?,
+                )
+            } else {
+                None
+            };
+            self.inner.execute(request).await
+        })
+    }
+
+    fn execute_combined<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+    ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
+        let validation = self.check_request(&request.command, &request.working_directory);
+        let build = is_build_command(&request.command);
+        Box::pin(async move {
+            validation?;
+            let _permit = if build {
+                Some(
+                    child_build_semaphore()
+                        .acquire()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("child build semaphore closed"))?,
+                )
+            } else {
+                None
+            };
+            self.inner.execute_combined(request).await
+        })
+    }
+
+    fn execute_combined_stream<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+        on_output: &'a mut ToolCommandOutputCallback<'a>,
+    ) -> ToolCommandFuture<'a, Option<i32>> {
+        let validation = self.check_request(&request.command, &request.working_directory);
+        let build = is_build_command(&request.command);
+        Box::pin(async move {
+            validation?;
+            let _permit = if build {
+                Some(
+                    child_build_semaphore()
+                        .acquire()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("child build semaphore closed"))?,
+                )
+            } else {
+                None
+            };
+            self.inner.execute_combined_stream(request, on_output).await
+        })
+    }
+
+    fn start_session<'a>(
+        &'a self,
+        request: ToolCommandSessionStart,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        let validation = self.check_request(&request.command, &request.working_directory);
+        let build = is_build_command(&request.command);
+        Box::pin(async move {
+            validation?;
+            let _permit = if build {
+                Some(
+                    child_build_semaphore()
+                        .acquire()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("child build semaphore closed"))?,
+                )
+            } else {
+                None
+            };
+            self.inner.start_session(request).await
+        })
+    }
+
+    fn read_session<'a>(
+        &'a self,
+        id: &'a str,
+        wait: Duration,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        self.inner.read_session(id, wait)
+    }
+
+    fn write_session<'a>(
+        &'a self,
+        id: &'a str,
+        input: Vec<u8>,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        self.inner.write_session(id, input)
+    }
+
+    fn terminate_session<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        self.inner.terminate_session(id)
+    }
+
+    fn reset_sessions(&self) {
+        self.inner.reset_sessions();
     }
 }
 
@@ -531,6 +746,20 @@ fn create_worktree_snapshot_with_scope(
             ));
         }
         return Err(error).context("restrict permissions on isolated Git worktree");
+    }
+    if let Err(error) = copy_included_files(&repo_root, &worktree_root) {
+        let _ = write_manifest(
+            &container,
+            &repo_root,
+            &parent_root,
+            &worktree_root,
+            &branch,
+            &snapshot_commit,
+            "setup_failed",
+            None,
+            Some(&format!("{error:#}")),
+        );
+        return Err(error).context("copy .worktreeinclude files into the isolated worktree");
     }
     if let Err(error) = write_manifest(
         &container,
@@ -860,6 +1089,11 @@ fn prepare_managed_root(managed_root: &Path, repo_root: &Path) -> Result<PathBuf
         bail!("subagent isolation refuses temporary-directory paths");
     }
     secure_directory(&managed_root)?;
+    prune_managed_worktrees(
+        &managed_root,
+        repo_root,
+        MAX_RETAINED_WORKTREES.saturating_sub(1),
+    )?;
     Ok(managed_root)
 }
 
@@ -873,6 +1107,75 @@ fn prepare_managed_root(managed_root: &Path, repo_root: &Path) -> Result<PathBuf
 /// function.
 fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     dunce::canonicalize(path)
+}
+
+fn prune_managed_worktrees(
+    repository_workspace_root: &Path,
+    repo_root: &Path,
+    max_worktrees: usize,
+) -> Result<()> {
+    let mut entries = fs::read_dir(repository_workspace_root)
+        .with_context(|| {
+            format!(
+                "list managed subagent workspaces {}",
+                repository_workspace_root.display()
+            )
+        })?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let container = entry.path();
+            if container.join(PRUNED_MARKER).exists() {
+                return None;
+            }
+            let manifest = container.join("manifest.json");
+            let value = fs::read(&manifest)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())?;
+            let status = value.get("status")?.as_str()?;
+            if !matches!(
+                status,
+                "completed" | "failed" | "cancelled" | "interrupted" | "setup_failed"
+            ) {
+                return None;
+            }
+            let worktree = PathBuf::from(value.get("worktree")?.as_str()?);
+            if !worktree.exists() {
+                return None;
+            }
+            let updated = value
+                .get("updatedAtMs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            Some((updated, container, worktree))
+        })
+        .collect::<Vec<_>>();
+    if entries.len() <= max_worktrees {
+        return Ok(());
+    }
+    entries.sort_by_key(|(updated, _, _)| *updated);
+    let mut remaining = entries.len();
+    for (_, container, worktree) in entries {
+        if remaining <= max_worktrees {
+            break;
+        }
+        let removed = git_output(
+            repo_root,
+            [
+                "worktree",
+                "remove",
+                "--force",
+                worktree.to_string_lossy().as_ref(),
+            ],
+        )
+        .is_ok();
+        if !removed {
+            let _ = fs::remove_dir_all(&worktree);
+        }
+        let _ = fs::write(container.join(PRUNED_MARKER), b"");
+        remaining = remaining.saturating_sub(1);
+    }
+    Ok(())
 }
 
 fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
@@ -997,6 +1300,82 @@ fn map_task_working_directory(
 /// metadata, so Git runs over the worktree only with the parent's Git
 /// directory ([`worktree_git`]), and in the subagent's repository only to
 /// fetch from it ([`import_child_commits`]).
+const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
+
+/// Copy ignored files listed in the repository's `.worktreeinclude` into the
+/// isolated worktree. Ignored files are not part of the source snapshot, so
+/// this is the only way a lane can get test fixtures or local configuration.
+fn copy_included_files(repo_root: &Path, worktree_root: &Path) -> Result<()> {
+    let include_path = repo_root.join(WORKTREE_INCLUDE_FILE);
+    let source = match fs::read_to_string(&include_path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read worktree include list {}", include_path.display()));
+        }
+    };
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let relative = Path::new(line);
+        if relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            bail!("{WORKTREE_INCLUDE_FILE} entry {line:?} must stay inside the repository");
+        }
+        let from = repo_root.join(relative);
+        let to = worktree_root.join(relative);
+        if !from.exists() || to.exists() {
+            continue;
+        }
+        if from.is_dir() {
+            copy_directory(&from, &to)?;
+        } else if from.is_file() {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("create included file directory {}", parent.display())
+                })?;
+            }
+            fs::copy(&from, &to).with_context(|| {
+                format!("copy included file {} to {}", from.display(), to.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_directory(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)
+        .with_context(|| format!("create included directory {}", to.display()))?;
+    for entry in
+        fs::read_dir(from).with_context(|| format!("read included directory {}", from.display()))?
+    {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_directory(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &target).with_context(|| {
+                format!(
+                    "copy included file {} to {}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn finish_worktree(state: &WorkspaceState) -> Result<String> {
     let WorkspaceState {
         repo_root,
