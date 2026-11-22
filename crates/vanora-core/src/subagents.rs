@@ -779,9 +779,9 @@ mod tests {
     fn write_agent(directory: &Path, name: &str, description: &str) -> Result<()> {
         fs::create_dir_all(directory)?;
         fs::write(
-            directory.join(format!("{name}.md")),
+            directory.join(format!("{name}.toml")),
             format!(
-                "---\nname: {name}\ndescription: {description}\ntools: [read]\n---\nInstructions\n"
+                "name = \"{name}\"\ndescription = \"{description}\"\ntools = [\"read\"]\ndeveloper_instructions = \"Instructions\"\n"
             ),
         )?;
         Ok(())
