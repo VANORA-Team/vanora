@@ -5577,6 +5577,13 @@ mod flat_tool_tests {
     }
 
     #[test]
+    fn uses_the_turn_limit_as_an_exclusive_bound() {
+        assert!(!super::turn_limit_exceeded(1, Some(1)));
+        assert!(super::turn_limit_exceeded(2, Some(1)));
+        assert!(!super::turn_limit_exceeded(100, None));
+    }
+
+    #[test]
     fn maps_definition_permission_and_effort() {
         let mut definition = crate::subagents::SubagentDefinition {
             id: "test".to_owned(),
