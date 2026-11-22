@@ -568,22 +568,24 @@ pub async fn run() -> Result<()> {
     let (terminal_wake_tx, mut terminal_wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let terminal_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader_stop = std::sync::Arc::clone(&terminal_stop);
-    let _terminal_reader = std::thread::spawn(move || loop {
-        if reader_stop.load(std::sync::atomic::Ordering::Acquire) {
-            break;
-        }
-        match event::poll(Duration::from_millis(50)) {
-            Ok(true) => match event::read() {
-                Ok(event) => {
-                    if terminal_tx.send(event).is_err() {
-                        break;
+    let _terminal_reader = std::thread::spawn(move || {
+        loop {
+            if reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => match event::read() {
+                    Ok(event) => {
+                        if terminal_tx.send(event).is_err() {
+                            break;
+                        }
+                        let _ = terminal_wake_tx.send(());
                     }
-                    let _ = terminal_wake_tx.send(());
-                }
+                    Err(_) => break,
+                },
+                Ok(false) => {}
                 Err(_) => break,
-            },
-            Ok(false) => {}
-            Err(_) => break,
+            }
         }
     });
     let backend = CrosstermBackend::new(io::stdout());
@@ -784,13 +786,11 @@ pub async fn run() -> Result<()> {
             changed = true;
         }
 
-        for terminal_event in
-            drain_terminal_events(
-                &mut deferred_terminal_events,
-                &mut pending_input,
-                &terminal_rx,
-            )?
-        {
+        for terminal_event in drain_terminal_events(
+            &mut deferred_terminal_events,
+            &mut pending_input,
+            &terminal_rx,
+        )? {
             // Every terminal event repaints the frame, except a left drag that repeats the cell
             // or the scrollbar row the pointer already covers: that paints the frame that is
             // already on screen.
