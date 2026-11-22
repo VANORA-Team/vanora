@@ -110,6 +110,79 @@ pub(crate) fn search_box_area(width: usize) -> (usize, usize) {
     (width.saturating_sub(box_width + 1), box_width)
 }
 
+/// Paints the open search box over the document and reports the screen cells of its navigation
+/// buttons.
+///
+/// The box floats in the top-right corner of the screen: it holds no dock row, so opening the
+/// search moves neither the transcript nor the editor, and it paints after the transcript so the
+/// document shows through beside it. The pointer cell a `Moved` report updates decides the hover,
+/// so the button under it is painted on `selectedBg`; the box is laid out twice for that, once for
+/// the columns the buttons cover and once with the highlight.
+pub(crate) fn paint_search_box(
+    frame: &mut Frame,
+    app: &App,
+    search: &TranscriptSearch,
+    width: usize,
+) -> SearchButtonHits {
+    let (column, box_width) = search_box_area(width);
+    let keymap = app.keymap.current();
+    let previous = search_button_key(&keymap, keymap::ALT_SCREEN_SEARCH_PREVIOUS);
+    let next = search_button_key(&keymap, keymap::ALT_SCREEN_SEARCH_NEXT);
+    let labels = widgets::status::SearchButtons {
+        previous: &previous,
+        next: &next,
+        hovered: None,
+    };
+    let mut laid_out = widgets::status::search_box(search, box_width, &labels);
+    // The buttons sit on the box's last row. The pinned tab strip holds screen row 0, so the box
+    // starts on the first document row.
+    let buttons_row = 1 + laid_out.rows.len().saturating_sub(1);
+    let hovered = app.pointer.and_then(|(pointer_column, pointer_row)| {
+        if usize::from(pointer_row) != buttons_row {
+            return None;
+        }
+        laid_out
+            .button_at(usize::from(pointer_column).checked_sub(column)?)
+    });
+    if let Some(button) = hovered {
+        laid_out = widgets::status::search_box(
+            search,
+            box_width,
+            &widgets::status::SearchButtons {
+                hovered: Some(button),
+                ..labels
+            },
+        );
+    }
+    for (offset, line) in laid_out.rows.iter().enumerate() {
+        paint_line_at(frame, 1 + offset, column, line);
+    }
+    SearchButtonHits {
+        row: u16::try_from(buttons_row).unwrap_or(u16::MAX),
+        previous: search_button_columns(column, laid_out.previous.as_ref()),
+        next: search_button_columns(column, laid_out.next.as_ref()),
+    }
+}
+
+/// The first key that runs `action`, which a navigation button names beside its arrow: the box has
+/// one key's worth of room per button rather than every binding the keymap holds.
+fn search_button_key(keymap: &keymap::Keymap, action: &str) -> String {
+    keymap
+        .action_keys(action)
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "unbound".to_owned())
+}
+
+/// The screen columns of a box-relative button span, `None` when the box paints no button there.
+fn search_button_columns(
+    column: usize,
+    span: Option<&std::ops::Range<usize>>,
+) -> Option<std::ops::Range<u16>> {
+    let span = span?;
+    Some(u16::try_from(column + span.start).ok()?..u16::try_from(column + span.end).ok()?)
+}
+
 /// The border-coloured rule that closes the progress panel inside the document.
 pub(crate) fn rule_row(width: usize) -> Line<'static> {
     widgets::text::line(vec![widgets::text::span(
@@ -748,19 +821,10 @@ pub(crate) fn draw(
             paint_jump_to_latest(frame, app, row, output_padding, output_width)
         })
         .flatten();
-    if let Some(search) = &app.search {
-        // The search box floats over the document in the top-right corner of the screen: it holds
-        // no dock row, so opening the search moves neither the transcript nor the editor, and it
-        // paints after the transcript so the document shows through beside it.
-        let (column, box_width) = search_box_area(safe_width);
-        for (offset, line) in widgets::status::search_box(search, box_width)
-            .into_iter()
-            .enumerate()
-        {
-            // The pinned tab strip holds row 0, so the box starts on the first document row.
-            paint_line_at(frame, 1 + offset, column, &line);
-        }
-    }
+    let search_buttons = app.search.as_ref().map_or_else(
+        SearchButtonHits::default,
+        |search| paint_search_box(frame, app, search, safe_width),
+    );
 
     // The dock clips an open picker from the bottom: a panel taller than the rows left above the
     // editor keeps its first rows instead of painting over the footer.
@@ -869,6 +933,7 @@ pub(crate) fn draw(
         picker: picker_hits,
         editor_input: prompt_input,
         jump_to_latest,
+        search_buttons,
         painted_rows: output_rows,
         document_rows: hits.document_rows,
         transcript_text,

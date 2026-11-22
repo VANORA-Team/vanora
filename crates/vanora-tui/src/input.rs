@@ -613,7 +613,7 @@ fn refresh_transcript_search_if_ready(app: &mut App) {
 }
 
 /// Moves the open search to the next match, wrapping at the ends.
-fn step_transcript_search(app: &mut App, forward: bool) {
+pub(crate) fn step_transcript_search(app: &mut App, forward: bool) {
     if let Some(search) = app.search.as_mut() {
         let count = search.matches.len();
         if count == 0 {

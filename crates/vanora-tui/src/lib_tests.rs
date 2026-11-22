@@ -11947,7 +11947,7 @@ fn the_search_box_frames_the_query_counter_and_the_keys() {
         matches: vec![search_match_on_row(0), search_match_on_row(1)],
         current: 0,
     };
-    let rows = widgets::status::search_box(&searching, 80);
+    let rows = search_box_at(&searching, 80).rows;
     assert_eq!(rows.len(), 3, "the box is three rows tall");
     let top = rows[0].to_string();
     assert!(top.starts_with('┌') && top.ends_with('┐'), "{top:?}");
@@ -11983,7 +11983,7 @@ fn the_search_box_frames_the_query_counter_and_the_keys() {
         ],
         current: 1,
     };
-    let content = widgets::status::search_box(&later, 80)[1].to_string();
+    let content = search_box_at(&later, 80).rows[1].to_string();
     assert!(
         content.ends_with(" 2/3 │"),
         "the counter follows the current match: {content:?}"
@@ -11994,7 +11994,7 @@ fn the_search_box_frames_the_query_counter_and_the_keys() {
         matches: Vec::new(),
         current: 0,
     };
-    let content = widgets::status::search_box(&none, 80)[1].to_string();
+    let content = search_box_at(&none, 80).rows[1].to_string();
     assert!(
         content.ends_with(" no matches │"),
         "a query without a match says so: {content:?}"
@@ -12010,10 +12010,7 @@ fn the_search_box_fills_the_width_it_is_given_and_drops_what_does_not_fit() {
         current: 1,
     };
     for width in [10usize, 40, 80] {
-        for (row, line) in widgets::status::search_box(&searching, width)
-            .iter()
-            .enumerate()
-        {
+        for (row, line) in search_box_at(&searching, width).rows.iter().enumerate() {
             assert_eq!(
                 text::line_width(line),
                 width,
@@ -12021,28 +12018,292 @@ fn the_search_box_fills_the_width_it_is_given_and_drops_what_does_not_fit() {
             );
         }
     }
-    let narrow = widgets::status::search_box(&searching, 40);
-    let content = narrow[1].to_string();
+    let narrow = search_box_at(&searching, 40);
+    let content = narrow.rows[1].to_string();
     assert!(
         content.contains(" alpha beta gamma▏") && content.ends_with(" 2/2 │"),
         "the query and the counter survive a box too narrow for the keys: {content:?}"
     );
-    assert!(!narrow[2].to_string().contains("Esc close"), "{narrow:?}");
-    let wide = widgets::status::search_box(&searching, 80);
-    assert!(wide[2].to_string().contains("Esc close"), "{wide:?}");
+    assert!(
+        !narrow.rows[2].to_string().contains("Esc close"),
+        "{:?}",
+        narrow.rows
+    );
+    let wide = search_box_at(&searching, 80);
+    assert!(
+        wide.rows[2].to_string().contains("Esc close"),
+        "{:?}",
+        wide.rows
+    );
+}
+
+#[test]
+fn the_pointer_highlights_the_search_button_the_frame_painted() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = scrollable_app();
+    app.search = Some(TranscriptSearch {
+        editor: LineEditor::at("history", 7),
+        matches: vec![search_match_on_row(0)],
+        current: 0,
+    });
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let hits = drawn.search_buttons;
+    let previous = hits.previous.expect("the box paints the previous button");
+    let next = hits.next.expect("the box paints the next button");
+    let selected = theme::bg("selectedBg")
+        .bg
+        .expect("the selectedBg token has a background");
+
+    let idle = draw_frame_buffer(&app, &tabs, 80, 24);
+    assert_ne!(
+        idle[(previous.start, hits.row)].bg,
+        selected,
+        "a pointer off the box leaves the buttons plain"
+    );
+
+    app.pointer = Some((previous.start, hits.row));
+    let hovered = draw_frame_buffer(&app, &tabs, 80, 24);
+    assert_eq!(
+        hovered[(previous.start, hits.row)].bg,
+        selected,
+        "the button under the pointer is painted on selectedBg"
+    );
+    assert_ne!(
+        hovered[(next.start, hits.row)].bg,
+        selected,
+        "the button the pointer left keeps its own style"
+    );
+
+    app.pointer = Some((0, hits.row));
+    let left = draw_frame_buffer(&app, &tabs, 80, 24);
+    assert_ne!(
+        left[(previous.start, hits.row)].bg,
+        selected,
+        "leaving the button restores it"
+    );
+}
+
+#[test]
+fn a_left_press_on_a_search_button_steps_the_matches() {
+    let mut app = test_app();
+    app.search = Some(TranscriptSearch {
+        editor: LineEditor::at("x", 1),
+        matches: vec![
+            search_match_on_row(0),
+            search_match_on_row(2),
+            search_match_on_row(4),
+        ],
+        current: 0,
+    });
+    let hits = SearchButtonHits {
+        row: 3,
+        previous: Some(10..18),
+        next: Some(21..30),
+    };
+
+    let on_next = mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 24);
+    assert!(run::search_button_press(&mut app, &hits, on_next));
+    assert_eq!(search(&app).current, 1, "the press steps to the next match");
+
+    let on_previous = mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 12);
+    assert!(run::search_button_press(&mut app, &hits, on_previous));
+    assert_eq!(
+        search(&app).current, 0,
+        "the press wraps back to the previous match"
+    );
+
+    for beside in [
+        // The rule between the two buttons, the rule beside them, and the box's query row.
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 20),
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 5),
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 12),
+    ] {
+        assert!(
+            !run::search_button_press(&mut app, &hits, beside),
+            "{beside:?} is no button, so the press belongs to the transcript"
+        );
+    }
+    assert_eq!(search(&app).current, 0);
+
+    app.search = None;
+    assert!(
+        !run::search_button_press(&mut app, &hits, on_next),
+        "a closed search leaves the press to whatever replaced the box"
+    );
 }
 
 /// The search box at `width`, one row per line.
 fn search_rows(search: &TranscriptSearch, width: usize) -> Vec<String> {
-    widgets::status::search_box(search, width)
+    search_box_at(search, width)
+        .rows
         .iter()
         .map(|line| line.to_string())
         .collect()
 }
 
+/// The search box `search` at `width`, laid out with the default navigation keys and no button
+/// under the pointer.
+fn search_box_at(search: &TranscriptSearch, width: usize) -> widgets::status::SearchBox {
+    widgets::status::search_box(search, width, &search_button_labels(None))
+}
+
+/// The labels the navigation buttons name, with `hovered` under the pointer.
+fn search_button_labels(hovered: Option<SearchButton>) -> widgets::status::SearchButtons<'static> {
+    widgets::status::SearchButtons {
+        previous: "Shift+Enter",
+        next: "Enter",
+        hovered,
+    }
+}
+
+/// The text a `line` paints over the display `columns` `span`.
+fn line_columns(line: &Line<'_>, span: &std::ops::Range<usize>) -> String {
+    let mut column = 0usize;
+    let mut painted = String::new();
+    for content in line.spans.iter().map(|span| span.content.as_ref()) {
+        for character in content.chars() {
+            if span.contains(&column) {
+                painted.push(character);
+            }
+            column += display_width(&character.to_string());
+        }
+    }
+    painted
+}
+
+#[test]
+fn the_search_box_puts_a_button_per_direction_on_its_bottom_rule() {
+    init_test_theme();
+    let searching = TranscriptSearch {
+        editor: LineEditor::at("a", 1),
+        matches: vec![search_match_on_row(0), search_match_on_row(1)],
+        current: 0,
+    };
+    let laid_out = search_box_at(&searching, 80);
+    let bottom = &laid_out.rows[2];
+    let previous = laid_out
+        .previous
+        .clone()
+        .expect("a wide box names the previous key");
+    let next = laid_out.next.clone().expect("a wide box names the next key");
+    assert!(
+        previous.end < next.start,
+        "the arrows sit side by side on the rule: {previous:?} {next:?}"
+    );
+    assert_eq!(line_columns(bottom, &previous), "↑ Shift+Enter");
+    assert_eq!(line_columns(bottom, &next), "↓ Enter");
+    assert_eq!(
+        laid_out.button_at(previous.start),
+        Some(SearchButton::Previous)
+    );
+    assert_eq!(laid_out.button_at(next.start), Some(SearchButton::Next));
+    for beside in [0, previous.end, next.end, 79] {
+        assert_eq!(
+            laid_out.button_at(beside),
+            None,
+            "column {beside} carries no button"
+        );
+    }
+}
+
+#[test]
+fn the_search_box_drops_the_button_labels_and_then_the_buttons_themselves() {
+    init_test_theme();
+    let searching = TranscriptSearch {
+        editor: LineEditor::at("a", 1),
+        matches: vec![search_match_on_row(0)],
+        current: 0,
+    };
+    let labelled = search_box_at(&searching, 80);
+    assert!(labelled.previous.is_some() && labelled.next.is_some());
+
+    let narrow = search_box_at(&searching, 24);
+    let bottom = &narrow.rows[2];
+    let previous = narrow
+        .previous
+        .expect("a narrow box still paints the arrows");
+    let next = narrow.next.expect("a narrow box still paints the arrows");
+    assert_eq!(line_columns(bottom, &previous), "↑", "the label is dropped");
+    assert_eq!(line_columns(bottom, &next), "↓", "the label is dropped");
+    assert_eq!(
+        text::line_width(bottom),
+        24,
+        "the rule still fills the box"
+    );
+
+    let narrowest = search_box_at(&searching, 7);
+    assert!(
+        narrowest.previous.is_none() && narrowest.next.is_none(),
+        "a box too narrow for the arrows carries the plain rule"
+    );
+    assert_eq!(narrowest.rows[2].to_string(), "└─────┘");
+}
+
+#[test]
+fn the_search_box_keeps_its_buttons_without_a_query_or_a_match() {
+    init_test_theme();
+    let empty = TranscriptSearch {
+        editor: LineEditor::at("", 0),
+        matches: Vec::new(),
+        current: 0,
+    };
+    let unmatched = TranscriptSearch {
+        editor: LineEditor::at("zzz", 3),
+        matches: Vec::new(),
+        current: 0,
+    };
+    for search in [&empty, &unmatched] {
+        let laid_out = search_box_at(search, 80);
+        assert!(
+            laid_out.previous.is_some() && laid_out.next.is_some(),
+            "the buttons step whatever matches exist, like pi's: {:?}",
+            laid_out.rows
+        );
+    }
+}
+
+#[test]
+fn the_search_box_highlights_only_the_button_under_the_pointer() {
+    init_test_theme();
+    let searching = TranscriptSearch {
+        editor: LineEditor::at("a", 1),
+        matches: vec![search_match_on_row(0)],
+        current: 0,
+    };
+    let idle = search_box_at(&searching, 80);
+    let selected = theme::bg("selectedBg").bg;
+    assert!(
+        idle.rows[2].spans.iter().all(|span| span.style.bg != selected),
+        "no button is highlighted without a pointer on it"
+    );
+
+    for (button, label) in [
+        (SearchButton::Previous, "↑ Shift+Enter"),
+        (SearchButton::Next, "↓ Enter"),
+    ] {
+        let hovered = widgets::status::search_box(
+            &searching,
+            80,
+            &search_button_labels(Some(button)),
+        );
+        let highlighted = hovered.rows[2]
+            .spans
+            .iter()
+            .filter(|span| span.style.bg == selected)
+            .map(|span| span.content.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(highlighted, [label], "{button:?} takes the highlight alone");
+    }
+}
+
 /// The text of the search box's reverse-video cursor span.
 fn search_cursor_text(search: &TranscriptSearch, width: usize) -> String {
-    widgets::status::search_box(search, width)[1]
+    search_box_at(search, width).rows[1]
         .spans
         .iter()
         .find(|span| span.style.add_modifier.contains(Modifier::REVERSED))
@@ -12316,7 +12577,7 @@ fn the_search_box_pans_a_long_query_so_the_cursor_stays_visible() {
     let end = search(query.chars().count());
     let rows = search_rows(&end, 30);
     assert_eq!(
-        text::line_width(&widgets::status::search_box(&end, 30)[1]),
+        text::line_width(&search_box_at(&end, 30).rows[1]),
         30
     );
     assert!(
@@ -14965,3 +15226,4 @@ fn anthropic_subscription_warnings_respect_the_disabled_switch() {
         "enabling the switch lets a later model show it"
     );
 }
+

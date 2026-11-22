@@ -119,6 +119,27 @@ pub(crate) fn set_install_telemetry(
     }
 }
 
+/// Steps the open search when a left press lands on one of the search box's navigation buttons,
+/// and reports whether the press was a button's, so the transcript press starts no selection.
+///
+/// The frame that painted the box reported the cells, so a press that lands there steps the same
+/// way the search's own keys do; a box the last frame painted and that has since closed leaves the
+/// press to whatever replaced it.
+pub(crate) fn search_button_press(
+    app: &mut App,
+    hits: &SearchButtonHits,
+    mouse: MouseEvent,
+) -> bool {
+    let Some(button) = hits.at(mouse) else {
+        return false;
+    };
+    if app.search.is_none() {
+        return false;
+    }
+    step_transcript_search(app, button == SearchButton::Next);
+    true
+}
+
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     // The palette query owns stdin briefly. Run it before the alternate screen
@@ -967,6 +988,7 @@ pub async fn run() -> Result<()> {
             let transcript_rows = &last_rows.transcript;
             let hyperlink_hits = &last_rows.hyperlinks;
             let jump_to_latest_hit = last_rows.jump_to_latest;
+            let search_buttons = &last_rows.search_buttons;
             match terminal_event {
                 Event::FocusGained => {
                     terminal_io.set_terminal_focused(true);
@@ -2622,6 +2644,13 @@ pub async fn run() -> Result<()> {
                         ) {
                             // The label jumps back to the newest output, like pi's indicator: the
                             // press is the whole gesture, so no text selection starts from it.
+                        } else if search_button_press(
+                            &mut tabs[active_tab].app,
+                            search_buttons,
+                            mouse,
+                        ) {
+                            // The press stepped the search, the way the search keys do; the box's
+                            // rule is a click target, so no text selection starts on it.
                         } else if mouse.row == 0
                             && let Some((index, close)) = tab_hits
                                 .iter()
@@ -2773,7 +2802,8 @@ pub async fn run() -> Result<()> {
                     }
                     MouseEventKind::Moved => {
                         // A bare pointer move follows the hover cell only: it starts no selection
-                        // or click and leaves the scroll offset alone.
+                        // or click and leaves the scroll offset alone. The scrollbar and the search
+                        // box's navigation buttons read that cell for their hover.
                         set_pointer(
                             &mut tabs[active_tab].app,
                             transcript_rows,

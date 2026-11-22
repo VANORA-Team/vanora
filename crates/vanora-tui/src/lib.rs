@@ -108,7 +108,7 @@ use vanora_protocol::{
     PlanDecision as RpcPlanDecision, QueuedInputResult, RpcCommand, RpcCycleDirection,
     RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
 };
-use widgets::{markdown::MarkdownLayout, text};
+use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
 /// Pi's warning when an Anthropic subscription credential may bill extra usage.
 const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Disable this warning in /settings.";
@@ -11852,6 +11852,8 @@ struct DrawnRows {
     editor_input: Option<EditorInputHit>,
     /// The jump-to-latest label the frame composited over the last transcript row.
     jump_to_latest: Option<JumpToLatestHit>,
+    /// The navigation buttons the frame painted on the search box's bottom rule.
+    search_buttons: SearchButtonHits,
     /// The transcript rows the frame had room for.
     painted_rows: usize,
     /// The document rows the painted transcript rows were cut from.
@@ -11881,6 +11883,42 @@ impl JumpToLatestHit {
             && mouse.column >= self.column
             && usize::from(mouse.column)
                 < usize::from(self.column).saturating_add(usize::from(self.width))
+    }
+}
+
+/// The cells of the search box's navigation buttons the frame painted, so a press on one steps the
+/// search the way the keys do instead of starting a text selection.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SearchButtonHits {
+    /// The screen row the buttons paint on, which is the box's bottom rule.
+    row: u16,
+    /// The screen columns the `↑` button covers, `None` when the box had no room for the buttons.
+    previous: Option<std::ops::Range<u16>>,
+    /// The screen columns the `↓` button covers, `None` when the box had no room for the buttons.
+    next: Option<std::ops::Range<u16>>,
+}
+
+impl SearchButtonHits {
+    /// The button a press at `mouse` lands on.
+    fn at(&self, mouse: MouseEvent) -> Option<SearchButton> {
+        if mouse.row != self.row {
+            return None;
+        }
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|span| span.contains(&mouse.column))
+        {
+            Some(SearchButton::Previous)
+        } else if self
+            .next
+            .as_ref()
+            .is_some_and(|span| span.contains(&mouse.column))
+        {
+            Some(SearchButton::Next)
+        } else {
+            None
+        }
     }
 }
 
