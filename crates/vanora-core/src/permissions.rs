@@ -824,45 +824,29 @@ impl<'a> PermissionContext<'a> {
 /// that reports a different boundary gets a correspondingly different text.
 pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> String {
     let mut text = String::new();
-    match (context.sandbox_active, context.boundary) {
-        (true, Boundary::InsideSandbox) => {
-            let mode = context.preset.sandbox_mode();
-            text.push_str("<permission_profile type=\"managed\">\n");
-            text.push_str(&format!("sandbox_mode is `{}`. ", mode));
-            text.push_str(sandbox_mode_sentence(mode));
-            text.push('\n');
+    if !context.sandbox_active {
+        text.push_str("<permission_profile type=\"disabled\">\n");
+        text.push_str(&format!("Permission preset is `{}`. ", context.preset));
+        text.push_str(
+            "No sandbox confines this session's shell commands; permission policy decides each call directly.\n",
+        );
+        text.push_str("</permission_profile>\n");
+    } else {
+        let mode = context.preset.sandbox_mode();
+        text.push_str("<permission_profile type=\"managed\">\n");
+        text.push_str(&format!("sandbox_mode is `{}`. ", mode));
+        text.push_str(sandbox_mode_sentence(mode));
+        text.push('\n');
+        if context.boundary == Boundary::InsideSandbox {
             text.push_str(
                 "Shell commands (bash, process start/write/terminate) run inside this sandbox without an approval prompt.\n",
             );
-            text.push_str("</permission_profile>\n");
-        }
-        (true, _) => {
-            let mode = context.preset.sandbox_mode();
-            text.push_str("<permission_profile type=\"managed\">\n");
-            text.push_str(&format!("sandbox_mode is `{}`. ", mode));
-            text.push_str(sandbox_mode_sentence(mode));
-            text.push('\n');
+        } else {
             text.push_str(
                 "This call leaves the sandbox, so it is subject to the approval policy below.\n",
             );
-            text.push_str("</permission_profile>\n");
         }
-        (false, Boundary::SandboxUnavailable) => {
-            text.push_str("<permission_profile type=\"disabled\">\n");
-            text.push_str(
-                "No sandbox is active in this session. Shell commands are not confined; \
-                 approval is required for every command that permission policy does not allow outright.\n",
-            );
-            text.push_str("</permission_profile>\n");
-        }
-        (false, _) => {
-            text.push_str("<permission_profile type=\"disabled\">\n");
-            text.push_str(&format!("Permission preset is `{}`. ", context.preset));
-            text.push_str(
-                "No sandbox confines this call; permission policy decides it directly.\n",
-            );
-            text.push_str("</permission_profile>\n");
-        }
+        text.push_str("</permission_profile>\n");
     }
     text.push_str("\n# Escalation Requests\n\n");
     if context.sandbox_active {
@@ -1055,7 +1039,7 @@ mod tests {
             Boundary::OutsideSandbox,
         );
         assert!(text.contains("<permission_profile type=\"disabled\">"), "{text}");
-        assert!(text.contains("No sandbox confines this call"), "{text}");
+        assert!(text.contains("No sandbox confines this session"), "{text}");
         assert!(!text.contains("type=\"managed\""), "{text}");
         assert!(text.contains("There is no sandbox to escalate out of"), "{text}");
     }
@@ -1082,7 +1066,7 @@ mod tests {
             Boundary::SandboxUnavailable,
         );
         assert!(text.contains("<permission_profile type=\"disabled\">"), "{text}");
-        assert!(text.contains("No sandbox is active in this session"), "{text}");
+        assert!(text.contains("No sandbox confines this session"), "{text}");
         assert!(
             !text.contains("run inside this sandbox without an approval prompt"),
             "an unavailable sandbox must not claim commands are confined: {text}"
@@ -1114,6 +1098,38 @@ mod tests {
         let text = render_permissions_instructions(&context);
         assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
         let _ = rules;
+    }
+
+    #[test]
+    fn full_access_reports_no_confinement_even_when_sandbox_active_is_stale() {
+        // `build_command_executor` bypasses the sandbox under full access, so a
+        // lingering `sandbox_active = true` must not turn into a claim of
+        // confinement.
+        let text = crate::active_system_prompt(
+            "base",
+            &SessionPermissions::new(
+                PermissionPreset::FullAccess,
+                PermissionRules::empty(),
+                true,
+            ),
+        );
+        assert!(text.contains("No sandbox confines this session"), "{text}");
+        assert!(!text.contains("run inside this sandbox"), "{text}");
+    }
+
+    #[test]
+    fn plan_mode_under_full_access_still_reports_an_active_sandbox() {
+        // Plan mode narrows the preset to read-only, and the executor branch
+        // for full access is therefore not taken.
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::FullAccess,
+            PermissionRules::empty(),
+            true,
+        );
+        permissions.plan.activate(&mut permissions.preset);
+        let text = crate::active_system_prompt("base", &permissions);
+        assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
+        assert!(text.contains("run inside this sandbox"), "{text}");
     }
 
     #[test]

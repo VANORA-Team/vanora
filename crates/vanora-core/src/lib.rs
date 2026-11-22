@@ -2339,17 +2339,38 @@ fn plan_system_prompt(base: &str, active: bool) -> String {
 /// The permissions block is rebuilt every turn because `sandbox_active` can
 /// change between turns; a stale block would tell the model it is confined
 /// after the sandbox has gone away, which is worse than saying nothing.
-fn active_system_prompt(
+pub(crate) fn active_system_prompt(
     base: &str,
     permissions: &crate::permissions::SessionPermissions,
-    boundary: crate::permissions::Boundary,
 ) -> String {
     let with_plan = plan_system_prompt(base, permissions.plan.is_active());
-    let context = permissions.context(boundary);
+    let boundary = session_boundary(permissions);
+    // The renderer keys confinement off `sandbox_active`, so a session whose
+    // sandbox exists but is bypassed must report it as inactive here rather
+    // than leaving two sources of truth to disagree.
+    let sandbox_active = boundary == crate::permissions::Boundary::InsideSandbox;
+    let context = permissions.context(boundary).with_sandbox_active(sandbox_active);
     format!(
         "{with_plan}\n\n<permissions instructions>\n{}\n</permissions instructions>",
         crate::permissions::render_permissions_instructions(&context).trim_end()
     )
+}
+
+/// The boundary a foreground turn's shell commands will actually run under.
+///
+/// `build_command_executor` returns the local executor, with no sandbox, when
+/// the mode is full access or the sandbox never came up; plan mode narrows the
+/// preset to read-only first, so it keeps a sandbox.
+fn session_boundary(
+    permissions: &crate::permissions::SessionPermissions,
+) -> crate::permissions::Boundary {
+    use crate::permissions::{Boundary, SandboxMode};
+    let sandboxed = permissions.effective_sandbox_mode() != SandboxMode::DangerFullAccess;
+    if sandboxed && permissions.sandbox_active {
+        Boundary::InsideSandbox
+    } else {
+        Boundary::SandboxUnavailable
+    }
 }
 
 fn build_command_executor(
@@ -4814,13 +4835,7 @@ impl AgentSession {
                     )
                     .await?;
                 }
-                let boundary = if permission.sandbox_active {
-                    crate::permissions::Boundary::InsideSandbox
-                } else {
-                    crate::permissions::Boundary::SandboxUnavailable
-                };
-                let active_system_prompt =
-                    active_system_prompt(&system_prompt, permission, boundary);
+                let active_system_prompt = active_system_prompt(&system_prompt, permission);
                 // Borrow the provider only for this foreground turn. A model or
                 // thinking switch can replace `provider` and `request_options`
                 // before the next turn, so the reviewer is rebuilt each pass.
