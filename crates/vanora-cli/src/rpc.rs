@@ -1005,6 +1005,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                     flush_rpc_bash_results(agent, &output)?;
                     session_reader = agent.session_read_handle();
                 } else {
+                    let starts_goal = matches!(&command, RpcCommand::SetGoal { .. });
                     handle_idle_command(
                         command,
                         agent,
@@ -1015,6 +1016,13 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                     )
                     .await?;
                     session_reader = agent.session_read_handle();
+                    // A new or resumed goal starts working without another
+                    // prompt, matching the TUI and server sessions.
+                    if starts_goal && agent.goal_state().active().is_some() {
+                        run_goal_continuation(agent, &interaction_ids, &output, &queue_updates)
+                            .await?;
+                        session_reader = agent.session_read_handle();
+                    }
                 }
             }
             Some(InputRecord::BashFinished { id, result }) => {
@@ -1598,6 +1606,43 @@ struct CliRunPromptParams<'a> {
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
+}
+
+/// Run one automatic goal turn in a headless RPC session.
+async fn run_goal_continuation(
+    agent: &mut AgentSession,
+    interaction_ids: &InteractionIdAllocator,
+    output: &Output,
+    queue_updates: &QueueUpdateEmitter,
+) -> Result<()> {
+    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+    let (interaction_client, interaction_receiver) =
+        vanora_core::InteractionClient::channel_with_allocator(interaction_ids.clone());
+    agent.set_interaction_client(interaction_client);
+    spawn_interaction_writer(
+        interaction_receiver,
+        Arc::clone(output),
+        Arc::clone(&pending),
+    );
+    let cancellation = CancellationToken::new();
+    let mut event_mapper = PiJsonEventMapper::default();
+    let result = {
+        let mut sink = |event: AgentEvent| -> Result<()> {
+            if matches!(&event, AgentEvent::MessageStart { message } if message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+            {
+                queue_updates.emit_if_changed(output, false)?;
+            }
+            for value in event_mapper.map(event)? {
+                write_record(output, &RpcOutputRecord::Event(value))?;
+            }
+            Ok(())
+        };
+        agent.continue_goal(&cancellation, &mut sink).await
+    };
+    agent.clear_interaction_client();
+    close_pending_interactions(&pending, output)?;
+    flush_rpc_bash_results(agent, output)?;
+    result.map(|_| ())
 }
 
 async fn run_prompt(

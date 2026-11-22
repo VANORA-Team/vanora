@@ -4453,6 +4453,36 @@ impl AgentSession {
         Ok(PromptDisposition::Started)
     }
 
+    /// Start one automatic goal turn when an active goal exists.
+    ///
+    /// The turn input is a hidden developer message, matching the continuation
+    /// the runtime starts at an idle boundary, so it never becomes a user turn.
+    /// Returns whether a turn ran.
+    pub async fn continue_goal<F>(
+        &mut self,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
+        let Some(text) = self.goal.active().map(crate::goal::continuation_prompt) else {
+            return Ok(false);
+        };
+        let _run = self
+            .queue
+            .start(QueueRunState::Prompt, cancellation.clone())?;
+        self.run_prepared_prompt(
+            text,
+            Vec::new(),
+            model::UserInputKind::Developer,
+            cancellation,
+            sink,
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// Submit one prompt that can be cancelled through a shared token.
     /// User cancellation records the interrupted assistant turn and returns
     /// `Ok(())`. An available partial completion emits `TurnEnd`; cancellation
@@ -4607,14 +4637,21 @@ impl AgentSession {
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
         let prompt = self.queue.expand_prompt(prompt)?;
-        self.run_prepared_prompt(prompt, images, cancellation, sink)
-            .await
+        self.run_prepared_prompt(
+            prompt,
+            images,
+            model::UserInputKind::User,
+            cancellation,
+            sink,
+        )
+        .await
     }
 
     async fn run_prepared_prompt<F>(
         &mut self,
         prompt: String,
         images: Vec<ImageContent>,
+        kind: model::UserInputKind,
         cancellation: &CancellationToken,
         sink: &mut F,
     ) -> Result<()>
@@ -4869,7 +4906,7 @@ impl AgentSession {
             let mut next_prompt = Some(model::UserInput {
                 text: prompt,
                 images,
-                kind: model::UserInputKind::User,
+                kind,
             });
             let mut start_turn = 1;
             let mut start_with_follow_up = false;
@@ -5181,8 +5218,14 @@ impl AgentSession {
         let image_resize = self.image_resize_options().cloned();
         let images = normalize_raw_images_for_model(images, image_resize).await?;
         self.queue.start_prepared_prompt();
-        self.run_prepared_prompt(prompt, images, cancellation, sink)
-            .await
+        self.run_prepared_prompt(
+            prompt,
+            images,
+            model::UserInputKind::User,
+            cancellation,
+            sink,
+        )
+        .await
     }
 
     /// Manually compact the current conversation regardless of the automatic

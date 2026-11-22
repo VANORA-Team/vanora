@@ -3005,6 +3005,12 @@ pub(crate) fn compact_result_from_core(
     }
 }
 
+/// One unit of work the local session worker can start.
+enum SessionRun {
+    Prompt(TuiPrompt),
+    Goal,
+}
+
 pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
     let SessionWorkerParams {
         tab_id,
@@ -3022,9 +3028,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     let mut dequeue_channel_open = true;
     let mut setting_channel_open = true;
     loop {
-        let prompt = tokio::select! {
+        let run = tokio::select! {
             prompt = prompt_rx.recv() => match prompt {
-                Some(prompt) => Some(prompt),
+                Some(prompt) => Some(SessionRun::Prompt(prompt)),
                 None => return Ok(()),
             },
             request = queue_rx.recv(), if queue_channel_open => {
@@ -3057,6 +3063,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
             },
             request = setting_rx.recv(), if setting_channel_open => {
                 if let Some(request) = request {
+                    let mut start_goal = false;
                     match request {
                         SessionSettingRequest::Name(request) => {
                             let changed = request.name.is_some();
@@ -3083,10 +3090,13 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                         }
                         SessionSettingRequest::Goal(input) => {
                             let event = match session.apply_goal_action(&input) {
-                                Ok(result) => UiEvent::GoalChanged {
-                                    goal: result.goal,
-                                    message: result.message,
-                                },
+                                Ok(result) => {
+                                    start_goal = session.goal_state().active().is_some();
+                                    UiEvent::GoalChanged {
+                                        goal: result.goal,
+                                        message: result.message,
+                                    }
+                                }
                                 Err(error) => UiEvent::GoalChangeFailed {
                                     message: format!("{error:#}"),
                                 },
@@ -3491,13 +3501,18 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             session.set_scoped_models(models);
                         }
                     }
+                    if start_goal {
+                        Some(SessionRun::Goal)
+                    } else {
+                        None
+                    }
                 } else {
                     setting_channel_open = false;
+                    None
                 }
-                None
             }
         };
-        let Some(prompt) = prompt else {
+        let Some(run) = run else {
             continue;
         };
         if *cancel_rx.borrow_and_update() == CancelCommand::Shutdown {
@@ -3511,12 +3526,26 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         };
         let cancellation = CancellationToken::new();
         let prompt_queue = session.queue_handle();
-        let mut prompt_future = Box::pin(session.prompt_with_raw_images_with_cancel(
-            prompt.text,
-            prompt.images,
-            &cancellation,
-            &mut sink,
-        ));
+        let mut prompt_future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
+        > = match run {
+            SessionRun::Prompt(prompt) => Box::pin(async {
+                session
+                    .prompt_with_raw_images_with_cancel(
+                        prompt.text,
+                        prompt.images,
+                        &cancellation,
+                        &mut sink,
+                    )
+                    .await
+            }),
+            SessionRun::Goal => Box::pin(async {
+                session
+                    .continue_goal(&cancellation, &mut sink)
+                    .await
+                    .map(|_| ())
+            }),
+        };
         let mut queue_admissions = tokio::task::JoinSet::new();
         let mut user_cancelled = false;
         let result = loop {

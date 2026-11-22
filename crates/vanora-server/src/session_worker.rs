@@ -614,6 +614,7 @@ pub(crate) async fn run_worker(
                         .acquire()
                         .await
                         .expect("operation gate is never closed");
+                    let starts_goal = matches!(&command, RpcCommand::SetGoal { .. });
                     let response = handle_idle_command(
                         command,
                         &mut agent,
@@ -625,6 +626,21 @@ pub(crate) async fn run_worker(
                     .await;
                     events.publish_queue_state(queue.status());
                     let _ = request.response.send(response);
+                    drop(_operation_guard);
+                    // Codex starts a continuation as soon as a goal becomes
+                    // active, without waiting for the next user message.
+                    if starts_goal && agent.goal_state().active().is_some() {
+                        run_goal_continuation(RunGoalParams {
+                            agent: &mut agent,
+                            queue: &queue,
+                            events: &events,
+                            pending_router: &pending,
+                            interaction_ids: &interaction_ids,
+                            shutdown: &mut shutdown,
+                            operation_gate: &operation_gate,
+                        })
+                        .await;
+                    }
                 }
             }
         }
@@ -1517,6 +1533,101 @@ pub(crate) fn failure(
     error: impl Into<String>,
 ) -> RpcOutputRecord {
     RpcOutputRecord::Response(RpcResponse::failure(id, command, error))
+}
+
+struct RunGoalParams<'a> {
+    agent: &'a mut AgentSession,
+    queue: &'a AgentQueueHandle,
+    events: &'a SessionEventHub,
+    pending_router: &'a PendingInteractionRouter,
+    interaction_ids: &'a InteractionIdAllocator,
+    shutdown: &'a mut watch::Receiver<bool>,
+    operation_gate: &'a Arc<Semaphore>,
+}
+
+/// Run one automatic goal turn for an idle session.
+///
+/// Mirrors the prompt path's run bookkeeping and interaction plumbing without an
+/// RPC response: the continuation is a developer turn, not a user prompt.
+async fn run_goal_continuation(params: RunGoalParams<'_>) {
+    let RunGoalParams {
+        agent,
+        queue,
+        events,
+        pending_router,
+        interaction_ids,
+        shutdown,
+        operation_gate,
+    } = params;
+    let _operation_guard = operation_gate
+        .acquire()
+        .await
+        .expect("operation gate is never closed");
+    let run_id = Uuid::new_v4().to_string();
+    if events.begin_run(&run_id, None).is_err() {
+        return;
+    }
+    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+    *write_lock(pending_router) = Arc::clone(&pending);
+    let (interaction_client, interaction_receiver) =
+        InteractionClient::channel_with_allocator(interaction_ids.clone());
+    agent.set_interaction_client(interaction_client);
+    let interaction_task = tokio::spawn(forward_interactions(
+        interaction_receiver,
+        events.clone(),
+        Arc::clone(&pending),
+    ));
+
+    let cancellation = CancellationToken::new();
+    let mut outcome = SessionRunOutcome::Completed;
+    let result = {
+        let mut compaction = CompactionEvents::default();
+        let mut mapper = PiJsonEventMapper::default();
+        let mut sink = |event: AgentEvent| -> Result<()> {
+            match &event {
+                AgentEvent::TurnEnd { stop_reason, .. } => {
+                    outcome = match stop_reason.as_deref() {
+                        Some("error") => SessionRunOutcome::Failed,
+                        Some("aborted") => SessionRunOutcome::Aborted,
+                        _ => SessionRunOutcome::Completed,
+                    };
+                }
+                AgentEvent::AgentSettled { aborted: true } => {
+                    outcome = SessionRunOutcome::Aborted;
+                }
+                _ => {}
+            }
+            emit_prompt_event(events, None, &run_id, &mut compaction, &mut mapper, event)
+        };
+        let future = agent.continue_goal(&cancellation, &mut sink);
+        tokio::pin!(future);
+        let mut shutdown_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut future => break result,
+                _ = wait_for_worker_shutdown(shutdown), if shutdown_open => {
+                    shutdown_open = false;
+                    queue.clear_queue();
+                    cancellation.cancel();
+                }
+            }
+        }
+    };
+
+    let succeeded = result.is_ok();
+    let error = result.as_ref().err().map(|error| format!("{error:#}"));
+    agent.clear_interaction_client();
+    interaction_task.abort();
+    close_pending_interactions(&pending, events);
+    queue.wait_for_idle().await;
+    events.publish_queue_state(queue.status());
+    let _ = events.settle_run(
+        SessionRunSummary { run_id, outcome },
+        None,
+        succeeded,
+        error,
+    );
 }
 
 struct RunPromptParams<'a> {
