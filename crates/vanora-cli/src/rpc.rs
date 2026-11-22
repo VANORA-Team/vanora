@@ -1658,6 +1658,10 @@ async fn run_goal_continuation(
     let mut event_mapper = PiJsonEventMapper::default();
     let mut input_open = true;
     let mut abort_ids = Vec::new();
+    // Commands that need an idle session are replayed after this turn in the
+    // order they arrived; end-of-input goes last so they are still answered.
+    let mut deferred = Vec::new();
+    let mut saw_eof = false;
     let result = {
         let mut sink = |event: AgentEvent| -> Result<()> {
             if matches!(&event, AgentEvent::MessageStart { message } if message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
@@ -1717,14 +1721,26 @@ async fn run_goal_continuation(
                             )
                             .await?;
                         }
-                        record => {
-                            let _ = input_sender.send(record);
+                        InputRecord::Eof => {
+                            saw_eof = true;
+                            input_open = false;
                         }
+                        InputRecord::ReadError(error) => {
+                            deferred.push(InputRecord::ReadError(error));
+                            input_open = false;
+                        }
+                        record => deferred.push(record),
                     }
                 }
             }
         }
     };
+    for record in deferred {
+        let _ = input_sender.send(record);
+    }
+    if saw_eof {
+        let _ = input_sender.send(InputRecord::Eof);
+    }
     for id in abort_ids {
         write_response(output, RpcResponse::success(id, "abort", None))?;
     }
