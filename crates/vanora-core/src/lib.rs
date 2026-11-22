@@ -193,6 +193,7 @@ pub use subagent_runtime::{
     MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_TASKS, SubagentExecutionResult, SubagentStepSnapshot,
     SubagentStepStatus, execute_subagent_invocation,
 };
+pub use team::{TeamSession, TeamTask};
 pub use subagents::{
     AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation, SubagentModelSource,
     SubagentModels, SubagentRoleModel, available_subagents_prompt, discover_agents,
