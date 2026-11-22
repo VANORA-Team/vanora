@@ -1036,7 +1036,7 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
     let state = records
         .iter()
         .find(|record| record["id"] == "state")
-        .expect("get_state response");
+        .unwrap_or_else(|| panic!("get_state response missing; records: {records:#?}"));
     assert_eq!(
         state["data"]["goal"]["goal"]["title"],
         "Align /goal with Codex"
