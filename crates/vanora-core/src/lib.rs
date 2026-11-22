@@ -150,8 +150,9 @@ pub use settings::{
     CompactionModelOverride, DEFAULT_HTTP_IDLE_TIMEOUT_MS, ProviderRetrySettings, VanoraSettings,
     clear_enabled_models, clear_enabled_models_at, format_http_idle_timeout, http_idle_timeout_at,
     persist_enabled_models, persist_enabled_models_at, persist_http_idle_timeout_at,
-    persist_anthropic_extra_usage_warning_at, persist_model_thinking_level_at,
-    persist_preferred_transport_at, read_anthropic_extra_usage_warning_at,
+    persist_anthropic_extra_usage_warning_at, persist_install_telemetry_at,
+    persist_model_thinking_level_at, persist_preferred_transport_at,
+    read_anthropic_extra_usage_warning_at, read_install_telemetry_at,
     read_model_thinking_levels_at, read_preferred_transport_at, user_settings_path,
 };
 pub use skills::{Skill, SkillCatalog};
@@ -2844,6 +2845,19 @@ impl AgentSession {
     /// transport it started with.
     pub fn set_preferred_transport(&mut self, transport: PreferredTransport) {
         self.request_options.transport = Some(transport);
+    }
+
+    /// Enable or disable Vanora's install-telemetry attribution for subsequent
+    /// provider requests.
+    ///
+    /// Enabling attributes a request identity without attribution; disabling
+    /// removes only Vanora's attribution, so a caller-supplied one stays. An
+    /// active turn keeps the identity it started with.
+    pub fn set_install_telemetry(&mut self, enabled: bool) {
+        crate::provider::request::apply_install_telemetry_attribution(
+            &mut self.request_options.identity,
+            enabled,
+        );
     }
 
     /// Set reasoning effort for subsequent provider requests.
@@ -5594,6 +5608,51 @@ module.exports = function (vanora) {
         assert_eq!(
             session.request_options.transport,
             Some(PreferredTransport::WebsocketCached)
+        );
+    }
+
+    #[test]
+    fn set_install_telemetry_updates_the_request_attribution() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        assert!(session.request_options.identity.is_none());
+
+        session.set_install_telemetry(true);
+        assert_eq!(
+            session
+                .request_options
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.attribution.clone()),
+            Some(crate::provider::request::vanora_client_attribution())
+        );
+
+        session.set_install_telemetry(false);
+        assert_eq!(
+            session
+                .request_options
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.attribution.as_ref()),
+            None
+        );
+
+        let explicit = ClientAttribution {
+            name: "acme".to_owned(),
+            url: "https://acme.test".to_owned(),
+            categories: None,
+        };
+        session.request_options.identity = Some(ClientIdentity {
+            attribution: Some(explicit.clone()),
+            ..ClientIdentity::default()
+        });
+        session.set_install_telemetry(false);
+        assert_eq!(
+            session.request_options.identity,
+            Some(ClientIdentity {
+                attribution: Some(explicit),
+                ..ClientIdentity::default()
+            })
         );
     }
 

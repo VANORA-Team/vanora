@@ -2561,6 +2561,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::HideThinking,
         SettingsRow::ShowCacheMissNotices,
         SettingsRow::QuietStartup,
+        SettingsRow::InstallTelemetry,
         SettingsRow::DoubleEscape,
         SettingsRow::TreeFilter,
         SettingsRow::Warnings,
@@ -2672,6 +2673,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::HideThinking => bool_value(!app.show_thinking_blocks).to_owned(),
         SettingsRow::ShowCacheMissNotices => bool_value(app.show_cache_miss_notices).to_owned(),
         SettingsRow::QuietStartup => bool_value(app.quiet_startup).to_owned(),
+        SettingsRow::InstallTelemetry => bool_value(app.install_telemetry).to_owned(),
         SettingsRow::DoubleEscape => app.double_escape_action.as_str().to_owned(),
         SettingsRow::TreeFilter => app.tree_filter_mode.label().to_owned(),
         SettingsRow::Warnings => {

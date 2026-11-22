@@ -55,6 +55,39 @@ pub(crate) fn set_preferred_transport(
     }
 }
 
+/// Persist one install telemetry choice and apply it to the local session.
+///
+/// A failed save reports the error and leaves the settings row value unchanged.
+/// Remote tabs persist the choice without applying it to their server-side
+/// session, so the row keeps showing what the remote session sends.
+pub(crate) fn set_install_telemetry(
+    app: &mut App,
+    settings_path: &Path,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    enabled: bool,
+    local_session: bool,
+) {
+    match vanora_core::persist_install_telemetry_at(settings_path, Some(enabled)) {
+        Ok(()) if local_session => {
+            app.install_telemetry = enabled;
+            let _ = setting_tx.send(SessionSettingRequest::InstallTelemetry(enabled));
+            app.status = format!("Install telemetry: {}", bool_value(enabled));
+        }
+        Ok(()) => {
+            app.status = format!(
+                "Install telemetry: {} saved · remote session keeps its server telemetry",
+                bool_value(enabled)
+            );
+        }
+        Err(error) => {
+            app.status = format!(
+                "Install telemetry: could not save: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+        }
+    }
+}
+
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     // The palette query owns stdin briefly. Run it before the alternate screen
@@ -1855,6 +1888,18 @@ pub async fn run() -> Result<()> {
                                     let local_session =
                                         tabs[active_tab].remote_session_id.is_none();
                                     set_preferred_transport(
+                                        &mut tabs[active_tab].app,
+                                        &theme::settings_path(),
+                                        &setting_tx,
+                                        value,
+                                        local_session,
+                                    );
+                                }
+                                SettingsRow::InstallTelemetry => {
+                                    let value = !tabs[active_tab].app.install_telemetry;
+                                    let local_session =
+                                        tabs[active_tab].remote_session_id.is_none();
+                                    set_install_telemetry(
                                         &mut tabs[active_tab].app,
                                         &theme::settings_path(),
                                         &setting_tx,

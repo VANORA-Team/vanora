@@ -423,7 +423,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         SessionSettingRequest::ReloadResources { .. }
                         | SessionSettingRequest::PromptCommandsRefresh
                         | SessionSettingRequest::ScopedModels(_)
-                        | SessionSettingRequest::Transport(_) => {}
+                        | SessionSettingRequest::Transport(_)
+                        | SessionSettingRequest::InstallTelemetry(_) => {}
                     }
                 }
                 let status = remote_reconnect_status(
@@ -1013,6 +1014,9 @@ pub(crate) async fn run_remote_session_connection(
                         // The TUI persists the transport locally for remote tabs
                         // and never asks their server session to change it.
                         SessionSettingRequest::Transport(_) => {}
+                        // The TUI persists install telemetry locally for remote
+                        // tabs and never asks their server session to change it.
+                        SessionSettingRequest::InstallTelemetry(_) => {}
                         SessionSettingRequest::ImageAutoResize(_) => {
                             let _ = event_tx.send((tab_id, UiEvent::ImageAutoResizeFinished {
                                 enabled: None,
@@ -3464,6 +3468,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             session.set_preferred_transport(transport);
                             event_tx
                                 .send((tab_id, UiEvent::TransportFinished { transport }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::InstallTelemetry(enabled) => {
+                            session.set_install_telemetry(enabled);
+                            event_tx
+                                .send((tab_id, UiEvent::InstallTelemetryFinished { enabled }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::ScopedModels(models) => {

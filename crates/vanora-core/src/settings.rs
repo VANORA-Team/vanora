@@ -97,6 +97,10 @@ pub struct VanoraSettings {
     /// Preferred provider transport from `transport` for APIs supporting more
     /// than one, such as OpenAI Codex WebSocket and SSE.
     pub preferred_transport: PreferredTransport,
+    /// Whether provider requests attribute Vanora as a CLI agent, from
+    /// `enableInstallTelemetry`. `VANORA_TELEMETRY` overrides the stored value
+    /// when [`Self::install_telemetry_enabled`] resolves it.
+    pub enable_install_telemetry: bool,
     /// Whether `warnings.anthropicExtraUsage` warns when an Anthropic subscription
     /// credential may draw from paid extra usage.
     pub anthropic_extra_usage_warning: bool,
@@ -122,6 +126,7 @@ impl Default for VanoraSettings {
             codemode_workers: None,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             preferred_transport: PreferredTransport::Auto,
+            enable_install_telemetry: true,
             anthropic_extra_usage_warning: true,
         }
     }
@@ -248,12 +253,20 @@ impl VanoraSettings {
         }
     }
 
+    /// Resolve whether install telemetry is on. `VANORA_TELEMETRY` overrides the
+    /// stored `enableInstallTelemetry` value; an unrecognized value is ignored.
+    pub fn install_telemetry_enabled(&self) -> bool {
+        let telemetry_env = std::env::var("VANORA_TELEMETRY").ok();
+        resolve_install_telemetry(self.enable_install_telemetry, telemetry_env.as_deref())
+    }
+
     /// Apply configured provider HTTP retry, timeout, and transport values to
     /// request options.
     ///
     /// Values absent from settings leave `options` unchanged so adapters keep
     /// their own defaults. The transport is always set, including an explicit
-    /// `auto` that matches Pi's default.
+    /// `auto` that matches Pi's default. Install telemetry always applies, so a
+    /// refused attribution is removed from an inherited identity.
     pub fn apply_provider_retry_options(&self, options: &mut ProviderRequestOptions) {
         if let Some(max_retries) = self.provider_retry.max_retries {
             options.max_retries = Some(max_retries);
@@ -265,6 +278,10 @@ impl VanoraSettings {
             options.timeout_ms = Some(timeout_ms);
         }
         options.transport = Some(self.preferred_transport);
+        crate::provider::request::apply_install_telemetry_attribution(
+            &mut options.identity,
+            self.install_telemetry_enabled(),
+        );
     }
 
     fn load_layer(&mut self, path: &Path, workspace: Option<&Path>) {
@@ -353,6 +370,15 @@ impl VanoraSettings {
             read_string_array,
         ) {
             self.plugins = Some(paths);
+        }
+        if let Some(enabled) = read_setting(
+            path,
+            "enableInstallTelemetry",
+            fields.get("enableInstallTelemetry"),
+            "a boolean",
+            Value::as_bool,
+        ) {
+            self.enable_install_telemetry = enabled;
         }
         if let Some(timeout_ms) = read_setting(
             path,
@@ -780,6 +806,24 @@ fn read_enabled(path: &Path, fields: &Map<String, Value>, key: &str) -> Option<b
     )
 }
 
+/// Parse the `VANORA_TELEMETRY` install-telemetry override. `None` means the
+/// value is unrecognized, so the settings file decides.
+fn parse_install_telemetry_env(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolve install telemetry from the stored setting and a `VANORA_TELEMETRY`
+/// value. An unrecognized environment value is ignored.
+fn resolve_install_telemetry(setting: bool, telemetry_env: Option<&str>) -> bool {
+    telemetry_env
+        .and_then(parse_install_telemetry_env)
+        .unwrap_or(setting)
+}
+
 /// Resolve the global user settings file (`~/.vanora/settings.json`).
 ///
 /// The location matches the reader: `HOME`, falling back to `USERPROFILE`.
@@ -872,6 +916,67 @@ fn edit_http_idle_timeout(path: &Path, timeout_ms: Option<u64>) -> Result<()> {
             &timeout_ms.to_string(),
         )?),
         None => remove_top_level_member(body, "httpIdleTimeoutMs")?,
+    };
+    let Some(edited) = edited else {
+        return Ok(());
+    };
+    validate_settings_object(&edited, path).context("validate updated settings")?;
+
+    let mut content = String::with_capacity(bom.len() + edited.len());
+    content.push_str(bom);
+    content.push_str(&edited);
+    write_settings_file(path, &content)
+}
+
+/// Persist `enableInstallTelemetry` in an explicit settings file. `None` removes
+/// the key.
+///
+/// Other keys, unknown keys, and their original formatting are preserved. The
+/// file is replaced atomically only after the complete new document validates.
+pub fn persist_install_telemetry_at(path: &Path, enabled: Option<bool>) -> Result<()> {
+    edit_install_telemetry(path, enabled)
+        .with_context(|| format!("save enableInstallTelemetry in {}", path.display()))
+}
+
+/// Read `enableInstallTelemetry` from an explicit settings file.
+///
+/// A missing file or key reads as `None`; a malformed file or a non-boolean
+/// value is reported as an error.
+pub fn read_install_telemetry_at(path: &Path) -> Result<Option<bool>> {
+    let Some(text) = read_settings_text(path)? else {
+        return Ok(None);
+    };
+    let (_, body) = split_settings_bom(&text);
+    let fields = parse_settings_object(body, path)?;
+    let Some(value) = fields.get("enableInstallTelemetry") else {
+        return Ok(None);
+    };
+    value
+        .as_bool()
+        .map(Some)
+        .with_context(|| format!("invalid enableInstallTelemetry in {}", path.display()))
+}
+
+fn edit_install_telemetry(path: &Path, enabled: Option<bool>) -> Result<()> {
+    let existing = read_settings_text(path)?;
+    let (bom, body) = match existing.as_deref() {
+        Some(text) => split_settings_bom(text),
+        None => {
+            if enabled.is_none() {
+                return Ok(());
+            }
+            ("", "{\n}\n")
+        }
+    };
+    validate_settings_object(body, path)?;
+
+    let edited = match enabled {
+        Some(enabled) => Some(set_top_level_member(
+            body,
+            "enableInstallTelemetry",
+            if enabled { "true" } else { "false" },
+        )?),
+        None => remove_top_level_member(body, "enableInstallTelemetry")?,
     };
     let Some(edited) = edited else {
         return Ok(());
@@ -1657,6 +1762,7 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use super::*;
+    use crate::{ClientAttribution, ClientIdentity};
 
     fn write_settings(path: PathBuf, text: &str) -> Result<()> {
         fs::create_dir_all(path.parent().unwrap())?;
@@ -2391,6 +2497,154 @@ mod tests {
         let error = read_preferred_transport_at(&path).unwrap_err();
         assert!(format!("{error:#}").contains("invalid transport"), "{error:#}");
         Ok(())
+    }
+
+    #[test]
+    fn install_telemetry_setting_defaults_on_and_reads_the_stored_value() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        assert!(VanoraSettings::default().enable_install_telemetry);
+
+        write_settings(
+            user.join("settings.json"),
+            r#"{"enableInstallTelemetry":false}"#,
+        )?;
+        assert!(!VanoraSettings::load(&workspace, &user).enable_install_telemetry);
+
+        write_settings(
+            user.join("settings.json"),
+            r#"{"enableInstallTelemetry":true}"#,
+        )?;
+        assert!(VanoraSettings::load(&workspace, &user).enable_install_telemetry);
+
+        write_settings(
+            user.join("settings.json"),
+            r#"{"enableInstallTelemetry":"mostly"}"#,
+        )?;
+        assert!(VanoraSettings::load(&workspace, &user).enable_install_telemetry);
+        Ok(())
+    }
+
+    #[test]
+    fn install_telemetry_env_override_wins_and_ignores_invalid_values() {
+        for value in ["1", "true", "TRUE", "yes", " Yes "] {
+            assert_eq!(parse_install_telemetry_env(value), Some(true), "{value}");
+        }
+        for value in ["0", "false", "No"] {
+            assert_eq!(parse_install_telemetry_env(value), Some(false), "{value}");
+        }
+        for value in ["", "2", "on", "off"] {
+            assert_eq!(parse_install_telemetry_env(value), None, "{value}");
+        }
+
+        assert!(!resolve_install_telemetry(true, Some("0")));
+        assert!(resolve_install_telemetry(false, Some("yes")));
+        assert!(resolve_install_telemetry(true, Some("on")));
+        assert!(!resolve_install_telemetry(false, Some("on")));
+        assert!(resolve_install_telemetry(true, None));
+        assert!(!resolve_install_telemetry(false, None));
+    }
+
+    #[test]
+    fn install_telemetry_persists_and_preserves_other_keys() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            concat!(
+                "{\n",
+                "  \"theme\":\"dark\",\n",
+                "  \"enableInstallTelemetry\":true,\n",
+                "  \"unknown\":{\"keep\":true}\n",
+                "}\n",
+            ),
+        )?;
+
+        persist_install_telemetry_at(&path, Some(false))?;
+
+        let saved = fs::read_to_string(&path)?;
+        assert!(
+            saved.contains("\"enableInstallTelemetry\":false"),
+            "{saved}"
+        );
+        assert!(saved.contains("\"theme\":\"dark\""), "{saved}");
+        assert!(saved.contains("\"unknown\":{\"keep\":true}"), "{saved}");
+        assert_eq!(read_install_telemetry_at(&path)?, Some(false));
+
+        persist_install_telemetry_at(&path, None)?;
+
+        assert_eq!(read_install_telemetry_at(&path)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn install_telemetry_read_rejects_a_non_boolean_value() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        assert_eq!(read_install_telemetry_at(&path)?, None);
+
+        write_settings(
+            path.clone(),
+            r#"{"enableInstallTelemetry":"yes"}"#,
+        )?;
+
+        let error = read_install_telemetry_at(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid enableInstallTelemetry"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_telemetry_attribution_follows_the_setting() {
+        let mut options = ProviderRequestOptions::default();
+        VanoraSettings::default().apply_provider_retry_options(&mut options);
+        let identity = options.identity.as_ref().expect("an attributed identity");
+        assert_eq!(
+            identity.attribution,
+            Some(crate::provider::request::vanora_client_attribution())
+        );
+        assert_eq!(identity.user_agent, None);
+
+        let explicit = ClientAttribution {
+            name: "acme".to_owned(),
+            url: "https://acme.test".to_owned(),
+            categories: None,
+        };
+        let mut options = ProviderRequestOptions {
+            identity: Some(ClientIdentity {
+                attribution: Some(explicit.clone()),
+                ..ClientIdentity::default()
+            }),
+            ..ProviderRequestOptions::default()
+        };
+        let disabled = VanoraSettings {
+            enable_install_telemetry: false,
+            ..VanoraSettings::default()
+        };
+        disabled.apply_provider_retry_options(&mut options);
+        assert_eq!(
+            options
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.attribution.clone()),
+            Some(explicit.clone())
+        );
+
+        VanoraSettings::default().apply_provider_retry_options(&mut options);
+        assert_eq!(
+            options
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.attribution.clone()),
+            Some(explicit)
+        );
+
+        let mut options = ProviderRequestOptions::default();
+        disabled.apply_provider_retry_options(&mut options);
+        assert!(options.identity.is_none());
     }
 
     #[test]

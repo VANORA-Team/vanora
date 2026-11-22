@@ -713,6 +713,10 @@ enum UiEvent {
     TransportFinished {
         transport: PreferredTransport,
     },
+    /// The local session applied the install-telemetry setting.
+    InstallTelemetryFinished {
+        enabled: bool,
+    },
     ManualCompactionFinished {
         command: String,
         result: Option<CompactResult>,
@@ -1194,6 +1198,9 @@ enum SessionSettingRequest {
     ImageAutoResize(bool),
     /// Select the transport for subsequent local-session provider requests.
     Transport(PreferredTransport),
+    /// Add or remove Vanora's install-telemetry attribution on the owning
+    /// session's provider requests.
+    InstallTelemetry(bool),
     /// Apply a user-requested goal action through the owning session.
     Goal(serde_json::Value),
     /// Apply a user-requested plan-mode action through the owning session.
@@ -2207,6 +2214,7 @@ enum SettingsRow {
     HideThinking,
     ShowCacheMissNotices,
     QuietStartup,
+    InstallTelemetry,
     DoubleEscape,
     TreeFilter,
     Warnings,
@@ -2248,6 +2256,7 @@ impl SettingsRow {
             Self::HideThinking => "Hide thinking",
             Self::ShowCacheMissNotices => "Cache miss notices",
             Self::QuietStartup => "Quiet startup",
+            Self::InstallTelemetry => "Install telemetry",
             Self::DoubleEscape => "Double-escape action",
             Self::TreeFilter => "Tree filter mode",
             Self::Warnings => "Warnings",
@@ -2311,6 +2320,9 @@ impl SettingsRow {
                 "Show transcript notices for cache costs and withheld provider diagnostics"
             }
             Self::QuietStartup => "Hide the startup logo, key hints, and onboarding rows",
+            Self::InstallTelemetry => {
+                "Send an anonymous version/update ping after changelog-detected updates"
+            }
             Self::DoubleEscape => {
                 "Action for pressing Escape twice in an empty editor: none, tree, or fork"
             }
@@ -5377,6 +5389,8 @@ struct App {
     follow_up_mode: QueueMode,
     /// Preferred provider transport from settings; the settings row cycles it.
     preferred_transport: PreferredTransport,
+    /// Install telemetry from settings; the settings row toggles it.
+    install_telemetry: bool,
     /// The HTTP header or body idle timeout from settings; the settings row cycles it.
     http_idle_timeout_ms: u64,
     queue_modes_initialized: bool,
@@ -5528,6 +5542,7 @@ impl Tab {
         app.task_completion_notification_mode = settings.task_completion_notification_mode;
         app.http_idle_timeout_ms = settings.settings.http_idle_timeout_ms;
         app.preferred_transport = settings.settings.preferred_transport;
+        app.install_telemetry = settings.settings.enable_install_telemetry;
         app.anthropic_extra_usage_warning = settings.settings.anthropic_extra_usage_warning;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.model_thinking_levels = settings.settings.model_thinking_levels.clone();
@@ -6263,6 +6278,7 @@ impl App {
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
             preferred_transport: PreferredTransport::Auto,
+            install_telemetry: true,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             queue_modes_initialized: false,
             workspace_root: None,
@@ -8110,6 +8126,10 @@ impl App {
             UiEvent::TransportFinished { transport } => {
                 self.preferred_transport = transport;
                 self.status = format!("Transport: {}", transport.as_str());
+            }
+            UiEvent::InstallTelemetryFinished { enabled } => {
+                self.install_telemetry = enabled;
+                self.status = format!("Install telemetry: {}", bool_value(enabled));
             }
             UiEvent::ManualCompactionFinished {
                 command,

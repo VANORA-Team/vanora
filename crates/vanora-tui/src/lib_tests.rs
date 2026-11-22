@@ -5357,6 +5357,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::HideThinking,
             SettingsRow::ShowCacheMissNotices,
             SettingsRow::QuietStartup,
+            SettingsRow::InstallTelemetry,
             SettingsRow::DoubleEscape,
             SettingsRow::TreeFilter,
             SettingsRow::Warnings,
@@ -5375,7 +5376,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 36);
+    assert_eq!(available_settings_rows(&app).len(), 37);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
@@ -5414,6 +5415,10 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         "false"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "false");
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::InstallTelemetry),
+        "true"
+    );
     assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "tree");
     assert_eq!(settings_row_value(&app, SettingsRow::TreeFilter), "default");
     assert_eq!(settings_row_value(&app, SettingsRow::Warnings), "1 enabled");
@@ -5451,6 +5456,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
     app.show_thinking_blocks = false;
     app.show_cache_miss_notices = true;
     app.quiet_startup = true;
+    app.install_telemetry = false;
     app.double_escape_action = preferences::DoubleEscapeAction::Fork;
     app.tree_filter_mode = SessionTreeFilter::NoTools;
     app.enable_skill_commands = false;
@@ -5469,6 +5475,10 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         "true"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "true");
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::InstallTelemetry),
+        "false"
+    );
     assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "fork");
     assert_eq!(
         settings_row_value(&app, SettingsRow::TreeFilter),
@@ -5729,6 +5739,124 @@ fn settings_transport_persists_without_applying_to_a_remote_session() {
     assert_eq!(
         app.status,
         "Transport: websocket-cached saved · remote session keeps its server transport"
+    );
+}
+
+#[test]
+fn settings_install_telemetry_row_matches_pi() {
+    init_test_theme();
+    let app = test_app();
+    let rows = available_settings_rows(&app);
+    let index = rows
+        .iter()
+        .position(|row| *row == SettingsRow::InstallTelemetry)
+        .expect("the settings list offers install telemetry");
+    assert_eq!(rows[index - 1], SettingsRow::QuietStartup);
+    assert_eq!(rows[index + 1], SettingsRow::DoubleEscape);
+    assert_eq!(SettingsRow::InstallTelemetry.label(), "Install telemetry");
+    assert_eq!(
+        SettingsRow::InstallTelemetry.description(),
+        "Send an anonymous version/update ping after changelog-detected updates"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::InstallTelemetry),
+        "true"
+    );
+}
+
+#[test]
+fn settings_install_telemetry_toggles_persists_and_notifies_the_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = test_app();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+
+    run::set_install_telemetry(&mut app, &path, &setting_tx, false, true);
+    assert!(!app.install_telemetry);
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::InstallTelemetry),
+        "false"
+    );
+    assert_eq!(
+        vanora_core::read_install_telemetry_at(&path).unwrap(),
+        Some(false)
+    );
+    match setting_rx.try_recv() {
+        Ok(SessionSettingRequest::InstallTelemetry(sent)) => assert!(!sent),
+        _ => panic!("expected an install telemetry setting request"),
+    }
+    assert_eq!(app.status, "Install telemetry: false");
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""theme":"dark""#)
+    );
+
+    run::set_install_telemetry(&mut app, &path, &setting_tx, true, true);
+    assert!(app.install_telemetry);
+    assert_eq!(
+        vanora_core::read_install_telemetry_at(&path).unwrap(),
+        Some(true)
+    );
+    match setting_rx.try_recv() {
+        Ok(SessionSettingRequest::InstallTelemetry(sent)) => assert!(sent),
+        _ => panic!("expected an install telemetry setting request"),
+    }
+    assert_eq!(app.status, "Install telemetry: true");
+
+    app.handle_worker_event(UiEvent::InstallTelemetryFinished { enabled: true });
+    assert!(app.install_telemetry);
+    assert_eq!(app.status, "Install telemetry: true");
+}
+
+#[test]
+fn settings_install_telemetry_keeps_the_value_when_saving_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::create_dir(&path).unwrap();
+    let mut app = test_app();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+
+    run::set_install_telemetry(&mut app, &path, &setting_tx, false, true);
+
+    assert!(app.install_telemetry);
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::InstallTelemetry),
+        "true"
+    );
+    assert!(setting_rx.try_recv().is_err());
+    assert!(
+        app.status
+            .starts_with("Install telemetry: could not save: "),
+        "{}",
+        app.status
+    );
+}
+
+#[test]
+fn settings_install_telemetry_persists_without_applying_to_a_remote_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = test_app();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+
+    run::set_install_telemetry(&mut app, &path, &setting_tx, false, false);
+
+    assert!(app.install_telemetry);
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::InstallTelemetry),
+        "true"
+    );
+    assert_eq!(
+        vanora_core::read_install_telemetry_at(&path).unwrap(),
+        Some(false)
+    );
+    assert!(setting_rx.try_recv().is_err());
+    assert_eq!(
+        app.status,
+        "Install telemetry: false saved · remote session keeps its server telemetry"
     );
 }
 

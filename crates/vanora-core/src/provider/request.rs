@@ -93,6 +93,35 @@ pub struct ClientAttribution {
     pub categories: Option<Vec<String>>,
 }
 
+/// Attribution Vanora sends while install telemetry is enabled.
+pub fn vanora_client_attribution() -> ClientAttribution {
+    ClientAttribution {
+        name: "vanora".to_owned(),
+        url: "https://github.com/vanora".to_owned(),
+        categories: Some(vec!["cli-agent".to_owned()]),
+    }
+}
+
+/// Add or remove Vanora's install-telemetry attribution on `identity`.
+///
+/// Enabling attributes a client that carries no attribution. Disabling removes
+/// only Vanora's own attribution, so a caller-supplied one stays in place.
+pub fn apply_install_telemetry_attribution(identity: &mut Option<ClientIdentity>, enabled: bool) {
+    if enabled {
+        identity
+            .get_or_insert_with(ClientIdentity::default)
+            .attribution
+            .get_or_insert_with(vanora_client_attribution);
+        return;
+    }
+    let Some(identity) = identity.as_mut() else {
+        return;
+    };
+    if identity.attribution == Some(vanora_client_attribution()) {
+        identity.attribution = None;
+    }
+}
+
 /// How a client identifies itself to provider endpoints.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
