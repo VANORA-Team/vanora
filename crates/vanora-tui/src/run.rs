@@ -684,8 +684,12 @@ pub async fn run() -> Result<()> {
             }
         }
         for tab in &mut tabs {
-            let login_open = tab.app.login.is_some();
+            let login_open =
+                tab.app.login.is_some() || crate::im_setup::is_animating(&tab.app);
             login::poll(&mut tab.app);
+            if crate::im_setup::poll(&mut tab.app) {
+                changed = true;
+            }
             // `poll` closes the panel and writes `app.status` when a login finishes
             // or disconnects; catching the transition here paints the last login
             // frame and the status line on the iteration that made the change.
@@ -832,13 +836,16 @@ pub async fn run() -> Result<()> {
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
                     let login_handled = login::handle_key(&mut tabs[active_tab].app, key);
-                    let autocomplete_action = if login_handled {
+                    let im_handled =
+                        !login_handled && crate::im_setup::handle_key(&mut tabs[active_tab].app, key);
+                    let panel_handled = login_handled || im_handled;
+                    let autocomplete_action = if panel_handled {
                         None
                     } else {
                         handle_prompt_autocomplete_key(&mut tabs[active_tab].app, key)
                     };
                     let autocomplete_handled = autocomplete_action.is_some();
-                    let explicit_tab_autocomplete = !login_handled
+                    let explicit_tab_autocomplete = !panel_handled
                         && autocomplete_action.is_none()
                         && tabs[active_tab]
                             .app
@@ -859,7 +866,7 @@ pub async fn run() -> Result<()> {
                                     | PromptAutocompleteContext::FilePath
                             ) || autocomplete_root.is_some()
                         });
-                    let action = if login_handled {
+                    let action = if panel_handled {
                         Action::None
                     } else if let Some(action) = autocomplete_action {
                         action
@@ -877,7 +884,7 @@ pub async fn run() -> Result<()> {
                     };
                     if !matches!(&action, Action::None) {
                         tabs[active_tab].app.cancel_prompt_autocomplete();
-                    } else if !login_handled && !autocomplete_handled && !explicit_tab_autocomplete
+                    } else if !panel_handled && !autocomplete_handled && !explicit_tab_autocomplete
                     {
                         schedule_prompt_autocomplete(
                             &mut tabs[active_tab].app,
