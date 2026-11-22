@@ -1058,6 +1058,25 @@ impl Utf8StreamDecoder {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn real_runner_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("VANORA_SANDBOX_RUNNER") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+    [
+        workspace_root.join("vendor/vanora-sandbox/target/debug/linux-sandbox-runner"),
+        workspace_root.join("vendor/vanora-sandbox/target/release/linux-sandbox-runner"),
+        workspace_root.join("target/debug/linux-sandbox-runner"),
+        workspace_root.join("target/release/linux-sandbox-runner"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -1367,25 +1386,4 @@ mod tests {
         assert!(text.contains("got:world"), "{text}");
         Ok(())
     }
-}
-
-/// A built `linux-sandbox-runner` for tests that need a real sandbox:
-/// `$VANORA_SANDBOX_RUNNER`, or one built in this workspace.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn real_runner_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("VANORA_SANDBOX_RUNNER") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
-    [
-        workspace_root.join("vendor/vanora-sandbox/target/debug/linux-sandbox-runner"),
-        workspace_root.join("vendor/vanora-sandbox/target/release/linux-sandbox-runner"),
-        workspace_root.join("target/debug/linux-sandbox-runner"),
-        workspace_root.join("target/release/linux-sandbox-runner"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
 }

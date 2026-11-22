@@ -13831,7 +13831,7 @@ fn session_query_quotes_keep_a_phrase_together() {
     );
     assert_eq!(filtered, [0], "the quoted phrase keeps its word order");
 
-    #[test]
+#[test]
     fn windows_keys_dispatch_through_the_keymap() {
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
         let windows_app = || {
