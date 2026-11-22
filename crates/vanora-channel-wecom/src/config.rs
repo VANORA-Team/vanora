@@ -9,10 +9,14 @@ use reqwest::Url;
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8091";
 /// Default WeCom REST API origin.
 pub const DEFAULT_API_BASE: &str = "https://qyapi.weixin.qq.com";
+/// The adapter instance name used when `WECOM_INSTANCE` is absent.
+pub const DEFAULT_INSTANCE: &str = "wecom";
 
 /// The credentials and endpoints the adapter needs.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Adapter instance name, unique within one bridge.
+    pub instance: String,
     pub corp_id: String,
     pub corp_secret: String,
     pub agent_id: i64,
@@ -40,7 +44,10 @@ impl Config {
         let api_base =
             optional(&mut lookup, "WECOM_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.into());
         validate_api_base(&api_base)?;
+        let instance =
+            optional(&mut lookup, "WECOM_INSTANCE").unwrap_or_else(|| DEFAULT_INSTANCE.into());
         Ok(Self {
+            instance,
             corp_id,
             corp_secret,
             agent_id,
@@ -110,6 +117,7 @@ mod tests {
         let config = config(&required_pairs()).expect("valid config");
         assert_eq!(config.listen, DEFAULT_LISTEN);
         assert_eq!(config.api_base, DEFAULT_API_BASE);
+        assert_eq!(config.instance, DEFAULT_INSTANCE);
         assert_eq!(config.agent_id, 1000002);
     }
 
@@ -118,9 +126,11 @@ mod tests {
         let mut pairs = required_pairs();
         pairs.push(("WECOM_LISTEN", "0.0.0.0:9000"));
         pairs.push(("WECOM_API_BASE", "http://127.0.0.1:8080/"));
+        pairs.push(("WECOM_INSTANCE", "wecom-sales"));
         let config = config(&pairs).expect("valid config");
         assert_eq!(config.listen, "0.0.0.0:9000");
         assert_eq!(config.api_base, "http://127.0.0.1:8080");
+        assert_eq!(config.instance, "wecom-sales");
     }
 
     #[test]

@@ -372,13 +372,11 @@ impl Renderer {
     /// Apply one runtime event record.
     pub fn apply(&mut self, event: &Value) {
         match event.get("type").and_then(Value::as_str) {
-            Some("message_start") => {
-                if message_role(event.get("message")) == Some("assistant") {
-                    self.text.clear();
-                    self.thinking.clear();
-                    self.tools.clear();
-                    self.notice = None;
-                }
+            Some("message_start") if message_role(event.get("message")) == Some("assistant") => {
+                self.text.clear();
+                self.thinking.clear();
+                self.tools.clear();
+                self.notice = None;
             }
             Some("message_update") => {
                 let Some(inner) = event.get("assistantMessageEvent") else {
@@ -407,15 +405,13 @@ impl Renderer {
                     _ => {}
                 }
             }
-            Some("message_end") => {
-                if message_role(event.get("message")) == Some("assistant") {
-                    if let Some(text) = assistant_text(event.get("message"))
-                        && !text.trim().is_empty()
-                    {
-                        self.text = text;
-                    }
-                    self.thinking.clear();
+            Some("message_end") if message_role(event.get("message")) == Some("assistant") => {
+                if let Some(text) = assistant_text(event.get("message"))
+                    && !text.trim().is_empty()
+                {
+                    self.text = text;
                 }
+                self.thinking.clear();
             }
             Some("tool_execution_start") => {
                 let id = string_field(event, "toolCallId").unwrap_or_default();

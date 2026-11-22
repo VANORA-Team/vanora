@@ -23,6 +23,9 @@ pub mod error_code {
     pub const TRANSIENT: &str = "transient";
     /// The adapter rejected the record before contacting the platform.
     pub const INVALID_REQUEST: &str = "invalid_request";
+    /// The request may have reached the platform but its result is unknown.
+    /// Report it as permanent: sending a post again could publish it twice.
+    pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 }
 
 /// A record written by a channel adapter to the bridge.

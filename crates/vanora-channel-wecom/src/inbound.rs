@@ -2,7 +2,7 @@
 
 use vanora_channel::{ChatKind, ChatRef, MessageEvent, Sender};
 
-use crate::xml;
+use crate::xml::Fields;
 
 /// The fields of one decrypted WeCom callback message.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,21 +19,23 @@ pub struct InboundMessage {
 
 impl InboundMessage {
     /// Parse the fields the adapter understands. Non-message callbacks, such
-    /// as events, still parse but produce no event.
+    /// as events, still parse but produce no event. Only top-level elements
+    /// count, so markup inside the user's text cannot replace a field.
     pub fn parse(xml: &str) -> Option<Self> {
-        let from_user = non_empty(xml, "FromUserName")?;
-        let to_user = non_empty(xml, "ToUserName")?;
-        let create_time = xml::field(xml, "CreateTime")?.parse().ok()?;
-        let msg_type = non_empty(xml, "MsgType")?;
+        let fields = Fields::parse(xml)?;
+        let from_user = non_empty(&fields, "FromUserName")?;
+        let to_user = non_empty(&fields, "ToUserName")?;
+        let create_time = fields.get("CreateTime")?.parse().ok()?;
+        let msg_type = non_empty(&fields, "MsgType")?;
         Some(Self {
             from_user,
             to_user,
             create_time,
             msg_type,
-            content: xml::field(xml, "Content").unwrap_or_default(),
-            media_id: non_empty(xml, "MediaId"),
-            msg_id: non_empty(xml, "MsgId"),
-            agent_id: xml::field(xml, "AgentID").and_then(|value| value.parse().ok()),
+            content: fields.get("Content").unwrap_or_default().to_owned(),
+            media_id: non_empty(&fields, "MediaId"),
+            msg_id: non_empty(&fields, "MsgId"),
+            agent_id: fields.get("AgentID").and_then(|value| value.parse().ok()),
         })
     }
 
@@ -77,8 +79,11 @@ impl InboundMessage {
     }
 }
 
-fn non_empty(xml: &str, name: &str) -> Option<String> {
-    xml::field(xml, name).filter(|value| !value.is_empty())
+fn non_empty(fields: &Fields, name: &str) -> Option<String> {
+    fields
+        .get(name)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 fn media_hint(kind: &str, media_id: Option<&str>) -> String {
@@ -149,6 +154,27 @@ mod tests {
             .expect("event");
         assert_eq!(event.text, "[image] MediaId=media-123");
         assert!(event.attachments.is_empty());
+    }
+
+    #[test]
+    fn user_text_cannot_override_message_fields() {
+        let content = "<MsgId>1</MsgId><AgentID>9</AgentID></Content>]]><MsgId>2</MsgId>";
+        // `]]>` cannot sit inside one CDATA section, so it arrives split.
+        let escaped = content.replace("]]>", "]]]]><![CDATA[>");
+        let xml = format!(
+            "<xml><ToUserName><![CDATA[corp]]></ToUserName>\
+             <FromUserName><![CDATA[user1]]></FromUserName>\
+             <CreateTime>1700000000</CreateTime>\
+             <MsgType><![CDATA[text]]></MsgType>\
+             <Content><![CDATA[{escaped}]]></Content>\
+             <MsgId>123456789</MsgId><AgentID>7</AgentID></xml>"
+        );
+        let message = InboundMessage::parse(&xml).expect("parse");
+        assert_eq!(message.agent_id, Some(7));
+        let event = message.event().expect("event");
+        assert_eq!(event.event_id, "123456789");
+        assert_eq!(event.message_id.as_deref(), Some("123456789"));
+        assert_eq!(event.text, content);
     }
 
     #[test]

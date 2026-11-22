@@ -9,8 +9,9 @@ use vanora_protocol::{InteractionKind, InteractionResponse, PermissionDecision, 
 
 use crate::render::chunk_document;
 
-/// Largest permission payload shown in a chat message.
-const INPUT_PREVIEW_CHARS: usize = 600;
+/// Largest permission payload shown in a chat message. Long input is split
+/// across messages, so this only bounds pathological payloads.
+const INPUT_PREVIEW_CHARS: usize = 3000;
 
 /// One reply a platform button or numbered command can produce.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,19 +20,37 @@ pub struct PendingReply {
     pub response: InteractionResponse,
 }
 
+/// Random characters that prefix every token of one registry.
+const TOKEN_NONCE_CHARS: usize = 8;
+
+const TOKEN_ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
 /// Short opaque button values mapped back to their interaction reply.
 ///
 /// The map lives in memory: a resolved or expired token simply stops resolving.
-#[derive(Debug, Default)]
+/// Each registry prefixes its tokens with a random nonce, so a button left in
+/// chat by an earlier registry (a bridge restart, `/new`, `/use`, or an
+/// interaction reset) never resolves to a newer interaction.
+#[derive(Debug)]
 pub struct TokenRegistry {
+    nonce: String,
     next: u64,
     by_value: HashMap<String, PendingReply>,
     by_interaction: HashMap<u64, Vec<String>>,
 }
 
+impl Default for TokenRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TokenRegistry {
     pub fn new() -> Self {
+        let mut nonce = base62(uuid::Uuid::new_v4().as_u128());
+        nonce.truncate(TOKEN_NONCE_CHARS);
         Self {
+            nonce,
             next: 1,
             by_value: HashMap::new(),
             by_interaction: HashMap::new(),
@@ -67,7 +86,7 @@ impl TokenRegistry {
         for row in rows {
             let mut built = Vec::new();
             for (text, response) in row {
-                let value = encode_token(counter);
+                let value = format!("{}{}", self.nonce, base62(u128::from(counter)));
                 counter += 1;
                 if value.len() > limits.callback_data_max_bytes || text.trim().is_empty() {
                     return None;
@@ -136,14 +155,14 @@ impl TokenRegistry {
     }
 }
 
-fn encode_token(counter: u64) -> String {
-    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut counter = counter;
+fn base62(value: u128) -> String {
+    let base = TOKEN_ALPHABET.len() as u128;
+    let mut value = value;
     let mut digits = Vec::new();
     loop {
-        digits.push(ALPHABET[(counter % ALPHABET.len() as u64) as usize]);
-        counter /= ALPHABET.len() as u64;
-        if counter == 0 {
+        digits.push(TOKEN_ALPHABET[(value % base) as usize]);
+        value /= base;
+        if value == 0 {
             break;
         }
     }
@@ -320,14 +339,24 @@ pub fn request_documents(
     tokens: &mut TokenRegistry,
     pending: &mut PendingInteractions,
 ) -> Vec<Document> {
-    let body = describe(kind);
     let rows = button_rows(kind);
     if let Some(buttons) = tokens.register(interaction_id, rows, &capabilities.buttons) {
         pending.remove(interaction_id);
-        return chunk_document(&body, capabilities, buttons);
+        return chunk_document(&describe(kind), capabilities, buttons);
     }
+    fallback_documents(interaction_id, kind, capabilities, pending)
+}
+
+/// Render one pending interaction as a numbered prompt without buttons, and
+/// make it answerable with `/allow`, `/deny`, or `/answer`.
+pub fn fallback_documents(
+    interaction_id: u64,
+    kind: &InteractionKind,
+    capabilities: &Capabilities,
+    pending: &mut PendingInteractions,
+) -> Vec<Document> {
     let index = pending.push(interaction_id, kind);
-    let mut body = body;
+    let mut body = describe(kind);
     body.push('\n');
     body.push('\n');
     body.push_str(&numbered_fallback(index, kind));
@@ -351,12 +380,18 @@ pub fn describe(kind: &InteractionKind) -> String {
             body
         }
         InteractionKind::Permission { tool_name, input } => {
-            let mut preview = serde_json::to_string_pretty(input).unwrap_or_default();
-            if measure_text(&preview, vanora_channel::LengthUnit::Chars) > INPUT_PREVIEW_CHARS {
-                preview = preview.chars().take(INPUT_PREVIEW_CHARS).collect();
-                preview.push('…');
+            let full = serde_json::to_string_pretty(input).unwrap_or_default();
+            let length = measure_text(&full, vanora_channel::LengthUnit::Chars);
+            if length <= INPUT_PREVIEW_CHARS {
+                return format!("**Permission required: {tool_name}**\n\n```json\n{full}\n```");
             }
-            format!("**Permission required: {tool_name}**\n\n```json\n{preview}\n```")
+            let preview: String = full.chars().take(INPUT_PREVIEW_CHARS).collect();
+            let hidden = length - INPUT_PREVIEW_CHARS;
+            format!(
+                "**Permission required: {tool_name}**\n\n```json\n{preview}…\n```\n\n\
+                 **The input is cut off: {hidden} more characters are not shown.** \
+                 Approve only if you expect what the rest may contain."
+            )
         }
         InteractionKind::PlanApproval { plan } => format!("**Plan approval**\n\n{plan}"),
     }
@@ -452,15 +487,29 @@ mod tests {
     }
 
     #[test]
+    fn a_long_permission_input_says_how_much_is_hidden() {
+        let short = describe(&permission());
+        assert!(!short.contains("cut off"), "{short}");
+
+        let long = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: serde_json::json!({"command": "x".repeat(INPUT_PREVIEW_CHARS + 500)}),
+        };
+        let body = describe(&long);
+        assert!(body.contains("The input is cut off"), "{body}");
+        assert!(body.contains("more characters are not shown"), "{body}");
+    }
+
+    #[test]
     fn button_tokens_fit_the_callback_limit() {
         let mut tokens = TokenRegistry::new();
         let rows = button_rows(&permission());
         let buttons = tokens
-            .register(7, rows, &caps(Some((4, 2, 3))).buttons)
+            .register(7, rows, &caps(Some((4, 2, 12))).buttons)
             .expect("buttons");
         assert_eq!(buttons.len(), 2);
         for button in buttons.iter().flatten() {
-            assert!(button.value.len() <= 3, "{}", button.value);
+            assert!(button.value.len() <= 12, "{}", button.value);
         }
         assert_eq!(tokens.len(), 3);
         let resolved = tokens
@@ -471,6 +520,54 @@ mod tests {
             resolved.response,
             InteractionResponse::Permission(PermissionDecision::AllowOnce)
         );
+    }
+
+    #[test]
+    fn a_button_from_an_earlier_registry_never_resolves() {
+        let limits = caps(Some((4, 4, 64))).buttons;
+        let mut before = TokenRegistry::new();
+        let old = before
+            .register(
+                7,
+                vec![vec![(
+                    "Deny".to_owned(),
+                    InteractionResponse::Permission(PermissionDecision::Deny),
+                )]],
+                &limits,
+            )
+            .expect("old buttons");
+        // A restart, `/new`, `/use`, or interaction reset starts a new registry.
+        let mut after = TokenRegistry::new();
+        let new = after
+            .register(
+                8,
+                vec![vec![(
+                    "Allow session".to_owned(),
+                    InteractionResponse::Permission(PermissionDecision::AllowSession),
+                )]],
+                &limits,
+            )
+            .expect("new buttons");
+        assert_ne!(old[0][0].value, new[0][0].value);
+        assert!(after.resolve(&old[0][0].value).is_none());
+        assert_eq!(
+            after
+                .resolve(&new[0][0].value)
+                .map(|reply| reply.interaction_id),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn a_limit_shorter_than_one_token_falls_back_to_numbered_text() {
+        let capabilities = caps(Some((4, 2, 4)));
+        let mut tokens = TokenRegistry::new();
+        let mut pending = PendingInteractions::new();
+        let documents =
+            request_documents(1, &permission(), &capabilities, &mut tokens, &mut pending);
+        assert!(tokens.is_empty());
+        assert!(documents[0].buttons.is_empty());
+        assert!(documents[0].markdown.contains("`/allow 1`"));
     }
 
     #[test]

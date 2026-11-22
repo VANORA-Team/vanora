@@ -1,6 +1,6 @@
 //! HTTP webhook front end for Feishu event callbacks.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -14,11 +14,19 @@ use axum::{
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, mpsc},
+    sync::{
+        Semaphore,
+        mpsc::{self, OwnedPermit},
+    },
 };
 use vanora_channel::AdapterRecord;
 
-use crate::{adapter::FeishuAdapter, config::FeishuConfig, crypto, event::Callback};
+use crate::{
+    adapter::FeishuAdapter,
+    config::FeishuConfig,
+    crypto,
+    event::{self, Callback, NormalizedMessage},
+};
 
 /// Path Feishu delivers event callbacks to.
 pub const EVENT_PATH: &str = "/feishu/event";
@@ -35,12 +43,16 @@ pub struct Webhook {
     adapter: Arc<FeishuAdapter>,
     records: mpsc::Sender<AdapterRecord>,
     permits: Arc<Semaphore>,
+    queue_wait: Duration,
 }
 
 /// Bound concurrent callback downloads so a flood cannot exhaust memory.
 const MAX_INFLIGHT_CALLBACKS: usize = 8;
 /// Feishu event bodies are small; images are downloaded by key, not inline.
 const MAX_CALLBACK_BODY_BYTES: usize = 1024 * 1024;
+/// How long a callback waits for room in the bridge queue. Feishu expects an
+/// answer within 3 seconds and redelivers a callback it got no 2xx for.
+const QUEUE_WAIT: Duration = Duration::from_secs(2);
 
 impl Webhook {
     /// Build the webhook state.
@@ -49,11 +61,21 @@ impl Webhook {
         adapter: Arc<FeishuAdapter>,
         records: mpsc::Sender<AdapterRecord>,
     ) -> Arc<Self> {
+        Self::with_queue_wait(config, adapter, records, QUEUE_WAIT)
+    }
+
+    fn with_queue_wait(
+        config: FeishuConfig,
+        adapter: Arc<FeishuAdapter>,
+        records: mpsc::Sender<AdapterRecord>,
+        queue_wait: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             adapter,
             records,
             permits: Arc::new(Semaphore::new(MAX_INFLIGHT_CALLBACKS)),
+            queue_wait,
         })
     }
 
@@ -72,10 +94,25 @@ impl Webhook {
 
     /// Verify, decode, and route one callback body.
     ///
-    /// The response is produced without waiting for the bridge, so Feishu sees
-    /// an acknowledgement immediately.
+    /// A callback is acknowledged only once its record holds a slot in the
+    /// bridge queue, so an acknowledged event is never dropped; when the queue
+    /// stays full, Feishu gets a 503 and delivers the event again. Image
+    /// downloads finish after the acknowledgement, in the reserved slot.
     pub async fn receive(&self, headers: &HeaderMap, body: &[u8]) -> (StatusCode, Value) {
-        if let Some(encrypt_key) = self.config.encrypt_key.as_deref() {
+        let payload = match event::decode(body, self.config.encrypt_key.as_deref()) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("feishu: rejected callback: {error:#}");
+                return invalid_callback();
+            }
+        };
+        // Feishu sends the url_verification challenge without signature
+        // headers, as its SDKs expect; the verification token (and, for an
+        // encrypted app, the decryption) authenticates it, and answering only
+        // echoes the challenge.
+        if !event::is_url_verification(&payload)
+            && let Some(encrypt_key) = self.config.encrypt_key.as_deref()
+        {
             let timestamp = header_str(headers, &TIMESTAMP_HEADER);
             let nonce = header_str(headers, &NONCE_HEADER);
             let signature = header_str(headers, &SIGNATURE_HEADER);
@@ -100,41 +137,21 @@ impl Webhook {
             }
         }
 
-        match crate::event::parse(
-            body,
-            self.config.encrypt_key.as_deref(),
+        let bot_open_id = self.adapter.bot_open_id();
+        match event::interpret(
+            &payload,
             self.config.verification_token.as_deref(),
+            bot_open_id.as_deref(),
         ) {
             Ok(Callback::Challenge(challenge)) => {
                 (StatusCode::OK, json!({ "challenge": challenge }))
             }
-            Ok(Callback::Message(message)) => {
-                let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-                    return (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        json!({ "error": "Feishu callback queue is busy" }),
-                    );
-                };
-                let adapter = Arc::clone(&self.adapter);
-                let records = self.records.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let record = adapter.emit_message(*message).await;
-                    if let Err(error) = records.try_send(record) {
-                        eprintln!("feishu: bridge record queue is full: {error}");
-                    }
-                });
-                (StatusCode::OK, json!({}))
-            }
+            Ok(Callback::Message(message)) => self.forward_message(*message).await,
             Ok(Callback::Action(action)) => {
-                let record = self.adapter.emit_action(*action);
-                if let Err(error) = self.records.try_send(record) {
-                    eprintln!("feishu: bridge record queue is full: {error}");
-                    return (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        json!({ "error": "Feishu callback queue is busy" }),
-                    );
-                }
+                let Some(slot) = self.reserve().await else {
+                    return busy();
+                };
+                slot.send(self.adapter.emit_action(*action));
                 (StatusCode::OK, json!({}))
             }
             Ok(Callback::Ignored(reason)) => {
@@ -143,13 +160,64 @@ impl Webhook {
             }
             Err(error) => {
                 eprintln!("feishu: rejected callback: {error:#}");
-                (
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": "invalid Feishu callback" }),
-                )
+                invalid_callback()
             }
         }
     }
+
+    /// Queue a message record, downloading its images after the
+    /// acknowledgement when it has any.
+    async fn forward_message(&self, message: NormalizedMessage) -> (StatusCode, Value) {
+        if message.downloads.is_empty() {
+            let Some(slot) = self.reserve().await else {
+                return busy();
+            };
+            slot.send(self.adapter.emit_message(message).await);
+            return (StatusCode::OK, json!({}));
+        }
+        let Ok(download) = Arc::clone(&self.permits).try_acquire_owned() else {
+            return busy();
+        };
+        let Some(slot) = self.reserve().await else {
+            return busy();
+        };
+        let adapter = Arc::clone(&self.adapter);
+        tokio::spawn(async move {
+            let _download = download;
+            slot.send(adapter.emit_message(message).await);
+        });
+        (StatusCode::OK, json!({}))
+    }
+
+    /// A slot in the bridge queue, waiting briefly for one to free up.
+    async fn reserve(&self) -> Option<OwnedPermit<AdapterRecord>> {
+        match tokio::time::timeout(self.queue_wait, self.records.clone().reserve_owned()).await {
+            Ok(Ok(slot)) => Some(slot),
+            Ok(Err(_)) => {
+                eprintln!("feishu: the bridge record queue is closed");
+                None
+            }
+            Err(_) => {
+                eprintln!("feishu: the bridge record queue is full; Feishu will redeliver");
+                None
+            }
+        }
+    }
+}
+
+/// The answer to a callback the adapter cannot take yet; Feishu redelivers it.
+fn busy() -> (StatusCode, Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "error": "Feishu callback queue is busy" }),
+    )
+}
+
+fn invalid_callback() -> (StatusCode, Value) {
+    (
+        StatusCode::BAD_REQUEST,
+        json!({ "error": "invalid Feishu callback" }),
+    )
 }
 
 /// Bind the configured address and serve callbacks until the process exits.
@@ -181,7 +249,6 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> 
 
 #[cfg(test)]
 mod tests {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::json;
     use vanora_channel::AdapterRecord;
 
@@ -189,7 +256,7 @@ mod tests {
     use crate::{adapter::FeishuAdapter, api::FeishuApi, crypto};
 
     fn encrypt_key() -> String {
-        STANDARD.encode([9u8; 32])
+        "app-encrypt-key".into()
     }
 
     fn config() -> FeishuConfig {
@@ -200,16 +267,38 @@ mod tests {
             encrypt_key: None,
             listen: "127.0.0.1:0".parse().expect("address"),
             api_base: "http://127.0.0.1:1".into(),
+            instance: "feishu".into(),
+            bot_open_id: None,
         }
     }
 
     fn webhook(config: FeishuConfig) -> (Arc<Webhook>, mpsc::Receiver<AdapterRecord>) {
-        let (records, received) = mpsc::channel(8);
+        webhook_with_queue(config, 8)
+    }
+
+    fn webhook_with_queue(
+        config: FeishuConfig,
+        capacity: usize,
+    ) -> (Arc<Webhook>, mpsc::Receiver<AdapterRecord>) {
+        let (records, received) = mpsc::channel(capacity);
         let adapter = Arc::new(FeishuAdapter::new(
             FeishuApi::new(&config).expect("api"),
             std::env::temp_dir(),
         ));
-        (Webhook::new(config, adapter, records), received)
+        (
+            Webhook::with_queue_wait(config, adapter, records, Duration::from_millis(200)),
+            received,
+        )
+    }
+
+    fn signed_headers(key: &str, body: &[u8]) -> HeaderMap {
+        let timestamp = crypto::unix_now_secs().to_string();
+        let signature = crypto::signature(key, &timestamp, "nonce", body);
+        let mut headers = HeaderMap::new();
+        headers.insert(TIMESTAMP_HEADER, timestamp.parse().expect("timestamp"));
+        headers.insert(NONCE_HEADER, "nonce".parse().expect("nonce"));
+        headers.insert(SIGNATURE_HEADER, signature.parse().expect("signature"));
+        headers
     }
 
     fn message_body() -> Vec<u8> {
@@ -366,41 +455,117 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_bodies_are_decrypted() {
-        use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
-
         let key = encrypt_key();
         let mut config = config();
         config.encrypt_key = Some(key.clone());
         let (webhook, mut received) = webhook(config);
 
-        let plaintext = message_body();
-        let key_bytes = STANDARD.decode(&key).expect("key");
-        let iv = [5u8; 16];
-        let mut buffer = vec![0u8; plaintext.len() + 16];
-        buffer[..plaintext.len()].copy_from_slice(&plaintext);
-        let ciphertext = cbc::Encryptor::<aes::Aes256>::new_from_slices(&key_bytes, &iv)
-            .expect("key and IV")
-            .encrypt_padded::<Pkcs7>(&mut buffer, plaintext.len())
-            .expect("encrypt")
-            .to_vec();
-        let mut envelope = iv.to_vec();
-        envelope.extend_from_slice(&ciphertext);
-        let body =
-            serde_json::to_vec(&json!({ "encrypt": STANDARD.encode(envelope) })).expect("json");
-
-        let timestamp = crypto::unix_now_secs().to_string();
-        let signature = crypto::signature(&key, &timestamp, "nonce", &body);
-        let mut headers = HeaderMap::new();
-        headers.insert(TIMESTAMP_HEADER, timestamp.parse().expect("timestamp"));
-        headers.insert(NONCE_HEADER, "nonce".parse().expect("nonce"));
-        headers.insert(SIGNATURE_HEADER, signature.parse().expect("signature"));
-        let (status, _) = webhook.receive(&headers, &body).await;
+        let envelope = crypto::encrypt(&key, &[5u8; 16], &message_body());
+        let body = serde_json::to_vec(&json!({ "encrypt": envelope })).expect("json");
+        let (status, _) = webhook.receive(&signed_headers(&key, &body), &body).await;
         assert_eq!(status, StatusCode::OK);
         let record = received.recv().await.expect("record");
         let AdapterRecord::Message(message) = record else {
             panic!("expected a message record");
         };
         assert_eq!(message.event_id, "ev_1");
+    }
+
+    #[tokio::test]
+    async fn encrypted_url_verification_needs_no_signature_headers() {
+        let key = encrypt_key();
+        let mut config = config();
+        config.encrypt_key = Some(key.clone());
+        let (webhook, _received) = webhook(config);
+
+        let challenge = |token: &str| {
+            let inner = serde_json::to_vec(&json!({
+                "type": "url_verification",
+                "challenge": "enc-challenge",
+                "token": token
+            }))
+            .expect("json");
+            serde_json::to_vec(&json!({
+                "encrypt": crypto::encrypt(&key, &[6u8; 16], &inner)
+            }))
+            .expect("json")
+        };
+        let (status, payload) = webhook
+            .receive(&HeaderMap::new(), &challenge("verify-token"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload, json!({ "challenge": "enc-challenge" }));
+
+        // The verification token is still checked.
+        let (status, _) = webhook
+            .receive(&HeaderMap::new(), &challenge("wrong-token"))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn unsigned_encrypted_events_are_still_rejected() {
+        let key = encrypt_key();
+        let mut config = config();
+        config.encrypt_key = Some(key.clone());
+        let (webhook, mut received) = webhook(config);
+        let envelope = crypto::encrypt(&key, &[5u8; 16], &message_body());
+        let body = serde_json::to_vec(&json!({ "encrypt": envelope })).expect("json");
+        let (status, _) = webhook.receive(&HeaderMap::new(), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_is_not_acknowledged() {
+        let (webhook, mut received) = webhook_with_queue(config(), 1);
+        let (status, _) = webhook.receive(&HeaderMap::new(), &message_body()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The only slot is taken, so Feishu is asked to deliver again.
+        let (status, payload) = webhook.receive(&HeaderMap::new(), &message_body()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(payload["error"].is_string());
+
+        // A slot that frees up while the callback waits is used.
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let first = received.recv().await.expect("first record");
+            let second = received.recv().await.expect("second record");
+            (first, second)
+        });
+        let (status, _) = webhook.receive(&HeaderMap::new(), &message_body()).await;
+        assert_eq!(status, StatusCode::OK);
+        let (first, second) = drain.await.expect("drain");
+        assert!(matches!(first, AdapterRecord::Message(_)));
+        assert!(matches!(second, AdapterRecord::Message(_)));
+    }
+
+    #[tokio::test]
+    async fn mentions_count_only_for_the_known_bot() {
+        let body = |open_id: &str| {
+            let mut value: Value = serde_json::from_slice(&message_body()).expect("json");
+            value["event"]["message"]["content"] = json!("{\"text\":\"@_user_1 hi\"}");
+            value["event"]["message"]["mentions"] = json!([
+                { "key": "@_user_1", "id": { "open_id": open_id }, "name": "Someone" }
+            ]);
+            serde_json::to_vec(&value).expect("json")
+        };
+        let (webhook, mut received) = webhook(config());
+        webhook.adapter.set_bot_open_id("ou_bot".into());
+
+        webhook.receive(&HeaderMap::new(), &body("ou_bot")).await;
+        let AdapterRecord::Message(message) = received.recv().await.expect("record") else {
+            panic!("expected a message record");
+        };
+        assert!(message.mention);
+
+        webhook.receive(&HeaderMap::new(), &body("ou_other")).await;
+        let AdapterRecord::Message(message) = received.recv().await.expect("record") else {
+            panic!("expected a message record");
+        };
+        assert!(!message.mention);
+        assert_eq!(message.text, "@Someone hi");
     }
 
     #[tokio::test]

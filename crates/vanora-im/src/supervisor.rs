@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
     time::Duration,
 };
 
@@ -16,9 +17,7 @@ use tokio::{
 };
 use vanora_channel::{
     ActionReply, AdapterRecord, BridgeRecord, Capabilities, HelloOk, MAX_RECORD_BYTES,
-    PROTOCOL_VERSION,
-    codec::{read_json, write_record},
-    validate_hello,
+    PROTOCOL_VERSION, RecordReader, codec::write_record, validate_hello,
 };
 
 use crate::config::{ChannelConfig, ImConfig};
@@ -30,6 +29,23 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 const OUTBOUND_CAPACITY: usize = 64;
+
+/// The action reached the adapter, but no reply arrived: the adapter timed out
+/// or disconnected. Sending it again may repeat its effect.
+#[derive(Debug)]
+pub struct OutcomeUnknown;
+
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the adapter may already have applied the action")
+    }
+}
+
+impl std::error::Error for OutcomeUnknown {}
+
+fn outcome_unknown(message: String) -> anyhow::Error {
+    anyhow::Error::new(OutcomeUnknown).context(message)
+}
 
 /// One inbound adapter record tagged with the channel that produced it.
 #[derive(Clone, Debug)]
@@ -43,10 +59,25 @@ pub struct InboundRecord {
 pub struct Channel {
     pub name: String,
     pub instance: String,
+    /// Capabilities from the first handshake. Use [`Channel::current_capabilities`]
+    /// for the declaration of the running adapter process.
     pub capabilities: Capabilities,
     /// Directory the adapter writes downloaded attachments below.
     pub spool_dir: PathBuf,
     outbound: mpsc::Sender<Outbound>,
+    shared: Arc<ChannelShared>,
+}
+
+/// State the supervisor task updates and the bridge reads.
+#[derive(Debug, Default)]
+struct ChannelShared {
+    /// The instance of the first handshake. A restarted adapter must keep it,
+    /// because bindings, owners, and the outbox are keyed by it.
+    instance: OnceLock<String>,
+    /// Capabilities of the latest handshake.
+    capabilities: RwLock<Option<Capabilities>>,
+    /// The earliest time the next action may be sent under `global_per_sec`.
+    next_slot: Mutex<Option<Instant>>,
 }
 
 struct Outbound {
@@ -58,13 +89,45 @@ struct ChannelRuntime {
     config: ChannelConfig,
     spool_dir: PathBuf,
     locale: String,
+    /// Bridge-owned variables that must not reach the adapter, such as the
+    /// one `server.tokenEnv` names.
+    secret_env: Vec<String>,
+    shared: Arc<ChannelShared>,
 }
 
 impl Channel {
+    /// The capabilities the running adapter process declared. They can change
+    /// when a restarted adapter declares different limits.
+    pub fn current_capabilities(&self) -> Capabilities {
+        self.shared
+            .capabilities
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.capabilities.clone())
+    }
+
+    /// Reserve the next send slot under the adapter's `global_per_sec` limit
+    /// and return when it starts.
+    pub fn reserve_slot(&self) -> Instant {
+        let per_sec = self.current_capabilities().limits.global_per_sec;
+        let interval = Duration::from_secs_f64(1.0 / per_sec.max(0.001));
+        let mut next = self
+            .shared
+            .next_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let slot = next.map_or(now, |next| next.max(now));
+        *next = Some(slot + interval);
+        slot
+    }
+
     /// Send one action and wait for the adapter's reply.
     ///
     /// A disconnected adapter fails the waiting call instead of leaving it
-    /// pending. The caller owns retry policy.
+    /// pending. The caller owns retry policy. When the action may have reached
+    /// the adapter but no reply arrived, the error carries [`OutcomeUnknown`].
     pub async fn send(&self, record: BridgeRecord) -> Result<ActionReply> {
         let id = record
             .action_id()
@@ -77,15 +140,15 @@ impl Channel {
             .map_err(|_| anyhow!("channel {:?} is closed", self.name))?;
         match timeout(ACTION_TIMEOUT, received).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => bail!(
+            Ok(Err(_)) => Err(outcome_unknown(format!(
                 "channel {:?} stopped before replying to action {id}",
                 self.name
-            ),
-            Err(_) => bail!(
+            ))),
+            Err(_) => Err(outcome_unknown(format!(
                 "channel {:?} did not reply to action {id} within {}s",
                 self.name,
                 ACTION_TIMEOUT.as_secs()
-            ),
+            ))),
         }
     }
 }
@@ -107,10 +170,19 @@ pub async fn spawn_channels(
         create_private_dir(&spool_dir)?;
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let (ready, ready_rx) = oneshot::channel();
+        let shared = Arc::new(ChannelShared::default());
         let runtime = ChannelRuntime {
+            shared: shared.clone(),
             config: channel.clone(),
             spool_dir: spool_dir.clone(),
             locale: config.locale.clone(),
+            secret_env: config
+                .server
+                .token_env
+                .iter()
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .collect(),
         };
         tokio::spawn(channel_task(
             runtime,
@@ -126,6 +198,7 @@ pub async fn spawn_channels(
                 capabilities,
                 spool_dir: spool_dir.clone(),
                 outbound,
+                shared,
             }),
             Ok(Ok(Err(error))) => {
                 let _ = shutdown.send(true);
@@ -223,14 +296,14 @@ async fn connect_once(
         .spawn()
         .with_context(|| format!("start adapter {:?}", runtime.config.name))?;
     let mut stdin = child.stdin.take().context("adapter stdin")?;
-    let mut stdout = BufReader::new(child.stdout.take().context("adapter stdout")?);
+    // The read below races outbound actions in `select!`; the record reader
+    // keeps a partly read record when another branch wins.
+    let mut stdout = RecordReader::new(
+        BufReader::new(child.stdout.take().context("adapter stdout")?),
+        MAX_RECORD_BYTES,
+    );
 
-    let hello = match timeout(
-        HANDSHAKE_TIMEOUT,
-        read_json::<_, AdapterRecord>(&mut stdout, MAX_RECORD_BYTES),
-    )
-    .await
-    {
+    let hello = match timeout(HANDSHAKE_TIMEOUT, stdout.next_json::<AdapterRecord>()).await {
         Ok(Ok(Some(AdapterRecord::Hello(hello)))) => hello,
         Ok(Ok(Some(other))) => bail!("adapter sent {other:?} before its hello record"),
         Ok(Ok(None)) => bail!("adapter closed the channel before its hello record"),
@@ -242,6 +315,22 @@ async fn connect_once(
     };
     validate_hello(&hello)
         .with_context(|| format!("adapter {:?} handshake", runtime.config.name))?;
+    if let Some(instance) = runtime.shared.instance.get()
+        && *instance != hello.instance
+    {
+        bail!(
+            "adapter {:?} restarted as instance {:?} instead of {instance:?}; \
+             restart the bridge to use the new instance",
+            runtime.config.name,
+            hello.instance
+        );
+    }
+    let _ = runtime.shared.instance.set(hello.instance.clone());
+    *runtime
+        .shared
+        .capabilities
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(hello.capabilities.clone());
     write_record(
         &mut stdin,
         &BridgeRecord::HelloOk(HelloOk {
@@ -265,7 +354,7 @@ async fn connect_once(
                     break Ok(());
                 }
             }
-            incoming = read_json::<_, AdapterRecord>(&mut stdout, MAX_RECORD_BYTES) => {
+            incoming = stdout.next_json::<AdapterRecord>() => {
                 match incoming {
                     Ok(Some(AdapterRecord::Reply(reply))) => {
                         match in_flight.remove(&reply.reply_to) {
@@ -305,6 +394,8 @@ async fn connect_once(
                 let write = timeout(WRITE_TIMEOUT, write_record(&mut stdin, &outbound.record)).await;
                 match write {
                     Ok(Ok(())) => {
+                        // Drop waiters that already gave up after ACTION_TIMEOUT.
+                        in_flight.retain(|_, waiter| !waiter.is_closed());
                         in_flight.insert(id, outbound.reply);
                     }
                     Ok(Err(error)) => {
@@ -328,15 +419,39 @@ async fn connect_once(
     };
 
     for (_, sender) in in_flight.drain() {
-        let _ = sender.send(Err(anyhow!(
-            "adapter {:?} disconnected",
+        let _ = sender.send(Err(outcome_unknown(format!(
+            "adapter {:?} disconnected before replying",
             runtime.config.name
-        )));
+        ))));
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
     outcome
 }
+
+/// Variables a process needs to start and reach the network when the adapter
+/// does not inherit the bridge environment.
+#[cfg(not(windows))]
+const BASE_ENV: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];
+
+/// Windows programs cannot initialise sockets without `SystemRoot`, and many
+/// need the profile and temporary directories.
+#[cfg(windows)]
+const BASE_ENV: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOME",
+    "TZ",
+];
 
 /// Build the child command, removing bridge-owned secrets from its environment.
 fn build_command(runtime: &ChannelRuntime) -> Command {
@@ -344,20 +459,29 @@ fn build_command(runtime: &ChannelRuntime) -> Command {
     command.args(&runtime.config.command[1..]);
     if !runtime.config.inherit_env {
         command.env_clear();
-        for key in ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"] {
+        for key in BASE_ENV {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
         }
     }
+    let is_secret = |key: &str| {
+        // Windows variable names are case-insensitive.
+        let upper = key.to_ascii_uppercase();
+        upper.starts_with("VANORA_")
+            || runtime
+                .secret_env
+                .iter()
+                .any(|secret| secret.eq_ignore_ascii_case(key))
+    };
     for (key, value) in &runtime.config.env {
-        if key.starts_with("VANORA_") {
+        if is_secret(key) {
             continue;
         }
         command.env(key, value);
     }
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("VANORA_") {
+        if is_secret(&key.to_string_lossy()) {
             command.env_remove(key);
         }
     }
@@ -421,9 +545,53 @@ mod tests {
             },
             spool_dir: PathBuf::from("."),
             locale: "en".into(),
+            secret_env: Vec::new(),
+            shared: Default::default(),
         };
         let output = build_command(&runtime).output().await.expect("run adapter");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|visible");
+    }
+
+    #[test]
+    fn the_server_token_variable_is_removed_from_adapters() {
+        let runtime = ChannelRuntime {
+            config: ChannelConfig {
+                name: "test".into(),
+                command: vec!["adapter".into()],
+                env: BTreeMap::from([
+                    ("agent_token".into(), "leak".into()),
+                    ("vanora_other".into(), "leak".into()),
+                    ("PLATFORM_TOKEN".into(), "visible".into()),
+                ]),
+                enabled: true,
+                inherit_env: true,
+            },
+            spool_dir: PathBuf::from("."),
+            locale: "en".into(),
+            secret_env: vec!["AGENT_TOKEN".into()],
+            shared: Default::default(),
+        };
+        let command = build_command(&runtime);
+        let envs: Vec<(String, Option<String>)> = command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .all(|(_, value)| value.as_deref() != Some("leak")),
+            "{envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|(key, value)| key == "PLATFORM_TOKEN" && value.as_deref() == Some("visible")),
+            "{envs:?}"
+        );
     }
 
     #[cfg(unix)]

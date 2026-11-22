@@ -14,6 +14,8 @@ use vanora_channel::{
 const SNOWFLAKE_EPOCH_MS: i64 = 1_420_070_400_000;
 /// Gateway interaction type for a component (button) press.
 const INTERACTION_MESSAGE_COMPONENT: u8 = 3;
+/// Channel types of announcement, public, and private threads.
+const THREAD_CHANNEL_TYPES: [u8; 3] = [10, 11, 12];
 
 /// A Discord user as it appears in message, member, and interaction payloads.
 #[derive(Clone, Debug, Deserialize)]
@@ -51,6 +53,39 @@ pub struct RawThread {
     pub id: String,
 }
 
+/// A channel object from `GUILD_CREATE` or a thread event.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RawChannel {
+    pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+}
+
+/// Role tags; `bot_id` marks the role Discord manages for a bot.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawRoleTags {
+    #[serde(default)]
+    pub bot_id: Option<String>,
+}
+
+/// A guild role.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RawRole {
+    pub id: String,
+    #[serde(default)]
+    pub tags: Option<RawRoleTags>,
+}
+
+/// The subset of a `GUILD_CREATE` payload the adapter uses.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawGuild {
+    #[serde(default)]
+    pub roles: Vec<RawRole>,
+    /// Active threads the bot can see.
+    #[serde(default)]
+    pub threads: Vec<RawChannel>,
+}
+
 /// The subset of a `MESSAGE_CREATE` payload the adapter uses.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RawMessage {
@@ -63,6 +98,9 @@ pub struct RawMessage {
     pub content: String,
     #[serde(default)]
     pub attachments: Vec<RawAttachment>,
+    /// Ids of the roles the message mentions.
+    #[serde(default)]
+    pub mention_roles: Vec<String>,
     #[serde(default)]
     pub referenced_message: Option<Box<RawMessage>>,
     #[serde(default)]
@@ -124,11 +162,15 @@ pub struct NormalizedAction {
 ///
 /// Discord identifies a thread only by its channel id and the message payload
 /// does not name the parent channel, so the adapter remembers which channel ids
-/// are threads and reports them as both the chat and its thread id.
+/// are threads and reports them as both the chat and its thread id. Threads
+/// are learned from `GUILD_CREATE`, thread events, and thread-starting
+/// messages.
 #[derive(Debug, Default)]
 pub struct Normalizer {
     bot_id: Option<String>,
     threads: HashSet<String>,
+    /// Roles Discord manages for this bot; mentioning one addresses the bot.
+    bot_roles: HashSet<String>,
 }
 
 impl Normalizer {
@@ -139,6 +181,40 @@ impl Normalizer {
     /// Record the bot's own user id, which is only known after `READY`.
     pub fn set_bot_id(&mut self, id: impl Into<String>) {
         self.bot_id = Some(id.into());
+    }
+
+    /// Learn active threads and the bot's managed role from `GUILD_CREATE`.
+    pub fn observe_guild(&mut self, guild: &RawGuild) {
+        for role in &guild.roles {
+            self.observe_role(role);
+        }
+        for thread in &guild.threads {
+            self.observe_channel(thread);
+        }
+    }
+
+    /// Track a role from `GUILD_CREATE`, `GUILD_ROLE_CREATE`, or
+    /// `GUILD_ROLE_UPDATE`.
+    pub fn observe_role(&mut self, role: &RawRole) {
+        let managed_for = role.tags.as_ref().and_then(|tags| tags.bot_id.as_deref());
+        if managed_for.is_some() && managed_for == self.bot_id.as_deref() {
+            self.bot_roles.insert(role.id.clone());
+        } else {
+            self.bot_roles.remove(&role.id);
+        }
+    }
+
+    /// Forget a role after `GUILD_ROLE_DELETE`.
+    pub fn forget_role(&mut self, role_id: &str) {
+        self.bot_roles.remove(role_id);
+    }
+
+    /// Remember `channel` when it is a thread, as announced by
+    /// `THREAD_CREATE`, `THREAD_UPDATE`, or `THREAD_LIST_SYNC`.
+    pub fn observe_channel(&mut self, channel: &RawChannel) {
+        if THREAD_CHANNEL_TYPES.contains(&channel.kind) {
+            self.threads.insert(channel.id.clone());
+        }
     }
 
     /// Whether `channel_id` was observed as a thread channel.
@@ -230,10 +306,24 @@ impl Normalizer {
         raw.content.contains(&format!("<@{bot}>"))
             || raw.content.contains(&format!("<@!{bot}>"))
             || raw
+                .mention_roles
+                .iter()
+                .map(String::as_str)
+                .chain(role_mentions(&raw.content))
+                .any(|role| self.bot_roles.contains(role))
+            || raw
                 .referenced_message
                 .as_ref()
                 .is_some_and(|message| message.author.id == bot)
     }
+}
+
+/// Role ids written as `<@&id>` in message text.
+fn role_mentions(content: &str) -> impl Iterator<Item = &str> {
+    content.split("<@&").skip(1).filter_map(|rest| {
+        let (id, _) = rest.split_once('>')?;
+        (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
+    })
 }
 
 fn pending_attachment(raw: &RawAttachment) -> PendingAttachment {
@@ -416,6 +506,84 @@ mod tests {
         let normalized = normalizer.message(&message(follow_up)).expect("message");
         assert_eq!(normalized.event.chat.thread_id.as_deref(), Some(THREAD_ID));
         assert_eq!(normalized.event.chat.kind, ChatKind::Thread);
+    }
+
+    #[test]
+    fn a_mention_of_the_bots_managed_role_addresses_the_bot() {
+        const BOT_ROLE: &str = "1180000000000000910";
+        const OTHER_BOT_ROLE: &str = "1180000000000000911";
+        const PLAIN_ROLE: &str = "1180000000000000912";
+        let mut normalizer = normalizer();
+        let guild: RawGuild = serde_json::from_value(json!({
+            "id": GUILD_ID,
+            "roles": [
+                { "id": BOT_ROLE, "name": "vanora", "managed": true, "tags": { "bot_id": BOT_ID } },
+                { "id": OTHER_BOT_ROLE, "managed": true, "tags": { "bot_id": "1180000000000000099" } },
+                { "id": PLAIN_ROLE, "name": "ops" }
+            ]
+        }))
+        .expect("decode guild fixture");
+        normalizer.observe_guild(&guild);
+
+        let addressed = normalizer
+            .message(&message(guild_message(&format!("<@&{BOT_ROLE}> status?"))))
+            .expect("message");
+        assert!(addressed.event.mention);
+
+        let mut by_field = guild_message("status?");
+        by_field["mention_roles"] = json!([BOT_ROLE]);
+        let addressed = normalizer.message(&message(by_field)).expect("message");
+        assert!(addressed.event.mention);
+
+        for role in [OTHER_BOT_ROLE, PLAIN_ROLE] {
+            let mut fixture = guild_message(&format!("<@&{role}> status?"));
+            fixture["mention_roles"] = json!([role]);
+            let normalized = normalizer.message(&message(fixture)).expect("message");
+            assert!(!normalized.event.mention, "role {role} is not the bot's");
+        }
+
+        normalizer.forget_role(BOT_ROLE);
+        let forgotten = normalizer
+            .message(&message(guild_message(&format!("<@&{BOT_ROLE}> status?"))))
+            .expect("message");
+        assert!(!forgotten.event.mention);
+    }
+
+    #[test]
+    fn role_mentions_are_parsed_from_the_text() {
+        let found: Vec<&str> = role_mentions("<@&12> hi <@&x> <@&34><@&>").collect();
+        assert_eq!(found, vec!["12", "34"]);
+    }
+
+    #[test]
+    fn threads_announced_by_the_gateway_are_reported_as_threads() {
+        const ARCHIVED_THREAD: &str = "1180000000000000401";
+        const TEXT_CHANNEL: &str = "1180000000000000402";
+        let mut normalizer = normalizer();
+        let guild: RawGuild = serde_json::from_value(json!({
+            "id": GUILD_ID,
+            "threads": [{ "id": THREAD_ID, "type": 11, "parent_id": CHANNEL_ID }]
+        }))
+        .expect("decode guild fixture");
+        normalizer.observe_guild(&guild);
+        for (id, kind) in [(ARCHIVED_THREAD, 12), (TEXT_CHANNEL, 0)] {
+            let channel: RawChannel =
+                serde_json::from_value(json!({ "id": id, "type": kind })).expect("channel");
+            normalizer.observe_channel(&channel);
+        }
+
+        for thread in [THREAD_ID, ARCHIVED_THREAD] {
+            let mut fixture = guild_message("inside an existing thread");
+            fixture["channel_id"] = json!(thread);
+            let normalized = normalizer.message(&message(fixture)).expect("message");
+            assert_eq!(normalized.event.chat.kind, ChatKind::Thread);
+            assert_eq!(normalized.event.chat.thread_id.as_deref(), Some(thread));
+        }
+        let mut fixture = guild_message("in a plain channel");
+        fixture["channel_id"] = json!(TEXT_CHANNEL);
+        let normalized = normalizer.message(&message(fixture)).expect("message");
+        assert_eq!(normalized.event.chat.kind, ChatKind::Group);
+        assert_eq!(normalized.event.chat.thread_id, None);
     }
 
     #[test]

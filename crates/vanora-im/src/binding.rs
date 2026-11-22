@@ -1,7 +1,7 @@
 //! One actor per chat binding: ownership, session lifecycle, and message rendering.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -16,26 +16,29 @@ use tokio::{
 };
 use uuid::Uuid;
 use vanora_channel::{
-    ActionEvent, ActionOptions, ActionReply, Attachment, AttachmentKind, BridgeRecord,
-    Capabilities, ChatKind, ChatRef, Document, EditAction, MessageEvent, PostAction,
-    protocol::AnswerAction,
+    ActionEvent, ActionOptions, ActionReply, AnswerAction, Attachment, AttachmentKind,
+    BridgeRecord, Capabilities, ChatKind, ChatRef, DeleteAction, Document, EditAction,
+    MessageEvent, PostAction, TypingAction,
 };
 use vanora_client::{RemoteServerClient, RemoteSessionCoordinator, RemoteSessionUpdate};
 use vanora_protocol::{
-    InteractionReplyStatus, InteractionRequestMessage, InteractionResponse, ReplyInteractionResult,
-    RpcCommand, RpcOutputRecord, RpcResponse, SessionListItem,
+    InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionResponse,
+    ReplyInteractionResult, RpcCommand, RpcOutputRecord, RpcResponse, SessionListItem,
 };
 
 use crate::{
     commands::{self, ChatCommand},
     interactions::{self, InteractionCommand, PendingInteractions, TokenRegistry},
+    pacing::{ChatPacer, PaceKind},
     render::{self, Renderer, chunk_document},
     state::State,
-    supervisor::{Channel, InboundRecord},
+    supervisor::{Channel, InboundRecord, OutcomeUnknown},
 };
 
-const ACTOR_CAPACITY: usize = 64;
-const OUTBOUND_CAPACITY: usize = 128;
+/// Error code reported when an action reached the adapter but its result is
+/// unknown, so it was not sent again.
+pub const OUTCOME_UNKNOWN: &str = vanora_channel::error_code::OUTCOME_UNKNOWN;
+
 const RECENT_HISTORY_LIMIT: usize = 50;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_INBOUND_IMAGES: usize = 16;
@@ -44,6 +47,8 @@ const OUTBOUND_ATTEMPTS: u32 = 4;
 const OUTBOUND_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const OUTBOUND_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const NOTICE_LIMIT_CHARS: usize = 300;
+/// Platforms show a typing indicator for about five seconds.
+const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_TRACKED_INTERACTIONS: usize = 64;
 
 /// The chat an actor serves: `(instance, chat_id, thread_id)`.
@@ -109,8 +114,16 @@ pub struct ActorContext {
 /// One message an outbound worker reported back to its actor.
 #[derive(Debug)]
 pub enum SendOutcome {
-    Sent { message_id: Option<String> },
-    Failed { code: Option<String>, error: String },
+    Sent {
+        message_id: Option<String>,
+    },
+    Failed {
+        code: Option<String>,
+        error: String,
+    },
+    /// A newer queued edit of the same message replaced this one before it
+    /// was sent.
+    Superseded,
 }
 
 /// Input of one binding actor.
@@ -125,10 +138,14 @@ pub enum ActorMessage {
 }
 
 /// What an outbound action is for, so its acknowledgement can be applied.
+///
+/// Run purposes carry the run ID, so an acknowledgement that arrives after its
+/// run was replaced is not applied to the new run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PostPurpose {
     /// A streaming message that later edits target.
     RunChunk {
+        run: u64,
         chunk: usize,
     },
     /// A run message that is never edited.
@@ -142,7 +159,7 @@ enum PostPurpose {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditPurpose {
-    RunChunk { chunk: usize },
+    RunChunk { run: u64, chunk: usize },
     Interaction { interaction_id: u64 },
 }
 
@@ -150,17 +167,25 @@ enum EditPurpose {
 enum PendingAction {
     Post(PostPurpose),
     Edit(EditPurpose),
+    Delete,
+    Typing,
 }
 
 /// One record handed to a binding's ordered outbound worker.
 struct OutboundRequest {
     action_id: String,
     record: BridgeRecord,
+    /// Why the record breaks the adapter's declared capabilities. A rejected
+    /// record is reported as failed without reaching the adapter.
+    rejected: Option<String>,
 }
 
 /// Start a binding actor and its ordered outbound worker.
-pub fn spawn(context: ActorContext) -> mpsc::Sender<ActorMessage> {
-    let (sender, receiver) = mpsc::channel(ACTOR_CAPACITY);
+///
+/// The mailbox is unbounded so the shared inbound reader and the outbound
+/// worker never wait on one busy chat.
+pub fn spawn(context: ActorContext) -> mpsc::UnboundedSender<ActorMessage> {
+    let (sender, receiver) = mpsc::unbounded_channel();
     let outbound = spawn_outbound(
         context.channel.clone(),
         context.state.clone(),
@@ -175,21 +200,80 @@ pub fn spawn(context: ActorContext) -> mpsc::Sender<ActorMessage> {
     sender
 }
 
+/// Start the ordered worker that delivers one binding's actions.
+///
+/// Requests queue without bound while the adapter is slow or rate limited. An
+/// edit is skipped when a newer edit of the same message is already queued, so
+/// a backlog of streaming edits collapses to the latest content. Actions are
+/// paced under the adapter's declared limits; while an edit waits, newer
+/// edits can still replace it.
 fn spawn_outbound(
     channel: Arc<Channel>,
     state: Arc<State>,
-    report: mpsc::Sender<ActorMessage>,
-) -> mpsc::Sender<OutboundRequest> {
-    let (sender, mut receiver) = mpsc::channel::<OutboundRequest>(OUTBOUND_CAPACITY);
+    report: mpsc::UnboundedSender<ActorMessage>,
+) -> mpsc::UnboundedSender<OutboundRequest> {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<OutboundRequest>();
     tokio::spawn(async move {
-        while let Some(request) = receiver.recv().await {
-            let outcome = deliver(&channel, &state, request.record).await;
+        let mut queue: VecDeque<OutboundRequest> = VecDeque::new();
+        let mut pacer = ChatPacer::default();
+        let mut closed = false;
+        loop {
+            if queue.is_empty() {
+                if closed {
+                    break;
+                }
+                match receiver.recv().await {
+                    Some(request) => queue.push_back(request),
+                    None => break,
+                }
+            }
+            while let Ok(request) = receiver.try_recv() {
+                queue.push_back(request);
+            }
+            let Some(front) = queue.front() else {
+                continue;
+            };
+            let kind = PaceKind::of(&front.record);
+            let skip = front.rejected.is_some() || is_superseded(&front.record, &queue);
+            if !skip {
+                let limits = channel.current_capabilities().limits;
+                let wait = pacer.delay(&kind, &limits, Instant::now());
+                if !wait.is_zero() {
+                    if closed {
+                        sleep(wait).await;
+                    } else {
+                        tokio::select! {
+                            _ = sleep(wait) => {}
+                            request = receiver.recv() => match request {
+                                Some(request) => queue.push_back(request),
+                                None => closed = true,
+                            },
+                        }
+                    }
+                    continue;
+                }
+            }
+            let Some(request) = queue.pop_front() else {
+                continue;
+            };
+            let outcome = if let Some(reason) = request.rejected {
+                SendOutcome::Failed {
+                    code: Some(vanora_channel::error_code::INVALID_REQUEST.to_owned()),
+                    error: reason,
+                }
+            } else if is_superseded(&request.record, &queue) {
+                SendOutcome::Superseded
+            } else {
+                sleep_until(channel.reserve_slot()).await;
+                let outcome = deliver(&channel, &state, request.record).await;
+                pacer.record(&kind, Instant::now());
+                outcome
+            };
             if report
                 .send(ActorMessage::Sent {
                     action_id: request.action_id,
                     outcome,
                 })
-                .await
                 .is_err()
             {
                 break;
@@ -197,6 +281,21 @@ fn spawn_outbound(
         }
     });
     sender
+}
+
+/// Whether a later queued edit replaces the whole content of this edit.
+fn is_superseded(record: &BridgeRecord, queue: &VecDeque<OutboundRequest>) -> bool {
+    let BridgeRecord::Edit(edit) = record else {
+        return false;
+    };
+    queue.iter().any(|later| match &later.record {
+        BridgeRecord::Edit(next) => {
+            next.message_id == edit.message_id
+                && next.chat.id == edit.chat.id
+                && next.chat.thread_id == edit.chat.thread_id
+        }
+        _ => false,
+    })
 }
 
 /// Re-send actions that were persisted before a previous shutdown.
@@ -227,13 +326,21 @@ async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> Send
             error: "bridge record has no action id".to_owned(),
         };
     };
-    match serde_json::to_string(&record) {
-        Ok(payload) => {
-            if let Err(error) = state.record_outbox(&action_id, &channel.instance, &payload) {
-                eprintln!("vanora im: persist action {action_id}: {error:#}");
+    // Typing indicators and button answers mean nothing after a restart, so
+    // only actions that change chat content are kept for recovery.
+    let durable = matches!(
+        record,
+        BridgeRecord::Post(_) | BridgeRecord::Edit(_) | BridgeRecord::Delete(_)
+    );
+    if durable {
+        match serde_json::to_string(&record) {
+            Ok(payload) => {
+                if let Err(error) = state.record_outbox(&action_id, &channel.instance, &payload) {
+                    eprintln!("vanora im: persist action {action_id}: {error:#}");
+                }
             }
+            Err(error) => eprintln!("vanora im: encode action {action_id}: {error}"),
         }
-        Err(error) => eprintln!("vanora im: encode action {action_id}: {error}"),
     }
 
     let mut backoff = OUTBOUND_INITIAL_BACKOFF;
@@ -268,7 +375,18 @@ async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> Send
                 }
             }
             Ok(_) => last_error = "adapter rejected the action".to_owned(),
-            Err(error) => last_error = format!("{error:#}"),
+            Err(error) => {
+                // The adapter may already have posted. Sending the same post
+                // again would duplicate it; edits and deletes are idempotent.
+                if error.downcast_ref::<OutcomeUnknown>().is_some() && !is_idempotent(&record) {
+                    let _ = state.complete_outbox(&action_id);
+                    return SendOutcome::Failed {
+                        code: Some(OUTCOME_UNKNOWN.to_owned()),
+                        error: format!("{error:#}"),
+                    };
+                }
+                last_error = format!("{error:#}");
+            }
         }
         if attempt + 1 < OUTBOUND_ATTEMPTS {
             sleep(backoff).await;
@@ -280,6 +398,14 @@ async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> Send
         code: last_code,
         error: last_error,
     }
+}
+
+/// Whether sending a record twice has the same effect as sending it once.
+fn is_idempotent(record: &BridgeRecord) -> bool {
+    matches!(
+        record,
+        BridgeRecord::Edit(_) | BridgeRecord::Delete(_) | BridgeRecord::Typing(_)
+    )
 }
 
 /// Which reply a sent RPC command is waiting for.
@@ -314,10 +440,15 @@ enum Polled {
 
 /// One prompt run rendered into chat messages.
 struct RunState {
+    /// Distinguishes this run's acknowledgements from an earlier run's.
+    id: u64,
     prompt_id: String,
     renderer: Renderer,
     /// Message IDs posted for each chunk, filled in as acknowledgements arrive.
     messages: Vec<Option<String>>,
+    /// The markdown last dispatched for each chunk, so unchanged chunks are
+    /// not edited again.
+    sent: Vec<Option<String>>,
     inflight: HashSet<usize>,
     edit_interval: Duration,
     last_edit: Option<Instant>,
@@ -325,12 +456,31 @@ struct RunState {
     settled: bool,
     finalized: bool,
     interim_body: Option<String>,
+    last_typing: Option<Instant>,
 }
 
 /// One interaction prompt posted to chat.
 struct InteractionMessage {
+    kind: InteractionKind,
     body: String,
     messages: Vec<Option<String>>,
+    /// Set once the interaction is answered or gone.
+    resolved: bool,
+    /// Set once a numbered fallback was posted after a failed post.
+    fallback_posted: bool,
+}
+
+impl RunState {
+    fn remember_sent(&mut self, chunk: usize, markdown: &str) {
+        while self.sent.len() <= chunk {
+            self.sent.push(None);
+        }
+        self.sent[chunk] = Some(markdown.to_owned());
+    }
+
+    fn sent_matches(&self, chunk: usize, markdown: &str) -> bool {
+        self.sent.get(chunk).and_then(Option::as_deref) == Some(markdown)
+    }
 }
 
 struct BindingActor {
@@ -341,14 +491,15 @@ struct BindingActor {
     state: Arc<State>,
     client: RemoteServerClient,
     channel: Arc<Channel>,
-    receiver: mpsc::Receiver<ActorMessage>,
-    outbound: mpsc::Sender<OutboundRequest>,
+    receiver: mpsc::UnboundedReceiver<ActorMessage>,
+    outbound: mpsc::UnboundedSender<OutboundRequest>,
     coordinator: Option<RemoteSessionCoordinator>,
     session_id: Option<String>,
     /// Whether the current session socket accepts commands.
     session_ready: bool,
     busy: bool,
     run: Option<RunState>,
+    next_run_id: u64,
     tokens: TokenRegistry,
     pending: PendingInteractions,
     interactions: HashMap<u64, InteractionMessage>,
@@ -360,14 +511,14 @@ struct BindingActor {
 impl BindingActor {
     fn new(
         context: ActorContext,
-        receiver: mpsc::Receiver<ActorMessage>,
-        outbound: mpsc::Sender<OutboundRequest>,
+        receiver: mpsc::UnboundedReceiver<ActorMessage>,
+        outbound: mpsc::UnboundedSender<OutboundRequest>,
     ) -> Self {
         let chat = context.key.chat();
         Self {
             key: context.key,
             chat,
-            capabilities: context.channel.capabilities.clone(),
+            capabilities: context.channel.current_capabilities(),
             owners: context.owners,
             state: context.state,
             client: context.client,
@@ -379,6 +530,7 @@ impl BindingActor {
             session_ready: false,
             busy: false,
             run: None,
+            next_run_id: 1,
             tokens: TokenRegistry::new(),
             pending: PendingInteractions::new(),
             interactions: HashMap::new(),
@@ -453,9 +605,11 @@ impl BindingActor {
             return;
         }
         self.chat = message.chat.clone();
-        if let Some(capabilities) = &message.chat_capabilities {
-            self.capabilities = capabilities.clone();
-        }
+        // A restarted adapter may declare new limits; a chat may narrow them.
+        self.capabilities = message
+            .chat_capabilities
+            .clone()
+            .unwrap_or_else(|| self.channel.current_capabilities());
         if requires_mention(message.chat.kind)
             && !message.mention
             && !message.text.trim_start().starts_with('/')
@@ -628,8 +782,34 @@ impl BindingActor {
             if let Some(run) = self.run.as_mut() {
                 run.settled = true;
             }
+        } else if event.get("type").and_then(Value::as_str) == Some("tool_execution_start") {
+            // Tools can run for a while without new text.
+            self.send_typing();
         }
         self.flush(finished && !settled).await;
+    }
+
+    /// Show a typing indicator for the active run, at most every few seconds.
+    fn send_typing(&mut self) {
+        if !self.capabilities.typing {
+            return;
+        }
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        if run
+            .last_typing
+            .is_some_and(|at| at.elapsed() < TYPING_INTERVAL)
+        {
+            return;
+        }
+        run.last_typing = Some(Instant::now());
+        let action_id = format!("im-{}", Uuid::new_v4());
+        let record = BridgeRecord::Typing(TypingAction {
+            id: action_id.clone(),
+            chat: self.chat.clone(),
+        });
+        self.dispatch(action_id, record, PendingAction::Typing);
     }
 
     /// Render the current run state into chat messages.
@@ -663,49 +843,94 @@ impl BindingActor {
             return;
         }
         let documents = run.renderer.documents();
+        let run_id = run.id;
         let edit_broken = run.edit_broken;
-        let mut plans: Vec<(usize, Option<String>, Document)> = Vec::new();
+        let document_count = documents.len();
+        let mut edits: Vec<(usize, String, Document)> = Vec::new();
+        let mut posts: Vec<(usize, Document)> = Vec::new();
         for (chunk, document) in documents.into_iter().enumerate() {
             if edit_broken {
-                plans.push((chunk, None, document));
+                posts.push((chunk, document));
                 continue;
             }
             match run.messages.get(chunk).and_then(Option::as_ref) {
-                Some(message_id) => plans.push((chunk, Some(message_id.clone()), document)),
-                None if !run.inflight.contains(&chunk) => plans.push((chunk, None, document)),
+                // An unchanged chunk is not edited again; it only costs rate limit.
+                Some(_) if run.sent_matches(chunk, &document.markdown) => {}
+                Some(message_id) => edits.push((chunk, message_id.clone(), document)),
+                None if !run.inflight.contains(&chunk) => posts.push((chunk, document)),
                 None => {}
             }
         }
+        // Chunks past the end hold text the run no longer renders, for example
+        // after a later assistant message turned out shorter.
+        let stale: Vec<(usize, String)> = if edit_broken {
+            Vec::new()
+        } else {
+            run.messages
+                .iter()
+                .enumerate()
+                .skip(document_count)
+                .filter_map(|(chunk, message_id)| Some((chunk, message_id.clone()?)))
+                .collect()
+        };
 
         let chat = self.chat.clone();
-        for (chunk, message_id, document) in plans {
-            match message_id {
-                Some(message_id) => {
-                    let purpose = if edit_broken {
-                        None
-                    } else {
-                        Some(EditPurpose::RunChunk { chunk })
-                    };
-                    let Some(purpose) = purpose else {
-                        continue;
-                    };
-                    self.dispatch_edit(&chat, &message_id, document, purpose);
-                }
-                None => {
-                    let purpose = if edit_broken {
-                        PostPurpose::RunFinal
-                    } else {
-                        PostPurpose::RunChunk { chunk }
-                    };
-                    if let Some(run) = self.run.as_mut() {
-                        while run.messages.len() <= chunk {
-                            run.messages.push(None);
-                        }
-                        run.inflight.insert(chunk);
-                    }
-                    self.post_document(document, purpose);
-                }
+        for (chunk, message_id, document) in edits {
+            if let Some(run) = self.run.as_mut() {
+                run.remember_sent(chunk, &document.markdown);
             }
+            self.dispatch_edit(
+                &chat,
+                &message_id,
+                document,
+                EditPurpose::RunChunk { run: run_id, chunk },
+            );
+        }
+        for (chunk, document) in posts {
+            if edit_broken {
+                self.post_document(document, PostPurpose::RunFinal);
+                continue;
+            }
+            if let Some(run) = self.run.as_mut() {
+                while run.messages.len() <= chunk {
+                    run.messages.push(None);
+                }
+                run.inflight.insert(chunk);
+                run.remember_sent(chunk, &document.markdown);
+            }
+            self.post_document(document, PostPurpose::RunChunk { run: run_id, chunk });
+        }
+        for (chunk, message_id) in stale {
+            if self.capabilities.delete.supported {
+                if let Some(run) = self.run.as_mut() {
+                    run.messages[chunk] = None;
+                    if let Some(sent) = run.sent.get_mut(chunk) {
+                        *sent = None;
+                    }
+                }
+                self.dispatch_delete(&chat, &message_id);
+                continue;
+            }
+            let unchanged = self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.sent_matches(chunk, render::PLACEHOLDER));
+            if unchanged {
+                continue;
+            }
+            if let Some(run) = self.run.as_mut() {
+                run.remember_sent(chunk, render::PLACEHOLDER);
+            }
+            let placeholder = chunk_document(render::PLACEHOLDER, &self.capabilities, Vec::new())
+                .into_iter()
+                .next()
+                .expect("the placeholder renders one document");
+            self.dispatch_edit(
+                &chat,
+                &message_id,
+                placeholder,
+                EditPurpose::RunChunk { run: run_id, chunk },
+            );
         }
         if let Some(run) = self.run.as_mut() {
             run.last_edit = Some(Instant::now());
@@ -787,8 +1012,11 @@ impl BindingActor {
         self.interactions.insert(
             request.id,
             InteractionMessage {
+                kind: request.kind.clone(),
                 body,
                 messages: vec![None; documents.len()],
+                resolved: false,
+                fallback_posted: false,
             },
         );
         for (chunk, document) in documents.into_iter().enumerate() {
@@ -835,9 +1063,13 @@ impl BindingActor {
 
     /// Replace the last posted chunk of an interaction with its resolved state.
     fn rewrite_interaction(&mut self, interaction_id: u64, note: &str) {
-        let Some(message) = self.interactions.get(&interaction_id) else {
+        let Some(message) = self.interactions.get_mut(&interaction_id) else {
             return;
         };
+        message.resolved = true;
+        if !self.capabilities.edit.supported {
+            return;
+        }
         let body = interactions::resolved_body(&message.body, note);
         let Some(message_id) = message.messages.iter().rev().flatten().next().cloned() else {
             return;
@@ -860,7 +1092,7 @@ impl BindingActor {
             return;
         };
         match purpose {
-            PendingAction::Post(PostPurpose::RunChunk { chunk }) => {
+            PendingAction::Post(PostPurpose::RunChunk { run: run_id, chunk }) => {
                 let sent = match &outcome {
                     SendOutcome::Sent {
                         message_id: Some(message_id),
@@ -868,7 +1100,7 @@ impl BindingActor {
                     _ => None,
                 };
                 let mut broken = false;
-                if let Some(run) = self.run.as_mut() {
+                if let Some(run) = self.run.as_mut().filter(|run| run.id == run_id) {
                     run.inflight.remove(&chunk);
                     match sent {
                         Some(message_id) => {
@@ -890,21 +1122,32 @@ impl BindingActor {
             PendingAction::Post(PostPurpose::InteractionChunk {
                 interaction_id,
                 chunk,
-            }) => {
-                if let SendOutcome::Sent {
+            }) => match &outcome {
+                SendOutcome::Sent {
                     message_id: Some(message_id),
-                } = &outcome
-                    && let Some(message) = self.interactions.get_mut(&interaction_id)
-                    && let Some(slot) = message.messages.get_mut(chunk)
-                {
-                    *slot = Some(message_id.clone());
+                } => {
+                    if let Some(message) = self.interactions.get_mut(&interaction_id)
+                        && let Some(slot) = message.messages.get_mut(chunk)
+                    {
+                        *slot = Some(message_id.clone());
+                    }
                 }
-            }
+                SendOutcome::Sent { message_id: None } | SendOutcome::Superseded => {}
+                SendOutcome::Failed { .. } => {
+                    self.report_failure("post", &outcome);
+                    // Otherwise the agent waits on a prompt nobody can see.
+                    self.post_interaction_fallback(interaction_id);
+                }
+            },
             PendingAction::Post(PostPurpose::RunFinal | PostPurpose::Notice) => {
                 self.report_failure("post", &outcome);
             }
-            PendingAction::Edit(EditPurpose::RunChunk { chunk }) => {
+            PendingAction::Edit(EditPurpose::RunChunk { run: run_id, chunk }) => {
                 if let SendOutcome::Failed { code, .. } = &outcome {
+                    let Some(run) = self.run.as_mut().filter(|run| run.id == run_id) else {
+                        self.report_failure("edit", &outcome);
+                        return;
+                    };
                     let fallback = matches!(
                         code.as_deref(),
                         Some(
@@ -914,19 +1157,30 @@ impl BindingActor {
                         )
                     );
                     if fallback {
-                        if let Some(run) = self.run.as_mut() {
-                            run.edit_broken = true;
-                            run.finalized = false;
-                            run.last_edit = None;
-                            run.interim_body = Some(run.renderer.body());
+                        // Every queued edit of the run can fail the same way;
+                        // post the interim copy once, not once per failure.
+                        if run.edit_broken {
+                            return;
                         }
+                        run.edit_broken = true;
+                        run.finalized = false;
+                        run.last_edit = None;
+                        run.interim_body = Some(run.renderer.body());
                         self.post_interim().await;
                         return;
                     }
-                    let _ = chunk;
+                    // Let the next flush send this chunk again.
+                    if let Some(sent) = run.sent.get_mut(chunk) {
+                        *sent = None;
+                    }
                     self.report_failure("edit", &outcome);
                 }
             }
+            PendingAction::Delete => {
+                self.report_failure("delete", &outcome);
+            }
+            // A missed typing indicator changes nothing in chat.
+            PendingAction::Typing => {}
             PendingAction::Edit(EditPurpose::Interaction { .. }) => {
                 self.report_failure("edit", &outcome);
             }
@@ -949,6 +1203,42 @@ impl BindingActor {
             .is_some_and(|run| run.finalized && run.inflight.is_empty());
         if done {
             self.run = None;
+        }
+    }
+
+    /// Post an interaction again as a numbered prompt after its post failed,
+    /// for example because the platform rejected its buttons.
+    fn post_interaction_fallback(&mut self, interaction_id: u64) {
+        let Some(message) = self.interactions.get_mut(&interaction_id) else {
+            return;
+        };
+        if message.resolved || message.fallback_posted {
+            return;
+        }
+        message.fallback_posted = true;
+        let kind = message.kind.clone();
+        let documents = interactions::fallback_documents(
+            interaction_id,
+            &kind,
+            &self.capabilities,
+            &mut self.pending,
+        );
+        if let Some(message) = self.interactions.get_mut(&interaction_id) {
+            message.body = documents
+                .iter()
+                .map(|document| document.markdown.clone())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            message.messages = vec![None; documents.len()];
+        }
+        for (chunk, document) in documents.into_iter().enumerate() {
+            self.post_document(
+                document,
+                PostPurpose::InteractionChunk {
+                    interaction_id,
+                    chunk,
+                },
+            );
         }
     }
 
@@ -1351,10 +1641,14 @@ impl BindingActor {
         self.busy = true;
         let edit_broken =
             !self.capabilities.edit.supported || !self.capabilities.addressing.post_returns_id;
+        let id = self.next_run_id;
+        self.next_run_id += 1;
         self.run = Some(RunState {
+            id,
             prompt_id: prompt_id.to_owned(),
             renderer: Renderer::new(&self.capabilities),
             messages: Vec::new(),
+            sent: Vec::new(),
             inflight: HashSet::new(),
             edit_interval: render::edit_interval(&self.capabilities),
             last_edit: None,
@@ -1362,7 +1656,9 @@ impl BindingActor {
             settled: false,
             finalized: false,
             interim_body: None,
+            last_typing: None,
         });
+        self.send_typing();
         if edit_broken {
             self.post_text(render::PLACEHOLDER);
         }
@@ -1429,12 +1725,46 @@ impl BindingActor {
 
     fn dispatch(&mut self, action_id: String, record: BridgeRecord, purpose: PendingAction) {
         self.actions.insert(action_id.clone(), purpose);
-        if let Err(error) = self
-            .outbound
-            .try_send(OutboundRequest { action_id, record })
-        {
-            eprintln!("vanora im: outbound queue is closed: {error}");
+        // A record that breaks the declared capabilities would only be
+        // rejected by the adapter; fail it here through the same path.
+        let rejected = vanora_channel::validate_record(&record, &self.capabilities)
+            .err()
+            .map(|error| format!("{error:#}"));
+        if let Some(reason) = &rejected {
+            eprintln!(
+                "vanora im: not sending an action to {}:{}: {reason}",
+                self.key.instance, self.key.chat_id
+            );
         }
+        let request = OutboundRequest {
+            action_id: action_id.clone(),
+            record,
+            rejected,
+        };
+        if self.outbound.send(request).is_err() {
+            // No acknowledgement will arrive, so do not wait for one.
+            eprintln!(
+                "vanora im: the outbound worker for {} stopped",
+                self.key.chat_id
+            );
+            self.actions.remove(&action_id);
+            if let PendingAction::Post(PostPurpose::RunChunk { run: run_id, chunk }) = purpose
+                && let Some(run) = self.run.as_mut().filter(|run| run.id == run_id)
+            {
+                run.inflight.remove(&chunk);
+                run.edit_broken = true;
+            }
+        }
+    }
+
+    fn dispatch_delete(&mut self, chat: &ChatRef, message_id: &str) {
+        let action_id = format!("im-{}", Uuid::new_v4());
+        let record = BridgeRecord::Delete(DeleteAction {
+            id: action_id.clone(),
+            chat: chat.clone(),
+            message_id: message_id.to_owned(),
+        });
+        self.dispatch(action_id, record, PendingAction::Delete);
     }
 
     fn post_document(&mut self, document: Document, purpose: PostPurpose) {
@@ -1635,6 +1965,69 @@ mod tests {
         assert!(requires_mention(ChatKind::Group));
         assert!(requires_mention(ChatKind::Channel));
         assert!(!requires_mention(ChatKind::Thread));
+    }
+
+    fn edit_request(id: &str, message_id: &str, markdown: &str) -> OutboundRequest {
+        OutboundRequest {
+            action_id: id.to_owned(),
+            record: BridgeRecord::Edit(Box::new(EditAction {
+                id: id.to_owned(),
+                chat: ChatRef {
+                    id: "chat".to_owned(),
+                    thread_id: None,
+                    kind: ChatKind::Dm,
+                    title: None,
+                },
+                message_id: message_id.to_owned(),
+                document: Document {
+                    markdown: markdown.to_owned(),
+                    buttons: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                options: ActionOptions::default(),
+            })),
+            rejected: None,
+        }
+    }
+
+    #[test]
+    fn a_queued_edit_of_the_same_message_supersedes_an_older_one() {
+        let older = edit_request("a1", "m1", "partial");
+        let queue = VecDeque::from([
+            edit_request("a2", "m2", "other message"),
+            edit_request("a3", "m1", "partial answer"),
+        ]);
+        assert!(is_superseded(&older.record, &queue));
+
+        let unrelated = edit_request("a4", "m3", "text");
+        assert!(!is_superseded(&unrelated.record, &queue));
+    }
+
+    #[test]
+    fn only_edits_deletes_and_typing_are_sent_twice() {
+        let edit = edit_request("a1", "m1", "text").record;
+        assert!(is_idempotent(&edit));
+        let post = BridgeRecord::Post(Box::new(PostAction {
+            id: "a2".to_owned(),
+            chat: BindingKey::new(
+                "echo",
+                &ChatRef {
+                    id: "chat".to_owned(),
+                    thread_id: None,
+                    kind: ChatKind::Dm,
+                    title: None,
+                },
+            )
+            .chat(),
+            document: Document {
+                markdown: "text".to_owned(),
+                buttons: Vec::new(),
+                attachments: Vec::new(),
+            },
+            reply_to: None,
+            options: ActionOptions::default(),
+        }));
+        assert!(!is_idempotent(&post));
     }
 
     #[test]

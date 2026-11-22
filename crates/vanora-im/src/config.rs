@@ -25,6 +25,10 @@ pub struct ImConfig {
     pub state: PathBuf,
     #[serde(default = "default_locale")]
     pub locale: String,
+    /// Days a downloaded attachment stays in the spool directory. `0` keeps
+    /// attachments forever.
+    #[serde(default = "default_spool_retention_days")]
+    pub spool_retention_days: u64,
     pub channels: Vec<ChannelConfig>,
 }
 
@@ -140,6 +144,13 @@ impl ImConfig {
         expand_home(&self.state)
     }
 
+    /// How long downloaded attachments are kept, or `None` to keep them.
+    pub fn spool_retention(&self) -> Option<std::time::Duration> {
+        (self.spool_retention_days > 0).then(|| {
+            std::time::Duration::from_secs(self.spool_retention_days.saturating_mul(24 * 60 * 60))
+        })
+    }
+
     /// The token used for the server connection.
     pub fn server_token(&self) -> Result<String> {
         if let Some(token) = self
@@ -194,6 +205,10 @@ fn default_locale() -> String {
     "en".into()
 }
 
+fn default_spool_retention_days() -> u64 {
+    7
+}
+
 fn enabled_by_default() -> bool {
     true
 }
@@ -214,6 +229,22 @@ mod tests {
             "owners": ["echo:owner"],
             "channels": [{ "name": "echo", "command": ["vanora-channel-echo"] }]
         })
+    }
+
+    #[test]
+    fn spool_retention_defaults_to_a_week_and_zero_disables_it() {
+        let config = config(minimal()).expect("valid");
+        assert_eq!(
+            config.spool_retention(),
+            Some(std::time::Duration::from_secs(7 * 24 * 60 * 60))
+        );
+        let mut value = minimal();
+        value["spoolRetentionDays"] = serde_json::json!(0);
+        assert_eq!(config_value_retention(value), None);
+    }
+
+    fn config_value_retention(value: serde_json::Value) -> Option<std::time::Duration> {
+        config(value).expect("valid").spool_retention()
     }
 
     #[test]
@@ -294,7 +325,9 @@ mod tests {
 
     #[test]
     fn home_paths_expand() {
-        let home = env::var_os("HOME").expect("HOME");
+        let home = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .expect("HOME or USERPROFILE");
         assert_eq!(expand_home(Path::new("~/x")), PathBuf::from(home).join("x"));
         assert_eq!(
             expand_home(Path::new("/absolute")),

@@ -13,12 +13,16 @@ pub mod variable {
     pub const ENCRYPT_KEY: &str = "FEISHU_ENCRYPT_KEY";
     pub const LISTEN: &str = "FEISHU_LISTEN";
     pub const API_BASE: &str = "FEISHU_API_BASE";
+    pub const INSTANCE: &str = "FEISHU_INSTANCE";
+    pub const BOT_OPEN_ID: &str = "FEISHU_BOT_OPEN_ID";
 }
 
 /// Address the webhook server binds when `FEISHU_LISTEN` is unset.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
 /// Feishu API origin used when `FEISHU_API_BASE` is unset.
 pub const DEFAULT_API_BASE: &str = "https://open.feishu.cn";
+/// Adapter instance name used when `FEISHU_INSTANCE` is unset.
+pub const DEFAULT_INSTANCE: &str = "feishu";
 
 /// Everything the adapter needs to receive callbacks and call the Feishu API.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +35,10 @@ pub struct FeishuConfig {
     pub encrypt_key: Option<String>,
     pub listen: SocketAddr,
     pub api_base: String,
+    /// Instance name reported to the bridge; unique within one bridge.
+    pub instance: String,
+    /// The bot's own open_id. Looked up through the bot info API when unset.
+    pub bot_open_id: Option<String>,
 }
 
 impl FeishuConfig {
@@ -65,6 +73,9 @@ impl FeishuConfig {
                 variable::ENCRYPT_KEY
             );
         }
+        let instance =
+            optional(&lookup, variable::INSTANCE).unwrap_or_else(|| DEFAULT_INSTANCE.to_owned());
+        let bot_open_id = optional(&lookup, variable::BOT_OPEN_ID);
         Ok(Self {
             app_id,
             app_secret,
@@ -72,6 +83,8 @@ impl FeishuConfig {
             encrypt_key,
             listen,
             api_base,
+            instance,
+            bot_open_id,
         })
     }
 }
@@ -137,6 +150,8 @@ mod tests {
         assert_eq!(config.api_base, DEFAULT_API_BASE);
         assert_eq!(config.verification_token.as_deref(), Some("verify"));
         assert_eq!(config.encrypt_key, None);
+        assert_eq!(config.instance, DEFAULT_INSTANCE);
+        assert_eq!(config.bot_open_id, None);
     }
 
     #[test]
@@ -162,12 +177,16 @@ mod tests {
             ("FEISHU_ENCRYPT_KEY", "key"),
             ("FEISHU_LISTEN", "0.0.0.0:9000"),
             ("FEISHU_API_BASE", "https://open.larksuite.com/"),
+            ("FEISHU_INSTANCE", " lark-eu "),
+            ("FEISHU_BOT_OPEN_ID", "ou_bot"),
         ]))
         .expect("config");
         assert_eq!(config.verification_token.as_deref(), Some("token"));
         assert_eq!(config.encrypt_key.as_deref(), Some("key"));
         assert_eq!(config.listen.to_string(), "0.0.0.0:9000");
         assert_eq!(config.api_base, "https://open.larksuite.com");
+        assert_eq!(config.instance, "lark-eu");
+        assert_eq!(config.bot_open_id.as_deref(), Some("ou_bot"));
     }
 
     #[test]

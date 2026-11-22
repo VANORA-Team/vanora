@@ -5,7 +5,9 @@ pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod interactions;
+pub mod pacing;
 pub mod render;
+pub mod spool;
 pub mod state;
 pub mod supervisor;
 
@@ -26,6 +28,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     crate::supervisor::create_private_dir(state_dir)?;
     let spool_root = state_dir.join("spool");
     crate::supervisor::create_private_dir(&spool_root)?;
+    if let Some(max_age) = config.spool_retention() {
+        spool::spawn_pruner(spool_root.clone(), max_age);
+    }
 
     let (inbound, inbound_rx) = mpsc::channel(256);
     let (shutdown, _) = watch::channel(false);

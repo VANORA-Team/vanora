@@ -11,7 +11,11 @@ use vanora_channel::{
 
 /// Discord rejects requests that arrive without a descriptive user agent.
 const USER_AGENT: &str = "VanoraDiscordAdapter (https://github.com/vanora, 0.1.0)";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// One REST call. The bridge waits 30 s for an action reply, so a call has to
+/// fail well before that; the action loop adds a 25 s cap on top.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// One inbound attachment download, which no bridge deadline bounds.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Discord interaction callback type for a deferred component update.
 const DEFERRED_UPDATE_MESSAGE: u8 = 6;
 
@@ -53,11 +57,13 @@ impl DiscordApi {
             .request(Method::GET, "/gateway/bot")
             .send()
             .await
+            .map_err(|error| anyhow!(describe(error)))
             .context("request the discord gateway url")?;
         let status = response.status();
         let body = response
             .text()
             .await
+            .map_err(|error| anyhow!(describe(error)))
             .context("read the discord gateway response")?;
         if !status.is_success() {
             let error = map_error(status.as_u16(), None, body.as_bytes());
@@ -77,6 +83,9 @@ impl DiscordApi {
     }
 
     /// Publish a message and return its id.
+    ///
+    /// Text and files travel in one request, so a post either fully succeeds
+    /// or fully fails.
     pub async fn post_message(
         &self,
         chat: &ChatRef,
@@ -84,23 +93,26 @@ impl DiscordApi {
         reply_to: Option<&str>,
     ) -> ApiResult<String> {
         let path = format!("/channels/{}/messages", target_channel_id(chat));
+        // A post that may have reached Discord must not be repeated by the
+        // bridge, or the message would appear twice.
         let response = self
             .send(
                 Method::POST,
                 &path,
-                document_payload(document, reply_to),
+                document_payload(document, PayloadKind::Post { reply_to }),
                 document,
+                Retry::Unsafe,
             )
             .await?;
-        let body = complete(response).await?;
+        let body = complete(response, Retry::Unsafe).await?;
         body.get("id")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| ActionError {
                 code: error_code::INVALID_REQUEST.to_owned(),
-                message: "discord returned no message id".to_owned(),
+                message: "discord accepted the message but returned no message id".to_owned(),
                 retry_after_ms: None,
-                permanent: false,
+                permanent: true,
             })
     }
 
@@ -119,11 +131,12 @@ impl DiscordApi {
             .send(
                 Method::PATCH,
                 &path,
-                document_payload(document, None),
+                document_payload(document, PayloadKind::Edit),
                 document,
+                Retry::Safe,
             )
             .await?;
-        complete(response).await.map(|_| ())
+        complete(response, Retry::Safe).await.map(|_| ())
     }
 
     /// Delete a message this adapter published.
@@ -136,8 +149,8 @@ impl DiscordApi {
             .request(Method::DELETE, &path)
             .send()
             .await
-            .map_err(transport_error)?;
-        complete(response).await.map(|_| ())
+            .map_err(|error| transport_error(error, Retry::Safe))?;
+        complete(response, Retry::Safe).await.map(|_| ())
     }
 
     /// Show the typing indicator in a channel.
@@ -147,11 +160,14 @@ impl DiscordApi {
             .request(Method::POST, &path)
             .send()
             .await
-            .map_err(transport_error)?;
-        complete(response).await.map(|_| ())
+            .map_err(|error| transport_error(error, Retry::Safe))?;
+        complete(response, Retry::Safe).await.map(|_| ())
     }
 
     /// Acknowledge a button press with Discord's deferred update callback.
+    ///
+    /// The callback URL carries the interaction token, so failures are
+    /// reported without the URL.
     pub async fn defer_interaction(
         &self,
         interaction_id: &str,
@@ -163,19 +179,25 @@ impl DiscordApi {
             .json(&json!({ "type": DEFERRED_UPDATE_MESSAGE }))
             .send()
             .await
-            .map_err(transport_error)?;
-        complete(response).await.map(|_| ())
+            .map_err(|error| transport_error(error, Retry::Safe))?;
+        complete(response, Retry::Safe).await.map(|_| ())
     }
 
     /// Download an attachment into the spool directory and report its size.
+    ///
+    /// The body is read in chunks and abandoned as soon as it passes
+    /// `max_bytes`, whether or not the server sent a `Content-Length`. CDN
+    /// URLs carry signed query parameters, so failures omit the URL.
     pub async fn download_attachment(&self, url: &str, path: &Path, max_bytes: u64) -> Result<u64> {
         let url = validate_download_url(url)?;
-        let response = self
+        let mut response = self
             .http
-            .get(url.as_str())
+            .get(url)
+            .timeout(DOWNLOAD_TIMEOUT)
             .send()
             .await
-            .with_context(|| format!("download the attachment from {url}"))?;
+            .map_err(|error| anyhow!(describe(error)))
+            .context("download the attachment")?;
         let status = response.status();
         if !status.is_success() {
             return Err(anyhow!("the attachment download failed with HTTP {status}"));
@@ -187,15 +209,24 @@ impl DiscordApi {
                 "the attachment is {length} bytes; the adapter limit is {max_bytes}"
             ));
         }
-        let bytes = response.bytes().await.context("read the attachment body")?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(anyhow!(
-                "the attachment is {} bytes; the adapter limit is {max_bytes}",
-                bytes.len()
-            ));
+        let capacity = response.content_length().unwrap_or(0).min(max_bytes);
+        let mut bytes = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| anyhow!(describe(error)))
+            .context("read the attachment body")?
+        {
+            if (bytes.len() + chunk.len()) as u64 > max_bytes {
+                return Err(anyhow!(
+                    "the attachment is larger than the adapter limit of {max_bytes} bytes"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        write_spool_file(path, bytes.to_vec()).await?;
-        Ok(bytes.len() as u64)
+        let size = bytes.len() as u64;
+        write_spool_file(path, bytes).await?;
+        Ok(size)
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
@@ -213,10 +244,15 @@ impl DiscordApi {
         path: &str,
         payload: Value,
         document: &Document,
+        retry: Retry,
     ) -> ApiResult<reqwest::Response> {
         let request = self.request(method, path);
         if document.attachments.is_empty() {
-            return request.json(&payload).send().await.map_err(transport_error);
+            return request
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|error| transport_error(error, retry));
         }
         let files = read_attachments(&document.attachments)
             .await
@@ -232,8 +268,28 @@ impl DiscordApi {
             .body(body)
             .send()
             .await
-            .map_err(transport_error)
+            .map_err(|error| transport_error(error, retry))
     }
+}
+
+/// Whether the bridge may repeat a request whose outcome is unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Retry {
+    /// Repeating the request has the same effect as sending it once.
+    Safe,
+    /// Repeating the request could duplicate its effect, as with a post.
+    Unsafe,
+}
+
+/// Which REST call a message payload is built for.
+#[derive(Clone, Copy, Debug)]
+enum PayloadKind<'a> {
+    Post {
+        reply_to: Option<&'a str>,
+    },
+    /// An edit replaces the whole message, so it always names the content and
+    /// the components: a PATCH that omits a field keeps the old value.
+    Edit,
 }
 
 /// The channel a record is delivered to; Discord threads are channels.
@@ -250,15 +306,24 @@ pub fn gateway_connect_url(url: &str) -> String {
     format!("{url}{separator}v=10&encoding=json")
 }
 
-fn document_payload(document: &Document, reply_to: Option<&str>) -> Value {
+fn document_payload(document: &Document, kind: PayloadKind<'_>) -> Value {
+    let edit = matches!(kind, PayloadKind::Edit);
     let mut payload = serde_json::Map::new();
-    if !document.markdown.is_empty() {
+    if edit || !document.markdown.is_empty() {
         payload.insert("content".to_owned(), json!(document.markdown));
     }
-    if !document.buttons.is_empty() {
+    if edit || !document.buttons.is_empty() {
         payload.insert("components".to_owned(), components(&document.buttons));
     }
-    if let Some(reply_to) = reply_to {
+    // Agent output must never ping @everyone, @here, roles, or users.
+    payload.insert(
+        "allowed_mentions".to_owned(),
+        json!({ "parse": [], "replied_user": false }),
+    );
+    if let PayloadKind::Post {
+        reply_to: Some(reply_to),
+    } = kind
+    {
         payload.insert(
             "message_reference".to_owned(),
             json!({ "message_id": reply_to, "fail_if_not_exists": false }),
@@ -275,7 +340,10 @@ fn document_payload(document: &Document, reply_to: Option<&str>) -> Value {
             .collect();
         payload.insert("attachments".to_owned(), Value::Array(metadata));
     }
-    if payload.is_empty() {
+    if !["content", "components", "attachments"]
+        .iter()
+        .any(|key| payload.contains_key(*key))
+    {
         payload.insert("content".to_owned(), json!(""));
     }
     Value::Object(payload)
@@ -385,14 +453,17 @@ async fn write_spool_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
     .with_context(|| format!("write the spooled attachment {label}"))
 }
 
-async fn complete(response: reqwest::Response) -> ApiResult<Value> {
+async fn complete(response: reqwest::Response, retry: Retry) -> ApiResult<Value> {
     let status = response.status();
     let retry_after = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = response.bytes().await.map_err(transport_error)?;
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| transport_error(error, retry))?;
     if status.is_success() {
         if body.is_empty() {
             return Ok(Value::Null);
@@ -402,13 +473,36 @@ async fn complete(response: reqwest::Response) -> ApiResult<Value> {
     Err(map_error(status.as_u16(), retry_after.as_deref(), &body))
 }
 
-fn transport_error(error: reqwest::Error) -> ActionError {
+/// A transport failure. Only a failed connection proves the request never
+/// reached Discord; after any later failure the outcome is unknown, so a
+/// request that must not run twice is reported as permanent.
+fn transport_error(error: reqwest::Error, retry: Retry) -> ActionError {
+    let maybe_delivered = !error.is_connect();
+    let permanent = maybe_delivered && retry == Retry::Unsafe;
+    let mut message = format!("the discord request failed: {}", describe(error));
+    if permanent {
+        message.push_str(" (it may have been delivered, so it is not retried)");
+    }
     ActionError {
         code: error_code::TRANSIENT.to_owned(),
-        message: format!("the discord request failed: {error}"),
+        message,
         retry_after_ms: None,
-        permanent: false,
+        permanent,
     }
+}
+
+/// Render a `reqwest` failure and its causes without the request URL, which
+/// can carry an interaction token or signed CDN parameters.
+fn describe(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// Translate a Discord failure into the protocol's error codes.
@@ -473,7 +567,8 @@ fn validate_download_url(url: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-fn is_loopback_host(host: &str) -> bool {
+/// Whether `host` names the local machine.
+pub fn is_loopback_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || host
@@ -495,7 +590,7 @@ mod tests {
 
     use axum::{
         Router,
-        body::Body,
+        body::{Body, Bytes},
         http::{Request, Response, StatusCode},
     };
     use serde_json::json;
@@ -536,17 +631,8 @@ mod tests {
                 let state = handler_state.clone();
                 async move { capture(state, request).await }
             });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind the mock server");
-            let address = listener.local_addr().expect("mock server address");
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            Self {
-                base: format!("http://{address}"),
-                state,
-            }
+            let base = serve(app).await;
+            Self { base, state }
         }
 
         fn api(&self) -> DiscordApi {
@@ -566,6 +652,18 @@ mod tests {
             assert_eq!(requests.len(), 1, "expected exactly one request");
             requests.remove(0)
         }
+    }
+
+    /// Serve `app` on a loopback port and return its base URL.
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the mock server");
+        let address = listener.local_addr().expect("mock server address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}")
     }
 
     async fn capture(state: Arc<MockState>, request: Request<Body>) -> Response<Body> {
@@ -640,6 +738,39 @@ mod tests {
         }
     }
 
+    fn unique_temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "vanora-discord-{}-{}-{name}",
+            std::process::id(),
+            boundary_seed()
+        ))
+    }
+
+    /// A loopback port with nothing listening on it.
+    async fn closed_port_base() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a probe port");
+        let address = listener.local_addr().expect("probe address");
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    /// A server that accepts connections and never answers.
+    async fn silent_server_base() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the silent server");
+        let address = listener.local_addr().expect("silent server address");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        format!("http://{address}")
+    }
+
     #[tokio::test]
     async fn post_message_sends_content_components_and_a_reference() {
         let mock =
@@ -698,6 +829,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_edit_without_buttons_clears_the_old_components() {
+        let mock =
+            MockDiscord::start(200, &json!({ "id": "1180000000000000800" }).to_string()).await;
+        let document = Document {
+            buttons: Vec::new(),
+            ..document()
+        };
+        mock.api()
+            .edit_message(&channel(), "1180000000000000800", &document)
+            .await
+            .expect("edit the message");
+        let body: Value = serde_json::from_slice(&mock.only_request().body).expect("json body");
+        assert_eq!(body["components"], json!([]));
+        assert_eq!(body["content"], "**deploy?** markdown stays verbatim");
+    }
+
+    #[test]
+    fn an_edit_always_replaces_the_text_and_a_post_omits_what_is_empty() {
+        let empty = Document {
+            markdown: String::new(),
+            buttons: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let edit = document_payload(&empty, PayloadKind::Edit);
+        assert_eq!(edit["content"], "");
+        assert_eq!(edit["components"], json!([]));
+        let post = document_payload(&empty, PayloadKind::Post { reply_to: None });
+        assert_eq!(post["content"], "");
+        assert!(post.get("components").is_none());
+    }
+
+    #[tokio::test]
+    async fn posts_and_edits_never_ping_anyone() {
+        let mock =
+            MockDiscord::start(200, &json!({ "id": "1180000000000000800" }).to_string()).await;
+        let api = mock.api();
+        let document = Document {
+            markdown: "@everyone @here <@&1180000000000000900> <@1180000000000000030>".to_owned(),
+            ..document()
+        };
+        api.post_message(&channel(), &document, Some("1180000000000000001"))
+            .await
+            .expect("post");
+        api.edit_message(&channel(), "1180000000000000800", &document)
+            .await
+            .expect("edit");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            let body: Value = serde_json::from_slice(&request.body).expect("json body");
+            assert_eq!(
+                body["allowed_mentions"],
+                json!({ "parse": [], "replied_user": false }),
+                "{} must restrict mentions",
+                request.method
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn delete_and_typing_use_the_channel_routes() {
         let mock = MockDiscord::start(204, "").await;
         let api = mock.api();
@@ -732,6 +923,49 @@ mod tests {
         );
         let body: Value = serde_json::from_slice(&request.body).expect("json body");
         assert_eq!(body["type"], 6);
+    }
+
+    #[tokio::test]
+    async fn transport_failures_never_reveal_the_interaction_token() {
+        let api = DiscordApi::from_client(
+            reqwest::Client::new(),
+            &closed_port_base().await,
+            "bot-token",
+        );
+        let error = api
+            .defer_interaction("1180000000000000600", "secret-interaction-token")
+            .await
+            .expect_err("nothing listens on the port");
+        assert_eq!(error.code, error_code::TRANSIENT);
+        assert!(!error.permanent, "a refused connection is safe to retry");
+        assert!(
+            !error.message.contains("secret-interaction-token"),
+            "the token leaked: {}",
+            error.message
+        );
+        assert!(!error.message.contains("bot-token"));
+        assert!(!error.message.contains("/interactions/"));
+    }
+
+    #[tokio::test]
+    async fn a_post_with_an_unknown_outcome_is_not_retried() {
+        let base = silent_server_base().await;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .expect("client");
+        let api = DiscordApi::from_client(http, &base, "bot-token");
+        let post = api
+            .post_message(&channel(), &document(), None)
+            .await
+            .expect_err("the server never answers");
+        assert_eq!(post.code, error_code::TRANSIENT);
+        assert!(post.permanent, "a repeated post could duplicate the text");
+        let edit = api
+            .edit_message(&channel(), "1180000000000000800", &document())
+            .await
+            .expect_err("the server never answers");
+        assert!(!edit.permanent, "edits are idempotent and may be retried");
     }
 
     #[tokio::test]
@@ -785,7 +1019,7 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_posts_include_attachment_metadata() {
-        let path = std::env::temp_dir().join(format!("vanora-discord-{}.png", std::process::id()));
+        let path = unique_temp_path("chart.png");
         std::fs::write(&path, b"\x89PNG fake").expect("write the fixture image");
         let mock =
             MockDiscord::start(200, &json!({ "id": "1180000000000000900" }).to_string()).await;
@@ -829,9 +1063,43 @@ mod tests {
             serde_json::from_str(&body[json_start..json_end]).expect("payload_json JSON");
         assert_eq!(payload["attachments"][0]["filename"], "chart.png");
         assert_eq!(payload["attachments"][0]["id"], "0");
+        assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
         assert!(body.contains("name=\"files[0]\"; filename=\"chart.png\""));
         assert!(body.ends_with(&format!("--{boundary}--\r\n")));
         std::fs::remove_file(&path).expect("remove the fixture image");
+    }
+
+    /// Serve `chunks` of 1 KiB as a chunked body without a `Content-Length`.
+    async fn chunked_download_base(chunks: usize) -> String {
+        let app = Router::new().fallback(move || async move {
+            let parts = (0..chunks).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![7u8; 1024])));
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from_stream(futures_util::stream::iter(parts)))
+                .expect("chunked response")
+        });
+        serve(app).await
+    }
+
+    #[tokio::test]
+    async fn downloads_without_a_length_stop_at_the_size_limit() {
+        let base = chunked_download_base(8).await;
+        let api = DiscordApi::from_client(reqwest::Client::new(), &base, "bot-token");
+        let path = unique_temp_path("too-big.bin");
+        let error = api
+            .download_attachment(&format!("{base}/too-big.bin"), &path, 4 * 1024)
+            .await
+            .expect_err("8 KiB exceeds a 4 KiB limit");
+        assert!(format!("{error:#}").contains("limit"), "{error:#}");
+        assert!(!path.exists(), "an oversized download must not be spooled");
+
+        let size = api
+            .download_attachment(&format!("{base}/fits.bin"), &path, 8 * 1024)
+            .await
+            .expect("8 KiB fits an 8 KiB limit");
+        assert_eq!(size, 8 * 1024);
+        assert_eq!(std::fs::read(&path).expect("spooled file").len(), 8 * 1024);
+        std::fs::remove_file(&path).expect("remove the spooled file");
     }
 
     #[test]

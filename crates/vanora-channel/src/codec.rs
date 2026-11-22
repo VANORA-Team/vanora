@@ -7,58 +7,123 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// Largest accepted size of one JSON line.
 pub const MAX_RECORD_BYTES: usize = 24 * 1024 * 1024;
 
+/// Reads newline-delimited records and keeps a partly read record between
+/// calls.
+///
+/// [`RecordReader::next_record`] is cancel safe: when its future is dropped,
+/// for example because another `tokio::select!` branch won, the bytes it
+/// already consumed stay in the reader and the next call continues the same
+/// record. Use this type whenever a read can race other work.
+#[derive(Debug)]
+pub struct RecordReader<R> {
+    reader: R,
+    partial: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl<R> RecordReader<R>
+where
+    R: AsyncBufRead + Unpin,
+{
+    /// Wrap a buffered reader. Records longer than `max_bytes` are rejected.
+    pub fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            reader,
+            partial: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    /// Read one newline-delimited record.
+    ///
+    /// The returned bytes exclude the trailing LF and a preceding CR.
+    /// `Ok(None)` means the stream ended before any byte of the next record. A
+    /// partial record at EOF is returned so a closing peer can still flush its
+    /// last line.
+    pub async fn next_record(&mut self) -> Result<Option<Vec<u8>>> {
+        let max_bytes = self.max_bytes;
+        loop {
+            // `fill_buf` is the only await point. Every consumed byte is moved
+            // into `partial` before the next one, so cancellation loses nothing.
+            let available = self
+                .reader
+                .fill_buf()
+                .await
+                .context("read channel record")?;
+            if available.is_empty() {
+                return if self.partial.is_empty() {
+                    Ok(None)
+                } else {
+                    let mut record = std::mem::take(&mut self.partial);
+                    trim_trailing_carriage_return(&mut record);
+                    Ok(Some(record))
+                };
+            }
+            if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
+                let length = self.partial.len() + newline;
+                if length > max_bytes {
+                    self.partial = Vec::new();
+                    bail!(
+                        "channel record exceeds the {max_bytes}-byte limit (read at least {length} bytes)"
+                    );
+                }
+                self.partial.extend_from_slice(&available[..newline]);
+                self.reader.consume(newline + 1);
+                let mut record = std::mem::take(&mut self.partial);
+                trim_trailing_carriage_return(&mut record);
+                return Ok(Some(record));
+            }
+            let len = available.len();
+            if self.partial.len() + len > max_bytes {
+                self.partial = Vec::new();
+                bail!("channel record exceeds the {max_bytes}-byte limit");
+            }
+            self.partial.extend_from_slice(available);
+            self.reader.consume(len);
+        }
+    }
+
+    /// Read and decode one record. Cancel safe like [`Self::next_record`].
+    pub async fn next_json<T>(&mut self) -> Result<Option<T>>
+    where
+        T: DeserializeOwned,
+    {
+        let Some(record) = self.next_record().await? else {
+            return Ok(None);
+        };
+        let value = serde_json::from_slice(&record).context("decode channel record")?;
+        Ok(Some(value))
+    }
+
+    /// The wrapped reader.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.reader
+    }
+}
+
 /// Read one newline-delimited record.
 ///
 /// The returned bytes exclude the trailing LF and a preceding CR. `Ok(None)`
 /// means the stream ended before any byte of the next record. A partial record
 /// at EOF is returned so a closing adapter can still flush its last line.
+///
+/// This function is **not** cancel safe: bytes of a partly read record are
+/// lost when the future is dropped. Use [`RecordReader`] inside
+/// `tokio::select!`.
 pub async fn read_record<R>(reader: &mut R, max_bytes: usize) -> Result<Option<Vec<u8>>>
 where
     R: AsyncBufRead + Unpin,
 {
-    let mut record = Vec::new();
-    loop {
-        let available = reader.fill_buf().await.context("read channel record")?;
-        if available.is_empty() {
-            return if record.is_empty() {
-                Ok(None)
-            } else {
-                trim_trailing_carriage_return(&mut record);
-                Ok(Some(record))
-            };
-        }
-        if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
-            if record.len() + newline > max_bytes {
-                bail!(
-                    "channel record exceeds the {max_bytes}-byte limit (read at least {} bytes)",
-                    record.len() + newline
-                );
-            }
-            record.extend_from_slice(&available[..newline]);
-            reader.consume(newline + 1);
-            trim_trailing_carriage_return(&mut record);
-            return Ok(Some(record));
-        }
-        let len = available.len();
-        if record.len() + len > max_bytes {
-            bail!("channel record exceeds the {max_bytes}-byte limit");
-        }
-        record.extend_from_slice(available);
-        reader.consume(len);
-    }
+    RecordReader::new(reader, max_bytes).next_record().await
 }
 
-/// Read and decode one record.
+/// Read and decode one record. Not cancel safe; see [`read_record`].
 pub async fn read_json<R, T>(reader: &mut R, max_bytes: usize) -> Result<Option<T>>
 where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
-    let Some(record) = read_record(reader, max_bytes).await? else {
-        return Ok(None);
-    };
-    let value = serde_json::from_slice(&record).context("decode channel record")?;
-    Ok(Some(value))
+    RecordReader::new(reader, max_bytes).next_json().await
 }
 
 /// Write one record followed by LF and flush it.
@@ -156,5 +221,29 @@ mod tests {
             .await
             .expect_err("decode must fail");
         assert!(error.to_string().contains("decode channel record"));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_read_keeps_the_partial_record() {
+        let (mut client, server) = duplex(64 * 1024);
+        let mut reader =
+            RecordReader::new(BufReader::with_capacity(8 * 1024, server), MAX_RECORD_BYTES);
+        let message = "x".repeat(20_000);
+        let mut line =
+            serde_json::to_vec(&serde_json::json!({"message": message})).expect("encode");
+        line.push(b'\n');
+        let (first, second) = line.split_at(10_000);
+        client.write_all(first).await.expect("first half");
+        // Another select! branch wins while the record is half read.
+        let pending =
+            tokio::time::timeout(std::time::Duration::from_millis(50), reader.next_record()).await;
+        assert!(pending.is_err(), "the read should still be waiting");
+        client.write_all(second).await.expect("second half");
+        let record: serde_json::Value = reader
+            .next_json()
+            .await
+            .expect("read after cancellation")
+            .expect("record");
+        assert_eq!(record["message"], message.as_str());
     }
 }

@@ -8,13 +8,13 @@ use anyhow::{Result, bail};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use crate::{
-    codec::{read_record, write_record},
+    codec::{RecordReader, write_record},
     protocol::{AdapterRecord, BridgeRecord, Hello, HelloOk, PROTOCOL_VERSION},
 };
 
 /// An adapter's side of one bridge connection.
 pub struct AdapterSession<R, W> {
-    reader: R,
+    reader: RecordReader<R>,
     writer: W,
     hello_ok: HelloOk,
 }
@@ -25,10 +25,12 @@ where
     W: AsyncWrite + Unpin,
 {
     /// Write `hello` and wait for the bridge handshake.
-    pub async fn start(mut reader: R, mut writer: W, hello: Hello) -> Result<Self> {
+    pub async fn start(reader: R, mut writer: W, hello: Hello) -> Result<Self> {
         crate::protocol::validate_hello(&hello)?;
+        let mut reader = RecordReader::new(reader, crate::MAX_RECORD_BYTES);
         write_record(&mut writer, &AdapterRecord::Hello(hello)).await?;
-        let line = read_record(&mut reader, crate::MAX_RECORD_BYTES)
+        let line = reader
+            .next_record()
             .await?
             .ok_or_else(|| anyhow::anyhow!("bridge closed the channel before the handshake"))?;
         let record: BridgeRecord = serde_json::from_slice(&line)
@@ -56,8 +58,10 @@ where
 
     /// Read the next action from the bridge. `Ok(None)` means the bridge
     /// closed the channel.
+    ///
+    /// Cancel safe: it may race other work in `tokio::select!`.
     pub async fn next_action(&mut self) -> Result<Option<BridgeRecord>> {
-        let Some(line) = read_record(&mut self.reader, crate::MAX_RECORD_BYTES).await? else {
+        let Some(line) = self.reader.next_record().await? else {
             return Ok(None);
         };
         let record: BridgeRecord = serde_json::from_slice(&line)
@@ -84,7 +88,10 @@ mod tests {
     use tokio::io::{BufReader, duplex};
 
     use super::*;
-    use crate::protocol::{Capabilities, ChatKind, ChatRef, Document, Hello, PostAction};
+    use crate::{
+        codec::read_record,
+        protocol::{Capabilities, ChatKind, ChatRef, Document, Hello, PostAction},
+    };
 
     fn hello() -> Hello {
         Hello {

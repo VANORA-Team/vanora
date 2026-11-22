@@ -13,14 +13,15 @@ pub mod codec;
 pub mod protocol;
 pub mod sdk;
 
-pub use codec::{MAX_RECORD_BYTES, read_record, write_record};
+pub use codec::{MAX_RECORD_BYTES, RecordReader, read_record, write_record};
 pub use protocol::{
-    ActionError, ActionEvent, ActionOptions, ActionReply, AdapterNotice, AdapterRecord, Attachment,
-    AttachmentCapability, AttachmentKind, BridgeRecord, Button, ButtonStyle, ButtonsCapability,
-    Capabilities, ChatKind, ChatRef, DeleteAction, DeleteCapability, DeliveryMode, Document,
-    EditAction, EditCapability, Hello, HelloOk, InboundCapability, LengthUnit, Limits,
-    MessageEvent, NoticeLevel, OutboundAttachment, OutboundCapability, PROTOCOL_VERSION,
-    PostAction, Sender, StreamingCapability, TextCapability, ThreadKind, ThreadsCapability,
-    TypingAction, error_code, measure_text, validate_hello, validate_record,
+    ActionError, ActionEvent, ActionOptions, ActionReply, AdapterNotice, AdapterRecord,
+    AddressingCapability, AnswerAction, Attachment, AttachmentCapability, AttachmentKind,
+    BridgeRecord, Button, ButtonStyle, ButtonsCapability, Capabilities, ChatKind, ChatRef,
+    DeleteAction, DeleteCapability, DeliveryMode, Document, EditAction, EditCapability, Hello,
+    HelloOk, InboundCapability, LengthUnit, Limits, MessageEvent, NoticeLevel, OutboundAttachment,
+    OutboundCapability, PROTOCOL_VERSION, PostAction, Sender, StreamingCapability, TextCapability,
+    ThreadKind, ThreadsCapability, TypingAction, error_code, measure_text, validate_hello,
+    validate_record,
 };
 pub use sdk::AdapterSession;

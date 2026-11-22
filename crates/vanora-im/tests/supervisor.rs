@@ -21,6 +21,7 @@ fn config(program: &str) -> ImConfig {
         owners: vec!["echo:owner".into()],
         state: "~/.vanora/im/state.sqlite".into(),
         locale: "en".into(),
+        spool_retention_days: 7,
         channels: vec![ChannelConfig {
             name: "echo".into(),
             command: vec![program.into()],

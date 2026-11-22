@@ -139,6 +139,14 @@ async fn a_permission_interaction_becomes_buttons_and_writes_the_file() {
         .with_state(requests.clone());
     let mut harness = Harness::start(routes, PermissionMode::Ask).await;
     let file = harness.directory.clone().join(FILE_NAME);
+    // Ask-for-approval allows writes inside the workspace; a project ask rule
+    // makes this write prompt.
+    std::fs::create_dir_all(harness.directory.join(".vanora")).expect("rules directory");
+    std::fs::write(
+        harness.directory.join(".vanora").join("permissions.json"),
+        format!(r#"{{"ask": ["Write({FILE_NAME})"]}}"#),
+    )
+    .expect("write the ask rule");
 
     harness.ingest("p1", "Write the answer to the file.").await;
     harness

@@ -1,14 +1,24 @@
 //! Feishu message payloads built from protocol documents.
+//!
+//! Every bridge document becomes an interactive card with `update_multi`
+//! enabled, because Feishu only lets a bot replace the content of a card
+//! (`PATCH /open-apis/im/v1/messages/{message_id}`); text messages cannot be
+//! updated that way, and the bridge streams answers by editing them.
+
+use std::{borrow::Cow, fmt};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use vanora_channel::{ButtonStyle, ChatRef, Document};
 
-/// Message type Feishu uses for plain text.
-pub const TEXT_MESSAGE: &str = "text";
 /// Message type Feishu uses for interactive cards.
 pub const CARD_MESSAGE: &str = "interactive";
 /// Message type Feishu uses for a single image.
 pub const IMAGE_MESSAGE: &str = "image";
+/// Largest serialized card Feishu accepts, for a new message and an update.
+pub const CARD_MAX_BYTES: usize = 30 * 1024;
+/// Length of the deduplication key sent as `uuid`; Feishu accepts up to 50.
+const DEDUP_KEY_LEN: usize = 40;
 
 /// One outbound message, before the adapter talks to Feishu.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +30,9 @@ pub struct SendRequest {
     pub msg_type: &'static str,
     /// The JSON document Feishu expects in the `content` field.
     pub content: String,
+    /// Feishu sends at most one message per `uuid` within an hour, so a
+    /// retried action cannot publish the same part twice.
+    pub uuid: Option<String>,
 }
 
 impl SendRequest {
@@ -27,27 +40,52 @@ impl SendRequest {
     pub fn is_card(&self) -> bool {
         self.msg_type == CARD_MESSAGE
     }
+
+    /// Attach a deduplication key.
+    pub fn with_uuid(mut self, uuid: String) -> Self {
+        self.uuid = Some(uuid);
+        self
+    }
 }
 
-/// The `content` field of a plain text message.
-pub fn text_content(text: &str) -> String {
-    json!({ "text": text }).to_string()
+/// A card whose serialized form exceeds what Feishu accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CardTooLarge {
+    pub bytes: usize,
 }
 
-/// Build the message for a document: a card when it has buttons, text
-/// otherwise.
-pub fn send_request(chat: &ChatRef, document: &Document) -> SendRequest {
-    let (msg_type, content) = if document.buttons.is_empty() {
-        (TEXT_MESSAGE, text_content(&document.markdown))
-    } else {
-        (CARD_MESSAGE, card(document).to_string())
-    };
+impl fmt::Display for CardTooLarge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the Feishu card is {} bytes once serialized; Feishu accepts at most {CARD_MAX_BYTES}",
+            self.bytes
+        )
+    }
+}
+
+impl std::error::Error for CardTooLarge {}
+
+/// Serialize a card for the `content` field, checking Feishu's size limit.
+pub fn encode(card: &Value) -> Result<String, CardTooLarge> {
+    let content = card.to_string();
+    if content.len() > CARD_MAX_BYTES {
+        return Err(CardTooLarge {
+            bytes: content.len(),
+        });
+    }
+    Ok(content)
+}
+
+/// Build the message that publishes an encoded card.
+pub fn send_request(chat: &ChatRef, content: String) -> SendRequest {
     SendRequest {
         receive_id_type: "chat_id",
         receive_id: chat.id.clone(),
         reply_to_message_id: chat.thread_id.clone(),
-        msg_type,
+        msg_type: CARD_MESSAGE,
         content,
+        uuid: None,
     }
 }
 
@@ -59,7 +97,19 @@ pub fn image_request(chat: &ChatRef, image_key: &str) -> SendRequest {
         reply_to_message_id: chat.thread_id.clone(),
         msg_type: IMAGE_MESSAGE,
         content: json!({ "image_key": image_key }).to_string(),
+        uuid: None,
     }
+}
+
+/// A stable Feishu `uuid` for one part of one bridge action.
+pub fn dedup_key(action_id: &str, part: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(action_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(part.as_bytes());
+    let mut key = crate::crypto::to_hex(&hasher.finalize());
+    key.truncate(DEDUP_KEY_LEN);
+    key
 }
 
 /// Build the interactive card for a document.
@@ -69,7 +119,10 @@ pub fn image_request(chat: &ChatRef, image_key: &str) -> SendRequest {
 pub fn card(document: &Document) -> Value {
     let mut elements = Vec::new();
     if !document.markdown.trim().is_empty() {
-        elements.push(json!({ "tag": "markdown", "content": document.markdown }));
+        elements.push(json!({
+            "tag": "markdown",
+            "content": neutralize_mentions(&document.markdown),
+        }));
     }
     for row in &document.buttons {
         let actions = row
@@ -91,6 +144,38 @@ pub fn card(document: &Document) -> Value {
     })
 }
 
+/// Escape every `<at …>` tag so bridge text cannot mention people.
+///
+/// Card markdown turns `<at id=all></at>`, `<at ids=…>`, `<at email=…>` and
+/// similar tags into real mentions, including @all. The `<` of such a tag is
+/// replaced with the `&#60;` entity Feishu documents for a literal `<`.
+pub fn neutralize_mentions(markdown: &str) -> Cow<'_, str> {
+    let bytes = markdown.as_bytes();
+    let is_tag = |index: usize| {
+        bytes[index] == b'<'
+            && bytes
+                .get(index + 1..index + 3)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"at"))
+            && bytes.get(index + 3).is_none_or(|next| {
+                !(next.is_ascii_alphanumeric() || *next == b'_' || *next == b'-')
+            })
+    };
+    if !(0..bytes.len()).any(is_tag) {
+        return Cow::Borrowed(markdown);
+    }
+    let mut escaped = String::with_capacity(markdown.len() + 16);
+    let mut start = 0;
+    for index in 0..bytes.len() {
+        if is_tag(index) {
+            escaped.push_str(&markdown[start..index]);
+            escaped.push_str("&#60;");
+            start = index + 1;
+        }
+    }
+    escaped.push_str(&markdown[start..]);
+    Cow::Owned(escaped)
+}
+
 /// Append an answer note to a card so a button press can update it in place.
 pub fn card_with_note(card: &Value, note: &str) -> Value {
     let mut updated = card.clone();
@@ -106,9 +191,10 @@ pub fn card_with_note(card: &Value, note: &str) -> Value {
     updated
 }
 
-/// Build the body of `PATCH /open-apis/im/v1/messages/{message_id}`.
-pub fn patch_body(card: &Value) -> Value {
-    json!({ "content": card.to_string() })
+/// Build the body of `PATCH /open-apis/im/v1/messages/{message_id}` from an
+/// encoded card.
+pub fn patch_body(content: &str) -> Value {
+    json!({ "content": content })
 }
 
 fn button_type(style: ButtonStyle) -> &'static str {
@@ -160,26 +246,32 @@ mod tests {
     }
 
     #[test]
-    fn text_documents_become_plain_text_messages() {
+    fn text_documents_become_editable_cards() {
         let document = Document {
             markdown: "hello".into(),
             buttons: Vec::new(),
             attachments: Vec::new(),
         };
-        let request = send_request(&chat(), &document);
-        assert_eq!(request.msg_type, TEXT_MESSAGE);
-        assert!(!request.is_card());
+        let content = encode(&card(&document)).expect("size");
+        let request = send_request(&chat(), content);
+        assert_eq!(request.msg_type, CARD_MESSAGE);
+        assert!(request.is_card());
         assert_eq!(request.receive_id, "oc_chat");
         assert_eq!(request.receive_id_type, "chat_id");
         assert_eq!(request.reply_to_message_id, None);
-        assert_eq!(request.content, r#"{"text":"hello"}"#);
+        assert_eq!(request.uuid, None);
+        let parsed: Value = serde_json::from_str(&request.content).expect("content JSON");
+        assert_eq!(parsed["config"]["update_multi"], json!(true));
+        assert_eq!(
+            parsed["elements"],
+            json!([{ "tag": "markdown", "content": "hello" }])
+        );
     }
 
     #[test]
     fn documents_with_buttons_become_cards() {
-        let request = send_request(&chat(), &document());
+        let request = send_request(&chat(), encode(&card(&document())).expect("size"));
         assert_eq!(request.msg_type, CARD_MESSAGE);
-        assert!(request.is_card());
         let content: Value = serde_json::from_str(&request.content).expect("content JSON");
         assert_eq!(content["config"]["update_multi"], json!(true));
         assert_eq!(
@@ -216,7 +308,7 @@ mod tests {
     fn threads_reply_to_their_root_message() {
         let mut chat = chat();
         chat.thread_id = Some("om_root".into());
-        let request = send_request(&chat, &document());
+        let request = send_request(&chat, encode(&card(&document())).expect("size"));
         assert_eq!(request.reply_to_message_id.as_deref(), Some("om_root"));
         assert_eq!(request.receive_id_type, "chat_id");
     }
@@ -249,7 +341,7 @@ mod tests {
     #[test]
     fn patch_bodies_carry_serialized_card_content() {
         let card = card(&document());
-        let body = patch_body(&card);
+        let body = patch_body(&encode(&card).expect("size"));
         let content = body["content"].as_str().expect("content string");
         let parsed: Value = serde_json::from_str(content).expect("content JSON");
         assert_eq!(parsed, card);
@@ -271,5 +363,58 @@ mod tests {
             }))
         );
         assert_eq!(updated["config"], card["config"]);
+    }
+
+    #[test]
+    fn mention_tags_are_escaped() {
+        assert_eq!(
+            neutralize_mentions("ping <at id=all></at> and <AT user_id=\"all\">x</at>"),
+            "ping &#60;at id=all></at> and &#60;AT user_id=\"all\">x</at>"
+        );
+        assert_eq!(neutralize_mentions("<at>"), "&#60;at>");
+        assert_eq!(neutralize_mentions("<at\nids=a,b>"), "&#60;at\nids=a,b>");
+        assert_eq!(neutralize_mentions("tail <at"), "tail &#60;at");
+        assert!(matches!(
+            neutralize_mentions("<atom> <attr> a < b, 1 <a href>"),
+            Cow::Borrowed(_)
+        ));
+        let card = card(&Document {
+            markdown: "hi <at email=boss@example.com></at>".into(),
+            buttons: Vec::new(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(
+            card["elements"][0]["content"],
+            json!("hi &#60;at email=boss@example.com></at>")
+        );
+    }
+
+    #[test]
+    fn oversized_cards_are_rejected_after_serialization() {
+        // Quotes double in size once escaped, so the markdown alone looks small
+        // enough while the serialized card is not.
+        let markdown = "\"".repeat(CARD_MAX_BYTES / 2 + 10);
+        assert!(markdown.len() < CARD_MAX_BYTES);
+        let card = card(&Document {
+            markdown,
+            buttons: Vec::new(),
+            attachments: Vec::new(),
+        });
+        let error = encode(&card).expect_err("too large");
+        assert!(error.bytes > CARD_MAX_BYTES);
+        assert!(error.to_string().contains("30720"));
+
+        let noted = card_with_note(&card, "x");
+        assert!(encode(&noted).is_err());
+    }
+
+    #[test]
+    fn dedup_keys_are_stable_short_and_distinct() {
+        let key = dedup_key("im-1", "card");
+        assert_eq!(key, dedup_key("im-1", "card"));
+        assert_eq!(key.len(), 40);
+        assert!(key.len() <= 50);
+        assert_ne!(key, dedup_key("im-1", "image-0"));
+        assert_ne!(key, dedup_key("im-2", "card"));
     }
 }

@@ -28,7 +28,7 @@ struct BridgeInner {
     state: Arc<State>,
     owners: Arc<Vec<String>>,
     channels: HashMap<String, Arc<Channel>>,
-    actors: Mutex<HashMap<BindingKey, mpsc::Sender<ActorMessage>>>,
+    actors: Mutex<HashMap<BindingKey, mpsc::UnboundedSender<ActorMessage>>>,
 }
 
 impl Bridge {
@@ -58,27 +58,56 @@ impl Bridge {
     }
 
     /// Deliver one adapter record to the actor of its chat.
+    ///
+    /// Routing never waits on a chat: actor mailboxes are unbounded, so one
+    /// busy chat cannot hold up the records of other chats or channels.
     pub async fn ingest(&self, record: InboundRecord) -> Result<()> {
         let Some(channel) = self.inner.channels.get(&record.channel).cloned() else {
             bail!("inbound record for unknown channel {:?}", record.channel);
         };
+        if let AdapterRecord::Notice(notice) = &record.record
+            && notice.chat.is_none()
+        {
+            eprintln!(
+                "vanora im: [{}] adapter {:?}: {}",
+                record.channel, notice.level, notice.message
+            );
+            return Ok(());
+        }
+        // Drop records from bots and non-owners before they reach an actor, so
+        // strangers cannot create actors or queue work.
+        if let Some(sender) = record_sender(&record.record)
+            && (sender.is_bot || !self.is_owner(&channel.instance, &sender.id))
+        {
+            if !sender.is_bot && matches!(record.record, AdapterRecord::Message(_)) {
+                eprintln!(
+                    "vanora im: ignoring message from {} on {}: not an owner",
+                    sender.id, channel.instance
+                );
+            }
+            return Ok(());
+        }
         let Some(chat) = record_chat(&record.record) else {
             return Ok(());
         };
         let key = BindingKey::new(&channel.instance, chat);
-        let actor = self.actor(key.clone(), channel);
-        if actor
-            .send(ActorMessage::Inbound(Box::new(record)))
-            .await
-            .is_err()
-        {
-            bail!(
-                "the binding actor for {}:{} stopped",
-                key.instance,
-                key.chat_id
-            );
+        let mut message = ActorMessage::Inbound(Box::new(record));
+        // A stopped actor (for example after a panic) is replaced once.
+        for _ in 0..2 {
+            let actor = self.actor(key.clone(), channel.clone());
+            match actor.send(message) {
+                Ok(()) => return Ok(()),
+                Err(returned) => {
+                    message = returned.0;
+                    self.remove_actor(&key);
+                }
+            }
         }
-        Ok(())
+        bail!(
+            "the binding actor for {}:{} stopped",
+            key.instance,
+            key.chat_id
+        )
     }
 
     /// The channels this bridge drives.
@@ -86,13 +115,29 @@ impl Bridge {
         self.inner.channels.values().cloned().collect()
     }
 
-    fn actor(&self, key: BindingKey, channel: Arc<Channel>) -> mpsc::Sender<ActorMessage> {
+    fn is_owner(&self, instance: &str, sender_id: &str) -> bool {
+        let owner = format!("{instance}:{sender_id}");
+        self.inner
+            .owners
+            .iter()
+            .any(|candidate| candidate == &owner)
+    }
+
+    fn remove_actor(&self, key: &BindingKey) {
+        self.inner
+            .actors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
+
+    fn actor(&self, key: BindingKey, channel: Arc<Channel>) -> mpsc::UnboundedSender<ActorMessage> {
         let mut actors = self
             .inner
             .actors
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(sender) = actors.get(&key) {
+        if let Some(sender) = actors.get(&key).filter(|sender| !sender.is_closed()) {
             return sender.clone();
         }
         let sender = binding::spawn(ActorContext {
@@ -104,6 +149,14 @@ impl Bridge {
         });
         actors.insert(key, sender.clone());
         sender
+    }
+}
+
+fn record_sender(record: &AdapterRecord) -> Option<&vanora_channel::Sender> {
+    match record {
+        AdapterRecord::Message(message) => Some(&message.sender),
+        AdapterRecord::Action(action) => Some(&action.sender),
+        AdapterRecord::Notice(_) | AdapterRecord::Hello(_) | AdapterRecord::Reply(_) => None,
     }
 }
 

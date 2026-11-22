@@ -1,22 +1,44 @@
 //! Discord gateway session handling.
+//!
+//! One task owns the websocket. It answers heartbeats, keeps the session for
+//! resuming, and does only cheap, synchronous work per frame. Attachment
+//! downloads, interaction acknowledgements, and writes to the bridge run in
+//! other tasks, so slow work never delays a heartbeat.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::hash_map::RandomState,
+    hash::BuildHasher,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, anyhow};
-use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use futures_util::{SinkExt, StreamExt, future::join_all, stream::SplitSink};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
-    sync::mpsc,
-    time::{Instant, sleep, sleep_until},
+    net::TcpStream,
+    sync::{Semaphore, mpsc},
+    task::JoinHandle,
+    time::{Instant, sleep, sleep_until, timeout},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{
+        Message,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    },
+};
 use vanora_channel::{AdapterNotice, AdapterRecord, Attachment, NoticeLevel};
 
 use crate::{
-    api::DiscordApi,
+    api::{DiscordApi, gateway_connect_url, is_loopback_host},
     capabilities::ATTACHMENT_MAX_BYTES,
-    normalize::{NormalizedMessage, Normalizer, PendingAttachment, RawInteraction, RawMessage},
+    normalize::{
+        NormalizedAction, NormalizedMessage, Normalizer, PendingAttachment, RawChannel, RawGuild,
+        RawInteraction, RawMessage, RawRole,
+    },
 };
 
 /// Discord intent for guild lifecycle events.
@@ -31,18 +53,56 @@ pub const INTENT_MESSAGE_CONTENT: u64 = 1 << 15;
 pub const INTENTS: u64 =
     INTENT_GUILDS | INTENT_GUILD_MESSAGES | INTENT_DIRECT_MESSAGES | INTENT_MESSAGE_CONTENT;
 
-const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// Used while no heartbeat interval is known yet, so the timer never fires.
-const NO_HEARTBEAT_YET: Duration = Duration::from_secs(3600);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounds one frame write, so a wedged socket cannot stall the session.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Discord fails a button press unless the callback arrives within 3 s.
 const INTERACTION_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Attachment downloads that may run at the same time.
+const DOWNLOAD_CONCURRENCY: usize = 4;
+/// The close code the adapter sends when it drops a connection it wants to
+/// resume. Discord ends the session on 1000 and 1001.
+const RESUMABLE_CLOSE: u16 = 4000;
+/// Failed connections to the resume URL before the adapter identifies again.
+const RESUME_CONNECT_ATTEMPTS: u32 = 3;
 
 /// Where the adapter connects and where it spools downloaded attachments.
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
-    pub url: String,
+    /// Fixed gateway URL; when absent the adapter asks `/gateway/bot`.
+    pub url: Option<String>,
     pub token: String,
     pub spool_dir: PathBuf,
+}
+
+/// Reconnect pacing.
+#[derive(Clone, Copy, Debug)]
+pub struct GatewayTiming {
+    /// First reconnect delay; it doubles after every short-lived session.
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    /// A session that stayed established this long resets the backoff.
+    pub stable_session: Duration,
+    /// How long to wait for `HELLO` after connecting.
+    pub hello_timeout: Duration,
+    /// Bounds of the random wait before identifying again after a
+    /// non-resumable `INVALID_SESSION`.
+    pub reidentify_delay: (Duration, Duration),
+}
+
+impl Default for GatewayTiming {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_secs(1),
+            // A session that keeps failing may cost an identify each time;
+            // 120 s keeps that below Discord's 1000 identifies per day.
+            max_backoff: Duration::from_secs(120),
+            stable_session: Duration::from_secs(60),
+            hello_timeout: Duration::from_secs(20),
+            reidentify_delay: (Duration::from_secs(1), Duration::from_secs(5)),
+        }
+    }
 }
 
 /// One decoded gateway frame.
@@ -60,14 +120,15 @@ pub struct GatewayPayload {
 /// What the adapter has to do for one gateway frame.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GatewayCommand {
-    /// The session started; `heartbeat_interval_ms` bounds the heartbeat.
+    /// The connection is open; `heartbeat_interval_ms` paces the heartbeat.
     Hello { heartbeat_interval_ms: u64 },
     /// A dispatched event such as `MESSAGE_CREATE`.
     Dispatch { event: String, data: Value },
-    /// Discord asks for a fresh connection.
+    /// Discord asks the adapter to reconnect and resume.
     Reconnect,
-    /// Discord invalidated the session; only a new process can recover.
-    InvalidSession,
+    /// Discord invalidated the session; `resumable` says whether a resume
+    /// may still succeed.
+    InvalidSession { resumable: bool },
     /// Discord asks for an immediate heartbeat.
     HeartbeatRequest,
     /// Discord confirmed a heartbeat.
@@ -86,7 +147,9 @@ impl GatewayPayload {
             },
             1 => GatewayCommand::HeartbeatRequest,
             7 => GatewayCommand::Reconnect,
-            9 => GatewayCommand::InvalidSession,
+            9 => GatewayCommand::InvalidSession {
+                resumable: self.d.as_bool().unwrap_or(false),
+            },
             10 => GatewayCommand::Hello {
                 heartbeat_interval_ms: self
                     .d
@@ -101,7 +164,7 @@ impl GatewayPayload {
     }
 }
 
-/// The identify frame this adapter sends after `hello`.
+/// The identify frame that starts a new session.
 pub fn identify_payload(token: &str) -> Value {
     json!({
         "op": 2,
@@ -117,209 +180,606 @@ pub fn identify_payload(token: &str) -> Value {
     })
 }
 
+/// The resume frame that continues `session_id` after `sequence`.
+pub fn resume_payload(token: &str, session_id: &str, sequence: i64) -> Value {
+    json!({
+        "op": 6,
+        "d": {
+            "token": token,
+            "session_id": session_id,
+            "seq": sequence,
+        }
+    })
+}
+
 /// The heartbeat frame; `d` carries the last sequence number when known.
 pub fn heartbeat_payload(sequence: Option<i64>) -> Value {
     json!({ "op": 1, "d": sequence })
 }
 
-/// A gateway failure the adapter has to react to.
-enum SessionFault {
-    /// Retry the connection.
-    Recoverable(anyhow::Error),
-    /// Give up; the supervisor restarts the adapter.
+/// How the adapter reacts to a close code from Discord.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CloseReaction {
+    /// Reconnect and resume the session.
+    Resume,
+    /// Reconnect and identify again; the session cannot continue.
+    Reidentify,
+    /// Stop: no reconnect can succeed until the configuration changes.
+    Fatal(&'static str),
+}
+
+/// Classify a gateway close code.
+pub fn close_reaction(code: u16) -> CloseReaction {
+    match code {
+        4004 => CloseReaction::Fatal("authentication failed; check DISCORD_BOT_TOKEN"),
+        4010 => CloseReaction::Fatal("the gateway rejected the shard"),
+        4011 => CloseReaction::Fatal("the bot is in too many guilds and needs sharding"),
+        4012 => CloseReaction::Fatal("the gateway API version is not supported"),
+        4013 => CloseReaction::Fatal("the gateway rejected the requested intents"),
+        4014 => CloseReaction::Fatal(
+            "the bot is not allowed a privileged intent; enable the Message Content intent in the Discord developer portal",
+        ),
+        // Invalid sequence and session timeout: the session is gone.
+        4007 | 4009 => CloseReaction::Reidentify,
+        _ => CloseReaction::Resume,
+    }
+}
+
+/// The parts of `READY` the adapter keeps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ready {
+    pub bot_id: String,
+    pub session_id: Option<String>,
+    pub resume_url: Option<String>,
+}
+
+/// Read the bot id and the resume details from a `READY` payload.
+pub fn parse_ready(data: &Value) -> Option<Ready> {
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+    Some(Ready {
+        bot_id: text(data.get("user").and_then(|user| user.get("id")))?,
+        session_id: text(data.get("session_id")),
+        resume_url: text(data.get("resume_gateway_url")),
+    })
+}
+
+/// The connect URL for a resume. The bot token travels on this connection,
+/// so only TLS, or plain websocket to loopback, is accepted.
+pub fn resume_connect_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let allowed = match parsed.scheme() {
+        "wss" => true,
+        "ws" => parsed.host_str().is_some_and(is_loopback_host),
+        _ => false,
+    };
+    allowed.then(|| gateway_connect_url(url))
+}
+
+/// Reconnect delays that grow while sessions keep failing.
+#[derive(Debug)]
+struct Backoff {
+    next: Duration,
+    timing: GatewayTiming,
+}
+
+impl Backoff {
+    fn new(timing: GatewayTiming) -> Self {
+        Self {
+            next: timing.initial_backoff,
+            timing,
+        }
+    }
+
+    /// The wait before reconnecting, given how long the last session stayed
+    /// established (`None` when it never was).
+    fn delay(&mut self, lasted: Option<Duration>) -> Duration {
+        if lasted.is_some_and(|lasted| lasted >= self.timing.stable_session) {
+            self.next = self.timing.initial_backoff;
+        }
+        let delay = self.next;
+        self.next = (self.next * 2).min(self.timing.max_backoff);
+        delay
+    }
+}
+
+/// A session Discord can resume.
+#[derive(Clone, Debug, PartialEq)]
+struct ResumableSession {
+    session_id: String,
+    /// Full connect URL, including version and encoding.
+    url: String,
+}
+
+/// Why a websocket session ended and how to continue.
+#[derive(Debug)]
+enum SessionEnd {
+    /// Reconnect, resuming the session when one is known.
+    Reconnect { level: NoticeLevel, reason: String },
+    /// Forget the session and identify again, no sooner than `delay`.
+    Reidentify { reason: String, delay: Duration },
+    /// Stop the adapter.
     Fatal(anyhow::Error),
 }
+
+impl SessionEnd {
+    fn lost(reason: impl Into<String>) -> Self {
+        Self::Reconnect {
+            level: NoticeLevel::Warn,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Heartbeat state of one connection.
+#[derive(Debug)]
+struct Heartbeat {
+    interval: Duration,
+    due: Instant,
+    /// A heartbeat was sent and Discord has not acknowledged it yet.
+    awaiting_ack: bool,
+}
+
+/// A record on its way to the bridge, kept in gateway order.
+enum Outbound {
+    Ready(Box<AdapterRecord>),
+    /// Work that is still running, such as attachment downloads.
+    Pending(JoinHandle<Vec<AdapterRecord>>),
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Sink = SplitSink<Socket, Message>;
 
 /// The gateway side of the adapter.
 pub struct Gateway {
     api: DiscordApi,
     config: GatewayConfig,
-    out: mpsc::Sender<AdapterRecord>,
+    timing: GatewayTiming,
     normalizer: Normalizer,
+    out: mpsc::Sender<AdapterRecord>,
+    /// Never blocks, so the socket loop cannot wait on the bridge.
+    queue: mpsc::UnboundedSender<Outbound>,
+    pending: Option<mpsc::UnboundedReceiver<Outbound>>,
+    downloads: Arc<Semaphore>,
+    session: Option<ResumableSession>,
+    sequence: Option<i64>,
+    /// When the current session was established by `READY` or `RESUMED`.
+    established_at: Option<Instant>,
+    resume_connect_failures: u32,
 }
 
 impl Gateway {
     pub fn new(api: DiscordApi, config: GatewayConfig, out: mpsc::Sender<AdapterRecord>) -> Self {
+        let (queue, pending) = mpsc::unbounded_channel();
         Self {
             api,
             config,
-            out,
+            timing: GatewayTiming::default(),
             normalizer: Normalizer::new(),
+            out,
+            queue,
+            pending: Some(pending),
+            downloads: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
+            session: None,
+            sequence: None,
+            established_at: None,
+            resume_connect_failures: 0,
         }
+    }
+
+    /// Replace the reconnect pacing.
+    #[cfg(test)]
+    pub fn with_timing(mut self, timing: GatewayTiming) -> Self {
+        self.timing = timing;
+        self
     }
 
     /// Stay connected until a fatal gateway error occurs.
     pub async fn run(mut self) -> Result<()> {
-        let mut backoff = INITIAL_BACKOFF;
+        if let Some(pending) = self.pending.take() {
+            tokio::spawn(forward(pending, self.out.clone()));
+        }
+        let identify_url = match self.config.url.clone() {
+            Some(url) => url,
+            None => self
+                .api
+                .gateway_url()
+                .await
+                .context("resolve the discord gateway url")?,
+        };
+        let mut backoff = Backoff::new(self.timing);
         loop {
-            match self.session().await {
-                Ok(()) => {
-                    self.announce(
-                        NoticeLevel::Info,
-                        "discord closed the gateway session; reconnecting".to_owned(),
-                    )
-                    .await;
-                    backoff = INITIAL_BACKOFF;
+            self.established_at = None;
+            let end = self.session(&identify_url).await;
+            let lasted = self.established_at.map(|since| since.elapsed());
+            let delay = match end {
+                SessionEnd::Fatal(error) => return Err(error),
+                SessionEnd::Reconnect { level, reason } => {
+                    let action = if self.session.is_some() {
+                        "resuming"
+                    } else {
+                        "reconnecting"
+                    };
+                    self.announce(level, format!("{reason}; {action}"));
+                    backoff.delay(lasted)
                 }
-                Err(SessionFault::Fatal(error)) => return Err(error),
-                Err(SessionFault::Recoverable(error)) => {
+                SessionEnd::Reidentify { reason, delay } => {
+                    self.session = None;
+                    self.sequence = None;
                     self.announce(
                         NoticeLevel::Warn,
-                        format!("discord gateway connection lost: {error:#}"),
-                    )
-                    .await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                        format!("{reason}; starting a new session"),
+                    );
+                    backoff.delay(lasted).max(delay)
                 }
-            }
-            sleep(backoff).await;
+            };
+            sleep(delay).await;
         }
     }
 
-    /// Run one websocket session. `Ok(())` means Discord asked for a reconnect.
-    async fn session(&mut self) -> std::result::Result<(), SessionFault> {
-        let (socket, _) = connect_async(&self.config.url).await.map_err(|error| {
-            SessionFault::Recoverable(anyhow!("connect the discord gateway: {error}"))
-        })?;
+    /// Run one websocket connection until it ends.
+    async fn session(&mut self, identify_url: &str) -> SessionEnd {
+        let resuming = self.session.is_some();
+        let url = self
+            .session
+            .as_ref()
+            .map_or(identify_url, |session| session.url.as_str())
+            .to_owned();
+        let socket = match timeout(CONNECT_TIMEOUT, connect_async(url.as_str())).await {
+            Ok(Ok((socket, _))) => socket,
+            Ok(Err(error)) => {
+                return self.connect_failed(
+                    resuming,
+                    format!("could not connect to the discord gateway: {error}"),
+                );
+            }
+            Err(_) => {
+                return self.connect_failed(
+                    resuming,
+                    "connecting to the discord gateway timed out".to_owned(),
+                );
+            }
+        };
+        self.resume_connect_failures = 0;
         let (mut sink, mut stream) = socket.split();
-        let mut last_sequence: Option<i64> = None;
-        let mut heartbeat_interval = NO_HEARTBEAT_YET;
-        let mut next_heartbeat: Option<Instant> = None;
+        let hello_deadline = Instant::now() + self.timing.hello_timeout;
+        let mut heartbeat: Option<Heartbeat> = None;
         loop {
-            let deadline = next_heartbeat.unwrap_or_else(|| Instant::now() + NO_HEARTBEAT_YET);
+            let deadline = heartbeat.as_ref().map_or(hello_deadline, |beat| beat.due);
             tokio::select! {
-                _ = sleep_until(deadline) => {
-                    send_json(&mut sink, heartbeat_payload(last_sequence)).await?;
-                    next_heartbeat = Some(Instant::now() + heartbeat_interval);
+                () = sleep_until(deadline) => {
+                    let Some(beat) = heartbeat.as_mut() else {
+                        close_resumable(&mut sink).await;
+                        return SessionEnd::lost("discord sent no hello after connecting");
+                    };
+                    if beat.awaiting_ack {
+                        close_resumable(&mut sink).await;
+                        return SessionEnd::lost(
+                            "discord did not acknowledge the last heartbeat",
+                        );
+                    }
+                    if let Err(end) = send_json(&mut sink, heartbeat_payload(self.sequence)).await {
+                        return end;
+                    }
+                    beat.awaiting_ack = true;
+                    beat.due = Instant::now() + beat.interval;
                 }
-                message = stream.next() => {
-                    let Some(message) = message else {
-                        return Err(SessionFault::Recoverable(anyhow!("the discord gateway closed the socket")));
-                    };
-                    let message = message.map_err(|error| {
-                        SessionFault::Recoverable(anyhow!("read the discord gateway: {error}"))
-                    })?;
-                    let Message::Text(text) = message else {
-                        if matches!(message, Message::Close(_)) {
-                            return Ok(());
+                frame = stream.next() => {
+                    let text = match frame {
+                        None => return SessionEnd::lost("the discord gateway closed the socket"),
+                        Some(Err(error)) => {
+                            return SessionEnd::lost(format!("reading the discord gateway failed: {error}"));
                         }
-                        continue;
+                        Some(Ok(Message::Close(frame))) => return closed_by_discord(frame.as_ref()),
+                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(_)) => continue,
                     };
-                    let payload: GatewayPayload = serde_json::from_str(text.as_str())
-                        .map_err(|error| SessionFault::Recoverable(anyhow!("decode a gateway payload: {error}")))?;
+                    let payload: GatewayPayload = match serde_json::from_str(text.as_str()) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            close_resumable(&mut sink).await;
+                            return SessionEnd::lost(format!("could not decode a gateway frame: {error}"));
+                        }
+                    };
                     if let Some(sequence) = payload.s {
-                        last_sequence = Some(sequence);
+                        self.sequence = Some(sequence);
                     }
                     match payload.command() {
                         GatewayCommand::Hello { heartbeat_interval_ms } => {
-                            heartbeat_interval = Duration::from_millis(heartbeat_interval_ms.max(1));
-                            next_heartbeat = Some(Instant::now() + heartbeat_interval);
-                            send_json(&mut sink, identify_payload(&self.config.token)).await?;
+                            let interval = Duration::from_millis(heartbeat_interval_ms.max(1));
+                            // Discord asks for a random offset before the first beat.
+                            heartbeat = Some(Heartbeat {
+                                interval,
+                                due: Instant::now() + interval.mul_f64(random_fraction()),
+                                awaiting_ack: false,
+                            });
+                            if let Err(end) = send_json(&mut sink, self.login_payload()).await {
+                                return end;
+                            }
                         }
                         GatewayCommand::HeartbeatRequest => {
-                            send_json(&mut sink, heartbeat_payload(last_sequence)).await?;
+                            if let Err(end) = send_json(&mut sink, heartbeat_payload(self.sequence)).await {
+                                return end;
+                            }
                         }
-                        GatewayCommand::HeartbeatAck | GatewayCommand::Ignored => {}
-                        GatewayCommand::Dispatch { event, data } => self.dispatch(&event, data).await,
-                        GatewayCommand::Reconnect => return Ok(()),
-                        GatewayCommand::InvalidSession => {
-                            return Err(SessionFault::Fatal(anyhow!(
-                                "discord invalidated the gateway session (op 9); restart the adapter to identify again"
-                            )));
+                        GatewayCommand::HeartbeatAck => {
+                            if let Some(beat) = heartbeat.as_mut() {
+                                beat.awaiting_ack = false;
+                            }
                         }
+                        GatewayCommand::Dispatch { event, data } => self.dispatch(&event, data),
+                        GatewayCommand::Reconnect => {
+                            close_resumable(&mut sink).await;
+                            return SessionEnd::Reconnect {
+                                level: NoticeLevel::Info,
+                                reason: "discord asked for a reconnect (op 7)".to_owned(),
+                            };
+                        }
+                        GatewayCommand::InvalidSession { resumable: true } => {
+                            close_resumable(&mut sink).await;
+                            return SessionEnd::Reconnect {
+                                level: NoticeLevel::Info,
+                                reason: "discord interrupted the session (op 9)".to_owned(),
+                            };
+                        }
+                        GatewayCommand::InvalidSession { resumable: false } => {
+                            close_resumable(&mut sink).await;
+                            return SessionEnd::Reidentify {
+                                reason: "discord invalidated the gateway session (op 9)".to_owned(),
+                                delay: self.reidentify_delay(),
+                            };
+                        }
+                        GatewayCommand::Ignored => {}
                     }
                 }
             }
         }
     }
 
-    async fn dispatch(&mut self, event: &str, data: Value) {
-        let outcome = match event {
-            "READY" => ready_bot_id(&data)
-                .map(|bot_id| self.normalizer.set_bot_id(bot_id))
-                .ok_or_else(|| anyhow!("the READY payload carries no bot user id")),
-            "MESSAGE_CREATE" => self.ingest_message(&data).await,
-            "INTERACTION_CREATE" => self.ingest_interaction(&data).await,
-            _ => Ok(()),
-        };
-        if let Err(error) = outcome {
-            self.announce(
-                NoticeLevel::Warn,
-                format!("discord {event} handling failed: {error:#}"),
-            )
-            .await;
+    /// Resume the known session, or identify when there is none.
+    fn login_payload(&self) -> Value {
+        match (&self.session, self.sequence) {
+            (Some(session), Some(sequence)) => {
+                resume_payload(&self.config.token, &session.session_id, sequence)
+            }
+            _ => identify_payload(&self.config.token),
         }
     }
 
-    async fn ingest_message(&mut self, data: &Value) -> Result<()> {
-        let raw: RawMessage =
-            serde_json::from_value(data.clone()).context("decode a MESSAGE_CREATE payload")?;
-        let Some(mut message) = self.normalizer.message(&raw) else {
-            return Ok(());
-        };
-        self.download_attachments(&raw.id, &mut message).await;
-        self.out
-            .send(AdapterRecord::Message(Box::new(message.event)))
-            .await
-            .map_err(|_| anyhow!("the bridge record queue is closed"))
-    }
-
-    async fn ingest_interaction(&mut self, data: &Value) -> Result<()> {
-        let raw: RawInteraction =
-            serde_json::from_value(data.clone()).context("decode an INTERACTION_CREATE payload")?;
-        let Some(action) = self.normalizer.interaction(&raw) else {
-            return Ok(());
-        };
-        if let Some(token) = action.token.as_deref() {
-            let acknowledgement = tokio::time::timeout(
-                INTERACTION_ACK_TIMEOUT,
-                self.api.defer_interaction(&action.event.action_id, token),
-            )
-            .await;
-            let failure = match acknowledgement {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(format!("{}: {}", error.code, error.message)),
-                Err(_) => Some("the callback did not answer in time".to_owned()),
-            };
-            if let Some(failure) = failure {
-                self.announce(
-                    NoticeLevel::Warn,
-                    format!("discord interaction acknowledgement failed: {failure}"),
-                )
-                .await;
+    fn connect_failed(&mut self, resuming: bool, reason: String) -> SessionEnd {
+        if resuming {
+            self.resume_connect_failures += 1;
+            if self.resume_connect_failures >= RESUME_CONNECT_ATTEMPTS {
+                self.resume_connect_failures = 0;
+                return SessionEnd::Reidentify {
+                    reason: format!("{reason}; the resume URL keeps failing"),
+                    delay: Duration::ZERO,
+                };
             }
         }
-        self.out
-            .send(AdapterRecord::Action(action.event))
-            .await
-            .map_err(|_| anyhow!("the bridge record queue is closed"))
+        SessionEnd::lost(reason)
     }
 
-    async fn download_attachments(&self, message_id: &str, message: &mut NormalizedMessage) {
-        let mut attachments = Vec::with_capacity(message.pending.len());
-        for pending in &message.pending {
-            match self.download_attachment(message_id, pending).await {
-                Ok(attachment) => attachments.push(attachment),
-                Err(error) => {
-                    self.announce(
-                        NoticeLevel::Warn,
-                        format!(
-                            "discord attachment {} was not downloaded: {error:#}",
-                            pending.attachment.name
-                        ),
-                    )
-                    .await;
+    fn reidentify_delay(&self) -> Duration {
+        let (shortest, longest) = self.timing.reidentify_delay;
+        shortest + longest.saturating_sub(shortest).mul_f64(random_fraction())
+    }
+
+    /// Handle one dispatch without waiting on anything.
+    fn dispatch(&mut self, event: &str, data: Value) {
+        match event {
+            "READY" => self.ready(&data),
+            "RESUMED" => self.established_at = Some(Instant::now()),
+            "GUILD_CREATE" => {
+                if let Some(guild) = self.decode::<RawGuild>(event, data) {
+                    self.normalizer.observe_guild(&guild);
                 }
             }
+            "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
+                let role = data.get("role").cloned().unwrap_or_default();
+                if let Some(role) = self.decode::<RawRole>(event, role) {
+                    self.normalizer.observe_role(&role);
+                }
+            }
+            "GUILD_ROLE_DELETE" => {
+                if let Some(role_id) = data.get("role_id").and_then(Value::as_str) {
+                    self.normalizer.forget_role(role_id);
+                }
+            }
+            "THREAD_CREATE" | "THREAD_UPDATE" => {
+                if let Some(thread) = self.decode::<RawChannel>(event, data) {
+                    self.normalizer.observe_channel(&thread);
+                }
+            }
+            "THREAD_LIST_SYNC" => {
+                let threads = data.get("threads").cloned().unwrap_or_default();
+                for thread in self
+                    .decode::<Vec<RawChannel>>(event, threads)
+                    .unwrap_or_default()
+                {
+                    self.normalizer.observe_channel(&thread);
+                }
+            }
+            "MESSAGE_CREATE" => self.ingest_message(data),
+            "INTERACTION_CREATE" => self.ingest_interaction(data),
+            _ => {}
         }
-        message.event.attachments = attachments;
     }
 
-    async fn download_attachment(
-        &self,
-        message_id: &str,
-        pending: &PendingAttachment,
-    ) -> Result<Attachment> {
-        let path = self.config.spool_dir.join(spool_file_name(
+    fn ready(&mut self, data: &Value) {
+        let Some(ready) = parse_ready(data) else {
+            self.announce(
+                NoticeLevel::Warn,
+                "the discord READY payload carries no bot user id".to_owned(),
+            );
+            return;
+        };
+        self.normalizer.set_bot_id(ready.bot_id);
+        self.established_at = Some(Instant::now());
+        self.session = match (ready.session_id, ready.resume_url) {
+            (Some(session_id), Some(url)) => match resume_connect_url(&url) {
+                Some(url) => Some(ResumableSession { session_id, url }),
+                None => {
+                    self.announce(
+                        NoticeLevel::Warn,
+                        "discord sent an insecure resume URL; the session will not be resumed"
+                            .to_owned(),
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+    }
+
+    fn ingest_message(&mut self, data: Value) {
+        let Some(raw) = self.decode::<RawMessage>("MESSAGE_CREATE", data) else {
+            return;
+        };
+        let Some(message) = self.normalizer.message(&raw) else {
+            return;
+        };
+        if message.pending.is_empty() {
+            self.enqueue(Outbound::Ready(Box::new(AdapterRecord::Message(Box::new(
+                message.event,
+            )))));
+            return;
+        }
+        let downloader = Downloader {
+            api: self.api.clone(),
+            spool_dir: self.config.spool_dir.clone(),
+            permits: self.downloads.clone(),
+        };
+        self.enqueue(Outbound::Pending(tokio::spawn(
+            downloader.complete(raw.id, message),
+        )));
+    }
+
+    fn ingest_interaction(&mut self, data: Value) {
+        let Some(raw) = self.decode::<RawInteraction>("INTERACTION_CREATE", data) else {
+            return;
+        };
+        let Some(action) = self.normalizer.interaction(&raw) else {
+            return;
+        };
+        // Spawned now, so the acknowledgement does not wait for earlier
+        // records; only the bridge delivery keeps the gateway order.
+        self.enqueue(Outbound::Pending(tokio::spawn(acknowledge(
+            self.api.clone(),
+            action,
+        ))));
+    }
+
+    fn decode<T: DeserializeOwned>(&self, event: &str, data: Value) -> Option<T> {
+        match serde_json::from_value(data) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.announce(
+                    NoticeLevel::Warn,
+                    format!("could not decode a discord {event} payload: {error}"),
+                );
+                None
+            }
+        }
+    }
+
+    fn announce(&self, level: NoticeLevel, message: String) {
+        self.enqueue(Outbound::Ready(Box::new(notice(level, message))));
+    }
+
+    fn enqueue(&self, record: Outbound) {
+        // The forwarder only stops when the bridge is gone.
+        let _ = self.queue.send(record);
+    }
+}
+
+/// Deliver queued records in order. Pending work keeps running while earlier
+/// records wait for the bridge.
+async fn forward(mut queue: mpsc::UnboundedReceiver<Outbound>, out: mpsc::Sender<AdapterRecord>) {
+    while let Some(item) = queue.recv().await {
+        let records = match item {
+            Outbound::Ready(record) => vec![*record],
+            Outbound::Pending(task) => task.await.unwrap_or_else(|error| {
+                vec![notice(
+                    NoticeLevel::Warn,
+                    format!("a discord event task failed: {error}"),
+                )]
+            }),
+        };
+        for record in records {
+            if out.send(record).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Acknowledge a button press, then hand it to the bridge.
+async fn acknowledge(api: DiscordApi, action: NormalizedAction) -> Vec<AdapterRecord> {
+    let mut records = Vec::with_capacity(2);
+    if let Some(token) = action.token.as_deref() {
+        let acknowledgement = timeout(
+            INTERACTION_ACK_TIMEOUT,
+            api.defer_interaction(&action.event.action_id, token),
+        )
+        .await;
+        let failure = match acknowledgement {
+            Ok(Ok(())) => None,
+            // API errors never carry the request URL or the token.
+            Ok(Err(error)) => Some(format!("{}: {}", error.code, error.message)),
+            Err(_) => Some("the callback did not answer in time".to_owned()),
+        };
+        if let Some(failure) = failure {
+            records.push(notice(
+                NoticeLevel::Warn,
+                format!("discord interaction acknowledgement failed: {failure}"),
+            ));
+        }
+    }
+    records.push(AdapterRecord::Action(action.event));
+    records
+}
+
+/// Fetches a message's attachments into the spool directory.
+struct Downloader {
+    api: DiscordApi,
+    spool_dir: PathBuf,
+    permits: Arc<Semaphore>,
+}
+
+impl Downloader {
+    /// Download every attachment and return the warnings, then the message.
+    async fn complete(self, message_id: String, message: NormalizedMessage) -> Vec<AdapterRecord> {
+        let NormalizedMessage { mut event, pending } = message;
+        let results = join_all(
+            pending
+                .iter()
+                .map(|attachment| self.download(&message_id, attachment)),
+        )
+        .await;
+        let mut records = Vec::new();
+        for (attachment, result) in pending.iter().zip(results) {
+            match result {
+                Ok(downloaded) => event.attachments.push(downloaded),
+                Err(error) => records.push(notice(
+                    NoticeLevel::Warn,
+                    format!(
+                        "discord attachment {} was not downloaded: {error:#}",
+                        attachment.attachment.name
+                    ),
+                )),
+            }
+        }
+        records.push(AdapterRecord::Message(Box::new(event)));
+        records
+    }
+
+    async fn download(&self, message_id: &str, pending: &PendingAttachment) -> Result<Attachment> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .context("the download limiter closed")?;
+        let path = self.spool_dir.join(spool_file_name(
             message_id,
             &pending.id,
             &pending.attachment.name,
@@ -333,40 +793,73 @@ impl Gateway {
         attachment.path = Some(path);
         Ok(attachment)
     }
+}
 
-    async fn announce(&self, level: NoticeLevel, message: String) {
-        let _ = self
-            .out
-            .send(AdapterRecord::Notice(AdapterNotice {
-                level,
-                message,
-                chat: None,
-            }))
-            .await;
+fn notice(level: NoticeLevel, message: String) -> AdapterRecord {
+    AdapterRecord::Notice(AdapterNotice {
+        level,
+        message,
+        chat: None,
+    })
+}
+
+/// Decide what a close frame from Discord means.
+fn closed_by_discord(frame: Option<&CloseFrame>) -> SessionEnd {
+    let Some(frame) = frame else {
+        return SessionEnd::lost("discord closed the gateway without a close code");
+    };
+    let code = u16::from(&frame.code);
+    let detail = if frame.reason.is_empty() {
+        format!("close code {code}")
+    } else {
+        format!("close code {code}: {}", frame.reason.as_str())
+    };
+    match close_reaction(code) {
+        CloseReaction::Resume => SessionEnd::lost(format!("discord closed the gateway ({detail})")),
+        CloseReaction::Reidentify => SessionEnd::Reidentify {
+            reason: format!("discord ended the gateway session ({detail})"),
+            delay: Duration::ZERO,
+        },
+        CloseReaction::Fatal(hint) => {
+            SessionEnd::Fatal(anyhow!("discord closed the gateway ({detail}): {hint}"))
+        }
     }
 }
 
-async fn send_json(
-    sink: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        Message,
-    >,
-    payload: Value,
-) -> std::result::Result<(), SessionFault> {
-    sink.send(Message::Text(payload.to_string().into()))
-        .await
-        .map_err(|error| {
-            SessionFault::Recoverable(anyhow!("send a discord gateway frame: {error}"))
-        })
+/// Drop a connection without ending the session, so it can be resumed.
+async fn close_resumable(sink: &mut Sink) {
+    let frame = CloseFrame {
+        code: CloseCode::from(RESUMABLE_CLOSE),
+        reason: "reconnecting".into(),
+    };
+    let _ = timeout(CLOSE_TIMEOUT, sink.send(Message::Close(Some(frame)))).await;
 }
 
-fn ready_bot_id(data: &Value) -> Option<String> {
-    data.get("user")
-        .and_then(|user| user.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+async fn send_json(sink: &mut Sink, payload: Value) -> std::result::Result<(), SessionEnd> {
+    match timeout(
+        SEND_TIMEOUT,
+        sink.send(Message::Text(payload.to_string().into())),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(SessionEnd::lost(format!(
+            "sending a discord gateway frame failed: {error}"
+        ))),
+        Err(_) => Err(SessionEnd::lost(
+            "sending a discord gateway frame timed out",
+        )),
+    }
+}
+
+/// A pseudo-random fraction in `[0, 1)` for jitter.
+fn random_fraction() -> f64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let bits = RandomState::new().hash_one(nanos) >> 11;
+    bits as f64 / (1u64 << 53) as f64
 }
 
 /// A spool file name that cannot escape the spool directory and stays unique
@@ -391,7 +884,17 @@ pub fn spool_file_name(message_id: &str, attachment_id: &str, name: &str) -> Str
 
 #[cfg(test)]
 mod tests {
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, Response, StatusCode},
+    };
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server;
+
     use super::*;
+
+    const BOT_ID: &str = "1180000000000000100";
 
     #[test]
     fn identify_declares_the_message_intents() {
@@ -419,6 +922,15 @@ mod tests {
         let later = heartbeat_payload(Some(7));
         assert_eq!(later["op"], 1);
         assert_eq!(later["d"], 7);
+    }
+
+    #[test]
+    fn resume_frames_name_the_session_and_sequence() {
+        let payload = resume_payload("bot-token", "session-1", 42);
+        assert_eq!(payload["op"], 6);
+        assert_eq!(payload["d"]["token"], "bot-token");
+        assert_eq!(payload["d"]["session_id"], "session-1");
+        assert_eq!(payload["d"]["seq"], 42);
     }
 
     #[test]
@@ -451,17 +963,94 @@ mod tests {
             other => panic!("unexpected command {other:?}"),
         }
 
-        for (op, expected) in [
-            (7, GatewayCommand::Reconnect),
-            (9, GatewayCommand::InvalidSession),
-            (11, GatewayCommand::HeartbeatAck),
-            (1, GatewayCommand::HeartbeatRequest),
-            (6, GatewayCommand::Ignored),
+        for (frame, expected) in [
+            (json!({ "op": 7 }), GatewayCommand::Reconnect),
+            (
+                json!({ "op": 9, "d": false }),
+                GatewayCommand::InvalidSession { resumable: false },
+            ),
+            (
+                json!({ "op": 9, "d": true }),
+                GatewayCommand::InvalidSession { resumable: true },
+            ),
+            (
+                json!({ "op": 9 }),
+                GatewayCommand::InvalidSession { resumable: false },
+            ),
+            (json!({ "op": 11 }), GatewayCommand::HeartbeatAck),
+            (json!({ "op": 1 }), GatewayCommand::HeartbeatRequest),
+            (json!({ "op": 6 }), GatewayCommand::Ignored),
         ] {
-            let payload: GatewayPayload =
-                serde_json::from_value(json!({ "op": op })).expect("payload");
+            let payload: GatewayPayload = serde_json::from_value(frame).expect("payload");
             assert_eq!(payload.command(), expected);
         }
+    }
+
+    #[test]
+    fn configuration_close_codes_are_fatal() {
+        for code in [4004, 4010, 4011, 4012, 4013, 4014] {
+            assert!(
+                matches!(close_reaction(code), CloseReaction::Fatal(_)),
+                "close code {code} must stop the adapter"
+            );
+        }
+        for code in [4007, 4009] {
+            assert_eq!(close_reaction(code), CloseReaction::Reidentify);
+        }
+        for code in [1000, 1001, 1006, 4000, 4001, 4002, 4003, 4005, 4008] {
+            assert_eq!(close_reaction(code), CloseReaction::Resume);
+        }
+    }
+
+    #[test]
+    fn the_backoff_grows_until_a_session_stays_up() {
+        let timing = GatewayTiming {
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(8),
+            stable_session: Duration::from_secs(60),
+            ..GatewayTiming::default()
+        };
+        let mut backoff = Backoff::new(timing);
+        let short = Some(Duration::from_secs(2));
+        let delays: Vec<u64> = (0..6)
+            .map(|attempt| {
+                let lasted = if attempt % 2 == 0 { None } else { short };
+                backoff.delay(lasted).as_secs()
+            })
+            .collect();
+        assert_eq!(delays, vec![1, 2, 4, 8, 8, 8]);
+        assert_eq!(backoff.delay(Some(Duration::from_secs(61))).as_secs(), 1);
+        assert_eq!(backoff.delay(None).as_secs(), 2);
+    }
+
+    #[test]
+    fn ready_yields_the_bot_and_resume_details() {
+        let ready = parse_ready(&json!({
+            "v": 10,
+            "user": { "id": BOT_ID, "username": "vanora" },
+            "session_id": "session-1",
+            "resume_gateway_url": "wss://gateway-us-east1-b.discord.gg"
+        }))
+        .expect("ready");
+        assert_eq!(ready.bot_id, BOT_ID);
+        assert_eq!(ready.session_id.as_deref(), Some("session-1"));
+        assert_eq!(
+            ready.resume_url.as_deref(),
+            Some("wss://gateway-us-east1-b.discord.gg")
+        );
+        assert!(parse_ready(&json!({ "session_id": "session-1" })).is_none());
+    }
+
+    #[test]
+    fn resume_urls_must_be_secure_or_local() {
+        assert_eq!(
+            resume_connect_url("wss://gateway-us-east1-b.discord.gg").as_deref(),
+            Some("wss://gateway-us-east1-b.discord.gg?v=10&encoding=json")
+        );
+        assert!(resume_connect_url("ws://127.0.0.1:9000/resume").is_some());
+        assert!(resume_connect_url("ws://gateway.example").is_none());
+        assert!(resume_connect_url("https://gateway.example").is_none());
+        assert!(resume_connect_url("not a url").is_none());
     }
 
     #[test]
@@ -482,5 +1071,366 @@ mod tests {
             spool_file_name("1180000000000000001", "1180000000000000500", ".."),
             "1180000000000000001-1180000000000000500-attachment"
         );
+    }
+
+    type ServerSocket = WebSocketStream<TcpStream>;
+
+    /// A websocket server standing in for the Discord gateway.
+    struct MockGateway {
+        base: String,
+        connections: mpsc::UnboundedReceiver<(String, ServerSocket)>,
+    }
+
+    impl MockGateway {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the mock gateway");
+            let address = listener.local_addr().expect("mock gateway address");
+            let (accepted, connections) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let accepted = accepted.clone();
+                    tokio::spawn(async move {
+                        let mut path = String::new();
+                        // tungstenite fixes this signature.
+                        #[allow(clippy::result_large_err)]
+                        let callback = |request: &server::Request,
+                                        response: server::Response|
+                         -> std::result::Result<
+                            server::Response,
+                            server::ErrorResponse,
+                        > {
+                            path = request.uri().to_string();
+                            Ok(response)
+                        };
+                        let socket = tokio_tungstenite::accept_hdr_async(stream, callback).await;
+                        if let Ok(socket) = socket {
+                            let _ = accepted.send((path, socket));
+                        }
+                    });
+                }
+            });
+            Self {
+                base: format!("ws://{address}"),
+                connections,
+            }
+        }
+
+        fn identify_url(&self) -> String {
+            format!("{}/gateway", self.base)
+        }
+
+        fn resume_url(&self) -> String {
+            format!("{}/resume", self.base)
+        }
+
+        /// The next connection from the adapter and the path it asked for.
+        async fn accept(&mut self) -> (String, ServerSocket) {
+            timeout(Duration::from_secs(10), self.connections.recv())
+                .await
+                .expect("the adapter connects in time")
+                .expect("the mock gateway is running")
+        }
+    }
+
+    async fn send(socket: &mut ServerSocket, frame: Value) {
+        socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .expect("send a gateway frame");
+    }
+
+    /// The next JSON frame before `deadline`, or `None` once the adapter
+    /// closed the connection or the deadline passed.
+    async fn receive_until(socket: &mut ServerSocket, deadline: Instant) -> Option<Value> {
+        loop {
+            let frame = timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                socket.next(),
+            )
+            .await
+            .ok()?;
+            match frame {
+                Some(Ok(Message::Text(text))) => {
+                    return Some(serde_json::from_str(text.as_str()).expect("a JSON frame"));
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    async fn receive(socket: &mut ServerSocket) -> Option<Value> {
+        receive_until(socket, Instant::now() + Duration::from_secs(10)).await
+    }
+
+    async fn close(socket: &mut ServerSocket, code: u16) {
+        let _ = socket
+            .close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: "mock".into(),
+            }))
+            .await;
+    }
+
+    fn hello(interval_ms: u64) -> Value {
+        json!({ "op": 10, "d": { "heartbeat_interval": interval_ms } })
+    }
+
+    fn ready_frame(sequence: i64, resume_url: &str) -> Value {
+        json!({
+            "op": 0,
+            "s": sequence,
+            "t": "READY",
+            "d": {
+                "v": 10,
+                "user": { "id": BOT_ID, "username": "vanora", "bot": true },
+                "session_id": "session-1",
+                "resume_gateway_url": resume_url
+            }
+        })
+    }
+
+    fn start_gateway(
+        url: String,
+        api_base: &str,
+        spool_dir: PathBuf,
+    ) -> (JoinHandle<Result<()>>, mpsc::Receiver<AdapterRecord>) {
+        let (out, records) = mpsc::channel(64);
+        let api = DiscordApi::from_client(reqwest::Client::new(), api_base, "bot-token");
+        let config = GatewayConfig {
+            url: Some(url),
+            token: "bot-token".to_owned(),
+            spool_dir,
+        };
+        let timing = GatewayTiming {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            stable_session: Duration::from_secs(60),
+            hello_timeout: Duration::from_secs(5),
+            reidentify_delay: (Duration::from_millis(10), Duration::from_millis(20)),
+        };
+        let gateway = Gateway::new(api, config, out).with_timing(timing);
+        (tokio::spawn(gateway.run()), records)
+    }
+
+    async fn fatal_error(task: JoinHandle<Result<()>>) -> String {
+        let result = timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the gateway stops in time")
+            .expect("join the gateway task");
+        format!(
+            "{:#}",
+            result.expect_err("the gateway must stop with an error")
+        )
+    }
+
+    fn temp_spool(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vanora-discord-{name}-{}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn a_dropped_session_resumes_and_a_bad_token_is_fatal() {
+        let mut mock = MockGateway::start().await;
+        let (task, _records) = start_gateway(
+            mock.identify_url(),
+            "http://127.0.0.1:9",
+            temp_spool("resume"),
+        );
+
+        let (path, mut first) = mock.accept().await;
+        assert!(path.starts_with("/gateway"), "{path}");
+        send(&mut first, hello(45_000)).await;
+        let identify = receive(&mut first).await.expect("identify");
+        assert_eq!(identify["op"], 2);
+        send(&mut first, ready_frame(1, &mock.resume_url())).await;
+        send(
+            &mut first,
+            json!({ "op": 0, "s": 5, "t": "TYPING_START", "d": {} }),
+        )
+        .await;
+        close(&mut first, 4000).await;
+
+        let (path, mut second) = mock.accept().await;
+        assert!(path.starts_with("/resume"), "{path}");
+        assert!(path.contains("v=10"), "{path}");
+        send(&mut second, hello(45_000)).await;
+        let resume = receive(&mut second).await.expect("resume");
+        assert_eq!(resume["op"], 6);
+        assert_eq!(resume["d"]["session_id"], "session-1");
+        assert_eq!(resume["d"]["seq"], 5);
+        assert_eq!(resume["d"]["token"], "bot-token");
+        close(&mut second, 4004).await;
+
+        let error = fatal_error(task).await;
+        assert!(error.contains("4004"), "{error}");
+        assert!(error.contains("DISCORD_BOT_TOKEN"), "{error}");
+        assert!(!error.contains("bot-token"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_heartbeat_ack_reconnects_and_resumes() {
+        let mut mock = MockGateway::start().await;
+        let (task, _records) = start_gateway(
+            mock.identify_url(),
+            "http://127.0.0.1:9",
+            temp_spool("zombie"),
+        );
+
+        let (_, mut first) = mock.accept().await;
+        send(&mut first, hello(100)).await;
+        assert_eq!(receive(&mut first).await.expect("identify")["op"], 2);
+        send(&mut first, ready_frame(1, &mock.resume_url())).await;
+        let beat = receive(&mut first).await.expect("heartbeat");
+        assert_eq!(beat["op"], 1);
+        assert_eq!(beat["d"], 1);
+        // No ACK: when the next beat is due the adapter drops the connection.
+        assert!(
+            receive(&mut first).await.is_none(),
+            "the adapter must close a zombie connection"
+        );
+
+        let (path, mut second) = mock.accept().await;
+        assert!(path.starts_with("/resume"), "{path}");
+        send(&mut second, hello(45_000)).await;
+        let resume = receive(&mut second).await.expect("resume");
+        assert_eq!(resume["op"], 6);
+        assert_eq!(resume["d"]["seq"], 1);
+        close(&mut second, 4014).await;
+
+        let error = fatal_error(task).await;
+        assert!(error.contains("4014"), "{error}");
+        assert!(error.contains("intent"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_non_resumable_invalid_session_identifies_again() {
+        let mut mock = MockGateway::start().await;
+        let (task, _records) = start_gateway(
+            mock.identify_url(),
+            "http://127.0.0.1:9",
+            temp_spool("invalid"),
+        );
+
+        let (_, mut first) = mock.accept().await;
+        send(&mut first, hello(45_000)).await;
+        assert_eq!(receive(&mut first).await.expect("identify")["op"], 2);
+        send(&mut first, ready_frame(1, &mock.resume_url())).await;
+        send(&mut first, json!({ "op": 9, "d": false })).await;
+
+        let (path, mut second) = mock.accept().await;
+        assert!(path.starts_with("/gateway"), "{path}");
+        send(&mut second, hello(45_000)).await;
+        let identify = receive(&mut second).await.expect("identify");
+        assert_eq!(identify["op"], 2, "a fresh session starts with identify");
+        close(&mut second, 4013).await;
+        assert!(fatal_error(task).await.contains("4013"));
+    }
+
+    #[tokio::test]
+    async fn heartbeats_and_acknowledgements_do_not_wait_for_downloads() {
+        let (callbacks, mut callback_paths) = mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let callbacks = callbacks.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                if path.starts_with("/attachments/") {
+                    sleep(Duration::from_millis(1500)).await;
+                    return Response::new(Body::from("data"));
+                }
+                let _ = callbacks.send(path);
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(Body::empty())
+                    .expect("callback response")
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the mock api");
+        let api_base = format!("http://{}", listener.local_addr().expect("api address"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let spool = temp_spool("downloads");
+        let mut mock = MockGateway::start().await;
+        let (task, mut records) = start_gateway(mock.identify_url(), &api_base, spool.clone());
+        let (_, mut socket) = mock.accept().await;
+        send(&mut socket, hello(100)).await;
+        assert_eq!(receive(&mut socket).await.expect("identify")["op"], 2);
+        send(&mut socket, ready_frame(1, &mock.resume_url())).await;
+        send(
+            &mut socket,
+            json!({
+                "op": 0, "s": 2, "t": "MESSAGE_CREATE",
+                "d": {
+                    "id": "1180000000000000001",
+                    "channel_id": "1180000000000000200",
+                    "guild_id": "1180000000000000300",
+                    "author": { "id": "1180000000000000030", "username": "alice" },
+                    "content": "look",
+                    "attachments": [{
+                        "id": "1180000000000000500",
+                        "filename": "diagram.png",
+                        "size": 4,
+                        "url": format!("{api_base}/attachments/1/2/diagram.png"),
+                        "content_type": "image/png"
+                    }]
+                }
+            }),
+        )
+        .await;
+        send(
+            &mut socket,
+            json!({
+                "op": 0, "s": 3, "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "1180000000000000600",
+                    "type": 3,
+                    "token": "interaction-token",
+                    "channel_id": "1180000000000000200",
+                    "guild_id": "1180000000000000300",
+                    "data": { "custom_id": "allow-7" },
+                    "member": { "user": { "id": "1180000000000000030", "username": "alice" } }
+                }
+            }),
+        )
+        .await;
+
+        // The download takes 1.5 s; heartbeats keep flowing meanwhile.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut beats = 0;
+        while let Some(frame) = receive_until(&mut socket, deadline).await {
+            if frame["op"] == 1 {
+                beats += 1;
+                send(&mut socket, json!({ "op": 11 })).await;
+            }
+        }
+        assert!(beats >= 5, "only {beats} heartbeats while downloading");
+        assert_eq!(
+            callback_paths.try_recv().ok().as_deref(),
+            Some("/interactions/1180000000000000600/interaction-token/callback"),
+            "the button press is acknowledged before the download ends"
+        );
+
+        let message = timeout(Duration::from_secs(10), records.recv())
+            .await
+            .expect("the message arrives")
+            .expect("record");
+        let AdapterRecord::Message(message) = message else {
+            panic!("expected the message first, got {message:?}");
+        };
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].size, 4);
+        let action = timeout(Duration::from_secs(10), records.recv())
+            .await
+            .expect("the action arrives")
+            .expect("record");
+        assert!(matches!(action, AdapterRecord::Action(_)), "{action:?}");
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&spool);
     }
 }

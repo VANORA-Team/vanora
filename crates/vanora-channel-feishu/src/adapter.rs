@@ -2,20 +2,34 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     path::PathBuf,
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, PoisonError, RwLock},
+    time::Duration,
 };
 
 use serde_json::Value;
+use tokio::time::{Instant, timeout_at};
 use vanora_channel::{
-    ActionError, ActionEvent, ActionReply, AdapterRecord, AttachmentKind, BridgeRecord, EditAction,
-    PostAction, error_code, protocol::AnswerAction,
+    ActionError, ActionEvent, ActionReply, AdapterNotice, AdapterRecord, AttachmentKind,
+    BridgeRecord, ChatRef, EditAction, NoticeLevel, OutboundAttachment, PostAction, error_code,
+    protocol::AnswerAction,
 };
 
-use crate::{api::FeishuApi, card, event::NormalizedMessage};
+use crate::{
+    api::{FeishuApi, invalid},
+    card,
+    event::{NormalizedMessage, sanitize_file_name},
+    hello::IMAGE_MAX_BYTES,
+};
 
 /// How many sent cards and pressed buttons the adapter keeps for later updates.
 const RECENT_LIMIT: usize = 128;
+/// Time one action may spend on Feishu calls. The bridge stops waiting for a
+/// reply after 30 seconds, so every action answers well before that.
+pub const ACTION_DEADLINE: Duration = Duration::from_secs(25);
+/// Added to an inbound message for each image that could not be fetched.
+const IMAGE_UNAVAILABLE: &str = "[image could not be downloaded]";
 
 /// A Feishu adapter instance: the API client, the spool directory, and the
 /// small amount of state an answer needs to find the message it belongs to.
@@ -23,6 +37,8 @@ pub struct FeishuAdapter {
     api: FeishuApi,
     spool: PathBuf,
     state: Mutex<AdapterState>,
+    /// The bot's own open_id, which tells a mention of the bot from others.
+    bot_open_id: RwLock<Option<String>>,
 }
 
 #[derive(Default)]
@@ -33,6 +49,23 @@ struct AdapterState {
     buttons: Recent<String>,
 }
 
+/// Everything the adapter reports for one action: exactly one reply, plus
+/// notices about parts that failed after something was already published.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionOutcome {
+    pub reply: ActionReply,
+    pub notices: Vec<AdapterNotice>,
+}
+
+impl ActionOutcome {
+    /// The records to write to the bridge, the reply first.
+    pub fn into_records(self) -> Vec<AdapterRecord> {
+        let mut records = vec![AdapterRecord::Reply(self.reply)];
+        records.extend(self.notices.into_iter().map(AdapterRecord::Notice));
+        records
+    }
+}
+
 impl FeishuAdapter {
     /// Build an adapter that spools downloaded images into `spool`.
     pub fn new(api: FeishuApi, spool: PathBuf) -> Self {
@@ -40,23 +73,48 @@ impl FeishuAdapter {
             api,
             spool,
             state: Mutex::new(AdapterState::default()),
+            bot_open_id: RwLock::new(None),
         }
+    }
+
+    /// The bot's own open_id, once known.
+    pub fn bot_open_id(&self) -> Option<String> {
+        self.bot_open_id
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Record the bot's own open_id, from configuration or the bot info API.
+    pub fn set_bot_open_id(&self, open_id: String) {
+        *self
+            .bot_open_id
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(open_id);
+    }
+
+    /// Look up the bot's open_id through the Feishu API and remember it.
+    pub async fn resolve_bot_open_id(&self) -> Result<String, ActionError> {
+        let open_id = self.api.bot_open_id().await?;
+        self.set_bot_open_id(open_id.clone());
+        Ok(open_id)
     }
 
     /// Download the images of an inbound message and turn it into a record.
     ///
     /// Images that cannot be downloaded are dropped from the event instead of
-    /// announcing a path the bridge cannot read.
+    /// announcing a path the bridge cannot read, and the text says so.
     pub async fn emit_message(&self, mut message: NormalizedMessage) -> AdapterRecord {
         let downloads = std::mem::take(&mut message.downloads);
+        let mut unavailable = 0usize;
         for download in downloads {
             let Some(attachment) = message.event.attachments.get_mut(download.attachment) else {
                 continue;
             };
-            let path = self.spool.join(&attachment.name);
+            let path = self.spool.join(sanitize_file_name(&attachment.name));
             match self
                 .api
-                .download_image(&download.message_id, &download.file_key)
+                .download_image(&download.message_id, &download.file_key, IMAGE_MAX_BYTES)
                 .await
             {
                 Ok(bytes) => match tokio::fs::write(&path, &bytes).await {
@@ -64,17 +122,30 @@ impl FeishuAdapter {
                         attachment.size = bytes.len() as u64;
                         attachment.path = Some(path);
                     }
-                    Err(error) => eprintln!("feishu: write image {}: {error}", path.display()),
+                    Err(error) => {
+                        eprintln!("feishu: write image {}: {error}", path.display());
+                        unavailable += 1;
+                    }
                 },
-                Err(error) => eprintln!(
-                    "feishu: download image {} of message {}: {error:#}",
-                    download.file_key, download.message_id
-                ),
+                Err(error) => {
+                    eprintln!(
+                        "feishu: download image {} of message {}: {error:#}",
+                        download.file_key, download.message_id
+                    );
+                    unavailable += 1;
+                }
             }
         }
         message.event.attachments.retain(|attachment| {
             attachment.path.is_some() || attachment.data.is_some() || attachment.size > 0
         });
+        let text = &mut message.event.text;
+        for _ in 0..unavailable {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(IMAGE_UNAVAILABLE);
+        }
         AdapterRecord::Message(Box::new(message.event))
     }
 
@@ -88,75 +159,123 @@ impl FeishuAdapter {
         AdapterRecord::Action(event)
     }
 
-    /// Execute one outbound action. Actions without an id, and the handshake
-    /// record, have nothing to reply to.
+    /// Execute one outbound action and return its reply. Actions without an
+    /// id, and the handshake record, have nothing to reply to.
     pub async fn handle(&self, record: BridgeRecord) -> Option<ActionReply> {
+        self.execute(record).await.map(|outcome| outcome.reply)
+    }
+
+    /// Execute one outbound action, finishing within [`ACTION_DEADLINE`].
+    pub async fn execute(&self, record: BridgeRecord) -> Option<ActionOutcome> {
         let id = record.action_id()?.to_owned();
+        let deadline = Instant::now() + ACTION_DEADLINE;
+        let mut notices = Vec::new();
         let result = match record {
-            BridgeRecord::Post(action) => self.post(&action).await,
-            BridgeRecord::Edit(action) => self.edit(&action).await,
+            BridgeRecord::Post(action) => self.post(&action, deadline, &mut notices).await,
+            BridgeRecord::Edit(action) => self.edit(&action, deadline).await,
             BridgeRecord::Delete(_) => Err(unsupported(
                 "the Feishu bot API cannot delete messages through this adapter",
             )),
             BridgeRecord::Typing(_) => Ok(None),
-            BridgeRecord::AnswerAction(action) => self.answer(&action).await,
-            BridgeRecord::HelloOk(_) => Ok(None),
+            BridgeRecord::AnswerAction(action) => self.answer(&action, deadline).await,
+            BridgeRecord::HelloOk(_) => return None,
         };
-        Some(match result {
+        let reply = match result {
             Ok(message_id) => ActionReply {
                 reply_to: id,
                 ok: true,
                 message_id,
                 error: None,
             },
-            Err(error) => ActionReply {
-                reply_to: id,
-                ok: false,
-                message_id: None,
-                error: Some(error),
-            },
-        })
+            Err(error) => error_reply(id, error),
+        };
+        Some(ActionOutcome { reply, notices })
     }
 
-    async fn post(&self, action: &PostAction) -> Result<Option<String>, ActionError> {
-        let mut message_id = None;
-        if !action.document.markdown.trim().is_empty() || !action.document.buttons.is_empty() {
-            let request = card::send_request(&action.chat, &action.document);
-            let is_card = request.is_card();
-            let sent = self.api.send(&request).await?;
-            if is_card {
-                self.remember_card(sent.clone(), card::card(&action.document));
-            }
-            message_id = Some(sent);
+    /// Publish the document's card, then its images.
+    ///
+    /// Once any part is published the action succeeds with that part's
+    /// message id, and later failures become a warning notice: a failed reply
+    /// would make the bridge post the published part again. Every part also
+    /// carries a Feishu `uuid` derived from the action id, so a retried action
+    /// cannot publish a part twice.
+    async fn post(
+        &self,
+        action: &PostAction,
+        deadline: Instant,
+        notices: &mut Vec<AdapterNotice>,
+    ) -> Result<Option<String>, ActionError> {
+        let document = &action.document;
+        if document
+            .attachments
+            .iter()
+            .any(|attachment| attachment.kind != AttachmentKind::Image)
+        {
+            return Err(unsupported(
+                "the Feishu adapter only publishes image attachments",
+            ));
         }
-        for attachment in &action.document.attachments {
-            if attachment.kind != AttachmentKind::Image {
-                return Err(unsupported(
-                    "the Feishu adapter only publishes image attachments",
-                ));
-            }
-            let image_key = self
-                .api
-                .upload_image(&attachment.path)
-                .await
-                .map_err(|error| ActionError {
-                    code: error_code::TRANSIENT.into(),
-                    message: format!("upload {}: {error:#}", attachment.path.display()),
-                    retry_after_ms: None,
-                    permanent: false,
-                })?;
-            let sent = self
-                .api
-                .send(&card::image_request(&action.chat, &image_key))
-                .await?;
-            message_id.get_or_insert(sent);
+        let mut delivered = None;
+        if !document.markdown.trim().is_empty() || !document.buttons.is_empty() {
+            let card = card::card(document);
+            let content = card::encode(&card).map_err(|error| invalid(error.to_string()))?;
+            let request = card::send_request(&action.chat, content)
+                .with_uuid(card::dedup_key(&action.id, "card"));
+            let sent = within(deadline, self.api.send(&request)).await?;
+            self.remember_card(sent.clone(), card);
+            delivered = Some(sent);
         }
-        Ok(message_id)
+        let mut failures = Vec::new();
+        for (index, attachment) in document.attachments.iter().enumerate() {
+            let uuid = card::dedup_key(&action.id, &format!("image-{index}"));
+            match within(deadline, self.send_image(&action.chat, attachment, uuid)).await {
+                Ok(sent) => {
+                    delivered.get_or_insert(sent);
+                }
+                // Nothing is published yet, so the bridge may safely retry.
+                Err(error) if delivered.is_none() => return Err(error),
+                Err(error) => failures.push(format!("{}: {}", attachment.name, error.message)),
+            }
+        }
+        if !failures.is_empty() {
+            notices.push(AdapterNotice {
+                level: NoticeLevel::Warn,
+                message: format!(
+                    "Feishu published the message, but {} of its {} image(s) failed: {}",
+                    failures.len(),
+                    document.attachments.len(),
+                    failures.join("; ")
+                ),
+                chat: Some(action.chat.clone()),
+            });
+        }
+        Ok(delivered)
     }
 
-    async fn edit(&self, action: &EditAction) -> Result<Option<String>, ActionError> {
+    async fn send_image(
+        &self,
+        chat: &ChatRef,
+        attachment: &OutboundAttachment,
+        uuid: String,
+    ) -> Result<String, ActionError> {
+        let image_key = self.api.upload_image(&attachment.path).await?;
+        self.api
+            .send(&card::image_request(chat, &image_key).with_uuid(uuid))
+            .await
+    }
+
+    async fn edit(
+        &self,
+        action: &EditAction,
+        deadline: Instant,
+    ) -> Result<Option<String>, ActionError> {
         let card = card::card(&action.document);
-        self.api.patch_message(&action.message_id, &card).await?;
+        let content = card::encode(&card).map_err(|error| invalid(error.to_string()))?;
+        within(
+            deadline,
+            self.api.patch_message(&action.message_id, &content),
+        )
+        .await?;
         self.remember_card(action.message_id.clone(), card);
         Ok(Some(action.message_id.clone()))
     }
@@ -165,7 +284,11 @@ impl FeishuAdapter {
     ///
     /// Feishu has no out-of-band toast for a callback answered after the fact,
     /// so the note is the visible acknowledgment; `alert` has no equivalent.
-    async fn answer(&self, action: &AnswerAction) -> Result<Option<String>, ActionError> {
+    async fn answer(
+        &self,
+        action: &AnswerAction,
+        deadline: Instant,
+    ) -> Result<Option<String>, ActionError> {
         let Some(note) = action
             .text
             .as_deref()
@@ -178,11 +301,12 @@ impl FeishuAdapter {
             return Ok(None);
         };
         let Some(existing) = self.state().cards.get(&message_id).cloned() else {
-            // Plain text messages cannot be replaced through the message API.
+            // The card was sent before a restart; its content is unknown.
             return Ok(None);
         };
         let updated = card::card_with_note(&existing, note);
-        self.api.patch_message(&message_id, &updated).await?;
+        let content = card::encode(&updated).map_err(|error| invalid(error.to_string()))?;
+        within(deadline, self.api.patch_message(&message_id, &content)).await?;
         self.remember_card(message_id.clone(), updated);
         Ok(Some(message_id))
     }
@@ -192,10 +316,36 @@ impl FeishuAdapter {
     }
 
     fn state(&self) -> MutexGuard<'_, AdapterState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// A failed reply to the action `reply_to`.
+pub fn error_reply(reply_to: String, error: ActionError) -> ActionReply {
+    ActionReply {
+        reply_to,
+        ok: false,
+        message_id: None,
+        error: Some(error),
+    }
+}
+
+/// Run one Feishu step, failing it once the action deadline passes.
+async fn within<T>(
+    deadline: Instant,
+    step: impl Future<Output = Result<T, ActionError>>,
+) -> Result<T, ActionError> {
+    timeout_at(deadline, step).await.unwrap_or_else(|_| {
+        Err(ActionError {
+            code: error_code::TRANSIENT.into(),
+            message: format!(
+                "Feishu did not answer within the {}-second action deadline",
+                ACTION_DEADLINE.as_secs()
+            ),
+            retry_after_ms: None,
+            permanent: false,
+        })
+    })
 }
 
 /// A bounded map that forgets the oldest entries first.
@@ -215,14 +365,17 @@ impl<T> Default for Recent<T> {
 
 impl<T> Recent<T> {
     fn insert(&mut self, key: String, value: T) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
         if self.entries.len() >= RECENT_LIMIT
             && let Some(oldest) = self.order.pop_front()
         {
             self.entries.remove(&oldest);
         }
-        if self.entries.insert(key.clone(), value).is_none() {
-            self.order.push_back(key);
-        }
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
     }
 
     fn get(&self, key: &str) -> Option<&T> {
@@ -243,7 +396,7 @@ fn unsupported(message: &str) -> ActionError {
 mod tests {
     use vanora_channel::{
         Button, ButtonStyle, ChatKind, ChatRef, Document, Sender, TypingAction,
-        protocol::AnswerAction,
+        protocol::{ActionOptions, AnswerAction},
     };
 
     use super::*;
@@ -257,6 +410,8 @@ mod tests {
             encrypt_key: None,
             listen: "127.0.0.1:8090".parse().expect("address"),
             api_base: "http://127.0.0.1:1".into(),
+            instance: "feishu".into(),
+            bot_open_id: None,
         }
     }
 
@@ -296,6 +451,18 @@ mod tests {
         assert_eq!(recent.order.len(), 1);
     }
 
+    #[test]
+    fn replacing_a_key_in_a_full_map_evicts_nothing() {
+        let mut recent = Recent::default();
+        for index in 0..RECENT_LIMIT {
+            recent.insert(format!("k{index}"), index);
+        }
+        recent.insert(format!("k{}", RECENT_LIMIT - 1), 0);
+        assert_eq!(recent.get("k0"), Some(&0));
+        assert_eq!(recent.entries.len(), RECENT_LIMIT);
+        assert_eq!(recent.order.len(), RECENT_LIMIT);
+    }
+
     #[tokio::test]
     async fn typing_is_acknowledged_without_a_message() {
         let reply = adapter()
@@ -321,10 +488,9 @@ mod tests {
             .await
             .expect("reply");
         assert!(!reply.ok);
-        assert_eq!(
-            reply.error.expect("error").code,
-            error_code::UNSUPPORTED.to_owned()
-        );
+        let error = reply.error.expect("error");
+        assert_eq!(error.code, error_code::UNSUPPORTED.to_owned());
+        assert!(error.permanent);
     }
 
     #[tokio::test]
@@ -397,5 +563,55 @@ mod tests {
             card["elements"][1]["actions"][0]["value"]["value"],
             Value::String("token".into())
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_cards_fail_permanently_before_any_request() {
+        // The API base is unreachable, so reaching Feishu would be transient.
+        let reply = adapter()
+            .handle(BridgeRecord::Edit(Box::new(EditAction {
+                id: "a4".into(),
+                chat: chat(),
+                message_id: "om_1".into(),
+                document: Document {
+                    markdown: "\"".repeat(card::CARD_MAX_BYTES),
+                    buttons: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                options: ActionOptions::default(),
+            })))
+            .await
+            .expect("reply");
+        let error = reply.error.expect("error");
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
+        assert!(error.permanent);
+    }
+
+    #[tokio::test]
+    async fn the_bot_identity_is_remembered() {
+        let adapter = adapter();
+        assert_eq!(adapter.bot_open_id(), None);
+        adapter.set_bot_open_id("ou_bot".into());
+        assert_eq!(adapter.bot_open_id().as_deref(), Some("ou_bot"));
+    }
+
+    #[test]
+    fn outcomes_reply_before_their_notices() {
+        let outcome = ActionOutcome {
+            reply: ActionReply {
+                reply_to: "a1".into(),
+                ok: true,
+                message_id: Some("om_1".into()),
+                error: None,
+            },
+            notices: vec![AdapterNotice {
+                level: NoticeLevel::Warn,
+                message: "image failed".into(),
+                chat: None,
+            }],
+        };
+        let records = outcome.into_records();
+        assert!(matches!(records[0], AdapterRecord::Reply(_)));
+        assert!(matches!(records[1], AdapterRecord::Notice(_)));
     }
 }

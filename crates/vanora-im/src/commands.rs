@@ -48,6 +48,8 @@ pub fn parse(text: &str) -> Option<ChatCommand> {
         Some((name, arguments)) => (name, arguments.trim()),
         None => (rest, ""),
     };
+    // Group chats address a bot as `/command@BotName`.
+    let name = name.split_once('@').map_or(name, |(name, _)| name);
     let name = name.to_ascii_lowercase();
     Some(match name.as_str() {
         "help" | "start" => ChatCommand::Help,
@@ -247,6 +249,15 @@ mod tests {
         assert_eq!(parse("/Sessions"), Some(ChatCommand::Sessions));
         assert_eq!(parse("/status"), Some(ChatCommand::Status));
         assert_eq!(parse("/abort"), Some(ChatCommand::Abort));
+    }
+
+    #[test]
+    fn group_commands_may_name_the_bot() {
+        assert_eq!(parse("/new@VanoraBot"), Some(ChatCommand::New));
+        assert_eq!(
+            parse("/use@VanoraBot abc"),
+            Some(ChatCommand::Use("abc".to_owned()))
+        );
     }
 
     #[test]

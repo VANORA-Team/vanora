@@ -69,6 +69,14 @@ impl State {
         connection
             .busy_timeout(Duration::from_secs(5))
             .context("configure IM state busy timeout")?;
+        // Every outbound action writes the outbox twice. Write-ahead logging
+        // with normal sync avoids an fsync per write on the async workers.
+        let _mode: String = connection
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .context("enable IM state write-ahead logging")?;
+        connection
+            .pragma_update(None, "synchronous", "NORMAL")
+            .context("configure IM state sync mode")?;
         connection
             .execute_batch(SCHEMA)
             .context("create IM state schema")?;

@@ -9,13 +9,22 @@ use crate::telegram::{BotUser, CallbackQuery, Chat, Message, MessageDocument, Ph
 
 /// Telegram refuses bot downloads of files larger than this.
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+/// Longest sanitized file name kept, so the spool name stays a valid path
+/// component on every platform.
+const MAX_FILE_NAME_LEN: usize = 100;
+/// Longest extension kept when a file name is shortened.
+const MAX_EXTENSION_LEN: usize = 16;
 
 /// A file the adapter must download before publishing the message.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MediaRequest {
     pub file_id: String,
     pub kind: AttachmentKind,
+    /// The sanitized original name, reported to the bridge.
     pub name: String,
+    /// The spool file name: unique to this update and attachment, and a
+    /// single path component.
+    pub stored_name: String,
     pub mime: Option<String>,
     pub size: u64,
 }
@@ -44,6 +53,7 @@ pub fn message_event(
             file_id: photo.file_id.clone(),
             kind: AttachmentKind::Image,
             name: photo_name(photo),
+            stored_name: String::new(),
             mime: Some("image/jpeg".into()),
             size: photo.file_size.unwrap_or_default(),
         });
@@ -53,9 +63,15 @@ pub fn message_event(
             file_id: document.file_id.clone(),
             kind: AttachmentKind::File,
             name: document_name(document),
+            stored_name: String::new(),
             mime: document.mime_type.clone(),
             size: document.file_size.unwrap_or_default(),
         });
+    }
+    // Sanitized names collide (two `report.pdf`, or every non-ASCII name of
+    // one length); the update id is unique per bot.
+    for (index, request) in media.iter_mut().enumerate() {
+        request.stored_name = format!("{update_id}-{index}-{}", request.name);
     }
     let event = MessageEvent {
         event_id: update_id.to_string(),
@@ -79,12 +95,15 @@ pub fn message_event(
 ///
 /// Telegram also delivers callback queries without a message (inline mode) and
 /// without data; those carry no chat to answer into, so they are skipped.
+///
+/// `action_id` is the callback query id, which `answerCallbackQuery` needs;
+/// the button's data travels in `value`.
 pub fn action_event(query: &CallbackQuery) -> Option<ActionEvent> {
     let message = query.message.as_ref()?;
     let data = query.data.as_deref().filter(|data| !data.is_empty())?;
     Some(ActionEvent {
         event_id: query.id.clone(),
-        action_id: data.to_owned(),
+        action_id: query.id.clone(),
         chat: chat_ref(&message.chat, message.message_thread_id),
         sender: sender(Some(&query.from)),
         message_id: Some(message.message_id.to_string()),
@@ -227,8 +246,25 @@ fn sanitize_file_name(name: &str) -> String {
         .collect();
     match cleaned.as_str() {
         "" | "." | ".." => "attachment".into(),
-        _ => cleaned,
+        _ => shorten_file_name(cleaned),
     }
+}
+
+/// Cut a sanitized (ASCII) name to [`MAX_FILE_NAME_LEN`], keeping a short
+/// extension.
+fn shorten_file_name(name: String) -> String {
+    if name.len() <= MAX_FILE_NAME_LEN {
+        return name;
+    }
+    let extension = name
+        .rfind('.')
+        .map(|dot| &name[dot..])
+        .filter(|extension| extension.len() <= MAX_EXTENSION_LEN)
+        .unwrap_or_default();
+    format!(
+        "{}{extension}",
+        &name[..MAX_FILE_NAME_LEN - extension.len()]
+    )
 }
 
 #[cfg(test)]
@@ -450,6 +486,53 @@ mod tests {
         assert_eq!(sanitize_file_name(".."), "attachment");
     }
 
+    fn document_update(update_id: i64, file_name: &str) -> Update {
+        update(serde_json::json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id + 100,
+                "date": 22,
+                "from": { "id": 77, "first_name": "Ada" },
+                "chat": { "id": 77, "type": "private" },
+                "document": { "file_id": "doc", "file_unique_id": "u-doc", "file_name": file_name }
+            }
+        }))
+    }
+
+    fn stored_name(update: &Update) -> String {
+        let message = update.message.as_ref().expect("message");
+        let (_, media) = message_event(update.update_id, message, &bot());
+        media[0].stored_name.clone()
+    }
+
+    #[test]
+    fn spool_names_are_unique_per_update() {
+        let first = stored_name(&document_update(30, "report.pdf"));
+        let second = stored_name(&document_update(31, "report.pdf"));
+        assert_eq!(first, "30-0-report.pdf");
+        assert_ne!(first, second);
+
+        let chinese = stored_name(&document_update(32, "报告.pdf"));
+        let japanese = stored_name(&document_update(33, "資料.pdf"));
+        assert_ne!(chinese, japanese, "names that sanitize alike stay apart");
+        for name in [first, second, chinese, japanese] {
+            assert_eq!(
+                std::path::Path::new(&name).components().count(),
+                1,
+                "{name} is a single path component"
+            );
+        }
+    }
+
+    #[test]
+    fn long_names_are_shortened_but_keep_their_extension() {
+        let name = sanitize_file_name(&format!("{}.pdf", "a".repeat(300)));
+        assert_eq!(name.len(), MAX_FILE_NAME_LEN);
+        assert!(name.ends_with("a.pdf"));
+        let name = sanitize_file_name(&format!("x.{}", "b".repeat(300)));
+        assert_eq!(name.len(), MAX_FILE_NAME_LEN);
+    }
+
     #[test]
     fn a_callback_query_becomes_an_action_event() {
         let fixture = serde_json::json!({
@@ -470,7 +553,10 @@ mod tests {
         let query = update.callback_query.as_ref().expect("callback");
         let event = action_event(query).expect("action");
         assert_eq!(event.event_id, "cb-9");
-        assert_eq!(event.action_id, "act:1");
+        assert_eq!(
+            event.action_id, "cb-9",
+            "the bridge answers the press by its callback query id"
+        );
         assert_eq!(event.value, "act:1");
         assert_eq!(event.chat.id, "-42");
         assert_eq!(event.chat.thread_id.as_deref(), Some("4242"));

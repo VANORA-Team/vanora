@@ -14,6 +14,8 @@ const MESSAGE_EVENT: &str = "im.message.receive_v1";
 const CARD_ACTION_EVENT: &str = "card.action.trigger";
 /// Feishu timestamps below this are seconds rather than milliseconds.
 const MILLISECOND_THRESHOLD: i64 = 100_000_000_000;
+/// Longest spool file name derived from callback ids.
+const MAX_FILE_NAME_BYTES: usize = 128;
 
 /// One callback decoded from a request body.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,24 +54,49 @@ pub struct Mention {
     pub open_id: Option<String>,
 }
 
-/// Decode a callback body, decrypting it when Feishu wrapped it.
+/// Decode and interpret a callback body; see [`decode`] and [`interpret`].
+///
+/// `bot_open_id` is the bot's own open_id. A message counts as mentioning the
+/// bot only when one of its mentions carries that id, so without it no
+/// message is marked as a mention.
 pub fn parse(
     body: &[u8],
     encrypt_key: Option<&str>,
     verification_token: Option<&str>,
+    bot_open_id: Option<&str>,
 ) -> Result<Callback> {
-    let mut payload: Value =
-        serde_json::from_slice(body).context("decode the Feishu callback body")?;
-    if let Some(encrypted) = payload.get("encrypt").and_then(Value::as_str) {
-        let encrypt_key = encrypt_key
-            .context("Feishu sent an encrypted callback but FEISHU_ENCRYPT_KEY is not set")?;
-        let plaintext = crypto::decrypt(encrypt_key, encrypted)?;
-        payload = serde_json::from_slice(&plaintext)
-            .context("decode the decrypted Feishu callback body")?;
-    }
-    verify_token(&payload, verification_token)?;
+    let payload = decode(body, encrypt_key)?;
+    interpret(&payload, verification_token, bot_open_id)
+}
 
-    if payload.get("type").and_then(Value::as_str) == Some("url_verification") {
+/// Decode a callback body, decrypting it when Feishu wrapped it.
+pub fn decode(body: &[u8], encrypt_key: Option<&str>) -> Result<Value> {
+    let payload: Value = serde_json::from_slice(body).context("decode the Feishu callback body")?;
+    let Some(encrypted) = payload.get("encrypt").and_then(Value::as_str) else {
+        return Ok(payload);
+    };
+    let encrypt_key = encrypt_key
+        .context("Feishu sent an encrypted callback but FEISHU_ENCRYPT_KEY is not set")?;
+    let plaintext = crypto::decrypt(encrypt_key, encrypted)?;
+    serde_json::from_slice(&plaintext).context("decode the decrypted Feishu callback body")
+}
+
+/// Whether a decoded payload is Feishu's `url_verification` request, which
+/// Feishu sends without signature headers.
+pub fn is_url_verification(payload: &Value) -> bool {
+    payload.get("type").and_then(Value::as_str) == Some("url_verification")
+}
+
+/// Check the verification token of a decoded payload and turn it into a
+/// callback.
+pub fn interpret(
+    payload: &Value,
+    verification_token: Option<&str>,
+    bot_open_id: Option<&str>,
+) -> Result<Callback> {
+    verify_token(payload, verification_token)?;
+
+    if is_url_verification(payload) {
         let challenge = payload
             .get("challenge")
             .and_then(Value::as_str)
@@ -90,7 +117,9 @@ pub fn parse(
     );
     match event_type {
         Some(MESSAGE_EVENT) => Ok(Callback::Message(Box::new(normalize_message(
-            event, event_id,
+            event,
+            event_id,
+            bot_open_id,
         )?))),
         Some(CARD_ACTION_EVENT) => normalize_card_action(event, event_id, timestamp),
         Some(_) => Ok(Callback::Ignored("Feishu event type is not bridged")),
@@ -125,20 +154,67 @@ pub fn mentions(message: &Value) -> Vec<Mention> {
         .collect()
 }
 
+/// Whether any mention names the bot itself.
+pub fn mentions_bot(mentions: &[Mention], bot_open_id: Option<&str>) -> bool {
+    let Some(bot_open_id) = bot_open_id.filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    mentions
+        .iter()
+        .any(|mention| mention.open_id.as_deref() == Some(bot_open_id))
+}
+
 /// Replace Feishu mention placeholders with the names they stand for.
+///
+/// The text is scanned once, so a key is never matched inside a longer one
+/// (`@_user_1` inside `@_user_10`) and a substituted name is never rescanned.
 pub fn apply_mentions(text: &str, mentions: &[Mention]) -> String {
-    let mut resolved = text.to_owned();
-    for mention in mentions {
-        if mention.key.is_empty() || mention.name.is_empty() {
-            continue;
+    let mut keys = mentions
+        .iter()
+        .filter(|mention| !mention.key.is_empty() && !mention.name.is_empty())
+        .collect::<Vec<_>>();
+    // Prefer the longest key when one key is a prefix of another.
+    keys.sort_by_key(|mention| std::cmp::Reverse(mention.key.len()));
+    let mut resolved = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(next) = rest.chars().next() {
+        let matched = keys.iter().find(|mention| {
+            rest.starts_with(mention.key.as_str())
+                && !continues_key(&mention.key, &rest[mention.key.len()..])
+        });
+        match matched {
+            Some(mention) => {
+                resolved.push('@');
+                resolved.push_str(&mention.name);
+                rest = &rest[mention.key.len()..];
+            }
+            None => {
+                resolved.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
         }
-        resolved = resolved.replace(&mention.key, &format!("@{}", mention.name));
     }
     resolved
 }
 
+/// Whether `after` extends a numbered key such as `@_user_1` into another.
+fn continues_key(key: &str, after: &str) -> bool {
+    key.ends_with(|c: char| c.is_ascii_digit()) && after.starts_with(|c: char| c.is_ascii_digit())
+}
+
 /// The text of a message body, in the dialect the message type uses.
+///
+/// Message types the bridge cannot receive are described in a short note, so
+/// the bridge never sees an empty message.
 pub fn message_text(message_type: &str, content: &Value) -> String {
+    let named = |kind: &str| match content
+        .get("file_name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+    {
+        Some(name) => format!("[{kind} \"{name}\" was not forwarded]"),
+        None => format!("[{kind} was not forwarded]"),
+    };
     match message_type {
         "text" => content
             .get("text")
@@ -146,8 +222,36 @@ pub fn message_text(message_type: &str, content: &Value) -> String {
             .unwrap_or_default()
             .to_owned(),
         "post" => post_text(content),
-        _ => String::new(),
+        // The image itself travels as an attachment.
+        "image" => String::new(),
+        "file" => named("file"),
+        "media" => named("video"),
+        "audio" => "[audio message was not forwarded]".to_owned(),
+        "sticker" => "[sticker]".to_owned(),
+        "" => "[message was not forwarded]".to_owned(),
+        other => format!("[{other} message was not forwarded]"),
     }
+}
+
+/// A spool file name built from callback ids: only ASCII letters, digits,
+/// `-`, `_` and `.`, never starting with a dot, and bounded in length.
+pub fn sanitize_file_name(name: &str) -> String {
+    let sanitized = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let mut sanitized = sanitized.trim_start_matches('.').to_owned();
+    sanitized.truncate(MAX_FILE_NAME_BYTES);
+    if sanitized.is_empty() {
+        sanitized.push_str("attachment");
+    }
+    sanitized
 }
 
 /// Convert a Feishu timestamp field into milliseconds since the Unix epoch.
@@ -198,7 +302,11 @@ fn verify_token(payload: &Value, expected: Option<&str>) -> Result<()> {
     }
 }
 
-fn normalize_message(event: &Value, event_id: &str) -> Result<NormalizedMessage> {
+fn normalize_message(
+    event: &Value,
+    event_id: &str,
+    bot_open_id: Option<&str>,
+) -> Result<NormalizedMessage> {
     let message = event
         .get("message")
         .context("Feishu message event has no message body")?;
@@ -221,7 +329,7 @@ fn normalize_message(event: &Value, event_id: &str) -> Result<NormalizedMessage>
         let attachment = attachments.len();
         attachments.push(Attachment {
             kind: AttachmentKind::Image,
-            name: format!("{message_id}-{file_key}"),
+            name: sanitize_file_name(&format!("{message_id}-{file_key}")),
             mime: None,
             size: 0,
             path: None,
@@ -249,7 +357,7 @@ fn normalize_message(event: &Value, event_id: &str) -> Result<NormalizedMessage>
             text,
             attachments,
             reply_to: optional_str(message, "parent_id"),
-            mention: !mentions.is_empty(),
+            mention: mentions_bot(&mentions, bot_open_id),
             timestamp_ms: timestamp_ms(message.get("create_time")),
             chat_capabilities: None,
         },
@@ -480,8 +588,24 @@ mod tests {
         })
     }
 
+    /// The bot's own open_id in these fixtures.
+    const BOT: &str = "ou_bot";
+
     fn parse_value(value: Value) -> Result<Callback> {
-        parse(&serde_json::to_vec(&value).expect("json"), None, None)
+        parse(
+            &serde_json::to_vec(&value).expect("json"),
+            None,
+            None,
+            Some(BOT),
+        )
+    }
+
+    fn mention(key: &str, name: &str, open_id: &str) -> Mention {
+        Mention {
+            key: key.into(),
+            name: name.into(),
+            open_id: Some(open_id.into()),
+        }
     }
 
     #[test]
@@ -653,24 +777,52 @@ mod tests {
             "token": "verify-token"
         });
         assert_eq!(
-            parse(&serde_json::to_vec(&payload).expect("json"), None, None).expect("parse"),
+            parse(
+                &serde_json::to_vec(&payload).expect("json"),
+                None,
+                None,
+                None
+            )
+            .expect("parse"),
             Callback::Challenge("challenge-value".into())
         );
     }
 
     #[test]
+    fn encrypted_url_verification_is_decoded_and_checked() {
+        let key = "encrypt-key";
+        let inner = serde_json::to_vec(&json!({
+            "type": "url_verification",
+            "challenge": "enc-challenge",
+            "token": "verify-token"
+        }))
+        .expect("json");
+        let body = serde_json::to_vec(&json!({
+            "encrypt": crypto::encrypt(key, &[1u8; 16], &inner)
+        }))
+        .expect("json");
+        let payload = decode(&body, Some(key)).expect("decode");
+        assert!(is_url_verification(&payload));
+        assert_eq!(
+            interpret(&payload, Some("verify-token"), None).expect("challenge"),
+            Callback::Challenge("enc-challenge".into())
+        );
+        let error = interpret(&payload, Some("other-token"), None).expect_err("token");
+        assert!(error.to_string().contains("verification token"));
+    }
+
+    #[test]
     fn encrypted_callbacks_are_decrypted_before_parsing() {
-        use base64::Engine;
-        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let key = "app-encrypt-key";
         let inner = serde_json::to_vec(&json!({
             "schema": "2.0",
             "header": { "event_id": "ev_enc", "event_type": "im.message.receive_v1" },
             "event": message_event()["event"].clone()
         }))
         .expect("json");
-        let envelope = encrypt_for_test(&key, &inner);
+        let envelope = crypto::encrypt(key, &[3u8; 16], &inner);
         let body = serde_json::to_vec(&json!({ "encrypt": envelope })).expect("json");
-        let Callback::Message(message) = parse(&body, Some(&key), None).expect("parse") else {
+        let Callback::Message(message) = parse(&body, Some(key), None, None).expect("parse") else {
             panic!("expected a message callback");
         };
         assert_eq!(message.event.event_id, "ev_enc");
@@ -679,16 +831,16 @@ mod tests {
     #[test]
     fn encrypted_callbacks_require_the_key() {
         let body = serde_json::to_vec(&json!({ "encrypt": "AAAA" })).expect("json");
-        let error = parse(&body, None, None).expect_err("missing key");
+        let error = parse(&body, None, None, None).expect_err("missing key");
         assert!(error.to_string().contains("FEISHU_ENCRYPT_KEY"));
     }
 
     #[test]
     fn verification_tokens_are_enforced() {
         let body = serde_json::to_vec(&message_event()).expect("json");
-        parse(&body, None, Some("verify-token")).expect("matching token");
+        parse(&body, None, Some("verify-token"), None).expect("matching token");
 
-        let error = parse(&body, None, Some("other-token")).expect_err("mismatch");
+        let error = parse(&body, None, Some("other-token"), None).expect_err("mismatch");
         assert!(error.to_string().contains("verification token"));
 
         let mut missing = message_event();
@@ -697,7 +849,7 @@ mod tests {
             .expect("header")
             .remove("token");
         let body = serde_json::to_vec(&missing).expect("json");
-        let error = parse(&body, None, Some("verify-token")).expect_err("missing");
+        let error = parse(&body, None, Some("verify-token"), None).expect_err("missing");
         assert!(error.to_string().contains("no verification token"));
     }
 
@@ -732,24 +884,112 @@ mod tests {
         let content = json!({ "image_key": "img_v2_single" });
         assert_eq!(image_keys("image", &content), vec!["img_v2_single"]);
         assert!(image_keys("file", &content).is_empty());
-        assert_eq!(message_text("file", &content), "");
+        assert_eq!(message_text("image", &content), "");
     }
 
-    fn encrypt_for_test(key_b64: &str, plaintext: &[u8]) -> String {
-        use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
-        use base64::{Engine, engine::general_purpose::STANDARD};
+    #[test]
+    fn only_mentions_of_the_bot_count() {
+        let mut value = message_event();
+        value["event"]["message"]["mentions"] = json!([
+            { "key": "@_user_1", "id": { "open_id": "ou_someone" }, "name": "Someone" }
+        ]);
+        let Callback::Message(message) = parse_value(value.clone()).expect("parse") else {
+            panic!("expected a message callback");
+        };
+        assert!(!message.event.mention);
+        assert_eq!(message.event.text, "@Someone ping");
 
-        let key = STANDARD.decode(key_b64).expect("key");
-        let iv = [3u8; 16];
-        let mut buffer = vec![0u8; plaintext.len() + 16];
-        buffer[..plaintext.len()].copy_from_slice(plaintext);
-        let ciphertext = cbc::Encryptor::<aes::Aes256>::new_from_slices(&key, &iv)
-            .expect("key and IV")
-            .encrypt_padded::<Pkcs7>(&mut buffer, plaintext.len())
-            .expect("encrypt")
-            .to_vec();
-        let mut envelope = iv.to_vec();
-        envelope.extend_from_slice(&ciphertext);
-        STANDARD.encode(envelope)
+        // Without the bot's identity nothing counts as a mention.
+        let body = serde_json::to_vec(&message_event()).expect("json");
+        let Callback::Message(message) = parse(&body, None, None, None).expect("parse") else {
+            panic!("expected a message callback");
+        };
+        assert!(!message.event.mention);
+
+        assert!(mentions_bot(
+            &[mention("@_user_1", "Vanora", BOT)],
+            Some(BOT)
+        ));
+        assert!(!mentions_bot(
+            &[mention("@_user_1", "Vanora", BOT)],
+            Some("")
+        ));
+    }
+
+    #[test]
+    fn mention_keys_do_not_match_inside_longer_keys() {
+        let mentions = (1..=10)
+            .map(|index| mention(&format!("@_user_{index}"), &format!("u{index}"), "ou"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            apply_mentions("@_user_1 @_user_10 @_user_2!", &mentions),
+            "@u1 @u10 @u2!"
+        );
+        // A key with no entry is left alone even when a shorter key prefixes it.
+        assert_eq!(apply_mentions("@_user_12", &mentions[..1]), "@_user_12");
+        // Substituted names are not scanned again.
+        let tricky = [
+            mention("@_user_1", "@_user_2", "ou_1"),
+            mention("@_user_2", "two", "ou_2"),
+        ];
+        assert_eq!(apply_mentions("@_user_1", &tricky), "@@_user_2");
+        assert_eq!(apply_mentions("你好 @_user_2", &tricky), "你好 @two");
+    }
+
+    #[test]
+    fn unsupported_message_types_carry_a_note() {
+        assert_eq!(
+            message_text(
+                "file",
+                &json!({ "file_key": "f", "file_name": "report.pdf" })
+            ),
+            "[file \"report.pdf\" was not forwarded]"
+        );
+        assert_eq!(
+            message_text("media", &json!({ "file_key": "f" })),
+            "[video was not forwarded]"
+        );
+        assert_eq!(
+            message_text("audio", &json!({ "file_key": "f" })),
+            "[audio message was not forwarded]"
+        );
+        assert_eq!(message_text("sticker", &json!({})), "[sticker]");
+        assert_eq!(
+            message_text("share_chat", &json!({})),
+            "[share_chat message was not forwarded]"
+        );
+
+        let mut value = message_event();
+        value["event"]["message"]["message_type"] = json!("file");
+        value["event"]["message"]["content"] =
+            json!(r#"{"file_key":"file_v2_1","file_name":"notes.txt"}"#);
+        let Callback::Message(message) = parse_value(value).expect("parse") else {
+            panic!("expected a message callback");
+        };
+        assert_eq!(message.event.text, "[file \"notes.txt\" was not forwarded]");
+        assert!(message.event.attachments.is_empty());
+    }
+
+    #[test]
+    fn spool_names_are_sanitized() {
+        assert_eq!(sanitize_file_name("om_1-img_v2_1"), "om_1-img_v2_1");
+        assert_eq!(sanitize_file_name("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(sanitize_file_name("..\\x:y"), "_x_y");
+        assert_eq!(sanitize_file_name("..."), "attachment");
+        assert_eq!(sanitize_file_name(&"a".repeat(500)).len(), 128);
+
+        let mut value = message_event();
+        value["event"]["message"]["message_id"] = json!("om_1/../../x");
+        value["event"]["message"]["message_type"] = json!("image");
+        value["event"]["message"]["content"] = json!(r#"{"image_key":"img/../../y"}"#);
+        let Callback::Message(message) = parse_value(value).expect("parse") else {
+            panic!("expected a message callback");
+        };
+        assert_eq!(
+            message.event.attachments[0].name,
+            "om_1_.._.._x-img_.._.._y"
+        );
+        // The download still names the resource by its real ids.
+        assert_eq!(message.downloads[0].file_key, "img/../../y");
     }
 }
