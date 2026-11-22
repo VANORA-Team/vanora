@@ -36,6 +36,7 @@ required-features = ["agent-sandbox/windows-programs"]
 agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox" }
 anyhow.workspace = true
 clap = { version = "=4.6.7", features = ["derive"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 vanora-channel-discord = { path = "../vanora-channel-discord" }

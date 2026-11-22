@@ -2536,8 +2536,9 @@ struct Transcript {
     text_revision: u64,
     /// The laid-out transcript: blocks, their wrapped rows and the per-block line starts.
     layout: RefCell<Option<TranscriptLayout>>,
-    /// Set whenever an input the layout was built from changes, so the next frame lays it out again.
-    layout_dirty: std::cell::Cell<bool>,
+    /// The shortest length [`Transcript::truncate_text`] cut the text back to since the last
+    /// layout, so the next one re-parses the blocks that held the text that is gone.
+    truncated_to: std::cell::Cell<Option<usize>>,
 }
 
 impl Default for Transcript {
@@ -2557,7 +2558,7 @@ impl Default for Transcript {
             detail_revisions: BTreeMap::new(),
             text_revision: 0,
             layout: RefCell::new(None),
-            layout_dirty: std::cell::Cell::new(true),
+            truncated_to: std::cell::Cell::new(None),
         }
     }
 }
@@ -2627,6 +2628,22 @@ impl Transcript {
 
     fn note_text_change(&mut self) {
         self.text_revision = self.text_revision.wrapping_add(1);
+    }
+
+    /// Cuts the text back to `len` bytes, the way a retried or corrected stream drops what it had
+    /// streamed. The layout only re-parses the text past the blocks it keeps, so the cut is recorded
+    /// for it to drop the blocks that held the removed text.
+    fn truncate_text(&mut self, len: usize) {
+        if len >= self.text.len() {
+            return;
+        }
+        self.text.truncate(len);
+        self.note_text_change();
+        let cut = self
+            .truncated_to
+            .get()
+            .map_or(len, |earlier| earlier.min(len));
+        self.truncated_to.set(Some(cut));
     }
 
     fn note_detail_change(&mut self, detail_id: u64) {
@@ -3089,6 +3106,7 @@ impl Transcript {
         f(&RenderedTranscript {
             blocks: &cache.blocks,
             line_starts: &cache.line_starts,
+            plain: &cache.plain,
             tool_detail_lines: &cache.tool_detail_lines,
             user_prompt_lines: &cache.user_prompt_lines,
             thinking_hit_lines: &cache.thinking_hit_lines,
@@ -3097,27 +3115,29 @@ impl Transcript {
         })
     }
 
-    /// Marks the layout stale when the settings it was built from change, so laying out never has to
-    /// compare them again.
-    fn set_render_key(&self, key: &RenderKey) {
-        let stale = match self.layout.borrow().as_ref() {
-            None => true,
-            Some(cache) => cache.key != *key,
-        };
-        if stale {
-            self.layout_dirty.set(true);
-        }
-    }
-
+    /// Brings the layout up to date with the text, the tool details and `key`.
+    ///
+    /// A key that only expands, collapses or moves the focus between tool cards renders the blocks
+    /// of those cards again; any other setting lays the whole transcript out again.
     fn refresh_render_cache(&self, key: &RenderKey) {
-        self.set_render_key(key);
+        let truncated_to = self.truncated_to.take();
         let mut slot = self.layout.borrow_mut();
-        let rebuild = slot.is_none() || self.layout_dirty.replace(false);
-        if rebuild {
-            *slot = Some(self.build_render_cache(key));
-            return;
+        let cache = match slot.as_mut() {
+            Some(cache) if cache.key == *key || cache.key.differs_only_in_tool_cards(key) => cache,
+            _ => {
+                *slot = Some(self.build_render_cache(key));
+                return;
+            }
+        };
+        let mut dirty_from = None;
+        if let Some(len) = truncated_to {
+            // The blocks the cut reached hold text that is gone; the tail refresh below parses
+            // the text again from the first of them.
+            cache.reopen_at(len);
         }
-        let cache = slot.as_mut().expect("render cache is present");
+        if cache.key != *key {
+            dirty_from = self.refresh_render_cache_tool_cards(cache, key);
+        }
         debug_assert!(cache.blocks.iter().all(|block| {
             block.hide_thinking == cache.key.hide_thinking
                 && block.expanded
@@ -3140,9 +3160,9 @@ impl Transcript {
                     | TranscriptBlockKind::Bash => true,
                 }
         }));
-        let mut dirty_from = None;
         if cache.text_revision != self.text_revision || cache.text_len != self.text.len() {
-            dirty_from = Some(self.refresh_render_cache_tail(cache, key));
+            let index = self.refresh_render_cache_tail(cache, key);
+            dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
         }
         if let Some(index) = self.refresh_render_cache_tool_details(cache, key) {
             dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
@@ -3183,6 +3203,7 @@ impl Transcript {
             thinking_hit_lines: Vec::new(),
             summary_card_hit_lines: Vec::new(),
             focused_line: None,
+            plain: RefCell::default(),
         };
         cache.adopt_tail_state();
         cache.refresh_summaries();
@@ -3247,35 +3268,66 @@ impl Transcript {
             if !stale {
                 continue;
             }
-            let accumulated_ends_with_newline = index
-                .checked_sub(1)
-                .and_then(|previous| cache.blocks.get(previous))
-                .is_some_and(|block| {
-                    block
-                        .content
-                        .rows
-                        .last()
-                        .is_some_and(widgets::text::is_blank_row)
-                });
-            let (content, tools) =
-                self.render_cached_block(&cache.blocks[index], key, accumulated_ends_with_newline);
-            let is_last = index + 1 == cache.blocks.len();
-            let block = &mut cache.blocks[index];
-            block.content = content;
-            block.tools = tools;
-            block.set_lines(key.width, is_last);
-            first_rebuilt = Some(index);
+            self.rerender_cached_block(cache, index, key);
+            first_rebuilt.get_or_insert(index);
         }
         first_rebuilt
     }
 
-    /// The card rows of one tool detail, reused while everything they are built from is unchanged.
+    /// Adopts `key`, whose settings differ from the layout's only in the tool cards it expands or
+    /// focuses, by rendering again the blocks of the cards that changed. Returns the index of the
+    /// first block it rebuilt.
+    fn refresh_render_cache_tool_cards(
+        &self,
+        cache: &mut TranscriptLayout,
+        key: &RenderKey,
+    ) -> Option<usize> {
+        debug_assert!(cache.key.differs_only_in_tool_cards(key));
+        let previous = std::mem::replace(&mut cache.key, key.clone());
+        let mut first_rebuilt = None;
+        for index in 0..cache.blocks.len() {
+            let changed = cache.blocks[index]
+                .tools
+                .iter()
+                .any(|tool| previous.tool_card_changes(key, tool.id));
+            if !changed {
+                continue;
+            }
+            self.rerender_cached_block(cache, index, key);
+            first_rebuilt.get_or_insert(index);
+        }
+        first_rebuilt
+    }
+
+    /// Renders block `index` again from its own text range, with the parse state it started from.
+    fn rerender_cached_block(&self, cache: &mut TranscriptLayout, index: usize, key: &RenderKey) {
+        let accumulated_ends_with_newline = index
+            .checked_sub(1)
+            .and_then(|previous| cache.blocks.get(previous))
+            .is_some_and(|block| {
+                block
+                    .content
+                    .rows
+                    .last()
+                    .is_some_and(widgets::text::is_blank_row)
+            });
+        let (content, tools) =
+            self.render_cached_block(&cache.blocks[index], key, accumulated_ends_with_newline);
+        let is_last = index + 1 == cache.blocks.len();
+        let block = &mut cache.blocks[index];
+        block.expanded = tools.iter().any(|tool| key.is_expanded(tool.id));
+        block.focused = tools.iter().any(|tool| key.focused == Some(tool.id));
+        block.content = content;
+        block.tools = tools;
+        block.set_lines(key.width, is_last);
+    }
+
+    /// The card rows of one tool detail.
     ///
-    /// A card re-renders whenever its block is rebuilt, and rebuilding one block (an expanded or
-    /// focused detail, a resumed history) replays the parse over every block. A card that the
-    /// rebuild did not change, a finished card with a large output above all, would sanitize and
-    /// wrap that output again for nothing, so its rows are kept per detail revision and per render
-    /// key and copied forward instead.
+    /// A card renders again whenever its block is rebuilt, and a full layout (a new width, a
+    /// thinking or summary toggle) rebuilds every block, so the rows are not kept between layouts:
+    /// a theme reload changes their colours without telling the layout. The collapsed card reads
+    /// only the output rows it shows, which keeps a full layout cheap.
     fn tool_card_rows(
         &self,
         detail_id: u64,
@@ -3495,6 +3547,38 @@ impl RenderKey {
 
     fn is_expanded(&self, detail_id: u64) -> bool {
         self.all_tool_details_expanded || self.expanded.binary_search(&detail_id).is_ok()
+    }
+
+    /// Whether laying the transcript out with `other` only changes which tool cards are expanded or
+    /// focused. Only a card's own rows read those, so the blocks of the cards that changed are the
+    /// only ones to render again.
+    fn differs_only_in_tool_cards(&self, other: &Self) -> bool {
+        // Destructured so a new field has to say whether it is a tool card setting.
+        let Self {
+            width,
+            hide_thinking,
+            toggled_thinking,
+            summary_cards_expanded,
+            toggled_summary_cards,
+            tool_details_key,
+            workspace_root,
+            expanded: _,
+            all_tool_details_expanded: _,
+            focused: _,
+        } = self;
+        *width == other.width
+            && *hide_thinking == other.hide_thinking
+            && *toggled_thinking == other.toggled_thinking
+            && *summary_cards_expanded == other.summary_cards_expanded
+            && *toggled_summary_cards == other.toggled_summary_cards
+            && *tool_details_key == other.tool_details_key
+            && *workspace_root == other.workspace_root
+    }
+
+    /// Whether the card of `detail_id` renders differently under `other`.
+    fn tool_card_changes(&self, other: &Self, detail_id: u64) -> bool {
+        self.is_expanded(detail_id) != other.is_expanded(detail_id)
+            || (self.focused == Some(detail_id)) != (other.focused == Some(detail_id))
     }
 
     /// Whether thinking run `run` renders its content, `hide_thinking` flipped by its own toggle.
@@ -3766,6 +3850,20 @@ struct TranscriptLayout {
     /// Every transcript line a summary card occupies, so a click anywhere on the card toggles it.
     summary_card_hit_lines: Vec<(EntryId, usize)>,
     focused_line: Option<usize>,
+    /// The visible text of the laid-out rows, extracted when a frame first asks for it.
+    plain: RefCell<PlainRows>,
+}
+
+/// The visible text of the laid-out rows, one entry per row.
+///
+/// An open search and a live selection read the text of the whole document on every frame, so it
+/// is kept between frames: an unchanged document is shared, and a changed one extracts the rows
+/// from the first block that changed onwards.
+#[derive(Default)]
+struct PlainRows {
+    rows: Arc<Vec<String>>,
+    /// How many leading entries of `rows` still hold the text of the rows laid out now.
+    valid: usize,
 }
 
 impl TranscriptLayout {
@@ -3793,6 +3891,16 @@ impl TranscriptLayout {
         }
     }
 
+    /// Points the re-parse of the open tail at the first block whose text reaches past `len`, so
+    /// the tail refresh drops that block and every block after it and parses their text again.
+    fn reopen_at(&mut self, len: usize) {
+        let Some(first) = self.blocks.iter().position(|block| block.text_end > len) else {
+            return;
+        };
+        self.blocks.truncate(first + 1);
+        self.adopt_tail_state();
+    }
+
     fn refresh_summaries(&mut self) {
         self.refresh_summaries_from(0);
     }
@@ -3811,6 +3919,8 @@ impl TranscriptLayout {
             line_starts.push(0);
         }
         let mut line = *line_starts.last().expect("line starts has the first entry");
+        let plain = self.plain.get_mut();
+        plain.valid = plain.valid.min(line);
         tool_detail_lines.retain(|(_, tool_line)| *tool_line < line);
         user_prompt_lines.retain(|prompt_line| *prompt_line < line);
         thinking_hit_lines.retain(|(_, hit_line)| *hit_line < line);
@@ -3886,6 +3996,7 @@ pub(crate) struct RenderedTranscript<'a> {
     blocks: &'a [CachedBlock],
     line_starts: &'a [usize],
     /// The visible text of every cached row, indexed by transcript line.
+    plain: &'a RefCell<PlainRows>,
     tool_detail_lines: &'a [(u64, usize)],
     user_prompt_lines: &'a [usize],
     thinking_hit_lines: &'a [(usize, usize)],
@@ -3954,6 +4065,21 @@ impl RenderedTranscript<'_> {
 
     pub(crate) fn focused_line(&self) -> Option<usize> {
         self.focused_line
+    }
+
+    /// The visible text of every row, `line_count` entries, extracting only the rows that changed
+    /// since a frame last asked for it.
+    pub(crate) fn plain_rows(&self) -> Arc<Vec<String>> {
+        let mut plain = self.plain.borrow_mut();
+        let rows = self.line_count();
+        if plain.valid < rows || plain.rows.len() != rows {
+            let valid = plain.valid.min(rows).min(plain.rows.len());
+            let text = Arc::make_mut(&mut plain.rows);
+            text.truncate(valid);
+            text.extend((valid..rows).map(|index| line_text(self.line(index))));
+            plain.valid = rows;
+        }
+        Arc::clone(&plain.rows)
     }
 }
 
@@ -7434,7 +7560,7 @@ impl App {
                 ..
             } => {
                 if let Some(start_offset) = self.retry_stream_start_offset.take() {
-                    self.transcript.text.truncate(start_offset);
+                    self.transcript.truncate_text(start_offset);
                     self.streaming_text_content = None;
                     self.streaming_thinking.clear();
                     self.streaming_tool_calls.clear();
@@ -7773,7 +7899,7 @@ impl App {
                 self.transcript
                     .push_escaped_str(&escaped_final[streaming.streamed.len()..]);
             } else if escaped_final != streaming.streamed {
-                self.transcript.text.truncate(streaming.start_offset);
+                self.transcript.truncate_text(streaming.start_offset);
                 self.transcript.push_escaped_str(&escaped_final);
             }
         }
@@ -10890,7 +11016,8 @@ impl TerminationSignal {
 /// terminal already delivered. A key burst is drained as one batch so the loop applies the keys
 /// that arrived before it paints once: pi reads a block of stdin and renders the result, and a
 /// slow paint must not leave keys waiting in the tty after the user released the key. A pointer
-/// drag is folded into its newest sample because the handlers place the pointer by position.
+/// drag is folded into its newest sample because the handlers place the pointer by position, and
+/// a run of resizes into the last size for the same reason.
 fn drain_terminal_events(
     deferred: &mut VecDeque<Event>,
     pending_input: &mut VecDeque<u8>,
@@ -10915,13 +11042,18 @@ fn drain_terminal_events(
         let Ok(event) = terminal_rx.try_recv() else {
             break;
         };
-        if is_pointer_motion(&event) {
+        // A pointer that reports every cell would otherwise queue one frame per sample: a drag
+        // would trail the pointer and keep moving after the button is released. The handlers
+        // place the pointer by position, so only the newest sample is worth painting. A window
+        // being resized reports every size it passes through, and each one lays the whole
+        // transcript out again at its width, so only the size the terminal ends on is applied.
+        if is_pointer_motion(&event) || matches!(event, Event::Resize(..)) {
             let mut latest = event;
-            for _ in 0..MAX_COALESCED_MOTION {
+            for _ in 0..MAX_COALESCED_EVENTS {
                 let Ok(pending) = terminal_rx.try_recv() else {
                     break;
                 };
-                match coalesce_pointer_motion(pending) {
+                match coalesce_repeated_event(&latest, pending) {
                     Ok(newest) => latest = newest,
                     Err(queued_event) => {
                         deferred.push_front(queued_event);
@@ -10952,8 +11084,8 @@ fn is_key_press(event: &Event) -> bool {
     )
 }
 
-/// The most motion samples one loop iteration folds into a single paint.
-const MAX_COALESCED_MOTION: usize = 256;
+/// The most motion samples or resizes one loop iteration folds into a single paint.
+const MAX_COALESCED_EVENTS: usize = 256;
 
 /// Whether `event` moves the pointer without changing the buttons or the wheel.
 fn is_pointer_motion(event: &Event) -> bool {
@@ -10967,18 +11099,19 @@ fn is_pointer_motion(event: &Event) -> bool {
     )
 }
 
-/// Folds one waiting event into a pointer batch.
+/// Folds one waiting event into a batch of pointer motion or of resizes.
 ///
 /// The newest motion sample replaces the one the batch kept, so a drag that reported ten cells
-/// ends on the tenth. Any other event ends the batch and goes back to the caller, which queues it
-/// for the next iteration: a press, a release, a key, or a wheel step all change something the
-/// dropped samples could not.
-fn coalesce_pointer_motion(pending: Event) -> std::result::Result<Event, Event> {
-    if is_pointer_motion(&pending) {
-        Ok(pending)
+/// ends on the tenth, and the newest size replaces an older one. Any other event ends the batch and
+/// goes back to the caller, which queues it for the next iteration: a press, a release, a key, or a
+/// wheel step all change something the dropped samples could not.
+fn coalesce_repeated_event(latest: &Event, pending: Event) -> std::result::Result<Event, Event> {
+    let same_kind = if is_pointer_motion(latest) {
+        is_pointer_motion(&pending)
     } else {
-        Err(pending)
-    }
+        matches!(latest, Event::Resize(..)) && matches!(pending, Event::Resize(..))
+    };
+    if same_kind { Ok(pending) } else { Err(pending) }
 }
 
 /// Turn bytes cached by the startup palette query back into the keys they
@@ -13027,21 +13160,28 @@ pub(crate) struct TranscriptText {
 
 impl TranscriptText {
     fn from_lines(lines: &TranscriptLines<'_>) -> Self {
-        let prefix: Vec<String> = lines.prefix.iter().map(line_text).collect();
-        let cached_rows = lines.cached.map_or(0, RenderedTranscript::line_count);
         Self {
-            prefix: prefix.clone(),
-            cached: Arc::new(
-                (0..cached_rows)
-                    .map(|index| line_text(lines.line(prefix.len() + index)))
-                    .collect(),
-            ),
+            prefix: lines.prefix.iter().map(line_text).collect(),
+            cached: lines
+                .cached
+                .map_or_else(Arc::default, RenderedTranscript::plain_rows),
             extra: lines.extra.iter().map(line_text).collect(),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.prefix.is_empty() && self.cached.is_empty() && self.extra.is_empty()
+    }
+
+    /// Whether `other` holds the same rows, without comparing the whole document.
+    ///
+    /// The laid-out rows are shared between frames while the layout is unchanged and copied
+    /// before any change while another holder still has them, so a holder sharing them holds the
+    /// rows of the same layout; the rows around them are few and compared directly.
+    pub(crate) fn same_rows(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cached, &other.cached)
+            && self.prefix == other.prefix
+            && self.extra == other.extra
     }
 
     /// Builds the text of a document from its rows, for tests that do not paint a frame.
@@ -14740,6 +14880,8 @@ fn validate_provider_api(provider: &ProviderKind, api: Option<ProviderApi>) -> R
     Ok(())
 }
 
+#[cfg(test)]
+mod perf_bench;
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;

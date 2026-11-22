@@ -505,7 +505,19 @@ impl BundledAdapter {
 /// memory.
 const CLI_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// Makes `ring` the rustls backend of every TLS connection this process opens without naming one.
+///
+/// The binary links both rustls backends (reqwest and the session client use `ring`, the AWS SDK
+/// `aws-lc-rs`), and with both linked rustls has no default of its own: anything that builds its
+/// TLS config without a provider panics, as the OpenAI Codex WebSocket and the HTTPS listener do.
+/// `ring` is the backend the rest of the process already uses. A provider that is already
+/// installed stays.
+fn install_tls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 fn main() -> ExitCode {
+    install_tls_crypto_provider();
     let cli = thread::Builder::new()
         .name("vanora".into())
         .stack_size(CLI_THREAD_STACK_BYTES)
@@ -2197,6 +2209,30 @@ fn json_session_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This test binary links both rustls backends like `vanora` does, so a TLS config built
+    /// without naming a provider (tokio-tungstenite's `connect_async`, the HTTPS listener) only
+    /// works once `main` has installed one.
+    #[test]
+    fn tls_configs_without_a_provider_build_on_ring() {
+        install_tls_crypto_provider();
+        let installed = rustls::crypto::CryptoProvider::get_default()
+            .expect("main installs a process-wide provider");
+        let groups = |provider: &rustls::crypto::CryptoProvider| {
+            provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            groups(installed),
+            groups(&rustls::crypto::ring::default_provider()),
+            "the installed provider is ring"
+        );
+        let _ = rustls::ClientConfig::builder();
+        let _ = rustls::ServerConfig::builder();
+    }
 
     #[test]
     fn plan_approval_keys_map_to_plan_decisions() {

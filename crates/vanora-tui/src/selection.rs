@@ -371,18 +371,20 @@ pub(crate) fn line_text(line: &Line<'_>) -> String {
     let mut text = String::new();
     for span in &line.spans {
         let mut rest = span.content.as_ref();
-        while !rest.is_empty() {
-            if let Some(len) = terminal_escape_sequence_len(rest) {
-                rest = &rest[len..];
-                continue;
+        // A sequence can only start at an ESC, and ESC is a control character, which a grapheme
+        // boundary always surrounds, so the text between two ESCs is copied whole.
+        while let Some(escape) = rest.find('\x1b') {
+            text.push_str(&rest[..escape]);
+            rest = &rest[escape..];
+            match terminal_escape_sequence_len(rest) {
+                Some(len) => rest = &rest[len..],
+                None => {
+                    text.push('\x1b');
+                    rest = &rest['\x1b'.len_utf8()..];
+                }
             }
-            let grapheme = rest
-                .graphemes(true)
-                .next()
-                .expect("a non-empty string has a grapheme");
-            text.push_str(grapheme);
-            rest = &rest[grapheme.len()..];
         }
+        text.push_str(rest);
     }
     text
 }

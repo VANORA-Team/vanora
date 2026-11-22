@@ -76,10 +76,13 @@ struct Token {
 }
 
 fn wrap_line(source: &Line<'static>, width: usize) -> Vec<Line<'static>> {
-    let (glyphs, links) = glyphs_of(source);
-    if row_width(&glyphs) <= width {
+    // Most rows fit, and those come back unchanged, so the width is measured before any glyph is
+    // built: building them allocates one string per grapheme, which a long transcript pays for every
+    // row it lays out.
+    if glyphs_width(source) <= width {
         return vec![source.clone()];
     }
+    let (glyphs, links) = glyphs_of(source);
     let mut rows: Vec<Vec<Glyph>> = Vec::new();
     let mut current: Vec<Glyph> = Vec::new();
     let mut current_width = 0usize;
@@ -162,6 +165,23 @@ fn glyphs_of(line: &Line<'_>) -> (Vec<Glyph>, Vec<(String, String)>) {
         }
     }
     (glyphs, links)
+}
+
+/// The columns the glyphs [`glyphs_of`] builds for `line` add up to, without building them.
+fn glyphs_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| {
+            let content: &str = &span.content;
+            let text = link_cell(content).map_or(content, |(_, label, _)| label);
+            // Every printable ASCII character is a grapheme of its own one column wide.
+            if text.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+                text.len()
+            } else {
+                text.graphemes(true).map(grapheme_width).sum()
+            }
+        })
+        .sum()
 }
 
 fn glyph(text: &str, style: Style, link: Option<usize>) -> Glyph {

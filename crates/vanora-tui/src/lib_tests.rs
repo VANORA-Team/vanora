@@ -11391,6 +11391,40 @@ fn terminal_events_read_a_key_burst_from_the_terminal_channel() {
 }
 
 #[test]
+fn terminal_events_fold_a_run_of_resizes_into_the_last_size() {
+    let mut pending_input = VecDeque::new();
+    let mut deferred = VecDeque::new();
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let pointer_move = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 7,
+        row: 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    for event in [
+        key_press('a'),
+        Event::Resize(80, 24),
+        Event::Resize(100, 30),
+        Event::Resize(120, 40),
+        pointer_move.clone(),
+    ] {
+        terminal_tx.send(event).unwrap();
+    }
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+        .expect("a queued event needs no terminal");
+    assert_eq!(
+        batch,
+        [key_press('a'), Event::Resize(120, 40)],
+        "the keys before the run still batch, and the run applies only the size it ends on"
+    );
+    assert_eq!(
+        deferred,
+        [pointer_move],
+        "the event that ended the run waits for the next iteration"
+    );
+}
+
+#[test]
 fn a_drag_that_repeats_the_selection_cell_repaints_nothing() {
     let mut app = test_app();
     let selection = drag_selection((4, 1), (5, 3));
@@ -12776,6 +12810,7 @@ fn the_search_box_frames_the_query_counter_and_the_keys() {
         editor: LineEditor::at("a", 1),
         matches: vec![search_match_on_row(0), search_match_on_row(1)],
         current: 0,
+        ..TranscriptSearch::new()
     };
     let rows = search_box_at(&searching, 80).rows;
     assert_eq!(rows.len(), 3, "the box is three rows tall");
@@ -12812,6 +12847,7 @@ fn the_search_box_frames_the_query_counter_and_the_keys() {
             search_match_on_row(2),
         ],
         current: 1,
+        ..TranscriptSearch::new()
     };
     let content = search_box_at(&later, 80).rows[1].to_string();
     assert!(
@@ -12823,6 +12859,7 @@ fn the_search_box_frames_the_query_counter_and_the_keys() {
         editor: LineEditor::at("zzz", 3),
         matches: Vec::new(),
         current: 0,
+        ..TranscriptSearch::new()
     };
     let content = search_box_at(&none, 80).rows[1].to_string();
     assert!(
@@ -12838,6 +12875,7 @@ fn the_search_box_fills_the_width_it_is_given_and_drops_what_does_not_fit() {
         editor: LineEditor::at("alpha beta gamma", 16),
         matches: vec![search_match_on_row(0), search_match_on_row(2)],
         current: 1,
+        ..TranscriptSearch::new()
     };
     for width in [10usize, 40, 80] {
         for (row, line) in search_box_at(&searching, width).rows.iter().enumerate() {
@@ -12880,6 +12918,7 @@ fn the_pointer_highlights_the_search_button_the_frame_painted() {
         editor: LineEditor::at("history", 7),
         matches: vec![search_match_on_row(0)],
         current: 0,
+        ..TranscriptSearch::new()
     });
     let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
     let hits = drawn.search_buttons;
@@ -12929,6 +12968,7 @@ fn a_left_press_on_a_search_button_steps_the_matches() {
             search_match_on_row(4),
         ],
         current: 0,
+        ..TranscriptSearch::new()
     });
     let hits = SearchButtonHits {
         row: 3,
@@ -13014,6 +13054,7 @@ fn the_search_box_puts_a_button_per_direction_on_its_bottom_rule() {
         editor: LineEditor::at("a", 1),
         matches: vec![search_match_on_row(0), search_match_on_row(1)],
         current: 0,
+        ..TranscriptSearch::new()
     };
     let laid_out = search_box_at(&searching, 80);
     let bottom = &laid_out.rows[2];
@@ -13052,6 +13093,7 @@ fn the_search_box_drops_the_button_labels_and_then_the_buttons_themselves() {
         editor: LineEditor::at("a", 1),
         matches: vec![search_match_on_row(0)],
         current: 0,
+        ..TranscriptSearch::new()
     };
     let labelled = search_box_at(&searching, 80);
     assert!(labelled.previous.is_some() && labelled.next.is_some());
@@ -13081,11 +13123,13 @@ fn the_search_box_keeps_its_buttons_without_a_query_or_a_match() {
         editor: LineEditor::at("", 0),
         matches: Vec::new(),
         current: 0,
+        ..TranscriptSearch::new()
     };
     let unmatched = TranscriptSearch {
         editor: LineEditor::at("zzz", 3),
         matches: Vec::new(),
         current: 0,
+        ..TranscriptSearch::new()
     };
     for search in [&empty, &unmatched] {
         let laid_out = search_box_at(search, 80);
@@ -13104,6 +13148,7 @@ fn the_search_box_highlights_only_the_button_under_the_pointer() {
         editor: LineEditor::at("a", 1),
         matches: vec![search_match_on_row(0)],
         current: 0,
+        ..TranscriptSearch::new()
     };
     let idle = search_box_at(&searching, 80);
     let selected = theme::bg("selectedBg").bg;
@@ -13402,6 +13447,7 @@ fn the_search_box_pans_a_long_query_so_the_cursor_stays_visible() {
         editor: LineEditor::at(query.clone(), cursor),
         matches: vec![search_match_on_row(0)],
         current: 0,
+        ..TranscriptSearch::new()
     };
 
     let end = search(query.chars().count());
@@ -13744,6 +13790,7 @@ fn the_open_search_floats_in_the_top_right_without_moving_the_dock() {
         editor: LineEditor::at("alpha", 5),
         matches: vec![search_match_on_row(0)],
         current: 0,
+        ..TranscriptSearch::new()
     });
     let (open_rows, open) = draw_rows(&app, &tabs, 80, 24);
 
@@ -14859,6 +14906,7 @@ fn the_open_search_highlights_only_the_matched_columns_and_the_current_one_stron
         editor: LineEditor::at("alp", 3),
         matches: vec![search_match(0, 0, 3), search_match(2, 0, 3)],
         current: 1,
+        ..TranscriptSearch::new()
     });
     let (buffer, hits) = draw_transcript_window_with(
         &app,
@@ -14931,6 +14979,7 @@ fn the_open_search_highlights_only_the_matched_columns_and_the_current_one_stron
         editor: LineEditor::at("zzz", 3),
         matches: Vec::new(),
         current: 0,
+        ..TranscriptSearch::new()
     });
     let (plain, _) = draw_transcript_window_with(
         &app,

@@ -2614,9 +2614,15 @@ fn responses_tool_choice(choice: &ToolChoice) -> Value {
 
 /// Resolve Pi's constrained JSON-schema sampling request for OpenAI-compatible
 /// tool definitions. `None` for `strict` means the provider must not receive
-/// the field, including when a preferred strict schema falls back. Providers
-/// can supply their Pi-compatible default marker (for example `false` or
-/// Codex's explicit `null`).
+/// the field, because the model does not support strict mode. Providers supply
+/// the marker a non-strict tool carries, `false` for every Responses and Chat
+/// Completions provider here.
+///
+/// A tool that prefers strict sampling but whose schema has no strict form
+/// (the `not` the edit tool uses to keep its two text forms apart) is sent as a
+/// non-strict tool with that marker. Leaving the field out instead would leave
+/// it to the Responses API, which defaults to strict, compiles the schema under
+/// the strict limits and rejects the request ("Unimplemented keys: [\"not\"]").
 pub(super) fn resolve_json_schema_tool_sampling(
     tool: &ToolSpec,
     supports_strict_mode: bool,
@@ -2641,7 +2647,7 @@ pub(super) fn resolve_json_schema_tool_sampling(
             match make_strict_json_schema(&tool.input_schema) {
                 Ok(parameters) => Ok((parameters, Some(Value::Bool(true)))),
                 Err(_error) if *strict == StrictSampling::Prefer => {
-                    Ok((tool.input_schema.clone(), None))
+                    Ok((tool.input_schema.clone(), Some(default_strict_marker)))
                 }
                 Err(error) => bail!(
                     "Tool {:?} requires JSON-schema constrained sampling, but {error}",

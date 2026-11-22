@@ -82,6 +82,15 @@ pub(crate) struct TranscriptSearch {
     pub(crate) editor: LineEditor,
     pub(crate) matches: Vec<TranscriptSearchMatch>,
     pub(crate) current: usize,
+    /// The corpus the last refresh searched, with the document text it was built from, so each
+    /// keystroke over an unchanged document searches it again instead of rebuilding it.
+    pub(crate) corpus: Option<CachedSearchCorpus>,
+}
+
+/// A search corpus and the document text it was built from.
+pub(crate) struct CachedSearchCorpus {
+    source: TranscriptText,
+    corpus: SearchCorpus,
 }
 
 /// The search reads as its query line: `search.query` and its editing methods are the editor's.
@@ -364,8 +373,16 @@ struct SearchSpan {
 /// The searchable text of the transcript and where each byte of it came from.
 struct SearchCorpus {
     text: String,
+    /// `text` with its ASCII letters lowercased, so every byte offset is the same as in `text`.
+    folded: String,
+    /// Whether `text` holds the Kelvin sign, the one non-ASCII character that lowercases to an
+    /// ASCII letter; an ASCII query is matched against `folded` only when it does not.
+    has_kelvin_sign: bool,
     spans: Vec<SearchSpan>,
 }
+
+/// The Kelvin sign, which lowercases to an ASCII `k`.
+const KELVIN_SIGN: char = '\u{212a}';
 
 /// Every occurrence of `query` in `lines`, in document order, ignoring case.
 ///
@@ -373,6 +390,9 @@ struct SearchCorpus {
 /// rows, so a query with spaces matches text that wrapped or was laid out over several rows. An
 /// empty query matches nothing, so a freshly opened search reports no matches instead of every
 /// position.
+///
+/// [`refresh_transcript_search`] does the same over the corpus it keeps between keystrokes.
+#[cfg(test)]
 pub(crate) fn transcript_search_matches(
     query: &str,
     lines: &TranscriptText,
@@ -401,6 +421,41 @@ fn build_search_corpus<'a>(lines: impl Iterator<Item = &'a str>) -> SearchCorpus
         // A run of one-byte, one-column graphemes shares one span, which keeps the span count
         // near the word count instead of the character count on a long transcript.
         let mut run: Option<(usize, usize)> = None;
+        if line.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+            // Every grapheme of a printable ASCII row is one byte and one column, and the space is
+            // its only whitespace, so the row is read a word at a time instead of a grapheme at a
+            // time; the spans come out the same.
+            let bytes = line.as_bytes();
+            let mut index = 0usize;
+            while index < bytes.len() {
+                if bytes[index] == b' ' {
+                    close_search_run(&mut spans, &text, &mut run, row, index);
+                    if !text.is_empty() {
+                        pending_separator = true;
+                    }
+                    index += 1;
+                    continue;
+                }
+                let end = bytes[index..]
+                    .iter()
+                    .position(|byte| *byte == b' ')
+                    .map_or(bytes.len(), |offset| index + offset);
+                if pending_separator {
+                    text.push(' ');
+                    pending_separator = false;
+                }
+                if run.is_none() {
+                    run = Some((text.len(), index));
+                }
+                text.push_str(&line[index..end]);
+                index = end;
+            }
+            close_search_run(&mut spans, &text, &mut run, row, bytes.len());
+            if !text.is_empty() {
+                pending_separator = true;
+            }
+            continue;
+        }
         for grapheme in line.graphemes(true) {
             let width = grapheme_width(grapheme);
             if grapheme.chars().all(char::is_whitespace) {
@@ -440,7 +495,12 @@ fn build_search_corpus<'a>(lines: impl Iterator<Item = &'a str>) -> SearchCorpus
             pending_separator = true;
         }
     }
-    SearchCorpus { text, spans }
+    SearchCorpus {
+        folded: text.to_ascii_lowercase(),
+        has_kelvin_sign: text.contains(KELVIN_SIGN),
+        text,
+        spans,
+    }
 }
 
 /// Closes the current run of one-byte graphemes as one span that ends at display column `end`.
@@ -469,7 +529,18 @@ fn find_search_corpus_matches(corpus: &SearchCorpus, query: &str) -> Vec<Transcr
     let mut matches = Vec::new();
     let mut from = 0usize;
     let mut span_index = 0usize;
-    while let Some((start, end)) = find_ignore_case(&corpus.text, query, from) {
+    // An ASCII query character only matches an ASCII character ignoring case, the Kelvin sign
+    // aside, so without one in the corpus a plain search of the folded text finds the same
+    // occurrences at the same offsets as comparing character by character.
+    let folded_query =
+        (query.is_ascii() && !corpus.has_kelvin_sign).then(|| query.to_ascii_lowercase());
+    let next_match = |from: usize| match &folded_query {
+        Some(needle) => corpus.folded[from..]
+            .find(needle.as_str())
+            .map(|offset| (from + offset, from + offset + needle.len())),
+        None => find_ignore_case(&corpus.text, query, from),
+    };
+    while let Some((start, end)) = next_match(from) {
         while span_index < corpus.spans.len() && corpus.spans[span_index].text_end <= start {
             span_index += 1;
         }
@@ -547,7 +618,30 @@ pub(crate) fn refresh_transcript_search(app: &mut App) {
     let Some(search) = app.search.as_mut() else {
         return;
     };
-    search.matches = transcript_search_matches(&search.query, &app.last_transcript_text);
+    let query = normalize_search_query(&search.query);
+    search.matches = if query.is_empty() {
+        Vec::new()
+    } else {
+        // The corpus is as long as the whole document, so it is built again only when the frame
+        // reported different text than the corpus was built from.
+        let text = &app.last_transcript_text;
+        if !search
+            .corpus
+            .as_ref()
+            .is_some_and(|cached| cached.source.same_rows(text))
+        {
+            search.corpus = Some(CachedSearchCorpus {
+                source: text.clone(),
+                corpus: build_search_corpus(text.lines()),
+            });
+        }
+        let corpus = &search
+            .corpus
+            .as_ref()
+            .expect("the corpus was just built")
+            .corpus;
+        find_search_corpus_matches(corpus, &query)
+    };
     search.current = 0;
     scroll_to_transcript_search_match(app);
 }
@@ -4382,6 +4476,124 @@ mod path_suggestion_cache_tests {
         assert!(
             cached_path_entries(&root.join("elsewhere")).is_none(),
             "another workspace walks its own tree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod search_corpus_tests {
+    use super::*;
+
+    fn corpus(rows: &[&str]) -> SearchCorpus {
+        build_search_corpus(rows.iter().copied())
+    }
+
+    #[test]
+    fn only_the_kelvin_sign_lowercases_to_an_ascii_character() {
+        let folding_to_ascii = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|character| !character.is_ascii())
+            .filter(|character| {
+                let mut lower = character.to_lowercase();
+                matches!((lower.next(), lower.next()), (Some(only), None) if only.is_ascii())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            folding_to_ascii,
+            [KELVIN_SIGN],
+            "the folded search relies on this to match ASCII queries byte for byte"
+        );
+    }
+
+    #[test]
+    fn the_folded_search_finds_what_comparing_characters_finds() {
+        let rows = [
+            "Hello WORLD hello world",
+            "ÄÖÜ äöü Straße STRASSE",
+            "日本語 テキスト hello",
+            "  mixed   Case\tTabs ",
+            "İstanbul istanbul ISTANBUL",
+            "HeLLo",
+            "lo wor",
+        ];
+        let folded = corpus(&rows);
+        assert!(!folded.has_kelvin_sign);
+        let mut by_character = corpus(&rows);
+        by_character.has_kelvin_sign = true;
+        for query in [
+            "hello",
+            "HELLO",
+            "hello world",
+            "o w",
+            "lo",
+            "l",
+            "istanbul",
+            "case tabs",
+            "world äöü",
+            "straße",
+            "xyz",
+            "hello heLLo lo",
+        ] {
+            assert_eq!(
+                find_search_corpus_matches(&folded, query),
+                find_search_corpus_matches(&by_character, query),
+                "{query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ascii_query_still_matches_the_kelvin_sign() {
+        let corpus = corpus(&["\u{212a}elvin kelvin KELVIN"]);
+        assert!(corpus.has_kelvin_sign);
+        assert_eq!(find_search_corpus_matches(&corpus, "kelvin").len(), 3);
+    }
+
+    fn corpus_address(app: &App) -> *const u8 {
+        app.search
+            .as_ref()
+            .and_then(|search| search.corpus.as_ref())
+            .map(|cached| cached.corpus.text.as_ptr())
+            .expect("a refreshed search keeps its corpus")
+    }
+
+    fn search_for(app: &mut App, query: &str) -> usize {
+        app.search
+            .as_mut()
+            .expect("the search is open")
+            .editor
+            .query = query.to_owned();
+        refresh_transcript_search(app);
+        app.search
+            .as_ref()
+            .expect("the search is open")
+            .matches
+            .len()
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_corpus_until_the_document_changes() {
+        crate::widgets::init_test_theme();
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.last_transcript_text =
+            TranscriptText::from_rows(vec!["alpha beta".to_owned(), "gamma".to_owned()]);
+        app.search = Some(TranscriptSearch::new());
+
+        assert_eq!(search_for(&mut app, "beta"), 1);
+        let built = corpus_address(&app);
+        assert_eq!(search_for(&mut app, "gamma"), 1);
+        assert_eq!(
+            corpus_address(&app),
+            built,
+            "the same document is searched with the corpus already built"
+        );
+
+        app.last_transcript_text = TranscriptText::from_rows(vec!["delta".to_owned()]);
+        assert_eq!(search_for(&mut app, "gamma"), 0, "the old rows are gone");
+        assert_eq!(
+            search_for(&mut app, "delta"),
+            1,
+            "the new rows are searched"
         );
     }
 }

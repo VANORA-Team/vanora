@@ -342,7 +342,7 @@ impl OpenAiCodexResponsesProvider {
                 super::openai::ResponsesToolOptions {
                     supports_strict_mode,
                     supports_openai_grammar_tools,
-                    default_strict_marker: Value::Null,
+                    default_strict_marker: codex_default_strict_marker(),
                 },
             )?;
         }
@@ -568,7 +568,7 @@ impl OpenAiCodexResponsesProvider {
                 super::openai::ResponsesToolOptions {
                     supports_strict_mode,
                     supports_openai_grammar_tools,
-                    default_strict_marker: Value::Null,
+                    default_strict_marker: codex_default_strict_marker(),
                 },
             )?;
         }
@@ -3334,6 +3334,16 @@ fn codex_input(
     Ok(input)
 }
 
+/// The `strict` value of a function tool that is not strict: one that does not ask for strict
+/// sampling, or prefers it but has a schema with no strict form.
+///
+/// The Codex backend reads a missing `strict` as `true` and compiles the schema under the strict
+/// limits, which reject keywords such as `not` that the built-in tool schemas use. `false` states
+/// that the tool is not strict, as Codex itself and the other Responses providers here send it.
+fn codex_default_strict_marker() -> Value {
+    Value::Bool(false)
+}
+
 fn codex_tool_definitions(
     tools: &[ToolSpec],
     supports_strict_mode: bool,
@@ -3345,7 +3355,7 @@ fn codex_tool_definitions(
             let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
                 tool,
                 supports_strict_mode,
-                Value::Null,
+                codex_default_strict_marker(),
             )?;
             if let Some(grammar) =
                 resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
@@ -3939,6 +3949,132 @@ mod tests {
                     .as_array()
                     .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
         }));
+    }
+
+    /// A tool that does not ask for strict sampling says `"strict": false` wherever it is declared,
+    /// rather than leaving the backend to its strict default.
+    /// The edit tool prefers strict sampling, but the `not` that keeps its two text forms apart has
+    /// no strict form, so it falls back to its plain schema. Declared without `strict`, the Codex
+    /// backend compiled it as strict and rejected the request ("Invalid schema for
+    /// 'input[0].tools[8].parameters': Unimplemented keys: [\"not\"]"). Every built-in tool states
+    /// whether it is strict, and only a schema the strict conversion produced is declared strict.
+    #[test]
+    fn codex_declares_whether_every_builtin_tool_is_strict() {
+        let tools = crate::tools::definitions();
+        let definitions = codex_tool_definitions(&tools, true, true).expect("built-in tools");
+        let edit = definitions
+            .iter()
+            .find(|definition| definition["name"] == "edit")
+            .expect("the edit tool is built in");
+        assert!(
+            edit["parameters"].to_string().contains("\"not\""),
+            "the edit schema still needs its fallback: {edit}"
+        );
+        assert_eq!(edit["strict"], false, "{edit}");
+        for definition in definitions
+            .iter()
+            .filter(|definition| definition["type"] == "function")
+        {
+            match definition.get("strict") {
+                Some(Value::Bool(true)) => assert!(
+                    !definition["parameters"].to_string().contains("\"not\""),
+                    "a strict tool has a schema the strict limits reject: {definition}"
+                ),
+                Some(Value::Bool(false)) => {}
+                other => panic!("{} declares strict {other:?}", definition["name"]),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_tools_without_strict_sampling_are_declared_not_strict() {
+        let mut exclusive = tool("exclusive");
+        exclusive.input_schema = json!({
+            "type": "object",
+            "properties": {"oldText": {"type": "string"}, "newText": {"type": "string"}},
+            "anyOf": [
+                {"required": ["oldText"], "not": {"required": ["newText"]}},
+                {"required": ["newText"], "not": {"required": ["oldText"]}}
+            ]
+        });
+        let added = tool("added");
+        for compat in [
+            // Initial tools ride an `additional_tools` input item, later ones another.
+            json!({"supportsAdditionalTools": true}),
+            // Without tool additions every tool is a request tool.
+            json!({}),
+        ] {
+            let transport = Arc::new(CaptureTransport::default());
+            let mut record = model_record();
+            record.compat = Some(compat.clone());
+            let provider = OpenAiCodexResponsesProvider {
+                client: Client::new(),
+                model: "gpt-5-codex".to_owned(),
+                base_url: Some("https://chatgpt.com/backend-api".to_owned()),
+                api_key: account_token(),
+                model_headers: HeaderMap::new(),
+                supports_reasoning: true,
+                thinking_level_map: None,
+                model_record: Some(record),
+            };
+            let options = ProviderRequestOptions {
+                http_transport: Some(transport.clone()),
+                transport: Some(super::super::PreferredTransport::Sse),
+                mid_convo: Some(vec![crate::provider::MidConvoUpdate {
+                    tools_added: vec![crate::provider::pi_tool_definition(&added)],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            let mut on_text = |_: &str| Ok(());
+            let mut on_event = |_: AssistantStreamEvent| Ok(());
+            let _ = provider
+                .complete_with_stream_events(
+                    &[Message::User("go".to_owned())],
+                    "system",
+                    &[exclusive.clone(), added.clone()],
+                    &options,
+                    &mut on_text,
+                    &mut on_event,
+                )
+                .await;
+
+            let requests = transport.requests.lock().unwrap();
+            let request = requests.first().expect("captured Codex request");
+            let raw_body = request.body.as_deref().expect("request body");
+            let body_bytes =
+                if request.headers.get("content-encoding").map(String::as_str) == Some("zstd") {
+                    zstd::bulk::decompress(raw_body, 10 * 1024 * 1024)
+                        .expect("decompress Codex request")
+                } else {
+                    raw_body.to_vec()
+                };
+            let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+            let declared = body["tools"]
+                .as_array()
+                .into_iter()
+                .chain(
+                    body["input"]
+                        .as_array()
+                        .expect("input")
+                        .iter()
+                        .filter_map(|item| item["tools"].as_array()),
+                )
+                .flatten()
+                .filter(|tool| tool["type"] == "function")
+                .collect::<Vec<_>>();
+            let names = declared
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                names.contains(&"exclusive") && names.contains(&"added"),
+                "{compat}: {names:?}"
+            );
+            for tool in declared {
+                assert_eq!(tool["strict"], false, "{compat}: {tool}");
+            }
+        }
     }
 
     #[tokio::test]

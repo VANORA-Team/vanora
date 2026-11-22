@@ -165,6 +165,10 @@ pub(crate) fn search_button_press(
     true
 }
 
+/// How much of one fullscreen frame is buffered before it is written: a full repaint of a large
+/// window with styled text fits, so it reaches the terminal as one write.
+const FRAME_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     // The palette query owns stdin briefly. Run it before the alternate screen
@@ -790,7 +794,13 @@ pub async fn run() -> Result<()> {
             }
         }
     });
-    let backend = CrosstermBackend::new(io::stdout());
+    // Standard output only buffers 1 KiB, so a frame that repaints the screen would reach the
+    // terminal as dozens of writes it can show half done (each one a console call on Windows).
+    // The frame is buffered whole instead, and ratatui's flush at the end of `draw` writes it.
+    let backend = CrosstermBackend::new(io::BufWriter::with_capacity(
+        FRAME_WRITE_BUFFER_BYTES,
+        io::stdout(),
+    ));
     let mut terminal = Terminal::new(backend).context("create terminal")?;
     // Regular mode renders each frame into an offscreen buffer so the same
     // `draw` output can be diffed into the main screen; fullscreen mode paints
@@ -3069,6 +3079,11 @@ pub async fn run() -> Result<()> {
                         stdout.flush().context("flush main-screen frame")?;
                     }
                 } else {
+                    // A terminal that supports synchronized output shows the frame once it is
+                    // complete, the way the main-screen writer brackets its frames; one that does
+                    // not ignores the mode.
+                    crossterm::queue!(terminal.backend_mut(), terminal::BeginSynchronizedUpdate)
+                        .context("begin synchronized frame")?;
                     terminal
                         .draw(|frame| {
                             last_rows = draw(
@@ -3080,6 +3095,8 @@ pub async fn run() -> Result<()> {
                             );
                         })
                         .context("draw TUI")?;
+                    execute!(terminal.backend_mut(), terminal::EndSynchronizedUpdate)
+                        .context("end synchronized frame")?;
                 }
                 // The frame dropped a selection whose overlay took the rows away.
                 if last_rows.selection_expired {

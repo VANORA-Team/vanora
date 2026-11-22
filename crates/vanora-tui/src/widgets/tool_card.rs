@@ -805,20 +805,29 @@ pub(crate) fn collapsed_bash_preview(
     if output.is_empty() {
         return (Vec::new(), None);
     }
-    let sanitized = output
-        .lines()
-        .map(sanitize_terminal_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let logical_rows = sanitized
-        .split('\n')
-        .map(|row| text::line(vec![text::span(Style::new(), row.to_owned())]))
-        .collect::<Vec<_>>();
-    let visual_lines = text::wrap_lines(&logical_rows, width);
-    let omitted_lines = visual_lines.len().saturating_sub(MAX_VISUAL_LINES);
-    let preview = visual_lines
+    // The card shows only the last few wrapped rows, and a live command's output runs to thousands
+    // of rows, so only the rows that reach the preview are sanitized and wrapped; every earlier
+    // row is only counted towards the omitted total.
+    let logical_rows = output.lines().collect::<Vec<_>>();
+    let mut tail_start = logical_rows.len();
+    let mut tail_rows = 0usize;
+    let mut tail = Vec::new();
+    while tail_start > 0 && tail_rows < MAX_VISUAL_LINES {
+        tail_start -= 1;
+        let wrapped = text::wrap_lines(&[bash_logical_row(logical_rows[tail_start])], width);
+        tail_rows += wrapped.len();
+        tail.push(wrapped);
+    }
+    let earlier_rows: usize = logical_rows[..tail_start]
+        .iter()
+        .map(|row| bash_visual_row_count(row, width))
+        .sum();
+    let omitted_lines = (earlier_rows + tail_rows).saturating_sub(MAX_VISUAL_LINES);
+    let preview = tail
         .into_iter()
-        .skip(omitted_lines)
+        .rev()
+        .flatten()
+        .skip(omitted_lines - earlier_rows)
         .map(|line| {
             let text = line
                 .spans
@@ -831,6 +840,22 @@ pub(crate) fn collapsed_bash_preview(
     let notice = (omitted_lines > 0)
         .then(|| format!("... ({omitted_lines} earlier lines, {tool_details_key} to expand)"));
     (preview, notice)
+}
+
+/// One row of bash output as the collapsed preview wraps it.
+fn bash_logical_row(row: &str) -> Line<'static> {
+    text::line(vec![text::span(Style::new(), sanitize_terminal_text(row))])
+}
+
+/// How many rows [`bash_logical_row`] of `row` wraps to at `width`.
+///
+/// A printable ASCII row sanitizes to itself and is one column per byte, so a short one is a
+/// single row without building it.
+fn bash_visual_row_count(row: &str, width: usize) -> usize {
+    if row.len() <= width.max(1) && row.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+        return 1;
+    }
+    text::wrap_lines(&[bash_logical_row(row)], width).len()
 }
 
 /// pi's preview hint: only the rows the collapsed card hides produce one.
@@ -1287,6 +1312,53 @@ mod tests {
             notice.as_deref(),
             Some("... (3 earlier lines, Ctrl+O to expand)")
         );
+    }
+
+    /// The preview wraps only the rows it shows and counts the rest, so it has to show and count
+    /// exactly what wrapping every row of the output does.
+    #[test]
+    fn collapsed_bash_preview_matches_wrapping_every_row() {
+        init_test_theme();
+        let style = theme::fg("toolOutput");
+        let wrap_every_row = |output: &str, width: usize| {
+            let rows = output
+                .lines()
+                .map(|row| text::line(vec![text::span(Style::new(), sanitize_terminal_text(row))]))
+                .collect::<Vec<_>>();
+            let visual = text::wrap_lines(&rows, width);
+            let omitted = visual.len().saturating_sub(5);
+            (texts(&visual[omitted..]), omitted)
+        };
+        let long = "word ".repeat(40);
+        let outputs = [
+            "one line".to_owned(),
+            "a\nb\n".to_owned(),
+            "\n\n\n".to_owned(),
+            format!("{long}\nshort\n{long}"),
+            format!("short\n{long}"),
+            (0..50)
+                .map(|row| format!("line {row}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            format!(
+                "{}\n{long}\n日本語のテキスト{long}\ttab\x07bell\r\nend\r\n",
+                "x".repeat(100)
+            ),
+            "αβγ δεζ ηθι\nκλμ\n".repeat(10),
+        ];
+        for output in &outputs {
+            for width in [0, 1, 3, 10, 37, 80] {
+                let (preview, notice) = collapsed_bash_preview(output, width, "Ctrl+O", style);
+                let (expected, omitted) = wrap_every_row(output, width);
+                assert_eq!(texts(&preview), expected, "{output:?} at width {width}");
+                assert_eq!(
+                    notice,
+                    (omitted > 0)
+                        .then(|| format!("... ({omitted} earlier lines, Ctrl+O to expand)")),
+                    "{output:?} at width {width}"
+                );
+            }
+        }
     }
 
     #[test]
