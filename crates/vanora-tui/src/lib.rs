@@ -8072,9 +8072,7 @@ impl App {
                 }
             }
             UiEvent::GoalChanged { goal, message } => {
-                let resume_hint = goal
-                    .current()
-                    .is_some_and(|goal| goal.status == GoalStatus::Paused);
+                let resume_hint = goal.current().is_some_and(|goal| goal.status.resumable());
                 self.goal_state = goal;
                 let mut status = sanitize_single_line(&message);
                 if resume_hint {
@@ -12231,9 +12229,14 @@ fn goal_panel_lines(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(goal) = app.goal_state.current() {
         let status = match goal.status {
-            GoalStatus::Active => theme::foreground("accent", "active"),
-            GoalStatus::Paused => theme::foreground("warning", "paused"),
-            GoalStatus::Completed => theme::foreground("success", "completed"),
+            GoalStatus::Active => theme::foreground("accent", goal.status.label()),
+            GoalStatus::Paused | GoalStatus::Blocked => {
+                theme::foreground("warning", goal.status.label())
+            }
+            GoalStatus::Completed => theme::foreground("success", goal.status.label()),
+            GoalStatus::UsageLimited | GoalStatus::BudgetLimited => {
+                theme::foreground("error", goal.status.label())
+            }
         };
         lines.push(format!(
             "{} {}  {status}",
@@ -12245,6 +12248,23 @@ fn goal_panel_lines(app: &App) -> Vec<String> {
             theme::foreground("dim", "└"),
             theme::foreground("dim", "Objective"),
             theme::foreground("text", &sanitize_single_line(&goal.title))
+        ));
+        let mut parts = vec![format!("{}s elapsed", goal.time_used_seconds)];
+        parts.push(match goal.token_budget {
+            Some(budget) => format!("{}/{} tokens", goal.tokens_used, budget),
+            None => format!("{} tokens", goal.tokens_used),
+        });
+        if let Some(limit) = goal.automatic_turn_limit {
+            parts.push(format!(
+                "{}/{} automatic turns",
+                goal.automatic_turns, limit
+            ));
+        }
+        let usage = parts.join(", ");
+        lines.push(format!(
+            "    {}: {}",
+            theme::foreground("dim", "Usage"),
+            theme::foreground("text", &usage)
         ));
         for (label, value) in [
             ("Description", goal.description.as_deref()),
@@ -12266,7 +12286,10 @@ fn goal_panel_lines(app: &App) -> Vec<String> {
         // Codex lists the commands that apply to the current lifecycle state.
         let commands = match goal.status {
             GoalStatus::Active => "/goal edit, /goal pause, /goal clear",
-            GoalStatus::Paused => "/goal edit, /goal resume, /goal clear",
+            GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::UsageLimited => {
+                "/goal edit, /goal resume, /goal clear"
+            }
+            GoalStatus::BudgetLimited => "/goal edit, /goal resume (drops the budget), /goal clear",
             GoalStatus::Completed => "/goal edit, /goal clear",
         };
         lines.push(format!(

@@ -287,7 +287,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 87);
+        assert_eq!(cases, 93);
     }
 
     #[test]
@@ -914,14 +914,10 @@ mod tests {
         let goal = app.goal_state.current().map_or_else(
             || "Goal: none".to_owned(),
             |goal| {
-                let status = match goal.status {
-                    crate::GoalStatus::Active => "active",
-                    crate::GoalStatus::Paused => "paused",
-                    crate::GoalStatus::Completed => "completed",
-                };
                 format!(
-                    "Goal #{} [{status}]: {}",
+                    "Goal #{} [{}]: {}",
                     goal.id,
+                    goal.status.label(),
                     sanitize_single_line(&goal.title)
                 )
             },

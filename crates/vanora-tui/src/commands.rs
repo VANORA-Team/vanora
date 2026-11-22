@@ -283,13 +283,30 @@ pub(crate) fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
-pub(crate) const GOAL_USAGE: &str = "Usage: /goal [<objective>|clear|edit|pause|resume]";
+pub(crate) const GOAL_USAGE: &str =
+    "Usage: /goal [--tokens <n>] [--turns <n>] [<objective>|clear|edit|pause|resume]";
+
+/// Optional limits carried by `/goal` and `/goal edit`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GoalOptions {
+    pub token_budget: Option<u64>,
+    pub automatic_turn_limit: Option<u32>,
+}
+
+impl GoalOptions {
+    fn is_empty(self) -> bool {
+        self.token_budget.is_none() && self.automatic_turn_limit.is_none()
+    }
+}
 
 pub(crate) enum TuiGoalCommand {
     Show,
-    Set(String),
+    Set(String, GoalOptions),
     /// `edit` without an objective prefills the prompt; with one it replaces it.
-    Edit(Option<String>),
+    Edit {
+        objective: Option<String>,
+        options: GoalOptions,
+    },
     Pause,
     Resume,
     Clear,
@@ -322,21 +339,87 @@ pub(crate) fn parse_tui_goal_command(
         TuiGoalCommand::Show
     } else if argument.eq_ignore_ascii_case("help") {
         return Some(Err(GOAL_USAGE.to_owned()));
-    } else if argument.eq_ignore_ascii_case("edit") {
-        TuiGoalCommand::Edit(None)
-    } else if let Some(objective) = strip_goal_subcommand(argument, "edit") {
-        TuiGoalCommand::Edit(Some(objective.to_owned()))
     } else if argument.eq_ignore_ascii_case("clear") {
         TuiGoalCommand::Clear
     } else if argument.eq_ignore_ascii_case("pause") {
         TuiGoalCommand::Pause
     } else if argument.eq_ignore_ascii_case("resume") {
         TuiGoalCommand::Resume
+    } else if argument.eq_ignore_ascii_case("edit") {
+        TuiGoalCommand::Edit {
+            objective: None,
+            options: GoalOptions::default(),
+        }
+    } else if let Some(rest) = strip_goal_subcommand(argument, "edit") {
+        match parse_goal_options(rest) {
+            Ok((options, objective)) => TuiGoalCommand::Edit {
+                objective: (!objective.is_empty()).then(|| objective.to_owned()),
+                options,
+            },
+            Err(message) => return Some(Err(message)),
+        }
     } else {
-        // Any other argument is the objective, matching Codex's `/goal <objective>`.
-        TuiGoalCommand::Set(argument.to_owned())
+        match parse_goal_options(argument) {
+            Ok((options, objective)) if !objective.is_empty() && !objective.starts_with("--") => {
+                // Any remaining text is the objective, matching Codex's
+                // `/goal <objective>`.
+                TuiGoalCommand::Set(objective.to_owned(), options)
+            }
+            Ok(_) => return Some(Err(GOAL_USAGE.to_owned())),
+            Err(message) => return Some(Err(message)),
+        }
     };
     Some(Ok(command))
+}
+
+/// Parse leading `--tokens <n>` and `--turns <n>` flags.
+fn parse_goal_options(mut argument: &str) -> Result<(GoalOptions, &str), String> {
+    let mut options = GoalOptions::default();
+    while let Some((flag, rest)) = split_goal_flag(argument) {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let value = parts.next().unwrap_or_default();
+        let number = value
+            .parse::<u64>()
+            .ok()
+            .filter(|number| *number > 0)
+            .ok_or_else(|| format!("{GOAL_USAGE} ({flag} expects a positive integer)"))?;
+        match flag {
+            "--tokens" => options.token_budget = Some(number),
+            "--turns" => {
+                options.automatic_turn_limit = Some(
+                    u32::try_from(number)
+                        .map_err(|_| format!("{GOAL_USAGE} ({flag} is too large)"))?,
+                );
+            }
+            _ => break,
+        }
+        argument = parts.next().unwrap_or_default().trim_start();
+    }
+    Ok((options, argument))
+}
+
+fn split_goal_flag(argument: &str) -> Option<(&'static str, &str)> {
+    for flag in ["--tokens", "--turns"] {
+        if let Some(rest) = argument.get(..flag.len())
+            && rest.eq_ignore_ascii_case(flag)
+            && argument
+                .get(flag.len()..)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            return Some((flag, argument[flag.len()..].trim_start()));
+        }
+    }
+    None
+}
+
+/// Copy the optional limits into a goal action payload.
+fn apply_goal_options(input: &mut serde_json::Value, options: GoalOptions) {
+    if let Some(budget) = options.token_budget {
+        input["token_budget"] = serde_json::json!(budget);
+    }
+    if let Some(limit) = options.automatic_turn_limit {
+        input["automatic_turn_limit"] = serde_json::json!(limit);
+    }
 }
 
 fn request_goal_change(
@@ -391,7 +474,10 @@ pub(crate) fn handle_tui_goal_command(
             app.todos_scroll_from_bottom = 0;
             app.status = "Goal · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
-        TuiGoalCommand::Edit(None) => match app.goal_state.current() {
+        TuiGoalCommand::Edit {
+            objective: None,
+            options,
+        } if options.is_empty() => match app.goal_state.current() {
             Some(goal) => {
                 let objective = format!("/goal edit {}", goal.title);
                 app.set_prompt(objective);
@@ -402,25 +488,24 @@ pub(crate) fn handle_tui_goal_command(
             }
             None => app.status = "Create a goal before editing it.".to_owned(),
         },
-        TuiGoalCommand::Edit(Some(objective)) => {
+        TuiGoalCommand::Edit { objective, options } => {
             if app.goal_state.current().is_none() {
                 app.status = "Create a goal before editing it.".to_owned();
                 clear_submitted_command(app, prompt);
                 return true;
             }
-            request_goal_change(
-                app,
-                setting_tx,
-                serde_json::json!({ "action": "edit", "objective": objective }),
-                "Updating goal objective…",
-            );
+            let mut input = serde_json::json!({ "action": "edit" });
+            if let Some(objective) = objective {
+                input["objective"] = serde_json::Value::String(objective);
+            }
+            apply_goal_options(&mut input, options);
+            request_goal_change(app, setting_tx, input, "Updating goal…");
         }
-        TuiGoalCommand::Set(objective) => request_goal_change(
-            app,
-            setting_tx,
-            serde_json::json!({ "action": "set", "objective": objective }),
-            "Updating goal…",
-        ),
+        TuiGoalCommand::Set(objective, options) => {
+            let mut input = serde_json::json!({ "action": "set", "objective": objective });
+            apply_goal_options(&mut input, options);
+            request_goal_change(app, setting_tx, input, "Updating goal…");
+        }
         TuiGoalCommand::Pause | TuiGoalCommand::Resume | TuiGoalCommand::Clear => {
             if app.goal_state.current().is_none() {
                 app.status = "No goal is currently set.".to_owned();

@@ -398,29 +398,30 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "goal".to_owned(),
-            description: "Manage the persistent outcome contract for this session. Set an objective with success criteria, verification surface, and constraints; update progress; inspect it; or complete it with concrete evidence. Pause, resume, or clear only when the user explicitly requests that lifecycle change.".to_owned(),
+            description: "Manage the persistent outcome contract for this session: set an objective with success criteria, verification surface, and constraints, record progress, read it back, complete it with concrete evidence, or block it after a repeated impasse. The runtime continues an active goal automatically. Pause only when the user explicitly asks; only the user can resume or clear a goal.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["set", "update", "complete", "get", "pause", "resume", "clear"]},
+                    "action": {"type": "string", "enum": ["set", "update", "complete", "get", "pause", "block"]},
                     "title": {"type": "string"},
                     "description": {"type": ["string", "null"]},
                     "success_criteria": {"type": ["string", "null"]},
                     "verification": {"type": ["string", "null"]},
                     "constraints": {"type": ["string", "null"]},
+                    "token_budget": {"type": "integer", "minimum": 1},
                     "progress": {"type": "string"},
                     "evidence": {"type": "string"},
-                    "summary": {"type": ["string", "null"]}
+                    "summary": {"type": ["string", "null"]},
+                    "reason": {"type": "string"}
                 },
                 "required": ["action"],
                 "oneOf": [
-                    {"properties": {"action": {"const": "set"}}, "required": ["title"], "not": {"anyOf": [{"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}]}},
+                    {"properties": {"action": {"const": "set"}}, "required": ["title"], "not": {"anyOf": [{"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}, {"required": ["reason"]}]}},
                     {"properties": {"action": {"const": "update"}}, "required": ["progress"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["evidence"]}, {"required": ["summary"]}]}},
                     {"properties": {"action": {"const": "complete"}}, "required": ["evidence"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}]}},
                     {"properties": {"action": {"const": "get"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
                     {"properties": {"action": {"const": "pause"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
-                    {"properties": {"action": {"const": "resume"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
-                    {"properties": {"action": {"const": "clear"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }}
+                    {"properties": {"action": {"const": "block"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }}
                 ],
                 "additionalProperties": false
             }),
@@ -868,7 +869,7 @@ where
                 }
             }
         }
-        "goal" => goal.execute(&call.input),
+        "goal" => goal.execute_model_action(&call.input),
         "todo" => todos.execute(&call.input),
         "codemode_wait" => {
             return Box::pin(crate::codemode::execute_wait(

@@ -16,14 +16,15 @@ pub(crate) fn progress_summary(app: &App) -> Line<'static> {
     let goal = app.goal_state.current().map_or_else(
         || "Goal: none".to_owned(),
         |goal| {
-            let status = match goal.status {
-                GoalStatus::Active => "active",
-                GoalStatus::Paused => "paused",
-                GoalStatus::Completed => "completed",
+            let usage = match goal.token_budget {
+                Some(budget) => format!(" · {}/{} tokens", goal.tokens_used, budget),
+                None if goal.tokens_used > 0 => format!(" · {} tokens", goal.tokens_used),
+                None => String::new(),
             };
             format!(
-                "Goal #{} [{status}]: {}",
+                "Goal #{} [{}]{usage}: {}",
                 goal.id,
+                goal.status.label(),
                 sanitize_single_line(&goal.title)
             )
         },
@@ -99,9 +100,14 @@ pub(crate) fn goal_lines(app: &App) -> Vec<Line<'static>> {
     };
 
     let status = match goal.status {
-        GoalStatus::Active => text::span(theme::fg("accent"), "active"),
-        GoalStatus::Paused => text::span(theme::fg("warning"), "paused"),
-        GoalStatus::Completed => text::span(theme::fg("success"), "completed"),
+        GoalStatus::Active => text::span(theme::fg("accent"), goal.status.label()),
+        GoalStatus::Paused | GoalStatus::Blocked => {
+            text::span(theme::fg("warning"), goal.status.label())
+        }
+        GoalStatus::Completed => text::span(theme::fg("success"), goal.status.label()),
+        GoalStatus::UsageLimited | GoalStatus::BudgetLimited => {
+            text::span(theme::fg("error"), goal.status.label())
+        }
     };
     let mut lines = vec![
         text::line(vec![
@@ -120,6 +126,24 @@ pub(crate) fn goal_lines(app: &App) -> Vec<Line<'static>> {
             text::span(theme::fg("text"), sanitize_single_line(&goal.title)),
         ]),
     ];
+    let mut parts = vec![format!("{}s elapsed", goal.time_used_seconds)];
+    parts.push(match goal.token_budget {
+        Some(budget) => format!("{}/{} tokens", goal.tokens_used, budget),
+        None => format!("{} tokens", goal.tokens_used),
+    });
+    if let Some(limit) = goal.automatic_turn_limit {
+        parts.push(format!(
+            "{}/{} automatic turns",
+            goal.automatic_turns, limit
+        ));
+    }
+    let usage = parts.join(", ");
+    lines.push(text::line(vec![
+        text::plain("    "),
+        text::span(theme::fg("dim"), "Usage"),
+        text::plain(": "),
+        text::span(theme::fg("text"), usage),
+    ]));
     for (label, value) in [
         ("Description", goal.description.as_deref()),
         ("Progress", goal.progress.as_deref()),
@@ -141,7 +165,10 @@ pub(crate) fn goal_lines(app: &App) -> Vec<Line<'static>> {
     // Codex lists the commands that apply to the current lifecycle state.
     let commands = match goal.status {
         GoalStatus::Active => "/goal edit, /goal pause, /goal clear",
-        GoalStatus::Paused => "/goal edit, /goal resume, /goal clear",
+        GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::UsageLimited => {
+            "/goal edit, /goal resume, /goal clear"
+        }
+        GoalStatus::BudgetLimited => "/goal edit, /goal resume (drops the budget), /goal clear",
         GoalStatus::Completed => "/goal edit, /goal clear",
     };
     lines.push(text::line(vec![

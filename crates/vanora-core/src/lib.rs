@@ -4255,33 +4255,61 @@ impl AgentSession {
 
         let previous = self.goal.clone();
         let message = match action.as_str() {
-            "set" => {
-                if self
-                    .goal
-                    .current()
-                    .is_some_and(|goal| goal.status != GoalStatus::Completed)
-                {
-                    anyhow::bail!(
-                        "cannot create a new goal because this session has an unfinished goal; complete the existing goal first, or use /goal edit to change the objective"
-                    );
-                }
-                self.goal.execute(&input)?
-            }
+            "set" => self.goal.execute(&input)?,
             "edit" => {
-                let title = input
+                let objective = input
                     .get("title")
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|title| !title.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("goal objective must not be empty"))?
-                    .to_owned();
+                    .map(str::to_owned);
+                let token_budget = match input.get("token_budget") {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(None),
+                    Some(value) => match value.as_u64().filter(|budget| *budget > 0) {
+                        Some(budget) => Some(Some(budget)),
+                        None => anyhow::bail!("goal token budget must be a positive integer"),
+                    },
+                };
+                let turn_limit = match input.get("automatic_turn_limit") {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(None),
+                    Some(value) => match value.as_u64().and_then(|limit| u32::try_from(limit).ok())
+                    {
+                        Some(limit) if limit > 0 => Some(Some(limit)),
+                        _ => anyhow::bail!("goal turn limit must be a positive integer"),
+                    },
+                };
+                if objective.is_none() && token_budget.is_none() && turn_limit.is_none() {
+                    anyhow::bail!(
+                        "goal edit requires an objective, a token budget, or an automatic turn limit"
+                    );
+                }
                 let goal = self
                     .goal
                     .goal
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("cannot edit: no current goal"))?;
-                goal.title = title.clone();
-                format!("Goal #{} objective updated: {title}", goal.id)
+                let mut changes = Vec::new();
+                if let Some(objective) = objective {
+                    goal.title = objective.clone();
+                    changes.push(format!("objective updated: {objective}"));
+                }
+                if let Some(budget) = token_budget {
+                    goal.token_budget = budget;
+                    changes.push(match budget {
+                        Some(budget) => format!("token budget set to {budget}"),
+                        None => "token budget cleared".to_owned(),
+                    });
+                }
+                if let Some(limit) = turn_limit {
+                    goal.automatic_turn_limit = limit;
+                    changes.push(match limit {
+                        Some(limit) => format!("automatic turn limit set to {limit}"),
+                        None => "automatic turn limit cleared".to_owned(),
+                    });
+                }
+                format!("Goal #{} {}", goal.id, changes.join("; "))
             }
             _ => self.goal.execute(&input)?,
         };
@@ -5805,10 +5833,34 @@ module.exports = function (vanora) {
             "Align /goal exactly"
         );
 
+        // `edit` also raises or clears the limits without touching the objective.
+        let budgeted = session
+            .apply_goal_action(&json!({
+                "action": "edit",
+                "token_budget": 5000,
+                "automatic_turn_limit": 20
+            }))
+            .unwrap();
+        assert!(
+            budgeted.message.contains("token budget set to 5000"),
+            "{budgeted:?}"
+        );
+        let goal = session.goal_state().current().unwrap();
+        assert_eq!(goal.token_budget, Some(5000));
+        assert_eq!(goal.automatic_turn_limit, Some(20));
+        assert_eq!(goal.title, "Align /goal exactly");
+        session
+            .apply_goal_action(&json!({"action": "edit", "token_budget": null}))
+            .unwrap();
+        assert_eq!(session.goal_state().current().unwrap().token_budget, None);
+
         let error = session
             .apply_goal_action(&json!({"action": "edit", "objective": "  "}))
             .unwrap_err();
-        assert!(error.to_string().contains("must not be empty"), "{error:#}");
+        assert!(
+            error.to_string().contains("requires an objective"),
+            "{error:#}"
+        );
 
         // Editing a paused goal keeps it paused.
         session

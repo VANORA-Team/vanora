@@ -5170,30 +5170,67 @@ fn goal_command_parses_the_codex_command_surface() {
         parse_tui_goal_command("  /goal  "),
         Some(Ok(TuiGoalCommand::Show))
     ));
-    for (argument, expected) in [("clear", 0), ("edit", 1), ("pause", 2), ("resume", 3)] {
-        let parsed = parse_tui_goal_command(&format!("/goal {argument}"))
-            .expect("goal subcommand")
-            .expect("valid goal subcommand");
-        let matched = match parsed {
-            TuiGoalCommand::Clear => 0,
-            TuiGoalCommand::Edit(None) => 1,
-            TuiGoalCommand::Pause => 2,
-            TuiGoalCommand::Resume => 3,
-            TuiGoalCommand::Show | TuiGoalCommand::Set(_) | TuiGoalCommand::Edit(Some(_)) => 4,
-        };
-        assert_eq!(matched, expected, "{argument}");
-    }
+    assert!(matches!(
+        parse_tui_goal_command("/goal clear"),
+        Some(Ok(TuiGoalCommand::Clear))
+    ));
+    assert!(matches!(
+        parse_tui_goal_command("/goal pause"),
+        Some(Ok(TuiGoalCommand::Pause))
+    ));
+    assert!(matches!(
+        parse_tui_goal_command("/goal resume"),
+        Some(Ok(TuiGoalCommand::Resume))
+    ));
+    assert!(matches!(
+        parse_tui_goal_command("/goal edit"),
+        Some(Ok(TuiGoalCommand::Edit {
+            objective: None,
+            options
+        })) if options.token_budget.is_none() && options.automatic_turn_limit.is_none()
+    ));
     assert!(matches!(
         parse_tui_goal_command("/goal improve benchmark coverage"),
-        Some(Ok(TuiGoalCommand::Set(objective))) if objective == "improve benchmark coverage"
+        Some(Ok(TuiGoalCommand::Set(objective, _))) if objective == "improve benchmark coverage"
+    ));
+    assert!(matches!(
+        parse_tui_goal_command("/goal --tokens 1500 --turns 30 improve benchmark coverage"),
+        Some(Ok(TuiGoalCommand::Set(objective, options)))
+            if objective == "improve benchmark coverage"
+            && options.token_budget == Some(1500)
+            && options.automatic_turn_limit == Some(30)
+    ));
+    assert!(matches!(
+        parse_tui_goal_command("/goal --turns 30 --tokens 1500 improve coverage"),
+        Some(Ok(TuiGoalCommand::Set(_, options)))
+            if options.token_budget == Some(1500)
+            && options.automatic_turn_limit == Some(30)
+    ));
+    assert!(matches!(
+        parse_tui_goal_command("/goal --tokens zero improve coverage"),
+        Some(Err(_))
+    ));
+    assert!(matches!(
+        parse_tui_goal_command("/goal --tokens"),
+        Some(Err(_))
+    ));
+    assert!(matches!(
+        parse_tui_goal_command("/goal edit --tokens 25000"),
+        Some(Ok(TuiGoalCommand::Edit {
+            objective: None,
+            options
+        })) if options.token_budget == Some(25000)
     ));
     assert!(matches!(
         parse_tui_goal_command("/goal edit keep the scope"),
-        Some(Ok(TuiGoalCommand::Edit(Some(objective)))) if objective == "keep the scope"
+        Some(Ok(TuiGoalCommand::Edit {
+            objective: Some(objective),
+            ..
+        })) if objective == "keep the scope"
     ));
     assert!(matches!(
         parse_tui_goal_command("/goal editor"),
-        Some(Ok(TuiGoalCommand::Set(objective))) if objective == "editor"
+        Some(Ok(TuiGoalCommand::Set(objective, _))) if objective == "editor"
     ));
     assert!(matches!(
         parse_tui_goal_command("/goal help"),
@@ -5338,7 +5375,21 @@ fn goal_command_requests_codex_lifecycle_actions() {
         }
         _ => panic!("expected a goal request"),
     }
-    assert_eq!(app.status, "Updating goal objective…");
+    assert_eq!(app.status, "Updating goal…");
+
+    assert!(handle_tui_goal_command(
+        &mut app,
+        Some(&setting_tx),
+        "/goal --tokens 50000 --turns 40 improve benchmark coverage"
+    ));
+    match setting_rx.try_recv().expect("budgeted set request") {
+        SessionSettingRequest::Goal(input) => {
+            assert_eq!(input["action"], "set");
+            assert_eq!(input["token_budget"], 50000);
+            assert_eq!(input["automatic_turn_limit"], 40);
+        }
+        _ => panic!("expected a goal request"),
+    }
 }
 
 #[test]
