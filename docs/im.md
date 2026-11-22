@@ -17,7 +17,46 @@ platform-neutral protocol with it over standard input and output. The bridge
 itself is a client of the Vanora server and uses the same HTTP and WebSocket
 API as the TUI; see [Vanora server mode](server.md).
 
+## Guided setup
+
+Type `/im` in the TUI (or `/im telegram`, `/im discord`, `/im feishu`,
+`/im lark`, `/im wecom` to skip the first step). A panel walks through six
+steps:
+
+1. **Platform**: pick the chat app. Channels already in `~/.vanora/im.json`
+   are marked.
+2. **Create bot**: numbered instructions for creating the bot and finding
+   its credentials on that platform.
+3. **Credentials**: one field per value the adapter needs. Secrets are
+   masked, values already in `im.json` or the environment are filled in,
+   and mistakes such as a pasted `Bot ` prefix or a short EncodingAESKey are
+   caught as you type.
+4. **Check**: the panel calls the platform with the credentials (Telegram
+   `getMe`, Discord `users/@me` and the Message Content intent, Feishu or
+   Lark tenant token and bot info, WeCom `gettoken` and the app). A Discord
+   check also produces the invite link, and a Feishu check learns
+   `FEISHU_BOT_OPEN_ID`.
+5. **Pair**: the panel starts the real adapter and shows a six-digit code.
+   Send the code to the bot from your own account (on Telegram, the panel's
+   `t.me` link sends it with one tap); your sender becomes an owner and the
+   bot confirms in the chat. For Feishu, Lark, and WeCom the callback
+   listener runs during this step, so you can save the callback URL in the
+   developer console now. When a message cannot arrive, press `m` and type
+   your sender ID instead.
+6. **Save**: choose whether the credentials go into `im.json` or stay in
+   environment variables, review the change, and save. The previous file is
+   kept as `im.json.bak`. The last screen shows the command that starts the
+   bridge; `c` copies it.
+
+Saving merges into an existing configuration: other channels, `server`,
+and settings such as `inheritEnv` stay as they are, and the channel named
+after the adapter is replaced. Stop a running bridge for the same bot before
+pairing; Telegram allows only one reader of a bot's updates, and Feishu and
+WeCom listeners need their port.
+
 ## Quick start
+
+To configure the bridge by hand instead:
 
 1. Create a bot on the platform and note its credentials (see
    [Adapters](#adapters)).

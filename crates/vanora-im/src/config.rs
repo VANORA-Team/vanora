@@ -81,8 +81,18 @@ impl ImConfig {
     /// Read and validate a configuration file.
     pub fn load(path: &Path) -> Result<Self> {
         let path = expand_home(path);
-        let bytes = fs::read(&path)
-            .with_context(|| format!("read IM bridge configuration {}", path.display()))?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(
+                "there is no IM bridge configuration at {}; run `vanora` and type /im to set \
+                 one up step by step, or see docs/im.md",
+                path.display()
+            ),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read IM bridge configuration {}", path.display()));
+            }
+        };
         let config: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("decode IM bridge configuration {}", path.display()))?;
         config.validate()?;

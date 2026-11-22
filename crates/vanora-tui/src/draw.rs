@@ -695,13 +695,14 @@ pub(crate) fn draw(
         };
         let mut rows = TranscriptHitRows::default();
         app.transcript.with_rendered(&request, |rendered| {
-            let overlay_lines = overlay_lines(
-                &widgets::overlays::transcript_document(
-                    app,
-                    u16::try_from(output_width).unwrap_or(u16::MAX),
-                ),
-                output_width,
-            );
+            let overlay_lines =
+                overlay_lines(
+                    &widgets::overlays::transcript_document(
+                        app,
+                        u16::try_from(output_width).unwrap_or(u16::MAX),
+                    ),
+                    output_width,
+                );
             let lines = TranscriptLines::with_cached(document_prefix, rendered, overlay_lines);
             rows = draw_transcript_lines(
                 frame,

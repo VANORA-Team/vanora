@@ -11,6 +11,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.access_panel.is_some()
         || app.tool_detail_focus.is_some()
         || app.login.is_some()
+        || app.im_setup.is_some()
         || app.model_picker.is_some()
         || app.theme_picker.is_some()
         || app.permission_preset_picker.is_some()
@@ -1138,6 +1139,7 @@ pub(crate) fn prompt_model_thinking_items(
 fn prompt_command_argument_values(command: &str) -> Option<&'static [&'static str]> {
     match command {
         "login" => Some(&[]),
+        "im" => Some(&[]),
         "model" => Some(&[]),
         "think" | "thinking" => Some(&[]),
         "auto-compact" | "auto-retry" => Some(&["on", "off"]),
@@ -1367,6 +1369,12 @@ pub(crate) fn prompt_command_suggestions(
         ),
         ("hotkeys", "Show keyboard shortcuts", "", false),
         (
+            "im",
+            "Connect Telegram, Discord, Feishu, Lark, or WeCom step by step",
+            "[platform]",
+            false,
+        ),
+        (
             "image",
             "Attach an image or clear pending attachments",
             "<path>|clear",
@@ -1474,6 +1482,9 @@ fn prompt_command_argument_suggestions(
 ) -> Vec<PromptAutocompleteItem> {
     if command == "login" {
         return login::provider_argument_suggestions(prefix);
+    }
+    if command == "im" {
+        return im_setup::argument_suggestions(prefix);
     }
     if command == "model" {
         return rank_prompt_autocomplete_items(prefix, model_items.iter().cloned());
@@ -2057,7 +2068,7 @@ fn preview_theme_selection(app: &mut App, setting: &str) {
 /// `None` while something above the picker owns the keys: the login panel, a tree label edit, or
 /// the session picker's rename and delete-confirmation editors, whose Enter saves or deletes.
 fn active_picker(app: &App) -> Option<PickerMouseTarget> {
-    if app.login.is_some() || app.tree_label_edit.is_some() {
+    if app.login.is_some() || app.im_setup.is_some() || app.tree_label_edit.is_some() {
         return None;
     }
     if app

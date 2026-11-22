@@ -2,6 +2,7 @@
 //!
 //! Set `ECHO_LOG` to a file path to append every received bridge action
 //! to it as one JSON line. Integration tests use this to observe delivery.
+//! `ECHO_GREETING` replaces the text of the message the adapter sends first.
 
 use std::{
     fs::OpenOptions,
@@ -33,7 +34,7 @@ async fn main() -> Result<()> {
             chat: echo_chat(),
             sender: echo_sender(),
             message_id: None,
-            text: "echo adapter ready".into(),
+            text: std::env::var("ECHO_GREETING").unwrap_or_else(|_| "echo adapter ready".into()),
             attachments: Vec::new(),
             reply_to: None,
             mention: false,

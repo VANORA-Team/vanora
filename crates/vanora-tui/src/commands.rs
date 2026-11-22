@@ -1552,6 +1552,8 @@ pub(crate) enum ClipboardCopySource {
     AssistantMessage,
     PromptInput,
     TranscriptSelection,
+    /// Text the `/im` setup panel offers to copy, named by the label.
+    ImSetup(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1848,6 +1850,7 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
         return Some(ClipboardPasteTarget::Interaction);
     }
     if app.login.is_some()
+        || app.im_setup.is_some()
         || app.access_panel.is_some()
         || app.model_picker.is_some()
         || app.theme_picker.is_some()

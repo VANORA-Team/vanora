@@ -4475,6 +4475,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-util",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4554,8 +4555,10 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "uuid",
+ "vanora-channel",
  "vanora-client",
  "vanora-core",
+ "vanora-im",
  "vanora-protocol",
 ]
 

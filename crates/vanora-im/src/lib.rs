@@ -11,6 +11,7 @@ pub mod config;
 pub mod interactions;
 pub mod pacing;
 pub mod render;
+pub mod setup;
 pub mod spool;
 pub mod state;
 pub mod supervisor;

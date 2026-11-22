@@ -8,6 +8,7 @@ mod commands;
 mod draw;
 mod frame;
 mod hyperlinks;
+mod im_setup;
 pub(crate) mod image_protocol;
 mod input;
 mod keymap;
@@ -5281,6 +5282,8 @@ struct App {
     thinking_picker: Option<ThinkingPicker>,
     model_thinking_picker: Option<ModelThinkingPicker>,
     login: Option<login::LoginUi>,
+    /// The `/im` setup wizard, when the user opened it.
+    im_setup: Option<im_setup::ImSetupUi>,
     session_picker: Option<SessionPicker>,
     /// The newest `/resume` listing; rows from a superseded request are dropped.
     session_picker_request_id: u64,
@@ -6157,6 +6160,7 @@ impl App {
             thinking_picker: None,
             model_thinking_picker: None,
             login: None,
+            im_setup: None,
             session_picker: None,
             session_picker_request_id: 0,
             settings_picker: None,
@@ -6323,6 +6327,7 @@ impl App {
     /// Whether a modal overlay owns the transcript rows, so mouse drag selection stays off.
     fn transcript_overlay_blocks_selection(&self) -> bool {
         self.login.is_some()
+            || self.im_setup.is_some()
             || self.model_picker.is_some()
             || self.theme_picker.is_some()
             || self.permission_preset_picker.is_some()
@@ -8255,6 +8260,7 @@ impl App {
                     ClipboardCopySource::AssistantMessage => "last assistant message",
                     ClipboardCopySource::PromptInput => "whole prompt input",
                     ClipboardCopySource::TranscriptSelection => "transcript selection",
+                    ClipboardCopySource::ImSetup(label) => label,
                 };
                 let truncation = |clipped: bool| {
                     if truncated || clipped {
@@ -10367,6 +10373,24 @@ fn project_trust_decision(
         preferences::ProjectTrustMode::Always => ProjectTrustDecision::Trust,
         preferences::ProjectTrustMode::Never => ProjectTrustDecision::Skip,
     }
+}
+
+/// The FNV-1a offset and prime the panel fingerprints fold their inputs with: a fingerprint is
+/// only compared between frames, so it has to be cheap, not cryptographic.
+pub(crate) const FINGERPRINT_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FINGERPRINT_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+pub(crate) fn fingerprint_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FINGERPRINT_PRIME);
+    }
+    hash
+}
+
+/// Folds `value` into `hash`, so a change in a count alone still changes the fingerprint.
+pub(crate) fn fingerprint_len(hash: u64, value: usize) -> u64 {
+    fingerprint_bytes(hash, &(value as u64).to_le_bytes())
 }
 
 pub use run::run;
@@ -13273,6 +13297,7 @@ fn is_ascii_word_character(ch: char) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BracketedPasteTarget {
     Login,
+    ImSetup,
     ModelPicker,
     ScopedModels,
     SessionPicker,
@@ -13289,6 +13314,9 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     }
     if app.login.is_some() {
         return BracketedPasteTarget::Login;
+    }
+    if app.im_setup.is_some() {
+        return BracketedPasteTarget::ImSetup;
     }
     if app.model_picker.is_some() {
         return BracketedPasteTarget::ModelPicker;
@@ -13341,6 +13369,10 @@ fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
     match bracketed_paste_target(app) {
         BracketedPasteTarget::Login => {
             login::handle_paste(app, text);
+            false
+        }
+        BracketedPasteTarget::ImSetup => {
+            im_setup::handle_paste(app, text);
             false
         }
         BracketedPasteTarget::ModelPicker => {
