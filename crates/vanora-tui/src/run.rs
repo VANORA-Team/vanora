@@ -1,5 +1,30 @@
 use super::*;
 
+/// The most worker events one loop iteration applies before it reads terminal input
+/// again. Codex applies one event per select; a bounded batch keeps the per-iteration
+/// poll work amortized while a burst still cannot hold a key back for longer than the
+/// batch takes to apply.
+pub(crate) const WORKER_EVENT_BATCH: usize = 64;
+
+/// Applies up to [`WORKER_EVENT_BATCH`] queued worker events, oldest first, and reports
+/// whether more are still waiting.
+pub(crate) fn drain_worker_events(
+    deferred: &mut VecDeque<(usize, UiEvent)>,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    mut apply: impl FnMut(usize, UiEvent),
+) -> bool {
+    let mut applied = 0;
+    while applied < WORKER_EVENT_BATCH {
+        let Some((tab_id, event)) = deferred.pop_front().or_else(|| event_rx.try_recv().ok())
+        else {
+            return false;
+        };
+        apply(tab_id, event);
+        applied += 1;
+    }
+    !deferred.is_empty() || !event_rx.is_empty()
+}
+
 /// Appends the prompt a user submitted to the transcript.
 ///
 /// A `/skill:<name>` command becomes a collapsible skill card showing the name and its arguments;
@@ -803,30 +828,22 @@ pub async fn run() -> Result<()> {
     // that has to leave the loop instead of only the batch.
     'session: loop {
         let mut changed = false;
-        while let Some((tab_id, event)) = deferred_events.pop_front() {
-            dispatch_worker_event_with_notification(
-                &mut tabs,
-                tab_id,
-                event,
-                !terminal_io.is_terminal_focused(),
-            );
-            changed = true;
-        }
-        while let Ok((tab_id, event)) = event_rx.try_recv() {
-            if let UiEvent::TabResumed { result } = event {
-                let placed = resumed_tab(&mode, next_tab_id, &event_tx, *result);
-                place_resumed_tab(&mut tabs, &mut active_tab, &mut next_tab_id, tab_id, placed);
+        let more_worker_events =
+            drain_worker_events(&mut deferred_events, &mut event_rx, |tab_id, event| {
+                if let UiEvent::TabResumed { result } = event {
+                    let placed = resumed_tab(&mode, next_tab_id, &event_tx, *result);
+                    place_resumed_tab(&mut tabs, &mut active_tab, &mut next_tab_id, tab_id, placed);
+                } else {
+                    dispatch_worker_event_with_notification(
+                        &mut tabs,
+                        tab_id,
+                        event,
+                        !terminal_io.is_terminal_focused(),
+                        &event_tx,
+                    );
+                }
                 changed = true;
-                continue;
-            }
-            dispatch_worker_event_with_notification(
-                &mut tabs,
-                tab_id,
-                event,
-                !terminal_io.is_terminal_focused(),
-            );
-            changed = true;
-        }
+            });
         for tab in &mut tabs {
             if tab.app.pending_paste_autocomplete {
                 tab.app.pending_paste_autocomplete = false;
@@ -946,6 +963,7 @@ pub async fn run() -> Result<()> {
                 tab_id,
                 event,
                 !terminal_io.is_terminal_focused(),
+                &event_tx,
             );
             // These settings events are generated here rather than received from a
             // worker channel, so nothing else marks the frame dirty.
@@ -1108,7 +1126,9 @@ pub async fn run() -> Result<()> {
                                 || handle_tui_logout_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_export_command(
                                     &mut tabs[active_tab].app,
+                                    tab_id,
                                     session_reader.as_ref(),
+                                    &event_tx,
                                     &prompt,
                                 )
                                 || handle_tui_session_info_command(
@@ -1147,21 +1167,25 @@ pub async fn run() -> Result<()> {
                                 )
                                 || handle_tui_fork_command(
                                     &mut tabs[active_tab].app,
+                                    tab_id,
                                     match &mode {
                                         SessionMode::Local(local) => Some(&local.settings.store),
                                         SessionMode::Remote(_) => None,
                                     },
                                     session_id,
+                                    &event_tx,
                                     &prompt,
                                 )
                                 || {
                                     let reader = tabs[active_tab].session_reader.clone();
                                     handle_tui_tree_command(
                                         &mut tabs[active_tab].app,
+                                        tab_id,
                                         reader.as_ref(),
                                         session_id,
                                         matches!(&mode, SessionMode::Remote(_)),
                                         &setting_tx,
+                                        &event_tx,
                                         &prompt,
                                     )
                                 }
@@ -1709,13 +1733,16 @@ pub async fn run() -> Result<()> {
                         }
                         Action::OpenTree => {
                             let session_id = tabs[active_tab].session_id;
+                            let tab_id = tabs[active_tab].id;
                             match &mode {
                                 SessionMode::Local(_) => {
                                     let reader = tabs[active_tab].session_reader.clone();
-                                    open_branch_tree(
+                                    request_branch_tree(
                                         &mut tabs[active_tab].app,
-                                        reader.as_ref(),
+                                        tab_id,
+                                        reader,
                                         session_id,
+                                        &event_tx,
                                     );
                                 }
                                 SessionMode::Remote(_) => {
@@ -1736,13 +1763,16 @@ pub async fn run() -> Result<()> {
                         }
                         Action::OpenFork => {
                             let session_id = tabs[active_tab].session_id;
+                            let tab_id = tabs[active_tab].id;
                             handle_tui_fork_command(
                                 &mut tabs[active_tab].app,
+                                tab_id,
                                 match &mode {
                                     SessionMode::Local(local) => Some(&local.settings.store),
                                     SessionMode::Remote(_) => None,
                                 },
                                 session_id,
+                                &event_tx,
                                 "/fork",
                             );
                         }
@@ -3084,6 +3114,9 @@ pub async fn run() -> Result<()> {
                 }
             }
             Some(()) = terminal_wake_rx.recv() => {}
+            // A batch that filled up left events queued; take the next batch now
+            // instead of sleeping on a channel that is already ready.
+            () = std::future::ready(()), if more_worker_events => {}
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
                     if let UiEvent::TabResumed { result } = event {
@@ -3101,6 +3134,7 @@ pub async fn run() -> Result<()> {
                             tab_id,
                             event,
                             !terminal_io.is_terminal_focused(),
+                            &event_tx,
                         );
                     }
                     dirty = true;

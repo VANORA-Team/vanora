@@ -632,6 +632,10 @@ enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    /// The `/export` writer finished off the event loop.
+    ExportFinished {
+        result: std::result::Result<PathBuf, String>,
+    },
     SessionNameFinished {
         command: String,
         name: Option<String>,
@@ -648,6 +652,22 @@ enum UiEvent {
     TreeNavigationFinished {
         editor_text: Option<String>,
         error: Option<String>,
+    },
+    /// The stored session the `/tree` reader loaded off the event loop.
+    LocalTreeLoaded {
+        session_id: SessionId,
+        snapshot: std::result::Result<vanora_core::SessionReadSnapshot, String>,
+    },
+    /// The stored session the `/fork` reader loaded off the event loop.
+    ForkTargetsLoaded {
+        session_id: SessionId,
+        snapshot: std::result::Result<vanora_core::SessionSnapshot, String>,
+    },
+    /// The history a tree navigation re-read off the event loop. Replies from a
+    /// superseded read are dropped.
+    TranscriptRefreshed {
+        id: u64,
+        result: std::result::Result<Transcript, String>,
     },
     RemoteTreeLoaded {
         tree: Vec<Value>,
@@ -753,6 +773,10 @@ enum UiEvent {
         truncated: bool,
         system_error: Option<String>,
         source: ClipboardCopySource,
+    },
+    /// The `/copy` reader found no message to copy.
+    AssistantCopyUnavailable {
+        error: Option<String>,
     },
     RemoteHistoryFailed(String),
     RemotePassEnded,
@@ -5467,6 +5491,9 @@ struct App {
     branch_picker: Option<BranchPicker>,
     tree_label_edit: Option<TreeLabelEditor>,
     tree_navigation_confirm: bool,
+    /// The newest post-navigation transcript re-read; snapshots from a superseded
+    /// read are dropped instead of replacing fresher history.
+    transcript_refresh_id: u64,
     pending_branch: Option<(SessionId, BranchPoint, Option<String>)>,
     rename_prefill: bool,
     reload_status_pending: Option<String>,
@@ -5781,7 +5808,12 @@ fn send_image_auto_resize_request(
         .is_ok()
 }
 
-fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
+fn dispatch_worker_event(
+    tabs: &mut [Tab],
+    tab_id: usize,
+    event: UiEvent,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
     let remote_session_id = tabs
         .iter()
         .find(|tab| tab.id == tab_id)
@@ -5850,17 +5882,23 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
     }
     if tree_navigation_finished
         && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id)
-        && let (Some(store), Some(session_id)) = (tab.session_store.as_ref(), tab.session_id)
+        && let (Some(store), Some(session_id)) = (tab.session_store.clone(), tab.session_id)
     {
-        match transcript_from_session(store, session_id) {
-            Ok(history) => tab.app.transcript.replace_history_after_header(history),
-            Err(error) => {
-                tab.app.status = format!(
-                    "Navigated to selected point · transcript refresh failed: {}",
-                    sanitize_terminal_text(&format!("{error:#}"))
-                );
-            }
-        }
+        // The store parses the whole session file, so the re-read runs off the event
+        // loop; the reply replaces the history the navigation invalidated.
+        let id = tab.app.begin_transcript_refresh();
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                transcript_from_session(&store, session_id).map_err(|error| format!("{error:#}"))
+            })
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => Err(format!("transcript refresh task failed: {error}")),
+            };
+            let _ = event_tx.send((tab_id, UiEvent::TranscriptRefreshed { id, result }));
+        });
     }
 
     if let Some(name) = session_name_update {
@@ -5992,6 +6030,7 @@ fn dispatch_worker_event_with_notification(
     tab_id: usize,
     event: UiEvent,
     background: bool,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     let notification_outcome = match &event {
         UiEvent::PromptFinished { error, .. } => Some(if error.is_some() {
@@ -6005,7 +6044,7 @@ fn dispatch_worker_event_with_notification(
         UiEvent::RemoteTurnInterrupted => Some(TaskCompletionOutcome::Aborted),
         _ => None,
     };
-    dispatch_worker_event(tabs, tab_id, event);
+    dispatch_worker_event(tabs, tab_id, event, event_tx);
     let Some(outcome) = notification_outcome else {
         return;
     };
@@ -6359,6 +6398,7 @@ impl App {
             branch_picker: None,
             tree_label_edit: None,
             tree_navigation_confirm: false,
+            transcript_refresh_id: 0,
             pending_branch: None,
             rename_prefill: false,
             reload_status_pending: None,
@@ -7563,6 +7603,12 @@ impl App {
         }
     }
 
+    /// Claims the next post-navigation transcript re-read, dropping older replies.
+    fn begin_transcript_refresh(&mut self) -> u64 {
+        self.transcript_refresh_id = self.transcript_refresh_id.wrapping_add(1).max(1);
+        self.transcript_refresh_id
+    }
+
     fn handle_worker_event(&mut self, event: UiEvent) {
         match event {
             // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
@@ -7725,6 +7771,22 @@ impl App {
                             .to_owned();
                 }
             }
+            UiEvent::ExportFinished { result } => {
+                match result {
+                    Ok(path) => {
+                        self.status = format!("Exported session to {}", path.display());
+                        self.transcript
+                            .push_str(&format!("\n[session exported: {}]\n", path.display()));
+                    }
+                    Err(error) => {
+                        self.status = format!(
+                            "Could not export session: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
+                self.follow_output();
+            }
             UiEvent::SessionNameFinished {
                 command,
                 name,
@@ -7824,6 +7886,28 @@ impl App {
                     }
                     self.status = status;
                     self.follow_output();
+                }
+            }
+            UiEvent::LocalTreeLoaded {
+                session_id,
+                snapshot,
+            } => install_branch_tree(self, session_id, snapshot),
+            UiEvent::ForkTargetsLoaded {
+                session_id,
+                snapshot,
+            } => install_fork_targets(self, session_id, snapshot),
+            UiEvent::TranscriptRefreshed { id, result } => {
+                if id != self.transcript_refresh_id {
+                    return;
+                }
+                match result {
+                    Ok(history) => self.transcript.replace_history_after_header(history),
+                    Err(error) => {
+                        self.status = format!(
+                            "Navigated to selected point · transcript refresh failed: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
                 }
             }
             UiEvent::RemoteTreeLoaded {
@@ -8486,6 +8570,15 @@ impl App {
             }
             UiEvent::ClipboardPasteFinished { target, payload } => {
                 apply_clipboard_paste(self, target, payload);
+            }
+            UiEvent::AssistantCopyUnavailable { error } => {
+                self.status = match error {
+                    Some(error) => format!(
+                        "Could not read the last message: {}",
+                        sanitize_terminal_text(&error)
+                    ),
+                    None => "No assistant message to copy".to_owned(),
+                };
             }
             UiEvent::ClipboardCopyFinished {
                 text,

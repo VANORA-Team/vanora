@@ -9315,12 +9315,15 @@ fn session_picker_toggles_only_apply_while_the_picker_is_open() {
 fn remote_tree_command_requests_get_tree_through_the_session_task() {
     let mut app = test_app();
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
     assert!(handle_tui_tree_command(
         &mut app,
+        1,
         None,
         None,
         true,
         &setting_tx,
+        &event_tx,
         "/tree"
     ));
     assert!(matches!(
@@ -9328,6 +9331,292 @@ fn remote_tree_command_requests_get_tree_through_the_session_task() {
         Ok(SessionSettingRequest::LoadTree)
     ));
     assert!(app.status.contains("Loading remote session tree"));
+}
+
+/// A stored session with one user message, plus the read handle `/tree`, `/fork`, `/copy`
+/// and `/export` use. Nothing here may run on the event loop.
+fn stored_session_reader(directory: &Path) -> (SessionReadHandle, SessionId, SessionStore) {
+    let store = SessionStore::project(directory);
+    let metadata = vanora_core::SessionMetadata::new(json!({
+        "provider": "openai",
+        "api": "openai-responses",
+        "model": "gpt-4o-mini",
+        "cwd": directory,
+    }));
+    let created = store.create(metadata).unwrap();
+    store
+        .append(
+            created.id,
+            "message",
+            json!({"type": "user", "payload": "first"}),
+        )
+        .unwrap();
+    let config = vanora_core::RunConfig {
+        provider: "openai".parse().unwrap(),
+        api: Some(vanora_core::ProviderApi::OpenAiResponses),
+        model: "gpt-4o-mini".into(),
+        api_key: "test-key".into(),
+        api_key_override: None,
+        base_url_override: None,
+        base_url: None,
+        google_cloud_project: None,
+        google_cloud_location: None,
+        tool_dir: directory.to_path_buf(),
+        no_context_files: true,
+        system_prompt: None,
+        append_system_prompt: Vec::new(),
+        agent_user_dir: directory.join("user-agents"),
+        agent_project_dir: directory.join("project-agents"),
+        request_options: Default::default(),
+        thinking_selection: ThinkingSelection::Unspecified,
+        permission_mode: Default::default(),
+        permission_preset: None,
+        tool_execution_mode: Default::default(),
+        mcp: Default::default(),
+        scoped_models: Vec::new(),
+        auto_resize_images: true,
+    };
+    let session = AgentSession::resume(config, store.clone(), created.id).unwrap();
+    let reader = session.session_read_handle().expect("persistent session");
+    (reader, created.id, store)
+}
+
+fn test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn local_tree_command_loads_the_session_off_the_event_loop() {
+    let directory = tempfile::tempdir().unwrap();
+    let (reader, session_id, _store) = stored_session_reader(directory.path());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    let runtime = test_runtime();
+    assert!(runtime.block_on(async {
+        handle_tui_tree_command(
+            &mut app,
+            2,
+            Some(&reader),
+            Some(session_id),
+            false,
+            &setting_tx,
+            &event_tx,
+            "/tree",
+        )
+    }));
+    assert_eq!(app.status, "Loading session tree…");
+    assert!(
+        app.branch_picker.is_none(),
+        "the picker waits for the reply, so the loop never parses the file"
+    );
+
+    let (tab_id, event) = runtime
+        .block_on(async { time::timeout(Duration::from_secs(5), event_rx.recv()).await })
+        .expect("the session tree is delivered")
+        .expect("the channel is open");
+    assert_eq!(tab_id, 2);
+    app.handle_worker_event(event);
+
+    let picker = app.branch_picker.as_ref().expect("the picker opens");
+    assert!(matches!(picker.kind, BranchPickerKind::Tree));
+    assert_eq!(picker.session_id, session_id);
+    assert!(picker.tree.is_some());
+    assert!(!picker.items.is_empty());
+    assert_eq!(app.status, "Session tree");
+}
+
+#[test]
+fn a_failed_session_read_leaves_the_tree_closed() {
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::LocalTreeLoaded {
+        session_id: SessionId::new(),
+        snapshot: Err("Could not load session: gone".to_owned()),
+    });
+    assert_eq!(app.status, "Could not load session: gone");
+    assert!(app.branch_picker.is_none());
+}
+
+#[test]
+fn fork_targets_install_from_the_snapshot_the_reader_loaded() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStore::project(directory.path());
+    let metadata = vanora_core::SessionMetadata::new(json!({
+        "provider": "openai",
+        "api": "openai-responses",
+        "model": "gpt-4o-mini",
+        "cwd": directory.path(),
+    }));
+    let created = store.create(metadata).unwrap();
+    store
+        .append(
+            created.id,
+            "message",
+            json!({"type": "user", "payload": "first"}),
+        )
+        .unwrap();
+    let snapshot = store.load(created.id).unwrap();
+
+    let mut app = test_app();
+    install_fork_targets(&mut app, created.id, Ok(snapshot));
+
+    let picker = app.branch_picker.as_ref().expect("the fork picker opens");
+    assert!(matches!(picker.kind, BranchPickerKind::Fork));
+    assert_eq!(picker.items.len(), 1);
+    assert!(matches!(
+        &picker.items[0].row,
+        BranchPickerRow::Fork(text) if text == "first"
+    ));
+    assert_eq!(app.status, "Fork session");
+}
+
+#[test]
+fn export_writes_the_session_off_the_event_loop() {
+    let directory = tempfile::tempdir().unwrap();
+    let (reader, _session_id, _store) = stored_session_reader(directory.path());
+    let target = directory.path().join("export.html");
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    app.prompt = format!("/export {}", target.display());
+    let runtime = test_runtime();
+    assert!(runtime.block_on(async {
+        handle_tui_export_command(
+            &mut app,
+            3,
+            Some(&reader),
+            &event_tx,
+            &format!("/export {}", target.display()),
+        )
+    }));
+    assert_eq!(app.status, "Exporting session…");
+    assert!(app.prompt.is_empty(), "the command leaves the editor");
+    assert!(!target.exists(), "the write waits for the blocking pool");
+
+    let (tab_id, event) = runtime
+        .block_on(async { time::timeout(Duration::from_secs(5), event_rx.recv()).await })
+        .expect("the export finishes")
+        .expect("the channel is open");
+    assert_eq!(tab_id, 3);
+    app.handle_worker_event(event);
+
+    assert!(target.exists());
+    assert_eq!(
+        app.status,
+        format!("Exported session to {}", target.display())
+    );
+    assert!(
+        app.transcript
+            .text
+            .contains(&format!("[session exported: {}]", target.display()))
+    );
+}
+
+#[test]
+fn copying_without_an_assistant_message_reports_it_after_the_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (reader, _session_id, _store) = stored_session_reader(directory.path());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    let runtime = test_runtime();
+    assert!(runtime.block_on(async {
+        handle_tui_copy_command(&mut app, Some(&reader), "/copy", 4, &event_tx)
+    }));
+    assert_eq!(app.status, "Reading the last assistant message…");
+
+    let (tab_id, event) = runtime
+        .block_on(async { time::timeout(Duration::from_secs(5), event_rx.recv()).await })
+        .expect("the read reports back")
+        .expect("the channel is open");
+    assert_eq!(tab_id, 4);
+    app.handle_worker_event(event);
+
+    assert_eq!(app.status, "No assistant message to copy");
+}
+
+#[test]
+fn a_failed_last_message_read_reports_the_reason() {
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::AssistantCopyUnavailable {
+        error: Some("no such file".to_owned()),
+    });
+    assert_eq!(app.status, "Could not read the last message: no such file");
+}
+
+#[test]
+fn a_failed_export_reports_the_reason() {
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::ExportFinished {
+        result: Err("disk full".to_owned()),
+    });
+    assert_eq!(app.status, "Could not export session: disk full");
+}
+
+#[test]
+fn a_superseded_transcript_refresh_keeps_the_newer_history() {
+    let mut app = test_app();
+    app.transcript.push_str("current");
+    let superseded = app.transcript_refresh_id;
+    let current = app.begin_transcript_refresh();
+
+    let mut stale = Transcript::default();
+    stale.push_str("stale");
+    app.handle_worker_event(UiEvent::TranscriptRefreshed {
+        id: superseded,
+        result: Ok(stale),
+    });
+    assert_eq!(app.transcript.text, "current");
+
+    let mut fresh = Transcript::default();
+    fresh.push_str("fresh");
+    app.handle_worker_event(UiEvent::TranscriptRefreshed {
+        id: current,
+        result: Ok(fresh),
+    });
+    assert_eq!(app.transcript.text, "fresh");
+}
+
+#[test]
+fn worker_events_are_applied_in_bounded_batches() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    for id in 0..crate::run::WORKER_EVENT_BATCH + 5 {
+        assert!(
+            event_tx
+                .send((id, UiEvent::CommandRefreshFailed(format!("event {id}"))))
+                .is_ok()
+        );
+    }
+    let mut deferred = VecDeque::new();
+    let mut applied = Vec::new();
+    let more = crate::run::drain_worker_events(&mut deferred, &mut event_rx, |id, _| {
+        applied.push(id);
+    });
+    assert_eq!(applied.len(), crate::run::WORKER_EVENT_BATCH);
+    assert!(more, "the backlog is reported instead of sleeping on it");
+
+    let more = crate::run::drain_worker_events(&mut deferred, &mut event_rx, |id, _| {
+        applied.push(id);
+    });
+    assert_eq!(applied.len(), crate::run::WORKER_EVENT_BATCH + 5);
+    assert!(!more);
+    assert_eq!(
+        applied,
+        (0..crate::run::WORKER_EVENT_BATCH as usize + 5).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn deferred_worker_events_are_applied_before_new_ones() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    event_tx
+        .send((2, UiEvent::CommandRefreshFailed("new".to_owned())))
+        .unwrap();
+    let mut deferred = VecDeque::from([(1, UiEvent::CommandRefreshFailed("deferred".to_owned()))]);
+    let mut applied = Vec::new();
+    crate::run::drain_worker_events(&mut deferred, &mut event_rx, |id, _| applied.push(id));
+    assert_eq!(applied, vec![1, 2]);
 }
 
 #[test]

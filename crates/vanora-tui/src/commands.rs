@@ -637,8 +637,10 @@ pub(crate) fn handle_tui_clone_command(
 
 pub(crate) fn handle_tui_fork_command(
     app: &mut App,
+    tab_id: usize,
     store: Option<&SessionStore>,
     session_id: Option<SessionId>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
     let trimmed = prompt.trim();
@@ -653,20 +655,47 @@ pub(crate) fn handle_tui_fork_command(
         clear_submitted_command(app, prompt);
         return true;
     };
-    let snapshot = match store.load(session_id) {
+    // The store parses the whole session file, so the load runs off the event loop and
+    // the picker is built from the snapshot the reply carries.
+    let store = store.clone();
+    let event_tx = event_tx.clone();
+    app.status = "Loading fork points…".to_owned();
+    clear_submitted_command(app, prompt);
+    tokio::spawn(async move {
+        let loaded = tokio::task::spawn_blocking(move || store.load(session_id)).await;
+        let snapshot = match loaded {
+            Ok(Ok(snapshot)) => Ok(snapshot),
+            Ok(Err(error)) => Err(format!("Could not load session: {error:#}")),
+            Err(error) => Err(format!("session reader task failed: {error}")),
+        };
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::ForkTargetsLoaded {
+                session_id,
+                snapshot,
+            },
+        ));
+    });
+    true
+}
+
+pub(crate) fn install_fork_targets(
+    app: &mut App,
+    session_id: SessionId,
+    snapshot: std::result::Result<vanora_core::SessionSnapshot, String>,
+) {
+    let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            app.status = format!("Could not load session: {error:#}");
-            clear_submitted_command(app, prompt);
-            return true;
+            app.status = error;
+            return;
         }
     };
     let branch = match snapshot.active_branch() {
         Ok(branch) => branch,
         Err(error) => {
             app.status = format!("Could not read session branch: {error:#}");
-            clear_submitted_command(app, prompt);
-            return true;
+            return;
         }
     };
     let mut items = Vec::new();
@@ -696,8 +725,7 @@ pub(crate) fn handle_tui_fork_command(
     }
     if items.is_empty() {
         app.status = "No user messages found".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
+        return;
     }
     app.branch_picker = Some(BranchPicker {
         session_id,
@@ -707,8 +735,6 @@ pub(crate) fn handle_tui_fork_command(
         tree: None,
     });
     app.status = "Fork session".to_owned();
-    clear_submitted_command(app, prompt);
-    true
 }
 
 fn session_tree_payload_text(payload: &Value) -> String {
@@ -1467,19 +1493,47 @@ pub(crate) fn session_tree_unfold_or_down(picker: &mut BranchPicker) {
     }
 }
 
-pub(crate) fn open_branch_tree(
+pub(crate) fn request_branch_tree(
     app: &mut App,
-    reader: Option<&SessionReadHandle>,
+    tab_id: usize,
+    reader: Option<SessionReadHandle>,
     session_id: Option<SessionId>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     let (Some(reader), Some(session_id)) = (reader, session_id) else {
         app.status = "Session tree is available for local tabs".to_owned();
         return;
     };
-    let snapshot = match reader.load_flat() {
+    // The reader parses the whole session file, so the load runs off the event loop and
+    // the picker is built from the snapshot the reply carries.
+    app.status = "Loading session tree…".to_owned();
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let loaded = tokio::task::spawn_blocking(move || reader.load_flat()).await;
+        let snapshot = match loaded {
+            Ok(Ok(snapshot)) => Ok(snapshot),
+            Ok(Err(error)) => Err(format!("Could not load session: {error:#}")),
+            Err(error) => Err(format!("session reader task failed: {error}")),
+        };
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::LocalTreeLoaded {
+                session_id,
+                snapshot,
+            },
+        ));
+    });
+}
+
+pub(crate) fn install_branch_tree(
+    app: &mut App,
+    session_id: SessionId,
+    snapshot: std::result::Result<vanora_core::SessionReadSnapshot, String>,
+) {
+    let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            app.status = format!("Could not load session: {error:#}");
+            app.status = error;
             return;
         }
     };
@@ -1521,10 +1575,12 @@ pub(crate) fn open_branch_tree(
 
 pub(crate) fn handle_tui_tree_command(
     app: &mut App,
+    tab_id: usize,
     reader: Option<&SessionReadHandle>,
     session_id: Option<SessionId>,
     remote: bool,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
     let trimmed = prompt.trim();
@@ -1541,7 +1597,7 @@ pub(crate) fn handle_tui_tree_command(
             app.status = "Remote session unavailable · tree was not requested".to_owned();
         }
     } else {
-        open_branch_tree(app, reader, session_id);
+        request_branch_tree(app, tab_id, reader.cloned(), session_id, event_tx);
     }
     clear_submitted_command(app, prompt);
     true
@@ -2132,24 +2188,65 @@ pub(crate) fn handle_tui_copy_command(
     if prompt.trim() != "/copy" {
         return false;
     }
-    let mut read_error = None;
-    let text = match session_reader {
-        Some(reader) => match reader.load_flat() {
-            Ok(snapshot) => snapshot.last_assistant_text,
-            Err(error) => {
-                read_error = Some(format!("{error:#}"));
-                app.last_assistant_text.clone()
-            }
-        },
-        None => app.last_assistant_text.clone(),
+    let cached_text = app.last_assistant_text.clone();
+    let Some(reader) = session_reader else {
+        offer_last_assistant_copy(app, event_tx, tab_id, cached_text, None);
+        clear_submitted_command(app, prompt);
+        return true;
     };
+    // The reader parses the whole session file for one message, so the read runs off
+    // the event loop and the copy starts from the reply.
+    let reader = reader.clone();
+    let event_tx = event_tx.clone();
+    app.status = "Reading the last assistant message…".to_owned();
+    clear_submitted_command(app, prompt);
+    tokio::spawn(async move {
+        let read = tokio::task::spawn_blocking(move || reader.load_flat()).await;
+        let (text, read_error) = match read {
+            Ok(Ok(snapshot)) => (snapshot.last_assistant_text, None),
+            Ok(Err(error)) => (None, Some(format!("{error:#}"))),
+            Err(error) => (None, Some(format!("session reader task failed: {error}"))),
+        };
+        let text = if read_error.is_some() {
+            cached_text
+        } else {
+            text
+        };
+        match text.filter(|text| !text.trim().is_empty()) {
+            Some(mut text) => {
+                let truncated = truncate_clipboard_text(&mut text);
+                spawn_clipboard_copy(
+                    &event_tx,
+                    tab_id,
+                    text,
+                    truncated,
+                    ClipboardCopySource::AssistantMessage,
+                );
+            }
+            None => {
+                let _ = event_tx.send((
+                    tab_id,
+                    UiEvent::AssistantCopyUnavailable { error: read_error },
+                ));
+            }
+        }
+    });
+    true
+}
+
+fn offer_last_assistant_copy(
+    app: &mut App,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    tab_id: usize,
+    text: Option<String>,
+    read_error: Option<String>,
+) {
     let Some(mut text) = text.filter(|text| !text.trim().is_empty()) else {
         app.status = match read_error {
             Some(error) => format!("Could not read the last message: {error}"),
             None => "No assistant message to copy".to_owned(),
         };
-        clear_submitted_command(app, prompt);
-        return true;
+        return;
     };
     let truncated = truncate_clipboard_text(&mut text);
     app.status = "Copying last assistant message…".to_owned();
@@ -2160,8 +2257,6 @@ pub(crate) fn handle_tui_copy_command(
         truncated,
         ClipboardCopySource::AssistantMessage,
     );
-    clear_submitted_command(app, prompt);
-    true
 }
 
 pub(crate) fn handle_prompt_input_copy(
@@ -2435,7 +2530,9 @@ pub(crate) fn is_jsonl_export_path(output_path: &str) -> bool {
 
 pub(crate) fn handle_tui_export_command(
     app: &mut App,
+    tab_id: usize,
     session_reader: Option<&SessionReadHandle>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
     let trimmed = prompt.trim();
@@ -2451,27 +2548,29 @@ pub(crate) fn handle_tui_export_command(
         clear_submitted_command(app, prompt);
         return true;
     };
-    let output_path = (!output_path.is_empty()).then_some(output_path);
-    let export = if output_path.is_some_and(is_jsonl_export_path) {
-        reader.export_jsonl(output_path)
-    } else {
-        reader.export_html(output_path)
-    };
-    match export {
-        Ok(path) => {
-            app.status = format!("Exported session to {}", path.display());
-            app.transcript
-                .push_str(&format!("\n[session exported: {}]\n", path.display()));
-        }
-        Err(error) => {
-            app.status = format!(
-                "Could not export session: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
-            );
-        }
-    }
-    app.follow_output();
+    // The exporter reads the session and writes the file, so both run off the event
+    // loop and the status line reports what the reply carries.
+    let output_path = (!output_path.is_empty()).then(|| output_path.to_owned());
+    let reader = reader.clone();
+    let event_tx = event_tx.clone();
+    app.status = "Exporting session…".to_owned();
     clear_submitted_command(app, prompt);
+    tokio::spawn(async move {
+        let exported = tokio::task::spawn_blocking(move || {
+            if output_path.as_deref().is_some_and(is_jsonl_export_path) {
+                reader.export_jsonl(output_path.as_deref())
+            } else {
+                reader.export_html(output_path.as_deref())
+            }
+        })
+        .await;
+        let result = match exported {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(error)) => Err(format!("{error:#}")),
+            Err(error) => Err(format!("session export task failed: {error}")),
+        };
+        let _ = event_tx.send((tab_id, UiEvent::ExportFinished { result }));
+    });
     true
 }
 
