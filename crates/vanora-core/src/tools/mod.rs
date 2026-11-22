@@ -657,13 +657,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     ]
 }
 
-pub(crate) const ORCHESTRATION_TOOL_NAMES: &[&str] = &[
+/// Tools only the top-level coordinator may call. Messaging and run inspection
+/// stay available to children so sibling agents can coordinate.
+pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
     "agent",
-    "task_list",
-    "task_get",
     "task_stop",
-    "send_message",
-    "list_agents",
     "agent_workspaces",
     "workflow",
     "subagent",
@@ -680,7 +678,7 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
     };
 
     for name in allowed_tools {
-        if ORCHESTRATION_TOOL_NAMES.contains(&name.as_str()) {
+        if PARENT_ONLY_TOOL_NAMES.contains(&name.as_str()) {
             bail!("child agents cannot invoke orchestration tool {name:?}");
         }
         if !definitions.iter().any(|tool| tool.name == name.as_str()) {
@@ -2481,6 +2479,7 @@ async fn run_subagents(
             interaction.cloned(),
             cancellation.clone(),
             None,
+            background_subagents,
         )
         .await;
     }
@@ -2496,6 +2495,7 @@ async fn run_subagents(
         let root = root.to_path_buf();
         let workspace = workspace.clone();
         let command_executor = Arc::clone(command_executor);
+        let child_manager = manager.clone();
         let task_id = manager.start(start, move |context| async move {
             let (task_cancellation, inbox) = context.into_parts();
             let (output, is_error) = execute_subagent_work(
@@ -2509,6 +2509,7 @@ async fn run_subagents(
                 None,
                 task_cancellation,
                 Some(&inbox),
+                Some(&child_manager),
             )
             .await?;
             Ok(BackgroundSubagentResult {
@@ -2541,6 +2542,7 @@ async fn run_subagents(
         interaction.cloned(),
         cancellation.clone(),
         None,
+        background_subagents,
     )
     .await;
     if let Some(run) = &run {
@@ -2755,7 +2757,9 @@ async fn execute_subagent_work(
     interaction: Option<InteractionClient>,
     cancellation: CancellationToken,
     inbox: Option<&AgentQueueHandle>,
+    background_subagents: Option<&BackgroundSubagentManager>,
 ) -> Result<(String, bool)> {
+    let background_subagents = background_subagents.cloned();
     let unisolated = invocation_tasks(&invocation).iter().all(|task| {
         definitions
             .get(&task.agent)
@@ -2773,6 +2777,7 @@ async fn execute_subagent_work(
             interaction,
             cancellation,
             inbox,
+            background_subagents.as_ref(),
         )
         .await;
     }
@@ -2800,6 +2805,7 @@ async fn execute_subagent_work(
                     let managed_root = managed_root.clone();
                     let interaction = interaction.clone();
                     let cancellation = cancellation.clone();
+                    let background_subagents = background_subagents.clone();
                     async move {
                         let definition = definition.ok_or_else(|| {
                             anyhow::anyhow!("subagent {:?} was not found", task.agent)
@@ -2826,6 +2832,7 @@ async fn execute_subagent_work(
                             interaction.as_ref(),
                             &cancellation,
                             inbox,
+                            background_subagents.as_ref(),
                         )
                         .await;
                         let delivery = match isolated.finish().await {
@@ -2863,6 +2870,7 @@ async fn execute_subagent_work(
                 let config = config.clone();
                 let interaction = interaction.clone();
                 let cancellation = cancellation.clone();
+                let background_subagents = background_subagents.clone();
                 async move {
                     let definition = definition.ok_or_else(|| {
                         anyhow::anyhow!("subagent {:?} was not found", task.agent)
@@ -2876,6 +2884,7 @@ async fn execute_subagent_work(
                         interaction.as_ref(),
                         &cancellation,
                         inbox,
+                        background_subagents.as_ref(),
                     )
                     .await
                 }
@@ -2909,7 +2918,9 @@ async fn execute_unisolated_work(
     interaction: Option<InteractionClient>,
     cancellation: CancellationToken,
     inbox: Option<&AgentQueueHandle>,
+    background_subagents: Option<&BackgroundSubagentManager>,
 ) -> Result<(String, bool)> {
+    let background_subagents = background_subagents.cloned();
     let results = execute_subagent_invocation(&invocation, |task| {
         let definition = definitions.get(&task.agent).cloned();
         let root = root.clone();
@@ -2918,6 +2929,7 @@ async fn execute_unisolated_work(
         let config = config.clone();
         let interaction = interaction.clone();
         let cancellation = cancellation.clone();
+        let background_subagents = background_subagents.clone();
         async move {
             let definition = definition
                 .ok_or_else(|| anyhow::anyhow!("subagent {:?} was not found", task.agent))?;
@@ -2933,6 +2945,7 @@ async fn execute_unisolated_work(
                 interaction.as_ref(),
                 &cancellation,
                 inbox,
+                background_subagents.as_ref(),
             )
             .await
         }
@@ -2951,6 +2964,7 @@ async fn run_isolated_subagent_task(
     interaction: Option<&InteractionClient>,
     cancellation: &CancellationToken,
     inbox: Option<&AgentQueueHandle>,
+    background_subagents: Option<&BackgroundSubagentManager>,
 ) -> Result<String> {
     let (child_root, child_workspace) = isolated.task_workspace(task.cwd.as_deref()).await?;
     run_one_subagent(
@@ -2965,6 +2979,7 @@ async fn run_isolated_subagent_task(
         interaction,
         cancellation,
         inbox,
+        background_subagents,
     )
     .await
 }
@@ -3209,6 +3224,34 @@ fn definition_permission_mode(
     }
 }
 
+fn sibling_roster(manager: &BackgroundSubagentManager) -> String {
+    let runs = manager.subscribe().borrow().clone();
+    if runs.is_empty() {
+        return String::new();
+    }
+    let mut roster = String::from(
+        "<sibling_agents>\nOther runs in this session. Use send_message with a taskId to contact one; do not spawn or stop runs.\n",
+    );
+    for run in runs {
+        let status = match run.status {
+            BackgroundSubagentStatus::Running => "running",
+            BackgroundSubagentStatus::Cancelling => "cancelling",
+            BackgroundSubagentStatus::Completed => "completed",
+            BackgroundSubagentStatus::Failed => "failed",
+            BackgroundSubagentStatus::Cancelled => "cancelled",
+            BackgroundSubagentStatus::Interrupted => "interrupted",
+        };
+        let agent = run
+            .steps
+            .first()
+            .map(|step| step.agent.as_str())
+            .unwrap_or("-");
+        roster.push_str(&format!("- {}  {agent}  {status}\n", run.task_id));
+    }
+    roster.push_str("</sibling_agents>");
+    roster
+}
+
 fn turn_limit_exceeded(turn: usize, max_turns: Option<u64>) -> bool {
     max_turns.is_some_and(|max| turn as u64 > max)
 }
@@ -3245,6 +3288,7 @@ async fn run_one_subagent(
     interaction: Option<&InteractionClient>,
     cancellation: &CancellationToken,
     inbox: Option<&AgentQueueHandle>,
+    background_subagents: Option<&BackgroundSubagentManager>,
 ) -> Result<String> {
     if cancellation.is_cancelled() {
         bail!("subagent execution cancelled before start");
@@ -3273,7 +3317,7 @@ async fn run_one_subagent(
     let allowed_tools = if definition.tools.is_empty() {
         definitions()
             .into_iter()
-            .filter(|tool| !ORCHESTRATION_TOOL_NAMES.contains(&tool.name.as_str()))
+            .filter(|tool| !PARENT_ONLY_TOOL_NAMES.contains(&tool.name.as_str()))
             .map(|tool| tool.name.to_owned())
             .collect::<HashSet<_>>()
     } else {
@@ -3341,6 +3385,13 @@ async fn run_one_subagent(
         None => system_prompt,
     };
 
+    let system_prompt = background_subagents
+        .map(sibling_roster)
+        .filter(|roster| !roster.is_empty())
+        .map_or(system_prompt.clone(), |roster| {
+            format!("{system_prompt}\n\n{roster}")
+        });
+
     let mut messages = if task.context == crate::SubagentContext::Fork {
         config
             .fork_messages
@@ -3402,7 +3453,7 @@ async fn run_one_subagent(
         &mut child_goal,
         &mut child_todos,
         config,
-        None,
+        background_subagents,
         &mut child_mid_convo,
         task.task,
         &child_cancellation,
@@ -4933,6 +4984,17 @@ mod flat_tool_tests {
         assert!(roster.contains(registration.run.task_id()), "{roster}");
         assert!(roster.contains("worker"), "{roster}");
         assert!(roster.contains("running"), "{roster}");
+    }
+
+    #[test]
+    fn child_agents_can_message_but_not_spawn() {
+        let messaging = ["send_message", "task_list", "task_get", "list_agents"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<HashSet<_>>();
+        assert!(super::definitions_for(Some(&messaging)).is_ok());
+        let spawning = HashSet::from(["agent".to_owned()]);
+        assert!(super::definitions_for(Some(&spawning)).is_err());
     }
 
     #[test]

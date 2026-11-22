@@ -127,9 +127,10 @@ use vanora_core::{
     ModelRecord, NavigateTreeOptions, PermissionMode, PreferredTransport, PromptTemplateCommand,
     PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent,
     RunConfig, ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill,
-    SkillCatalog, TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel,
-    ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
-    SubagentStepStatus, TaskCompletionNotificationMode, TeamSession, TeamTask, TaskCompletionOutcome, ThinkingLevel, ToolPath, VanoraSettings, WorkflowCellSnapshot, format_http_idle_timeout,
+    SkillCatalog, SubagentStepStatus, TaskCompletionNotificationMode, TaskCompletionOutcome,
+    TeamSession, TeamTask, ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus,
+    ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings, WorkflowCellSnapshot,
+    format_http_idle_timeout,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -434,25 +435,6 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-pub(crate) fn render_sidebar_preview(app: &App) -> Vec<Line<'static>> {
-    let mut lines = vec![text::line(vec![
-        text::span(theme::fg("dim"), "•"),
-        text::plain(" "),
-        text::span(theme::fg("text"), "Subagent output"),
-    ])];
-    match app.sidebar_preview.as_deref() {
-        Some(output) if !output.trim().is_empty() => {
-            for line in output.lines() {
-                lines.push(text::line(vec![text::plain(line.to_owned())]));
-            }
-        }
-        _ => lines.push(text::line(vec![
-            text::plain("  "),
-            text::span(theme::fg("dim"), "└ (no output yet)"),
-        ])),
-    }
-    lines
-}
 
 #[cfg(test)]
 mod perf_bench;

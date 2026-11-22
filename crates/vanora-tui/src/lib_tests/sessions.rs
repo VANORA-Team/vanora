@@ -269,7 +269,10 @@ fn tree_enter_opens_the_summary_selector_and_defaults_to_no_summary() {
         Action::None
     ));
     assert!(app.branch_picker.is_some(), "the tree waits underneath");
-    let picker = app.branch_summary_picker.as_ref().expect("summary selector");
+    let picker = app
+        .branch_summary_picker
+        .as_ref()
+        .expect("summary selector");
     assert_eq!(picker.selected, 0);
     assert_eq!(picker.target, sibling);
 
@@ -420,7 +423,11 @@ fn tree_summary_selector_cancels_back_to_the_tree() {
     );
     assert!(app.branch_summary_picker.is_some());
     assert!(matches!(
-        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80),
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            80
+        ),
         Action::None
     ));
     assert!(app.branch_summary_picker.is_none());

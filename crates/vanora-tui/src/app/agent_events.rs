@@ -574,7 +574,7 @@ impl App {
         });
     }
 
-    fn append_streaming_text(&mut self, text: &str) {
+    pub(crate) fn append_streaming_text(&mut self, text: &str) {
         self.start_assistant_markdown();
         if self.streaming_text_content.is_none() {
             self.streaming_text_content = Some(StreamingTextContent {

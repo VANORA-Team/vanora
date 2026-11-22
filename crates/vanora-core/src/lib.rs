@@ -190,6 +190,7 @@ pub use subagent_runtime::{
     MAX_BACKGROUND_SUBAGENT_TASKS, MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_TASKS,
     SubagentExecutionResult, SubagentStepSnapshot, SubagentStepStatus, execute_subagent_invocation,
 };
+pub use codemode::WorkflowCellSnapshot;
 pub use team::{TeamSession, TeamTask};
 pub use subagents::{
     AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation, SubagentModelSource,
