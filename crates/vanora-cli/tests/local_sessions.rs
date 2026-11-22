@@ -6,7 +6,7 @@ use std::time::Instant;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use vanora_core::{EntryId, SessionId, SessionMetadata, SessionSnapshot, SessionStore};
 
 const PROVIDER: &str = "headless-session-fixture";
@@ -273,13 +273,9 @@ impl TestProject {
             .await
     }
 
-    async fn rpc_records_with_models(
-        &self,
-        args: &[&str],
-        input: &[u8],
-        models_path: &Path,
-    ) -> Vec<Value> {
-        let mut child = tokio::process::Command::from(self.command())
+    /// Start a headless JSONL RPC child whose stdio stays available to the test.
+    fn spawn_rpc(&self, args: &[&str], models_path: &Path) -> tokio::process::Child {
+        tokio::process::Command::from(self.command())
             .env("VANORA_MODELS_PATH", models_path)
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .args(args)
@@ -295,7 +291,16 @@ impl TestProject {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .expect("start local JSONL RPC");
+            .expect("start local JSONL RPC")
+    }
+
+    async fn rpc_records_with_models(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        models_path: &Path,
+    ) -> Vec<Value> {
+        let mut child = self.spawn_rpc(args, models_path);
         child
             .stdin
             .take()
@@ -303,10 +308,22 @@ impl TestProject {
             .write_all(input)
             .await
             .expect("send RPC input and close RPC stdin");
-        let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
-            .await
-            .expect("local RPC completes before timeout")
-            .expect("collect RPC output");
+        let stderr = child.stderr.take().expect("RPC stderr");
+        let stderr_task = tokio::spawn(async move {
+            let mut buffer = String::new();
+            let mut stderr = stderr;
+            let _ = stderr.read_to_string(&mut buffer).await;
+            buffer
+        });
+        let output =
+            match tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()).await {
+                Ok(output) => output.expect("collect RPC output"),
+                Err(_) => {
+                    let stderr = stderr_task.await.unwrap_or_default();
+                    panic!("local RPC did not finish within 15s; stderr:\n{stderr}");
+                }
+            };
+        let _ = stderr_task.await;
         let output = successful_stdout(output);
         output
             .lines()
@@ -813,6 +830,101 @@ async fn rpc_switch_session_cancels_an_active_run_before_switching() {
     assert_eq!(state["data"]["messageCount"], 1);
 }
 
+#[tokio::test]
+async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
+    let project = TestProject::new();
+    let store = project.store();
+    let session = create_session(&store, None);
+
+    let model_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind a provider socket that holds the goal turn");
+    let base_url = format!(
+        "http://{}/v1",
+        model_listener.local_addr().expect("provider address")
+    );
+    let models_path = project.write_model_config_at(&base_url);
+
+    let mut child = project.spawn_rpc(&["--session", &session.id.to_string()], &models_path);
+    let mut stdin = child.stdin.take().expect("RPC stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("RPC stdout")).lines();
+    stdin
+        .write_all(
+            format!(
+                "{}\n",
+                json!({
+                    "type": "set_goal",
+                    "id": "goal-set",
+                    "input": {"action": "set", "objective": "Hold the goal turn"},
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send set_goal");
+    let held_request = tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+        .await
+        .expect("the automatic goal continuation reaches the provider")
+        .expect("accept the held provider request")
+        .0;
+
+    stdin
+        .write_all(
+            format!(
+                "{}\n",
+                json!({
+                    "type": "prompt",
+                    "id": "prompt-during-goal",
+                    "message": "review the failing test first",
+                    "streamingBehavior": "steer",
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send a prompt during the goal continuation");
+
+    let mut records = Vec::new();
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = stdout
+                .next_line()
+                .await
+                .expect("read RPC output")
+                .expect("the prompt is answered before the goal turn settles");
+            let record: Value = serde_json::from_str(&line).expect("decode RPC record");
+            let answered = record["type"] == "response" && record["id"] == "prompt-during-goal";
+            records.push(record.clone());
+            if answered {
+                return record;
+            }
+        }
+    })
+    .await
+    .expect("the prompt is not deferred until the goal turn settles");
+
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["command"], "prompt");
+    assert_eq!(response["data"]["disposition"], "queued", "{response}");
+    let steering = records
+        .iter()
+        .find(|record| record["type"] == "queue_update")
+        .expect("queue update for the typed prompt");
+    assert_eq!(
+        steering["steering"],
+        json!(["review the failing test first"]),
+        "{steering}"
+    );
+    assert_eq!(steering["followUp"], json!([]));
+    assert!(
+        child.try_wait().expect("poll RPC child").is_none(),
+        "the goal continuation should still be running"
+    );
+
+    child.kill().await.expect("stop the held RPC child");
+    drop(held_request);
+}
+
 fn rpc_response_with_id<'a>(records: &'a [Value], id: &str) -> &'a Value {
     records
         .iter()
@@ -835,8 +947,62 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
     let project = TestProject::new();
     let store = project.store();
     let session = create_session(&store, None);
+    // Setting a goal starts a continuation. Answer its provider request with a
+    // permanent 400 so the automatic turn fails fast instead of retrying, and
+    // the session can report its state.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind a rejecting provider socket");
+    let base_url = format!(
+        "http://{}/v1",
+        listener.local_addr().expect("provider address")
+    );
+    let rejecting = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            // Read the whole request first: replying before the body is drained
+            // looks like a truncated stream to the client, which then retries.
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let header_end = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map_or(request.len(), |index| index + 4);
+            while request.len() < header_end + content_length {
+                let read = socket.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            // Quota wording is permanent: the automatic turn stops instead of retrying.
+            let body = r#"{"error":{"message":"insufficient_quota: the fixture quota is exhausted","type":"insufficient_quota"}}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    let models_path = project.write_model_config_at(&base_url);
     let records = project
-        .rpc_records(
+        .rpc_records_with_models(
             &["--session", &session.id.to_string()],
             concat!(
                 r#"{"type":"set_goal","id":"goal-set","input":{"action":"set","objective":"Align /goal with Codex"}}"#,
@@ -845,8 +1011,10 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
                 "\n",
             )
             .as_bytes(),
+            &models_path,
         )
         .await;
+    rejecting.abort();
 
     let set_goal = records
         .iter()

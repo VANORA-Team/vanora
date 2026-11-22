@@ -1019,7 +1019,9 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                     // A new or resumed goal starts working without another
                     // prompt, matching the TUI and server sessions.
                     if starts_goal && agent.goal_state().active().is_some() {
-                        run_goal_continuation(
+                        // A failed automatic turn must not end the JSONL
+                        // session; report it and keep serving commands.
+                        if let Err(error) = run_goal_continuation(
                             agent,
                             &interaction_ids,
                             &output,
@@ -1029,7 +1031,16 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                             &input_sender,
                             &mut input_receiver,
                         )
-                        .await?;
+                        .await
+                        {
+                            write_record(
+                                &output,
+                                &RpcOutputRecord::Event(json!({
+                                    "type": "error",
+                                    "message": format!("goal continuation failed: {error:#}"),
+                                })),
+                            )?;
+                        }
                         session_reader = agent.session_read_handle();
                     }
                 }
@@ -1619,8 +1630,9 @@ struct CliRunPromptParams<'a> {
 
 /// Run one automatic goal turn in a headless RPC session.
 ///
-/// Aborts and interaction replies are handled while the turn runs; commands that
-/// need an idle session are put back on the input channel and handled after it
+/// Aborts, interaction replies, and prompts are handled while the turn runs;
+/// prompts are steered or followed up like a prompt turn, and commands that need
+/// an idle session are put back on the input channel and handled after it
 /// settles.
 #[allow(clippy::too_many_arguments)]
 async fn run_goal_continuation(
@@ -1687,6 +1699,23 @@ async fn run_goal_continuation(
                         InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortBash { id })) => {
                             bash_control.abort_bash();
                             write_response(output, RpcResponse::success(id, "abort_bash", None))?;
+                        }
+                        InputRecord::Record(RpcInputRecord::Command(RpcCommand::Prompt {
+                            id,
+                            message,
+                            images,
+                            streaming_behavior,
+                        })) => {
+                            queue_streaming_prompt(
+                                id,
+                                message,
+                                images,
+                                streaming_behavior,
+                                queue,
+                                queue_updates,
+                                output,
+                            )
+                            .await?;
                         }
                         record => {
                             let _ = input_sender.send(record);
@@ -1902,6 +1931,43 @@ struct CliHandleRunningCommandParams<'a> {
     pending_switch: &'a vanora_core::PendingSwitchHandle,
 }
 
+/// Queue a prompt typed while a turn is already running and report how the
+/// queue took it.
+///
+/// Both prompt turns and goal continuations route user prompts here so typed
+/// input is steered or followed up instead of waiting for the turn to settle.
+async fn queue_streaming_prompt(
+    id: Option<String>,
+    message: String,
+    images: Vec<serde_json::Value>,
+    streaming_behavior: Option<StreamingBehavior>,
+    queue: &AgentQueueHandle,
+    queue_updates: &QueueUpdateEmitter,
+    output: &Output,
+) -> Result<()> {
+    let images = match parse_image_contents(&images) {
+        Ok(images) => images,
+        Err(error) => return write_failure(output, id, "prompt", format!("{error:#}")),
+    };
+    let behavior = streaming_behavior.map(|behavior| match behavior {
+        StreamingBehavior::Steer => PromptBehavior::Steer,
+        StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
+    });
+    match queue
+        .prompt_with_raw_images(message, images, behavior)
+        .await
+    {
+        Ok(disposition) => {
+            queue_updates.emit_if_changed(output, false)?;
+            write_response(
+                output,
+                RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
+            )
+        }
+        Err(error) => write_failure(output, id, "prompt", format!("{error:#}")),
+    }
+}
+
 async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Result<()> {
     let CliHandleRunningCommandParams {
         command,
@@ -1941,31 +2007,16 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             images,
             streaming_behavior,
         } => {
-            let images = match parse_image_contents(&images) {
-                Ok(images) => images,
-                Err(error) => return write_failure(output, id, "prompt", format!("{error:#}")),
-            };
-            let behavior = streaming_behavior.map(|behavior| match behavior {
-                StreamingBehavior::Steer => PromptBehavior::Steer,
-                StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
-            });
-            match queue
-                .prompt_with_raw_images(message, images, behavior)
-                .await
-            {
-                Ok(disposition) => {
-                    queue_updates.emit_if_changed(output, false)?;
-                    write_response(
-                        output,
-                        RpcResponse::success(
-                            id,
-                            "prompt",
-                            Some(json!({ "disposition": disposition })),
-                        ),
-                    )
-                }
-                Err(error) => write_failure(output, id, "prompt", format!("{error:#}")),
-            }
+            queue_streaming_prompt(
+                id,
+                message,
+                images,
+                streaming_behavior,
+                queue,
+                queue_updates,
+                output,
+            )
+            .await
         }
         RpcCommand::Steer {
             id,
