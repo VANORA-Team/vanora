@@ -1231,6 +1231,21 @@ impl AgentSession {
             .unwrap_or_default()
     }
 
+    /// Send a message to another registered team session.
+    pub fn send_team_message(&self, target: &str, message: &str) -> Result<()> {
+        let root = self
+            .subagent_config
+            .agent_user_dir
+            .parent()
+            .map(|parent| parent.join("team"))
+            .context("team messaging has no data directory")?;
+        let session_id = self
+            .session_id()
+            .map(|id| id.to_string())
+            .context("team messaging requires a persisted session")?;
+        crate::team::send(&root, &session_id, target, message, "follow_up")
+    }
+
     /// List shared team tasks.
     pub fn team_tasks(&self) -> Vec<crate::team::TeamTask> {
         self.subagent_config

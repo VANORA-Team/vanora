@@ -1375,7 +1375,18 @@ where
                     let title = call.input.get("title").and_then(Value::as_str);
                     let details = call.input.get("details").and_then(Value::as_str);
                     crate::team::update_task(&root, id, status, owner, title, details)
-                        .map(|task| format!("Updated {}: {} ({})", task.id, task.title, task.status))
+                        .map(|task| {
+                            if task.status == "completed" && task.created_by != session_id {
+                                let _ = crate::team::send(
+                                    &root,
+                                    session_id,
+                                    &task.created_by,
+                                    &format!("Team task {} ({}) is complete.", task.id, task.title),
+                                    "follow_up",
+                                );
+                            }
+                            format!("Updated {}: {} ({})", task.id, task.title, task.status)
+                        })
                 }
                 "team_task_claim" => {
                     let Some(id) = call.input.get("id").and_then(Value::as_str) else {
