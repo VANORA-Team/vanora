@@ -1229,6 +1229,13 @@ pub async fn run() -> Result<()> {
                                     &theme::settings_path(),
                                     &prompt,
                                 )
+                                || handle_tui_sandbox_command(
+                                    &mut tabs[active_tab].app,
+                                    tab_id,
+                                    matches!(&mode, SessionMode::Remote(_)),
+                                    &event_tx,
+                                    &prompt,
+                                )
                                 || handle_tui_durable_command(
                                     &mut tabs[active_tab].app,
                                     tab_id,

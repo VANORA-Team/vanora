@@ -619,6 +619,14 @@ enum UiEvent {
         message: String,
     },
     SessionNameInfo(Option<String>),
+    /// A step of a running `/sandbox` subcommand, for the status line.
+    SandboxCommandProgress(String),
+    /// A `/sandbox` subcommand finished: Markdown for the transcript, if
+    /// any, and a status line.
+    SandboxCommandFinished {
+        markdown: Option<String>,
+        status: String,
+    },
     SessionInfoFinished {
         session_name: Option<String>,
         session_file: Option<PathBuf>,
@@ -5444,6 +5452,8 @@ struct App {
     session_name: Option<String>,
     session_name_pending: bool,
     session_info_pending: bool,
+    /// A `/sandbox` subcommand is running off the event loop.
+    sandbox_command_pending: bool,
     model_switch_pending: bool,
     model_switch_uncertain: bool,
     /// Set while the tab's session runs on the signed-out placeholder model: prompts stay in the
@@ -6459,6 +6469,7 @@ impl App {
             session_name: None,
             session_name_pending: false,
             session_info_pending: false,
+            sandbox_command_pending: false,
             model_switch_pending: false,
             model_switch_uncertain: false,
             needs_login: false,
@@ -7964,6 +7975,26 @@ impl App {
             }
             UiEvent::SessionNameInfo(name) => {
                 self.session_name = name;
+            }
+            UiEvent::SandboxCommandProgress(message) => {
+                if self.sandbox_command_pending {
+                    self.status = sanitize_single_line(&message);
+                }
+            }
+            UiEvent::SandboxCommandFinished { markdown, status } => {
+                self.sandbox_command_pending = false;
+                if let Some(markdown) = markdown {
+                    self.finish_assistant_markdown();
+                    self.transcript.push('\n');
+                    self.transcript.begin_markdown();
+                    // Provisioner output on Windows ends its lines with CRLF.
+                    self.transcript
+                        .push_str(&sanitize_terminal_text(&markdown.replace('\r', "")));
+                    self.transcript.end_markdown();
+                    self.transcript.push('\n');
+                    self.follow_output();
+                }
+                self.status = sanitize_single_line(&status);
             }
             UiEvent::SessionInfoFinished {
                 session_name,

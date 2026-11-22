@@ -31,6 +31,7 @@ mod prompt_templates;
 mod provider;
 mod queue;
 mod sandbox;
+pub use sandbox::admin as sandbox_admin;
 mod session_history;
 mod session_read;
 mod settings;

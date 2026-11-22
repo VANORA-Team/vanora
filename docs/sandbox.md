@@ -1,0 +1,140 @@
+# OS sandbox
+
+Vanora runs the agent's shell commands, and the `!` commands you type, in a
+host-level sandbox on Windows and Linux. The sandbox itself lives in the
+separate Sandbox repository, vendored as `vendor/vanora-sandbox` and linked as
+the `agent-sandbox` library; both platforms enforce the same policy with the
+mechanisms each operating system offers:
+
+| Platform | How commands are confined | Installation |
+| --- | --- | --- |
+| Windows | A separate, locked-down local account. A broker service owns its logons, file permissions, firewall filters, desktops and Job objects. `vanora` talks to the service in-process. | `vanora sandbox install` provisions the account and the service through one UAC prompt. |
+| Linux | Fresh unprivileged namespaces per command, built by `linux-sandbox-runner`, which ships next to `vanora`. | None. |
+| Others | No sandbox: commands run with your permissions. | |
+
+When the sandbox cannot start, Vanora runs commands with the local executor
+instead, under the session's approval rules. `vanora sandbox status` (or
+`/sandbox` in the TUI) says which case applies and what fixes it.
+
+## Commands
+
+The same subcommands exist as `vanora sandbox <subcommand>` and, in the TUI,
+`/sandbox <subcommand>`. The TUI runs them for this computer; a tab connected
+to a server refuses them, since that sandbox belongs to the server's machine.
+
+| Subcommand | What it does |
+| --- | --- |
+| `status` (default) | Shows the settings, the sandbox programs, the service, its features, tool roots and Git trust, and why the sandbox is unavailable, if it is. The CLI exits with 1 while it is unavailable. |
+| `install` | Windows: provisions the account and broker service (UAC) for the current folder with the programs next to `vanora.exe`, starts the service, then grants the tool roots. |
+| `reinstall` | Windows: provisions everything again from scratch. |
+| `upgrade` | Windows: moves the installed service to the programs next to `vanora.exe`, keeping the account, DPAPI, policy, capability and recovery state. Run it after updating Vanora. |
+| `uninstall` | Windows: revokes the tool-root grants, then removes the service and the account (UAC). `sandbox.json` is kept. |
+| `sync` | Windows: grants the sandbox account read/execute on `toolRoots` and revokes roots removed since the last sync. No UAC: you own those folders. |
+| `suggest` | Windows: lists `PATH` folders under your profile that hold tools sandboxed commands cannot reach. `suggest --add` (`/sandbox suggest add`) adds them all and syncs. |
+| `trust` | Windows: lets sandboxed Git use the repository that contains the current folder (see [Git](#git-on-windows)). |
+
+A session builds its command executor when it starts, so open a new tab
+(`/new`) after `install` for its commands to run in the sandbox.
+
+## Settings
+
+Settings live in `~/.vanora/sandbox.json` (or the legacy
+`$VANORA_AGENT_DIR/sandbox.json`, default `~/.vanora/agent/sandbox.json`, when
+only that one exists). `HOME` is the home folder, or `USERPROFILE` when `HOME`
+is unset.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false` runs commands with the local executor. |
+| `mode` | `workspace-write` | `workspace-write`, `read-only` or `danger-full-access`. The session's permission preset chooses the mode in effect. |
+| `networkAccess` | `false` | Whether sandboxed commands may reach the network. |
+| `runnerPath` | | Linux: the `linux-sandbox-runner` to use (`VANORA_SANDBOX_RUNNER`). |
+| `toolRoots` | `[]` | Folders whose tools sandboxed commands may run. `~` expands to the home folder. |
+| `installRoot` | `C:\ProgramData\Vanora\Sandbox` | Windows: the machine-managed provisioning folder (`VANORA_SANDBOX_INSTALL_ROOT`). Never put it in a source checkout. |
+| `pipeName` | `\\.\pipe\agent-sandbox-control` | Windows: the broker's control pipe (`VANORA_SANDBOX_PIPE`). Commands connect to it too. |
+| `serviceName` | `WindowsAgentSandboxBroker` | Windows: the broker service (`VANORA_SANDBOX_SERVICE`). |
+| `gitTrustedFolders` | `[]` | Windows: repositories sandboxed Git may use. `vanora sandbox trust` adds to it. |
+
+Environment variables win over the matching field. `vanora sandbox suggest
+--add` and `trust` edit `sandbox.json` as JSON and keep fields they do not
+know.
+
+## The Windows programs
+
+`vanora` is the sandbox's client: it opens workspaces, runs commands and asks
+the service what it supports in its own process, through `agent-sandbox`.
+The service runs three programs of its own, which ship next to `vanora.exe`
+and are built from the same vendored crate, so their protocols always match
+the client:
+
+| Program | Role |
+| --- | --- |
+| `sandbox-broker.exe` | The broker service. |
+| `sandbox-runner.exe` | Started by the broker as the sandbox account for each workload. |
+| `sandbox-provisioner.exe` | Installs, upgrades and removes the account and the service (elevated); grants and suggests tool roots (as you). |
+
+`install` and `upgrade` hand the broker and runner to the provisioner, which
+stages its own copies under `installRoot`; the service keeps running those
+copies when Vanora is updated, until the next `upgrade`. Nothing is
+downloaded. `VANORA_SANDBOX_BIN_DIR` names another folder that holds the three
+programs, for example a development build of them.
+
+## Tool roots on Windows
+
+Sandboxed commands run as an account that cannot read your profile, so tools
+installed under it (Scoop, `~\.cargo\bin`, pnpm, uv) fail inside the sandbox
+even when they are on `PATH`. List their folders in `toolRoots`, or pick them
+with `suggest`, then run `sync`:
+
+```json
+{
+  "toolRoots": [
+    "~\\scoop\\shims",
+    "~\\scoop\\apps\\git",
+    "~\\.cargo\\bin",
+    "~\\.rustup"
+  ]
+}
+```
+
+The provisioner grants the sandbox account read/execute on exactly these
+folders and records them in `~/.vanora/agent/sandbox-tool-roots.json`, so a
+later sync revokes roots you removed and `uninstall` revokes them all. It
+refuses a root that is not a local folder, one that overlaps the install root
+or Vanora's agent folder, one that contains the profiles folder, and a whole
+profile or `AppData` folder; `suggest` maps junctions such as Scoop's
+`apps\<app>\current` to their stable parent. Grant tool folders only: `~\.cargo` as a whole holds
+`credentials.toml`. When a tool root covers your rustup home (`RUSTUP_HOME`,
+or `~\.rustup`), sandboxed commands get it as `RUSTUP_HOME`, so rustup proxies
+find their toolchains.
+
+The first grant on a large tree propagates to every file below it and can
+take minutes.
+
+## Git on Windows
+
+Because the sandbox account does not own your repositories, Git inside the
+sandbox refuses them with "detected dubious ownership". `vanora sandbox trust`
+(or `/sandbox trust`) records the repository that contains the current folder
+in `gitTrustedFolders`. Sandboxed commands in a trusted repository get its
+root and the repositories below it as Git `safe.directory` values, for those
+commands only; your own Git configuration is not changed. Trusting a
+repository lets sandboxed Git run its hooks and configuration inside the
+sandbox.
+
+Subagents that work in a repository Vanora cloned for them get that clone as a
+safe directory without asking.
+
+## Service problems
+
+`status` reads the service with `sc.exe query` and, while it runs, connects to
+its control pipe to ask which optional features it supports, without opening
+a session. A stopped service is reported with the command that starts it
+(`sc.exe start WindowsAgentSandboxBroker` from an elevated prompt). The broker
+stops itself with a Windows error code when its startup or a health check
+fails and writes the cause to `<installRoot>\state\service-state.json`, which
+only administrators can read.
+
+`read-only` mode needs a service that reports the `read-only` feature;
+otherwise `status` reports the sandbox as unavailable for that mode, rather
+than running commands with a writable project, and suggests `upgrade`.

@@ -2878,6 +2878,244 @@ pub(crate) fn handle_tui_trust_command(app: &mut App, settings_path: &Path, prom
     true
 }
 
+const SANDBOX_USAGE: &str =
+    "Usage: /sandbox [status|install|reinstall|upgrade|uninstall|sync|suggest [add]|trust]";
+
+/// What `/sandbox` was asked to do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SandboxAction {
+    Status,
+    Install(vanora_core::sandbox_admin::InstallOperation),
+    Uninstall,
+    Sync,
+    Suggest { add: bool },
+    Trust,
+}
+
+impl SandboxAction {
+    pub(crate) fn parse(argument: &str) -> std::result::Result<Self, String> {
+        use vanora_core::sandbox_admin::InstallOperation;
+        let words = argument.split_whitespace().collect::<Vec<_>>();
+        Ok(match words.as_slice() {
+            [] | ["status"] => Self::Status,
+            [operation] if InstallOperation::parse(operation).is_some() => {
+                Self::Install(InstallOperation::parse(operation).expect("checked operation"))
+            }
+            ["uninstall"] => Self::Uninstall,
+            ["sync"] => Self::Sync,
+            ["suggest"] => Self::Suggest { add: false },
+            ["suggest", "add"] => Self::Suggest { add: true },
+            ["trust"] => Self::Trust,
+            _ => return Err(SANDBOX_USAGE.to_owned()),
+        })
+    }
+
+    fn pending_status(self) -> String {
+        match self {
+            Self::Status => "Checking the sandbox…".to_owned(),
+            Self::Install(operation) => format!("Sandbox {}: starting…", operation.as_str()),
+            Self::Uninstall => "Removing the sandbox…".to_owned(),
+            Self::Sync => "Granting the sandbox access to the tool roots…".to_owned(),
+            Self::Suggest { .. } => "Looking for tool folders on PATH…".to_owned(),
+            Self::Trust => "Trusting this repository for sandboxed git…".to_owned(),
+        }
+    }
+}
+
+/// `/sandbox`: shows and manages the OS sandbox on this computer. Every
+/// subcommand runs off the event loop; installs and the uninstall wait for
+/// the user's answer to a Windows UAC prompt.
+pub(crate) fn handle_tui_sandbox_command(
+    app: &mut App,
+    tab_id: usize,
+    remote: bool,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    prompt: &str,
+) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/sandbox") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let action = match SandboxAction::parse(argument) {
+        Ok(action) => action,
+        Err(usage) => {
+            app.status = usage;
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    if remote {
+        app.status = "/sandbox manages the sandbox on this computer, but this tab runs commands on a server; run `vanora sandbox` where the server runs".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    if app.sandbox_command_pending {
+        app.status = "A /sandbox command is already running".to_owned();
+        return true;
+    }
+    let Some(workspace) = app
+        .workspace_root
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+    else {
+        app.status = "No workspace folder for /sandbox".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    app.sandbox_command_pending = true;
+    app.status = action.pending_status();
+    clear_submitted_command(app, prompt);
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let (markdown, status) = run_sandbox_action(action, workspace, tab_id, &event_tx).await;
+        let _ = event_tx.send((tab_id, UiEvent::SandboxCommandFinished { markdown, status }));
+    });
+    true
+}
+
+/// Runs `action` and returns the Markdown for the transcript and the status
+/// line.
+async fn run_sandbox_action(
+    action: SandboxAction,
+    workspace: PathBuf,
+    tab_id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> (Option<String>, String) {
+    use vanora_core::sandbox_admin::{SandboxAdmin, tool_root_changes};
+
+    const COMMAND: &str = "/sandbox";
+    let failure = |what: &str, error: anyhow::Error| {
+        (
+            Some(format!("**{what} failed**\n\n```text\n{error:#}\n```")),
+            format!("{what} failed"),
+        )
+    };
+    let admin = match SandboxAdmin::from_environment() {
+        Ok(admin) => admin,
+        Err(error) => return failure("Reading the sandbox settings", error),
+    };
+    let progress_tx = event_tx.clone();
+    let mut progress = move |message: &str| {
+        let _ = progress_tx.send((tab_id, UiEvent::SandboxCommandProgress(message.to_owned())));
+    };
+    match action {
+        SandboxAction::Status => {
+            let status = admin.status(&workspace).await;
+            (Some(status.to_markdown(COMMAND)), status.headline())
+        }
+        SandboxAction::Install(operation) => {
+            match admin.install(operation, &workspace, &mut progress).await {
+                Ok(report) => (
+                    Some(format!(
+                        "{}\n\nOpen a new tab with `/new` for its commands to run in the sandbox; sessions that started before keep running commands the way they did.",
+                        report.summary()
+                    )),
+                    format!("Sandbox {} finished", operation.as_str()),
+                ),
+                Err(error) => failure(&format!("Sandbox {}", operation.as_str()), error),
+            }
+        }
+        SandboxAction::Uninstall => match admin.uninstall(&mut progress).await {
+            Ok(()) => (
+                Some(format!(
+                    "The sandbox service and account were removed. `{}` was kept; delete it to forget the sandbox settings.",
+                    admin.settings_file().display()
+                )),
+                "Sandbox removed".to_owned(),
+            ),
+            Err(error) => failure("Sandbox uninstall", error),
+        },
+        SandboxAction::Sync => match admin.sync_tool_roots().await {
+            Ok(sync) => {
+                let summary = tool_root_changes(&sync)
+                    .unwrap_or_else(|| "Sandbox tool roots are up to date.".to_owned());
+                (None, summary)
+            }
+            Err(error) => failure("Sandbox tool-root sync", error),
+        },
+        SandboxAction::Suggest { add } => {
+            let suggestions = match admin.suggest_tool_roots().await {
+                Ok(suggestions) => suggestions,
+                Err(error) => return failure("Sandbox tool-root suggestion", error),
+            };
+            if suggestions.is_empty() {
+                return (None, "No tool folders to suggest".to_owned());
+            }
+            let mut markdown = String::from("### Suggested tool roots\n\n");
+            for suggestion in &suggestions {
+                markdown.push_str(&format!(
+                    "- `{}`: {}\n",
+                    suggestion.root.replace('`', "'"),
+                    suggestion.reason
+                ));
+            }
+            if !add {
+                markdown.push_str(&format!(
+                    "\nRun `{COMMAND} suggest add` to add them all to `toolRoots`, or add the ones you want to `{}` and run `{COMMAND} sync`.\n",
+                    admin.settings_file().display()
+                ));
+                return (
+                    Some(markdown),
+                    format!("{} tool folder(s) suggested", suggestions.len()),
+                );
+            }
+            let roots = suggestions
+                .into_iter()
+                .map(|suggestion| suggestion.root)
+                .collect::<Vec<_>>();
+            let added = match admin.add_tool_roots(&roots) {
+                Ok(added) => added,
+                Err(error) => return failure("Adding tool roots", error),
+            };
+            markdown.push_str(&format!(
+                "\nAdded {} tool root(s) to `{}`.\n",
+                added.len(),
+                admin.settings_file().display()
+            ));
+            let synced = match SandboxAdmin::from_environment() {
+                Ok(admin) => admin.sync_tool_roots().await,
+                Err(error) => Err(error),
+            };
+            match synced {
+                Ok(sync) => {
+                    if let Some(changes) = tool_root_changes(&sync) {
+                        markdown.push_str(&format!("{changes}\n"));
+                    }
+                    (Some(markdown), "Tool roots added".to_owned())
+                }
+                Err(error) => {
+                    markdown.push_str(&format!(
+                        "\nThe grants failed: {error:#}. Run `{COMMAND} sync` to try again.\n"
+                    ));
+                    (
+                        Some(markdown),
+                        "Tool roots added; the grants failed".to_owned(),
+                    )
+                }
+            }
+        }
+        SandboxAction::Trust => match admin.trust_git_folder(&workspace) {
+            Ok(root) => {
+                let mut markdown = format!(
+                    "Sandboxed git now trusts `{}`. It may run that repository's hooks and configuration inside the sandbox. New tabs (`/new`) pick it up.",
+                    root.display()
+                );
+                if !cfg!(windows) {
+                    markdown.push_str(" Folder trust matters on Windows only: elsewhere sandboxed commands keep your user id, so git needs none.");
+                }
+                (
+                    Some(markdown),
+                    "Repository trusted for sandboxed git".to_owned(),
+                )
+            }
+            Err(error) => failure("Trusting the repository", error),
+        },
+    }
+}
+
 pub(crate) fn is_jsonl_export_path(output_path: &str) -> bool {
     output_path.to_ascii_lowercase().ends_with(".jsonl")
 }

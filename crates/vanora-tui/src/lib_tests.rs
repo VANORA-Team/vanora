@@ -4754,6 +4754,79 @@ fn logout_command_parses_the_supported_argument_forms() {
 }
 
 #[test]
+fn sandbox_command_parses_its_subcommands() {
+    use vanora_core::sandbox_admin::InstallOperation;
+
+    assert_eq!(SandboxAction::parse(""), Ok(SandboxAction::Status));
+    assert_eq!(SandboxAction::parse(" status "), Ok(SandboxAction::Status));
+    assert_eq!(
+        SandboxAction::parse("upgrade"),
+        Ok(SandboxAction::Install(InstallOperation::Upgrade))
+    );
+    assert_eq!(
+        SandboxAction::parse("suggest add"),
+        Ok(SandboxAction::Suggest { add: true })
+    );
+    assert_eq!(SandboxAction::parse("trust"), Ok(SandboxAction::Trust));
+    assert!(SandboxAction::parse("install now").is_err());
+    assert!(SandboxAction::parse("frobnicate").is_err());
+}
+
+#[test]
+fn sandbox_command_refuses_usage_errors_and_remote_tabs_without_running() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+
+    assert!(!handle_tui_sandbox_command(
+        &mut app,
+        1,
+        false,
+        &event_tx,
+        "/sandboxes"
+    ));
+
+    assert!(handle_tui_sandbox_command(
+        &mut app,
+        1,
+        false,
+        &event_tx,
+        "/sandbox frobnicate"
+    ));
+    assert!(app.status.starts_with("Usage: /sandbox"), "{}", app.status);
+    assert!(!app.sandbox_command_pending);
+
+    assert!(handle_tui_sandbox_command(
+        &mut app,
+        1,
+        true,
+        &event_tx,
+        "/sandbox install"
+    ));
+    assert!(app.status.contains("vanora sandbox"), "{}", app.status);
+    assert!(!app.sandbox_command_pending);
+    assert!(event_rx.try_recv().is_err());
+}
+
+#[test]
+fn sandbox_command_results_land_in_the_transcript() {
+    let mut app = test_app();
+    app.sandbox_command_pending = true;
+    app.handle_worker_event(UiEvent::SandboxCommandProgress(
+        "Approve the Windows UAC prompt".to_owned(),
+    ));
+    assert_eq!(app.status, "Approve the Windows UAC prompt");
+    app.handle_worker_event(UiEvent::SandboxCommandFinished {
+        markdown: Some("### Sandbox\r\n\r\n**Ready**\r\n".to_owned()),
+        status: "Sandbox ready (workspace-write)".to_owned(),
+    });
+    assert!(!app.sandbox_command_pending);
+    assert_eq!(app.status, "Sandbox ready (workspace-write)");
+    let rendered = app.transcript.text.as_str();
+    assert!(rendered.contains("### Sandbox"), "{rendered}");
+    assert!(!rendered.contains('\r'), "{rendered:?}");
+}
+
+#[test]
 fn hotkeys_command_renders_the_current_keymap() {
     let path =
         std::env::temp_dir().join(format!("vanora-tui-hotkeys-{}.json", uuid::Uuid::new_v4()));

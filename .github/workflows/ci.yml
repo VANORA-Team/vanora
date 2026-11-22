@@ -166,7 +166,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: vanora-x86_64-pc-windows-msvc
+          # The sandbox programs ship next to vanora.exe; `vanora sandbox
+          # install` hands them to the provisioner.
           path: |
             target/release/vanora.exe
+            target/release/sandbox-broker.exe
+            target/release/sandbox-runner.exe
+            target/release/sandbox-provisioner.exe
           if-no-files-found: error
           retention-days: 14

@@ -1,15 +1,10 @@
-//! Entry point for the OS sandbox runner shipped next to `vanora`.
+//! The Linux sandbox runner shipped next to `vanora`, which builds each
+//! command's namespaces.
 //!
-//! The implementation lives in the vendored Linux backend so the runner and
-//! the host-side transport always share one protocol.
+//! The implementation lives in the vendored Linux backend, reached through
+//! `agent-sandbox`, so the runner and the host-side transport always share
+//! one protocol. Built on Linux only (`agent-sandbox/linux-programs`).
 
-#[cfg(target_os = "linux")]
 fn main() {
-    std::process::exit(linux_agent_sandbox::runner::main());
-}
-
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    eprintln!("linux-sandbox-runner is only available on Linux");
-    std::process::exit(78);
+    std::process::exit(agent_sandbox::programs::runner::main());
 }

@@ -1414,6 +1414,12 @@ pub(crate) fn prompt_command_suggestions(
         ),
         ("quit", "Quit Vanora", "", false),
         (
+            "sandbox",
+            "Show or manage the OS sandbox for shell commands",
+            "status|install|upgrade|reinstall|uninstall|sync|suggest [add]|trust",
+            false,
+        ),
+        (
             "reload",
             "Reload settings, themes, prompts, skills, and keybindings",
             "",

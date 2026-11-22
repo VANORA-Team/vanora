@@ -39,7 +39,3 @@ yaml-rust2 = { version = "=0.13.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
-
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-linux-agent-sandbox = { package = "linux-agent-sandbox", path = "../../vendor/vanora-sandbox/backends/linux" }

@@ -10,8 +10,13 @@
 //! of silently falling back to an unsandboxed process.
 #![allow(dead_code)]
 
+pub mod admin;
+mod runtime;
+mod windows;
+
 use std::{
     collections::{HashMap, VecDeque},
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, PoisonError,
@@ -52,6 +57,8 @@ use crate::permissions::SandboxMode;
 ///
 /// The sandbox runner reads the same file for `toolRoots`; the other fields
 /// choose the mode and network policy of the sessions this executor starts.
+/// The Windows-only fields name the broker service that [`admin`] installs;
+/// each has an environment override and a default.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SandboxSettings {
@@ -59,7 +66,22 @@ pub struct SandboxSettings {
     pub mode: SandboxMode,
     pub network_access: bool,
     pub runner_path: Option<PathBuf>,
+    /// Folders whose tools sandboxed commands may run. On Linux the runner
+    /// mounts them read-only; on Windows the sandbox account is granted
+    /// read/execute on them by `vanora sandbox sync`.
     pub tool_roots: Vec<String>,
+    /// The machine-managed provisioning folder
+    /// (`VANORA_SANDBOX_INSTALL_ROOT`), `C:\ProgramData\Vanora\Sandbox` by
+    /// default.
+    pub install_root: Option<PathBuf>,
+    /// The broker's control pipe (`VANORA_SANDBOX_PIPE`).
+    pub pipe_name: Option<String>,
+    /// The broker service (`VANORA_SANDBOX_SERVICE`).
+    pub service_name: Option<String>,
+    /// Folders whose Git repositories sandboxed Git may use on Windows,
+    /// where it runs as an account that does not own them. Trusting a folder
+    /// lets sandboxed Git run its repositories' hooks and configuration.
+    pub git_trusted_folders: Vec<PathBuf>,
 }
 
 impl Default for SandboxSettings {
@@ -70,6 +92,10 @@ impl Default for SandboxSettings {
             network_access: false,
             runner_path: None,
             tool_roots: Vec::new(),
+            install_root: None,
+            pipe_name: None,
+            service_name: None,
+            git_trusted_folders: Vec::new(),
         }
     }
 }
@@ -78,22 +104,39 @@ impl Default for SandboxSettings {
 struct SandboxPaths {
     config_file: PathBuf,
     legacy_config_file: PathBuf,
+    /// Vanora's agent folder, which holds the downloaded runtime and the
+    /// install and tool-root records.
+    agent_dir: PathBuf,
+    home: PathBuf,
 }
 
 impl SandboxPaths {
     fn from_environment() -> Result<Self> {
-        let home = std::env::var_os("HOME")
+        Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    /// Locates the settings files from the environment variables `var`
+    /// returns. The home folder is `HOME`, or `USERPROFILE` when `HOME` is
+    /// unset, as for Vanora's other user files: Windows shells other than Git
+    /// Bash do not set `HOME`.
+    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        let home = var("HOME")
+            .or_else(|| var("USERPROFILE"))
             .map(PathBuf::from)
             .filter(|home| home.is_absolute())
-            .context("HOME must be an absolute path to locate Vanora sandbox settings")?;
+            .context(
+                "HOME or USERPROFILE must be an absolute path to locate Vanora sandbox settings",
+            )?;
         let vanora_dir = home.join(".vanora");
-        let agent_dir = std::env::var_os("VANORA_AGENT_DIR")
+        let agent_dir = var("VANORA_AGENT_DIR")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| vanora_dir.join("agent"));
         Ok(Self {
             config_file: vanora_dir.join(SETTINGS_FILE_NAME),
             legacy_config_file: agent_dir.join(SETTINGS_FILE_NAME),
+            agent_dir,
+            home,
         })
     }
 }
@@ -149,11 +192,17 @@ impl SandboxExecutorConfig {
         let runner = std::env::var_os("VANORA_SANDBOX_RUNNER")
             .map(PathBuf::from)
             .or_else(|| settings.runner_path.clone());
+        let workspace_root = workspace_root.into();
+        let git_safe_directories = if cfg!(windows) {
+            trusted_git_safe_directories(&workspace_root, &settings.git_trusted_folders)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            workspace_root: workspace_root.into(),
+            workspace_root,
             settings,
             runner,
-            git_safe_directories: Vec::new(),
+            git_safe_directories,
         })
     }
 
@@ -509,10 +558,13 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
 }
 
 fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sandbox> {
-    let mut sandbox =
-        SandboxConfig::new(&config.workspace_root).read_only(mode == SandboxMode::ReadOnly);
+    let mut sandbox = SandboxConfig::new(sandbox_path(&config.workspace_root))
+        .read_only(mode == SandboxMode::ReadOnly);
     if let Some(runner) = &config.runner {
         sandbox = sandbox.runner(runner);
+    }
+    if let Some(pipe) = broker_pipe(&config.settings) {
+        sandbox = sandbox.broker_pipe(pipe);
     }
     Sandbox::open(sandbox).map_err(|error| host_error("cannot open the OS sandbox", error))
 }
@@ -525,7 +577,7 @@ fn sandbox_command(
     timeout: Option<Duration>,
 ) -> Command {
     let mut command = Command::shell(command)
-        .cwd(PathBuf::from(working_directory.as_str()))
+        .cwd(sandbox_path(Path::new(working_directory.as_str())))
         .tty(tty)
         .network(if config.settings.network_access {
             NetworkMode::Unrestricted
@@ -536,15 +588,77 @@ fn sandbox_command(
     if tty {
         command = command.env("TERM", "xterm-256color");
     }
+    if cfg!(windows)
+        && let Some(home) = home_dir()
+        && let Some(rustup_home) = windows::rustup_home_for(
+            std::env::var_os("RUSTUP_HOME").as_deref(),
+            &home,
+            &config.settings.tool_roots,
+        )
+    {
+        command = command.env("RUSTUP_HOME", rustup_home.to_string_lossy());
+    }
     if let Some(timeout) = timeout {
         command = command.timeout(timeout);
     }
     command
 }
 
+/// The Windows broker pipe to connect to instead of the default
+/// installation's: `VANORA_SANDBOX_PIPE`, then `pipeName`.
+fn broker_pipe(settings: &SandboxSettings) -> Option<String> {
+    std::env::var("VANORA_SANDBOX_PIPE")
+        .ok()
+        .map(|pipe| pipe.trim().to_owned())
+        .filter(|pipe| !pipe.is_empty())
+        .or_else(|| settings.pipe_name.clone())
+}
+
+/// The user's home folder: `HOME`, or `USERPROFILE` when it is unset.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
+
+/// The `safe.directory` values for the repository that contains `workspace`
+/// when it lies in one of `trusted` folders, and none otherwise.
+///
+/// On Windows sandboxed commands run as another account, and Git refuses a
+/// repository that account does not own unless it is a safe directory.
+fn trusted_git_safe_directories(workspace: &Path, trusted: &[PathBuf]) -> Vec<String> {
+    let workspace = sandbox_path(workspace);
+    let Some(root) = windows::git_worktree_root(&workspace) else {
+        return Vec::new();
+    };
+    if trusted
+        .iter()
+        .any(|folder| windows::path_is_within(&root, folder))
+    {
+        windows::git_safe_directories(&root)
+    } else {
+        Vec::new()
+    }
+}
+
+/// `path` as the sandbox accepts it.
+///
+/// On Windows, `canonicalize` spells paths in the verbatim form
+/// `\\?\C:\repo`, and the session's tool directory is canonicalized. The
+/// Windows sandbox refuses verbatim paths as device paths, so opening the
+/// workspace or running a command in it would fail and Vanora would fall back
+/// to running commands unsandboxed. The prefix of a drive-letter path is
+/// dropped whenever the plain form names the same file; other paths, such as
+/// network shares (`\\?\UNC\...`), and every path elsewhere are unchanged.
+fn sandbox_path(path: &Path) -> PathBuf {
+    dunce::simplified(path).to_path_buf()
+}
+
 /// `path` as a `safe.directory` value. Git compares it with the
 /// repository's path as Git spells it, which on Windows uses `/`.
 fn git_safe_directory(path: &Path) -> String {
+    let path = sandbox_path(path);
     let path = path.to_string_lossy();
     if cfg!(windows) {
         path.replace('\\', "/")
@@ -1112,6 +1226,8 @@ mod tests {
         SandboxPaths {
             config_file: dir.join(SETTINGS_FILE_NAME),
             legacy_config_file: dir.join("agent").join(SETTINGS_FILE_NAME),
+            agent_dir: dir.join("agent"),
+            home: dir.to_path_buf(),
         }
     }
 
@@ -1170,6 +1286,80 @@ mod tests {
             .expect_err("malformed settings are rejected")
             .to_string();
         assert!(error.contains("invalid sandbox settings"), "{error}");
+    }
+
+    fn vars<'a>(set: &'a [(&'a str, &'a Path)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            set.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_os_str().to_owned())
+        }
+    }
+
+    #[test]
+    fn settings_are_found_under_user_profile_when_home_is_unset() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let paths = SandboxPaths::from_vars(vars(&[("USERPROFILE", profile.path())]))?;
+        let vanora_dir = profile.path().join(".vanora");
+        assert_eq!(paths.config_file, vanora_dir.join(SETTINGS_FILE_NAME));
+        assert_eq!(
+            paths.legacy_config_file,
+            vanora_dir.join("agent").join(SETTINGS_FILE_NAME)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_prefer_home_over_user_profile() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let profile = tempfile::tempdir()?;
+        let paths = SandboxPaths::from_vars(vars(&[
+            ("HOME", home.path()),
+            ("USERPROFILE", profile.path()),
+        ]))?;
+        assert_eq!(
+            paths.config_file,
+            home.path().join(".vanora").join(SETTINGS_FILE_NAME)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_need_a_home_folder() {
+        let error = SandboxPaths::from_vars(vars(&[]))
+            .expect_err("no home folder is an error")
+            .to_string();
+        assert!(error.contains("USERPROFILE"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sandbox_paths_drop_the_windows_verbatim_prefix() -> Result<()> {
+        assert_eq!(
+            sandbox_path(Path::new(r"\\?\C:\Repo\src")),
+            Path::new(r"C:\Repo\src")
+        );
+        assert_eq!(git_safe_directory(Path::new(r"\\?\C:\Repo")), "C:/Repo");
+
+        // The session's tool directory is canonicalized, which is where the
+        // verbatim form comes from.
+        let dir = tempfile::tempdir()?;
+        let canonical = dir.path().canonicalize()?;
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "{canonical:?}"
+        );
+        let plain = sandbox_path(&canonical);
+        assert!(!plain.to_string_lossy().starts_with(r"\\"), "{plain:?}");
+        assert!(plain.is_absolute());
+        assert_eq!(plain.canonicalize()?, canonical);
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_paths_leave_plain_paths_unchanged() {
+        let path = std::env::temp_dir().join("vanora-sandbox-plain");
+        assert_eq!(sandbox_path(&path), path);
     }
 
     #[test]
@@ -1234,7 +1424,7 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
     fn sandboxed_bash_is_authorized_without_an_approval() -> Result<()> {
-        if linux_agent_sandbox::namespaces_available().is_err() {
+        if agent_sandbox::platform::namespaces_available().is_err() {
             eprintln!("skipping: unprivileged user namespaces are unavailable");
             return Ok(());
         }
@@ -1290,7 +1480,7 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
     fn executes_a_command_in_a_real_linux_sandbox() -> Result<()> {
-        if linux_agent_sandbox::namespaces_available().is_err() {
+        if agent_sandbox::platform::namespaces_available().is_err() {
             eprintln!("skipping: unprivileged user namespaces are unavailable");
             return Ok(());
         }
@@ -1330,7 +1520,7 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
     fn runs_a_pty_session_in_a_real_linux_sandbox() -> Result<()> {
-        if linux_agent_sandbox::namespaces_available().is_err() {
+        if agent_sandbox::platform::namespaces_available().is_err() {
             eprintln!("skipping: unprivileged user namespaces are unavailable");
             return Ok(());
         }
