@@ -4791,3 +4791,132 @@ mod flat_tool_tests {
         assert!(super::definition_thinking_level(&definition).is_err());
     }
 }
+
+#[cfg(test)]
+mod subagent_sync_tests {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::classifier::test_support::{MockResponse, MockTransport};
+    use crate::provider::{ProviderRequestOptions, ProviderTransport};
+    use crate::tool_command::LocalToolCommandExecutor;
+
+    fn sse(event: &str, data: serde_json::Value) -> String {
+        format!("event: {event}\ndata: {data}\n\n")
+    }
+
+    fn text_response(text: &str) -> Vec<u8> {
+        [
+            sse(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_sync",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [],
+                        "model": "test-model",
+                        "stop_reason": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            sse(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            sse(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": text}
+                }),
+            ),
+            sse(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            sse(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            sse("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat()
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn sync_agent_returns_the_child_output() {
+        let transport =
+            MockTransport::with_responses(vec![MockResponse::new(200, text_response("sync-ok"))]);
+        let transport: Arc<dyn ProviderTransport> = transport;
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let root = directory.path();
+        let agents = root.join("agents");
+        fs::create_dir_all(&agents).expect("agent directory");
+        fs::write(
+            agents.join("worker.toml"),
+            "name = \"worker\"\ndescription = \"sync test\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Answer.\"\n",
+        )
+        .expect("agent definition");
+        let workspace = ToolWorkspace::local(root).expect("tool workspace");
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let config = SubagentConfig {
+            provider: "anthropic".parse().expect("provider"),
+            api: None,
+            model: "test-model".to_owned(),
+            api_key: "test-key".to_owned(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            agent_user_dir: agents,
+            agent_project_dir: root.join("project-agents"),
+            subagent_models: Default::default(),
+            fork_messages: Default::default(),
+            request_options: ProviderRequestOptions {
+                http_transport: Some(transport),
+                ..Default::default()
+            },
+            provider_overrides: Default::default(),
+            codemode_mode: crate::CodeModeMode::On,
+            codemode_inline_budget: None,
+            tool_execution_mode: crate::ToolExecutionMode::Sequential,
+            system_prompt: "test system prompt".to_owned(),
+        };
+        let cancellation = CancellationToken::new();
+        let result = super::run_subagents(
+            &json!({"agent": "worker", "task": "say hi", "background": false}),
+            root,
+            &workspace,
+            &executor,
+            PermissionMode::Allow,
+            None,
+            &mut HashSet::new(),
+            &config,
+            None,
+            &cancellation,
+        )
+        .await
+        .expect("sync agent");
+        assert!(!result.1, "{}", result.0);
+        assert!(result.0.contains("sync-ok"), "{}", result.0);
+        assert!(!result.0.contains("Started background"), "{}", result.0);
+    }
+}
