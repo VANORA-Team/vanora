@@ -41,6 +41,37 @@ const SNAPSHOT_EXCLUDES: &[&str] = &[
     ":(exclude,glob)**/*.pem",
     ":(exclude,glob)**/*.key",
 ];
+/// The index, in the container, through which delivery reads the worktree.
+const DELIVERY_INDEX: &str = "delivery.index";
+/// Settings that decide how Git writes and reads working-tree files. The
+/// subagent's clone gets the parent's values, so its own Git reads the
+/// worktree as delivery does.
+const CHECKOUT_CONFIG_PATTERN: &str =
+    r"^core\.(autocrlf|eol|safecrlf|symlinks|longpaths|checkroundtripencoding)$";
+/// Configuration for Git commands that read the subagent's worktree with the
+/// parent's repository: nothing that would start a process for, or write
+/// state about, that worktree in the parent's Git directory.
+const WORKTREE_GIT_CONFIG: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "core.splitIndex=false",
+    "-c",
+    "core.sparseCheckout=false",
+    "-c",
+    "submodule.recurse=false",
+];
+/// Diff options for delivery. Ignoring submodules keeps Git out of any
+/// repository the subagent nested in its worktree: inspecting a nested
+/// repository runs Git there with that repository's configuration.
+const DELIVERY_DIFF_OPTIONS: &[&str] = &[
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+];
 static NEXT_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
 const WORKSPACE_ACTIVE: u8 = 0;
 const WORKSPACE_FINALIZING: u8 = 1;
@@ -55,6 +86,9 @@ pub(crate) struct IsolatedSubagentWorkspace {
 
 struct WorkspaceState {
     repo_root: PathBuf,
+    /// The parent checkout's Git directory: the only repository delivery
+    /// runs Git with over the worktree.
+    git_dir: PathBuf,
     parent_root: PathBuf,
     worktree_root: PathBuf,
     container: PathBuf,
@@ -123,14 +157,15 @@ impl IsolatedSubagentWorkspace {
         // isolation. The child's commands run in its worktree, so its
         // executor works from the worktree's copy of the tool directory: a
         // sandboxed executor makes that the only folder commands may write,
-        // as the parent's makes the parent tool directory.
+        // as the parent's makes the parent tool directory. The worktree is
+        // a repository of its own, so Git works there too.
         let isolated_executor = match map_task_working_directory(
             &prepared.parent_root,
             &prepared.repo_root,
             &prepared.worktree_root,
             None,
         )
-        .and_then(|tool_root| command_executor.isolated_for(&tool_root))
+        .and_then(|tool_root| command_executor.isolated_for(&tool_root, &prepared.worktree_root))
         {
             Ok(executor) => executor,
             Err(error) => return Err(discard_prepared_worktree(prepared, error).await),
@@ -151,6 +186,7 @@ impl IsolatedSubagentWorkspace {
         Ok(Self {
             state: std::sync::Arc::new(WorkspaceState {
                 repo_root: prepared.repo_root,
+                git_dir: prepared.git_dir,
                 parent_root: prepared.parent_root,
                 worktree_root: prepared.worktree_root,
                 container: prepared.container,
@@ -215,21 +251,8 @@ impl IsolatedSubagentWorkspace {
             return Err(error);
         }
         let state = std::sync::Arc::clone(&self.state);
-        let repo_root = self.state.repo_root.clone();
-        let parent_root = self.state.parent_root.clone();
-        let worktree_root = self.state.worktree_root.clone();
-        let container = self.state.container.clone();
-        let branch = self.state.branch.clone();
-        let snapshot_commit = self.state.snapshot_commit.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let result = finish_worktree(
-                &repo_root,
-                &parent_root,
-                &worktree_root,
-                &container,
-                &branch,
-                &snapshot_commit,
-            );
+            let result = finish_worktree(&state);
             if let Err(error) = &result {
                 let _ = write_manifest(
                     &state.container,
@@ -301,6 +324,7 @@ impl IsolatedSubagentWorkspace {
 
 struct PreparedWorktree {
     repo_root: PathBuf,
+    git_dir: PathBuf,
     parent_root: PathBuf,
     worktree_root: PathBuf,
     container: PathBuf,
@@ -317,6 +341,11 @@ fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<P
     if !parent_root.starts_with(&repo_root) {
         bail!("configured tool directory is outside its Git repository");
     }
+    let git_dir = PathBuf::from(
+        git_text(&repo_root, ["rev-parse", "--absolute-git-dir"])
+            .context("locate the parent checkout's Git directory")?
+            .trim(),
+    );
     let head = git_text(&repo_root, ["rev-parse", "--verify", "HEAD^{commit}"])
         .context("subagent isolation requires a Git repository with an existing commit")?
         .trim()
@@ -327,7 +356,14 @@ fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<P
         .context("configured tool directory is outside Git root")?;
     let scope_path = snapshot_scope_pathspec(parent_relative)?;
 
-    create_worktree_snapshot_with_scope(parent_root, repo_root, head, managed_root, scope_path)
+    create_worktree_snapshot_with_scope(
+        parent_root,
+        repo_root,
+        git_dir,
+        head,
+        managed_root,
+        scope_path,
+    )
 }
 
 /// Build the Git pathspec that limits the snapshot to the agent's tool
@@ -361,6 +397,7 @@ fn snapshot_scope_pathspec(parent_relative: &Path) -> Result<String> {
 fn create_worktree_snapshot_with_scope(
     parent_root: PathBuf,
     repo_root: PathBuf,
+    git_dir: PathBuf,
     head: String,
     managed_root: &Path,
     scope_path: String,
@@ -439,41 +476,39 @@ fn create_worktree_snapshot_with_scope(
         let _ = fs::remove_dir_all(&container);
         return Err(error).context("record source snapshot before creating worktree");
     }
-    let worktree_result = git_output(
+    // The branch in the parent repository receives the subagent's commits
+    // when it finishes; the worktree is a clone of it.
+    if let Err(error) = git_output(
         &repo_root,
-        [
-            "worktree",
-            "add",
-            "-b",
-            branch.as_str(),
-            worktree_root.to_string_lossy().as_ref(),
-            snapshot_commit.as_str(),
-        ],
-    );
-    if let Err(error) = worktree_result {
-        let cleanup_result = git_output(&repo_root, ["branch", "-D", branch.as_str()]);
-        let branch_removed = cleanup_result.is_ok();
-        let cleanup_details = cleanup_result
-            .err()
-            .map(|cleanup_error| format!("; branch cleanup failed: {cleanup_error:#}"));
-        let _ = write_manifest(
-            &container,
-            &repo_root,
-            &parent_root,
-            &worktree_root,
-            &branch,
-            &snapshot_commit,
-            "setup_failed",
-            None,
-            Some(&format!(
-                "{error:#}{}",
-                cleanup_details.as_deref().unwrap_or_default()
-            )),
-        );
-        if branch_removed {
-            let _ = fs::remove_dir_all(&container);
+        ["branch", branch.as_str(), snapshot_commit.as_str()],
+    ) {
+        let _ = fs::remove_dir_all(&container);
+        return Err(error).context("create the subagent's branch");
+    }
+    if let Err(error) = create_child_checkout(
+        &repo_root,
+        &git_dir,
+        &worktree_root,
+        &container.join(DELIVERY_INDEX),
+        &branch,
+        &snapshot_commit,
+    ) {
+        if let Err(cleanup_error) =
+            cleanup_worktree(&repo_root, &worktree_root, &container, &branch)
+        {
+            let _ = write_manifest(
+                &container,
+                &repo_root,
+                &parent_root,
+                &worktree_root,
+                &branch,
+                &snapshot_commit,
+                "setup_failed",
+                None,
+                Some(&format!("{error:#}; cleanup failed: {cleanup_error:#}")),
+            );
         }
-        return Err(error).context("create isolated Git worktree for subagent");
+        return Err(error).context("create isolated Git checkout for subagent");
     }
     if let Err(error) = secure_directory(&worktree_root) {
         if let Err(cleanup_error) =
@@ -532,6 +567,7 @@ fn create_worktree_snapshot_with_scope(
 
     Ok(PreparedWorktree {
         repo_root,
+        git_dir,
         parent_root,
         worktree_root,
         container,
@@ -602,6 +638,142 @@ fn create_dirty_snapshot(
     )?
     .trim()
     .to_owned())
+}
+
+/// Clone `branch` into a repository of its own at `worktree_root`, then write
+/// its files with the parent's Git and index them in `index` for delivery.
+///
+/// A sandbox that lets the subagent see only its worktree hides the parent's
+/// Git directory, so a linked worktree's Git could not run there. The clone
+/// keeps its Git directory inside the worktree, where the sandboxes keep it
+/// read-only. Delivery still runs Git with that repository only to fetch
+/// from it, because a subagent whose commands run without a sandbox can
+/// change it.
+fn create_child_checkout(
+    repo_root: &Path,
+    git_dir: &Path,
+    worktree_root: &Path,
+    index: &Path,
+    branch: &str,
+    snapshot_commit: &str,
+) -> Result<()> {
+    let checkout_config = checkout_config(repo_root)?;
+    // `--no-local` copies only what the branch reaches, through
+    // `upload-pack`: no hard links into the parent's object files, and none
+    // of its other refs, configuration or hooks.
+    let mut clone = Command::new("git");
+    clone.args([
+        "clone",
+        "--quiet",
+        "--no-local",
+        "--no-tags",
+        "--single-branch",
+        "--no-checkout",
+        "--branch",
+        branch,
+    ]);
+    for (key, value) in &checkout_config {
+        clone.arg("--config").arg(format!("{key}={value}"));
+    }
+    clone.arg("--").arg(repo_root).arg(worktree_root);
+    let output = clone
+        .output()
+        .with_context(|| format!("run Git clone into {}", worktree_root.display()))?;
+    if !output.status.success() {
+        bail!(
+            "Git could not clone the subagent's branch into {}: {}",
+            worktree_root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    // The subagent's repository names no other repository.
+    git_output(worktree_root, ["remote", "remove", "origin"])
+        .context("detach the subagent's clone from the parent repository")?;
+    // The parent's Git writes the files, with the parent's filters and line
+    // endings, so that delivery compares like with like. The index it
+    // writes keeps the files' stat data for delivery.
+    worktree_git_output(
+        git_dir,
+        worktree_root,
+        index,
+        &["read-tree", "--reset", "-u", snapshot_commit],
+    )
+    .context("write the subagent's worktree")?;
+    git_output(
+        worktree_root,
+        ["-c", "core.fsmonitor=false", "reset", "--quiet"],
+    )
+    .context("index the subagent's worktree for its own Git")?;
+    Ok(())
+}
+
+/// The parent repository's effective values of [`CHECKOUT_CONFIG_PATTERN`],
+/// for the subagent's clone. A sandboxed Git may not see the user's global
+/// configuration, so the clone records them itself.
+fn checkout_config(repo_root: &Path) -> Result<Vec<(String, String)>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["config", "--null", "--get-regexp", CHECKOUT_CONFIG_PATTERN])
+        .output()
+        .with_context(|| format!("run Git in {}", repo_root.display()))?;
+    // `--get-regexp` exits with 1 when nothing matches.
+    let nothing_set = output.status.code() == Some(1) && output.stdout.is_empty();
+    if !(output.status.success() || nothing_set) {
+        bail!(
+            "Git could not read the checkout settings of {}: {}",
+            repo_root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut values = std::collections::BTreeMap::new();
+    for entry in output.stdout.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let entry = std::str::from_utf8(entry).context("Git returned a non-UTF-8 setting")?;
+        // A setting without `=` is a true boolean. The last one wins.
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        values.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(values.into_iter().collect())
+}
+
+/// Git over the subagent's worktree, with the parent's Git directory and an
+/// index the subagent cannot see. Git never reads the worktree's own `.git`
+/// this way, whatever the subagent put there.
+fn worktree_git(git_dir: &Path, worktree_root: &Path, index: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(worktree_root)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .arg("--work-tree")
+        .arg(worktree_root)
+        .args(WORKTREE_GIT_CONFIG)
+        .env("GIT_INDEX_FILE", index);
+    command
+}
+
+fn worktree_git_output(
+    git_dir: &Path,
+    worktree_root: &Path,
+    index: &Path,
+    args: &[&str],
+) -> Result<Vec<u8>> {
+    let output = worktree_git(git_dir, worktree_root, index)
+        .args(args)
+        .output()
+        .with_context(|| format!("run Git over {}", worktree_root.display()))?;
+    if !output.status.success() {
+        bail!(
+            "Git command failed over {}: {}",
+            worktree_root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
 }
 
 fn is_private_snapshot_path(path: &[u8]) -> bool {
@@ -817,43 +989,87 @@ fn map_task_working_directory(
     Ok(target)
 }
 
-fn finish_worktree(
-    repo_root: &Path,
-    parent_root: &Path,
-    worktree_root: &Path,
-    container: &Path,
-    branch: &str,
-    snapshot_commit: &str,
-) -> Result<String> {
-    // Intent-to-add exposes untracked child outputs in the diff without
-    // staging contents or touching the parent worktree index.
-    git_output(worktree_root, ["add", "-N", "--", "."])
-        .context("include untracked subagent outputs in delivery diff")?;
-    let status = git_text(worktree_root, ["status", "--short", "--branch"])?;
-    let diff_stat = git_text(worktree_root, ["diff", "--stat", snapshot_commit, "--"])?;
-    let diff_names = git_text(
+/// Deliver the subagent's work: its commits onto its branch in the parent
+/// repository, and a summary and patch of its worktree against the source
+/// snapshot.
+///
+/// The subagent could write anything in its worktree, including Git
+/// metadata, so Git runs over the worktree only with the parent's Git
+/// directory ([`worktree_git`]), and in the subagent's repository only to
+/// fetch from it ([`import_child_commits`]).
+fn finish_worktree(state: &WorkspaceState) -> Result<String> {
+    let WorkspaceState {
+        repo_root,
+        git_dir,
+        parent_root,
         worktree_root,
-        ["diff", "--name-status", snapshot_commit, "--"],
-    )?;
+        container,
+        branch,
+        snapshot_commit,
+        ..
+    } = state;
+    let import_problem = import_child_commits(repo_root, worktree_root, branch)
+        .err()
+        .map(|error| format!("{error:#}"));
+    let tip = branch_tip(repo_root, branch).unwrap_or_else(|| snapshot_commit.clone());
+    let index = container.join(DELIVERY_INDEX);
+    index_worktree(git_dir, worktree_root, &index, snapshot_commit, &tip)
+        .context("include untracked subagent outputs in delivery diff")?;
+    let diff = |args: &[&str]| -> Result<String> {
+        let mut command = vec!["diff"];
+        command.extend(DELIVERY_DIFF_OPTIONS);
+        command.extend(args);
+        command.push("--");
+        String::from_utf8(worktree_git_output(
+            git_dir,
+            worktree_root,
+            &index,
+            &command,
+        )?)
+        .context("Git returned a non-UTF-8 value")
+    };
+    let diff_stat = diff(&["--stat", snapshot_commit])?;
+    let diff_names = diff(&["--name-status", snapshot_commit])?;
     if diff_stat.trim().is_empty() {
         cleanup_worktree(repo_root, worktree_root, container, branch)?;
         return Ok(format!(
             "Workspace delivery:\nstatus: no file changes; isolated worktree and branch removed\nsource snapshot: {snapshot_commit}\nNo changes were merged into the parent workspace."
         ));
     }
+    // What the worktree changes on top of the branch: the subagent's
+    // uncommitted work.
+    let uncommitted = diff(&["--name-status", &tip])?;
+    let status = format!("## {branch}\n{uncommitted}");
 
     let patch_path = container.join("delivery.patch");
-    let patch = write_bounded_patch(worktree_root, snapshot_commit, &patch_path)?;
-    let commits = git_text(
-        worktree_root,
+    let mut patch_diff = worktree_git(git_dir, worktree_root, &index);
+    patch_diff.arg("diff").args(DELIVERY_DIFF_OPTIONS).args([
+        "--binary",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        snapshot_commit,
+        "--",
+    ]);
+    let patch = write_bounded_patch(patch_diff, worktree_root, &patch_path)?;
+    let mut commits = git_text(
+        repo_root,
         [
             "log",
             "--oneline",
             "--no-decorate",
-            &format!("{snapshot_commit}..HEAD"),
+            "--no-show-signature",
+            &format!("{snapshot_commit}..{tip}"),
         ],
     )
     .unwrap_or_else(|_| "(could not list branch commits)".to_owned());
+    if let Some(problem) = &import_problem {
+        if !commits.is_empty() && !commits.ends_with('\n') {
+            commits.push('\n');
+        }
+        commits.push_str(&format!(
+            "(commits in the worktree's own repository are not on the branch: {problem})"
+        ));
+    }
     let delivery = format!(
         "Workspace delivery:\nbranch: {branch}\npath: {}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. Review the branch or patch before applying it. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
         worktree_root.display(),
@@ -871,16 +1087,88 @@ fn finish_worktree(
         snapshot_commit,
         "completed",
         Some(&patch),
-        None,
+        import_problem.as_deref(),
     )?;
     Ok(delivery)
 }
 
-fn write_bounded_patch(worktree_root: &Path, base: &str, patch_path: &Path) -> Result<String> {
-    let mut child = Command::new("git")
+/// Fast-forward `branch` in the parent repository to the commit the
+/// subagent's own repository has checked out.
+///
+/// Fetching runs `git upload-pack` in the subagent's repository, which Git
+/// documents as safe in an untrusted repository: it ignores the
+/// repository's hooks and dangerous configuration. A checkout that does not
+/// descend from the branch is not fetched over it.
+fn import_child_commits(repo_root: &Path, worktree_root: &Path, branch: &str) -> Result<()> {
+    let output = Command::new("git")
         .arg("-C")
+        .arg(repo_root)
+        .args([
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-gc",
+            "--",
+        ])
         .arg(worktree_root)
-        .args(["diff", "--binary", base, "--"])
+        .arg(format!("HEAD:refs/heads/{branch}"))
+        .output()
+        .with_context(|| format!("run Git fetch in {}", repo_root.display()))?;
+    if !output.status.success() {
+        bail!(
+            "Git could not fetch them onto {branch}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
+    let tip = git_text(
+        repo_root,
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )
+    .ok()?;
+    let tip = tip.trim();
+    (!tip.is_empty()).then(|| tip.to_owned())
+}
+
+/// Bring the delivery index from the source snapshot to the branch tip and
+/// add the worktree's untracked files as intent-to-add, so that diffs
+/// against it cover every file of the worktree that is not ignored, without
+/// writing their contents to the parent's object store.
+fn index_worktree(
+    git_dir: &Path,
+    worktree_root: &Path,
+    index: &Path,
+    snapshot_commit: &str,
+    tip: &str,
+) -> Result<()> {
+    let run = |args: &[&str]| worktree_git_output(git_dir, worktree_root, index, args).map(drop);
+    if !index.is_file() {
+        run(&["read-tree", tip])?;
+    } else if tip != snapshot_commit {
+        // A two-way merge keeps the stat data of the files the commits did
+        // not change, so Git rereads only the others.
+        if run(&["read-tree", "-m", snapshot_commit, tip]).is_err() {
+            run(&["read-tree", tip])?;
+        }
+    }
+    run(&["add", "--intent-to-add", "--", "."])
+}
+
+fn write_bounded_patch(
+    mut diff: Command,
+    worktree_root: &Path,
+    patch_path: &Path,
+) -> Result<String> {
+    let mut child = diff
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1003,16 +1291,12 @@ fn cleanup_worktree(
     container: &Path,
     branch: &str,
 ) -> Result<()> {
-    git_output(
-        repo_root,
-        [
-            "worktree",
-            "remove",
-            "--force",
-            worktree_root.to_string_lossy().as_ref(),
-        ],
-    )
-    .with_context(|| format!("remove isolated worktree {}", worktree_root.display()))?;
+    // The worktree is a standalone clone: removing the folder removes it.
+    // `remove_dir_all` does not follow links out of it.
+    if fs::symlink_metadata(worktree_root).is_ok() {
+        fs::remove_dir_all(worktree_root)
+            .with_context(|| format!("remove isolated worktree {}", worktree_root.display()))?;
+    }
     if let Err(error) = git_output(repo_root, ["branch", "-D", branch]) {
         let branch_status = if git_branch_exists(repo_root, branch) {
             format!("branch-only recovery remains available as {branch}")
@@ -1077,12 +1361,13 @@ fn write_manifest(
     details: Option<&str>,
 ) -> Result<()> {
     let value = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "status": status,
         "repository": repo_root,
         "parentWorkspace": parent_root,
         "branch": branch,
         "worktree": worktree_root,
+        "worktreeRepository": "standalone clone of the branch; the subagent's commits are fetched onto the branch on delivery",
         "sourceSnapshot": snapshot_commit,
         "snapshotExcludes": SNAPSHOT_EXCLUDES,
         "snapshotExcludesScope": "current working-tree snapshot only; Git history is shared and reachable",
@@ -1521,6 +1806,7 @@ mod tests {
         fn isolated_for(
             &self,
             local_root: &Path,
+            _git_checkout: &Path,
         ) -> Result<std::sync::Arc<dyn ToolCommandExecutor>> {
             self.roots.lock().unwrap().push(local_root.to_path_buf());
             if self.refuse {
@@ -1598,6 +1884,380 @@ mod tests {
             assert_eq!(child_root, expected);
             let _ = isolated.finish().await;
         }
+    }
+
+    async fn prepare_for(repo: &Path, managed: &Path) -> IsolatedSubagentWorkspace {
+        let (executor, _) = recording_executor(false);
+        let workspace = ToolWorkspace::local(repo).unwrap();
+        IsolatedSubagentWorkspace::prepare(repo, &workspace, &executor, managed)
+            .await
+            .unwrap()
+    }
+
+    fn branch_of(isolated: &IsolatedSubagentWorkspace) -> String {
+        isolated.state.branch.clone()
+    }
+
+    fn managed_containers(managed: &Path) -> usize {
+        fs::read_dir(managed)
+            .unwrap()
+            .flat_map(|entry| fs::read_dir(entry.unwrap().path()).into_iter().flatten())
+            .count()
+    }
+
+    #[tokio::test]
+    async fn the_worktree_is_a_repository_of_its_own_with_the_branch_history() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        // Checkout settings of the parent repository reach the clone.
+        run_git(&repo, &["config", "core.autocrlf", "true"]);
+        fs::write(repo.join("top.txt"), "top dirty\n").unwrap();
+        let managed = scratch.0.join("managed");
+
+        let isolated = prepare_for(&repo, &managed).await;
+        let worktree = isolated.worktree_root().to_path_buf();
+        let branch = branch_of(&isolated);
+
+        // Git finds the repository inside the worktree, so a sandbox that
+        // shows only the worktree still has it.
+        assert!(worktree.join(".git").is_dir());
+        let git_dir =
+            PathBuf::from(run_git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim());
+        assert_eq!(canonical_path(&git_dir).unwrap(), worktree.join(".git"));
+        assert_eq!(run_git(&worktree, &["remote"]).trim(), "");
+        assert_eq!(
+            run_git(&worktree, &["config", "--local", "core.autocrlf"]).trim(),
+            "true"
+        );
+        // A clean checkout with the parent's history and dirty change.
+        assert_eq!(run_git(&worktree, &["status", "--porcelain"]), "");
+        assert_eq!(
+            run_git(&worktree, &["symbolic-ref", "--short", "HEAD"]).trim(),
+            branch
+        );
+        assert_eq!(
+            run_git(&worktree, &["log", "--format=%s"]),
+            "Vanora isolated subagent source snapshot\nbase\n"
+        );
+        assert_eq!(
+            run_git(&worktree, &["diff", "--name-only", "HEAD~1"]),
+            "top.txt\n"
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.join("top.txt")).unwrap(),
+            "top dirty\r\n",
+            "the parent's Git wrote the files"
+        );
+        // The parent repository has the branch but no linked worktree.
+        assert_eq!(
+            run_git(&repo, &["rev-parse", &branch]),
+            run_git(&worktree, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            run_git(&repo, &["worktree", "list", "--porcelain"])
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1
+        );
+
+        // Nothing changed: the clone, the branch and the container go.
+        let delivery = isolated.finish().await.unwrap();
+        assert!(delivery.contains("no file changes"), "{delivery}");
+        assert!(!worktree.exists());
+        assert_eq!(run_git(&repo, &["branch", "--list", &branch]), "");
+        assert_eq!(managed_containers(&managed), 0);
+    }
+
+    #[tokio::test]
+    async fn delivery_puts_the_subagent_commits_on_its_branch() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        let managed = scratch.0.join("managed");
+        let isolated = prepare_for(&repo, &managed).await;
+        let worktree = isolated.worktree_root().to_path_buf();
+        let branch = branch_of(&isolated);
+        let snapshot = isolated.state.snapshot_commit.clone();
+
+        // A subagent whose Git can write commits one change and leaves
+        // another, and a new file, uncommitted.
+        fs::write(worktree.join("top.txt"), "committed\n").unwrap();
+        run_git(
+            &worktree,
+            &["commit", "--quiet", "--all", "--message", "child commit"],
+        );
+        let child_head = run_git(&worktree, &["rev-parse", "HEAD"]);
+        fs::write(
+            worktree.join("sub").join("dir").join("inner.txt"),
+            "uncommitted\n",
+        )
+        .unwrap();
+        fs::write(worktree.join("untracked.txt"), "new\n").unwrap();
+
+        let delivery = isolated.finish().await.unwrap();
+
+        assert_eq!(run_git(&repo, &["rev-parse", &branch]), child_head);
+        assert!(delivery.contains("child commit"), "{delivery}");
+        let status = delivery
+            .split("status:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("diff summary:").next())
+            .unwrap();
+        assert!(status.contains("sub/dir/inner.txt"), "{delivery}");
+        assert!(status.contains("untracked.txt"), "{delivery}");
+        assert!(
+            !status.contains("top.txt"),
+            "committed work is not pending: {delivery}"
+        );
+        let changed = delivery
+            .split("changed paths:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("branch commits:").next())
+            .unwrap();
+        for path in ["top.txt", "sub/dir/inner.txt", "untracked.txt"] {
+            assert!(changed.contains(path), "{path}: {delivery}");
+        }
+        // The patch applies to the source snapshot.
+        let patch = isolated.state.container.join("delivery.patch");
+        let check = scratch.0.join("check");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &check.to_string_lossy(),
+                &snapshot,
+            ],
+        );
+        run_git(&check, &["apply", "--check", &patch.to_string_lossy()]);
+        // The parent's own checkout and FETCH_HEAD are untouched.
+        assert_eq!(run_git(&repo, &["status", "--porcelain"]), "");
+        assert!(!repo.join(".git").join("FETCH_HEAD").exists());
+    }
+
+    #[tokio::test]
+    async fn delivery_leaves_the_branch_when_the_subagent_rewrote_its_history() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        let managed = scratch.0.join("managed");
+        let isolated = prepare_for(&repo, &managed).await;
+        let worktree = isolated.worktree_root().to_path_buf();
+        let branch = branch_of(&isolated);
+        let snapshot = isolated.state.snapshot_commit.clone();
+
+        fs::write(worktree.join("top.txt"), "amended\n").unwrap();
+        run_git(
+            &worktree,
+            &[
+                "commit",
+                "--quiet",
+                "--all",
+                "--amend",
+                "--message",
+                "rewritten",
+            ],
+        );
+
+        let delivery = isolated.finish().await.unwrap();
+
+        assert_eq!(run_git(&repo, &["rev-parse", &branch]).trim(), snapshot);
+        assert!(
+            delivery.contains("commits in the worktree's own repository are not on the branch"),
+            "{delivery}"
+        );
+        assert!(
+            delivery.contains("top.txt"),
+            "the files are still delivered: {delivery}"
+        );
+    }
+
+    /// Runs `command` with `executor` in `cwd` and returns its exit code and
+    /// combined output.
+    #[cfg(target_os = "linux")]
+    async fn run_sandboxed(
+        executor: &dyn ToolCommandExecutor,
+        cwd: &Path,
+        command: &str,
+    ) -> (Option<i32>, String) {
+        let working_directory = executor.working_directory(cwd).await.unwrap();
+        let output = executor
+            .execute(crate::tool_command::ToolCommandRequest {
+                command: command.to_owned(),
+                working_directory,
+                timeout: Some(std::time::Duration::from_secs(60)),
+                sandbox_permissions: crate::tool_command::SandboxPermissions::UseDefault,
+            })
+            .await
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.exit_code, text)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
+    async fn a_sandboxed_subagent_uses_git_in_its_worktree_and_nothing_outside_it() {
+        if linux_agent_sandbox::namespaces_available().is_err() {
+            eprintln!("skipped: unprivileged user namespaces are unavailable");
+            return;
+        }
+        let Some(runner) = crate::sandbox::real_runner_path() else {
+            eprintln!("skipped: linux-sandbox-runner not found; set VANORA_SANDBOX_RUNNER");
+            return;
+        };
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        fs::write(repo.join("top.txt"), "parent dirty\n").unwrap();
+        let managed = scratch.0.join("managed");
+        let parent: std::sync::Arc<dyn ToolCommandExecutor> = std::sync::Arc::new(
+            crate::sandbox::SandboxCommandExecutor::with_config(
+                crate::sandbox::SandboxExecutorConfig {
+                    workspace_root: repo.clone(),
+                    settings: crate::sandbox::SandboxSettings::default(),
+                    runner: Some(runner),
+                    git_safe_directories: Vec::new(),
+                },
+            )
+            .unwrap(),
+        );
+        let workspace = ToolWorkspace::local(&repo).unwrap();
+        let isolated = IsolatedSubagentWorkspace::prepare(&repo, &workspace, &parent, &managed)
+            .await
+            .unwrap();
+        let worktree = isolated.worktree_root().to_path_buf();
+        let branch = branch_of(&isolated);
+        let snapshot = isolated.state.snapshot_commit.clone();
+        let (cwd, _) = isolated.task_workspace(None).await.unwrap();
+        let child = isolated.command_executor().as_ref();
+
+        // Read-only Git works, with the branch's history.
+        let (code, output) = run_sandboxed(
+            child,
+            &cwd,
+            "git status --short --branch && git log --format=%s && git diff --name-only HEAD~1 && git show --stat --format=%H HEAD",
+        )
+        .await;
+        assert_eq!(code, Some(0), "{output}");
+        assert!(output.contains(&format!("## {branch}")), "{output}");
+        assert!(
+            output.contains("Vanora isolated subagent source snapshot\nbase\n"),
+            "{output}"
+        );
+        assert!(output.contains("top.txt"), "{output}");
+        assert!(output.contains(&snapshot), "{output}");
+
+        // The worktree is writable; the parent checkout and the worktree's
+        // Git metadata are not.
+        let (code, output) = run_sandboxed(child, &cwd, "printf child > child.txt").await;
+        assert_eq!(code, Some(0), "{output}");
+        assert_eq!(
+            fs::read_to_string(worktree.join("child.txt")).unwrap(),
+            "child"
+        );
+        let escape = repo.join("escaped.txt");
+        let (_, output) = run_sandboxed(
+            child,
+            &cwd,
+            &format!("printf escaped > '{}'", escape.display()),
+        )
+        .await;
+        assert!(
+            !escape.exists(),
+            "the subagent wrote the parent checkout: {output}"
+        );
+        let config_before = fs::read(worktree.join(".git").join("config")).unwrap();
+        let (code, output) = run_sandboxed(
+            child,
+            &cwd,
+            "printf '[core]\\n\\tfsmonitor = true\\n' >> .git/config",
+        )
+        .await;
+        assert_ne!(code, Some(0), "{output}");
+        assert_eq!(
+            fs::read(worktree.join(".git").join("config")).unwrap(),
+            config_before
+        );
+        let (code, output) = run_sandboxed(child, &cwd, "git add child.txt").await;
+        assert_ne!(code, Some(0), "Git wrote the read-only index: {output}");
+
+        let delivery = isolated.finish().await.unwrap();
+        assert!(delivery.contains("child.txt"), "{delivery}");
+        // The sandbox's placeholders for protected paths are gone.
+        assert!(!delivery.contains(".env"), "{delivery}");
+        assert_eq!(run_git(&repo, &["rev-parse", &branch]).trim(), snapshot);
+        assert_eq!(
+            run_git(&repo, &["status", "--porcelain"]),
+            " M top.txt\n",
+            "the parent checkout keeps only its own change"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_runs_no_git_configuration_the_subagent_wrote() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        let managed = scratch.0.join("managed");
+        let (executor, _) = recording_executor(false);
+        let workspace = ToolWorkspace::local(&repo).unwrap();
+        let isolated = IsolatedSubagentWorkspace::prepare(&repo, &workspace, &executor, &managed)
+            .await
+            .unwrap();
+        let worktree = isolated.worktree_root().to_path_buf();
+        // The subagent nests a repository whose configuration runs a
+        // command whenever Git refreshes that repository's index.
+        let marker = scratch.0.join("hook-ran");
+        let hook = scratch.0.join("hook.sh");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\nexit 1\n",
+                marker.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let nested = worktree.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        run_git(&nested, &["init", "--quiet"]);
+        fs::write(nested.join("file.txt"), "nested\n").unwrap();
+        run_git(&nested, &["add", "--all"]);
+        run_git(&nested, &["commit", "--quiet", "--message", "nested"]);
+        let hook_command = hook.to_string_lossy().replace('\\', "/");
+        run_git(&nested, &["config", "core.fsmonitor", &hook_command]);
+        fs::write(worktree.join("top.txt"), "changed\n").unwrap();
+
+        let delivery = isolated.finish().await.unwrap();
+
+        assert!(
+            !marker.exists(),
+            "delivery ran Git configuration from the subagent's worktree:\n{delivery}"
+        );
+        assert!(delivery.contains("top.txt"), "{delivery}");
     }
 
     #[tokio::test]

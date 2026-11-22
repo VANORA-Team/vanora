@@ -121,9 +121,15 @@ pub struct ToolCommandSessionSnapshot {
 pub trait ToolCommandExecutor: Send + Sync {
     /// Construct an executor whose process sessions are isolated from the
     /// parent agent and whose commands use `local_root` as their working root.
-    /// Custom executors must opt in explicitly; otherwise subagent execution
-    /// fails closed.
-    fn isolated_for(&self, _local_root: &Path) -> Result<Arc<dyn ToolCommandExecutor>> {
+    /// `git_checkout` is the Git repository Vanora made for the subagent,
+    /// which contains `local_root`; an executor whose commands run as another
+    /// user may let Git trust it. Custom executors must opt in explicitly;
+    /// otherwise subagent execution fails closed.
+    fn isolated_for(
+        &self,
+        _local_root: &Path,
+        _git_checkout: &Path,
+    ) -> Result<Arc<dyn ToolCommandExecutor>> {
         bail!("command executor does not support isolated subagent workspaces")
     }
 
@@ -217,7 +223,11 @@ pub struct LocalToolCommandExecutor {
 }
 
 impl ToolCommandExecutor for LocalToolCommandExecutor {
-    fn isolated_for(&self, _local_root: &Path) -> Result<Arc<dyn ToolCommandExecutor>> {
+    fn isolated_for(
+        &self,
+        _local_root: &Path,
+        _git_checkout: &Path,
+    ) -> Result<Arc<dyn ToolCommandExecutor>> {
         Ok(Arc::new(Self::default()))
     }
 

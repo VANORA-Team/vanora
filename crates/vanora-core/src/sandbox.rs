@@ -136,6 +136,10 @@ pub struct SandboxExecutorConfig {
     pub workspace_root: PathBuf,
     pub settings: SandboxSettings,
     pub runner: Option<PathBuf>,
+    /// Repositories sandboxed Git may use although it does not run as their
+    /// owner (git's `safe.directory`), as the sandbox expects them: absolute,
+    /// with `/` separators.
+    pub git_safe_directories: Vec<String>,
 }
 
 impl SandboxExecutorConfig {
@@ -149,6 +153,7 @@ impl SandboxExecutorConfig {
             workspace_root: workspace_root.into(),
             settings,
             runner,
+            git_safe_directories: Vec::new(),
         })
     }
 
@@ -256,9 +261,19 @@ impl Drop for SandboxCommandExecutor {
 }
 
 impl ToolCommandExecutor for SandboxCommandExecutor {
-    fn isolated_for(&self, local_root: &Path) -> Result<Arc<dyn ToolCommandExecutor>> {
+    fn isolated_for(
+        &self,
+        local_root: &Path,
+        git_checkout: &Path,
+    ) -> Result<Arc<dyn ToolCommandExecutor>> {
         let mut config = (*self.config).clone();
         config.workspace_root = local_root.to_path_buf();
+        // Vanora cloned this repository for the subagent, and the sandbox
+        // keeps its Git directory read-only or out of view, so its
+        // configuration is Vanora's. On Windows sandboxed commands run as
+        // another account, and Git refuses a repository that account does
+        // not own unless it is a safe directory.
+        config.git_safe_directories = vec![git_safe_directory(git_checkout)];
         let child = Self::with_config(config)?;
         Ok(Arc::new(child))
     }
@@ -493,7 +508,8 @@ fn sandbox_command(
             NetworkMode::Unrestricted
         } else {
             NetworkMode::Offline
-        });
+        })
+        .git_safe_directories(config.git_safe_directories.iter().cloned());
     if tty {
         command = command.env("TERM", "xterm-256color");
     }
@@ -501,6 +517,17 @@ fn sandbox_command(
         command = command.timeout(timeout);
     }
     command
+}
+
+/// `path` as a `safe.directory` value. Git compares it with the
+/// repository's path as Git spells it, which on Windows uses `/`.
+fn git_safe_directory(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
 }
 
 fn host_error(context: &str, error: HostError) -> anyhow::Error {
@@ -1108,6 +1135,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             settings: SandboxSettings::default(),
             runner: Some(dir.path().join("missing-linux-sandbox-runner")),
+            git_safe_directories: Vec::new(),
         };
         let error = SandboxCommandExecutor::with_config(config)
             .expect_err("missing runner must fail")
@@ -1128,6 +1156,7 @@ mod tests {
                 ..SandboxSettings::default()
             },
             runner: Some(runner),
+            git_safe_directories: Vec::new(),
         };
         let error = SandboxCommandExecutor::with_config(config)
             .expect_err("disabled sandbox must fail")
@@ -1148,6 +1177,7 @@ mod tests {
                 ..SandboxSettings::default()
             },
             runner: Some(runner),
+            git_safe_directories: Vec::new(),
         };
         let error = SandboxCommandExecutor::with_config(config)
             .expect_err("danger-full-access must fail")
@@ -1176,6 +1206,7 @@ mod tests {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
             runner: Some(runner),
+            git_safe_directories: Vec::new(),
         })?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1234,6 +1265,7 @@ mod tests {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
             runner: Some(runner),
+            git_safe_directories: Vec::new(),
         })?;
         let output = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1271,6 +1303,7 @@ mod tests {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
             runner: Some(runner),
+            git_safe_directories: Vec::new(),
         })?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1334,23 +1367,25 @@ mod tests {
         assert!(text.contains("got:world"), "{text}");
         Ok(())
     }
+}
 
-    #[cfg(target_os = "linux")]
-    fn real_runner_path() -> Option<PathBuf> {
-        if let Some(path) = std::env::var_os("VANORA_SANDBOX_RUNNER") {
-            let path = PathBuf::from(path);
-            if path.is_file() {
-                return Some(path);
-            }
+/// A built `linux-sandbox-runner` for tests that need a real sandbox:
+/// `$VANORA_SANDBOX_RUNNER`, or one built in this workspace.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn real_runner_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("VANORA_SANDBOX_RUNNER") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
         }
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
-        [
-            workspace_root.join("vendor/vanora-sandbox/target/debug/linux-sandbox-runner"),
-            workspace_root.join("vendor/vanora-sandbox/target/release/linux-sandbox-runner"),
-            workspace_root.join("target/debug/linux-sandbox-runner"),
-            workspace_root.join("target/release/linux-sandbox-runner"),
-        ]
-        .into_iter()
-        .find(|path| path.is_file())
     }
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+    [
+        workspace_root.join("vendor/vanora-sandbox/target/debug/linux-sandbox-runner"),
+        workspace_root.join("vendor/vanora-sandbox/target/release/linux-sandbox-runner"),
+        workspace_root.join("target/debug/linux-sandbox-runner"),
+        workspace_root.join("target/release/linux-sandbox-runner"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
 }
