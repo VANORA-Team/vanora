@@ -13812,3 +13812,22 @@ fn session_query_regex_filters_names_and_ids_and_rejects_invalid_patterns() {
         "an invalid regular expression matches nothing"
     );
 }
+
+#[test]
+fn session_query_quotes_keep_a_phrase_together() {
+    let alpha = SessionId::new();
+    let beta = SessionId::new();
+    let items = vec![
+        session_item(alpha, "alpha beta notes", None),
+        session_item(beta, "beta alpha notes", None),
+    ];
+    let filtered = filtered_session_picker_indices(
+        &items,
+        "\"alpha beta\"",
+        SessionScope::All,
+        None,
+        SessionSort::Recent,
+        false,
+    );
+    assert_eq!(filtered, [0], "the quoted phrase keeps its word order");
+}

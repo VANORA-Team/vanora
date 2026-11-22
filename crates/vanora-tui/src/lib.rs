@@ -1566,7 +1566,12 @@ fn filtered_session_picker_indices(
     named_only: bool,
 ) -> Vec<usize> {
     // pi's `re:` prefix searches names and IDs as a regular expression; an invalid expression
-    // matches nothing rather than silently falling back to a substring.
+    // matches nothing rather than silently falling back to a substring. A quoted query keeps its
+    // words together as one phrase.
+    let phrase = query
+        .strip_prefix('"')
+        .and_then(|query| query.strip_suffix('"'))
+        .map(str::to_lowercase);
     let regex = query
         .strip_prefix("re:")
         .map(|pattern| regex::Regex::new(pattern).ok());
@@ -1588,7 +1593,8 @@ fn filtered_session_picker_indices(
                 Some(Some(regex)) => regex.is_match(&item.name) || regex.is_match(&id),
                 Some(None) => false,
                 None => {
-                    item.name.to_lowercase().contains(&query) || id.to_lowercase().contains(&query)
+                    let needle = phrase.as_deref().unwrap_or(&query);
+                    item.name.to_lowercase().contains(needle) || id.to_lowercase().contains(needle)
                 }
             }
         })
@@ -1612,8 +1618,8 @@ fn filtered_session_picker_indices(
                     autocomplete_fuzzy_score(&format!("{} {}", item.name, item.id), query)
                         .unwrap_or(usize::MIN)
                 };
-                score(&right.1)
-                    .cmp(&score(&left.1))
+                score(right.1)
+                    .cmp(&score(left.1))
                     .then_with(|| left.1.name.cmp(&right.1.name))
             });
             filtered
