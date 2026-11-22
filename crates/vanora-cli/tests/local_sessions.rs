@@ -155,12 +155,13 @@ async fn continue_resumes_the_most_recently_modified_session() {
 }
 
 #[tokio::test]
-async fn continue_creates_a_persisted_session_when_the_project_has_none() {
+async fn continue_starts_a_new_session_when_the_project_has_none() {
     let project = TestProject::new();
     let state = project
         .rpc_state(&["--continue", "--provider", PROVIDER, "--model", MODEL])
         .await;
 
+    assert_eq!(state["model"]["provider"], PROVIDER);
     let id = serde_json::from_value(state["sessionId"].clone()).expect("new persisted session ID");
     // The file is deferred until the first message, so the id is reported before it exists.
     let store = project.store();
@@ -169,6 +170,17 @@ async fn continue_creates_a_persisted_session_when_the_project_has_none() {
         "a session with no messages has no file yet"
     );
     assert_eq!(state["messageCount"], 0);
+    assert!(
+        state.get("sessionFile").is_none(),
+        "unsaved session must not claim a session file: {state}"
+    );
+    assert!(
+        project
+            .store()
+            .list_sessions()
+            .expect("list sessions after continue")
+            .is_empty()
+    );
 }
 
 #[test]
