@@ -5602,7 +5602,7 @@ fn settings_http_idle_timeout_row_matches_pi() {
         .iter()
         .position(|row| *row == SettingsRow::HttpIdleTimeout)
         .expect("the settings list offers the HTTP idle timeout");
-    assert_eq!(rows[index - 1], SettingsRow::FollowUpMode);
+    assert_eq!(rows[index - 1], SettingsRow::Transport);
     assert_eq!(SettingsRow::HttpIdleTimeout.label(), "HTTP idle timeout");
     assert_eq!(
         SettingsRow::HttpIdleTimeout.description(),
