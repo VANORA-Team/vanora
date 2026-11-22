@@ -225,6 +225,15 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         SessionSettingRequest::Workflows => {
                             let _ = event_tx.send((tab_id, UiEvent::WorkflowCells(Vec::new())));
                         }
+                        SessionSettingRequest::TeamMessage { .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::SubagentMessageResult(
+                                    "Connection was lost before the team message was sent."
+                                        .to_owned(),
+                                ),
+                            ));
+                        }
                         SessionSettingRequest::Team => {
                             let _ = event_tx.send((
                                 tab_id,
@@ -232,6 +241,22 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                     sessions: Vec::new(),
                                     tasks: Vec::new(),
                                 },
+                            ));
+                        }
+                        SessionSettingRequest::TeamMessage { .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::SubagentMessageResult(
+                                    "Team messaging is unavailable in remote sessions.".to_owned(),
+                                ),
+                            ));
+                        }
+                        SessionSettingRequest::TeamMessage { .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::SubagentMessageResult(
+                                    "Team messaging is unavailable in remote sessions.".to_owned(),
+                                ),
                             ));
                         }
                         SessionSettingRequest::SubagentMessage { .. } => {
@@ -827,6 +852,14 @@ pub(crate) async fn run_remote_session_connection(
                                     sessions: Vec::new(),
                                     tasks: Vec::new(),
                                 },
+                            ));
+                        }
+                        SessionSettingRequest::TeamMessage { .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::SubagentMessageResult(
+                                    "Team messaging is unavailable in remote sessions.".to_owned(),
+                                ),
                             ));
                         }
                         SessionSettingRequest::SubagentMessage { .. } => {
@@ -3138,6 +3171,15 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                         tasks: session.team_tasks(),
                                     },
                                 ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::TeamMessage { session: target, message } => {
+                            let result = session
+                                .send_team_message(&target, &message)
+                                .map(|()| format!("Queued a message for team session {target}."))
+                                .unwrap_or_else(|error| format!("Team message failed: {error:#}"));
+                            event_tx
+                                .send((tab_id, UiEvent::SubagentMessageResult(result)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::SubagentMessage { task_id, message } => {

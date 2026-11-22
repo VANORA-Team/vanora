@@ -326,7 +326,27 @@ pub(crate) fn handle_tui_team_command(
         return false;
     }
     let argument = argument.trim();
-    if argument.eq_ignore_ascii_case("close") {
+    if let Some(message) = argument.strip_prefix("message") {
+        let message = message.trim_start();
+        let Some((target, text)) = message.split_once(char::is_whitespace) else {
+            app.status = "Usage: /team message <session> <text>".to_owned();
+            clear_submitted_command(app, prompt);
+            return true;
+        };
+        let target = target.trim();
+        let text = text.trim();
+        if target.is_empty() || text.is_empty() {
+            app.status = "Usage: /team message <session> <text>".to_owned();
+        } else if let Some(tx) = setting_tx {
+            let _ = tx.send(SessionSettingRequest::TeamMessage {
+                session: target.to_owned(),
+                message: text.to_owned(),
+            });
+            app.status = format!("Queued a message for {target}.");
+        } else {
+            app.status = "Team messaging is unavailable in this view.".to_owned();
+        }
+    } else if argument.eq_ignore_ascii_case("close") {
         app.show_team = false;
         app.team_scroll_from_bottom = 0;
         app.status = "Closed team view".to_owned();
