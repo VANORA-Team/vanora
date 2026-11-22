@@ -886,12 +886,20 @@ impl ProviderClient {
         }
     }
 
+    /// Request options that carry a user preference instead of a per-API
+    /// capability. An adapter that cannot honor one keeps its default behavior;
+    /// rejecting the request would break every provider except the one that
+    /// implements the preference.
+    const PREFERENCE_REQUEST_OPTIONS: &'static [&'static str] = &["transport"];
+
     fn ensure_supported_request_options(&self, options: &ProviderRequestOptions) -> Result<()> {
         let supported = self.supported_request_option_names();
         let unsupported = options
             .non_default_option_names()
             .into_iter()
-            .filter(|name| !supported.contains(name))
+            .filter(|name| {
+                !supported.contains(name) && !Self::PREFERENCE_REQUEST_OPTIONS.contains(name)
+            })
             .collect::<Vec<_>>();
         if !unsupported.is_empty() {
             bail!(
@@ -1862,6 +1870,35 @@ mod tests {
                 .ensure_supported_request_options(&options)
                 .unwrap_or_else(|error| panic!("{api:?} rejected shared options: {error:#}"));
         }
+    }
+
+    #[test]
+    fn transport_preference_is_accepted_by_every_api() {
+        let options = ProviderRequestOptions {
+            transport: Some(PreferredTransport::WebsocketCached),
+            ..Default::default()
+        };
+        for api in all_chat_apis() {
+            let (client, _) = configured_client(api);
+            client
+                .ensure_supported_request_options(&options)
+                .unwrap_or_else(|error| {
+                    panic!("{api:?} rejected the transport preference: {error:#}")
+                });
+        }
+    }
+
+    #[test]
+    fn unsupported_capability_options_still_fail() {
+        let (client, _) = configured_client(ChatApi::MistralConversations);
+        let options = ProviderRequestOptions {
+            service_tier: Some("priority".to_owned()),
+            ..Default::default()
+        };
+        let error = client
+            .ensure_supported_request_options(&options)
+            .expect_err("Mistral cannot use service tiers");
+        assert!(error.to_string().contains("service_tier"), "{error:#}");
     }
 
     #[tokio::test]
