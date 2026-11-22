@@ -417,9 +417,10 @@ impl SessionReadHandle {
     pub fn session_file(&self) -> Option<PathBuf> {
         match &self.source {
             SessionReadSource::Persistent { store, id } => {
-                let sessions_dir = store
-                    .sessions_dir()
-                    .canonicalize()
+                // `dunce` keeps Windows paths in their usual `C:\` form
+                // rather than the `\\?\C:\` form `fs::canonicalize` returns,
+                // so clients can compare and display the path as given.
+                let sessions_dir = dunce::canonicalize(store.sessions_dir())
                     .unwrap_or_else(|_| store.sessions_dir().to_path_buf());
                 Some(sessions_dir.join(format!("{id}.jsonl")))
             }

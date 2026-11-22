@@ -4426,6 +4426,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "base64 0.22.1",
+ "dunce",
  "futures-util",
  "globset",
  "google-cloud-auth",
