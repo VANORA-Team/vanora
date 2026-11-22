@@ -562,6 +562,30 @@ pub async fn run() -> Result<()> {
     let mut deferred_events = VecDeque::new();
     let mut deferred_terminal_events = VecDeque::new();
     let mut pending_input = VecDeque::from(terminal_colors::take_pending_input());
+    // One thread owns the terminal, so the loop never polls it: crossterm's reader blocks there and
+    // hands every event to the loop through a channel, like codex's TuiEventStream.
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel::<Event>();
+    let (terminal_wake_tx, mut terminal_wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let terminal_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_stop = std::sync::Arc::clone(&terminal_stop);
+    let _terminal_reader = std::thread::spawn(move || loop {
+        if reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        match event::poll(Duration::from_millis(50)) {
+            Ok(true) => match event::read() {
+                Ok(event) => {
+                    if terminal_tx.send(event).is_err() {
+                        break;
+                    }
+                    let _ = terminal_wake_tx.send(());
+                }
+                Err(_) => break,
+            },
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    });
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("create terminal")?;
     // Regular mode renders each frame into an offscreen buffer so the same
@@ -597,6 +621,8 @@ pub async fn run() -> Result<()> {
     let mut image_painter = ImagePainter::new(image_protocol);
     // Input polling and the spinner share the old 50 ms ticker cadence.
     const TICK: Duration = Duration::from_millis(50);
+    /// How long an idle loop sleeps when nothing is animating; terminal input wakes it sooner.
+    const IDLE_WAIT: Duration = Duration::from_secs(1);
     let mut last_animation = Instant::now();
     // The loop paints dozens of frames per second, so the terminal size is read once and kept
     // current from the resize events instead of asking the terminal on every iteration.
@@ -759,7 +785,11 @@ pub async fn run() -> Result<()> {
         }
 
         for terminal_event in
-            drain_terminal_events(&mut deferred_terminal_events, &mut pending_input)?
+            drain_terminal_events(
+                &mut deferred_terminal_events,
+                &mut pending_input,
+                &terminal_rx,
+            )?
         {
             // Every terminal event repaints the frame, except a left drag that repeats the cell
             // or the scrollbar row the pointer already covers: that paints the frame that is
@@ -2699,10 +2729,18 @@ pub async fn run() -> Result<()> {
                 }
             }
         }
+        // Terminal input wakes the loop through its own channel, so an idle loop sleeps until the
+        // next thing that changes the screen: a frame deadline, a spinner tick, or an input event.
         let wake_at = if dirty {
             clock.deadline(Instant::now())
-        } else {
+        } else if widgets::tab_strip::frame_is_animated(
+            &tabs,
+            active_tab,
+            usize::from(width.max(1)),
+        ) {
             Instant::now() + TICK
+        } else {
+            Instant::now() + IDLE_WAIT
         };
 
         tokio::select! {
@@ -2719,6 +2757,7 @@ pub async fn run() -> Result<()> {
                     dirty = true;
                 }
             }
+            Some(()) = terminal_wake_rx.recv() => {}
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
                     if let UiEvent::TabResumed { result } = event {

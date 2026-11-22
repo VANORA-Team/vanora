@@ -2166,7 +2166,10 @@ struct Transcript {
     detail_revisions: BTreeMap<u64, u64>,
     /// Monotonic counter for text mutations so an unchanged transcript reuses the render cache.
     text_revision: u64,
-    cache: RefCell<Option<RenderCache>>,
+    /// The laid-out transcript: blocks, their wrapped rows and the per-block line starts.
+    layout: RefCell<Option<TranscriptLayout>>,
+    /// Set whenever an input the layout was built from changes, so the next frame lays it out again.
+    layout_dirty: std::cell::Cell<bool>,
 }
 
 impl Default for Transcript {
@@ -2183,7 +2186,8 @@ impl Default for Transcript {
             tool_order: Vec::new(),
             detail_revisions: BTreeMap::new(),
             text_revision: 0,
-            cache: RefCell::new(None),
+            layout: RefCell::new(None),
+            layout_dirty: std::cell::Cell::new(true),
         }
     }
 }
@@ -2658,7 +2662,7 @@ impl Transcript {
         };
         let key = RenderKey::new(&request);
         self.refresh_render_cache(&key);
-        let cache = self.cache.borrow();
+        let cache = self.layout.borrow();
         let cache = cache.as_ref().expect("render cache was refreshed");
         let mut line = 0usize;
         let mut rendered = String::with_capacity(self.text.len());
@@ -2688,7 +2692,7 @@ impl Transcript {
     ) -> R {
         let key = RenderKey::new(request);
         self.refresh_render_cache(&key);
-        let cache = self.cache.borrow();
+        let cache = self.layout.borrow();
         let cache = cache.as_ref().expect("render cache was refreshed");
         f(&RenderedTranscript {
             blocks: &cache.blocks,
@@ -2701,12 +2705,22 @@ impl Transcript {
         })
     }
 
-    fn refresh_render_cache(&self, key: &RenderKey) {
-        let mut slot = self.cache.borrow_mut();
-        let rebuild = match slot.as_ref() {
+    /// Marks the layout stale when the settings it was built from change, so laying out never has to
+    /// compare them again.
+    fn set_render_key(&self, key: &RenderKey) {
+        let stale = match self.layout.borrow().as_ref() {
             None => true,
-            Some(cache) => cache.key != *key || self.text.len() < cache.consumed,
+            Some(cache) => cache.key != *key,
         };
+        if stale {
+            self.layout_dirty.set(true);
+        }
+    }
+
+    fn refresh_render_cache(&self, key: &RenderKey) {
+        self.set_render_key(key);
+        let mut slot = self.layout.borrow_mut();
+        let rebuild = slot.is_none() || self.layout_dirty.replace(false);
         if rebuild {
             *slot = Some(self.build_render_cache(key));
             return;
@@ -2745,7 +2759,7 @@ impl Transcript {
         }
     }
 
-    fn build_render_cache(&self, key: &RenderKey) -> RenderCache {
+    fn build_render_cache(&self, key: &RenderKey) -> TranscriptLayout {
         let mut state = TranscriptParseState::default();
         let blocks = self.parse_transcript_blocks(
             &self.text,
@@ -2757,7 +2771,7 @@ impl Transcript {
             // segment it re-parses.
             false,
         );
-        let mut cache = RenderCache {
+        let mut cache = TranscriptLayout {
             key: key.clone(),
             revision: 0,
             consumed: self.text.len(),
@@ -2784,7 +2798,7 @@ impl Transcript {
 
     /// Re-parses the open tail block (and anything appended after it), returning the index of the
     /// first block it rebuilt.
-    fn refresh_render_cache_tail(&self, cache: &mut RenderCache, key: &RenderKey) -> usize {
+    fn refresh_render_cache_tail(&self, cache: &mut TranscriptLayout, key: &RenderKey) -> usize {
         let consumed = cache.consumed;
         cache.blocks.retain(|block| block.text_start < consumed);
         let mut first_rebuilt = cache.blocks.len();
@@ -2829,7 +2843,7 @@ impl Transcript {
     /// of the first block it rebuilt.
     fn refresh_render_cache_tool_details(
         &self,
-        cache: &mut RenderCache,
+        cache: &mut TranscriptLayout,
         key: &RenderKey,
     ) -> Option<usize> {
         let mut first_rebuilt = None;
@@ -2956,7 +2970,7 @@ impl Transcript {
 
     /// Drops every cache of rendered rows, so the next frame reads the transcript again.
     fn drop_render_cache(&mut self) {
-        self.cache.borrow_mut().take();
+        self.layout.borrow_mut().take();
     }
 
     /// Replace the conversation, keeping the transcript rendering settings.
@@ -3332,7 +3346,7 @@ struct TranscriptParseState {
     in_user_message_band: bool,
 }
 
-struct RenderCache {
+struct TranscriptLayout {
     key: RenderKey,
     /// Blocks covering `0..consumed`, plus the open tail block that starts at `consumed`.
     blocks: Vec<CachedBlock>,
@@ -3360,7 +3374,7 @@ struct RenderCache {
     focused_line: Option<usize>,
 }
 
-impl RenderCache {
+impl TranscriptLayout {
     /// Points the re-parse of the open tail at the last block.
     fn adopt_tail_state(&mut self) {
         match self.blocks.last() {
@@ -10006,6 +10020,7 @@ impl TerminationSignal {
 fn drain_terminal_events(
     deferred: &mut VecDeque<Event>,
     pending_input: &mut VecDeque<u8>,
+    terminal_rx: &std::sync::mpsc::Receiver<Event>,
 ) -> Result<Vec<Event>> {
     // The bytes the startup palette query cached are the oldest input, then the events a handler
     // put back, then whatever the terminal delivered.
@@ -10015,20 +10030,18 @@ fn drain_terminal_events(
     if let Some(event) = deferred.pop_front() {
         return Ok(vec![event]);
     }
-    if !event::poll(Duration::ZERO).context("poll terminal input")? {
+    let Ok(event) = terminal_rx.try_recv() else {
         return Ok(Vec::new());
-    }
-    let event = event::read().context("read terminal input")?;
+    };
     // A pointer that reports every cell would otherwise queue one frame per sample: a drag would
     // trail the pointer and keep moving after the button is released. The handlers place the
     // pointer by position, so only the newest sample is worth painting.
     if is_pointer_motion(&event) {
         let mut latest = event;
         for _ in 0..MAX_COALESCED_MOTION {
-            if !event::poll(Duration::ZERO).context("poll terminal input")? {
+            let Ok(pending) = terminal_rx.try_recv() else {
                 break;
-            }
-            let pending = event::read().context("read terminal input")?;
+            };
             match coalesce_pointer_motion(pending) {
                 Ok(newest) => latest = newest,
                 Err(queued_event) => {
