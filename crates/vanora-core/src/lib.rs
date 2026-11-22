@@ -189,9 +189,10 @@ pub use subagent_request::{
 };
 pub use subagent_runtime::{
     BackgroundSubagentKind, BackgroundSubagentMessageOutcome, BackgroundSubagentSnapshot,
-    BackgroundSubagentStatus, MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS,
-    MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_TASKS, SubagentExecutionResult, SubagentStepSnapshot,
-    SubagentStepStatus, execute_subagent_invocation,
+    BackgroundSubagentStatus,
+    MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS, MAX_PARALLEL_SUBAGENTS,
+    MAX_SUBAGENT_TASKS, SubagentExecutionResult, SubagentStepSnapshot, SubagentStepStatus,
+    execute_subagent_invocation,
 };
 pub use team::{TeamSession, TeamTask};
 pub use subagents::{
