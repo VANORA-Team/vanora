@@ -12,6 +12,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, PoisonError,
@@ -82,12 +83,23 @@ struct SandboxPaths {
 
 impl SandboxPaths {
     fn from_environment() -> Result<Self> {
-        let home = std::env::var_os("HOME")
+        Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    /// Locates the settings files from the environment variables `var`
+    /// returns. The home folder is `HOME`, or `USERPROFILE` when `HOME` is
+    /// unset, as for Vanora's other user files: Windows shells other than Git
+    /// Bash do not set `HOME`.
+    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        let home = var("HOME")
+            .or_else(|| var("USERPROFILE"))
             .map(PathBuf::from)
             .filter(|home| home.is_absolute())
-            .context("HOME must be an absolute path to locate Vanora sandbox settings")?;
+            .context(
+                "HOME or USERPROFILE must be an absolute path to locate Vanora sandbox settings",
+            )?;
         let vanora_dir = home.join(".vanora");
-        let agent_dir = std::env::var_os("VANORA_AGENT_DIR")
+        let agent_dir = var("VANORA_AGENT_DIR")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| vanora_dir.join("agent"));
@@ -486,7 +498,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
 }
 
 fn build_sandbox(config: &SandboxExecutorConfig) -> Result<Sandbox> {
-    let mut sandbox = SandboxConfig::new(&config.workspace_root)
+    let mut sandbox = SandboxConfig::new(sandbox_path(&config.workspace_root))
         .read_only(config.settings.mode == SandboxMode::ReadOnly);
     if let Some(runner) = &config.runner {
         sandbox = sandbox.runner(runner);
@@ -502,7 +514,7 @@ fn sandbox_command(
     timeout: Option<Duration>,
 ) -> Command {
     let mut command = Command::shell(command)
-        .cwd(PathBuf::from(working_directory.as_str()))
+        .cwd(sandbox_path(Path::new(working_directory.as_str())))
         .tty(tty)
         .network(if config.settings.network_access {
             NetworkMode::Unrestricted
@@ -519,9 +531,23 @@ fn sandbox_command(
     command
 }
 
+/// `path` as the sandbox accepts it.
+///
+/// On Windows, `canonicalize` spells paths in the verbatim form
+/// `\\?\C:\repo`, and the session's tool directory is canonicalized. The
+/// Windows sandbox refuses verbatim paths as device paths, so opening the
+/// workspace or running a command in it would fail and Vanora would fall back
+/// to running commands unsandboxed. The prefix of a drive-letter path is
+/// dropped whenever the plain form names the same file; other paths, such as
+/// network shares (`\\?\UNC\...`), and every path elsewhere are unchanged.
+fn sandbox_path(path: &Path) -> PathBuf {
+    dunce::simplified(path).to_path_buf()
+}
+
 /// `path` as a `safe.directory` value. Git compares it with the
 /// repository's path as Git spells it, which on Windows uses `/`.
 fn git_safe_directory(path: &Path) -> String {
+    let path = sandbox_path(path);
     let path = path.to_string_lossy();
     if cfg!(windows) {
         path.replace('\\', "/")
@@ -1126,6 +1152,80 @@ mod tests {
             .expect_err("malformed settings are rejected")
             .to_string();
         assert!(error.contains("invalid sandbox settings"), "{error}");
+    }
+
+    fn vars<'a>(set: &'a [(&'a str, &'a Path)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            set.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_os_str().to_owned())
+        }
+    }
+
+    #[test]
+    fn settings_are_found_under_user_profile_when_home_is_unset() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let paths = SandboxPaths::from_vars(vars(&[("USERPROFILE", profile.path())]))?;
+        let vanora_dir = profile.path().join(".vanora");
+        assert_eq!(paths.config_file, vanora_dir.join(SETTINGS_FILE_NAME));
+        assert_eq!(
+            paths.legacy_config_file,
+            vanora_dir.join("agent").join(SETTINGS_FILE_NAME)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_prefer_home_over_user_profile() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let profile = tempfile::tempdir()?;
+        let paths = SandboxPaths::from_vars(vars(&[
+            ("HOME", home.path()),
+            ("USERPROFILE", profile.path()),
+        ]))?;
+        assert_eq!(
+            paths.config_file,
+            home.path().join(".vanora").join(SETTINGS_FILE_NAME)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_need_a_home_folder() {
+        let error = SandboxPaths::from_vars(vars(&[]))
+            .expect_err("no home folder is an error")
+            .to_string();
+        assert!(error.contains("USERPROFILE"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sandbox_paths_drop_the_windows_verbatim_prefix() -> Result<()> {
+        assert_eq!(
+            sandbox_path(Path::new(r"\\?\C:\Repo\src")),
+            Path::new(r"C:\Repo\src")
+        );
+        assert_eq!(git_safe_directory(Path::new(r"\\?\C:\Repo")), "C:/Repo");
+
+        // The session's tool directory is canonicalized, which is where the
+        // verbatim form comes from.
+        let dir = tempfile::tempdir()?;
+        let canonical = dir.path().canonicalize()?;
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "{canonical:?}"
+        );
+        let plain = sandbox_path(&canonical);
+        assert!(!plain.to_string_lossy().starts_with(r"\\"), "{plain:?}");
+        assert!(plain.is_absolute());
+        assert_eq!(plain.canonicalize()?, canonical);
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_paths_leave_plain_paths_unchanged() {
+        let path = std::env::temp_dir().join("vanora-sandbox-plain");
+        assert_eq!(sandbox_path(&path), path);
     }
 
     #[test]
