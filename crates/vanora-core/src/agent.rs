@@ -294,7 +294,7 @@ where
     })
 }
 
-fn is_permanent_provider_limit_error(error_text: &str) -> bool {
+pub(crate) fn is_permanent_provider_limit_error(error_text: &str) -> bool {
     // Mirrors pi-ai's NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN: subscription,
     // quota, and billing limits reset over hours, so retrying them is pointless.
     static PATTERN: OnceLock<Regex> = OnceLock::new();
@@ -1461,6 +1461,9 @@ where
         sink(AgentEvent::MessageEnd {
             message: assistant_event_value.clone(),
         })?;
+        if let Some(usage) = usage.as_ref() {
+            goal.record_usage(usage.total_tokens, 0);
+        }
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
             let context_overflow = stop_reason.as_deref() == Some("error")
                 && !cancellation.is_cancelled()
@@ -1732,6 +1735,7 @@ where
                     }
                 }
             }
+            enforce_goal_budget(goal, messages, persist, persist_goal)?;
             if let Some(pending) = pending_switch
                 && pending.has_pending()
                 && queued_for_turn.is_empty()
@@ -2142,6 +2146,8 @@ where
                 tool_result_values.push(value);
             }
         }
+
+        enforce_goal_budget(goal, messages, persist, persist_goal)?;
 
         if cancellation.is_cancelled() {
             finish_cancelled_after_tool_turn(
@@ -2630,6 +2636,11 @@ fn emit_message_start_end<F>(message: &Message, sink: &mut F) -> Result<()>
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
+    // Runtime instructions such as a goal continuation are model context, not
+    // conversation. Pi keeps them out of the transcript event stream.
+    if matches!(message, Message::Developer { .. }) {
+        return Ok(());
+    }
     emit_message_start_end_value(message.pi_event_value(unix_timestamp_ms())?, sink)
 }
 
@@ -3031,6 +3042,32 @@ fn append_message(
     persist(&message)?;
     messages.push(message);
     Ok(())
+}
+
+/// Stop goal work once it has spent its token budget and tell the model to wrap
+/// up. The wrap-up is a developer message appended after the turn's tool
+/// results, so the next request stays a valid tool-call exchange.
+fn enforce_goal_budget(
+    goal: &mut GoalState,
+    messages: &mut Vec<Message>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+) -> Result<()> {
+    if !goal.budget_exhausted() || !goal.limit_for_budget() {
+        return Ok(());
+    }
+    persist_goal(goal)?;
+    let Some(current) = goal.current() else {
+        return Ok(());
+    };
+    append_message(
+        messages,
+        Message::Developer {
+            text: crate::goal::budget_wrap_up_prompt(current),
+            timestamp: unix_timestamp_ms(),
+        },
+        persist,
+    )
 }
 
 #[cfg(test)]

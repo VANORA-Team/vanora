@@ -53,7 +53,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{fmt, str::FromStr};
 use tokio::sync::watch;
 
@@ -4664,6 +4664,7 @@ impl AgentSession {
         let compaction_settings = self.compaction_settings;
         let auto_resize_images = Arc::clone(&self.auto_resize_images);
         let sink_failed = AtomicBool::new(false);
+        let pass_tool_calls = AtomicUsize::new(0);
         let pass_open = AtomicBool::new(false);
         let turn_finished = AtomicBool::new(false);
         let assistant_message_open = AtomicBool::new(false);
@@ -4699,9 +4700,12 @@ impl AgentSession {
                     current_turn.store(*turn, Ordering::Relaxed);
                     turn_finished.store(false, Ordering::Relaxed);
                 }
-                AgentEvent::TurnEnd { turn, .. } => {
+                AgentEvent::TurnEnd {
+                    turn, tool_calls, ..
+                } => {
                     current_turn.store((*turn).saturating_add(1), Ordering::Relaxed);
                     turn_finished.store(true, Ordering::Relaxed);
+                    pass_tool_calls.fetch_add(*tool_calls, Ordering::Relaxed);
                 }
                 AgentEvent::MessageStart { message }
                     if message.get("role").and_then(Value::as_str) == Some("assistant") =>
@@ -4865,10 +4869,15 @@ impl AgentSession {
             let mut next_prompt = Some(model::UserInput {
                 text: prompt,
                 images,
+                kind: model::UserInputKind::User,
             });
             let mut start_turn = 1;
             let mut start_with_follow_up = false;
+            // The empty-turn guard counts only runtime-started turns.
+            let mut automatic_pass = false;
             loop {
+                let pass_started = Instant::now();
+                pass_tool_calls.store(0, Ordering::Relaxed);
                 if pending_switch.has_pending() {
                     apply_pending_switches(
                         provider,
@@ -4888,7 +4897,11 @@ impl AgentSession {
                     )
                     .await?;
                 }
-                let active_system_prompt = active_system_prompt(&system_prompt, permission);
+                let mut active_system_prompt = active_system_prompt(&system_prompt, permission);
+                if let Some(current) = goal.active() {
+                    active_system_prompt.push_str("\n\n");
+                    active_system_prompt.push_str(&crate::goal::goal_context(current));
+                }
                 // Borrow the provider only for this foreground turn. A model or
                 // thinking switch can replace `provider` and `request_options`
                 // before the next turn, so the reviewer is rebuilt each pass.
@@ -4994,6 +5007,28 @@ impl AgentSession {
                     read_snapshot,
                     &mut tracked_sink,
                 )?;
+                if goal.active().is_some() && !sink_failed.load(Ordering::Relaxed) {
+                    let elapsed = pass_started.elapsed().as_secs();
+                    let had_tool_calls = pass_tool_calls.swap(0, Ordering::Relaxed) > 0;
+                    goal.record_usage(0, elapsed);
+                    let blocked = automatic_pass && goal.note_automatic_turn(had_tool_calls);
+                    persist_goal(goal)?;
+                    tracked_sink(AgentEvent::GoalTodoStateChanged {
+                        goal: goal.clone(),
+                        todos: todos.clone(),
+                    })?;
+                    // A queued user prompt always wins over automatic work.
+                    if !blocked
+                        && !queue.has_pending()
+                        && let Some(current) = goal.active()
+                    {
+                        let text = crate::goal::continuation_prompt(current);
+                        next_prompt = Some(model::UserInput::developer(text));
+                        automatic_pass = true;
+                        tracked_sink(AgentEvent::AgentStart)?;
+                        continue;
+                    }
+                }
                 if queue.settle_if_empty() {
                     return Ok(false);
                 }
@@ -5004,6 +5039,7 @@ impl AgentSession {
 
                 // Input queued by an `agent_end` observer starts one more pass
                 // against the same transcript before the session settles.
+                automatic_pass = false;
                 tracked_sink(AgentEvent::AgentStart)?;
             }
         }
@@ -5020,6 +5056,28 @@ impl AgentSession {
 
             Err(error) => {
                 let message = format!("{error:#}");
+                if self.goal.active().is_some()
+                    && crate::agent::is_permanent_provider_limit_error(&message)
+                    && self
+                        .goal
+                        .limit_for_usage(Some("provider usage limit reached".to_owned()))
+                {
+                    let persisted = serde_json::to_value(&self.goal).is_ok_and(|data| {
+                        append_session_entry(
+                            self.persistence.as_ref(),
+                            &self.read_snapshot,
+                            "goal_state",
+                            data,
+                        )
+                        .is_ok()
+                    });
+                    if persisted && !sink_failed.load(Ordering::Relaxed) {
+                        let _ = tracked_sink(AgentEvent::GoalTodoStateChanged {
+                            goal: self.goal.clone(),
+                            todos: self.todos.clone(),
+                        });
+                    }
+                }
                 let partial_text = if assistant_message_open.load(Ordering::Relaxed) {
                     assistant_text
                         .lock()
@@ -8130,5 +8188,169 @@ mod branch_navigation_tests {
         };
         assert!(summary.contains("Legacy checkpoint summary"));
         assert_eq!(text, "earlier answer");
+    }
+
+    fn goal_session(directory: &Path, transport: &Arc<SummaryTransport>) -> AgentSession {
+        let store = SessionStore::from_data_dir(directory.join("data"));
+        let mut config = run_config(directory);
+        config.request_options.http_transport = Some(transport.clone());
+        AgentSession::create(config, store).unwrap()
+    }
+
+    async fn prompt_session(session: &mut AgentSession) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        session
+            .prompt("start".to_owned(), &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .expect("prompt");
+        events
+    }
+
+    fn request_bodies(transport: &SummaryTransport) -> Vec<String> {
+        transport
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|request| request.body.clone())
+            .map(|body| String::from_utf8(body).expect("utf-8 request body"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn goal_continuation_uses_developer_turns_and_blocks_after_three_empty_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Finish the migration"}))
+            .unwrap();
+
+        let events = prompt_session(&mut session).await;
+
+        let goal = session.goal_state().current().expect("goal").clone();
+        assert_eq!(goal.status, GoalStatus::Blocked);
+        assert_eq!(goal.tokens_used, 480);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::GoalTodoStateChanged { .. }))
+        );
+
+        // The user turn plus three automatic continuation turns.
+        let bodies = request_bodies(&transport);
+        assert_eq!(bodies.len(), 4, "{bodies:?}");
+        for body in bodies.iter().skip(1) {
+            let request: Value = serde_json::from_str(body).expect("request json");
+            let input = request["input"].as_array().expect("input items");
+            // The continuation carries instruction authority: developer when the
+            // model supports that role, system otherwise. Never a user turn.
+            let continuation = input
+                .iter()
+                .rev()
+                .find(|item| {
+                    matches!(item["role"].as_str(), Some("developer" | "system"))
+                        && item
+                            .to_string()
+                            .contains("Continue working toward the active goal")
+                })
+                .unwrap_or_else(|| panic!("no continuation instruction in {body}"));
+            assert!(continuation.is_object());
+            assert_eq!(
+                input.iter().filter(|item| item["role"] == "user").count(),
+                1,
+                "{body}"
+            );
+        }
+
+        // Continuations stay out of the transcript: one user turn, three
+        // developer turns.
+        let user_turns = session
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    model::Message::UserAt { .. } | model::Message::UserWithImages { .. }
+                )
+            })
+            .count();
+        let developer_turns = session
+            .messages
+            .iter()
+            .filter(|message| matches!(message, model::Message::Developer { .. }))
+            .count();
+        assert_eq!(user_turns, 1);
+        assert_eq!(developer_turns, 3);
+    }
+
+    #[tokio::test]
+    async fn goal_budget_stops_continuation_and_tells_the_model_to_wrap_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(
+                &json!({"action": "set", "objective": "Bounded work", "token_budget": 100}),
+            )
+            .unwrap();
+
+        prompt_session(&mut session).await;
+
+        let goal = session.goal_state().current().expect("goal").clone();
+        assert_eq!(goal.status, GoalStatus::BudgetLimited);
+        assert_eq!(goal.tokens_used, 120);
+        assert_eq!(request_bodies(&transport).len(), 1);
+        assert!(matches!(
+            session.messages.last(),
+            Some(model::Message::Developer { text, .. })
+                if text.contains("reached its token budget")
+        ));
+    }
+
+    #[tokio::test]
+    async fn paused_goal_does_not_continue() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Paused work"}))
+            .unwrap();
+        session
+            .apply_goal_action(&json!({"action": "pause"}))
+            .unwrap();
+
+        prompt_session(&mut session).await;
+
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
+        assert_eq!(request_bodies(&transport).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn goal_context_reaches_the_system_prompt_while_active() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({
+                "action": "set",
+                "objective": "Ship the retry policy",
+                "success_criteria": "adapter tests pass",
+                "token_budget": 100
+            }))
+            .unwrap();
+
+        prompt_session(&mut session).await;
+
+        let bodies = request_bodies(&transport);
+        let body = &bodies[0];
+        assert!(body.contains("Ship the retry policy"), "{body}");
+        assert!(body.contains("adapter tests pass"), "{body}");
     }
 }

@@ -1797,6 +1797,20 @@ fn anthropic_messages(
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
+            Message::Developer { text, .. } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                    &mut last_wire_message_is_tool_result,
+                );
+                last_wire_message_is_tool_result = false;
+                result.push(json!({
+                    "role": "user",
+                    "content": crate::model::developer_turn_text(text)
+                }));
+                index += 1;
+            }
             Message::User(content) | Message::UserAt { text: content, .. } => {
                 close_pending_tool_calls(
                     &mut result,

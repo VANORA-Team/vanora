@@ -299,7 +299,11 @@ impl AgentQueueHandle {
         } else {
             text
         };
-        Ok(QueuedInput::Prepared(model::UserInput { text, images }))
+        Ok(QueuedInput::Prepared(model::UserInput {
+            text,
+            images,
+            kind: model::UserInputKind::User,
+        }))
     }
 
     fn queued_raw(&self, text: String, images: Vec<RawImageContent>) -> Result<QueuedInput> {

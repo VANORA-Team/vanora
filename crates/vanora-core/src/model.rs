@@ -150,6 +150,7 @@ pub(crate) fn prepare_queued_input(
     UserInput {
         text,
         images: normalized,
+        kind: UserInputKind::User,
     }
 }
 
@@ -176,10 +177,23 @@ fn normalized_base64_group_limit(images: &[RawImageContent]) -> Option<usize> {
         .min()
 }
 
+/// Who supplied a turn's input.
+///
+/// Runtime-generated instructions such as a goal continuation are internal
+/// context: providers receive them with instruction authority, and the
+/// transcript does not render them as user turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UserInputKind {
+    #[default]
+    User,
+    Developer,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct UserInput {
     pub text: String,
     pub images: Vec<ImageContent>,
+    pub kind: UserInputKind,
 }
 
 /// Milliseconds since the Unix epoch, matching Pi's message timestamps.
@@ -195,10 +209,25 @@ impl UserInput {
         Self {
             text,
             images: Vec::new(),
+            kind: UserInputKind::User,
+        }
+    }
+
+    pub(crate) fn developer(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+            kind: UserInputKind::Developer,
         }
     }
 
     pub(crate) fn into_message(self) -> Message {
+        if self.kind == UserInputKind::Developer {
+            return Message::Developer {
+                text: self.text,
+                timestamp: unix_timestamp_ms(),
+            };
+        }
         if self.images.is_empty() {
             Message::UserAt {
                 text: self.text,
@@ -232,6 +261,12 @@ pub(crate) enum Message {
         images: Vec<ImageContent>,
         /// Creation time, matching the timestamp Pi records on every message.
         /// Defaults to zero for transcripts written before it existed.
+        #[serde(default)]
+        timestamp: u64,
+    },
+    /// Runtime-generated instruction for the model, never shown as a user turn.
+    Developer {
+        text: String,
         #[serde(default)]
         timestamp: u64,
     },
@@ -297,6 +332,13 @@ pub(crate) fn user_entry_content(data: &Value) -> Option<UserEntryContent<'_>> {
     })
 }
 
+/// Text form of a developer instruction for providers that accept no developer
+/// role in mid-conversation input. The wrapper keeps the turn recognizable in
+/// transcripts without claiming user authorship.
+pub(crate) fn developer_turn_text(text: &str) -> String {
+    format!("<goal_continuation>\n{text}\n</goal_continuation>")
+}
+
 impl Message {
     /// Whether this turn is the first persistent content of a session.
     ///
@@ -350,6 +392,16 @@ impl Message {
                     timestamp: if *recorded == 0 { timestamp } else { *recorded },
                 })
             }
+            Self::Developer {
+                text,
+                timestamp: recorded,
+            } => PiMessage::System(PiSystemMessage {
+                content: PiSystemContent::Text(text.clone()),
+                sections: None,
+                tools_added: None,
+                tools_removed: None,
+                timestamp: *recorded,
+            }),
             Self::Assistant {
                 replay: Some(message),
                 ..

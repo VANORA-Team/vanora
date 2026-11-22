@@ -177,6 +177,12 @@ impl OpenAiProvider {
         let mut message_index = 0;
         for message in &replay_messages {
             match message {
+                Message::Developer { text, .. } => {
+                    input.push(json!({
+                        "role": instruction_role,
+                        "content": [{"type": "input_text", "text": text}]
+                    }));
+                }
                 Message::User(content) | Message::UserAt { text: content, .. } => {
                     input.push(json!({
                         "role": "user",
@@ -1570,7 +1576,10 @@ fn prepare_responses_messages(messages: &[Message]) -> Vec<Message> {
                 );
                 continue;
             }
-            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {
+            Message::User(_)
+            | Message::UserAt { .. }
+            | Message::UserWithImages { .. }
+            | Message::Developer { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
@@ -2978,7 +2987,12 @@ fn responses_headers(params: ResponsesHeadersParams<'_>) -> Result<HeaderMap> {
 
     if provider == "github-copilot" {
         let initiator = match messages.last() {
-            Some(Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. })
+            Some(
+                Message::User(_)
+                | Message::UserAt { .. }
+                | Message::UserWithImages { .. }
+                | Message::Developer { .. },
+            )
             | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
         };
@@ -2992,7 +3006,10 @@ fn responses_headers(params: ResponsesHeadersParams<'_>) -> Result<HeaderMap> {
                     .iter()
                     .any(|block| matches!(block, PiInputContent::Image(_)))
             }),
-            Message::User(_) | Message::UserAt { .. } | Message::Assistant { .. } => false,
+            Message::User(_)
+            | Message::UserAt { .. }
+            | Message::Developer { .. }
+            | Message::Assistant { .. } => false,
         });
         if has_images {
             insert_responses_header(&mut headers, "Copilot-Vision-Request", "true")?;

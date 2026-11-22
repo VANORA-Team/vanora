@@ -70,6 +70,7 @@ fn message_chars(message: &Message) -> u64 {
         }
         Message::UserWithImages { text, images, .. } => ecmascript_string_length(text)
             .saturating_add((images.len() as u64).saturating_mul(ESTIMATED_IMAGE_CHARS)),
+        Message::Developer { text, .. } => ecmascript_string_length(text),
         // Pi counts the assistant's ordered content blocks. Transcripts without a
         // replay record only carry the legacy text and tool-call projection, so
         // that projection stands in for the block list.
@@ -165,6 +166,7 @@ fn message_timestamp(message: &Message) -> Option<u64> {
         Message::User(_) => None,
         Message::UserAt { timestamp, .. } => Some(*timestamp),
         Message::UserWithImages { timestamp, .. } => Some(*timestamp),
+        Message::Developer { timestamp, .. } => Some(*timestamp),
         Message::Assistant { replay, .. } => replay.as_ref().map(|replay| replay.timestamp),
         Message::ToolResult { replay, .. } => replay.as_ref().map(|replay| replay.timestamp),
     }?;

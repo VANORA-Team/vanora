@@ -97,6 +97,12 @@ impl MistralProvider {
         }
         for message in &messages {
             match message {
+                Message::Developer { text, .. } => {
+                    chat_messages.push(json!({
+                        "role": "user",
+                        "content": crate::model::developer_turn_text(text)
+                    }));
+                }
                 Message::User(content) | Message::UserAt { text: content, .. } => {
                     chat_messages.push(json!({"role": "user", "content": content}));
                 }
@@ -1244,7 +1250,10 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
             Message::ToolResult { id, .. } => {
                 *id = id_normalizer.normalize_if_mapped(id);
             }
-            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {}
+            Message::User(_)
+            | Message::UserAt { .. }
+            | Message::UserWithImages { .. }
+            | Message::Developer { .. } => {}
         }
         transformed.push(message);
     }
@@ -1291,7 +1300,10 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
                 existing_tool_result_ids.insert(id.clone());
                 result.push(message.clone());
             }
-            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {
+            Message::User(_)
+            | Message::UserAt { .. }
+            | Message::UserWithImages { .. }
+            | Message::Developer { .. } => {
                 close_mistral_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

@@ -970,6 +970,18 @@ fn pi_context(
 
     for message in messages {
         match message {
+            Message::Developer { text, timestamp } => {
+                close_pending_tool_calls(
+                    &mut transcript,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                transcript.push(json!({
+                    "role": "user",
+                    "content": crate::model::developer_turn_text(text),
+                    "timestamp": timestamp
+                }));
+            }
             Message::User(content) => {
                 close_pending_tool_calls(
                     &mut transcript,

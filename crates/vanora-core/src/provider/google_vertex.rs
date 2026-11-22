@@ -1329,6 +1329,21 @@ fn google_contents(
 
     for message in messages {
         match message {
+            Message::Developer { text, .. } => {
+                append_missing_vertex_tool_results(
+                    &mut contents,
+                    &pending_tool_calls,
+                    &tool_results,
+                    include_tool_ids,
+                    &normalized_ids,
+                );
+                pending_tool_calls.clear();
+                tool_results.clear();
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{"text": crate::model::developer_turn_text(text)}]
+                }));
+            }
             Message::User(content) | Message::UserAt { text: content, .. } => {
                 append_missing_vertex_tool_results(
                     &mut contents,

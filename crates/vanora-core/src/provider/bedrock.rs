@@ -928,6 +928,18 @@ fn bedrock_messages(
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
+            Message::Developer { text, .. } => {
+                result.push(
+                    BedrockMessage::builder()
+                        .role(ConversationRole::User)
+                        .content(ContentBlock::Text(required_text(
+                            &crate::model::developer_turn_text(text),
+                        )))
+                        .build()
+                        .context("build Bedrock developer message")?,
+                );
+                index += 1;
+            }
             Message::User(content) | Message::UserAt { text: content, .. } => {
                 result.push(
                     BedrockMessage::builder()
@@ -1292,7 +1304,10 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                 existing_tool_result_ids.insert(normalize_tool_call_id(id));
                 transformed.push(message.clone());
             }
-            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {
+            Message::User(_)
+            | Message::UserAt { .. }
+            | Message::UserWithImages { .. }
+            | Message::Developer { .. } => {
                 close_pending_tool_calls(
                     &mut transformed,
                     &mut pending_tool_calls,

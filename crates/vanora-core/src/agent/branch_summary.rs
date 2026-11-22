@@ -403,6 +403,11 @@ fn serialize_conversation<'a>(messages: impl IntoIterator<Item = &'a Message>) -
                     parts.push(format!("[User]: {text}"));
                 }
             }
+            Message::Developer { text, .. } => {
+                if !text.is_empty() {
+                    parts.push(format!("[Developer]: {text}"));
+                }
+            }
             Message::Assistant {
                 text, tool_calls, ..
             } => {

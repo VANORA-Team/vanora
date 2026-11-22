@@ -7102,6 +7102,47 @@ fn summary_card_snapshot() -> (
 }
 
 #[test]
+fn developer_turns_stay_out_of_the_transcript() {
+    init_test_theme();
+    let user = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: None,
+        created_at_ms: 1,
+        kind: "message".to_owned(),
+        data: json!({"type": "user_at", "payload": {"text": "start the migration", "timestamp": 1}}),
+    };
+    let continuation = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: Some(user.id),
+        created_at_ms: 2,
+        kind: "message".to_owned(),
+        data: json!({
+            "type": "developer",
+            "payload": {
+                "text": "Continue working toward the active goal",
+                "timestamp": 2
+            }
+        }),
+    };
+    let snapshot = vanora_core::SessionSnapshot {
+        id: vanora_core::SessionId::new(),
+        created_at_ms: 0,
+        metadata: vanora_core::SessionMetadata::empty(),
+        active_leaf: Some(continuation.id),
+        entries: vec![user, continuation],
+    };
+
+    let transcript = transcript_from_snapshot(&snapshot).unwrap();
+
+    assert!(transcript.text.contains("start the migration"));
+    assert!(
+        !transcript
+            .text
+            .contains("Continue working toward the active goal")
+    );
+}
+
+#[test]
 fn compaction_entries_render_in_transcripts_and_session_trees() {
     init_test_theme();
     let (snapshot, _, _) = summary_card_snapshot();

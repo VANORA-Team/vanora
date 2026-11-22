@@ -848,7 +848,7 @@ fn is_compaction_summary_message(message: &Message) -> bool {
 fn is_user_message(message: &Message) -> bool {
     match message {
         Message::User(_) => !is_compaction_summary_message(message),
-        Message::UserAt { .. } | Message::UserWithImages { .. } => true,
+        Message::UserAt { .. } | Message::UserWithImages { .. } | Message::Developer { .. } => true,
         Message::Assistant { .. } | Message::ToolResult { .. } => false,
     }
 }
@@ -1019,6 +1019,7 @@ pub(super) fn estimate_message_tokens(message: &Message) -> u64 {
         Message::User(text) | Message::UserAt { text, .. } => text.chars().count() as u64,
         Message::UserWithImages { text, images, .. } => (text.chars().count() as u64)
             .saturating_add((images.len() as u64).saturating_mul(IMAGE_TOKEN_ESTIMATE)),
+        Message::Developer { text, .. } => text.chars().count() as u64,
         Message::Assistant {
             text, tool_calls, ..
         } => tool_calls
@@ -1072,6 +1073,11 @@ fn serialize_transcript(messages: &[Message]) -> String {
                     transcript
                         .push_str(&format!("\n[{} image attachment(s) omitted]", images.len()));
                 }
+                transcript.push('\n');
+            }
+            Message::Developer { text, .. } => {
+                transcript.push_str("Developer: ");
+                transcript.push_str(text);
                 transcript.push('\n');
             }
             Message::Assistant {

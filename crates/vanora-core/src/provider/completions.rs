@@ -150,6 +150,19 @@ impl OpenAiCompletionsProvider {
         while message_index < transcript_messages.len() {
             let message = &transcript_messages[message_index];
             match message {
+                Message::Developer { text, .. } => {
+                    if requires_assistant_after_tool_result && last_was_tool_result {
+                        transcript.push(json!({
+                            "role": "assistant",
+                            "content": "I have processed the tool results."
+                        }));
+                    }
+                    transcript.push(json!({
+                        "role": "user",
+                        "content": crate::model::developer_turn_text(text)
+                    }));
+                    last_was_tool_result = false;
+                }
                 Message::User(content) | Message::UserAt { text: content, .. } => {
                     if requires_assistant_after_tool_result && last_was_tool_result {
                         transcript.push(json!({
@@ -2322,7 +2335,12 @@ fn completions_headers(params: CompletionsHeadersParams<'_>) -> Result<HeaderMap
 
     if provider == "github-copilot" {
         let initiator = match messages.last() {
-            Some(Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. })
+            Some(
+                Message::User(_)
+                | Message::UserAt { .. }
+                | Message::UserWithImages { .. }
+                | Message::Developer { .. },
+            )
             | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
         };
@@ -2468,7 +2486,10 @@ fn has_tool_history(messages: &[Message]) -> bool {
     messages.iter().any(|message| match message {
         Message::ToolResult { .. } => true,
         Message::Assistant { tool_calls, .. } => !tool_calls.is_empty(),
-        Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => false,
+        Message::User(_)
+        | Message::UserAt { .. }
+        | Message::UserWithImages { .. }
+        | Message::Developer { .. } => false,
     })
 }
 
@@ -2909,7 +2930,10 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                 existing_tool_result_ids.insert(id.clone());
                 result.push(message.clone());
             }
-            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {
+            Message::User(_)
+            | Message::UserAt { .. }
+            | Message::UserWithImages { .. }
+            | Message::Developer { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
