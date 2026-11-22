@@ -117,8 +117,10 @@ the prompt and submit it. `Esc` cancels the selection or the steer draft.
 `workflow` runs a JavaScript orchestration script with `agent`, `parallel`,
 `pipeline`, `phase`, and the read-only tools; it cannot edit files, run shell
 commands, or fetch arbitrary URLs outside `web_fetch`/`web_search`. Scripts
-receive `args`. Runs appear in `/workflows` and use the same cell registry as
-codemode.
+receive `args`. The script `agent()` helper waits for the child result so
+`parallel` and `pipeline` can compose it; the top-level `agent` tool still
+starts background runs by default. Runs appear in `/workflows` and use the
+same cell registry as codemode.
 
 `web_fetch` fetches an http(s) URL, rejects localhost and private/link-local
 addresses, limits the response to 2 MiB, and converts HTML to text.
