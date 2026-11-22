@@ -1680,16 +1680,15 @@ fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
             .map_or((editor.text.as_str(), ""), |(byte, _)| {
                 (&editor.text[..byte], &editor.text[byte..])
             });
-        rows.push(muted_row(
-            "  Edit label · Enter save · empty clears · Esc cancel",
-        ));
+        rows.push(muted_row("  Label (empty to remove):"));
         rows.push(text::line(vec![
-            text::plain("  ["),
+            text::plain("  > ["),
             text::plain(sanitize_single_line(before)),
             text::span(theme::fg("accent"), "▏"),
             text::plain(sanitize_single_line(after)),
             text::plain("]"),
         ]));
+        rows.push(muted_row("  Enter save  Esc cancel"));
     }
     if picker.items.is_empty() {
         rows.push(muted_row("  No entries found"));
@@ -5697,16 +5696,14 @@ mod tests {
                         .map_or((editor.text.as_str(), ""), |(byte, _)| {
                             (&editor.text[..byte], &editor.text[byte..])
                         });
-                    overlay.push_str(&theme::foreground(
-                        "muted",
-                        "  Edit label · Enter save · empty clears · Esc cancel\n",
-                    ));
+                    overlay.push_str(&theme::foreground("muted", "  Label (empty to remove):\n"));
                     overlay.push_str(&format!(
-                        "  [{}{}{}]\n",
+                        "  > [{}{}{}]\n",
                         sanitize_single_line(before),
                         theme::foreground("accent", "▏"),
                         sanitize_single_line(after)
                     ));
+                    overlay.push_str(&theme::foreground("muted", "  Enter save  Esc cancel\n"));
                 }
                 if picker.items.is_empty() {
                     overlay.push_str(&theme::foreground("muted", "  No entries found\n"));
