@@ -1,5 +1,27 @@
 use super::*;
 
+/// Persist one HTTP idle timeout choice and apply it to new HTTP clients.
+///
+/// A failed save reports the error and leaves the settings row value unchanged.
+pub(crate) fn set_http_idle_timeout(app: &mut App, settings_path: &Path, timeout_ms: u64) {
+    match vanora_core::persist_http_idle_timeout_at(settings_path, Some(timeout_ms)) {
+        Ok(()) => {
+            vanora_core::configure_http_idle_timeout(timeout_ms);
+            app.http_idle_timeout_ms = timeout_ms;
+            app.status = format!(
+                "HTTP idle timeout: {}",
+                format_http_idle_timeout(timeout_ms)
+            );
+        }
+        Err(error) => {
+            app.status = format!(
+                "HTTP idle timeout: could not save: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+        }
+    }
+}
+
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     // The palette query owns stdin briefly. Run it before the alternate screen
@@ -1786,6 +1808,16 @@ pub async fn run() -> Result<()> {
                                         &setting_tx,
                                         QueueInputMode::FollowUp,
                                         value,
+                                    );
+                                }
+                                SettingsRow::HttpIdleTimeout => {
+                                    let timeout_ms = next_http_idle_timeout(
+                                        tabs[active_tab].app.http_idle_timeout_ms,
+                                    );
+                                    set_http_idle_timeout(
+                                        &mut tabs[active_tab].app,
+                                        &theme::settings_path(),
+                                        timeout_ms,
                                     );
                                 }
                                 SettingsRow::EditorPadding => {

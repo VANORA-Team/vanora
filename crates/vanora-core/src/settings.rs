@@ -20,6 +20,8 @@ use crate::{
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const SETTINGS_BOM: &str = "\u{feff}";
+/// Pi's default HTTP header or body idle timeout.
+pub const DEFAULT_HTTP_IDLE_TIMEOUT_MS: u64 = 300_000;
 const TEMP_FILE_ATTEMPTS: usize = 16;
 static SETTINGS_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -57,7 +59,7 @@ impl CompactionModelOverride {
 }
 
 /// Defaults loaded from Vanora's user and project settings files.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct VanoraSettings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
@@ -89,6 +91,32 @@ pub struct VanoraSettings {
     /// Process-wide CodeMode worker limit from `codemode.workers`, bounded to
     /// 1..=16. `VANORA_CODEMODE_WORKERS` supplies the default when unset.
     pub codemode_workers: Option<usize>,
+    /// HTTP header or body idle timeout in milliseconds from `httpIdleTimeoutMs`.
+    /// Zero disables the timeout.
+    pub http_idle_timeout_ms: u64,
+}
+
+impl Default for VanoraSettings {
+    fn default() -> Self {
+        Self {
+            default_provider: None,
+            default_model: None,
+            default_thinking_level: None,
+            model_thinking_levels: BTreeMap::new(),
+            session_dir: None,
+            compaction_model_overrides: BTreeMap::new(),
+            enabled_models: None,
+            skills: None,
+            prompts: None,
+            plugins: None,
+            trusted_plugins: BTreeMap::new(),
+            session_defaults: SessionDefaults::default(),
+            provider_retry: ProviderRetrySettings::default(),
+            task_completion_notification_mode: TaskCompletionNotificationMode::default(),
+            codemode_workers: None,
+            http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+        }
+    }
 }
 
 impl VanoraSettings {
@@ -144,6 +172,7 @@ impl VanoraSettings {
         let mut settings = Self::default();
         settings.load_layer(&user_config_dir.join("settings.json"), None);
         settings.load_layer(&workspace.join(".vanora/settings.json"), Some(workspace));
+        crate::provider::configure_http_idle_timeout(settings.http_idle_timeout_ms);
         settings
     }
 
@@ -313,6 +342,15 @@ impl VanoraSettings {
             read_string_array,
         ) {
             self.plugins = Some(paths);
+        }
+        if let Some(timeout_ms) = read_setting(
+            path,
+            "httpIdleTimeoutMs",
+            fields.get("httpIdleTimeoutMs"),
+            "a non-negative number of milliseconds or \"disabled\"",
+            read_http_idle_timeout_ms,
+        ) {
+            self.http_idle_timeout_ms = timeout_ms;
         }
         if let Some(trusted) = fields.get("trustedPlugins") {
             match trusted.as_object() {
@@ -631,6 +669,39 @@ fn read_safe_non_negative_integer(value: &Value) -> Option<u64> {
     value.as_u64().filter(|value| *value <= MAX_SAFE_INTEGER)
 }
 
+fn read_http_idle_timeout_ms(value: &Value) -> Option<u64> {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("disabled") {
+                return Some(0);
+            }
+            if trimmed.is_empty() {
+                return None;
+            }
+            timeout_milliseconds(trimmed.parse().ok()?)
+        }
+        Value::Number(number) => timeout_milliseconds(number.as_f64()?),
+        _ => None,
+    }
+}
+
+fn timeout_milliseconds(milliseconds: f64) -> Option<u64> {
+    (milliseconds.is_finite() && milliseconds >= 0.0).then(|| milliseconds.floor() as u64)
+}
+
+/// Render an HTTP idle timeout the way Pi's settings picker labels it.
+pub fn format_http_idle_timeout(timeout_ms: u64) -> String {
+    match timeout_ms {
+        0 => "disabled".to_owned(),
+        30_000 => "30 sec".to_owned(),
+        60_000 => "1 min".to_owned(),
+        120_000 => "2 min".to_owned(),
+        300_000 => "5 min".to_owned(),
+        other => format!("{} sec", other / 1000),
+    }
+}
+
 fn read_string_array(value: &Value) -> Option<Vec<String>> {
     value
         .as_array()?
@@ -720,6 +791,66 @@ pub fn clear_enabled_models() -> Result<()> {
 pub fn clear_enabled_models_at(path: &Path) -> Result<()> {
     edit_enabled_models(path, None)
         .with_context(|| format!("clear enabledModels in {}", path.display()))
+}
+
+/// Persist `httpIdleTimeoutMs` in an explicit settings file. `None` removes the
+/// key.
+///
+/// Other keys, unknown keys, and their original formatting are preserved. The
+/// file is replaced atomically only after the complete new document validates.
+pub fn persist_http_idle_timeout_at(path: &Path, timeout_ms: Option<u64>) -> Result<()> {
+    edit_http_idle_timeout(path, timeout_ms)
+        .with_context(|| format!("save httpIdleTimeoutMs in {}", path.display()))
+}
+
+/// Read `httpIdleTimeoutMs` from an explicit settings file.
+///
+/// A missing file or key reads as `None`; a malformed file or an invalid value
+/// is reported as an error.
+pub fn http_idle_timeout_at(path: &Path) -> Result<Option<u64>> {
+    let Some(text) = read_settings_text(path)? else {
+        return Ok(None);
+    };
+    let (_, body) = split_settings_bom(&text);
+    let fields = parse_settings_object(body, path)?;
+    let Some(value) = fields.get("httpIdleTimeoutMs") else {
+        return Ok(None);
+    };
+    read_http_idle_timeout_ms(value)
+        .map(Some)
+        .with_context(|| format!("invalid httpIdleTimeoutMs in {}", path.display()))
+}
+
+fn edit_http_idle_timeout(path: &Path, timeout_ms: Option<u64>) -> Result<()> {
+    let existing = read_settings_text(path)?;
+    let (bom, body) = match existing.as_deref() {
+        Some(text) => split_settings_bom(text),
+        None => {
+            if timeout_ms.is_none() {
+                return Ok(());
+            }
+            ("", "{\n}\n")
+        }
+    };
+    validate_settings_object(body, path)?;
+
+    let edited = match timeout_ms {
+        Some(timeout_ms) => Some(set_top_level_member(
+            body,
+            "httpIdleTimeoutMs",
+            &timeout_ms.to_string(),
+        )?),
+        None => remove_top_level_member(body, "httpIdleTimeoutMs")?,
+    };
+    let Some(edited) = edited else {
+        return Ok(());
+    };
+    validate_settings_object(&edited, path).context("validate updated settings")?;
+
+    let mut content = String::with_capacity(bom.len() + edited.len());
+    content.push_str(bom);
+    content.push_str(&edited);
+    write_settings_file(path, &content)
 }
 
 /// Read the per-model thinking overrides from an explicit settings file.
@@ -2522,6 +2653,137 @@ mod tests {
         assert_eq!(path, home.path().join(".vanora/settings.json"));
         assert!(user_settings_path_from(Some(OsString::new())).is_err());
         assert!(user_settings_path_from(None).is_err());
+        Ok(())
+    }
+
+    /// `VanoraSettings::load` configures the process-wide client timeout, so the
+    /// tests that load settings hold this lock and the global assertion stays
+    /// deterministic within this binary.
+    static HTTP_IDLE_TIMEOUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_http_idle_timeout() -> std::sync::MutexGuard<'static, ()> {
+        HTTP_IDLE_TIMEOUT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn http_idle_timeout_defaults_to_pi_value() -> Result<()> {
+        let _guard = lock_http_idle_timeout();
+        let directory = tempfile::tempdir()?;
+        let settings = VanoraSettings::load(directory.path(), &directory.path().join("user"));
+        assert_eq!(settings.http_idle_timeout_ms, 300_000);
+        assert_eq!(
+            VanoraSettings::default().http_idle_timeout_ms,
+            DEFAULT_HTTP_IDLE_TIMEOUT_MS
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn http_idle_timeout_parses_numbers_strings_and_disabled() -> Result<()> {
+        let _guard = lock_http_idle_timeout();
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        for (raw, expected) in [
+            ("30000", 30_000),
+            ("1500.9", 1_500),
+            ("\"60000\"", 60_000),
+            ("\" 90000 \"", 90_000),
+            ("\"disabled\"", 0),
+            ("\"DISABLED\"", 0),
+        ] {
+            write_settings(
+                user.join("settings.json"),
+                &format!(r#"{{"httpIdleTimeoutMs":{raw}}}"#),
+            )?;
+            let settings = VanoraSettings::load(directory.path(), &user);
+            assert_eq!(settings.http_idle_timeout_ms, expected, "raw: {raw}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn http_idle_timeout_invalid_values_keep_the_default() -> Result<()> {
+        let _guard = lock_http_idle_timeout();
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        for raw in ["\"soon\"", "-1", "true", "{\"ms\":1000}", "null", "\"\""] {
+            write_settings(
+                user.join("settings.json"),
+                &format!(r#"{{"httpIdleTimeoutMs":{raw},"theme":"dark"}}"#),
+            )?;
+            let settings = VanoraSettings::load(directory.path(), &user);
+            assert_eq!(
+                settings.http_idle_timeout_ms, 300_000,
+                "raw: {raw} keeps the default"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn http_idle_timeout_global_round_trips() {
+        let _guard = lock_http_idle_timeout();
+        crate::configure_http_idle_timeout(45_000);
+        assert_eq!(crate::http_idle_timeout_ms(), 45_000);
+        crate::configure_http_idle_timeout(0);
+        assert_eq!(crate::http_idle_timeout_ms(), 0);
+        assert!(crate::http_client_builder().build().is_ok());
+    }
+
+    #[test]
+    fn http_idle_timeout_formats_pi_choice_labels() {
+        assert_eq!(format_http_idle_timeout(0), "disabled");
+        assert_eq!(format_http_idle_timeout(30_000), "30 sec");
+        assert_eq!(format_http_idle_timeout(60_000), "1 min");
+        assert_eq!(format_http_idle_timeout(120_000), "2 min");
+        assert_eq!(format_http_idle_timeout(300_000), "5 min");
+        assert_eq!(format_http_idle_timeout(45_000), "45 sec");
+    }
+
+    #[test]
+    fn http_idle_timeout_persists_and_preserves_other_keys() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            concat!(
+                "{\n",
+                "  \"theme\":\"dark\",\n",
+                "  \"httpIdleTimeoutMs\":30000,\n",
+                "  \"unknown\":{\"keep\":true}\n",
+                "}\n",
+            ),
+        )?;
+
+        persist_http_idle_timeout_at(&path, Some(120_000))?;
+
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("\"httpIdleTimeoutMs\":120000"), "{saved}");
+        assert!(saved.contains("\"theme\":\"dark\""), "{saved}");
+        assert!(saved.contains("\"unknown\":{\"keep\":true}"), "{saved}");
+        assert_eq!(http_idle_timeout_at(&path)?, Some(120_000));
+        Ok(())
+    }
+
+    #[test]
+    fn http_idle_timeout_none_removes_the_key() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            "{\n  \"theme\": \"dark\",\n  \"httpIdleTimeoutMs\": 60000\n}\n",
+        )?;
+
+        persist_http_idle_timeout_at(&path, None)?;
+
+        assert_eq!(http_idle_timeout_at(&path)?, None);
+        assert_eq!(fs::read_to_string(&path)?, "{\n  \"theme\": \"dark\"\n}\n");
+
+        let missing = directory.path().join("missing/settings.json");
+        persist_http_idle_timeout_at(&missing, None)?;
+        assert!(!missing.exists());
         Ok(())
     }
 }

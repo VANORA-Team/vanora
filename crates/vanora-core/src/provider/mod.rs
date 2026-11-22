@@ -24,12 +24,13 @@ use std::{
     str::FromStr,
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, header::HeaderMap};
+use reqwest::{Client, ClientBuilder, header::HeaderMap};
 use serde_json::Value;
 
 use crate::{
@@ -52,6 +53,7 @@ use crate::{
         openai_codex::{CodexServerCompaction, OpenAiCodexResponsesProvider},
         pi_messages::PiMessagesProvider,
     },
+    settings::DEFAULT_HTTP_IDLE_TIMEOUT_MS,
 };
 
 pub(crate) use catalog::ConfiguredProviderRuntime;
@@ -82,6 +84,28 @@ pub use request::{
     ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
     StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
 };
+
+static HTTP_IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
+
+/// Set the process-wide HTTP header or body idle timeout. Zero disables it.
+pub fn configure_http_idle_timeout(timeout_ms: u64) {
+    HTTP_IDLE_TIMEOUT_MS.store(timeout_ms, Ordering::Relaxed);
+}
+
+/// The process-wide HTTP header or body idle timeout in milliseconds.
+pub fn http_idle_timeout_ms() -> u64 {
+    HTTP_IDLE_TIMEOUT_MS.load(Ordering::Relaxed)
+}
+
+/// Build a client that enforces the configured HTTP idle timeout while
+/// waiting for response headers or body chunks.
+pub fn http_client_builder() -> ClientBuilder {
+    let builder = Client::builder();
+    match http_idle_timeout_ms() {
+        0 => builder,
+        timeout_ms => builder.read_timeout(Duration::from_millis(timeout_ms)),
+    }
+}
 
 pub fn all_providers() -> &'static [ProviderSpec] {
     catalog::providers()
@@ -292,7 +316,7 @@ impl ProviderClient {
                 model_headers.insert(name, value);
             }
         }
-        let client = Client::builder()
+        let client = http_client_builder()
             .default_headers(model_headers.clone())
             .build()
             .context("create HTTP client")?;
@@ -364,7 +388,7 @@ impl ProviderClient {
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
                 let base_url = base_url.expect("OpenAI Responses has a registered endpoint");
-                let client = Client::builder()
+                let client = http_client_builder()
                     .build()
                     .context("create OpenAI Responses client")?;
                 ProviderAdapter::OpenAiResponses(OpenAiProvider {
@@ -390,7 +414,7 @@ impl ProviderClient {
             ChatApi::OpenAiCompletions => {
                 // This adapter applies model and per-request headers explicitly so caller
                 // `None` entries can remove defaults before the request is sent.
-                let client = Client::builder()
+                let client = http_client_builder()
                     .build()
                     .context("create OpenAI Chat Completions client")?;
                 ProviderAdapter::OpenAiCompletions(OpenAiCompletionsProvider {
@@ -459,7 +483,7 @@ impl ProviderClient {
             ChatApi::AnthropicMessages => {
                 // Anthropic merges request headers after model headers, including
                 // nullable removals, so keep the model defaults in the adapter.
-                let client = Client::builder()
+                let client = http_client_builder()
                     .build()
                     .context("create Anthropic client")?;
                 ProviderAdapter::Anthropic(AnthropicProvider {
@@ -483,7 +507,7 @@ impl ProviderClient {
                 // Per-request headers can remove model defaults, so Google
                 // adapters merge model headers explicitly instead of relying on
                 // reqwest's immutable client defaults.
-                let client = Client::builder()
+                let client = http_client_builder()
                     .build()
                     .context("create Google Generative AI client")?;
                 ProviderAdapter::GoogleGenAi(GoogleGenAiProvider {
@@ -496,7 +520,7 @@ impl ProviderClient {
                 })
             }
             ChatApi::GoogleVertex => {
-                let client = Client::builder()
+                let client = http_client_builder()
                     .build()
                     .context("create Google Vertex client")?;
                 ProviderAdapter::GoogleVertex(GoogleVertexProvider::new(
@@ -515,7 +539,7 @@ impl ProviderClient {
             ChatApi::MistralConversations => {
                 // The Mistral adapter merges model and request headers itself so a
                 // caller can explicitly remove a default header with `None`.
-                let client = Client::builder()
+                let client = http_client_builder()
                     .build()
                     .context("create Mistral Conversations client")?;
                 ProviderAdapter::Mistral(MistralProvider {
@@ -531,7 +555,7 @@ impl ProviderClient {
             ChatApi::PiMessages => {
                 // Pi Messages merges caller header removals after model defaults, so
                 // keep model headers out of reqwest's immutable client defaults.
-                let client = Client::builder()
+                let client = http_client_builder()
                     .build()
                     .context("create Pi Messages client")?;
                 ProviderAdapter::PiMessages(PiMessagesProvider {

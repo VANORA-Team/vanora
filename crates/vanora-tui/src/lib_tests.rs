@@ -5348,6 +5348,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::TaskCompletionNotifications,
             SettingsRow::SteeringMode,
             SettingsRow::FollowUpMode,
+            SettingsRow::HttpIdleTimeout,
             SettingsRow::EditorPadding,
             SettingsRow::OutputPadding,
             SettingsRow::AutocompleteMaxVisible,
@@ -5371,7 +5372,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 32);
+    assert_eq!(available_settings_rows(&app).len(), 33);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
@@ -5388,6 +5389,10 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
     assert_eq!(
         settings_row_value(&app, SettingsRow::FollowUpMode),
         "one-at-a-time"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::HttpIdleTimeout),
+        "5 min"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::EditorPadding), "0");
     assert_eq!(settings_row_value(&app, SettingsRow::OutputPadding), "1");
@@ -5493,6 +5498,80 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         expires_at_ms: None,
     });
     assert_eq!(available_settings_rows(&app), vec![SettingsRow::Theme]);
+}
+
+#[test]
+fn settings_http_idle_timeout_row_matches_pi() {
+    init_test_theme();
+    let app = test_app();
+    let rows = available_settings_rows(&app);
+    let index = rows
+        .iter()
+        .position(|row| *row == SettingsRow::HttpIdleTimeout)
+        .expect("the settings list offers the HTTP idle timeout");
+    assert_eq!(rows[index - 1], SettingsRow::FollowUpMode);
+    assert_eq!(SettingsRow::HttpIdleTimeout.label(), "HTTP idle timeout");
+    assert_eq!(
+        SettingsRow::HttpIdleTimeout.description(),
+        "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes."
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::HttpIdleTimeout),
+        "5 min"
+    );
+    assert_eq!(next_http_idle_timeout(300_000), 0);
+    assert_eq!(next_http_idle_timeout(0), 30_000);
+    assert_eq!(next_http_idle_timeout(30_000), 60_000);
+    assert_eq!(next_http_idle_timeout(60_000), 120_000);
+    assert_eq!(next_http_idle_timeout(1_000), 30_000);
+}
+
+#[test]
+fn settings_http_idle_timeout_cycles_and_persists() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = test_app();
+    for expected in [0_u64, 30_000, 60_000, 120_000, 300_000] {
+        let timeout_ms = next_http_idle_timeout(app.http_idle_timeout_ms);
+        run::set_http_idle_timeout(&mut app, &path, timeout_ms);
+        assert_eq!(app.http_idle_timeout_ms, expected);
+        assert_eq!(vanora_core::http_idle_timeout_ms(), expected);
+        assert_eq!(
+            vanora_core::http_idle_timeout_at(&path).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::HttpIdleTimeout),
+            vanora_core::format_http_idle_timeout(expected)
+        );
+    }
+    assert_eq!(app.status, "HTTP idle timeout: 5 min");
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""theme":"dark""#)
+    );
+}
+
+#[test]
+fn settings_http_idle_timeout_keeps_the_value_when_saving_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::create_dir(&path).unwrap();
+    let mut app = test_app();
+    run::set_http_idle_timeout(&mut app, &path, 0);
+    assert_eq!(app.http_idle_timeout_ms, 300_000);
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::HttpIdleTimeout),
+        "5 min"
+    );
+    assert!(
+        app.status
+            .starts_with("HTTP idle timeout: could not save: "),
+        "{}",
+        app.status
+    );
 }
 
 fn model_thinking_test_app() -> App {

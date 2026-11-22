@@ -2551,6 +2551,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::TaskCompletionNotifications,
         SettingsRow::SteeringMode,
         SettingsRow::FollowUpMode,
+        SettingsRow::HttpIdleTimeout,
         SettingsRow::EditorPadding,
         SettingsRow::OutputPadding,
         SettingsRow::AutocompleteMaxVisible,
@@ -2636,6 +2637,9 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         }
         SettingsRow::SteeringMode => queue_mode_label(app.steering_mode).to_owned(),
         SettingsRow::FollowUpMode => queue_mode_label(app.follow_up_mode).to_owned(),
+        SettingsRow::HttpIdleTimeout => {
+            vanora_core::format_http_idle_timeout(app.http_idle_timeout_ms)
+        }
         SettingsRow::EditorPadding => app.editor_padding_x.to_string(),
         SettingsRow::OutputPadding => app.output_pad.to_string(),
         SettingsRow::AutocompleteMaxVisible => app.autocomplete_max_visible.to_string(),

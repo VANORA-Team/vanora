@@ -138,6 +138,7 @@ pub use provider::{
     resolve_pi_credential_auth_for_gateway, resolve_pi_credential_token,
     resolve_pi_credential_token_for_gateway, resolve_provider_auth, select_configured_chat_model,
 };
+pub use provider::{configure_http_idle_timeout, http_client_builder, http_idle_timeout_ms};
 pub use queue::AgentQueueHandle;
 pub use session_history::{SessionHistoryPage, session_history_page};
 pub(crate) use session_read::{CompactionActivityGuard, SessionReadSource};
@@ -146,8 +147,9 @@ pub use session_read::{
     SessionStatsTokens, SessionTreeOrder,
 };
 pub use settings::{
-    CompactionModelOverride, ProviderRetrySettings, VanoraSettings, clear_enabled_models,
-    clear_enabled_models_at, persist_enabled_models, persist_enabled_models_at,
+    CompactionModelOverride, DEFAULT_HTTP_IDLE_TIMEOUT_MS, ProviderRetrySettings, VanoraSettings,
+    clear_enabled_models, clear_enabled_models_at, format_http_idle_timeout, http_idle_timeout_at,
+    persist_enabled_models, persist_enabled_models_at, persist_http_idle_timeout_at,
     persist_model_thinking_level_at, read_model_thinking_levels_at, user_settings_path,
 };
 pub use skills::{Skill, SkillCatalog};

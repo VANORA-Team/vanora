@@ -85,13 +85,14 @@ use vanora_client::{
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND,
     BashControlHandle, BashExecutionResult, BranchSummaryData, COMPACTION_ENTRY_KIND,
-    CancellationToken, CompactionEntryData, ConfiguredProviderModels, EntryId, GoalState,
-    GoalStatus, LocalToolFileSystem, ModelConfig, ModelCycleDirection, ModelRecord,
-    NavigateTreeOptions, PermissionMode, PromptTemplateCommand, PromptTemplates, ProviderApi,
-    ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig, ScopedModel,
-    SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
+    CancellationToken, CompactionEntryData, ConfiguredProviderModels, DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+    EntryId, GoalState, GoalStatus, LocalToolFileSystem, ModelConfig, ModelCycleDirection,
+    ModelRecord, NavigateTreeOptions, PermissionMode, PromptTemplateCommand, PromptTemplates,
+    ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig,
+    ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
     TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
+    format_http_idle_timeout,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -2180,6 +2181,7 @@ enum SettingsRow {
     TaskCompletionNotifications,
     SteeringMode,
     FollowUpMode,
+    HttpIdleTimeout,
     EditorPadding,
     OutputPadding,
     AutocompleteMaxVisible,
@@ -2217,6 +2219,7 @@ impl SettingsRow {
             Self::TaskCompletionNotifications => "Task completion notifications",
             Self::SteeringMode => "Steering mode",
             Self::FollowUpMode => "Follow-up mode",
+            Self::HttpIdleTimeout => "HTTP idle timeout",
             Self::EditorPadding => "Editor padding",
             Self::OutputPadding => "Output padding",
             Self::AutocompleteMaxVisible => "Autocomplete max items",
@@ -2265,6 +2268,9 @@ impl SettingsRow {
             }
             Self::FollowUpMode => {
                 "Queued follow-ups: one-at-a-time delivers one message, all delivers the whole queue"
+            }
+            Self::HttpIdleTimeout => {
+                "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes."
             }
             Self::EditorPadding => "Horizontal padding for input editor (0-3)",
             Self::OutputPadding => {
@@ -2319,6 +2325,20 @@ impl SettingsRow {
             )),
             _ => Cow::Borrowed(self.description()),
         }
+    }
+}
+
+/// Pi's five HTTP idle timeout choices, in picker order; zero disables it.
+const HTTP_IDLE_TIMEOUT_CHOICES: [u64; 5] = [30_000, 60_000, 120_000, 300_000, 0];
+
+/// The next HTTP idle timeout choice after `timeout_ms`.
+fn next_http_idle_timeout(timeout_ms: u64) -> u64 {
+    match HTTP_IDLE_TIMEOUT_CHOICES
+        .iter()
+        .position(|choice| *choice == timeout_ms)
+    {
+        Some(index) => HTTP_IDLE_TIMEOUT_CHOICES[(index + 1) % HTTP_IDLE_TIMEOUT_CHOICES.len()],
+        None => HTTP_IDLE_TIMEOUT_CHOICES[0],
     }
 }
 
@@ -5322,6 +5342,8 @@ struct App {
     reload_status_pending: Option<String>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
+    /// The HTTP header or body idle timeout from settings; the settings row cycles it.
+    http_idle_timeout_ms: u64,
     queue_modes_initialized: bool,
     workspace_root: Option<PathBuf>,
     bash_running: bool,
@@ -5469,6 +5491,7 @@ impl Tab {
             event_tx: event_tx.clone(),
         });
         app.task_completion_notification_mode = settings.task_completion_notification_mode;
+        app.http_idle_timeout_ms = settings.settings.http_idle_timeout_ms;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.model_thinking_levels = settings.settings.model_thinking_levels.clone();
         app.scoped_model_options = scoped_model_options;
@@ -6199,6 +6222,7 @@ impl App {
             reload_status_pending: None,
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
+            http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             queue_modes_initialized: false,
             workspace_root: None,
             bash_running: false,
