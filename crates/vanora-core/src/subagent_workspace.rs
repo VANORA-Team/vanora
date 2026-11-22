@@ -1008,6 +1008,24 @@ fn finish_worktree(state: &WorkspaceState) -> Result<String> {
         snapshot_commit,
         ..
     } = state;
+    // Commit the lane so a branch can be merged instead of a dirty
+    // worktree. The repository's configured identity is used.
+    let dirty = git_text(worktree_root, ["status", "--porcelain"])?;
+    if !dirty.trim().is_empty() {
+        git_output(worktree_root, ["add", "-A", "--", "."])
+            .context("stage subagent lane changes for commit")?;
+        git_output(
+            worktree_root,
+            [
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Subagent changes",
+            ],
+        )
+        .context("commit subagent lane changes")?;
+    }
     let import_problem = import_child_commits(repo_root, worktree_root, branch)
         .err()
         .map(|error| format!("{error:#}"));
