@@ -658,6 +658,7 @@ fn scroll_to_transcript_search_match(app: &mut App) {
         transcript_center_offset(app, row)
     };
     app.scroll_from_bottom = offset;
+    app.freeze_transcript_scroll();
 }
 
 /// The `scroll_from_bottom` that puts document row `row` in the middle of the transcript window.
@@ -3966,6 +3967,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             | (RunState::Uncertain, KeyCode::PageUp)
             | (RunState::Unavailable, KeyCode::PageUp) => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                app.freeze_transcript_scroll();
                 Action::None
             }
             (RunState::Editing, KeyCode::PageDown)
@@ -3976,6 +3978,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             | (RunState::Uncertain, KeyCode::PageDown)
             | (RunState::Unavailable, KeyCode::PageDown) => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                app.freeze_while_away_from_bottom();
                 Action::None
             }
             (
@@ -4054,8 +4057,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+            app.freeze_transcript_scroll();
         } else if keymap.matches(&key, keymap::EDITOR_PAGE_DOWN) {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+            app.freeze_while_away_from_bottom();
         }
         return Action::None;
     }
@@ -4161,6 +4166,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
             if keymap.matches(&key, keymap::EDITOR_PAGE_DOWN) {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                app.freeze_while_away_from_bottom();
                 return Action::None;
             }
             if keymap.matches(&key, keymap::EDITOR_CURSOR_UP) {
@@ -4248,10 +4254,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::Esc => Action::CloseTab,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                app.freeze_transcript_scroll();
                 Action::None
             }
             KeyCode::PageDown => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                app.freeze_while_away_from_bottom();
                 Action::None
             }
             _ => Action::None,
@@ -4439,10 +4447,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::Esc | KeyCode::Char('q') => Action::Quit,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                app.freeze_transcript_scroll();
                 Action::None
             }
             KeyCode::PageDown => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                app.freeze_while_away_from_bottom();
                 Action::None
             }
             _ => Action::None,
@@ -4451,10 +4461,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Action::CloseTab,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                app.freeze_transcript_scroll();
                 Action::None
             }
             KeyCode::PageDown => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                app.freeze_while_away_from_bottom();
                 Action::None
             }
             _ => Action::None,

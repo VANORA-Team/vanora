@@ -5732,6 +5732,14 @@ struct App {
     reveal_focused_tool_detail: bool,
     show_streaming_tool_details: bool,
     scroll_from_bottom: usize,
+    /// The `scroll_from_bottom` the reader last parked away from the end, held still while new
+    /// output grows the document below it.
+    ///
+    /// Only a reader who scrolled away from the end sets it; a frame that merely repositions a
+    /// follow-to-bottom reader leaves it `None`. While it is set, new rows below the window move
+    /// nothing above the window, so streamed model output never slides the text the reader is
+    /// looking at.
+    transcript_frozen_scroll: Option<usize>,
     /// The transcript rows the last painted frame had room for, which is what a page step
     /// scrolls by.
     transcript_rows: usize,
@@ -6722,6 +6730,7 @@ impl App {
             reveal_focused_tool_detail: false,
             show_streaming_tool_details: false,
             scroll_from_bottom: 0,
+            transcript_frozen_scroll: None,
             transcript_rows: 10,
             transcript_selection: None,
             prompt_selection: None,
@@ -7040,7 +7049,7 @@ impl App {
             self.transcript.push_str(&format!(
                 "\n[warning] {ANTHROPIC_SUBSCRIPTION_AUTH_WARNING}\n"
             ));
-            self.follow_output();
+            self.follow_stream_output();
         }
         self.context_window = model_info
             .get("contextWindow")
@@ -7477,7 +7486,7 @@ impl App {
             self.transcript
                 .push_theme_style("warning", None, &dropped_reasoning_notice(dropped));
             self.transcript.push_str("\n");
-            self.follow_output();
+            self.follow_stream_output();
         }
         self.last_dropped_reasoning = dropped;
     }
@@ -7560,7 +7569,7 @@ impl App {
                     "\n[warning] {}\n",
                     sanitize_terminal_text(&message)
                 ));
-                self.follow_output();
+                self.follow_stream_output();
             }
             AgentEvent::AutoRetryStart {
                 attempt,
@@ -7576,7 +7585,7 @@ impl App {
                     self.assistant_markdown_open = false;
                 }
                 self.start_retry_status(attempt, max_attempts, delay_ms);
-                self.follow_output();
+                self.follow_stream_output();
             }
             AgentEvent::AutoRetryEnd {
                 success,
@@ -7733,7 +7742,7 @@ impl App {
                 self.finish_assistant_markdown();
                 self.transcript.push_str("\n[interrupted]\n");
                 self.status = "Interrupted · finishing current turn…".to_owned();
-                self.follow_output();
+                self.follow_stream_output();
             }
             // Keep this frontend source-compatible as the headless core adds
             // richer structured lifecycle, usage, and reasoning events.
@@ -8125,7 +8134,7 @@ impl App {
                         .push_str(&sanitize_terminal_text(&markdown.replace('\r', "")));
                     self.transcript.end_markdown();
                     self.transcript.push('\n');
-                    self.follow_output();
+                    self.follow_stream_output();
                 }
                 self.status = sanitize_single_line(&status);
             }
@@ -8157,7 +8166,7 @@ impl App {
                         &stats,
                     );
                     self.status = "Session information".to_owned();
-                    self.follow_output();
+                    self.follow_stream_output();
                 } else {
                     self.status =
                         "Could not read session information: server returned no statistics"
@@ -8178,7 +8187,7 @@ impl App {
                         );
                     }
                 }
-                self.follow_output();
+                self.follow_stream_output();
             }
             UiEvent::SessionNameFinished {
                 command,
@@ -8278,7 +8287,7 @@ impl App {
                         }
                     }
                     self.status = status;
-                    self.follow_output();
+                    self.follow_stream_output();
                 }
             }
             UiEvent::LocalTreeLoaded {
@@ -8630,7 +8639,7 @@ impl App {
                         sanitize_terminal_text(error.as_deref().unwrap_or("unknown error"))
                     );
                 }
-                self.follow_output();
+                self.follow_stream_output();
             }
             UiEvent::AgentSettingsInfo {
                 auto_compaction_enabled,
@@ -8753,7 +8762,7 @@ impl App {
                         self.transcript.push_str(&summary);
                         self.transcript.end_markdown();
                         self.transcript.push('\n');
-                        self.follow_output();
+                        self.follow_stream_output();
                     }
                     if self.prompt_matches(&command) {
                         self.clear_prompt_text();
@@ -8783,7 +8792,7 @@ impl App {
                     };
                     self.transcript
                         .push_str(&format!("\n[{transcript_label}] {message}\n"));
-                    self.follow_output();
+                    self.follow_stream_output();
                 }
             }
             UiEvent::QueueInputFinished {
@@ -9049,7 +9058,7 @@ impl App {
                     self.state = RunState::Editing;
                     self.status = String::new();
                 }
-                self.follow_output();
+                self.follow_stream_output();
             }
             UiEvent::RemoteHistoryReloaded(history) => {
                 let session_header = self
@@ -9111,7 +9120,7 @@ impl App {
                 } else {
                     self.status = "Session history refreshed".to_owned();
                 }
-                self.follow_output();
+                self.follow_stream_output();
             }
             UiEvent::RemoteHistoryFailed(message) => {
                 self.transcript.push_str(&format!(
@@ -9122,7 +9131,7 @@ impl App {
                     self.state = RunState::Editing;
                     self.status = "Remote history unavailable · enter a new prompt".to_owned();
                 }
-                self.follow_output();
+                self.follow_stream_output();
             }
             UiEvent::RemotePassEnded => {
                 // `agent_end` closes one pass, but queued work may start another.
@@ -9200,7 +9209,7 @@ impl App {
                         "\n[remote command failed] {}\n",
                         sanitize_terminal_text(&message)
                     ));
-                    self.follow_output();
+                    self.follow_stream_output();
                 }
                 self.state = RunState::Editing;
                 self.status = "Remote request failed · enter another prompt".to_owned();
@@ -9210,7 +9219,7 @@ impl App {
                     "\n[unsupported remote protocol item] {}\n",
                     sanitize_terminal_text(&message)
                 ));
-                self.follow_output();
+                self.follow_stream_output();
                 self.status = "Unsupported remote protocol item".to_owned();
             }
             UiEvent::RemoteReconnecting(message) => {
@@ -9329,6 +9338,7 @@ impl App {
                                 }
                             }
                             self.scroll_from_bottom = 0;
+                            self.transcript_frozen_scroll = None;
                             self.status = if detail.next_after.is_some() {
                                 format!(
                                     "Durable task #{} · {} · {} transcript entr(y/ies)",
@@ -9534,6 +9544,11 @@ impl App {
             offset.saturating_sub(lines)
         };
         target.set_offset(self, next);
+        // A wheel that left the transcript away from the end holds the window still while the
+        // model keeps writing below it; one that reached the end follows the output again.
+        if matches!(target, TranscriptScroll::Transcript) {
+            self.freeze_while_away_from_bottom();
+        }
     }
 
     /// Flips one summary card against the global `summary_cards_expanded` default.
@@ -9619,6 +9634,7 @@ impl App {
 
     fn follow_output(&mut self) {
         self.scroll_from_bottom = 0;
+        self.transcript_frozen_scroll = None;
     }
 
     /// Follow streamed model output only while the reader is already at the bottom and is not
@@ -9627,6 +9643,48 @@ impl App {
         if self.scroll_from_bottom == 0 && self.transcript_selection.is_none() {
             self.follow_output();
         }
+    }
+
+    /// Moves the reader away from the end and holds that place while output arrives below it.
+    fn freeze_transcript_scroll(&mut self) {
+        self.transcript_frozen_scroll = Some(self.scroll_from_bottom);
+    }
+
+    /// Freezes the window when the reader stepped away from the end, and follows the output again
+    /// once they stepped back to it.
+    fn freeze_while_away_from_bottom(&mut self) {
+        if self.scroll_from_bottom == 0 {
+            self.transcript_frozen_scroll = None;
+        } else {
+            self.freeze_transcript_scroll();
+        }
+    }
+
+    /// Holds a frozen window still when the transcript above it changed length.
+    ///
+    /// `now` is the document length the frame is about to paint. A window parked `frozen` rows
+    /// from the end kept its place only as long as the document ended where it did, so the rows
+    /// that arrived below it are added back; rows that left above it (an expanded detail
+    /// collapsing) are given back again with a smaller offset. The reader never moves: the same
+    /// document rows stay under the window.
+    fn hold_frozen_transcript_scroll(&mut self, painted: usize) {
+        let Some(frozen) = self.transcript_frozen_scroll else {
+            return;
+        };
+        // `document_rows` still holds the length the previous frame painted, which is the length
+        // the frozen offset was measured against. A document that grew below the window adds those
+        // rows to the offset; one that shrank above it gives them back, so the same document rows
+        // stay under the window either way.
+        let offset = if painted >= self.document_rows {
+            frozen.saturating_add(painted - self.document_rows)
+        } else {
+            frozen.saturating_sub(self.document_rows - painted)
+        };
+        if offset != frozen {
+            self.scroll_from_bottom = offset;
+            self.transcript_frozen_scroll = Some(offset);
+        }
+        self.document_rows = painted;
     }
 
     /// Keeps the `Auto` scrollbar on screen for [`widgets::scrollbar::AUTO_HIDE_DELAY`] after a

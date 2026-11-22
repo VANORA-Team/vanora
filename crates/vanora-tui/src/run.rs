@@ -3170,6 +3170,10 @@ pub async fn run() -> Result<()> {
                         .document_rows
                         .saturating_sub(last_rows.painted_rows);
                     app.transcript_rows = last_rows.painted_rows.max(1);
+                    // A reader parked away from the end keeps the rows they are looking at: the
+                    // offset gains the rows a frozen frame grew the document by, and a reader
+                    // following the end is clamped to it.
+                    app.hold_frozen_transcript_scroll(last_rows.document_rows);
                     app.scroll_from_bottom = app.scroll_from_bottom.min(top);
                     // Replacing the rows truncates them when the document got shorter, so a
                     // search never matches a row the last frame no longer drew. A frame that

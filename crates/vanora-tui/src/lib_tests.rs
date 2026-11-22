@@ -16196,3 +16196,98 @@ fn anthropic_subscription_warnings_respect_the_disabled_switch() {
         "enabling the switch lets a later model show it"
     );
 }
+
+#[test]
+fn streamed_output_holds_a_reader_scrolled_away_from_the_end_still() {
+    let mut app = test_app();
+    app.wheel_scroll_lines = Some(3);
+    app.transcript_rows = 10;
+    app.document_rows = 40;
+
+    app.scroll_with_wheel(-1, false);
+    assert_eq!(app.scroll_from_bottom, 3);
+    assert_eq!(app.transcript_frozen_scroll, Some(3));
+
+    // The streamed text grows the document by four rows. A frozen reader keeps the rows they
+    // were looking at instead of being pulled down with the end of the transcript.
+    app.document_rows = 40;
+    app.hold_frozen_transcript_scroll(44);
+    assert_eq!(
+        app.scroll_from_bottom, 7,
+        "the offset gains every row the document grew below the window"
+    );
+
+    app.follow_stream_output();
+    assert_eq!(
+        app.scroll_from_bottom, 7,
+        "a delta never pulls a frozen reader back to the end"
+    );
+
+    // A frame that keeps the same document length leaves the frozen offset alone.
+    app.hold_frozen_transcript_scroll(44);
+    assert_eq!(app.scroll_from_bottom, 7);
+
+    // The document getting shorter above the window keeps the window where it is, too.
+    app.hold_frozen_transcript_scroll(41);
+    assert_eq!(
+        app.scroll_from_bottom, 4,
+        "rows that left above the window are given back"
+    );
+}
+
+#[test]
+fn a_reader_back_at_the_end_follows_the_output_again() {
+    let mut app = test_app();
+    app.wheel_scroll_lines = Some(3);
+    app.transcript_rows = 10;
+    app.document_rows = 40;
+
+    app.scroll_with_wheel(-1, false);
+    assert_eq!(app.transcript_frozen_scroll, Some(3));
+
+    app.scroll_with_wheel(1, false);
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(
+        app.transcript_frozen_scroll, None,
+        "a wheel back to the end releases the frozen window"
+    );
+
+    app.document_rows = 40;
+    app.hold_frozen_transcript_scroll(44);
+    assert_eq!(app.scroll_from_bottom, 0, "a follower stays at the end");
+
+    // New rows keep a follower at the end: the next delta follows at once.
+    app.follow_stream_output();
+    assert_eq!(app.scroll_from_bottom, 0);
+}
+
+#[test]
+fn a_frozen_window_stays_put_across_model_and_tool_output() {
+    let mut app = test_app();
+    app.transcript_rows = 10;
+    app.document_rows = 30;
+    app.scroll_from_bottom = 6;
+    app.freeze_transcript_scroll();
+
+    // Tool output reaches the same helper as text deltas.
+    app.handle_agent_event(AgentEvent::ToolCallOutput {
+        id: "call-1".to_owned(),
+        delta: "line\n".to_owned(),
+        truncated: false,
+    });
+    assert_eq!(app.scroll_from_bottom, 6, "tool output keeps the window");
+
+    app.handle_agent_event(AgentEvent::Warning {
+        message: "a provider warning".to_owned(),
+    });
+    assert_eq!(
+        app.scroll_from_bottom, 6,
+        "a warning is output below the window, so it does not pull the reader down"
+    );
+
+    app.hold_frozen_transcript_scroll(34);
+    assert_eq!(app.scroll_from_bottom, 10);
+    assert_eq!(app.transcript_frozen_scroll, Some(10));
+
+    let _ = &mut app;
+}
