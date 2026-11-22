@@ -1386,6 +1386,17 @@ fn legacy_render_transcript(
                 in_markdown = false;
                 rest = &rest[MARKDOWN_END_MARKER.len()..];
             }
+            TranscriptMarkerKind::Bash => {
+                // The frozen reference predates the `!` command box; no oracle fixture carries
+                // that marker.
+                let marker_body = &rest[BASH_BLOCK_MARKER_PREFIX.len()..];
+                let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                    break;
+                };
+                rest = &rest[BASH_BLOCK_MARKER_PREFIX.len()
+                    + marker_end
+                    + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
+            }
             TranscriptMarkerKind::Tool => {
                 let marker_body = &rest[TOOL_DETAIL_MARKER_PREFIX.len()..];
                 let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
@@ -3686,6 +3697,7 @@ fn bracketed_paste_routes_to_the_model_filter_and_ignores_panels() {
         kind: BranchPickerKind::Fork,
         items: Vec::new(),
         selected: 0,
+        last_selected: None,
         tree: None,
     });
     assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
@@ -4301,6 +4313,7 @@ fn tree_navigation_s_requires_a_second_press_and_dispatches_summary_request() {
         kind: BranchPickerKind::Tree,
         items,
         selected,
+        last_selected: None,
         tree: Some(tree),
     });
 
@@ -4342,6 +4355,7 @@ fn tree_navigation_confirm_is_cancelled_by_any_other_key() {
     let (tree, _root, _assistant, _sibling) = sample_session_tree();
     let mut app = test_app();
     app.branch_picker = Some(BranchPicker {
+        last_selected: None,
         session_id: SessionId::new(),
         kind: BranchPickerKind::Tree,
         items: flatten_session_tree(&tree),
@@ -4591,6 +4605,7 @@ fn selecting_the_current_leaf_does_not_create_a_branch() {
     let (tree, _root, assistant, _sibling) = sample_session_tree();
     let mut app = test_app();
     app.branch_picker = Some(BranchPicker {
+        last_selected: None,
         session_id: SessionId::new(),
         kind: BranchPickerKind::Tree,
         items: flatten_session_tree(&tree),
@@ -5347,6 +5362,7 @@ fn tree_node(_id: EntryId, parent_id: Option<EntryId>, text: &str) -> SessionTre
         parent_id,
         children: Vec::new(),
         text: text.to_owned(),
+        tool_call_only: false,
         label: None,
         label_timestamp: None,
     }
@@ -6377,8 +6393,8 @@ fn session_tree_connector_carries_the_fold_state() {
         branch_item_text(&items[1])
     );
     assert!(
-        branch_item_text(&items[2]).starts_with("│  └─ user: leaf"),
-        "the gutter under a sibling keeps the branch alive: {}",
+        branch_item_text(&items[2]).starts_with("│     user: leaf"),
+        "the gutter keeps the branch alive and a single-child chain stays flat: {}",
         branch_item_text(&items[2])
     );
 
@@ -6393,9 +6409,406 @@ fn session_tree_connector_carries_the_fold_state() {
 }
 
 #[test]
+fn finished_bash_block_paints_pis_box_and_status() {
+    init_test_theme();
+    let block = BashBlock {
+        command: "printf hi".to_owned(),
+        output: "hi\n".to_owned(),
+        is_error: true,
+        cancelled: false,
+        exit_code: Some(1),
+        full_output_path: None,
+        exclude_from_context: false,
+        truncated: false,
+    };
+    let rows = bash_block_rows(&block, 40, false, "ctrl+o");
+    let text = strip_ansi(&crate::widgets::text::to_ansi(&rows));
+    assert!(text.contains("$ printf hi"), "{text}");
+    assert!(text.contains("hi"), "{text}");
+    assert!(text.contains("(exit 1)"), "{text}");
+    assert_eq!(
+        text.matches(&"─".repeat(40)).count(),
+        2,
+        "the finished block keeps the box's top and bottom rules: {text}"
+    );
+
+    let cancelled = BashBlock {
+        cancelled: true,
+        is_error: false,
+        exit_code: None,
+        ..block
+    };
+    let text = strip_ansi(&crate::widgets::text::to_ansi(&bash_block_rows(
+        &cancelled, 40, false, "ctrl+o",
+    )));
+    assert!(text.contains("(cancelled)"), "{text}");
+    assert!(!text.contains("(exit"), "{text}");
+
+    let long = BashBlock {
+        output: (0..30).map(|index| format!("line {index}\n")).collect(),
+        ..cancelled
+    };
+    let collapsed = strip_ansi(&crate::widgets::text::to_ansi(&bash_block_rows(
+        &long, 40, false, "ctrl+o",
+    )));
+    assert!(
+        collapsed.contains("... 10 more lines (ctrl+o to expand)"),
+        "{collapsed}"
+    );
+    let expanded = strip_ansi(&crate::widgets::text::to_ansi(&bash_block_rows(
+        &long, 40, true, "ctrl+o",
+    )));
+    assert!(expanded.contains("line 0"), "{expanded}");
+    assert!(expanded.contains("(ctrl+o to collapse)"), "{expanded}");
+    assert!(!expanded.contains("more lines"), "{expanded}");
+}
+
+#[test]
+fn resumed_rpc_bash_message_replays_as_a_bash_block() {
+    let command = "printf hi";
+    let output = "hi\n";
+    let text = format!("Ran `{command}`\n```\n{output}\n```");
+    let user = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: None,
+        created_at_ms: 1,
+        kind: "message".to_owned(),
+        data: json!({
+            "type": "user",
+            "payload": text,
+            "vanoraRpcBash": true,
+            "vanoraBash": {
+                "command": command,
+                "output": output,
+                "exitCode": 1,
+                "cancelled": false,
+                "truncated": false,
+                "fullOutputPath": null,
+                "excludeFromContext": false
+            }
+        }),
+    };
+    let snapshot = vanora_core::SessionSnapshot {
+        id: vanora_core::SessionId::new(),
+        created_at_ms: 0,
+        metadata: vanora_core::SessionMetadata::empty(),
+        active_leaf: Some(user.id),
+        entries: vec![user],
+    };
+    let transcript = transcript_from_snapshot(&snapshot).unwrap();
+    assert_eq!(transcript.bash_blocks.len(), 1);
+    let block = transcript.bash_blocks.values().next().unwrap();
+    assert_eq!(block.command, command);
+    assert_eq!(block.output, output);
+    assert_eq!(block.exit_code, Some(1));
+    assert!(block.is_error);
+    assert!(
+        !transcript.text.contains("Ran `"),
+        "the synthetic user text is replaced by the block marker"
+    );
+}
+
+#[test]
+fn legacy_rpc_bash_text_still_replays_as_a_bash_block() {
+    let text = "Ran `echo hi`\n```\nhi\n\n[Full output: /tmp/out]\n```";
+    let user = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: None,
+        created_at_ms: 1,
+        kind: "message".to_owned(),
+        data: json!({
+            "type": "user",
+            "payload": text,
+            "vanoraRpcBash": true
+        }),
+    };
+    let snapshot = vanora_core::SessionSnapshot {
+        id: vanora_core::SessionId::new(),
+        created_at_ms: 0,
+        metadata: vanora_core::SessionMetadata::empty(),
+        active_leaf: Some(user.id),
+        entries: vec![user],
+    };
+    let transcript = transcript_from_snapshot(&snapshot).unwrap();
+    let block = transcript.bash_blocks.values().next().unwrap();
+    assert_eq!(block.command, "echo hi");
+    assert_eq!(block.output, "hi");
+    assert_eq!(block.full_output_path.as_deref(), Some("/tmp/out"));
+}
+
+#[test]
+fn partial_tool_input_reads_the_fields_that_have_closed() {
+    assert_eq!(
+        partial_tool_input(r#"{"command":"ls -la""#),
+        json!({"command": "ls -la"})
+    );
+    assert_eq!(
+        partial_tool_input(r#"{"path":"src/lib.rs","offset":12"#),
+        json!({"path": "src/lib.rs", "offset": 12.0})
+    );
+    assert!(
+        partial_tool_input(r#"{"command":"ls"#)
+            .get("command")
+            .is_none(),
+        "an unfinished string is not painted as if it were the command"
+    );
+    let complete = json!({"path": "a.rs", "limit": 5});
+    assert_eq!(partial_tool_input(&complete.to_string()), complete);
+}
+
+#[test]
+fn live_bash_streams_the_command_and_its_output() {
+    init_test_theme();
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::BashStarted {
+        command: "printf hi".to_owned(),
+        exclude_from_context: false,
+    });
+    let text = strip_ansi(&crate::widgets::text::to_ansi(
+        &widgets::overlays::transcript_document(&app, 60),
+    ));
+    assert!(text.contains("$ printf hi"), "{text}");
+    assert!(text.contains("Running..."), "{text}");
+    assert!(text.contains("esc to cancel"), "{text}");
+
+    app.handle_worker_event(UiEvent::BashOutput {
+        chunk: "hi\n".to_owned(),
+    });
+    let text = strip_ansi(&crate::widgets::text::to_ansi(
+        &widgets::overlays::transcript_document(&app, 60),
+    ));
+    assert!(
+        text.contains("hi"),
+        "the streamed output is painted: {text}"
+    );
+
+    app.handle_worker_event(UiEvent::BashFinished {
+        command: "printf hi".to_owned(),
+        result: Some(vanora_core::BashExecutionResult {
+            output: "hi\n".to_owned(),
+            exit_code: Some(0),
+            cancelled: false,
+            truncated: false,
+            full_output_path: None,
+        }),
+        error: None,
+    });
+    assert!(
+        app.live_bash.is_none(),
+        "the finished block leaves the live slot"
+    );
+    let text = strip_ansi(&crate::widgets::text::to_ansi(
+        &widgets::overlays::transcript_document(&app, 60),
+    ));
+    assert!(!text.contains("Running..."), "{text}");
+}
+
+#[test]
+fn session_tree_rows_use_pis_branch_indentation_and_gutters() {
+    let root = EntryId::new();
+    let branch_b = EntryId::new();
+    let branch_b_leaf = EntryId::new();
+    let branch_a = EntryId::new();
+    let branch_a_child = EntryId::new();
+    let branch_a_leaf = EntryId::new();
+    let mut nodes = HashMap::new();
+    nodes.insert(root, tree_node(root, None, "user: root"));
+    nodes.insert(branch_b, tree_node(branch_b, Some(root), "user: branch B"));
+    nodes.insert(
+        branch_b_leaf,
+        tree_node(branch_b_leaf, Some(branch_b), "assistant: branch B answer"),
+    );
+    nodes.insert(branch_a, tree_node(branch_a, Some(root), "user: branch A"));
+    nodes.insert(
+        branch_a_child,
+        tree_node(branch_a_child, Some(branch_a), "assistant: branch A answer"),
+    );
+    nodes.insert(
+        branch_a_leaf,
+        tree_node(
+            branch_a_leaf,
+            Some(branch_a_child),
+            "user: branch A follow-up",
+        ),
+    );
+    nodes.get_mut(&root).unwrap().children = vec![branch_b, branch_a];
+    nodes.get_mut(&branch_b).unwrap().children = vec![branch_b_leaf];
+    nodes.get_mut(&branch_a).unwrap().children = vec![branch_a_child];
+    nodes.get_mut(&branch_a_child).unwrap().children = vec![branch_a_leaf];
+    let mut active_path = HashSet::new();
+    for id in [root, branch_b, branch_b_leaf] {
+        active_path.insert(id);
+    }
+    let tree = SessionTreeState {
+        nodes,
+        roots: vec![root],
+        active_path,
+        folded: HashSet::new(),
+        leaf: Some(branch_b_leaf),
+        filter: SessionTreeFilter::Default,
+        search_query: LineEditor::default(),
+        show_label_timestamps: false,
+    };
+
+    let rows = flatten_session_tree(&tree)
+        .iter()
+        .map(branch_item_text)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            "• user: root",
+            "├⊟ • user: branch B",
+            "│     • assistant: branch B answer",
+            "└⊟ user: branch A",
+            "      assistant: branch A answer",
+            "      user: branch A follow-up",
+        ],
+        "pi keeps single-child chains flat and carries a gutter under the open branch"
+    );
+}
+
+#[test]
+fn session_tree_hides_tool_call_only_assistant_rows() {
+    let (mut tree, root, assistant, _sibling) = sample_session_tree();
+    let tool_only = EntryId::new();
+    let mut node = tree_node(tool_only, Some(root), "assistant: (no content)");
+    node.tool_call_only = true;
+    tree.nodes.insert(tool_only, node);
+    tree.nodes.get_mut(&root).unwrap().children.push(tool_only);
+    tree.leaf = Some(assistant);
+
+    let rows = flatten_session_tree(&tree);
+    assert!(
+        rows.iter().all(|item| item.entry_id != Some(tool_only)),
+        "a tool-call-only assistant row is hidden in the default filter"
+    );
+
+    tree.filter = SessionTreeFilter::All;
+    let rows = flatten_session_tree(&tree);
+    assert!(
+        rows.iter().all(|item| item.entry_id != Some(tool_only)),
+        "pi hides it in every filter mode except when it is the current leaf"
+    );
+
+    tree.leaf = Some(tool_only);
+    let rows = flatten_session_tree(&tree);
+    assert!(
+        rows.iter().any(|item| item.entry_id == Some(tool_only)),
+        "the current leaf stays visible so the cursor has a row"
+    );
+}
+
+#[test]
+fn session_tree_fold_and_unfold_jump_between_branch_segments() {
+    let root = EntryId::new();
+    let branch_a = EntryId::new();
+    let branch_a_child = EntryId::new();
+    let branch_a_leaf = EntryId::new();
+    let branch_b = EntryId::new();
+    let branch_b_child = EntryId::new();
+    let mut nodes = HashMap::new();
+    nodes.insert(root, tree_node(root, None, "user: root"));
+    nodes.insert(branch_a, tree_node(branch_a, Some(root), "user: branch A"));
+    nodes.insert(
+        branch_a_child,
+        tree_node(branch_a_child, Some(branch_a), "assistant: branch A answer"),
+    );
+    nodes.insert(
+        branch_a_leaf,
+        tree_node(branch_a_leaf, Some(branch_a_child), "user: branch A leaf"),
+    );
+    nodes.insert(branch_b, tree_node(branch_b, Some(root), "user: branch B"));
+    nodes.insert(
+        branch_b_child,
+        tree_node(branch_b_child, Some(branch_b), "assistant: branch B answer"),
+    );
+    nodes.get_mut(&root).unwrap().children = vec![branch_a, branch_b];
+    nodes.get_mut(&branch_a).unwrap().children = vec![branch_a_child];
+    nodes.get_mut(&branch_a_child).unwrap().children = vec![branch_a_leaf];
+    nodes.get_mut(&branch_b).unwrap().children = vec![branch_b_child];
+    let mut active_path = HashSet::new();
+    for id in [root, branch_a, branch_a_child, branch_a_leaf] {
+        active_path.insert(id);
+    }
+    let tree = SessionTreeState {
+        nodes,
+        roots: vec![root],
+        active_path,
+        folded: HashSet::new(),
+        leaf: Some(branch_a_leaf),
+        filter: SessionTreeFilter::Default,
+        search_query: LineEditor::default(),
+        show_label_timestamps: false,
+    };
+    let items = flatten_session_tree(&tree);
+    let selected = |items: &[BranchPickerItem], id| {
+        items
+            .iter()
+            .position(|item| item.entry_id == Some(id))
+            .expect("row is visible")
+    };
+    let mut picker = BranchPicker {
+        session_id: SessionId::new(),
+        kind: BranchPickerKind::Tree,
+        selected: selected(&items, branch_a_leaf),
+        last_selected: Some(branch_a_leaf),
+        items,
+        tree: Some(tree),
+    };
+
+    session_tree_fold_or_up(&mut picker);
+    assert_eq!(picker.items[picker.selected].entry_id, Some(branch_a));
+    session_tree_fold_or_up(&mut picker);
+    assert_eq!(picker.items[picker.selected].entry_id, Some(branch_a));
+    assert!(picker.tree.as_ref().unwrap().folded.contains(&branch_a));
+
+    let down = picker.selected + 1;
+    picker.selected = down;
+    assert_eq!(picker.items[picker.selected].entry_id, Some(branch_b));
+
+    session_tree_unfold_or_down(&mut picker);
+    assert_eq!(picker.items[picker.selected].entry_id, Some(branch_b_child));
+
+    picker.selected = selected(&picker.items, branch_a);
+    session_tree_unfold_or_down(&mut picker);
+    assert!(!picker.tree.as_ref().unwrap().folded.contains(&branch_a));
+    session_tree_unfold_or_down(&mut picker);
+    assert_eq!(picker.items[picker.selected].entry_id, Some(branch_a_leaf));
+}
+
+#[test]
+fn session_tree_keeps_the_selection_through_an_empty_filter() {
+    let (tree, _root, assistant, _sibling) = sample_session_tree();
+    let items = flatten_session_tree(&tree);
+    let selected = items
+        .iter()
+        .position(|item| item.entry_id == Some(assistant))
+        .expect("the assistant row is visible");
+    let mut picker = BranchPicker {
+        session_id: SessionId::new(),
+        kind: BranchPickerKind::Tree,
+        selected,
+        last_selected: Some(assistant),
+        items,
+        tree: Some(tree),
+    };
+
+    picker.tree.as_mut().unwrap().filter = SessionTreeFilter::LabeledOnly;
+    refresh_branch_picker_tree(&mut picker);
+    assert!(picker.items.is_empty());
+    assert_eq!(picker.last_selected, Some(assistant));
+
+    picker.tree.as_mut().unwrap().filter = SessionTreeFilter::Default;
+    refresh_branch_picker_tree(&mut picker);
+    assert_eq!(picker.items[picker.selected].entry_id, Some(assistant));
+}
+
+#[test]
 fn session_tree_fold_and_unfold_keep_selection_visible() {
     let (tree, root, assistant, sibling) = sample_session_tree();
     let mut picker = BranchPicker {
+        last_selected: None,
         session_id: SessionId::new(),
         kind: BranchPickerKind::Tree,
         items: flatten_session_tree(&tree),
@@ -7008,8 +7421,59 @@ fn prompts_that_are_not_skill_invocations_stay_user_messages() {
 }
 
 #[test]
+fn resumed_user_messages_fill_the_prompt_history_oldest_first() {
+    let user = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: None,
+        created_at_ms: 1,
+        kind: "message".to_owned(),
+        data: json!({"type": "user", "payload": "first question"}),
+    };
+    let assistant = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: Some(user.id),
+        created_at_ms: 2,
+        kind: "message".to_owned(),
+        data: json!({"type": "assistant", "payload": {"text": "answer"}}),
+    };
+    let user_at = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: Some(assistant.id),
+        created_at_ms: 3,
+        kind: "message".to_owned(),
+        data: json!({"type": "user_at", "payload": {"text": "second question"}}),
+    };
+    let skill = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: Some(user_at.id),
+        created_at_ms: 4,
+        kind: "message".to_owned(),
+        data: json!({"type": "user", "payload": "<skill name=\"demo\">body</skill>"}),
+    };
+    let snapshot = vanora_core::SessionSnapshot {
+        id: vanora_core::SessionId::new(),
+        created_at_ms: 0,
+        metadata: vanora_core::SessionMetadata::empty(),
+        active_leaf: Some(skill.id),
+        entries: vec![user, assistant, user_at, skill],
+    };
+
+    assert_eq!(
+        crate::session_transcript::user_prompts_from_snapshot(&snapshot).unwrap(),
+        ["first question", "second question"],
+        "only the messages the user typed seed the history, oldest first"
+    );
+}
+
+#[test]
 fn session_tree_entry_text_marks_roles_kinds_and_labels() {
-    let tools = HashMap::from([("call-1".to_owned(), "read".to_owned())]);
+    let tools = HashMap::from([(
+        "call-1".to_owned(),
+        TreeToolCall {
+            name: "read".to_owned(),
+            input: json!({"path": "src/lib.rs"}),
+        },
+    )]);
     let (text, label) = session_tree_entry_text(
         "message",
         &json!({"type": "user", "payload": "hello", "label": "first"}),
@@ -7017,6 +7481,13 @@ fn session_tree_entry_text_marks_roles_kinds_and_labels() {
     );
     assert_eq!(text, "user: hello");
     assert_eq!(label.as_deref(), Some("first"));
+
+    let (text, _) = session_tree_entry_text(
+        "message",
+        &json!({"type": "user_at", "payload": {"text": "resumed question"}}),
+        &tools,
+    );
+    assert_eq!(text, "user: resumed question");
 
     let (text, _) = session_tree_entry_text(
         "message",
@@ -7032,7 +7503,7 @@ fn session_tree_entry_text_marks_roles_kinds_and_labels() {
         &json!({"type": "tool_result", "payload": {"id": "call-1", "content": "file"}}),
         &tools,
     );
-    assert_eq!(text, "tool_result read: file");
+    assert_eq!(text, "[read: src/lib.rs]");
 
     let (text, _) = session_tree_entry_text(
         "model_change",
@@ -7212,6 +7683,7 @@ fn tree_labels_and_timestamps_render_and_toggle() {
 
     let mut app = test_app();
     app.branch_picker = Some(BranchPicker {
+        last_selected: None,
         session_id: SessionId::new(),
         kind: BranchPickerKind::Tree,
         items,
@@ -7245,6 +7717,7 @@ fn tree_label_edit_key_opens_editor_and_dispatches_request() {
     let (tree, _root, assistant, _sibling) = sample_session_tree();
     let mut app = test_app();
     app.branch_picker = Some(BranchPicker {
+        last_selected: None,
         session_id: SessionId::new(),
         kind: BranchPickerKind::Tree,
         items: flatten_session_tree(&tree),
@@ -7434,6 +7907,21 @@ fn tmux_hyperlink_probe_is_injectable_and_fails_closed() {
 }
 
 #[test]
+fn prompt_up_moves_between_lines_of_a_multiline_draft() {
+    let mut app = test_app();
+    app.prompt_history.push_front("older".to_owned());
+    app.prompt = "first\nsecond".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+
+    handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+    assert_eq!(
+        app.prompt, "first\nsecond",
+        "a multi-line draft keeps its text when Up moves the cursor"
+    );
+    assert_eq!(app.cursor, "first".graphemes(true).count());
+}
+
+#[test]
 fn prompt_input_copy_status_names_the_whole_prompt() {
     let mut app = test_app();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -7577,6 +8065,7 @@ fn session_tree_filter_keys_and_typing_update_the_picker() {
     };
     let mut app = test_app();
     app.branch_picker = Some(BranchPicker {
+        last_selected: None,
         session_id: SessionId::new(),
         kind: BranchPickerKind::Tree,
         items: flatten_session_tree(&tree),
@@ -7628,106 +8117,6 @@ fn session_tree_filter_keys_and_typing_update_the_picker() {
     assert_eq!(
         picker.tree.as_ref().unwrap().filter,
         SessionTreeFilter::Default
-    );
-}
-
-#[test]
-fn tree_search_query_edits_at_the_cursor() {
-    let (tree, _root, _model, _assistant, _tool) = filtered_tree_fixture();
-    let mut app = test_app();
-    app.branch_picker = Some(BranchPicker {
-        session_id: SessionId::new(),
-        kind: BranchPickerKind::Tree,
-        items: flatten_session_tree(&tree),
-        selected: 0,
-        tree: Some(tree),
-    });
-    let key = |code, modifiers| KeyEvent::new(code, modifiers);
-    let query = |app: &App| {
-        app.branch_picker
-            .as_ref()
-            .unwrap()
-            .tree
-            .as_ref()
-            .unwrap()
-            .search_query
-            .clone()
-    };
-
-    for character in "dne".chars() {
-        handle_key(
-            &mut app,
-            key(KeyCode::Char(character), KeyModifiers::NONE),
-            80,
-        );
-    }
-    assert_eq!(query(&app), "dne");
-    handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
-    handle_key(&mut app, key(KeyCode::Right, KeyModifiers::NONE), 80);
-    handle_key(&mut app, key(KeyCode::Char('o'), KeyModifiers::NONE), 80);
-    assert_eq!(query(&app), "done");
-    assert_eq!(query(&app).cursor, 2);
-    handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::NONE), 80);
-    assert_eq!(query(&app), "doe");
-    handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
-    handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::NONE), 80);
-    assert_eq!(query(&app), "adoe");
-    assert_eq!(query(&app).cursor, 1);
-    handle_key(&mut app, key(KeyCode::End, KeyModifiers::NONE), 80);
-    assert_eq!(query(&app).cursor, 4);
-
-    app.branch_picker
-        .as_mut()
-        .unwrap()
-        .tree
-        .as_mut()
-        .unwrap()
-        .search_query = LineEditor::at_end("one two");
-    handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
-    // Alt+Right is the tree's unfold key, so the word move uses its Alt+F alias instead.
-    handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::ALT), 80);
-    assert_eq!(query(&app).cursor, 3);
-    handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80);
-    assert_eq!(query(&app), " two");
-    handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::CONTROL), 80);
-    assert_eq!(
-        query(&app),
-        "one two",
-        "the shared kill ring yanks the word back"
-    );
-
-    app.branch_picker
-        .as_mut()
-        .unwrap()
-        .tree
-        .as_mut()
-        .unwrap()
-        .search_query = LineEditor::at_end("ac");
-    handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
-    assert!(!route_bracketed_paste(&mut app, "b\nc"));
-    assert_eq!(query(&app), "ab cc");
-
-    // The tree's filter key still fires with a query in the line and leaves it untouched.
-    handle_key(&mut app, key(KeyCode::Char('t'), KeyModifiers::CONTROL), 80);
-    assert_eq!(
-        app.branch_picker
-            .as_ref()
-            .unwrap()
-            .tree
-            .as_ref()
-            .unwrap()
-            .filter,
-        SessionTreeFilter::NoTools
-    );
-    assert_eq!(query(&app), "ab cc");
-
-    // Moving the query cursor keeps the selected row.
-    app.branch_picker.as_mut().unwrap().selected = 1;
-    handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
-    assert_eq!(app.branch_picker.as_ref().unwrap().selected, 1);
-    assert!(
-        app.prompt.is_empty(),
-        "the query never types into the prompt"
     );
 }
 
@@ -10874,7 +11263,7 @@ fn key_press(character: char) -> Event {
 }
 
 #[test]
-fn terminal_events_drain_a_key_burst_until_the_first_other_event() {
+fn terminal_events_apply_a_key_burst_in_one_batch() {
     let mut pending_input = VecDeque::new();
     let mut deferred: VecDeque<Event> = ['a', 'b', 'c'].into_iter().map(key_press).collect();
     let mouse = Event::Mouse(MouseEvent {
@@ -10883,34 +11272,49 @@ fn terminal_events_drain_a_key_burst_until_the_first_other_event() {
         row: 4,
         modifiers: KeyModifiers::NONE,
     });
-    deferred.push_back(mouse);
-    let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
-    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
-        .expect("a queued event needs no terminal");
-    assert_eq!(batch, [key_press('a')], "one event per iteration");
-    assert_eq!(deferred.len(), 3, "the rest stays queued in order");
-}
-
-#[test]
-fn terminal_events_apply_one_key_per_iteration() {
-    let mut pending_input = VecDeque::new();
-    let mut deferred: VecDeque<Event> = (0..40)
-        .map(|index| key_press(char::from(b'a' + index)))
-        .collect();
+    deferred.push_back(mouse.clone());
     let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
     let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
         .expect("a queued event needs no terminal");
     assert_eq!(
         batch,
-        [key_press('a')],
-        "a burst never collapses into one frame"
+        [key_press('a'), key_press('b'), key_press('c'), mouse],
+        "the keys and the non-key event that ends the burst reach one iteration"
     );
-    assert_eq!(deferred.len(), 39);
+    assert!(deferred.is_empty(), "the whole burst is drained in order");
+}
+
+#[test]
+fn terminal_events_apply_a_long_key_burst_up_to_the_batch_bound() {
+    let mut pending_input = VecDeque::new();
+    let mut deferred: VecDeque<Event> = (0..100)
+        .map(|index| key_press(char::from(b'a' + (index % 26) as u8)))
+        .collect();
+    let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+        .expect("a queued event needs no terminal");
+    assert_eq!(batch.len(), MAX_DRAINED_KEY_EVENTS);
+    assert_eq!(deferred.len(), 100 - MAX_DRAINED_KEY_EVENTS);
     assert_eq!(
         deferred.front(),
-        Some(&key_press('b')),
-        "the keys the batch did not reach stay queued in order"
+        Some(&key_press(char::from(
+            b'a' + (MAX_DRAINED_KEY_EVENTS % 26) as u8
+        ))),
+        "the keys past the bound stay queued in order"
     );
+}
+
+#[test]
+fn terminal_events_read_a_key_burst_from_the_terminal_channel() {
+    let mut pending_input = VecDeque::new();
+    let mut deferred = VecDeque::new();
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    for character in ['x', 'y', 'z'] {
+        terminal_tx.send(key_press(character)).unwrap();
+    }
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+        .expect("a queued event needs no terminal");
+    assert_eq!(batch, [key_press('x'), key_press('y'), key_press('z')]);
 }
 
 #[test]

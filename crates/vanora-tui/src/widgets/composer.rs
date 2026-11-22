@@ -882,6 +882,7 @@ mod tests {
         let branch_picker = |kind: BranchPickerKind| {
             let mut app = test_app();
             app.branch_picker = Some(BranchPicker {
+                last_selected: None,
                 session_id: SessionId::new(),
                 kind,
                 items: Vec::new(),

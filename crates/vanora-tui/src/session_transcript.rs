@@ -8,6 +8,53 @@ pub(crate) fn transcript_from_session(
     transcript_from_snapshot(&snapshot)
 }
 
+/// The transcript and the user messages a resumed session should seed the prompt history with,
+/// from one read of the session file.
+pub(crate) fn transcript_and_prompts_from_session(
+    store: &vanora_core::SessionStore,
+    id: vanora_core::SessionId,
+) -> Result<(Transcript, Vec<String>)> {
+    let snapshot = store.load(id)?;
+    let prompts = user_prompts_from_snapshot(&snapshot)?;
+    Ok((transcript_from_snapshot(&snapshot)?, prompts))
+}
+
+/// The text of every user message on the active branch, oldest first. Pi fills the editor history
+/// from the rendered user messages when it restores a session, so Up walks the sent messages of
+/// the session, not only the ones submitted in this process. Skill invocations are skipped: their
+/// body is a system payload, not a message the user typed.
+pub(crate) fn user_prompts_from_snapshot(
+    snapshot: &vanora_core::SessionSnapshot,
+) -> Result<Vec<String>> {
+    let mut prompts = Vec::new();
+    for entry in snapshot.active_branch()? {
+        if entry.kind != "message" {
+            continue;
+        }
+        let Some(kind) = entry.data.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !matches!(kind, "user" | "user_with_images" | "user_at") {
+            continue;
+        }
+        let payload = entry.data.get("payload");
+        let text = payload
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                payload
+                    .and_then(|value| value.get("text"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(sanitize_terminal_text)
+            .unwrap_or_default();
+        if text.trim().is_empty() || parse_skill_message(&text).is_some() {
+            continue;
+        }
+        prompts.push(text);
+    }
+    Ok(prompts)
+}
+
 pub(crate) fn transcript_from_snapshot(
     snapshot: &vanora_core::SessionSnapshot,
 ) -> Result<Transcript> {
@@ -43,6 +90,10 @@ pub(crate) fn transcript_from_snapshot(
                         .and_then(|value| value.get("images"))
                         .and_then(serde_json::Value::as_array)
                         .is_some_and(|images| !images.is_empty());
+                if let Some(block) = session_bash_block(&entry.data) {
+                    transcript.record_bash_block(block);
+                    continue;
+                }
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     if let Some((name, content)) = parse_skill_message(&text) {
@@ -147,6 +198,94 @@ pub(crate) fn transcript_from_snapshot(
         }
     }
     Ok(transcript)
+}
+
+/// The `!` block a persisted user message replays: the structured payload written next to the
+/// synthetic `Ran ...` message, or that text parsed back for sessions written before the payload.
+fn session_bash_block(data: &serde_json::Value) -> Option<BashBlock> {
+    if let Some(block) = data
+        .get(vanora_core::RPC_BASH_DATA_FIELD)
+        .and_then(bash_block_from_metadata)
+    {
+        return Some(block);
+    }
+    if !data
+        .get("vanoraRpcBash")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let payload = data.get("payload")?;
+    let text = payload
+        .as_str()
+        .or_else(|| payload.get("text").and_then(serde_json::Value::as_str))?;
+    parse_rpc_bash_text(text)
+}
+
+fn bash_block_from_metadata(value: &serde_json::Value) -> Option<BashBlock> {
+    let command = value.get("command")?.as_str()?.to_owned();
+    let exit_code = value
+        .get("exitCode")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok());
+    let cancelled = value
+        .get("cancelled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(BashBlock {
+        command,
+        output: value
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        is_error: exit_code.is_some_and(|code| code != 0) && !cancelled,
+        cancelled,
+        exit_code,
+        full_output_path: value
+            .get("fullOutputPath")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        exclude_from_context: value
+            .get("excludeFromContext")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        truncated: value
+            .get("truncated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// Parse the synthetic user text `Ran \`cmd\`\n```\noutput\n```` into a bash block. The legacy
+/// form has no exit status, so the box shows only what the text carried.
+fn parse_rpc_bash_text(text: &str) -> Option<BashBlock> {
+    let rest = text.strip_prefix("Ran `")?;
+    let command_end = rest.find('`')?;
+    let command = rest[..command_end].to_owned();
+    let body = rest[command_end + 1..].trim_start();
+    let body = body.strip_prefix("```")?.trim_start_matches('\n');
+    let body = body.strip_suffix("```")?.trim_end_matches('\n');
+    let (output, full_output_path) = match body.rsplit_once("\n\n[Full output: ") {
+        Some((output, path)) => (output, path.strip_suffix(']').map(str::to_owned)),
+        None => (body, None),
+    };
+    let output = if output == "(no output)" {
+        String::new()
+    } else {
+        output.to_owned()
+    };
+    Some(BashBlock {
+        command,
+        output,
+        is_error: false,
+        cancelled: false,
+        exit_code: None,
+        full_output_path,
+        exclude_from_context: false,
+        truncated: false,
+    })
 }
 
 /// The name and body of a user message that starts with pi's `<skill name="…">…</skill>` block.

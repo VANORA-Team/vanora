@@ -455,16 +455,24 @@ impl SessionMode {
 
     /// Loads a stored session and its transcript. Both parse the whole session file, so callers
     /// hand this to the blocking pool instead of running it on the event loop.
-    fn load_resumed_session(&self, session_id: SessionId) -> Result<(AgentSession, Transcript)> {
+    fn load_resumed_session(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(AgentSession, Transcript, Vec<String>)> {
         match self {
-            Self::Local(local) => Ok((
-                AgentSession::resume(
-                    local.settings.run_config(),
-                    local.settings.store.clone(),
-                    session_id,
-                )?,
-                transcript_from_session(&local.settings.store, session_id)?,
-            )),
+            Self::Local(local) => {
+                let (transcript, prompts) =
+                    transcript_and_prompts_from_session(&local.settings.store, session_id)?;
+                Ok((
+                    AgentSession::resume(
+                        local.settings.run_config(),
+                        local.settings.store.clone(),
+                        session_id,
+                    )?,
+                    transcript,
+                    prompts,
+                ))
+            }
             Self::Remote(_) => bail!("resume is not available for remote tabs"),
         }
     }
@@ -475,6 +483,7 @@ impl SessionMode {
         id: usize,
         session: AgentSession,
         transcript: Transcript,
+        prompts: Vec<String>,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
         match self {
@@ -493,6 +502,9 @@ impl SessionMode {
                     event_tx,
                 });
                 tab.app.transcript.merge_history_after_header(transcript);
+                for prompt in prompts {
+                    tab.app.add_prompt_history(&prompt);
+                }
                 Ok(tab)
             }
             Self::Remote(_) => bail!("resume is not available for remote tabs"),
@@ -505,7 +517,7 @@ impl SessionMode {
         &self,
         source_id: SessionId,
         point: BranchPoint,
-    ) -> Result<(AgentSession, Transcript)> {
+    ) -> Result<(AgentSession, Transcript, Vec<String>)> {
         match self {
             Self::Local(local) => {
                 let at = match point {
@@ -518,8 +530,9 @@ impl SessionMode {
                     local.settings.store.clone(),
                     branch.id,
                 )?;
-                let transcript = transcript_from_session(&local.settings.store, branch.id)?;
-                Ok((session, transcript))
+                let (transcript, prompts) =
+                    transcript_and_prompts_from_session(&local.settings.store, branch.id)?;
+                Ok((session, transcript, prompts))
             }
             Self::Remote(_) => bail!("branch selection is not available for remote tabs"),
         }
@@ -530,7 +543,7 @@ type ModelCatalogRefreshResult = std::result::Result<Vec<PromptAutocompleteItem>
 
 /// A stored session loaded off the event loop, or why it could not be. Boxed in [`UiEvent`] because
 /// the session and its transcript are far larger than the other payloads.
-type ResumedSessionResult = std::result::Result<(AgentSession, Transcript), String>;
+type ResumedSessionResult = std::result::Result<(AgentSession, Transcript, Vec<String>), String>;
 
 enum UiEvent {
     PromptAutocompleteResults {
@@ -683,6 +696,13 @@ enum UiEvent {
         level: Option<String>,
         error: Option<String>,
         uncertain: bool,
+    },
+    BashStarted {
+        command: String,
+        exclude_from_context: bool,
+    },
+    BashOutput {
+        chunk: String,
     },
     BashFinished {
         command: String,
@@ -1880,6 +1900,9 @@ struct BranchPicker {
     kind: BranchPickerKind,
     items: Vec<BranchPickerItem>,
     selected: usize,
+    /// The last entry the cursor sat on, kept across a filter or search that hides it so the
+    /// cursor returns to it when the entry becomes visible again.
+    last_selected: Option<EntryId>,
     tree: Option<SessionTreeState>,
 }
 
@@ -1906,6 +1929,9 @@ struct TreeRow {
     prefix: String,
     /// The `⊞ ` marker of a folded root, which has no connector to carry its fold state.
     fold_marker: &'static str,
+    /// Whether this row is a branch segment start: it has visible children and its visible parent
+    /// branches, so the fold key folds it.
+    foldable: bool,
     /// Whether the entry is on the path to the current leaf.
     on_active_path: bool,
     /// The label pi prints in the warning colour.
@@ -1927,6 +1953,9 @@ struct SessionTreeNode {
     parent_id: Option<EntryId>,
     children: Vec<EntryId>,
     text: String,
+    /// An assistant message that carries only tool calls. Pi hides these rows in every filter
+    /// mode unless the entry is the current leaf.
+    tool_call_only: bool,
     label: Option<String>,
     label_timestamp: Option<String>,
 }
@@ -2384,9 +2413,103 @@ fn next_http_idle_timeout(timeout_ms: u64) -> u64 {
     }
 }
 
+/// One finished `!` command, painted as pi's bordered block.
+#[derive(Clone, Debug)]
+pub(crate) struct BashBlock {
+    pub(crate) command: String,
+    pub(crate) output: String,
+    pub(crate) is_error: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) full_output_path: Option<String>,
+    pub(crate) exclude_from_context: bool,
+    pub(crate) truncated: bool,
+}
+
+/// The rows of one finished `!` command: pi's `BashExecutionComponent` box with the command, the
+/// last 20 output rows, the hidden-line count, and the exit/cancel/truncation notice.
+fn bash_block_rows(
+    block: &BashBlock,
+    width: usize,
+    expanded: bool,
+    expand_key: &str,
+) -> Vec<Line<'static>> {
+    let color = if block.exclude_from_context {
+        "dim"
+    } else {
+        "bashMode"
+    };
+    let width = width.max(1);
+    let rule = || text::line(vec![text::span(theme::fg(color), "─".repeat(width))]);
+    let mut header = text::span(
+        theme::fg(color),
+        format!("$ {}", sanitize_single_line(&block.command)),
+    );
+    header.style = header.style.add_modifier(Modifier::BOLD);
+    let mut rows = vec![rule(), text::line(vec![header])];
+    let output = sanitize_terminal_text(&block.output);
+    let lines = output.lines().collect::<Vec<_>>();
+    let hidden = lines.len().saturating_sub(20);
+    let visible = if expanded {
+        lines.as_slice()
+    } else {
+        &lines[lines.len().saturating_sub(20)..]
+    };
+    if !visible.is_empty() {
+        rows.push(Line::default());
+        for line in visible {
+            rows.push(text::line(vec![text::span(
+                theme::fg("muted"),
+                (*line).to_owned(),
+            )]));
+        }
+    }
+    let mut status = Vec::new();
+    if hidden > 0 {
+        status.push(text::line(vec![text::span(
+            theme::fg("muted"),
+            if expanded {
+                format!("({expand_key} to collapse)")
+            } else {
+                format!("... {hidden} more lines ({expand_key} to expand)")
+            },
+        )]));
+    }
+    if block.cancelled {
+        status.push(text::line(vec![text::span(
+            theme::fg("warning"),
+            "(cancelled)",
+        )]));
+    } else if block.is_error
+        && let Some(code) = block.exit_code
+    {
+        status.push(text::line(vec![text::span(
+            theme::fg("error"),
+            format!("(exit {code})"),
+        )]));
+    }
+    if block.truncated
+        && let Some(path) = block.full_output_path.as_deref()
+    {
+        status.push(text::line(vec![text::span(
+            theme::fg("warning"),
+            format!("Output truncated. Full output: {path}"),
+        )]));
+    }
+    if !status.is_empty() {
+        rows.push(Line::default());
+        rows.extend(status);
+    }
+    rows.push(rule());
+    rows
+}
+
 struct Transcript {
     text: String,
     tool_details: BTreeMap<u64, ToolCallDetails>,
+    /// The finished `!` command blocks placed by their marker in `text`.
+    bash_blocks: BTreeMap<u64, BashBlock>,
+    next_bash_id: u64,
     call_detail_ids: HashMap<String, u64>,
     next_detail_id: u64,
     image_preview_count: usize,
@@ -2414,6 +2537,8 @@ impl Default for Transcript {
         Self {
             text: String::new(),
             tool_details: BTreeMap::new(),
+            bash_blocks: BTreeMap::new(),
+            next_bash_id: 0,
             call_detail_ids: HashMap::new(),
             next_detail_id: 0,
             image_preview_count: 0,
@@ -2430,6 +2555,8 @@ impl Default for Transcript {
 }
 
 const TOOL_DETAIL_MARKER_PREFIX: &str = "\u{e000}vanora-tool:";
+/// One finished `!` command block; the payload is the block id.
+const BASH_BLOCK_MARKER_PREFIX: &str = "\u{e000}vanora-bash:";
 const TRANSCRIPT_IMAGE_MARKER_PREFIX: &str = "\u{e000}vanora-image:";
 const TOOL_DETAIL_MARKER_SUFFIX: char = '\u{e001}';
 const MARKDOWN_MARKER_PREFIX: &str = "\u{e000}vanora-md:";
@@ -2463,6 +2590,10 @@ const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
 const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
 const MAX_MESSAGE_IMAGE_PREVIEWS: usize = 3;
 const MAX_TOOL_OUTPUT_UPDATE_BYTES: usize = 50 * 1024;
+/// The live `!` output kept for painting; the final result still holds the whole output.
+const MAX_LIVE_BASH_BYTES: usize = 50 * 1024;
+/// The live `!` lines kept for the box preview.
+const MAX_LIVE_BASH_LINES: usize = 2_000;
 const MAX_TOOL_OUTPUT_UPDATE_LINES: usize = 2_000;
 const MAX_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_DECODED_BYTES: u64 = 64 * 1024 * 1024;
@@ -2499,8 +2630,9 @@ impl Transcript {
     /// marker prefix: streaming text pays this on every delta.
     fn escape_reserved_markers(value: &str) -> String {
         const ESCAPED_PREFIX: &str = "\u{e000}vanora-text:";
-        const PREFIXES: [&str; 5] = [
+        const PREFIXES: [&str; 6] = [
             TOOL_DETAIL_MARKER_PREFIX,
+            BASH_BLOCK_MARKER_PREFIX,
             TRANSCRIPT_IMAGE_MARKER_PREFIX,
             MARKDOWN_MARKER_PREFIX,
             TRANSCRIPT_THEME_STYLE_MARKER_PREFIX,
@@ -2574,6 +2706,21 @@ impl Transcript {
 
     fn end_thinking(&mut self) {
         self.text.push_str(THINKING_END_MARKER);
+        self.note_text_change();
+    }
+
+    /// Places one finished `!` command in the transcript as a bordered block. The marker keeps its
+    /// position when later text arrives, so the box stays where the command ran instead of moving
+    /// to the tail of the document.
+    fn record_bash_block(&mut self, block: BashBlock) {
+        self.next_bash_id = self.next_bash_id.saturating_add(1).max(1);
+        let id = self.next_bash_id;
+        self.bash_blocks.insert(id, block);
+        self.text.push('\n');
+        self.text.push_str(&format!(
+            "{BASH_BLOCK_MARKER_PREFIX}{id}{TOOL_DETAIL_MARKER_SUFFIX}"
+        ));
+        self.text.push('\n');
         self.note_text_change();
     }
 
@@ -2981,7 +3128,8 @@ impl Transcript {
                     }
                     TranscriptBlockKind::RawText
                     | TranscriptBlockKind::Markdown
-                    | TranscriptBlockKind::Thinking => true,
+                    | TranscriptBlockKind::Thinking
+                    | TranscriptBlockKind::Bash => true,
                 }
         }));
         let mut dirty_from = None;
@@ -3370,6 +3518,7 @@ enum TranscriptBlockKind {
     RawText,
     Markdown,
     Tool(u64),
+    Bash,
     Thinking,
 }
 
@@ -3941,6 +4090,47 @@ impl Transcript {
                         atom.append(&widgets::text::raw_rows("[invalid tool details marker]"));
                     }
                 }
+                TranscriptMarkerKind::Bash => {
+                    let marker_body = &marker_rest[BASH_BLOCK_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        append_transcript_piece(
+                            &mut atom,
+                            marker_rest,
+                            0,
+                            marker_rest.len(),
+                            state.in_markdown,
+                            &mut state.markdown,
+                            width,
+                            state.thinking.current.is_some(),
+                            false,
+                        );
+                        atom.text_end = limit;
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = limit;
+                        continue;
+                    };
+                    let marker_id = &marker_body[..marker_end];
+                    atom.text_end = marker_start
+                        + BASH_BLOCK_MARKER_PREFIX.len()
+                        + marker_end
+                        + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+                    match marker_id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| self.bash_blocks.get(&id))
+                    {
+                        Some(block) => {
+                            atom.kind = TranscriptBlockKind::Bash;
+                            atom.append(&bash_block_rows(
+                                block,
+                                width,
+                                key.all_tool_details_expanded,
+                                &key.tool_details_key,
+                            ));
+                        }
+                        None => atom.append(&widgets::text::raw_rows("[bash block unavailable]")),
+                    }
+                }
                 TranscriptMarkerKind::Image => {
                     let marker_body = &marker_rest[TRANSCRIPT_IMAGE_MARKER_PREFIX.len()..];
                     let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
@@ -4303,6 +4493,8 @@ fn next_transcript_marker(text: &str) -> Option<(usize, TranscriptMarkerKind)> {
         let rest = &text[position..];
         let kind = if rest.starts_with(TOOL_DETAIL_MARKER_PREFIX) {
             TranscriptMarkerKind::Tool
+        } else if rest.starts_with(BASH_BLOCK_MARKER_PREFIX) {
+            TranscriptMarkerKind::Bash
         } else if rest.starts_with(TRANSCRIPT_IMAGE_MARKER_PREFIX) {
             TranscriptMarkerKind::Image
         } else if rest.starts_with(MARKDOWN_START_MARKER) {
@@ -5489,6 +5681,16 @@ struct App {
     queue_modes_initialized: bool,
     workspace_root: Option<PathBuf>,
     bash_running: bool,
+    /// The `!` command still running, streamed above the transcript tail until it finishes.
+    live_bash: Option<LiveBash>,
+}
+
+/// The live output of one `!` command, painted as a box while the command runs.
+#[derive(Clone, Debug)]
+struct LiveBash {
+    command: String,
+    output: String,
+    exclude_from_context: bool,
 }
 
 #[cfg(test)]
@@ -6077,8 +6279,8 @@ fn resumed_tab(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     loaded: ResumedSessionResult,
 ) -> std::result::Result<Tab, String> {
-    loaded.and_then(|(session, transcript)| {
-        mode.create_tab_from_resumed(id, session, transcript, event_tx.clone())
+    loaded.and_then(|(session, transcript, prompts)| {
+        mode.create_tab_from_resumed(id, session, transcript, prompts, event_tx.clone())
             .map_err(|error| format!("{error:#}"))
     })
 }
@@ -6096,9 +6298,14 @@ fn place_branched_tab(
     prompt: Option<String>,
 ) {
     match result {
-        Ok((session, transcript)) => {
-            match mode.create_tab_from_resumed(*next_tab_id, session, transcript, event_tx.clone())
-            {
+        Ok((session, transcript, prompts)) => {
+            match mode.create_tab_from_resumed(
+                *next_tab_id,
+                session,
+                transcript,
+                prompts,
+                event_tx.clone(),
+            ) {
                 Ok(mut tab) => {
                     if let Some(prompt) = prompt {
                         tab.app.set_prompt(prompt);
@@ -6430,6 +6637,7 @@ impl App {
             queue_modes_initialized: false,
             workspace_root: None,
             bash_running: false,
+            live_bash: None,
         }
     }
 
@@ -7948,17 +8156,18 @@ impl App {
                             if items.is_empty() {
                                 self.status = "No session entries to show".to_owned();
                             } else {
-                                let selected = tree
-                                    .leaf
-                                    .and_then(|leaf| {
-                                        items.iter().position(|item| item.entry_id == Some(leaf))
-                                    })
-                                    .unwrap_or(0);
+                                let selected = crate::commands::tree_nearest_visible_index(
+                                    &tree, &items, tree.leaf,
+                                )
+                                .unwrap_or(items.len().saturating_sub(1));
+                                let last_selected =
+                                    items.get(selected).and_then(|item| item.entry_id);
                                 self.branch_picker = Some(BranchPicker {
                                     session_id: SessionId::new(),
                                     kind: BranchPickerKind::Tree,
                                     items,
                                     selected,
+                                    last_selected,
                                     tree: Some(tree),
                                 });
                                 self.status = "Session tree (remote, read-only)".to_owned();
@@ -8178,48 +8387,72 @@ impl App {
                     self.status = "Current model does not support thinking".to_owned();
                 }
             }
+            UiEvent::BashStarted {
+                command,
+                exclude_from_context,
+            } => {
+                self.live_bash = Some(LiveBash {
+                    command,
+                    output: String::new(),
+                    exclude_from_context,
+                });
+                self.follow_stream_output();
+            }
+            UiEvent::BashOutput { chunk } => {
+                if let Some(bash) = self.live_bash.as_mut() {
+                    bash.output.push_str(&chunk);
+                    while bash.output.len() > MAX_LIVE_BASH_BYTES {
+                        let drain = bash.output.len() - MAX_LIVE_BASH_BYTES;
+                        let boundary = bash
+                            .output
+                            .char_indices()
+                            .map(|(index, _)| index)
+                            .find(|index| *index >= drain)
+                            .unwrap_or(bash.output.len());
+                        bash.output.drain(..boundary);
+                    }
+                    let newlines = bash.output.bytes().filter(|byte| *byte == b'\n').count();
+                    if newlines > MAX_LIVE_BASH_LINES {
+                        let skip = newlines - MAX_LIVE_BASH_LINES;
+                        let mut seen = 0;
+                        let mut start = 0;
+                        for (index, character) in bash.output.char_indices() {
+                            if character == '\n' {
+                                seen += 1;
+                                if seen == skip {
+                                    start = index + 1;
+                                    break;
+                                }
+                            }
+                        }
+                        bash.output.drain(..start);
+                    }
+                }
+                self.follow_stream_output();
+            }
             UiEvent::BashFinished {
                 command,
                 result,
                 error,
             } => {
                 self.bash_running = false;
+                let exclude_from_context = self
+                    .live_bash
+                    .take()
+                    .is_some_and(|bash| bash.exclude_from_context);
                 if let Some(result) = result {
                     self.finish_assistant_markdown();
-                    self.transcript.push_str("\n");
-                    self.transcript
-                        .push_theme_style("dim", None, &format!("$ {command}"));
-                    self.transcript.push_str("\n");
-                    let output = if result.output.is_empty() {
-                        "(no output)"
-                    } else {
-                        &result.output
-                    };
-                    self.transcript.push_str(&sanitize_terminal_text(output));
-                    if !self.transcript.ends_with('\n') {
-                        self.transcript.push('\n');
-                    }
-                    if let Some(code) = result.exit_code.filter(|code| *code != 0) {
-                        self.transcript.push_theme_style(
-                            "error",
-                            None,
-                            &format!("[exit code {code}]"),
-                        );
-                        self.transcript.push_str("\n");
-                    }
-                    if result.cancelled {
-                        self.transcript
-                            .push_theme_style("warning", None, "[command aborted]");
-                        self.transcript.push_str("\n");
-                    }
-                    if let Some(path) = result.full_output_path.as_deref() {
-                        self.transcript.push_theme_style(
-                            "dim",
-                            None,
-                            &format!("[full output: {path}]"),
-                        );
-                        self.transcript.push_str("\n");
-                    }
+                    self.transcript.record_bash_block(BashBlock {
+                        command: command.clone(),
+                        output: result.output,
+                        is_error: result.exit_code.is_some_and(|code| code != 0)
+                            && !result.cancelled,
+                        cancelled: result.cancelled,
+                        exit_code: result.exit_code,
+                        full_output_path: result.full_output_path,
+                        exclude_from_context,
+                        truncated: result.truncated,
+                    });
                     self.status = if result.cancelled {
                         "Command aborted".to_owned()
                     } else if let Some(code) = result.exit_code.filter(|code| *code != 0) {
@@ -10615,49 +10848,72 @@ impl TerminationSignal {
     }
 }
 
-/// The next terminal event for this loop iteration.
+/// The terminal events one loop iteration applies.
 ///
-/// The startup palette bytes come first, then whatever a handler put back, then one event read
-/// from the terminal: a burst of keys is applied one key per frame instead of all before one
-/// paint, so holding a key still moves the selection step by step and nothing keeps moving after
-/// the key is released. A pointer drag is folded into its newest sample because the handlers
-/// place the pointer by position.
+/// The startup palette bytes come first, then whatever a handler put back, then the events the
+/// terminal already delivered. A key burst is drained as one batch so the loop applies the keys
+/// that arrived before it paints once: pi reads a block of stdin and renders the result, and a
+/// slow paint must not leave keys waiting in the tty after the user released the key. A pointer
+/// drag is folded into its newest sample because the handlers place the pointer by position.
 fn drain_terminal_events(
     deferred: &mut VecDeque<Event>,
     pending_input: &mut VecDeque<u8>,
     terminal_rx: &std::sync::mpsc::Receiver<Event>,
 ) -> Result<Vec<Event>> {
-    // The bytes the startup palette query cached are the oldest input, then the events a handler
-    // put back, then whatever the terminal delivered.
-    if let Some(event) = pending_input_event(pending_input) {
-        return Ok(vec![event]);
+    let mut events = Vec::new();
+    while let Some(event) = pending_input_event(pending_input) {
+        let key = is_key_press(&event);
+        events.push(event);
+        if !key || events.len() >= MAX_DRAINED_KEY_EVENTS {
+            return Ok(events);
+        }
     }
-    if let Some(event) = deferred.pop_front() {
-        return Ok(vec![event]);
+    while let Some(event) = deferred.pop_front() {
+        let key = is_key_press(&event);
+        events.push(event);
+        if !key || events.len() >= MAX_DRAINED_KEY_EVENTS {
+            return Ok(events);
+        }
     }
-    let Ok(event) = terminal_rx.try_recv() else {
-        return Ok(Vec::new());
-    };
-    // A pointer that reports every cell would otherwise queue one frame per sample: a drag would
-    // trail the pointer and keep moving after the button is released. The handlers place the
-    // pointer by position, so only the newest sample is worth painting.
-    if is_pointer_motion(&event) {
-        let mut latest = event;
-        for _ in 0..MAX_COALESCED_MOTION {
-            let Ok(pending) = terminal_rx.try_recv() else {
-                break;
-            };
-            match coalesce_pointer_motion(pending) {
-                Ok(newest) => latest = newest,
-                Err(queued_event) => {
-                    deferred.push_front(queued_event);
+    while events.len() < MAX_DRAINED_KEY_EVENTS {
+        let Ok(event) = terminal_rx.try_recv() else {
+            break;
+        };
+        if is_pointer_motion(&event) {
+            let mut latest = event;
+            for _ in 0..MAX_COALESCED_MOTION {
+                let Ok(pending) = terminal_rx.try_recv() else {
                     break;
+                };
+                match coalesce_pointer_motion(pending) {
+                    Ok(newest) => latest = newest,
+                    Err(queued_event) => {
+                        deferred.push_front(queued_event);
+                        break;
+                    }
                 }
             }
+            events.push(latest);
+            break;
         }
-        return Ok(vec![latest]);
+        let key = is_key_press(&event);
+        events.push(event);
+        if !key {
+            break;
+        }
     }
-    Ok(vec![event])
+    Ok(events)
+}
+
+/// The most key presses one loop iteration applies before it paints.
+const MAX_DRAINED_KEY_EVENTS: usize = 64;
+
+/// Whether `event` is a key the prompt or a picker applies.
+fn is_key_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key) if matches!(key.kind, crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat)
+    )
 }
 
 /// The most motion samples one loop iteration folds into a single paint.
@@ -11671,6 +11927,85 @@ fn format_token_count(count: u64) -> String {
     } else {
         format!("{}M", count.saturating_add(500_000) / 1_000_000)
     }
+}
+
+/// The string value of one field in a JSON object whose text is still streaming, once its closing
+/// quote has arrived. Anything after an incomplete string is left out.
+fn partial_json_string_field(arguments: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = arguments.find(&needle)? + needle.len();
+    let mut rest = arguments[start..].trim_start();
+    rest = rest.strip_prefix(':')?.trim_start();
+    rest = rest.strip_prefix('"')?;
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' => return Some(value),
+            '\\' => {
+                let escaped = chars.next()?;
+                value.push(match escaped {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    '"' => '"',
+                    '\\' => '\\',
+                    '/' => '/',
+                    other => other,
+                });
+            }
+            character => value.push(character),
+        }
+    }
+    None
+}
+
+fn partial_json_number_field(arguments: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\"");
+    let start = arguments.find(&needle)? + needle.len();
+    let rest = arguments[start..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let digits = rest
+        .chars()
+        .take_while(|character| {
+            character.is_ascii_digit() || matches!(character, '-' | '.' | 'e' | 'E' | '+')
+        })
+        .collect::<String>();
+    digits.parse().ok()
+}
+
+/// The arguments a streaming tool call has completed so far. The full JSON is used once it
+/// parses; before that, every closed scalar field lets the card paint the call instead of waiting
+/// for the whole assistant message.
+fn partial_tool_input(arguments: &str) -> Value {
+    if let Ok(value) = serde_json::from_str::<Value>(arguments) {
+        return value;
+    }
+    let mut input = serde_json::Map::new();
+    for key in [
+        "command",
+        "path",
+        "file_path",
+        "pattern",
+        "action",
+        "sessionId",
+        "content",
+        "description",
+    ] {
+        if let Some(value) = partial_json_string_field(arguments, key) {
+            input.insert(key.to_owned(), Value::String(value));
+        }
+    }
+    for key in ["offset", "limit", "timeout", "yieldMs"] {
+        if let Some(value) = partial_json_number_field(arguments, key) {
+            input.insert(key.to_owned(), json!(value));
+        }
+    }
+    Value::Object(input)
 }
 
 fn streaming_arguments_preview(arguments: &str) -> String {
@@ -12860,6 +13195,7 @@ fn blank_preview_cells(frame: &mut Frame, area: Rect, offset: u16) {
 #[derive(Clone, Copy)]
 enum TranscriptMarkerKind {
     Tool,
+    Bash,
     Image,
     MarkdownStart,
     MarkdownEnd,

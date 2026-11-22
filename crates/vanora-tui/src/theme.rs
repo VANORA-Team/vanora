@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use palette::{Okhsl, OklabHue, Oklch, Srgb, convert::FromColorUnclamped};
 use ratatui::style::{Color, Style};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
@@ -1000,10 +1000,12 @@ fn infer_appearance(background: Option<TerminalColor>) -> Appearance {
 }
 
 /// Terminal colors reported by the terminal: its background and its ANSI 0-15 palette.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct TerminalPalette {
     pub(crate) background: (u8, u8, u8),
-    pub(crate) colors: [(u8, u8, u8); 16],
+    /// The ANSI 0-15 colors, when the terminal reported all sixteen. A terminal that reports only
+    /// its background still gets the generated system theme; pi does the same.
+    pub(crate) colors: Option<[(u8, u8, u8); 16]>,
 }
 
 // ============================================================================
@@ -2382,9 +2384,11 @@ pub(crate) fn system_theme_with_palette(
     palette: Option<&TerminalPalette>,
 ) -> Theme {
     match palette {
-        Some(palette) => {
-            system_theme_from_colors(appearance, Some(palette.background), Some(&palette.colors))
-        }
+        Some(palette) => system_theme_from_colors(
+            appearance,
+            Some(palette.background),
+            palette.colors.as_ref(),
+        ),
         None => system_theme_from_colors(appearance, None, None),
     }
 }
@@ -2396,60 +2400,29 @@ fn indexed_system_theme(appearance: Appearance) -> Theme {
     for token in REQUIRED_TOKENS.iter().chain(OPTIONAL_TOKENS.iter()) {
         colors.insert((*token).to_owned(), TerminalColor::Default);
     }
-    for (token, index) in [
-        ("accent", 6),
-        ("border", 8),
-        ("borderAccent", 6),
-        ("borderMuted", 8),
-        ("success", 2),
-        ("error", 1),
-        ("warning", 3),
-        ("muted", 8),
-        ("dim", 8),
-        ("thinkingText", 8),
-        ("selectedBg", 4),
-        ("searchMatchBg", 3),
-        ("userMessageBg", 4),
-        ("customMessageBg", 5),
-        ("customMessageLabel", 5),
-        ("toolPendingBg", 8),
-        ("toolSuccessBg", 2),
-        ("toolErrorBg", 1),
-        ("toolTitle", 7),
-        ("toolOutput", 8),
-        ("mdHeading", 3),
-        ("mdLink", 6),
-        ("mdLinkUrl", 8),
-        ("mdCode", 5),
-        ("mdCodeBlock", 2),
-        ("mdCodeBlockBorder", 8),
-        ("mdQuote", 8),
-        ("mdQuoteBorder", 8),
-        ("mdHr", 8),
-        ("mdListBullet", 5),
-        ("toolDiffAdded", 2),
-        ("toolDiffRemoved", 1),
-        ("toolDiffContext", 8),
-        ("syntaxComment", 8),
-        ("syntaxKeyword", 6),
-        ("syntaxFunction", 3),
-        ("syntaxVariable", 6),
-        ("syntaxString", 3),
-        ("syntaxNumber", 2),
-        ("syntaxType", 5),
-        ("syntaxOperator", 8),
-        ("syntaxPunctuation", 8),
-        ("bashMode", 2),
-    ] {
-        colors.insert(token.to_owned(), TerminalColor::Indexed(index));
+    // pi's `indexedColors`: a panel must not be pinned to an ANSI index, because the terminal
+    // would paint it with a color that fights its own theme. Panels stay on the terminal
+    // background; body text on its foreground; colored tokens take the family's ANSI slot.
+    for spec in TOKEN_SPECS {
+        if PANELS.contains(&spec.name) {
+            continue;
+        }
+        let index = match spec.name {
+            "text" | "userMessageText" | "customMessageText" | "toolTitle" | "searchMatchText"
+            | "scrollbarThumb" => None,
+            "muted" | "dim" | "thinkingText" | "toolOutput" | "borderMuted" | "syntaxComment"
+            | "syntaxOperator" | "syntaxPunctuation" | "mdLinkUrl" | "mdQuote"
+            | "mdQuoteBorder" | "mdHr" | "mdCodeBlockBorder" | "toolDiffContext"
+            | "scrollbarTrack" | "thinkingOff" => Some(8),
+            _ => Some(spec.palette_slot.unwrap_or(spec.family.slot)),
+        };
+        if let Some(index) = index {
+            colors.insert(
+                spec.name.to_owned(),
+                TerminalColor::Indexed(u8::try_from(index).unwrap_or(8)),
+            );
+        }
     }
-    colors.insert("text".to_owned(), TerminalColor::Default);
-    colors.insert("userMessageText".to_owned(), TerminalColor::Default);
-    colors.insert("customMessageText".to_owned(), TerminalColor::Default);
-    colors.insert("scrollbarTrack".to_owned(), TerminalColor::Indexed(8));
-    colors.insert("scrollbarThumb".to_owned(), TerminalColor::Default);
-    colors.insert("searchMatchText".to_owned(), TerminalColor::Default);
-    colors.insert("thinkingMax".to_owned(), TerminalColor::Indexed(1));
     Theme {
         name: SYSTEM_THEME_NAME.to_owned(),
         appearance,
@@ -2619,10 +2592,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn system_theme_generates_from_a_background_without_a_palette() {
+        let theme = system_theme_from_colors(Appearance::Dark, Some((0x1e, 0x1e, 0x2e)), None);
+        assert!(
+            matches!(
+                theme.colors.get("userMessageBg"),
+                Some(TerminalColor::Rgb(..))
+            ),
+            "a background alone is enough to generate the panel colors"
+        );
+        assert_ne!(
+            theme.colors.get("userMessageBg"),
+            Some(&TerminalColor::Indexed(4)),
+            "the panel is not pinned to ANSI blue"
+        );
+    }
+
+    #[test]
+    fn indexed_system_theme_keeps_panels_on_the_terminal_default() {
+        let theme = indexed_system_theme(Appearance::Dark);
+        for token in PANELS {
+            assert_eq!(
+                theme.colors.get(token),
+                Some(&TerminalColor::Default),
+                "{token} must use the terminal background, not a fixed ANSI index"
+            );
+        }
+        assert_eq!(
+            theme.colors.get("accent"),
+            Some(&TerminalColor::Indexed(5)),
+            "accent keeps pi's violet palette slot"
+        );
+    }
+
     fn catppuccin_mocha_palette() -> TerminalPalette {
         TerminalPalette {
             background: (0x1e, 0x1e, 0x2e),
-            colors: [
+            colors: Some([
                 (0x45, 0x47, 0x5a),
                 (0xf3, 0x8b, 0xa8),
                 (0xa6, 0xe3, 0xa1),
@@ -2639,14 +2646,14 @@ mod tests {
                 (0xcb, 0xa6, 0xf7),
                 (0x94, 0xe2, 0xd5),
                 (0xa6, 0xad, 0xc8),
-            ],
+            ]),
         }
     }
 
     fn catppuccin_latte_palette() -> TerminalPalette {
         TerminalPalette {
             background: (0xef, 0xf1, 0xf5),
-            colors: [
+            colors: Some([
                 (0x5c, 0x5f, 0x77),
                 (0xd2, 0x0f, 0x39),
                 (0x40, 0xa0, 0x2b),
@@ -2663,7 +2670,7 @@ mod tests {
                 (0x88, 0x39, 0xef),
                 (0x17, 0x92, 0x99),
                 (0xbc, 0xc0, 0xcc),
-            ],
+            ]),
         }
     }
 
@@ -2945,11 +2952,16 @@ mod tests {
     }
 
     #[test]
-    fn system_theme_without_palette_keeps_fixed_ansi_indices() {
+    fn system_theme_without_palette_keeps_panels_on_the_terminal_default() {
         let theme = system_theme_with_palette(Appearance::Dark, None);
         assert_eq!(theme.colors.len(), 56);
-        assert_eq!(theme.colors.get("accent"), Some(&TerminalColor::Indexed(6)));
-        assert_eq!(theme.colors.get("border"), Some(&TerminalColor::Indexed(8)));
+        assert_eq!(
+            theme.colors.get("userMessageBg"),
+            Some(&TerminalColor::Default),
+            "pi leaves the user band on the terminal background"
+        );
+        assert_eq!(theme.colors.get("accent"), Some(&TerminalColor::Indexed(5)));
+        assert_eq!(theme.colors.get("border"), Some(&TerminalColor::Indexed(4)));
         assert_eq!(
             theme.colors.get("success"),
             Some(&TerminalColor::Indexed(2))

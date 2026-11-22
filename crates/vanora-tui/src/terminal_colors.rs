@@ -16,7 +16,8 @@
 //! keeps the existing `COLORFGBG`/ANSI-index fallback in the theme module.
 
 use std::{
-    io,
+    fs, io,
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -47,12 +48,52 @@ pub(crate) fn query() -> Option<TerminalPalette> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend_from_slice(&pending);
         }
-        palette
+        match palette {
+            Some(palette) => {
+                // Keep the last answered palette for the next launch. A terminal that answers
+                // once and then misses the query must not fall back to ANSI indices and repaint
+                // the whole UI in a different palette.
+                save_palette(palette);
+                Some(palette)
+            }
+            None => load_palette(),
+        }
     }
     #[cfg(not(unix))]
     {
-        None
+        load_palette()
     }
+}
+
+/// The cached terminal palette, beside the settings file. The cache is only a fallback: a
+/// successful query always replaces it.
+fn cache_path() -> Option<PathBuf> {
+    crate::user_config_dir()
+        .ok()
+        .map(|directory| directory.join("terminal-colors.json"))
+}
+
+fn save_palette(palette: TerminalPalette) {
+    let Some(path) = cache_path() else {
+        return;
+    };
+    let _ = save_palette_at(&path, &palette);
+}
+
+fn load_palette() -> Option<TerminalPalette> {
+    load_palette_at(&cache_path()?)
+}
+
+fn save_palette_at(path: &Path, palette: &TerminalPalette) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_vec(palette)?)
+}
+
+fn load_palette_at(path: &Path) -> Option<TerminalPalette> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Take the input bytes that arrived while the palette query was running.
@@ -244,10 +285,12 @@ impl PaletteReplies {
 
     fn palette(&self) -> Option<TerminalPalette> {
         let background = self.background?;
-        let mut colors = [(0, 0, 0); PALETTE_SIZE];
-        for (slot, color) in colors.iter_mut().zip(self.colors.iter()) {
-            *slot = (*color)?;
-        }
+        let colors = self
+            .colors
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|colors| colors.try_into().ok());
         Some(TerminalPalette { background, colors })
     }
 
@@ -457,6 +500,29 @@ mod tests {
     }
 
     #[test]
+    fn the_last_palette_round_trips_through_the_cache() {
+        let directory =
+            std::env::temp_dir().join(format!("vanora-terminal-colors-{}", std::process::id()));
+        let path = directory.join("terminal-colors.json");
+        let palette = TerminalPalette {
+            background: (0x1e, 0x1e, 0x2e),
+            colors: Some([(0x0a, 0x0b, 0x0c); 16]),
+        };
+        save_palette_at(&path, &palette).unwrap();
+        assert_eq!(load_palette_at(&path), Some(palette));
+
+        let background_only = TerminalPalette {
+            background: (0xef, 0xf1, 0xf5),
+            colors: None,
+        };
+        save_palette_at(&path, &background_only).unwrap();
+        assert_eq!(load_palette_at(&path), Some(background_only));
+        fs::write(&path, b"{not json").unwrap();
+        assert_eq!(load_palette_at(&path), None);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn parses_rgb_and_hex_osc_values() {
         assert_eq!(
             parse_osc_color_value(b"rgb:1e1e/1e1e/2e2e"),
@@ -530,17 +596,19 @@ mod tests {
         let (palette, pending) = read_chunks(&chunks);
         let palette = palette.expect("complete replies assemble a palette");
         assert_eq!(palette.background, (0x1e, 0x1e, 0x2e));
-        assert_eq!(palette.colors, [(0x0a, 0x0b, 0x0c); 16]);
+        assert_eq!(palette.colors, Some([(0x0a, 0x0b, 0x0c); 16]));
         assert!(pending.is_empty(), "replies must not leak into input");
     }
 
     #[test]
-    fn a_partial_palette_is_not_a_palette() {
+    fn a_background_without_the_full_palette_still_builds_the_system_theme() {
         let bytes = complete_replies();
         // Drop ANSI color 15.
         let without_last = &bytes[..bytes.len() - "\x1b]4;15;#0a0b0c\x07\x1b[?1;2c".len()];
         let (palette, _) = read_chunks(&[without_last, b"\x1b[?1;2c"]);
-        assert_eq!(palette, None);
+        let palette = palette.expect("the background alone is enough");
+        assert_eq!(palette.background, (0x1e, 0x1e, 0x2e));
+        assert_eq!(palette.colors, None);
     }
 
     #[test]

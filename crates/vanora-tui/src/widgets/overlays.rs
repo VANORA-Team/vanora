@@ -155,9 +155,55 @@ fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) {
     // An open access or durable panel replaces the transcript body and takes over the rows below
     // it, so the streamed calls and the interaction prompt are not shown with it.
     if app.access_panel.is_none() && app.durable_panel.is_none() {
+        push_block(lines, live_bash(app, width));
         push_block(lines, streaming_tool_calls(app, width));
         push_block(lines, interaction(app));
     }
+}
+
+/// The `!` command still running: pi's bordered box, command row, the live output tail, and the
+/// loader line with the cancel key.
+fn live_bash(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(bash) = &app.live_bash else {
+        return Vec::new();
+    };
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let color = if bash.exclude_from_context {
+        "dim"
+    } else {
+        "bashMode"
+    };
+    let width = usize::from(width.max(1));
+    let rule = || text::line(vec![text::span(theme::fg(color), "─".repeat(width))]);
+    let mut rows = vec![rule()];
+    let mut header = vec![text::span(
+        theme::fg(color),
+        format!("$ {}", sanitize_single_line(&bash.command)),
+    )];
+    header[0].style = header[0].style.add_modifier(Modifier::BOLD);
+    rows.push(text::line(header));
+    let output = sanitize_terminal_text(&bash.output);
+    let lines = output.lines().collect::<Vec<_>>();
+    if !lines.is_empty() {
+        rows.push(blank_row());
+        for line in lines.iter().rev().take(20).rev() {
+            rows.push(text::line(vec![text::span(
+                theme::fg("muted"),
+                (*line).to_owned(),
+            )]));
+        }
+    }
+    let cancel = primary_display_keys(&app.keymap.current(), keymap::SELECT_CANCEL);
+    let spinner = SPINNER[app.spinner_frame % SPINNER.len()];
+    rows.push(text::line(vec![
+        text::span(theme::fg(color), spinner),
+        text::span(
+            theme::fg("muted"),
+            format!(" Running... ({cancel} to cancel)"),
+        ),
+    ]));
+    rows.push(rule());
+    rows
 }
 
 /// Appends the rows the dock pins above the editor, recording the rows a mouse event can hit.
@@ -543,8 +589,7 @@ fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
         }
         // A partial JSON argument cannot be parsed as a value; the card still paints the call's
         // title and pending background, and the raw arguments stay available in the detail view.
-        let input = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            .unwrap_or_else(|_| serde_json::json!({}));
+        let input = crate::partial_tool_input(&call.arguments);
         let detail = ToolCallDetails {
             name: call.name.clone(),
             input,
@@ -1257,35 +1302,114 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
     rows
 }
 
-/// The tree help items in pi's `{keys} {label}` shape: every key comes from the current keymap,
-/// and a step without a key keeps its word alone.
+/// Pi's help-key text: one key per action, compacted when the keys share a modifier prefix, with
+/// the arrow names turned into glyphs.
+fn tree_key_text(keymap: &keymap::Keymap, actions: &[&str]) -> String {
+    let keys = actions
+        .iter()
+        .filter_map(|action| keymap.action_keys(action).into_iter().next())
+        .map(|key| key.to_lowercase())
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        return String::new();
+    }
+    if keys.len() == 1 {
+        return tree_key_token(&keys[0]);
+    }
+    let prefix_of = |key: &str| {
+        key.rfind('+')
+            .map_or_else(String::new, |index| key[..=index].to_owned())
+    };
+    let prefix = prefix_of(&keys[0]);
+    if !prefix.is_empty() && keys.iter().all(|key| prefix_of(key) == prefix) {
+        let suffixes = keys
+            .iter()
+            .map(|key| tree_key_token(&key[prefix.len()..]))
+            .collect::<Vec<_>>();
+        format!("{prefix}{}", suffixes.join("/"))
+    } else {
+        keys.iter()
+            .map(|key| tree_key_token(key))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+/// The last segment of a key name as pi prints it: `up`/`down`/`left`/`right` become arrows and
+/// the page keys become `pgup`/`pgdn`.
+fn tree_key_token(key: &str) -> String {
+    let (prefix, token) = key
+        .rfind('+')
+        .map_or(("", key), |index| (&key[..=index], &key[index + 1..]));
+    let prefix = if prefix.starts_with("ctrl+shift+") {
+        prefix.replacen("ctrl+shift+", "shift+ctrl+", 1)
+    } else {
+        prefix.to_owned()
+    };
+    let prefix = prefix.as_str();
+    let token = match token {
+        "up" => "↑",
+        "down" => "↓",
+        "left" => "←",
+        "right" => "→",
+        "pageup" => "pgup",
+        "pagedown" => "pgdn",
+        other => other,
+    };
+    format!("{prefix}{token}")
+}
+
+/// The tree help items in pi's `{keys} {label}` shape, in pi's order.
 fn tree_help_items(app: &App) -> Vec<String> {
     let keymap = app.keymap.current();
     let step = |actions: &[&str], label: &'static str| {
-        let keys = actions
-            .iter()
-            .map(|action| primary_display_keys(&keymap, action))
-            .collect::<Vec<_>>()
-            .join("/");
+        let keys = tree_key_text(&keymap, actions);
         if keys.is_empty() {
             label.to_owned()
         } else {
             format!("{keys} {label}")
         }
     };
+    let filters = tree_key_text(
+        &keymap,
+        &[
+            keymap::TREE_FILTER_DEFAULT,
+            keymap::TREE_FILTER_NO_TOOLS,
+            keymap::TREE_FILTER_USER_ONLY,
+            keymap::TREE_FILTER_LABELED_ONLY,
+            keymap::TREE_FILTER_ALL,
+        ],
+    );
+    let cycle = tree_key_text(
+        &keymap,
+        &[
+            keymap::TREE_FILTER_CYCLE_FORWARD,
+            keymap::TREE_FILTER_CYCLE_BACKWARD,
+        ],
+    );
     vec![
-        "type to search".to_owned(),
         step(&[keymap::SELECT_UP, keymap::SELECT_DOWN], "move"),
-        step(&[keymap::SELECT_PAGE_UP, keymap::SELECT_PAGE_DOWN], "page"),
+        step(
+            &[keymap::EDITOR_CURSOR_LEFT, keymap::EDITOR_CURSOR_RIGHT],
+            "page",
+        ),
         step(
             &[keymap::TREE_FOLD_OR_UP, keymap::TREE_UNFOLD_OR_DOWN],
-            "fold",
+            "branch",
         ),
+        step(&[keymap::MESSAGE_COPY], "copy"),
         step(&[keymap::TREE_EDIT_LABEL], "label"),
-        step(&[keymap::TREE_TOGGLE_LABEL_TIMESTAMP], "label times"),
-        step(&[keymap::TREE_FILTER_CYCLE_FORWARD], "filter"),
-        step(&[keymap::SELECT_CONFIRM], "open"),
-        step(&[keymap::SELECT_CANCEL], "cancel"),
+        step(&[keymap::TREE_TOGGLE_LABEL_TIMESTAMP], "label time"),
+        if filters.is_empty() {
+            "filters".to_owned()
+        } else {
+            format!("filters {filters}")
+        },
+        if cycle.is_empty() {
+            "cycle".to_owned()
+        } else {
+            format!("cycle {cycle}")
+        },
     ]
 }
 
@@ -1324,11 +1448,33 @@ fn tree_title_runs() -> Vec<RowRun> {
 
 /// The tree's query line: the shared editable row, with the cursor reversed only while the tree
 /// owns the keys instead of the label editor.
+fn tree_search_runs(line: &LineEditor, focused: bool, width: u16) -> Vec<RowRun> {
+    let prompt = "  Type to search: ";
+    let available = usize::from(width.max(1))
+        .saturating_sub(display_width(prompt))
+        .max(1);
+    let (before, at, after) = query_line_window(line, available);
+    let mut cursor = row_run(
+        Some("accent"),
+        if at.is_empty() { " ".to_owned() } else { at },
+    );
+    cursor.reversed = focused;
+    clip_runs(
+        [
+            row_run(Some("muted"), prompt),
+            row_run(Some("accent"), before),
+            cursor,
+            row_run(Some("accent"), after),
+        ],
+        usize::from(width.max(1)),
+    )
+}
+
 fn tree_search_row(picker: &BranchPicker, focused: bool, width: u16) -> Option<Line<'static>> {
     picker
         .tree
         .as_ref()
-        .map(|tree| runs_row(query_row_runs(&tree.search_query, width, focused)))
+        .map(|tree| runs_row(tree_search_runs(&tree.search_query, focused, width)))
 }
 
 /// The columns kept in front of the tree body while the row pans: the `› ` cursor.
@@ -1703,6 +1849,20 @@ fn fork_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
     rows
 }
 
+/// The tree rows pi keeps visible: half the terminal, at least five.
+fn tree_visible_rows() -> usize {
+    #[cfg(test)]
+    {
+        10
+    }
+    #[cfg(not(test))]
+    {
+        crossterm::terminal::size()
+            .map(|(_, rows)| (usize::from(rows) / 2).max(5))
+            .unwrap_or(10)
+    }
+}
+
 /// The `/tree` picker: pi's title, wrapped help, and search line over the indented rows and the
 /// entry count.
 fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBlock {
@@ -1711,6 +1871,8 @@ fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
     if let Some(row) = tree_search_row(picker, app.tree_label_edit.is_none(), width) {
         rows.push(row);
     }
+    rows.push(picker_border_row(width));
+    rows.push(blank_row());
     if let Some(editor) = &app.tree_label_edit {
         let cursor = editor.cursor.min(editor.text.graphemes(true).count());
         let (before, after) = editor
@@ -1733,13 +1895,16 @@ fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
     if picker.items.is_empty() {
         rows.push(muted_row("  No entries found"));
         rows.push(muted_row(format!("  (0/0){}", tree_status_labels(picker))));
+        rows.push(blank_row());
         return rows;
     }
-    const VISIBLE_PICKER_ITEMS: usize = 10;
+    // pi sizes the tree list to half the terminal, so a tall window shows the same slice it
+    // would. The row fixtures keep a fixed window because they run without a terminal.
+    let visible_items = tree_visible_rows();
     let start = picker
         .selected
-        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+        .saturating_sub(visible_items / 2)
+        .min(picker.items.len().saturating_sub(visible_items));
     let mut window = Vec::new();
     let mut window_items = Vec::new();
     for (index, item) in picker
@@ -1747,7 +1912,7 @@ fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
         .iter()
         .enumerate()
         .skip(start)
-        .take(VISIBLE_PICKER_ITEMS)
+        .take(visible_items)
     {
         if let BranchPickerRow::Tree(tree) = &item.row {
             window_items.push(index);
@@ -1763,6 +1928,7 @@ fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
         picker.items.len(),
         tree_status_labels(picker)
     )));
+    rows.push(blank_row());
     rows
 }
 
@@ -2535,6 +2701,7 @@ mod tests {
             row: BranchPickerRow::Tree(TreeRow {
                 prefix: prefix.to_owned(),
                 fold_marker: "",
+                foldable: false,
                 on_active_path: false,
                 label: None,
                 label_timestamp: None,
@@ -2819,6 +2986,7 @@ mod tests {
                 format!("tree picker selected {label}"),
                 app_with(|app| {
                     app.branch_picker = Some(BranchPicker {
+                        last_selected: None,
                         session_id: SessionId::new(),
                         kind: BranchPickerKind::Tree,
                         items: tree_items(3),
@@ -2832,6 +3000,7 @@ mod tests {
             "tree picker filtered with no items".to_owned(),
             app_with(|app| {
                 app.branch_picker = Some(BranchPicker {
+                    last_selected: None,
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Tree,
                     items: Vec::new(),
@@ -2844,6 +3013,7 @@ mod tests {
             "tree picker scrolled".to_owned(),
             app_with(|app| {
                 app.branch_picker = Some(BranchPicker {
+                    last_selected: None,
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Tree,
                     items: tree_items(13),
@@ -2856,6 +3026,7 @@ mod tests {
             "tree picker label editor".to_owned(),
             app_with(|app| {
                 app.branch_picker = Some(BranchPicker {
+                    last_selected: None,
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Tree,
                     items: tree_items(3),
@@ -2873,6 +3044,7 @@ mod tests {
             "fork picker".to_owned(),
             app_with(|app| {
                 app.branch_picker = Some(BranchPicker {
+                    last_selected: None,
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Fork,
                     items: fork_items(3),
@@ -3120,6 +3292,7 @@ mod tests {
                     }),
                 ));
                 app.branch_picker = Some(BranchPicker {
+                    last_selected: None,
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Tree,
                     items: tree_items(12),
@@ -3455,6 +3628,7 @@ mod tests {
                 Some(PickerMouseTarget::Tree),
                 app_with(|app| {
                     app.branch_picker = Some(BranchPicker {
+                        last_selected: None,
                         session_id: SessionId::new(),
                         kind: BranchPickerKind::Tree,
                         items: tree_items(3),
@@ -3469,6 +3643,7 @@ mod tests {
                 Some(PickerMouseTarget::Fork),
                 app_with(|app| {
                     app.branch_picker = Some(BranchPicker {
+                        last_selected: None,
                         session_id: SessionId::new(),
                         kind: BranchPickerKind::Fork,
                         items: fork_items(3),
@@ -3553,8 +3728,8 @@ mod tests {
                     .iter()
                     .filter(|row| row_text(row) == border)
                     .count(),
-                2,
-                "{label}: the picker draws one border above and one below"
+                if label == "tree" { 3 } else { 2 },
+                "{label}: the picker draws its frame, and the tree its separate search rule"
             );
             let title_row = row_text(&rows[panel.start + 1]);
             assert!(
@@ -4124,6 +4299,13 @@ mod tests {
             .expect("the picker paints a query row")
     }
 
+    /// The tree's query row: pi's `  Type to search: ` prefix instead of the shared `> `.
+    fn tree_query_row<'a>(rows: &'a [Line<'a>]) -> &'a Line<'a> {
+        rows.iter()
+            .find(|row| row_text(row).starts_with("  Type to search: "))
+            .expect("the tree paints its search row")
+    }
+
     #[test]
     fn picker_query_rows_paint_the_cursor_at_the_cursor() {
         init_test_theme();
@@ -4160,8 +4342,8 @@ mod tests {
         tree_state.search_query = LineEditor::at("abc", 1);
         let tree = tree_picker_app(tree_items(2), 0, tree_state);
         let rows = branch_picker(&tree, 40);
-        let row = query_row(&rows);
-        assert_eq!(row_text(row), "> abc");
+        let row = tree_query_row(&rows);
+        assert_eq!(row_text(row), "  Type to search: abc");
         assert_eq!(row.spans[2].content.as_ref(), "b");
         assert!(
             row.spans[2].style.add_modifier.contains(Modifier::REVERSED),
@@ -4225,10 +4407,13 @@ mod tests {
         tree_state.search_query = LineEditor::at_end(long);
         let tree = tree_picker_app(tree_items(2), 0, tree_state);
         let rows = branch_picker(&tree, 20);
-        let row = query_row(&rows);
-        assert_eq!(text::line_width(row), 20);
+        let row = tree_query_row(&rows);
         assert!(
-            !row_text(row).starts_with("> 0123"),
+            text::line_width(row) <= 20,
+            "the tree search row stays inside the width"
+        );
+        assert!(
+            !row_text(row).starts_with("  Type to search: 0123"),
             "the tree query pan keeps the cursor visible: {:?}",
             row_text(row)
         );
@@ -4689,6 +4874,7 @@ mod tests {
     ) -> App {
         app_with(|app| {
             app.branch_picker = Some(BranchPicker {
+                last_selected: None,
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Tree,
                 items,
@@ -4728,15 +4914,15 @@ mod tests {
 
         assert_eq!(
             row_text(&rows[2]),
-            "  type to search · up/down move · pageup/pagedown page · alt+left/alt+right fold · shift+l label · shift+t label times · ctrl+o filter · enter open · esc cancel",
-            "the help row carries the tree keys in pi's `keys label` shape"
+            "  ↑/↓ move · ←/→ page · ctrl+←/→ branch · ctrl+x copy · shift+l label · shift+t label time · filters ctrl+d/t/u/l/a · cycle ctrl+o/shift+ctrl+o",
+            "the help row carries pi's tree keys and wording"
         );
         assert_eq!(rows[2].spans[0].style.fg, theme::fg("muted").fg);
 
         assert_eq!(
             row_text(&rows[3]),
-            ">  ",
-            "the search line is the shared `> ` query row with its cursor"
+            "  Type to search:  ",
+            "pi's search line names the tree query and ends with the reversed cursor"
         );
         assert!(
             rows[3]
@@ -4752,7 +4938,7 @@ mod tests {
             session_tree(SessionTreeFilter::Default, "fix", false),
         );
         let rows = branch_picker(&app, 240);
-        assert_eq!(row_text(&rows[3]), "> fix ");
+        assert_eq!(row_text(&rows[3]), "  Type to search: fix ");
         assert_eq!(
             rows[3].spans[1].content.as_ref(),
             "fix",
@@ -4761,6 +4947,7 @@ mod tests {
 
         let app = app_with(|app| {
             app.branch_picker = Some(BranchPicker {
+                last_selected: None,
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Tree,
                 items: tree_items(3),
@@ -4795,7 +4982,7 @@ mod tests {
         let help = rows
             .iter()
             .map(row_text)
-            .filter(|row| row.contains("move") || row.contains("fold") || row.contains("cancel"))
+            .filter(|row| row.contains("move") || row.contains("branch") || row.contains("cycle"))
             .collect::<Vec<_>>();
         assert!(
             help.len() > 1,
@@ -4810,10 +4997,10 @@ mod tests {
         }
         let joined = rows.iter().map(row_text).collect::<Vec<_>>().join(" ");
         for expected in [
-            "up/down move",
-            "alt+left/alt+right fold",
-            "shift+t label times",
-            "esc cancel",
+            "↑/↓ move",
+            "ctrl+←/→ branch",
+            "shift+t label time",
+            "cycle ctrl+o/shift+ctrl+o",
         ] {
             assert!(joined.contains(expected), "the help carries {expected:?}");
         }
@@ -4973,7 +5160,7 @@ mod tests {
         );
         let rows = branch_picker(&app, 80);
         assert_eq!(
-            row_text(&rows[rows.len() - 2]),
+            row_text(&rows[rows.len() - 3]),
             "  (2/3) [no-tools]",
             "the count row carries the filter instead of the title"
         );
@@ -4989,7 +5176,7 @@ mod tests {
         );
         let rows = branch_picker(&app, 80);
         assert_eq!(
-            row_text(&rows[rows.len() - 2]),
+            row_text(&rows[rows.len() - 3]),
             "  (1/3) [labeled] [+label time]"
         );
 
@@ -5000,11 +5187,11 @@ mod tests {
         );
         let rows = branch_picker(&app, 80);
         assert_eq!(
-            row_text(&rows[rows.len() - 3]),
+            row_text(&rows[rows.len() - 4]),
             "  No entries found",
             "the empty state uses pi's wording"
         );
-        assert_eq!(row_text(&rows[rows.len() - 2]), "  (0/0) [user]");
+        assert_eq!(row_text(&rows[rows.len() - 3]), "  (0/0) [user]");
     }
 
     /// Asserts the second-to-last row of a picker block is its footer hint and that every
@@ -5087,6 +5274,7 @@ mod tests {
 
         let tree = app_with(|app| {
             app.branch_picker = Some(BranchPicker {
+                last_selected: None,
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Tree,
                 items: tree_items(3),
@@ -5100,11 +5288,12 @@ mod tests {
         assert_eq!(row_text(&rows[1]), "  Session Tree");
         let help = row_text(&rows[2]);
         for hint in [
-            "type to search",
-            "up/down move",
+            "↑/↓ move",
+            "ctrl+←/→ branch",
+            "ctrl+x copy",
             "shift+l label",
-            "enter open",
-            "esc cancel",
+            "filters ctrl+d/t/u/l/a",
+            "cycle ctrl+o/shift+ctrl+o",
         ] {
             assert!(
                 help.contains(hint),
@@ -5112,7 +5301,7 @@ mod tests {
             );
         }
         assert!(
-            row_text(&rows[3]).starts_with("> "),
+            row_text(&rows[3]).starts_with("  Type to search: "),
             "the tree prints its query line under the help: {:?}",
             row_text(&rows[3])
         );
@@ -5125,6 +5314,7 @@ mod tests {
 
         let fork = app_with(|app| {
             app.branch_picker = Some(BranchPicker {
+                last_selected: None,
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Fork,
                 items: fork_items(3),
@@ -5293,6 +5483,7 @@ mod tests {
         init_test_theme();
         let app = app_with(|app| {
             app.branch_picker = Some(BranchPicker {
+                last_selected: None,
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Fork,
                 items: fork_items(3),
@@ -5350,6 +5541,7 @@ mod tests {
                 *message = "x".repeat(200);
             }
             app.branch_picker = Some(BranchPicker {
+                last_selected: None,
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Fork,
                 items,
@@ -5390,6 +5582,7 @@ mod tests {
         init_test_theme();
         let app = app_with(|app| {
             app.branch_picker = Some(BranchPicker {
+                last_selected: None,
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Fork,
                 items: Vec::new(),
@@ -5820,13 +6013,15 @@ mod tests {
                     overlay.push('\n');
                 }
                 if let Some(tree) = picker.tree.as_ref() {
-                    overlay.push_str(&legacy_row(&query_row_runs(
+                    overlay.push_str(&legacy_row(&tree_search_runs(
                         &tree.search_query,
-                        width,
                         app.tree_label_edit.is_none(),
+                        width,
                     )));
                     overlay.push('\n');
                 }
+                overlay.push_str(&legacy_picker_border(width));
+                overlay.push('\n');
                 if let Some(editor) = &app.tree_label_edit {
                     let cursor = editor.cursor.min(editor.text.graphemes(true).count());
                     let (before, after) = editor
@@ -5851,6 +6046,7 @@ mod tests {
                         "muted",
                         &format!("  (0/0){}\n", tree_status_labels(picker)),
                     ));
+                    overlay.push('\n');
                 } else {
                     const VISIBLE_PICKER_ITEMS: usize = 10;
                     let start = picker
@@ -5883,6 +6079,7 @@ mod tests {
                             tree_status_labels(picker)
                         ),
                     ));
+                    overlay.push('\n');
                 }
                 overlay.push_str(&legacy_picker_border(width));
             }

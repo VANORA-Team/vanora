@@ -3296,7 +3296,18 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             command,
                             exclude_from_context,
                         } => {
-                            let mut on_output = |_chunk: &str| Ok(());
+                            let _ = event_tx.send((tab_id, UiEvent::BashStarted {
+                                command: command.clone(),
+                                exclude_from_context,
+                            }));
+                            let output_tx = event_tx.clone();
+                            let mut on_output = |chunk: &str| -> anyhow::Result<()> {
+                                output_tx
+                                    .send((tab_id, UiEvent::BashOutput {
+                                        chunk: chunk.to_owned(),
+                                    }))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
+                            };
                             let mut sink = |event: AgentEvent| {
                                 event_tx
                                     .send((tab_id, UiEvent::Agent(event)))

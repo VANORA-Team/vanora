@@ -3574,16 +3574,29 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::None;
         }
 
+        let len = picker.items.len();
         if keymap.matches(&key, keymap::SELECT_UP) || (!is_tree && key.code == KeyCode::Char('k')) {
-            picker.selected = picker.selected.saturating_sub(1);
+            picker.selected = if picker.selected == 0 {
+                len.saturating_sub(1)
+            } else {
+                picker.selected - 1
+            };
         } else if keymap.matches(&key, keymap::SELECT_DOWN)
             || (!is_tree && key.code == KeyCode::Char('j'))
         {
-            picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
-        } else if keymap.matches(&key, keymap::SELECT_PAGE_UP) {
+            picker.selected = if picker.selected + 1 >= len {
+                0
+            } else {
+                picker.selected + 1
+            };
+        } else if keymap.matches(&key, keymap::SELECT_PAGE_UP)
+            || (is_tree && keymap.matches(&key, keymap::EDITOR_CURSOR_LEFT))
+        {
             picker.selected = picker.selected.saturating_sub(10);
-        } else if keymap.matches(&key, keymap::SELECT_PAGE_DOWN) {
-            picker.selected = (picker.selected + 10).min(picker.items.len().saturating_sub(1));
+        } else if keymap.matches(&key, keymap::SELECT_PAGE_DOWN)
+            || (is_tree && keymap.matches(&key, keymap::EDITOR_CURSOR_RIGHT))
+        {
+            picker.selected = (picker.selected + 10).min(len.saturating_sub(1));
         } else if !is_tree && key.code == KeyCode::Home {
             picker.selected = 0;
         } else if !is_tree && key.code == KeyCode::End {
@@ -4193,7 +4206,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         let layout = layout_prompt_input(
                             &app.interaction_input,
                             app.interaction_cursor,
-                            input_width,
+                            input_width.saturating_sub(display_width("? ")).max(1),
                         );
                         app.move_interaction_cursor_to_visual_row(
                             &layout,

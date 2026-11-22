@@ -190,7 +190,7 @@ pub async fn run() -> Result<()> {
         eprintln!("vanora-tui: warning: {warning}");
     }
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
-    let (mut mode, initial_tab, resumed_transcript) = if let Some(server_url) =
+    let (mut mode, initial_tab, resumed_transcript, resumed_prompts) = if let Some(server_url) =
         args.server.as_deref()
     {
         if args.provider.is_some()
@@ -245,6 +245,7 @@ pub async fn run() -> Result<()> {
             })),
             tab,
             None,
+            Vec::new(),
         )
     } else {
         if args.server_token.is_some() || args.session.is_some() || args.new_session {
@@ -673,7 +674,7 @@ pub async fn run() -> Result<()> {
             .api
             .or_else(|| model_record.as_ref()?.api.parse::<ProviderApi>().ok())
             .or_else(|| provider.chat_apis().first().copied());
-        let (session, resumed_transcript) = match args.resume {
+        let (session, resumed_transcript, resumed_prompts) = match args.resume {
             Some(id) => {
                 let config = settings.run_config();
                 let session = if explicit_tool_dir {
@@ -681,15 +682,22 @@ pub async fn run() -> Result<()> {
                 } else {
                     AgentSession::resume(config, store.clone(), id)?
                 };
-                let transcript = match &resumed_snapshot {
-                    Some((snapshot_id, snapshot)) if *snapshot_id == id => {
-                        transcript_from_snapshot(snapshot)?
+                let (transcript, prompts) = match &resumed_snapshot {
+                    Some((snapshot_id, snapshot)) if *snapshot_id == id => (
+                        transcript_from_snapshot(snapshot)?,
+                        user_prompts_from_snapshot(snapshot)?,
+                    ),
+                    _ => {
+                        let snapshot = store.load(id)?;
+                        (
+                            transcript_from_snapshot(&snapshot)?,
+                            user_prompts_from_snapshot(&snapshot)?,
+                        )
                     }
-                    _ => transcript_from_session(&store, id)?,
                 };
-                (session, Some(transcript))
+                (session, Some(transcript), prompts)
             }
-            None => (settings.create_session()?, None),
+            None => (settings.create_session()?, None, Vec::new()),
         };
         let tab = Tab::new(NewTabParams {
             id: 1,
@@ -719,6 +727,7 @@ pub async fn run() -> Result<()> {
             })),
             tab,
             resumed_transcript,
+            resumed_prompts,
         )
     };
     let termination_signal = TerminationSignal::new()?;
@@ -744,6 +753,9 @@ pub async fn run() -> Result<()> {
             .app
             .transcript
             .merge_history_after_header(transcript);
+    }
+    for prompt in resumed_prompts {
+        tabs[0].app.add_prompt_history(&prompt);
     }
     tabs[0].app.set_prompt(prompt);
     let mut active_tab = 0usize;
@@ -1036,7 +1048,10 @@ pub async fn run() -> Result<()> {
                         tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.transcript_autoscroll = None;
                     }
-                    let input_width = usize::from(width.max(1));
+                    let editor_padding = tabs[active_tab].app.editor_padding_x.min(3);
+                    let input_width = usize::from(width.max(1))
+                        .saturating_sub(editor_padding * 2)
+                        .max(1);
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
                     let login_handled = login::handle_key(&mut tabs[active_tab].app, key);
@@ -1101,6 +1116,9 @@ pub async fn run() -> Result<()> {
                     match action {
                         Action::Quit => break 'session,
                         Action::Submit(prompt) => {
+                            // Pi records every submitted text, commands included, before it
+                            // dispatches it. Up/Down then steps through the sent messages.
+                            tabs[active_tab].app.add_prompt_history(&prompt);
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             let session_reader = tabs[active_tab].session_reader.clone();
@@ -1333,9 +1351,6 @@ pub async fn run() -> Result<()> {
                                     tabs[active_tab].app.notification_prompt = Some(prompt.clone());
                                     tabs[active_tab].app.notification_assistant_text = None;
                                     tabs[active_tab].app.uncertain_queue_drafts.clear();
-                                    if !prompt.is_empty() {
-                                        tabs[active_tab].app.add_prompt_history(&prompt);
-                                    }
                                     if matches!(&mode, SessionMode::Remote(_)) {
                                         tabs[active_tab].app.pending_remote_prompt =
                                             Some(PendingRemotePrompt {

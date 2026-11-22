@@ -248,8 +248,10 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
     } else {
         vec!["ctrl+shift+down", "ctrl+down"]
     };
-    let tree_fold = vec!["alt+left", "ctrl+left"];
-    let tree_unfold = vec!["alt+right", "ctrl+right"];
+    // Pi lists Ctrl+Left before Alt+Left on every platform except Darwin; Vanora has no
+    // separate Darwin profile, so it keeps the order the Linux build shows.
+    let tree_fold = vec!["ctrl+left", "alt+left"];
+    let tree_unfold = vec!["ctrl+right", "alt+right"];
     vec![
         KeyBindingDefinition {
             action: APP_INTERRUPT,
@@ -1534,11 +1536,11 @@ mod tests {
         assert!(keymap.action_keys(SESSION_RESUME).is_empty());
         assert_eq!(
             keymap.action_keys(TREE_FOLD_OR_UP),
-            ["Alt+Left", "Ctrl+Left"]
+            ["Ctrl+Left", "Alt+Left"]
         );
         assert_eq!(
             keymap.action_keys(TREE_UNFOLD_OR_DOWN),
-            ["Alt+Right", "Ctrl+Right"]
+            ["Ctrl+Right", "Alt+Right"]
         );
         assert_eq!(keymap.action_keys(TREE_FILTER_NO_TOOLS), ["Ctrl+T"]);
         assert_eq!(keymap.action_keys(TREE_FILTER_USER_ONLY), ["Ctrl+U"]);

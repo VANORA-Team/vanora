@@ -92,6 +92,8 @@ pub use interaction::{
     InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
 };
 pub use mcp::{McpAuthConfig, McpConfig, McpServerConfig, McpToolExposure};
+/// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
+pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
 pub use model::{ImageContent, RawImageContent};
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
@@ -2080,6 +2082,20 @@ where
     let mut entry_data = serde_json::to_value(&message)?;
     if let Some(object) = entry_data.as_object_mut() {
         object.insert(model::RPC_BASH_ENTRY_FIELD.to_owned(), Value::Bool(true));
+        // The model-facing text stays the synthetic user message; the TUI replays this block
+        // instead of painting a user band when the session is restored.
+        object.insert(
+            RPC_BASH_DATA_FIELD.to_owned(),
+            serde_json::json!({
+                "command": completed.command,
+                "output": completed.result.output,
+                "exitCode": completed.result.exit_code,
+                "cancelled": completed.result.cancelled,
+                "truncated": completed.result.truncated,
+                "fullOutputPath": completed.result.full_output_path,
+                "excludeFromContext": completed.exclude_from_context,
+            }),
+        );
     }
     let message_entry =
         append_session_entry_with_trigger(persistence, read_snapshot, "message", entry_data, true)?;
