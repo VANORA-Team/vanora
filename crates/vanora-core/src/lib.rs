@@ -5922,6 +5922,32 @@ module.exports = function (vanora) {
         assert_eq!(session.context_usage_computation_count(), 2);
     }
 
+    #[tokio::test]
+    async fn full_access_sessions_read_outside_the_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let outside = directory.path().join("outside.txt");
+        std::fs::write(&outside, "outside").unwrap();
+        let outside = outside.to_string_lossy().into_owned();
+
+        let mut config = run_config(&root);
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        let full = AgentSession::new(config).unwrap();
+        assert!(full.tool_workspace.resolve_for_read(&outside).await.is_ok());
+
+        let mut confined_config = run_config(&root);
+        confined_config.permission_preset = Some(PermissionPreset::AskForApproval);
+        let confined = AgentSession::new(confined_config).unwrap();
+        assert!(
+            confined
+                .tool_workspace
+                .resolve_for_read(&outside)
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn run_config_disables_image_auto_resize_at_construction() {
         let directory = tempfile::tempdir().unwrap();
