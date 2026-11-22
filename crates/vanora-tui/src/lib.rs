@@ -4881,7 +4881,9 @@ fn append_user_transcript_message(
 ) {
     transcript.begin_theme_style("userMessageText", Some("userMessageBg"));
     transcript.begin_markdown();
-    // Markdown's paddingY=1: a blank band row above and below the message text.
+    // pi's Markdown paddingY=1: the blank rows above and below the text belong to the message, so
+    // they carry `userMessageBg` like the text does. The trailing blank row the block ends on sits
+    // past the band, which is what separates the message from the output that follows it.
     let indent = " ".repeat(output_pad.min(1));
     let mut content = String::from("\n");
     for (index, line) in text.split('\n').enumerate() {
@@ -4892,8 +4894,10 @@ fn append_user_transcript_message(
         content.push_str(line);
     }
     content.push_str(image_marker);
+    // The message ends on a blank band row of its own; the row past the band separates it from
+    // the output below, the way pi's Markdown padding sits inside the message.
+    content.push_str("\n\n");
     transcript.push_str(&content);
-    transcript.push_str("\n\n");
     transcript.end_markdown();
     transcript.end_theme_style();
 }

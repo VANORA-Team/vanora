@@ -1630,6 +1630,8 @@ fn user_message_rows_paint_a_full_width_band() {
             opens_with_padding,
             "{text:?}: the message opens with a blank band row"
         );
+        // pi's Markdown paddingY=1: the blank row under the text is the message's own padding, so
+        // it carries the band too and no bare row separates the message from the reply.
         let last_message_row = rows[reply - 1]
             .spans
             .iter()
