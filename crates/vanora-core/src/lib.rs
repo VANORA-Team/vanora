@@ -5121,16 +5121,9 @@ impl AgentSession {
                     && !sink_failed.load(Ordering::Relaxed)
                     && !permission.plan.is_active()
                 {
-                    let mut turns = pass_turns.swap(0, Ordering::Relaxed) as u32;
-                    let mut trailing_empty =
+                    let turns = pass_turns.swap(0, Ordering::Relaxed) as u32;
+                    let trailing_empty =
                         pass_trailing_empty.swap(0, Ordering::Relaxed) as u32;
-                    // A pass that failed before producing a model turn still
-                    // counts toward the empty/failed-turn audit, otherwise a
-                    // provider that fails every request continues forever.
-                    if turns == 0 {
-                        turns = 1;
-                        trailing_empty = 1;
-                    }
                     // Usage is already current from per-response tokens and
                     // per-tool seconds; this pass only advances the audits.
                     let blocked = turns > 0
