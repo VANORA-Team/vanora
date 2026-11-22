@@ -1,7 +1,9 @@
 //! Minimal `web_fetch`: fetch a URL, bound the response, and return text.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -10,6 +12,50 @@ use serde_json::Value;
 use crate::CancellationToken;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const CACHE_CAPACITY: usize = 32;
+
+struct CacheEntry {
+    fetched_at: Instant,
+    text: String,
+}
+
+static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached(url: &str) -> Option<String> {
+    let mut entries = cache().lock().ok()?;
+    let entry = entries.get(url)?;
+    if entry.fetched_at.elapsed() < CACHE_TTL {
+        return Some(entry.text.clone());
+    }
+    entries.remove(url);
+    None
+}
+
+fn store(url: String, text: String) {
+    let Ok(mut entries) = cache().lock() else {
+        return;
+    };
+    if entries.len() >= CACHE_CAPACITY
+        && let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.fetched_at)
+            .map(|(url, _)| url.clone())
+    {
+        entries.remove(&oldest);
+    }
+    entries.insert(
+        url,
+        CacheEntry {
+            fetched_at: Instant::now(),
+            text,
+        },
+    );
+}
 
 pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Result<String> {
     let raw = input
@@ -18,6 +64,9 @@ pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Re
         .context("web_fetch requires a string `url`")?;
     let url = reqwest::Url::parse(raw).with_context(|| format!("invalid URL {raw:?}"))?;
     validate_url(&url).await?;
+    if let Some(text) = cached(url.as_str()) {
+        return Ok(text);
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -60,11 +109,13 @@ pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Re
         body.extend_from_slice(&chunk);
     }
     let text = String::from_utf8_lossy(&body);
-    Ok(if is_html {
+    let text = if is_html {
         html_to_text(&text)
     } else {
         text.into_owned()
-    })
+    };
+    store(url.as_str().to_owned(), text.clone());
+    Ok(text)
 }
 
 async fn validate_url(url: &reqwest::Url) -> Result<()> {
@@ -237,6 +288,14 @@ mod tests {
             assert!(ensure_public_ip(ip).is_err(), "{host}");
         }
         assert!(ensure_public_ip("93.184.216.34".parse().expect("ip")).is_ok());
+    }
+
+    #[test]
+    fn caches_a_fetch_by_url() {
+        let url = "https://cache-test.invalid/page";
+        assert!(cached(url).is_none());
+        store(url.to_owned(), "cached body".to_owned());
+        assert_eq!(cached(url).as_deref(), Some("cached body"));
     }
 
     #[test]
