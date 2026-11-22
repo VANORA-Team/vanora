@@ -1541,13 +1541,15 @@ fn with_lock_suffix(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+#[cfg(unix)]
 fn secure_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("restrict permissions on {}", path.display()))?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("restrict permissions on {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn secure_directory(_path: &Path) -> Result<()> {
     Ok(())
 }
 

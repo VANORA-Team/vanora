@@ -58,7 +58,7 @@ fn normalize_path(path: &str) -> String {
     #[cfg(windows)]
     {
         let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-        return path.replace('\\', "/");
+        path.replace('\\', "/")
     }
     #[cfg(not(windows))]
     {

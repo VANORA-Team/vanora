@@ -3118,6 +3118,7 @@ mod tool_alignment_tests {
         }
     }
 
+    #[cfg(unix)]
     fn process_session_id(content: &str) -> String {
         content
             .split('`')

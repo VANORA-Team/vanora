@@ -14,6 +14,8 @@ use tokio::{
     task::JoinHandle,
 };
 
+#[cfg(unix)]
+use super::transport::McpStdioClient;
 use super::*;
 use super::{
     auth::McpProviderAuth,
@@ -24,7 +26,7 @@ use super::{
         limit_mcp_output, mcp_result_content_for_tool, normalize_mcp_input_schema, sha256_prefix,
         tool_exposure_for, tool_pattern_matches, truncate_middle, unique_tool_name,
     },
-    transport::{HttpTransportState, McpClient, McpHttpClient, McpStdioClient, ProgressState},
+    transport::{HttpTransportState, McpClient, McpHttpClient, ProgressState},
 };
 
 fn server_config(

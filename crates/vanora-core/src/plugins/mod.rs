@@ -277,7 +277,7 @@ pub(crate) struct LoadedPlugin {
 
 pub(crate) enum RuntimeHost {
     QuickJs(quickjs::QuickJsHost),
-    Process(process::ProcessHost),
+    Process(Box<process::ProcessHost>),
 }
 
 impl RuntimeHost {
@@ -444,9 +444,9 @@ impl PluginManager {
             Some(PluginRuntime::InProcessQuickJs { .. }) => Some(RuntimeHost::QuickJs(
                 quickjs::QuickJsHost::load(&manifest, &root).await?,
             )),
-            Some(PluginRuntime::Process { .. }) => Some(RuntimeHost::Process(
+            Some(PluginRuntime::Process { .. }) => Some(RuntimeHost::Process(Box::new(
                 process::ProcessHost::spawn(&manifest, &root).await?,
-            )),
+            ))),
             None => None,
         };
         if let Some(host) = &host {

@@ -1103,6 +1103,7 @@ pub(crate) fn real_runner_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::time::Instant;
 
     use super::*;

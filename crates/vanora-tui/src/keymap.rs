@@ -1372,7 +1372,14 @@ impl Default for KeymapCell {
 
 impl KeymapCell {
     pub(crate) fn new(path: Option<PathBuf>) -> Self {
-        Self::on_platform(keybinding_platform(), path)
+        // Tests press Pi's standard keys on every host; a test that needs another platform's
+        // keys asks for them with `on_platform`.
+        let platform = if cfg!(test) {
+            KeybindingPlatform::Standard
+        } else {
+            keybinding_platform()
+        };
+        Self::on_platform(platform, path)
     }
 
     /// A keymap that starts from `platform`'s built-in keys rather than the host's, so tests can

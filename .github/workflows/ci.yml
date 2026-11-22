@@ -151,6 +151,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
       - name: Check Windows targets
         run: cargo build --workspace --all-targets --locked
 

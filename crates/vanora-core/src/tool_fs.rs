@@ -970,7 +970,10 @@ impl ToolFileSystem for LocalToolFileSystem {
     fn display_path(&self, root: &ToolPath, path: &ToolPath) -> String {
         let root = local_path(root);
         let path = local_path(path);
+        // A canonical Windows root keeps its `\\?\` prefix, which paths from
+        // other sources (such as LSP file URIs) do not carry.
         path.strip_prefix(&root)
+            .or_else(|_| dunce::simplified(&path).strip_prefix(dunce::simplified(&root)))
             .unwrap_or(&path)
             .display()
             .to_string()
@@ -1078,7 +1081,7 @@ mod tests {
         );
         assert_eq!(
             normalize_tool_path_with_home("~/notes.txt", Some(home)),
-            "/home/tester/notes.txt"
+            home.join("notes.txt").to_string_lossy()
         );
         assert_eq!(
             normalize_tool_path_with_home("dir\u{00a0}name.txt", Some(home)),

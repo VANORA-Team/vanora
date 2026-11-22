@@ -15,6 +15,10 @@
 //! not lost. A timed-out or unsupported terminal reports no palette, which
 //! keeps the existing `COLORFGBG`/ANSI-index fallback in the theme module.
 
+// Only Unix sends the query, but the reply parser stays compiled everywhere so
+// its tests run on Windows too.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use std::{
     fs, io,
     path::{Path, PathBuf},

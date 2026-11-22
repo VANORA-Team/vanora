@@ -10302,15 +10302,18 @@ impl TerminalIo {
 /// The mouse tracking modes fullscreen leaves on after crossterm's `EnableMouseCapture` outside a
 /// terminal multiplexer: all-motion tracking (1003) reports every pointer move, which the hover
 /// needs, while button-event tracking (1002) still reports drags and the wheel.
+#[cfg(any(unix, test))]
 const MOUSE_TRACKING_ALL_MOTION: &str = "\x1b[?1003h\x1b[?1002h";
 
 /// The modes inside a terminal multiplexer, which forwards pointer reports to its own panes: button
 /// drags and the wheel stay, and all-motion tracking stays off so pointing the mouse reports
 /// nothing.
+#[cfg(any(unix, test))]
 const MOUSE_TRACKING_BUTTON_MOTION: &str = "\x1b[?1003l\x1b[?1002h";
 
 /// The exit sequence that turns all-motion tracking off again before `DisableMouseCapture` drops
 /// the remaining mouse modes.
+#[cfg(any(unix, test))]
 const MOUSE_TRACKING_OFF: &str = "\x1b[?1003l";
 
 /// The mouse tracking sequence fullscreen writes after crossterm's `EnableMouseCapture`.
@@ -10318,6 +10321,7 @@ const MOUSE_TRACKING_OFF: &str = "\x1b[?1003l";
 /// A bare terminal reports every pointer move (1003), which the scrollbar hover follows. Pi keeps
 /// 1002 only under `tmux`, `zellij`, and `screen`, where every report is forwarded through the
 /// multiplexer; this mirrors that choice.
+#[cfg(any(unix, test))]
 fn mouse_tracking_sequence(tmux: bool, zellij: bool, sty: bool, term: &str) -> &'static str {
     let multiplexed =
         tmux || zellij || sty || term.starts_with("tmux") || term.starts_with("screen");
@@ -10328,6 +10332,7 @@ fn mouse_tracking_sequence(tmux: bool, zellij: bool, sty: bool, term: &str) -> &
     }
 }
 
+#[cfg(unix)]
 fn terminal_mouse_tracking_sequence() -> &'static str {
     mouse_tracking_sequence(
         env::var_os("TMUX").is_some(),
