@@ -573,7 +573,9 @@ fn shows_result_only(name: &str) -> bool {
 
 /// The token an output row paints in: the error colour once the call failed.
 fn output_color(detail: &ToolCallDetails) -> &'static str {
-    if detail.is_error {
+    // Pi paints bash output in the normal tool-output colour even when the command failed; the
+    // error card background carries the failure. Other tools paint the failing text in `error`.
+    if detail.is_error && detail.name != "bash" {
         "error"
     } else {
         "toolOutput"
@@ -1867,7 +1869,12 @@ mod tests {
                     .flat_map(|line| &line.spans)
                     .find(|span| span.content.contains("boom"))
                     .unwrap_or_else(|| panic!("{name} paints its error body"));
-                assert_eq!(body.style.fg, theme::fg("error").fg, "{name} error body");
+                let expected = if name == "bash" {
+                    theme::fg("toolOutput").fg
+                } else {
+                    theme::fg("error").fg
+                };
+                assert_eq!(body.style.fg, expected, "{name} error body");
                 let rows = card_texts(&expanded);
                 assert!(
                     !rows.iter().any(|row| row.contains("[tool error")),
