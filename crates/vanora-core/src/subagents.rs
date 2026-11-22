@@ -333,6 +333,7 @@ pub fn validate_definition_isolation(definition: &SubagentDefinition) -> Result<
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AgentToml {
     name: String,
     description: String,
@@ -377,6 +378,26 @@ fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
     if description.is_empty() {
         bail!(
             "subagent definition {} is missing a non-empty description",
+            path.display()
+        );
+    }
+
+    if let Some(mode) = fields.permission_mode.as_deref()
+        && !matches!(mode, "default" | "accept-edits" | "plan" | "read-only")
+    {
+        bail!(
+            "subagent definition {} has unsupported permission_mode {mode:?}; expected default, accept-edits, plan, or read-only",
+            path.display()
+        );
+    }
+    if let Some(effort) = fields.model_reasoning_effort.as_deref()
+        && !matches!(
+            effort,
+            "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        )
+    {
+        bail!(
+            "subagent definition {} has unsupported model_reasoning_effort {effort:?}; expected minimal, low, medium, high, xhigh, or max",
             path.display()
         );
     }
@@ -601,6 +622,28 @@ mod tests {
         assert!(validate_definition_isolation(&definition).is_err());
         definition.tools = Vec::new();
         assert!(validate_definition_isolation(&definition).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_and_invalid_fields() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        fs::create_dir_all(&user)?;
+        fs::write(
+            user.join("typo.toml"),
+            "name = \"typo\"\ndescription = \"x\"\nbackgroud = true\n",
+        )?;
+        assert!(
+            discover_agents(&user, directory.path().join("project"), AgentScope::User).is_err()
+        );
+        fs::write(
+            user.join("mode.toml"),
+            "name = \"mode\"\ndescription = \"x\"\npermission_mode = \"yolo\"\n",
+        )?;
+        assert!(
+            discover_agents(&user, directory.path().join("project"), AgentScope::User).is_err()
+        );
+        Ok(())
     }
 
     #[test]
