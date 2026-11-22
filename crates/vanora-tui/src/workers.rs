@@ -3087,6 +3087,13 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     } = params;
     send_agent_state(tab_id, &session, &event_tx)?;
     let mut runs_rx = session.subscribe_subagent_runs();
+    event_tx
+        .send((
+            tab_id,
+            UiEvent::SubagentRuns(runs_rx.borrow_and_update().clone()),
+        ))
+        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+    let mut runs_channel_open = true;
     let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
     let mut queue_channel_open = true;
     let mut dequeue_channel_open = true;
@@ -3101,6 +3108,8 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                     event_tx
                         .send((tab_id, UiEvent::SubagentRuns(runs)))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                } else {
+                    runs_channel_open = false;
                 }
                 None
             },
