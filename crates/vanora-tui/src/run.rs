@@ -22,6 +22,39 @@ pub(crate) fn set_http_idle_timeout(app: &mut App, settings_path: &Path, timeout
     }
 }
 
+/// Persist one transport choice and apply it to the local session.
+///
+/// A failed save reports the error and leaves the settings row value unchanged.
+/// Remote tabs persist the choice without applying it to their server-side
+/// session, so the row keeps showing the transport the remote session uses.
+pub(crate) fn set_preferred_transport(
+    app: &mut App,
+    settings_path: &Path,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    transport: PreferredTransport,
+    local_session: bool,
+) {
+    match vanora_core::persist_preferred_transport_at(settings_path, Some(transport)) {
+        Ok(()) if local_session => {
+            app.preferred_transport = transport;
+            let _ = setting_tx.send(SessionSettingRequest::Transport(transport));
+            app.status = format!("Transport: {}", transport.as_str());
+        }
+        Ok(()) => {
+            app.status = format!(
+                "Transport: {} saved · remote session keeps its server transport",
+                transport.as_str()
+            );
+        }
+        Err(error) => {
+            app.status = format!(
+                "Transport: could not save: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+        }
+    }
+}
+
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     // The palette query owns stdin briefly. Run it before the alternate screen
@@ -1814,6 +1847,19 @@ pub async fn run() -> Result<()> {
                                         &setting_tx,
                                         QueueInputMode::FollowUp,
                                         value,
+                                    );
+                                }
+                                SettingsRow::Transport => {
+                                    let value =
+                                        next_transport(tabs[active_tab].app.preferred_transport);
+                                    let local_session =
+                                        tabs[active_tab].remote_session_id.is_none();
+                                    set_preferred_transport(
+                                        &mut tabs[active_tab].app,
+                                        &theme::settings_path(),
+                                        &setting_tx,
+                                        value,
+                                        local_session,
                                     );
                                 }
                                 SettingsRow::HttpIdleTimeout => {

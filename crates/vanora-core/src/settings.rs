@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CodeModeMode, ProviderRequestOptions, QueueMode, SessionDefaults, SessionStore,
-    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
+    CodeModeMode, PreferredTransport, ProviderRequestOptions, QueueMode, SessionDefaults,
+    SessionStore, TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
 };
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
@@ -94,6 +94,9 @@ pub struct VanoraSettings {
     /// HTTP header or body idle timeout in milliseconds from `httpIdleTimeoutMs`.
     /// Zero disables the timeout.
     pub http_idle_timeout_ms: u64,
+    /// Preferred provider transport from `transport` for APIs supporting more
+    /// than one, such as OpenAI Codex WebSocket and SSE.
+    pub preferred_transport: PreferredTransport,
     /// Whether `warnings.anthropicExtraUsage` warns when an Anthropic subscription
     /// credential may draw from paid extra usage.
     pub anthropic_extra_usage_warning: bool,
@@ -118,6 +121,7 @@ impl Default for VanoraSettings {
             task_completion_notification_mode: TaskCompletionNotificationMode::default(),
             codemode_workers: None,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+            preferred_transport: PreferredTransport::Auto,
             anthropic_extra_usage_warning: true,
         }
     }
@@ -244,10 +248,12 @@ impl VanoraSettings {
         }
     }
 
-    /// Apply configured provider HTTP retry and timeout values to request options.
+    /// Apply configured provider HTTP retry, timeout, and transport values to
+    /// request options.
     ///
     /// Values absent from settings leave `options` unchanged so adapters keep
-    /// their own defaults.
+    /// their own defaults. The transport is always set, including an explicit
+    /// `auto` that matches Pi's default.
     pub fn apply_provider_retry_options(&self, options: &mut ProviderRequestOptions) {
         if let Some(max_retries) = self.provider_retry.max_retries {
             options.max_retries = Some(max_retries);
@@ -258,6 +264,7 @@ impl VanoraSettings {
         if let Some(timeout_ms) = self.provider_retry.timeout_ms {
             options.timeout_ms = Some(timeout_ms);
         }
+        options.transport = Some(self.preferred_transport);
     }
 
     fn load_layer(&mut self, path: &Path, workspace: Option<&Path>) {
@@ -355,6 +362,15 @@ impl VanoraSettings {
             read_http_idle_timeout_ms,
         ) {
             self.http_idle_timeout_ms = timeout_ms;
+        }
+        if let Some(transport) = read_setting(
+            path,
+            "transport",
+            fields.get("transport"),
+            "auto, sse, websocket, or websocket-cached",
+            |value| value.as_str().and_then(PreferredTransport::parse_setting),
+        ) {
+            self.preferred_transport = transport;
         }
         if let Some(warnings) = fields.get("warnings").and_then(Value::as_object)
             && let Some(enabled) = read_setting(
@@ -856,6 +872,73 @@ fn edit_http_idle_timeout(path: &Path, timeout_ms: Option<u64>) -> Result<()> {
             &timeout_ms.to_string(),
         )?),
         None => remove_top_level_member(body, "httpIdleTimeoutMs")?,
+    };
+    let Some(edited) = edited else {
+        return Ok(());
+    };
+    validate_settings_object(&edited, path).context("validate updated settings")?;
+
+    let mut content = String::with_capacity(bom.len() + edited.len());
+    content.push_str(bom);
+    content.push_str(&edited);
+    write_settings_file(path, &content)
+}
+
+/// Persist `transport` in an explicit settings file. `None` removes the key.
+///
+/// Other keys, unknown keys, and their original formatting are preserved. The
+/// file is replaced atomically only after the complete new document validates.
+pub fn persist_preferred_transport_at(
+    path: &Path,
+    transport: Option<PreferredTransport>,
+) -> Result<()> {
+    edit_preferred_transport(path, transport)
+        .with_context(|| format!("save transport in {}", path.display()))
+}
+
+/// Read `transport` from an explicit settings file.
+///
+/// A missing file or key reads as `None`; a malformed file or an invalid value
+/// is reported as an error.
+pub fn read_preferred_transport_at(path: &Path) -> Result<Option<PreferredTransport>> {
+    let Some(text) = read_settings_text(path)? else {
+        return Ok(None);
+    };
+    let (_, body) = split_settings_bom(&text);
+    let fields = parse_settings_object(body, path)?;
+    let Some(value) = fields.get("transport") else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(PreferredTransport::parse_setting)
+        .map(Some)
+        .with_context(|| format!("invalid transport in {}", path.display()))
+}
+
+fn edit_preferred_transport(
+    path: &Path,
+    transport: Option<PreferredTransport>,
+) -> Result<()> {
+    let existing = read_settings_text(path)?;
+    let (bom, body) = match existing.as_deref() {
+        Some(text) => split_settings_bom(text),
+        None => {
+            if transport.is_none() {
+                return Ok(());
+            }
+            ("", "{\n}\n")
+        }
+    };
+    validate_settings_object(body, path)?;
+
+    let edited = match transport {
+        Some(transport) => Some(set_top_level_member(
+            body,
+            "transport",
+            &serde_json::to_string(&transport).context("serialize transport")?,
+        )?),
+        None => remove_top_level_member(body, "transport")?,
     };
     let Some(edited) = edited else {
         return Ok(());
@@ -2191,6 +2274,122 @@ mod tests {
                 timeout_ms: Some(90000),
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn transport_setting_defaults_to_auto_and_parses_pi_values() -> Result<()> {
+        assert_eq!(
+            VanoraSettings::default().preferred_transport,
+            PreferredTransport::Auto
+        );
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        for (raw, expected) in [
+            ("auto", PreferredTransport::Auto),
+            ("sse", PreferredTransport::Sse),
+            ("websocket", PreferredTransport::Websocket),
+            ("websocket-cached", PreferredTransport::WebsocketCached),
+        ] {
+            write_settings(
+                user.join("settings.json"),
+                &format!(r#"{{"transport":"{raw}"}}"#),
+            )?;
+            let settings = VanoraSettings::load(&workspace, &user);
+            assert_eq!(settings.preferred_transport, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transport_setting_ignores_an_invalid_value() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"transport":"carrier-pigeon"}"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(settings.preferred_transport, PreferredTransport::Auto);
+        Ok(())
+    }
+
+    #[test]
+    fn transport_setting_applies_to_request_options() -> Result<()> {
+        let mut options = ProviderRequestOptions {
+            transport: Some(PreferredTransport::Sse),
+            ..ProviderRequestOptions::default()
+        };
+        VanoraSettings::default().apply_provider_retry_options(&mut options);
+        assert_eq!(options.transport, Some(PreferredTransport::Auto));
+
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"transport":"websocket-cached"}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        settings.apply_provider_retry_options(&mut options);
+        assert_eq!(options.transport, Some(PreferredTransport::WebsocketCached));
+        Ok(())
+    }
+
+    #[test]
+    fn preferred_transport_persists_and_preserves_other_keys() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            concat!(
+                "{\n",
+                "  \"theme\":\"dark\",\n",
+                "  \"transport\":\"sse\",\n",
+                "  \"unknown\":{\"keep\":true}\n",
+                "}\n",
+            ),
+        )?;
+
+        persist_preferred_transport_at(&path, Some(PreferredTransport::WebsocketCached))?;
+
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("\"transport\":\"websocket-cached\""), "{saved}");
+        assert!(saved.contains("\"theme\":\"dark\""), "{saved}");
+        assert!(saved.contains("\"unknown\":{\"keep\":true}"), "{saved}");
+        assert_eq!(
+            read_preferred_transport_at(&path)?,
+            Some(PreferredTransport::WebsocketCached)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preferred_transport_none_removes_the_key() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            "{\n  \"theme\": \"dark\",\n  \"transport\": \"websocket\"\n}\n",
+        )?;
+
+        persist_preferred_transport_at(&path, None)?;
+
+        assert_eq!(read_preferred_transport_at(&path)?, None);
+        assert_eq!(fs::read_to_string(&path)?, "{\n  \"theme\": \"dark\"\n}\n");
+        Ok(())
+    }
+
+    #[test]
+    fn preferred_transport_read_rejects_an_invalid_value() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(path.clone(), r#"{"transport":"carrier-pigeon"}"#)?;
+        let error = read_preferred_transport_at(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid transport"), "{error:#}");
         Ok(())
     }
 

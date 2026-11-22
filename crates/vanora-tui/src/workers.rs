@@ -422,7 +422,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         }
                         SessionSettingRequest::ReloadResources { .. }
                         | SessionSettingRequest::PromptCommandsRefresh
-                        | SessionSettingRequest::ScopedModels(_) => {}
+                        | SessionSettingRequest::ScopedModels(_)
+                        | SessionSettingRequest::Transport(_) => {}
                     }
                 }
                 let status = remote_reconnect_status(
@@ -1009,6 +1010,9 @@ pub(crate) async fn run_remote_session_connection(
                             }));
                         }
                         SessionSettingRequest::ScopedModels(_) => {}
+                        // The TUI persists the transport locally for remote tabs
+                        // and never asks their server session to change it.
+                        SessionSettingRequest::Transport(_) => {}
                         SessionSettingRequest::ImageAutoResize(_) => {
                             let _ = event_tx.send((tab_id, UiEvent::ImageAutoResizeFinished {
                                 enabled: None,
@@ -3454,6 +3458,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                     enabled: Some(enabled),
                                     error: None,
                                 }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::Transport(transport) => {
+                            session.set_preferred_transport(transport);
+                            event_tx
+                                .send((tab_id, UiEvent::TransportFinished { transport }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::ScopedModels(models) => {

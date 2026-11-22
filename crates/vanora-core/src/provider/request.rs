@@ -317,6 +317,29 @@ pub enum PreferredTransport {
     Auto,
 }
 
+impl PreferredTransport {
+    /// The spelling used by Pi's `transport` setting.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sse => "sse",
+            Self::Websocket => "websocket",
+            Self::WebsocketCached => "websocket-cached",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Parse a Pi `transport` setting value.
+    pub fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "sse" => Some(Self::Sse),
+            "websocket" => Some(Self::Websocket),
+            "websocket-cached" => Some(Self::WebsocketCached),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
 /// Deferred execution policy accepted by providers with durable response handles.
 /// Its serde representation mirrors pi-ai: a boolean or an object with a window.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

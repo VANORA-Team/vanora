@@ -87,8 +87,9 @@ use vanora_core::{
     BashControlHandle, BashExecutionResult, BranchSummaryData, COMPACTION_ENTRY_KIND,
     CancellationToken, CompactionEntryData, ConfiguredProviderModels, DEFAULT_HTTP_IDLE_TIMEOUT_MS,
     EntryId, GoalState, GoalStatus, LocalToolFileSystem, ModelConfig, ModelCycleDirection,
-    ModelRecord, NavigateTreeOptions, PermissionMode, PromptTemplateCommand, PromptTemplates,
-    ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig,
+    ModelRecord, NavigateTreeOptions, PermissionMode, PreferredTransport, PromptTemplateCommand,
+    PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode,
+    RawImageContent, RunConfig,
     ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
     TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
@@ -708,6 +709,10 @@ enum UiEvent {
         enabled: Option<bool>,
         error: Option<String>,
     },
+    /// The local session selected a new transport for subsequent requests.
+    TransportFinished {
+        transport: PreferredTransport,
+    },
     ManualCompactionFinished {
         command: String,
         result: Option<CompactResult>,
@@ -1187,6 +1192,8 @@ enum SessionSettingRequest {
     ScopedModels(Vec<ScopedModel>),
     /// Toggle model-specific image resizing in the owning session.
     ImageAutoResize(bool),
+    /// Select the transport for subsequent local-session provider requests.
+    Transport(PreferredTransport),
     /// Apply a user-requested goal action through the owning session.
     Goal(serde_json::Value),
     /// Apply a user-requested plan-mode action through the owning session.
@@ -2191,6 +2198,7 @@ enum SettingsRow {
     TaskCompletionNotifications,
     SteeringMode,
     FollowUpMode,
+    Transport,
     HttpIdleTimeout,
     EditorPadding,
     OutputPadding,
@@ -2231,6 +2239,7 @@ impl SettingsRow {
             Self::TaskCompletionNotifications => "Task completion notifications",
             Self::SteeringMode => "Steering mode",
             Self::FollowUpMode => "Follow-up mode",
+            Self::Transport => "Transport",
             Self::HttpIdleTimeout => "HTTP idle timeout",
             Self::EditorPadding => "Editor padding",
             Self::OutputPadding => "Output padding",
@@ -2282,6 +2291,9 @@ impl SettingsRow {
             }
             Self::FollowUpMode => {
                 "Queued follow-ups: one-at-a-time delivers one message, all delivers the whole queue"
+            }
+            Self::Transport => {
+                "Preferred transport for providers that support multiple transports"
             }
             Self::HttpIdleTimeout => {
                 "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes."
@@ -5363,6 +5375,8 @@ struct App {
     reload_status_pending: Option<String>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
+    /// Preferred provider transport from settings; the settings row cycles it.
+    preferred_transport: PreferredTransport,
     /// The HTTP header or body idle timeout from settings; the settings row cycles it.
     http_idle_timeout_ms: u64,
     queue_modes_initialized: bool,
@@ -5513,6 +5527,7 @@ impl Tab {
         });
         app.task_completion_notification_mode = settings.task_completion_notification_mode;
         app.http_idle_timeout_ms = settings.settings.http_idle_timeout_ms;
+        app.preferred_transport = settings.settings.preferred_transport;
         app.anthropic_extra_usage_warning = settings.settings.anthropic_extra_usage_warning;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.model_thinking_levels = settings.settings.model_thinking_levels.clone();
@@ -6247,6 +6262,7 @@ impl App {
             reload_status_pending: None,
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
+            preferred_transport: PreferredTransport::Auto,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             queue_modes_initialized: false,
             workspace_root: None,
@@ -8090,6 +8106,10 @@ impl App {
                         )
                     );
                 }
+            }
+            UiEvent::TransportFinished { transport } => {
+                self.preferred_transport = transport;
+                self.status = format!("Transport: {}", transport.as_str());
             }
             UiEvent::ManualCompactionFinished {
                 command,

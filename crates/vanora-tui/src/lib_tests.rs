@@ -5348,6 +5348,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::TaskCompletionNotifications,
             SettingsRow::SteeringMode,
             SettingsRow::FollowUpMode,
+            SettingsRow::Transport,
             SettingsRow::HttpIdleTimeout,
             SettingsRow::EditorPadding,
             SettingsRow::OutputPadding,
@@ -5374,7 +5375,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 35);
+    assert_eq!(available_settings_rows(&app).len(), 36);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
@@ -5392,6 +5393,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         settings_row_value(&app, SettingsRow::FollowUpMode),
         "one-at-a-time"
     );
+    assert_eq!(settings_row_value(&app, SettingsRow::Transport), "auto");
     assert_eq!(
         settings_row_value(&app, SettingsRow::HttpIdleTimeout),
         "5 min"
@@ -5604,6 +5606,129 @@ fn settings_http_idle_timeout_keeps_the_value_when_saving_fails() {
             .starts_with("HTTP idle timeout: could not save: "),
         "{}",
         app.status
+    );
+}
+
+#[test]
+fn settings_transport_row_matches_pi() {
+    init_test_theme();
+    let app = test_app();
+    let rows = available_settings_rows(&app);
+    let index = rows
+        .iter()
+        .position(|row| *row == SettingsRow::Transport)
+        .expect("the settings list offers the transport row");
+    assert_eq!(rows[index - 1], SettingsRow::FollowUpMode);
+    assert_eq!(rows[index + 1], SettingsRow::HttpIdleTimeout);
+    assert_eq!(SettingsRow::Transport.label(), "Transport");
+    assert_eq!(
+        SettingsRow::Transport.description(),
+        "Preferred transport for providers that support multiple transports"
+    );
+    assert_eq!(settings_row_value(&app, SettingsRow::Transport), "auto");
+    assert_eq!(
+        next_transport(PreferredTransport::Auto),
+        PreferredTransport::Sse
+    );
+    assert_eq!(
+        next_transport(PreferredTransport::Sse),
+        PreferredTransport::Websocket
+    );
+    assert_eq!(
+        next_transport(PreferredTransport::Websocket),
+        PreferredTransport::WebsocketCached
+    );
+    assert_eq!(
+        next_transport(PreferredTransport::WebsocketCached),
+        PreferredTransport::Auto
+    );
+}
+
+#[test]
+fn settings_transport_cycles_persists_and_notifies_the_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = test_app();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    for expected in [
+        PreferredTransport::Sse,
+        PreferredTransport::Websocket,
+        PreferredTransport::WebsocketCached,
+        PreferredTransport::Auto,
+    ] {
+        assert_eq!(next_transport(app.preferred_transport), expected);
+        run::set_preferred_transport(&mut app, &path, &setting_tx, expected, true);
+        assert_eq!(app.preferred_transport, expected);
+        assert_eq!(
+            vanora_core::read_preferred_transport_at(&path).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::Transport),
+            expected.as_str()
+        );
+        match setting_rx.try_recv() {
+            Ok(SessionSettingRequest::Transport(sent)) => assert_eq!(sent, expected),
+            _ => panic!("expected a transport setting request for {expected:?}"),
+        }
+    }
+    assert_eq!(app.status, "Transport: auto");
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""theme":"dark""#)
+    );
+}
+
+#[test]
+fn settings_transport_keeps_the_value_when_saving_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::create_dir(&path).unwrap();
+    let mut app = test_app();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    run::set_preferred_transport(
+        &mut app,
+        &path,
+        &setting_tx,
+        PreferredTransport::Websocket,
+        true,
+    );
+    assert_eq!(app.preferred_transport, PreferredTransport::Auto);
+    assert_eq!(settings_row_value(&app, SettingsRow::Transport), "auto");
+    assert!(setting_rx.try_recv().is_err());
+    assert!(
+        app.status.starts_with("Transport: could not save: "),
+        "{}",
+        app.status
+    );
+}
+
+#[test]
+fn settings_transport_persists_without_applying_to_a_remote_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = test_app();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    run::set_preferred_transport(
+        &mut app,
+        &path,
+        &setting_tx,
+        PreferredTransport::WebsocketCached,
+        false,
+    );
+    assert_eq!(app.preferred_transport, PreferredTransport::Auto);
+    assert_eq!(settings_row_value(&app, SettingsRow::Transport), "auto");
+    assert_eq!(
+        vanora_core::read_preferred_transport_at(&path).unwrap(),
+        Some(PreferredTransport::WebsocketCached)
+    );
+    assert!(setting_rx.try_recv().is_err());
+    assert_eq!(
+        app.status,
+        "Transport: websocket-cached saved · remote session keeps its server transport"
     );
 }
 

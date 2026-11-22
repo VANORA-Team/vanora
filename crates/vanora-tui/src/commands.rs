@@ -2552,6 +2552,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::TaskCompletionNotifications,
         SettingsRow::SteeringMode,
         SettingsRow::FollowUpMode,
+        SettingsRow::Transport,
         SettingsRow::HttpIdleTimeout,
         SettingsRow::EditorPadding,
         SettingsRow::OutputPadding,
@@ -2577,6 +2578,25 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::ModelThinking,
         SettingsRow::CodeIndent,
     ]
+}
+
+/// Pi's transport choices, in picker order.
+const TRANSPORT_CHOICES: [PreferredTransport; 4] = [
+    PreferredTransport::Sse,
+    PreferredTransport::Websocket,
+    PreferredTransport::WebsocketCached,
+    PreferredTransport::Auto,
+];
+
+/// The next transport choice after `transport`.
+pub(crate) fn next_transport(transport: PreferredTransport) -> PreferredTransport {
+    match TRANSPORT_CHOICES
+        .iter()
+        .position(|choice| *choice == transport)
+    {
+        Some(index) => TRANSPORT_CHOICES[(index + 1) % TRANSPORT_CHOICES.len()],
+        None => TRANSPORT_CHOICES[0],
+    }
 }
 
 /// How a boolean setting prints, the spelling the settings files and pi both use.
@@ -2641,6 +2661,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         }
         SettingsRow::SteeringMode => queue_mode_label(app.steering_mode).to_owned(),
         SettingsRow::FollowUpMode => queue_mode_label(app.follow_up_mode).to_owned(),
+        SettingsRow::Transport => app.preferred_transport.as_str().to_owned(),
         SettingsRow::HttpIdleTimeout => {
             vanora_core::format_http_idle_timeout(app.http_idle_timeout_ms)
         }

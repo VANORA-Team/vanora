@@ -151,7 +151,8 @@ pub use settings::{
     clear_enabled_models, clear_enabled_models_at, format_http_idle_timeout, http_idle_timeout_at,
     persist_enabled_models, persist_enabled_models_at, persist_http_idle_timeout_at,
     persist_anthropic_extra_usage_warning_at, persist_model_thinking_level_at,
-    read_anthropic_extra_usage_warning_at, read_model_thinking_levels_at, user_settings_path,
+    persist_preferred_transport_at, read_anthropic_extra_usage_warning_at,
+    read_model_thinking_levels_at, read_preferred_transport_at, user_settings_path,
 };
 pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{
@@ -2835,6 +2836,14 @@ impl AgentSession {
         self.persist_agent_settings(settings)?;
         self.auto_retry_enabled = enabled;
         Ok(())
+    }
+
+    /// Select the transport for subsequent provider requests.
+    ///
+    /// The choice applies to the next request; an active turn keeps the
+    /// transport it started with.
+    pub fn set_preferred_transport(&mut self, transport: PreferredTransport) {
+        self.request_options.transport = Some(transport);
     }
 
     /// Set reasoning effort for subsequent provider requests.
@@ -5572,6 +5581,20 @@ module.exports = function (vanora) {
 
         let session = AgentSession::new(config).unwrap();
         assert!(!session.auto_resize_images());
+    }
+
+    #[test]
+    fn set_preferred_transport_applies_to_later_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        assert_eq!(session.request_options.transport, None);
+
+        session.set_preferred_transport(PreferredTransport::WebsocketCached);
+
+        assert_eq!(
+            session.request_options.transport,
+            Some(PreferredTransport::WebsocketCached)
+        );
     }
 
     #[test]
