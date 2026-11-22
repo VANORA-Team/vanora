@@ -13830,6 +13830,7 @@ fn session_query_quotes_keep_a_phrase_together() {
         false,
     );
     assert_eq!(filtered, [0], "the quoted phrase keeps its word order");
+}
 
     #[test]
     fn windows_keys_dispatch_through_the_keymap() {
@@ -13870,4 +13871,3 @@ fn session_query_quotes_keep_a_phrase_together() {
             Action::Dequeue
         ));
     }
-}
