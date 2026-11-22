@@ -83,3 +83,7 @@ accepted when `tools` is a non-empty read-only list (`read`, `grep`, `find`,
 `schema` on a task is a JSON Schema object. The child is told to return only
 JSON matching it, and the runtime rejects the task when the final response is
 not valid JSON or misses the schema's required fields/types.
+
+`subagents.notifyParent` (default `false`) queues a short completion notice into
+the parent session when a background run settles. It is delivered at the next
+turn boundary; it does not start a turn by itself.

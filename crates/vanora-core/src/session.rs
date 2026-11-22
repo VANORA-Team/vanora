@@ -1221,6 +1221,18 @@ impl AgentSession {
         self.background_subagents.subscribe()
     }
 
+    /// Return the live codemode cells for the `/workflows` view.
+    pub fn workflow_cells(&self) -> Vec<crate::codemode::WorkflowCellSnapshot> {
+        crate::codemode::workflow_cells()
+    }
+
+    /// Whether settled background runs should be reported to the parent queue.
+    pub fn subagent_notify_parent(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| settings.subagent_notify_parent)
+    }
+
     /// Return a cloneable slot for model/thinking switches requested while a
     /// run owns the mutable session. The agent applies them at its next turn
     /// boundary before building a provider request.

@@ -85,6 +85,8 @@ pub struct VanoraSettings {
     pub plugins: Option<Vec<String>>,
     /// Subagent role model overrides from `subagents`.
     pub subagents: SubagentModels,
+    /// Report completed background subagent runs as parent queue input.
+    pub subagent_notify_parent: bool,
     /// Project plugin trust hashes keyed by plugin name.
     pub trusted_plugins: BTreeMap<String, String>,
     pub session_defaults: SessionDefaults,
@@ -321,6 +323,15 @@ impl VanoraSettings {
                 }
                 None => eprintln!(
                     "vanora: invalid setting subagents.model in {}. Expected a non-empty string.",
+                    path.display()
+                ),
+            }
+        }
+        if let Some(value) = object.get("notifyParent") {
+            match value.as_bool() {
+                Some(value) => self.subagent_notify_parent = value,
+                None => eprintln!(
+                    "vanora: invalid setting subagents.notifyParent in {}. Expected a boolean.",
                     path.display()
                 ),
             }
@@ -1929,6 +1940,7 @@ mod tests {
             20_000
         );
         assert_eq!(settings.provider_retry, ProviderRetrySettings::default());
+        assert!(!settings.subagent_notify_parent);
         assert_eq!(
             settings.task_completion_notification_mode,
             TaskCompletionNotificationMode::Background
@@ -3652,6 +3664,24 @@ mod subagent_settings_tests {
                 source: SubagentModelSource::User,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn subagent_notify_parent_loads_with_project_overrides() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write(
+            user.join("settings.json"),
+            r#"{"subagents":{"notifyParent":true}}"#,
+        )?;
+        write(
+            workspace.join(".vanora/settings.json"),
+            r#"{"subagents":{"notifyParent":false}}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert!(!settings.subagent_notify_parent);
         Ok(())
     }
 
