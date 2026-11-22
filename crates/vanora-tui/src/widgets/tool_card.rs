@@ -656,6 +656,63 @@ fn truncation_notice(truncation: &Value, shown_lines: usize) -> String {
         )
 }
 
+/// The warning lines below a tool result: pi merges the full-output path and the truncation into
+/// one `[Full output: path. Truncated: …]` line instead of stacking two notices.
+fn tool_output_notices(details: &Value, shown_lines: usize) -> Vec<String> {
+    let truncation = details.get("truncation").filter(|truncation| {
+        truncation
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    });
+    let truncation_text = truncation.map(|truncation| {
+        truncation_notice(truncation, shown_lines)
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned()
+    });
+    let explicit_path = details.get("fullOutputPath").and_then(Value::as_str);
+    let truncation_path = truncation
+        .and_then(|truncation| truncation.get("fullOutput"))
+        .filter(|full_output| {
+            full_output
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .and_then(|full_output| full_output.get("path"))
+        .and_then(Value::as_str);
+    let mut notices = Vec::new();
+    if let Some(path) = explicit_path.or(truncation_path) {
+        let path = sanitize_single_line(path);
+        notices.push(match truncation_text.as_deref() {
+            Some(notice) => format!("[Full output: {path}. {notice}]"),
+            None => format!("[Full output: {path}]"),
+        });
+    } else if let Some(notice) = truncation_text {
+        notices.push(format!("[{notice}]"));
+    }
+    if explicit_path.is_none()
+        && truncation_path.is_none()
+        && let Some(reason) = truncation
+            .and_then(|truncation| truncation.get("fullOutput"))
+            .filter(|full_output| {
+                !full_output
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .and_then(|full_output| full_output.get("reason"))
+            .and_then(Value::as_str)
+    {
+        notices.push(format!(
+            "[Full output unavailable: {}]",
+            sanitize_single_line(reason)
+        ));
+    }
+    notices
+}
+
 /// pi's size format: `512B`, `50.0KB`, `1.5MB`.
 fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -1011,38 +1068,8 @@ pub(crate) fn render_tool_result_details(
             lines.push(muted_row(format!("Model calls: ${total_cost:.4}")));
         }
     }
-    if let Some(path) = details.get("fullOutputPath").and_then(Value::as_str) {
-        lines.push(warning_row(format!(
-            "[Full output: {}]",
-            sanitize_single_line(path)
-        )));
-    }
-    if let Some(truncation) = details.get("truncation")
-        && truncation
-            .get("truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        lines.push(warning_row(truncation_notice(truncation, shown_lines)));
-        if let Some(full_output) = truncation.get("fullOutput") {
-            if full_output
-                .get("available")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                if let Some(path) = full_output.get("path").and_then(Value::as_str) {
-                    lines.push(warning_row(format!(
-                        "[Full output: {}]",
-                        sanitize_single_line(path)
-                    )));
-                }
-            } else if let Some(reason) = full_output.get("reason").and_then(Value::as_str) {
-                lines.push(warning_row(format!(
-                    "[Full output unavailable: {}]",
-                    sanitize_single_line(reason)
-                )));
-            }
-        }
+    for notice in tool_output_notices(details, shown_lines) {
+        lines.push(warning_row(notice));
     }
 
     if let Some(edit_diff) = details.get("editDiff") {
@@ -2292,6 +2319,18 @@ mod tests {
         let full_output = render_tool_result_details(&json!({"fullOutputPath": "/tmp/out.log"}), 0);
         assert_eq!(texts(&full_output), ["[Full output: /tmp/out.log]"]);
 
+        let combined = render_tool_result_details(
+            &json!({
+                "fullOutputPath": "/tmp/out.log",
+                "truncation": {"truncated": true, "omittedLines": 12}
+            }),
+            7,
+        );
+        assert_eq!(
+            texts(&combined),
+            ["[Full output: /tmp/out.log. Truncated: showing 7 of 19 lines]"]
+        );
+
         assert_eq!(line_limited[0].spans[0].style, theme::fg("warning"));
         assert_eq!(byte_limited[0].spans[0].style, theme::fg("warning"));
         assert_eq!(full_output[0].spans[0].style, theme::fg("warning"));
@@ -3252,26 +3291,6 @@ mod tests {
             .map_or(0, |output| output.lines().count())
     }
 
-    fn legacy_truncation_notice(truncation: &Value, shown_lines: usize) -> String {
-        let field = |key: &str| truncation.get(key).and_then(Value::as_u64);
-        let shown = field("outputLines").unwrap_or(shown_lines as u64);
-        if truncation.get("truncatedBy").and_then(Value::as_str) == Some("bytes")
-            && let Some(max_bytes) = field("maxBytes")
-        {
-            return format!(
-                "[Truncated: {shown} lines shown ({} limit)]",
-                format_size(max_bytes)
-            );
-        }
-        field("totalLines")
-            .or_else(|| field("originalLines"))
-            .or_else(|| field("omittedLines").map(|omitted| shown + omitted))
-            .map_or_else(
-                || format!("[Truncated: {shown} lines shown]"),
-                |total| format!("[Truncated: showing {shown} of {total} lines]"),
-            )
-    }
-
     fn legacy_render_tool_result_details(
         details: &Value,
         shown_lines: usize,
@@ -3352,44 +3371,8 @@ mod tests {
                 ));
             }
         }
-        if let Some(path) = details.get("fullOutputPath").and_then(Value::as_str) {
-            rows.push(run(
-                Some("warning"),
-                &format!("[Full output: {}]", sanitize_single_line(path)),
-            ));
-        }
-        if let Some(truncation) = details.get("truncation")
-            && truncation
-                .get("truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        {
-            rows.push(run(
-                Some("warning"),
-                &legacy_truncation_notice(truncation, shown_lines),
-            ));
-            if let Some(full_output) = truncation.get("fullOutput") {
-                if full_output
-                    .get("available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    if let Some(path) = full_output.get("path").and_then(Value::as_str) {
-                        rows.push(run(
-                            Some("warning"),
-                            &format!("[Full output: {}]", sanitize_single_line(path)),
-                        ));
-                    }
-                } else if let Some(reason) = full_output.get("reason").and_then(Value::as_str) {
-                    rows.push(run(
-                        Some("warning"),
-                        &format!(
-                            "[Full output unavailable: {}]",
-                            sanitize_single_line(reason)
-                        ),
-                    ));
-                }
-            }
+        for notice in tool_output_notices(details, shown_lines) {
+            rows.push(run(Some("warning"), &notice));
         }
 
         if let Some(edit_diff) = details.get("editDiff") {
