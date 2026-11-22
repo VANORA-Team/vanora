@@ -2604,6 +2604,8 @@ impl AgentSession {
             rules: permission_rules,
             sandbox_active,
         };
+        let access = permission.file_access();
+        tool_workspace.set_file_access(access.read_outside, access.write_outside);
         let legacy_permission_mode = crate::tools::permission_mode_for(&permission);
         config.permission_mode = legacy_permission_mode;
         let context_files_enabled = !config.no_context_files;
@@ -4152,6 +4154,9 @@ impl AgentSession {
         if self.command_executor_sandbox_mode != self.permission.effective_sandbox_mode() {
             self.rebuild_command_executor();
         }
+        let access = self.permission.file_access();
+        self.tool_workspace
+            .set_file_access(access.read_outside, access.write_outside);
     }
 
     /// Return the current plan-mode state.
