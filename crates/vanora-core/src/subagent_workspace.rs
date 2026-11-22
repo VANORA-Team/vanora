@@ -97,17 +97,15 @@ impl IsolatedSubagentWorkspace {
         command_executor: &std::sync::Arc<dyn ToolCommandExecutor>,
         managed_root: &Path,
     ) -> Result<Self> {
-        let parent_root = parent_root
-            .canonicalize()
+        let parent_root = canonical_path(parent_root)
             .with_context(|| format!("resolve parent tool directory {}", parent_root.display()))?;
         let native_root = workspace.local_root().ok_or_else(|| {
             anyhow::anyhow!(
                 "subagent isolation unavailable: filesystem backend does not expose a local Git workspace"
             )
         })?;
-        let native_root = native_root
-            .canonicalize()
-            .context("resolve native filesystem workspace root")?;
+        let native_root =
+            canonical_path(&native_root).context("resolve native filesystem workspace root")?;
         if native_root != parent_root {
             bail!(
                 "subagent isolation unavailable: filesystem root {} does not match agent root {}",
@@ -297,13 +295,11 @@ struct PreparedWorktree {
 }
 
 fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<PreparedWorktree> {
-    let parent_root = parent_root
-        .canonicalize()
+    let parent_root = canonical_path(parent_root)
         .with_context(|| format!("resolve parent tool directory {}", parent_root.display()))?;
     let repo_root = git_text(&parent_root, ["rev-parse", "--show-toplevel"])?;
-    let repo_root = PathBuf::from(repo_root.trim())
-        .canonicalize()
-        .context("resolve Git repository root")?;
+    let repo_root =
+        canonical_path(Path::new(repo_root.trim())).context("resolve Git repository root")?;
     if !parent_root.starts_with(&repo_root) {
         bail!("configured tool directory is outside its Git repository");
     }
@@ -315,18 +311,37 @@ fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<P
     let parent_relative = parent_root
         .strip_prefix(&repo_root)
         .context("configured tool directory is outside Git root")?;
-    let scope_path = if parent_relative.as_os_str().is_empty() {
-        ".".to_owned()
-    } else {
-        let relative = parent_relative
-            .to_str()
-            .context("non-UTF-8 tool directories cannot be snapshotted safely")?;
-        // Preserve arbitrary folder names literally rather than interpreting
-        // glob or pathspec-magic characters as Git selection syntax.
-        format!(":(top,literal){relative}")
-    };
+    let scope_path = snapshot_scope_pathspec(parent_relative)?;
 
     create_worktree_snapshot_with_scope(parent_root, repo_root, head, managed_root, scope_path)
+}
+
+/// Build the Git pathspec that limits the snapshot to the agent's tool
+/// directory, given that directory relative to the repository root.
+fn snapshot_scope_pathspec(parent_relative: &Path) -> Result<String> {
+    use std::path::Component;
+    if parent_relative.as_os_str().is_empty() {
+        return Ok(".".to_owned());
+    }
+    let mut components = Vec::new();
+    for component in parent_relative.components() {
+        let Component::Normal(name) = component else {
+            bail!(
+                "tool directory {} is not a plain path below its Git root",
+                parent_relative.display()
+            );
+        };
+        components.push(
+            name.to_str()
+                .context("non-UTF-8 tool directories cannot be snapshotted safely")?,
+        );
+    }
+    // Preserve arbitrary folder names literally rather than interpreting
+    // glob or pathspec-magic characters as Git selection syntax. Pathspecs
+    // separate directories with `/` on every platform: under `literal` magic
+    // Git for Windows keeps `\` as part of the name, so a native Windows
+    // relative path would silently match nothing.
+    Ok(format!(":(top,literal){}", components.join("/")))
 }
 
 fn create_worktree_snapshot_with_scope(
@@ -556,13 +571,15 @@ fn create_dirty_snapshot(
     add_args.extend(SNAPSHOT_EXCLUDES.iter().copied());
     git_output_with_index_args(repo_root, alternate_index, &add_args)
         .context("snapshot non-ignored untracked project files")?;
+    // Git ends the printed object name with a newline, and `commit-tree`
+    // rejects an object name that still carries it.
     let tree = git_text_with_index(repo_root, alternate_index, ["write-tree"])?;
     Ok(git_text_with_index(
         repo_root,
         alternate_index,
         [
             "commit-tree",
-            tree.as_str(),
+            tree.trim(),
             "-p",
             head,
             "-m",
@@ -629,15 +646,12 @@ fn prepare_managed_root(managed_root: &Path, repo_root: &Path) -> Result<PathBuf
             .parent()
             .context("managed subagent path has no existing ancestor")?;
     }
-    let mut candidate = existing
-        .canonicalize()
+    let mut candidate = canonical_path(existing)
         .with_context(|| format!("resolve managed path ancestor {}", existing.display()))?;
     for component in suffix.into_iter().rev() {
         candidate.push(component);
     }
-    let temp_root = std::env::temp_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| std::env::temp_dir());
+    let temp_root = canonical_path(&std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
     if candidate.starts_with(&temp_root) || repo_root.starts_with(&temp_root) {
         bail!("subagent isolation refuses temporary-directory paths");
     }
@@ -654,14 +668,25 @@ fn prepare_managed_root(managed_root: &Path, repo_root: &Path) -> Result<PathBuf
             candidate.display()
         )
     })?;
-    let managed_root = candidate
-        .canonicalize()
+    let managed_root = canonical_path(&candidate)
         .with_context(|| format!("resolve managed directory {}", candidate.display()))?;
     if managed_root.starts_with(&temp_root) {
         bail!("subagent isolation refuses temporary-directory paths");
     }
     secure_directory(&managed_root)?;
     Ok(managed_root)
+}
+
+/// Resolve `path` like [`fs::canonicalize`], but on Windows without the `\\?\`
+/// verbatim prefix whenever the plain form names the same file.
+///
+/// These paths are handed to Git, and Git for Windows rejects verbatim paths
+/// (creating `<index>.lock` under one fails with "Invalid argument"). They are
+/// also compared with `starts_with`, which treats `\\?\C:\` and `C:\` as
+/// different prefixes, so every path compared here must come from this one
+/// function.
+fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path)
 }
 
 fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
@@ -699,7 +724,7 @@ fn map_task_working_directory(
         Some(path) if path.is_absolute() => path.to_path_buf(),
         Some(path) => parent_root.join(path),
     };
-    let relative = match candidate.canonicalize() {
+    let relative = match canonical_path(&candidate) {
         Ok(source_child_root) => {
             if !source_child_root.starts_with(parent_root) {
                 bail!(
@@ -716,8 +741,9 @@ fn map_task_working_directory(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A previous task in a chain may have created this directory in
             // the shared isolated worktree even though it does not exist in
-            // the parent checkout.
-            let candidate = normalize_absolute_path(&candidate)?;
+            // the parent checkout. Without canonicalization, drop a verbatim
+            // prefix here so it compares like the canonical parent root.
+            let candidate = normalize_absolute_path(dunce::simplified(&candidate))?;
             if !candidate.starts_with(parent_root) {
                 bail!(
                     "subagent cwd {} escapes configured tool directory {}",
@@ -746,8 +772,7 @@ fn map_task_working_directory(
                 candidate.display()
             );
         }
-        let source_child_root = candidate
-            .canonicalize()
+        let source_child_root = canonical_path(&candidate)
             .with_context(|| format!("resolve subagent cwd {}", candidate.display()))?;
         let source_has_entries = fs::read_dir(&source_child_root)
             .with_context(|| {
@@ -767,8 +792,7 @@ fn map_task_working_directory(
     }
     fs::create_dir_all(&target)
         .with_context(|| format!("create isolated subagent cwd {}", target.display()))?;
-    let target = target
-        .canonicalize()
+    let target = canonical_path(&target)
         .with_context(|| format!("resolve isolated subagent cwd {}", target.display()))?;
     if !target.starts_with(worktree_root) {
         bail!(
@@ -1199,4 +1223,206 @@ fn truncate_lines(value: &str, max_lines: usize) -> String {
         lines.push("… truncated");
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=Vanora Test",
+                "-c",
+                "user.email=test@localhost",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("Git output is UTF-8")
+    }
+
+    /// A committed repository whose tracked files were then modified, with
+    /// untracked files at the top level and in `sub/dir`, and a private `.env`.
+    fn dirty_repository() -> (tempfile::TempDir, PathBuf, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = canonical_path(directory.path()).unwrap();
+        run_git(&root, &["init", "--quiet"]);
+        fs::create_dir_all(root.join("sub").join("dir")).unwrap();
+        fs::write(root.join("top.txt"), "top\n").unwrap();
+        fs::write(root.join("sub").join("dir").join("inner.txt"), "inner\n").unwrap();
+        run_git(&root, &["add", "--all"]);
+        run_git(&root, &["commit", "--quiet", "--message", "base"]);
+        let head = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        fs::write(root.join("top.txt"), "top changed\n").unwrap();
+        fs::write(
+            root.join("sub").join("dir").join("inner.txt"),
+            "inner changed\n",
+        )
+        .unwrap();
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        fs::write(root.join("sub").join("dir").join("new.txt"), "sub new\n").unwrap();
+        fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        (directory, root, head)
+    }
+
+    fn snapshot(root: &Path, head: &str, scope: &Path) -> String {
+        // Like the managed container, the alternate index lives outside the
+        // repository, at a canonical path.
+        let index_directory = tempfile::tempdir().unwrap();
+        let index = canonical_path(index_directory.path())
+            .unwrap()
+            .join("snapshot.index");
+        let scope = snapshot_scope_pathspec(scope).unwrap();
+        create_dirty_snapshot(root, head, &index, &scope).unwrap()
+    }
+
+    fn snapshot_files(root: &Path, commit: &str) -> Vec<String> {
+        run_git(root, &["ls-tree", "-r", "--name-only", commit])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn blob(root: &Path, commit: &str, path: &str) -> String {
+        run_git(root, &["cat-file", "blob", &format!("{commit}:{path}")])
+    }
+
+    #[test]
+    fn dirty_snapshot_commits_parent_changes_on_top_of_head() {
+        let (_directory, root, head) = dirty_repository();
+
+        let commit = snapshot(&root, &head, Path::new(""));
+
+        assert_eq!(
+            run_git(&root, &["rev-parse", &format!("{commit}^")]).trim(),
+            head
+        );
+        assert_eq!(blob(&root, &commit, "top.txt"), "top changed\n");
+        assert_eq!(blob(&root, &commit, "sub/dir/inner.txt"), "inner changed\n");
+        assert_eq!(blob(&root, &commit, "new.txt"), "new\n");
+        assert_eq!(blob(&root, &commit, "sub/dir/new.txt"), "sub new\n");
+        assert!(
+            !snapshot_files(&root, &commit).contains(&".env".to_owned()),
+            "private files stay out of the snapshot"
+        );
+        assert_eq!(
+            run_git(&root, &["status", "--porcelain", "--", "top.txt"]).trim(),
+            "M top.txt",
+            "the parent's own index is untouched"
+        );
+    }
+
+    #[test]
+    fn dirty_snapshot_of_a_nested_tool_directory_takes_only_its_changes() {
+        let (_directory, root, head) = dirty_repository();
+
+        let commit = snapshot(&root, &head, &Path::new("sub").join("dir"));
+
+        assert_eq!(blob(&root, &commit, "sub/dir/inner.txt"), "inner changed\n");
+        assert_eq!(blob(&root, &commit, "sub/dir/new.txt"), "sub new\n");
+        assert_eq!(blob(&root, &commit, "top.txt"), "top\n");
+        assert!(!snapshot_files(&root, &commit).contains(&"new.txt".to_owned()));
+    }
+
+    #[test]
+    fn snapshot_scope_pathspec_separates_directories_with_slashes() {
+        assert_eq!(snapshot_scope_pathspec(Path::new("")).unwrap(), ".");
+        assert_eq!(
+            snapshot_scope_pathspec(&Path::new("sub").join("dir")).unwrap(),
+            ":(top,literal)sub/dir"
+        );
+        assert_eq!(
+            snapshot_scope_pathspec(Path::new("glob*[x]")).unwrap(),
+            ":(top,literal)glob*[x]"
+        );
+        assert!(snapshot_scope_pathspec(&Path::new("..").join("outside")).is_err());
+    }
+
+    #[test]
+    fn managed_root_in_the_temporary_directory_is_refused() {
+        let repository_root = canonical_path(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let name = format!("vanora-subagent-test-{}", next_workspace_id());
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut spellings = vec![std::env::temp_dir().join(&name)];
+        #[cfg(windows)]
+        spellings.push(PathBuf::from(format!(
+            r"\\?\{}",
+            canonical_path(&std::env::temp_dir())
+                .unwrap()
+                .join(&name)
+                .display()
+        )));
+
+        for managed_root in spellings {
+            let error = prepare_managed_root(&managed_root, &repository_root).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("refuses temporary-directory paths"),
+                "{}: {error:#}",
+                managed_root.display()
+            );
+            assert!(!managed_root.exists());
+        }
+    }
+
+    #[test]
+    fn task_working_directory_maps_into_the_worktree() {
+        let source = tempfile::tempdir().unwrap();
+        let parent_root = canonical_path(source.path()).unwrap();
+        fs::create_dir_all(parent_root.join("src")).unwrap();
+        fs::write(parent_root.join("src").join("lib.rs"), "").unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let worktree_root = canonical_path(worktree.path()).unwrap();
+        fs::create_dir_all(worktree_root.join("src")).unwrap();
+        // Created by an earlier task in a chain; absent from the parent.
+        fs::create_dir_all(worktree_root.join("generated")).unwrap();
+        let map = |requested: Option<&Path>| {
+            map_task_working_directory(&parent_root, &parent_root, &worktree_root, requested)
+        };
+
+        assert_eq!(map(None).unwrap(), worktree_root);
+        assert_eq!(
+            map(Some(Path::new("src"))).unwrap(),
+            worktree_root.join("src")
+        );
+        assert_eq!(
+            map(Some(&parent_root.join("src"))).unwrap(),
+            worktree_root.join("src")
+        );
+        assert_eq!(
+            map(Some(Path::new("generated"))).unwrap(),
+            worktree_root.join("generated")
+        );
+        let escape = map(Some(Path::new(".."))).unwrap_err();
+        assert!(format!("{escape:#}").contains("escapes"), "{escape:#}");
+
+        #[cfg(windows)]
+        {
+            assert!(
+                !worktree_root.to_string_lossy().starts_with(r"\\?\"),
+                "Git for Windows rejects verbatim paths: {}",
+                worktree_root.display()
+            );
+            // The parent's tool workspace shows the agent verbatim paths.
+            let verbatim =
+                |name: &str| PathBuf::from(format!(r"\\?\{}", parent_root.join(name).display()));
+            assert_eq!(
+                map(Some(&verbatim("src"))).unwrap(),
+                worktree_root.join("src")
+            );
+            assert_eq!(
+                map(Some(&verbatim("generated"))).unwrap(),
+                worktree_root.join("generated")
+            );
+        }
+    }
 }
