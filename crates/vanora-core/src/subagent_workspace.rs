@@ -113,14 +113,28 @@ impl IsolatedSubagentWorkspace {
                 parent_root.display()
             );
         }
-        // Custom executors must opt into per-subagent process/session isolation.
-        let isolated_executor = command_executor.isolated_for(&parent_root)?;
         let managed_root = managed_root.to_path_buf();
         let prepared = tokio::task::spawn_blocking(move || {
             create_worktree_snapshot(&parent_root, &managed_root)
         })
         .await
         .context("subagent workspace preparation task failed")??;
+        // Custom executors must opt into per-subagent process/session
+        // isolation. The child's commands run in its worktree, so its
+        // executor works from the worktree's copy of the tool directory: a
+        // sandboxed executor makes that the only folder commands may write,
+        // as the parent's makes the parent tool directory.
+        let isolated_executor = match map_task_working_directory(
+            &prepared.parent_root,
+            &prepared.repo_root,
+            &prepared.worktree_root,
+            None,
+        )
+        .and_then(|tool_root| command_executor.isolated_for(&tool_root))
+        {
+            Ok(executor) => executor,
+            Err(error) => return Err(discard_prepared_worktree(prepared, error).await),
+        };
         write_manifest(
             &prepared.container,
             &prepared.repo_root,
@@ -947,6 +961,42 @@ fn write_bounded_patch(worktree_root: &Path, base: &str, patch_path: &Path) -> R
     }
 }
 
+/// Remove the worktree, branch, and container of a subagent that will not
+/// start, and return `error`, noting anything the removal left behind.
+async fn discard_prepared_worktree(
+    prepared: PreparedWorktree,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let cleanup = tokio::task::spawn_blocking(move || {
+        cleanup_worktree(
+            &prepared.repo_root,
+            &prepared.worktree_root,
+            &prepared.container,
+            &prepared.branch,
+        )
+        .map_err(|cleanup_error| {
+            format!(
+                "{cleanup_error:#}; {}",
+                recovery_summary(
+                    &prepared.repo_root,
+                    &prepared.worktree_root,
+                    &prepared.branch
+                )
+            )
+        })
+    })
+    .await;
+    match cleanup {
+        Ok(Ok(())) => error,
+        Ok(Err(detail)) => {
+            anyhow::anyhow!("{error:#}; the isolated worktree was not removed: {detail}")
+        }
+        Err(join_error) => {
+            anyhow::anyhow!("{error:#}; the isolated worktree cleanup task failed: {join_error}")
+        }
+    }
+}
+
 fn cleanup_worktree(
     repo_root: &Path,
     worktree_root: &Path,
@@ -1424,5 +1474,171 @@ mod tests {
                 worktree_root.join("generated")
             );
         }
+    }
+
+    /// A folder below the build's target folder, which, unlike the OS
+    /// temporary folder, isolation accepts for repositories and worktrees.
+    /// `None` when the target folder itself is temporary.
+    struct ScratchDirectory(PathBuf);
+
+    impl ScratchDirectory {
+        fn new() -> Option<Self> {
+            // target/<profile>/deps/<test binary>
+            let target = std::env::current_exe()
+                .ok()?
+                .parent()?
+                .parent()?
+                .to_path_buf();
+            let path = target
+                .join("subagent-workspace-tests")
+                .join(next_workspace_id());
+            fs::create_dir_all(&path).ok()?;
+            let path = canonical_path(&path).ok()?;
+            let temp =
+                canonical_path(&std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            if path.starts_with(&temp) {
+                let _ = fs::remove_dir_all(&path);
+                return None;
+            }
+            Some(Self(path))
+        }
+    }
+
+    impl Drop for ScratchDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Records each root it is asked to isolate commands to, and refuses
+    /// when `refuse` is set. It never runs a command.
+    struct RecordingExecutor {
+        roots: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        refuse: bool,
+    }
+
+    impl ToolCommandExecutor for RecordingExecutor {
+        fn isolated_for(
+            &self,
+            local_root: &Path,
+        ) -> Result<std::sync::Arc<dyn ToolCommandExecutor>> {
+            self.roots.lock().unwrap().push(local_root.to_path_buf());
+            if self.refuse {
+                bail!("isolation refused by the test executor");
+            }
+            Ok(std::sync::Arc::new(Self {
+                roots: std::sync::Arc::clone(&self.roots),
+                refuse: false,
+            }))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _request: crate::tool_command::ToolCommandRequest,
+        ) -> crate::tool_command::ToolCommandFuture<'a, crate::tool_command::ToolCommandOutput>
+        {
+            Box::pin(async { bail!("the test executor runs no commands") })
+        }
+    }
+
+    /// A committed repository with `sub/dir`, below `scratch`.
+    fn committed_repository(scratch: &Path) -> PathBuf {
+        let root = scratch.join("repo");
+        fs::create_dir_all(root.join("sub").join("dir")).unwrap();
+        let root = canonical_path(&root).unwrap();
+        run_git(&root, &["init", "--quiet"]);
+        fs::write(root.join("top.txt"), "top\n").unwrap();
+        fs::write(root.join("sub").join("dir").join("inner.txt"), "inner\n").unwrap();
+        run_git(&root, &["add", "--all"]);
+        run_git(&root, &["commit", "--quiet", "--message", "base"]);
+        root
+    }
+
+    fn recording_executor(
+        refuse: bool,
+    ) -> (
+        std::sync::Arc<dyn ToolCommandExecutor>,
+        std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    ) {
+        let roots = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor: std::sync::Arc<dyn ToolCommandExecutor> =
+            std::sync::Arc::new(RecordingExecutor {
+                roots: std::sync::Arc::clone(&roots),
+                refuse,
+            });
+        (executor, roots)
+    }
+
+    #[tokio::test]
+    async fn isolated_commands_work_from_the_worktree_copy_of_the_tool_directory() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        let managed = scratch.0.join("managed");
+
+        for tool_dir in [repo.clone(), repo.join("sub").join("dir")] {
+            let (executor, roots) = recording_executor(false);
+            let workspace = ToolWorkspace::local(&tool_dir).unwrap();
+            let isolated =
+                IsolatedSubagentWorkspace::prepare(&tool_dir, &workspace, &executor, &managed)
+                    .await
+                    .unwrap();
+            let relative = tool_dir.strip_prefix(&repo).unwrap();
+            let expected = isolated.worktree_root().join(relative);
+
+            // The executor works where the child runs, not in the parent.
+            assert_eq!(
+                roots.lock().unwrap().as_slice(),
+                std::slice::from_ref(&expected)
+            );
+            assert!(!expected.starts_with(&repo), "{}", expected.display());
+            let (child_root, _) = isolated.task_workspace(None).await.unwrap();
+            assert_eq!(child_root, expected);
+            let _ = isolated.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_isolation_removes_the_new_worktree_branch_and_container() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        let managed = scratch.0.join("managed");
+        let branches_before = run_git(&repo, &["branch", "--format=%(refname)"]);
+        let (executor, roots) = recording_executor(true);
+        let workspace = ToolWorkspace::local(&repo).unwrap();
+
+        let error = IsolatedSubagentWorkspace::prepare(&repo, &workspace, &executor, &managed)
+            .await
+            .err()
+            .expect("a refused executor fails the preparation");
+
+        assert!(
+            format!("{error:#}").contains("isolation refused by the test executor"),
+            "{error:#}"
+        );
+        let attempted = roots.lock().unwrap().clone();
+        assert_eq!(attempted.len(), 1);
+        assert!(!attempted[0].exists(), "{} remains", attempted[0].display());
+        assert_eq!(
+            run_git(&repo, &["branch", "--format=%(refname)"]),
+            branches_before
+        );
+        assert_eq!(
+            run_git(&repo, &["worktree", "list", "--porcelain"])
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1
+        );
+        let containers = fs::read_dir(&managed)
+            .unwrap()
+            .flat_map(|entry| fs::read_dir(entry.unwrap().path()).into_iter().flatten())
+            .count();
+        assert_eq!(containers, 0, "no subagent container remains");
     }
 }
