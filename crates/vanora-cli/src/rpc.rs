@@ -1019,8 +1019,17 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                     // A new or resumed goal starts working without another
                     // prompt, matching the TUI and server sessions.
                     if starts_goal && agent.goal_state().active().is_some() {
-                        run_goal_continuation(agent, &interaction_ids, &output, &queue_updates)
-                            .await?;
+                        run_goal_continuation(
+                            agent,
+                            &interaction_ids,
+                            &output,
+                            &queue_updates,
+                            &queue,
+                            &bash_control,
+                            &input_sender,
+                            &mut input_receiver,
+                        )
+                        .await?;
                         session_reader = agent.session_read_handle();
                     }
                 }
@@ -1609,11 +1618,20 @@ struct CliRunPromptParams<'a> {
 }
 
 /// Run one automatic goal turn in a headless RPC session.
+///
+/// Aborts and interaction replies are handled while the turn runs; commands that
+/// need an idle session are put back on the input channel and handled after it
+/// settles.
+#[allow(clippy::too_many_arguments)]
 async fn run_goal_continuation(
     agent: &mut AgentSession,
     interaction_ids: &InteractionIdAllocator,
     output: &Output,
     queue_updates: &QueueUpdateEmitter,
+    queue: &AgentQueueHandle,
+    bash_control: &BashControlHandle,
+    input_sender: &mpsc::UnboundedSender<InputRecord>,
+    input: &mut mpsc::UnboundedReceiver<InputRecord>,
 ) -> Result<()> {
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     let (interaction_client, interaction_receiver) =
@@ -1626,6 +1644,8 @@ async fn run_goal_continuation(
     );
     let cancellation = CancellationToken::new();
     let mut event_mapper = PiJsonEventMapper::default();
+    let mut input_open = true;
+    let mut abort_ids = Vec::new();
     let result = {
         let mut sink = |event: AgentEvent| -> Result<()> {
             if matches!(&event, AgentEvent::MessageStart { message } if message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
@@ -1637,8 +1657,48 @@ async fn run_goal_continuation(
             }
             Ok(())
         };
-        agent.continue_goal(&cancellation, &mut sink).await
+        let future = agent.continue_goal(&cancellation, &mut sink);
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut future => break result,
+                next = input.recv(), if input_open => {
+                    let Some(record) = next else {
+                        input_open = false;
+                        continue;
+                    };
+                    match record {
+                        InputRecord::Record(RpcInputRecord::InteractionResponse(message)) => {
+                            handle_interaction_response(
+                                message.id,
+                                message.response,
+                                &pending,
+                                output,
+                            )?;
+                        }
+                        InputRecord::Record(RpcInputRecord::Command(RpcCommand::Abort { id })) => {
+                            queue.abort();
+                            abort_ids.push(id);
+                        }
+                        InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortRetry { id })) => {
+                            write_response(output, RpcResponse::success(id, "abort_retry", None))?;
+                        }
+                        InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortBash { id })) => {
+                            bash_control.abort_bash();
+                            write_response(output, RpcResponse::success(id, "abort_bash", None))?;
+                        }
+                        record => {
+                            let _ = input_sender.send(record);
+                        }
+                    }
+                }
+            }
+        }
     };
+    for id in abort_ids {
+        write_response(output, RpcResponse::success(id, "abort", None))?;
+    }
     agent.clear_interaction_client();
     close_pending_interactions(&pending, output)?;
     flush_rpc_bash_results(agent, output)?;

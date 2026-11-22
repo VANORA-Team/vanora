@@ -21,7 +21,8 @@ The goal is session-scoped and persists across resume. Lifecycle states are
 `active`, `paused`, `blocked`, `usage_limited`, `budget_limited`, and
 `completed`. The runtime continues an `active` goal automatically: when a run
 settles with no queued user input, it starts another turn from the current
-transcript. That turn is a hidden developer message, not a user message, so it
+transcript. Plan mode suppresses automatic continuation, and interrupting a run
+that belongs to a goal pauses the goal until the user resumes it. That turn is a hidden developer message, not a user message, so it
 does not appear in the transcript; it carries the objective, the completion
 audit, the blocked audit, and the current token budget.
 
@@ -47,7 +48,9 @@ spent one so the work can continue instead of stopping again immediately.
 `automatic_turn_limit` is optional as well. The goal is marked `blocked` when
 the cap is reached, and three automatic turns in a row without tool activity
 block it regardless of the cap. Both the empty-turn audit and the automatic turn
-count reset when the user resumes the goal. A recognized provider usage or
+count reset when the user resumes the goal. Turns are counted one by one, not
+per run, so a run that loops through several tool turns cannot hide an empty
+turn. A recognized provider usage or
 billing limit marks it `usage_limited`; blocked and usage-limited goals stop
 automatic continuation until the user resumes them.
 

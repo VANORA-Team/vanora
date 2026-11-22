@@ -191,28 +191,39 @@ impl GoalState {
     /// [`EMPTY_AUTOMATIC_TURN_LIMIT`] turns in a row without tool activity.
     ///
     /// Returns `true` when this call blocked the goal.
-    pub fn note_automatic_turn(&mut self, had_tool_activity: bool) -> bool {
-        let Some(goal) = self.active_mut() else {
-            return false;
+    pub fn note_automatic_turns(&mut self, turns: u32, trailing_empty_turns: u32) -> bool {
+        let trailing_empty_turns =
+            trailing_empty_turns.min(u32::from(EMPTY_AUTOMATIC_TURN_LIMIT)) as u8;
+        let (cap_reached, empty_reached) = {
+            let Some(goal) = self.goal.as_mut().filter(|goal| goal.status.continues()) else {
+                return false;
+            };
+            goal.automatic_turns = goal.automatic_turns.saturating_add(turns);
+            (
+                goal.automatic_turn_limit
+                    .is_some_and(|limit| goal.automatic_turns >= limit),
+                trailing_empty_turns >= EMPTY_AUTOMATIC_TURN_LIMIT,
+            )
         };
-        goal.automatic_turns = goal.automatic_turns.saturating_add(1);
-        let cap = goal.automatic_turn_limit;
-        if cap.is_some_and(|limit| goal.automatic_turns >= limit) {
-            let limit = cap.unwrap_or_default();
+        self.empty_turns = trailing_empty_turns;
+        if cap_reached {
+            let limit = self
+                .current()
+                .and_then(|goal| goal.automatic_turn_limit)
+                .unwrap_or_default();
             return self.mark_blocked(Some(format!("automatic turn limit reached ({limit})")));
         }
-        if had_tool_activity {
-            self.empty_turns = 0;
-            return false;
+        if empty_reached {
+            return self.mark_blocked(Some(
+                "automatic continuation produced no tool activity three turns in a row".to_owned(),
+            ));
         }
-        self.empty_turns = self.empty_turns.saturating_add(1);
-        if self.empty_turns < EMPTY_AUTOMATIC_TURN_LIMIT {
-            return false;
-        }
+        false
+    }
 
-        self.mark_blocked(Some(
-            "automatic continuation produced no tool activity three times in a row".to_owned(),
-        ))
+    /// Forget how many automatic turns in a row ended without tool activity.
+    pub fn reset_empty_turns(&mut self) {
+        self.empty_turns = 0;
     }
 
     /// Move an active goal to [`GoalStatus::Blocked`].
@@ -757,12 +768,12 @@ mod tests {
     fn three_empty_automatic_turns_block_the_goal() {
         let mut state = GoalState::default();
         set_goal(&mut state);
-        assert!(!state.note_automatic_turn(false));
-        assert!(!state.note_automatic_turn(false));
-        assert!(!state.note_automatic_turn(true));
-        assert!(!state.note_automatic_turn(false));
-        assert!(!state.note_automatic_turn(false));
-        assert!(state.note_automatic_turn(false));
+        assert!(!state.note_automatic_turns(1, 1));
+        assert!(!state.note_automatic_turns(1, 2));
+        assert!(!state.note_automatic_turns(2, 0));
+        assert!(!state.note_automatic_turns(1, 1));
+        assert!(!state.note_automatic_turns(1, 2));
+        assert!(state.note_automatic_turns(1, 3));
         assert_eq!(state.current().unwrap().status, GoalStatus::Blocked);
         assert!(state.active().is_none());
     }
@@ -771,8 +782,8 @@ mod tests {
     fn resumed_goal_restarts_the_empty_turn_audit() {
         let mut state = GoalState::default();
         set_goal(&mut state);
-        state.note_automatic_turn(false);
-        state.note_automatic_turn(false);
+        state.note_automatic_turns(1, 1);
+        state.note_automatic_turns(1, 2);
         state.resume().expect_err("active goal is not resumable");
         state.mark_blocked(Some("needs credentials".to_owned()));
         state.resume().expect("resume blocked goal");
@@ -821,9 +832,9 @@ mod tests {
                 "automatic_turn_limit": 2
             }))
             .expect("set capped goal");
-        assert!(!state.note_automatic_turn(true));
+        assert!(!state.note_automatic_turns(1, 0));
         assert_eq!(state.current().unwrap().automatic_turns, 1);
-        assert!(state.note_automatic_turn(true));
+        assert!(state.note_automatic_turns(1, 0));
         let goal = state.current().unwrap();
         assert_eq!(goal.status, GoalStatus::Blocked);
         assert_eq!(goal.automatic_turns, 2);
@@ -843,7 +854,7 @@ mod tests {
             .expect("set goal");
         state.record_usage(120, 1);
         assert!(state.limit_for_budget());
-        state.note_automatic_turn(true);
+        state.note_automatic_turns(1, 0);
         state.goal.as_mut().unwrap().token_budget = Some(500);
 
         let message = state.resume().expect("resume with a raised budget");

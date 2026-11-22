@@ -4466,6 +4466,9 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        if self.permission.plan.is_active() {
+            return Ok(false);
+        }
         let Some(text) = self.goal.active().map(crate::goal::continuation_prompt) else {
             return Ok(false);
         };
@@ -4701,7 +4704,8 @@ impl AgentSession {
         let compaction_settings = self.compaction_settings;
         let auto_resize_images = Arc::clone(&self.auto_resize_images);
         let sink_failed = AtomicBool::new(false);
-        let pass_tool_calls = AtomicUsize::new(0);
+        let pass_turns = AtomicUsize::new(0);
+        let pass_trailing_empty = AtomicUsize::new(0);
         let pass_open = AtomicBool::new(false);
         let turn_finished = AtomicBool::new(false);
         let assistant_message_open = AtomicBool::new(false);
@@ -4742,7 +4746,12 @@ impl AgentSession {
                 } => {
                     current_turn.store((*turn).saturating_add(1), Ordering::Relaxed);
                     turn_finished.store(true, Ordering::Relaxed);
-                    pass_tool_calls.fetch_add(*tool_calls, Ordering::Relaxed);
+                    pass_turns.fetch_add(1, Ordering::Relaxed);
+                    if *tool_calls == 0 {
+                        pass_trailing_empty.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        pass_trailing_empty.store(0, Ordering::Relaxed);
+                    }
                 }
                 AgentEvent::MessageStart { message }
                     if message.get("role").and_then(Value::as_str) == Some("assistant") =>
@@ -4914,7 +4923,8 @@ impl AgentSession {
             let mut automatic_pass = false;
             loop {
                 let pass_started = Instant::now();
-                pass_tool_calls.store(0, Ordering::Relaxed);
+                pass_turns.store(0, Ordering::Relaxed);
+                pass_trailing_empty.store(0, Ordering::Relaxed);
                 if pending_switch.has_pending() {
                     apply_pending_switches(
                         provider,
@@ -5015,6 +5025,15 @@ impl AgentSession {
                 start_turn = 1;
                 start_with_follow_up = false;
                 if cancelled {
+                    // An interrupted goal stops where it is; the user resumes it
+                    // explicitly instead of the runtime continuing silently.
+                    if goal.active().is_some() && goal.pause().is_ok() {
+                        persist_goal(goal)?;
+                        tracked_sink(AgentEvent::GoalTodoStateChanged {
+                            goal: goal.clone(),
+                            todos: todos.clone(),
+                        })?;
+                    }
                     // Pi emits `agent_end` after an aborted run as well. Keep
                     // that completion marker before releasing idle waiters so
                     // headless consumers can settle the prompt consistently.
@@ -5044,11 +5063,18 @@ impl AgentSession {
                     read_snapshot,
                     &mut tracked_sink,
                 )?;
-                if goal.active().is_some() && !sink_failed.load(Ordering::Relaxed) {
+                if goal.active().is_some()
+                    && !sink_failed.load(Ordering::Relaxed)
+                    && !permission.plan.is_active()
+                {
                     let elapsed = pass_started.elapsed().as_secs();
-                    let had_tool_calls = pass_tool_calls.swap(0, Ordering::Relaxed) > 0;
+                    let turns = pass_turns.swap(0, Ordering::Relaxed) as u32;
+                    let trailing_empty = pass_trailing_empty.swap(0, Ordering::Relaxed) as u32;
                     goal.record_usage(0, elapsed);
-                    let blocked = automatic_pass && goal.note_automatic_turn(had_tool_calls);
+                    let blocked = automatic_pass && goal.note_automatic_turns(turns, trailing_empty);
+                    if !automatic_pass && turns > 0 && trailing_empty < turns {
+                        goal.reset_empty_turns();
+                    }
                     persist_goal(goal)?;
                     tracked_sink(AgentEvent::GoalTodoStateChanged {
                         goal: goal.clone(),
@@ -8373,6 +8399,52 @@ mod branch_navigation_tests {
             GoalStatus::Paused
         );
         assert_eq!(request_bodies(&transport).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_suppresses_goal_continuation() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Plan first"}))
+            .unwrap();
+        session.apply_plan_action(&json!({"action": "on"})).unwrap();
+
+        prompt_session(&mut session).await;
+
+        assert_eq!(request_bodies(&transport).len(), 1);
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_goal_run_pauses_the_goal() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Interrupted work"}))
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let mut events = Vec::new();
+        session
+            .prompt_with_cancel("start".to_owned(), &cancellation, &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
+        assert_eq!(request_bodies(&transport).len(), 0);
     }
 
     #[tokio::test]
