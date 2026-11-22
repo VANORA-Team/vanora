@@ -463,7 +463,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agent".to_owned(),
-            description: "Spawn one subagent, a parallel batch, a chain, or a step graph. Each run gets an isolated Git worktree; the parent workspace is not modified. Use task_list and task_get to follow runs, task_stop to cancel, and send_message to steer. Project-defined agents require confirmation. Child agents cannot spawn agents.".to_owned(),
+            description: "Spawn one subagent, a parallel batch, or a chain. Each run gets an isolated Git worktree; the parent workspace is not modified. Use task_list and task_get to follow runs, task_stop to cancel, and send_message to steer. Project-defined agents require confirmation. Child agents cannot spawn agents.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -471,17 +471,16 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "task":{"type":"string"},
                     "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
-                    "steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"id":{"type":"string"},"agent":{"type":"string"},"task":{"type":"string"},"needs":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"}},"required":["id","agent","task"],"additionalProperties":false}},
                     "cwd":{"type":"string"},
                     "context":{"type":"string","enum":["fresh","fork"]},
                     "schema":{"type":"object"},
-                    "agentScope":{"type":"string","enum":["user","project","both"]}
+                    "agentScope":{"type":"string","enum":["user","project","both"]},
+                    "background":{"type":"boolean","description":"Keep running after this tool returns. Defaults to true; pass false to wait for the result."}
                 },
                 "oneOf":[
-                    {"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]},{"required":["steps"]}]}},
-                    {"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["steps"]}]}},
-                    {"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["steps"]}]}},
-                    {"required":["steps"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["chain"]}]}}
+                    {"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},
+                    {"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["chain"]}]}},
+                    {"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]}]}}
                 ],
                 "additionalProperties":false
             }),
@@ -2310,6 +2309,25 @@ async fn run_subagents(
     }
 
     let task_count = tasks.len();
+    let background = input
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if action == Some("start") && !background {
+        return execute_subagent_work(
+            parsed.invocation,
+            definitions,
+            root.to_path_buf(),
+            workspace.clone(),
+            Arc::clone(command_executor),
+            config.clone(),
+            permission_mode,
+            interaction.cloned(),
+            cancellation.clone(),
+            None,
+        )
+        .await;
+    }
     if action == Some("start") {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;

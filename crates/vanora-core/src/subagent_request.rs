@@ -71,6 +71,7 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
             "tasks",
             "chain",
             "agentScope",
+            "background",
         ],
     )?;
 
