@@ -7,13 +7,14 @@ use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
     sync::Arc,
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
+use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionEvent, InteractionKind,
     InteractionReceiver, InteractionResponse, McpConfig, ModelConfig, ModelRecord,
@@ -268,6 +269,36 @@ struct ServeArgs {
         default_missing_value = "~/.vanora/im.json"
     )]
     im: Option<PathBuf>,
+
+    /// Publish this server's URL, owner token, and PID to FILE for
+    /// `vanora daemon` and the TUI's `--daemon`. The file is removed on exit.
+    #[arg(long, value_name = "FILE")]
+    daemon_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vanora daemon",
+    version,
+    about = "Run and control the user-level Vanora server that outlives the TUI",
+    after_help = "The server publishes its URL, owner token, and PID to $VANORA_DAEMON_FILE, \
+                  or ~/.vanora/daemon.json when that is unset. `vanora --daemon` starts it on \
+                  demand and attaches to a new session, so goal continuation keeps running \
+                  after the TUI exits."
+)]
+struct DaemonArgs {
+    #[command(subcommand)]
+    command: DaemonCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Start a detached server and wait for it to publish its endpoint.
+    Start,
+    /// Ask the running server to shut down.
+    Stop,
+    /// Report the running server's URL and PID.
+    Status,
 }
 
 #[derive(Debug, Parser)]
@@ -582,8 +613,10 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
     }) {
         return false;
     }
-    let has_server = tokens.contains(&"--server");
-    if !has_server
+    let has_remote = tokens
+        .iter()
+        .any(|token| *token == "--server" || *token == "--daemon");
+    if !has_remote
         && tokens
             .iter()
             .any(|token| *token == "--session" || token.starts_with("--session="))
@@ -614,6 +647,12 @@ async fn run_cli() -> Result<ExitCode> {
         let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
         run_server(args).await?;
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if argv.get(1).is_some_and(|argument| argument == "daemon") {
+        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
+        let args = DaemonArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
+        return run_daemon(args.command).await;
     }
 
     if argv.get(1).is_some_and(|argument| argument == "update") {
@@ -1176,6 +1215,192 @@ fn unix_timestamp_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// How long `vanora daemon start` waits for the new server to publish its
+/// endpoint, and `stop` waits for it to exit after SIGTERM.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn run_daemon(command: DaemonCommand) -> Result<ExitCode> {
+    let path = vanora_core::daemon::daemon_file_path()?;
+    match command {
+        DaemonCommand::Start => start_daemon(&path).await,
+        DaemonCommand::Stop => stop_daemon(&path).await,
+        DaemonCommand::Status => daemon_status(&path),
+    }
+}
+
+/// Starts a detached server unless the endpoint already names a live process.
+///
+/// Its output goes to a log file instead of this terminal, because the server
+/// prints a generated owner token to stderr.
+async fn start_daemon(path: &Path) -> Result<ExitCode> {
+    if live_daemon_endpoint(path)?.is_some() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    vanora_core::daemon::remove_daemon_endpoint(path)?;
+    let log_path = daemon_log_path(path);
+    let parent = log_path
+        .parent()
+        .context("the Vanora daemon log has no parent directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create the Vanora daemon directory {}", parent.display()))?;
+    let log = daemon_log_file(&log_path)?;
+
+    let executable = env::current_exe().context("locate the vanora executable")?;
+    let mut command = Command::new(executable);
+    command
+        .arg("serve")
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--daemon-file")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone().with_context(|| {
+            format!("duplicate the Vanora daemon log {}", log_path.display())
+        })?))
+        .stderr(Stdio::from(log));
+    vanora_core::daemon::detach_from_terminal(&mut command);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("start the Vanora daemon; its log is {}", log_path.display()))?;
+
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    loop {
+        if let Some(endpoint) = live_daemon_endpoint(path)? {
+            let _ = endpoint;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let Some(status) = child
+            .try_wait()
+            .context("check the Vanora daemon process")?
+        {
+            bail!(
+                "the Vanora daemon exited with {status} before publishing {}; see {}",
+                path.display(),
+                log_path.display()
+            );
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the Vanora daemon did not publish {} within {}s; see {}",
+                path.display(),
+                DAEMON_START_TIMEOUT.as_secs(),
+                log_path.display()
+            );
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+/// Asks the running daemon to shut down and waits for it to exit.
+async fn stop_daemon(path: &Path) -> Result<ExitCode> {
+    let Some(endpoint) = live_daemon_endpoint(path)? else {
+        vanora_core::daemon::remove_daemon_endpoint(path)?;
+        eprintln!("Vanora daemon is not running");
+        return Ok(ExitCode::SUCCESS);
+    };
+    vanora_core::daemon::terminate_process(endpoint.pid)?;
+    let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
+    while vanora_core::daemon::endpoint_is_live(endpoint.pid) {
+        if Instant::now() >= deadline {
+            bail!(
+                "the Vanora daemon (pid {}) did not exit within {}s of SIGTERM",
+                endpoint.pid,
+                DAEMON_STOP_TIMEOUT.as_secs()
+            );
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+    vanora_core::daemon::remove_daemon_endpoint(path)?;
+    eprintln!("Stopped the Vanora daemon (pid {})", endpoint.pid);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Reports the daemon's URL and PID without printing its owner token.
+fn daemon_status(path: &Path) -> Result<ExitCode> {
+    match live_daemon_endpoint(path)? {
+        Some(endpoint) => {
+            println!("url: {}", endpoint.url);
+            println!("pid: {}", endpoint.pid);
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            eprintln!("Vanora daemon is not running");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Reads a published endpoint that still names a running process.
+///
+/// A corrupt file is reported and then treated as absent, so `start` can
+/// replace it and the read-only commands degrade to "not running".
+fn live_daemon_endpoint(path: &Path) -> Result<Option<vanora_core::daemon::DaemonEndpoint>> {
+    match vanora_core::daemon::read_daemon_endpoint(path) {
+        Ok(Some(endpoint)) if vanora_core::daemon::endpoint_is_live(endpoint.pid) => {
+            Ok(Some(endpoint))
+        }
+        Ok(_) => Ok(None),
+        Err(error) => {
+            eprintln!("vanora: ignoring the Vanora daemon file: {error:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// The daemon's standard output and standard error, next to its endpoint.
+fn daemon_log_path(path: &Path) -> PathBuf {
+    path.with_file_name("daemon.log")
+}
+
+fn daemon_log_file(path: &Path) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The log holds the owner token when the server generates one.
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("open the Vanora daemon log {}", path.display()))
+}
+
+/// Publishes this server's endpoint for `vanora daemon` and the TUI, removing
+/// the discovery file when the server exits.
+struct DaemonEndpointFile {
+    path: PathBuf,
+}
+
+impl DaemonEndpointFile {
+    fn publish(path: &Path, url: String, token: &str) -> Result<Self> {
+        vanora_core::daemon::write_daemon_endpoint(
+            path,
+            &vanora_core::daemon::DaemonEndpoint {
+                url,
+                token: token.to_owned(),
+                pid: std::process::id(),
+            },
+        )?;
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for DaemonEndpointFile {
+    fn drop(&mut self) {
+        if let Err(error) = vanora_core::daemon::remove_daemon_endpoint(&self.path) {
+            eprintln!(
+                "vanora: could not remove the Vanora daemon file {}: {error:#}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 async fn run_server(mut args: ServeArgs) -> Result<()> {
     validate_session_name(args.name.as_deref())?;
     if args.runtime.no_session {
@@ -1354,6 +1579,16 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     } else {
         eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
     }
+
+    // The endpoint is published only once the bound port and the owner token
+    // are known, and the guard removes it again when this server exits.
+    let _daemon_endpoint = args
+        .daemon_file
+        .as_deref()
+        .map(|path| {
+            DaemonEndpointFile::publish(path, format!("{scheme}://{address}"), &owner_token)
+        })
+        .transpose()?;
 
     // The bridge talks to this server like any client, with the owner token
     // held in memory. Its adapters start now; it contacts the server only

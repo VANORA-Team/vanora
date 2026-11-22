@@ -218,6 +218,51 @@ Session APIs continue to work. When the store opens, Vanora takes its exclusive
 process lock, applies Durable recovery, and runs the scheduler alongside the
 HTTP/WebSocket listener.
 
+## User-level daemon
+
+`vanora serve` normally lives and dies with the terminal that started it. The
+TUI can instead attach to a user-level daemon: a detached `vanora serve` that
+keeps running after the TUI exits, so an active goal's automatic continuation
+keeps producing turns while no frontend is attached.
+
+```sh
+vanora daemon start    # start a detached server on an ephemeral loopback port
+vanora daemon status   # print its URL and PID; exit 1 when it is not running
+vanora daemon stop     # send SIGTERM and wait for it to exit
+vanora --daemon        # attach the TUI, starting the daemon when needed
+```
+
+The server publishes its endpoint to a discovery file:
+`$VANORA_DAEMON_FILE` when set, otherwise `~/.vanora/daemon.json`. It contains
+`url`, `token`, and `pid`; `token` is the owner bearer token, so the file is
+created with `0600` on Unix and replaced atomically. The server writes it after
+binding the listener, so `url` carries the real scheme, host, and ephemeral
+port, and removes it when it exits gracefully. A second `vanora serve` started
+with `--daemon-file <path>` publishes the same file, so a daemon can also be
+supervised by another process manager.
+
+`vanora daemon start` runs `vanora serve --listen 127.0.0.1:0` in a new session,
+writes its output to `daemon.log` next to the discovery file, and waits up to 15
+seconds for a live endpoint. It exits non-zero and names that log when the
+server does not publish. A published `pid` that no longer exists is stale:
+`start` replaces the file and `status` reports that nothing is running.
+`daemon stop` sends `SIGTERM`, which the server already handles as a graceful
+shutdown, and waits up to 10 seconds before clearing the file. Only the URL and
+PID are printed; the token stays in the discovery file so the TUI can reuse it.
+
+`vanora --daemon` reads the discovery file, starts the daemon when it is missing
+or stale, and then connects exactly as `--server <url> --server-token <token>`
+would. It opens a new session unless `--session <session-id>` names one, and it
+cannot be combined with `--server`, `--server-token`, or the local provider and
+`--resume` options. Work already accepted by a session worker continues when
+the WebSocket disconnects, so closing the TUI leaves the daemon's agent runs and
+goal continuation untouched; reopen it with `vanora --daemon` to attach again.
+Startup configuration, including the permission mode, comes from the daemon's
+environment and settings files, not from the attaching TUI. An unattended
+daemon defaults to `--permission-mode ask`, which fails closed, so run
+`vanora serve --daemon-file <path> --permission-mode allow` yourself when the
+goal needs to execute tools without a frontend.
+
 ## HTTP API
 
 All protected requests use the `Authorization: Bearer <token>` header. The

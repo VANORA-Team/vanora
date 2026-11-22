@@ -205,6 +205,11 @@ struct Args {
     #[arg(long)]
     server_token: Option<String>,
 
+    /// Attach to the user-level Vanora daemon, starting it when it is not
+    /// running. Uses a new session unless --session is given.
+    #[arg(long)]
+    daemon: bool,
+
     /// Attach to this remote session ID instead of choosing from the server list.
     #[arg(long, conflicts_with = "new_session")]
     session: Option<String>,

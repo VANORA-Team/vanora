@@ -168,9 +168,67 @@ pub(crate) fn search_button_press(
 /// How much of one fullscreen frame is buffered before it is written: a full repaint of a large
 /// window with styled text fits, so it reaches the terminal as one write.
 const FRAME_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+/// Rewrites `--daemon` into the remote path it stands for: the daemon's URL and
+/// owner token as `--server` and `--server-token`, with a new session unless the
+/// user chose one.
+fn attach_to_daemon(args: &mut Args) -> Result<()> {
+    if args.server.is_some() || args.server_token.is_some() {
+        bail!("--daemon cannot be combined with --server or --server-token");
+    }
+    if args.provider.is_some()
+        || args.model.is_some()
+        || args.base_url.is_some()
+        || args.google_cloud_project.is_some()
+        || args.google_cloud_location.is_some()
+        || args.api.is_some()
+        || args.thinking.is_some()
+        || args.api_key.is_some()
+        || args.resume.is_some()
+    {
+        bail!("local provider and --resume options cannot be combined with --daemon");
+    }
+    let endpoint = resolve_daemon_endpoint()?;
+    args.server = Some(endpoint.url);
+    args.server_token = Some(endpoint.token);
+    if args.session.is_none() {
+        args.new_session = true;
+    }
+    Ok(())
+}
+
+/// Reads the daemon's published endpoint, starting the daemon when the
+/// discovery file is missing or names a process that is gone.
+fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
+    let path = vanora_core::daemon::daemon_file_path()?;
+    if let Ok(Some(endpoint)) = vanora_core::daemon::read_daemon_endpoint(&path)
+        && vanora_core::daemon::endpoint_is_live(endpoint.pid)
+    {
+        return Ok(endpoint);
+    }
+    // `vanora daemon start` waits for the endpoint and reports its own log on
+    // failure, so this needs no second wait loop.
+    let executable = env::current_exe().context("locate the vanora executable")?;
+    let output = std::process::Command::new(executable)
+        .arg("daemon")
+        .arg("start")
+        .output()
+        .context("start the Vanora daemon")?;
+    if !output.status.success() {
+        bail!(
+            "could not start the Vanora daemon: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    vanora_core::daemon::read_daemon_endpoint(&path)?
+        .filter(|endpoint| vanora_core::daemon::endpoint_is_live(endpoint.pid))
+        .context("the Vanora daemon did not publish its endpoint")
+}
 
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
+    if args.daemon {
+        attach_to_daemon(&mut args)?;
+    }
     // The palette query owns stdin briefly. Run it before the alternate screen
     // and before crossterm's keyboard-enhancement query, then restore raw mode.
     match terminal_colors::query() {

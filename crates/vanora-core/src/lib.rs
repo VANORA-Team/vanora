@@ -11,6 +11,7 @@ mod classifier_typesafe;
 mod codemode;
 mod codemode_declarations;
 mod context_files;
+pub mod daemon;
 pub mod durable_agent;
 mod export_html;
 pub mod goal;
