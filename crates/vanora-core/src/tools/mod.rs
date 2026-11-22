@@ -1022,6 +1022,13 @@ pub(crate) async fn execute_parallel_tool(
     }
 }
 
+/// Stack for the dedicated thread of a CodeMode `subagent` call. It runs the
+/// subagent machinery plus a whole nested agent loop, and an unoptimized
+/// build already needs about 1.3 MiB for an agent loop on a Tokio worker,
+/// close to the 2 MiB Rust gives a spawned thread by default. This matches
+/// the 8 MiB the CLI gives its own threads.
+const SUBAGENT_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Run one CodeMode `subagent` call on a dedicated thread so its foreground
 /// agent future, which is intentionally not `Send`, can run alongside other
 /// nested calls.
@@ -1042,7 +1049,10 @@ pub(crate) async fn execute_subagent_nested(
     let call_cancellation_for_thread = call_cancellation.clone();
     let guard = CancelOnDrop(call_cancellation.clone());
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
+    let thread = std::thread::Builder::new()
+        .name("vanora-subagent".to_owned())
+        .stack_size(SUBAGENT_THREAD_STACK_BYTES);
+    let spawned = thread.spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1075,6 +1085,12 @@ pub(crate) async fn execute_subagent_nested(
         });
         let _ = sender.send(result);
     });
+    if let Err(error) = spawned {
+        return (
+            error_result(format!("tool error: start subagent thread: {error}")),
+            HashSet::new(),
+        );
+    }
     let (result, allowed) = tokio::select! {
         result = receiver => result.unwrap_or_else(|_| {
             (

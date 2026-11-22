@@ -330,11 +330,14 @@ impl BundledAdapter {
     }
 }
 
-/// Stack for the thread that runs the CLI: the 8 MiB main threads usually
-/// get on Linux and macOS. Windows gives its main thread only 1 MiB, which
-/// unoptimized builds overflow while polling the larger command futures
-/// (`serve`, `--print`, `--mode json|rpc`), so the CLI runs on its own thread
-/// with the same stack on every platform.
+/// Stack for the thread that runs the CLI and for the runtime's worker and
+/// blocking threads: the 8 MiB main threads usually get on Linux and macOS.
+/// Windows gives its main thread only 1 MiB and Tokio gives its threads
+/// 2 MiB, while an unoptimized build needs about 2 MiB on the CLI thread for
+/// a `--print` or `--mode rpc` prompt and about 1.3 MiB on a worker for a
+/// `serve` prompt; a subagent's loop runs on top of its parent's. Stacks are
+/// reserved, not committed, so unused headroom costs address space, not
+/// memory.
 const CLI_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
@@ -347,6 +350,7 @@ fn main() -> ExitCode {
             // the process exits, as it did there.
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
+                .thread_stack_size(CLI_THREAD_STACK_BYTES)
                 .build()
                 .context("start the async runtime")?
                 .block_on(run_cli())
