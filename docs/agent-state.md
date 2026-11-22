@@ -11,26 +11,53 @@ Define the outcome and, when available, its success condition, verification
 surface, and constraints:
 
 ```json
-{"action":"set","title":"Implement the provider retry policy","description":"Preserve streaming behavior and retry-after handling.","success_criteria":"Transient failures retry within the configured limit.","verification":"Provider adapter tests and a recorded HTTP retry trace.","constraints":"Do not retry non-idempotent tool effects."}
+{"action":"set","title":"Implement the provider retry policy","description":"Preserve streaming behavior and retry-after handling.","success_criteria":"Transient failures retry within the configured limit.","verification":"Provider adapter tests and a recorded HTTP retry trace.","constraints":"Do not retry non-idempotent tool effects.","token_budget":200000}
 {"action":"update","progress":"Request classification is implemented; retry handling remains."}
 {"action":"get"}
 {"action":"complete","summary":"Retry policy is implemented and reviewed.","evidence":"The adapter tests pass and the retry trace shows the configured Retry-After delay."}
 ```
 
-The goal is session-scoped and persists across resume. Current lifecycle states
-are `active`, `paused`, and `completed`. The model can set, update, inspect, and
-complete a goal; completion requires an evidence statement. Setting a new goal
-replaces the retained goal record. RPC `get_state` returns the current goal.
+The goal is session-scoped and persists across resume. Lifecycle states are
+`active`, `paused`, `blocked`, `usage_limited`, `budget_limited`, and
+`completed`. The runtime continues an `active` goal automatically: when a run
+settles with no queued user input, it starts another turn from the current
+transcript. That turn is a hidden developer message, not a user message, so it
+does not appear in the transcript; it carries the objective, the completion
+audit, the blocked audit, and the current token budget.
+
+While a goal is active, every request's system prompt carries the objective,
+success criteria, verification surface, constraints, and current progress.
+Token and elapsed-time usage are accounted to the goal by the runtime, not by
+the model.
+
+The model can set, update, read, complete, block, and pause a goal:
+
+- `complete` requires an evidence statement and marks the goal `completed`.
+- `block` requires the same blocking condition to repeat for at least three
+  consecutive goal turns. A resumed blocked goal starts a fresh audit.
+- `pause` is only for an explicit user request.
+- `resume` and `clear` are user decisions; the goal tool rejects them.
+
+`token_budget` is optional. When usage reaches it the runtime marks the goal
+`budget_limited`, appends a wrap-up instruction to the transcript, and stops
+automatic continuation. `/goal edit --tokens <n>` raises the budget;
+`/goal resume` keeps a budget the user raised above the spent amount and drops a
+spent one so the work can continue instead of stopping again immediately.
+
+`automatic_turn_limit` is optional as well. The goal is marked `blocked` when
+the cap is reached, and three automatic turns in a row without tool activity
+block it regardless of the cap. Both the empty-turn audit and the automatic turn
+count reset when the user resumes the goal. A recognized provider usage or
+billing limit marks it `usage_limited`; blocked and usage-limited goals stop
+automatic continuation until the user resumes them.
+
 Users can request pause, resume, and clear in the conversation; the agent uses
-the goal tool to apply those changes to its live session state.
+the goal tool to apply a requested pause, while `resume` and `clear` go through
+the frontend session state (`/goal resume`, `/goal clear`).
 
 The corresponding lifecycle actions are `{"action":"pause"}` (active to
-paused), `{"action":"resume"}` (paused to active), and
-`{"action":"clear"}` (remove the current goal).
-
-The current implementation does not yet automatically continue an active goal
-across idle turns or enforce a token budget. Those are separate pieces of the
-Codex-style Goal behavior still to implement.
+paused), `{"action":"resume"}` (paused, blocked, usage-limited, or
+budget-limited to active), and `{"action":"clear"}` (remove the current goal).
 
 ## TODO checklist
 
@@ -61,12 +88,15 @@ with `↑/↓`/`PgUp`/`PgDn` and closes with `Esc` or `Ctrl+C`.
 The command surface follows Codex's goal command:
 
 ```text
-/goal                                  open the goal panel
-/goal <objective>                      create a goal (replacing a completed one)
-/goal edit                             prefill the prompt with the objective
-/goal edit <objective>                 replace the current objective
-/goal pause | resume | clear           user-requested lifecycle changes
-Usage: /goal [<objective>|clear|edit|pause|resume]
+/goal                                   open the goal panel
+/goal <objective>                       create a goal (replacing a completed one)
+/goal --tokens <n> --turns <n> <obj>    create a goal with limits
+/goal edit                              prefill the prompt with the objective
+/goal edit <objective>                  replace the current objective
+/goal edit --tokens <n>                 raise or clear the token budget
+/goal edit --turns <n>                  set the automatic turn cap
+/goal pause | resume | clear            user-requested lifecycle changes
+Usage: /goal [--tokens <n>] [--turns <n>] [<objective>|clear|edit|pause|resume]
 ```
 
 Creating a second goal while the current goal is unfinished (active or paused) is
