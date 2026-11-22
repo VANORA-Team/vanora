@@ -1,63 +1,92 @@
 # Subagents
 
-Vanora discovers Markdown subagent definitions from the user and project
-directories. The `subagent` tool can list definitions, inspect retained
-workspaces, run work synchronously, or start a background invocation.
+Vanora discovers TOML subagent definitions from `~/.vanora/agents/*.toml` and
+`<workspace>/.vanora/agents/*.toml`. Project definitions override user
+definitions with the same name, and both override the built-in roles
+`default`, `worker`, `explorer`, and `reviewer`.
+
+The model sees flat tools: `agent` starts a run, `task_list`, `task_get`,
+`task_stop`, and `send_message` manage task IDs, `list_agents` lists roles, and
+`agent_workspaces` lists retained worktrees. `agent` takes a single task, a
+parallel `tasks` array, or a ordered `chain`; each task names an `agent` and a
+`task`.
+
+## Definitions
+
+A definition is a TOML file:
+
+```toml
+name = "reviewer"
+description = "Review a change for correctness"
+tools = ["read", "grep", "find", "ls"]
+disallowed_tools = ["bash"]
+model = "provider/model"
+model_reasoning_effort = "high"
+permission_mode = "read-only"
+max_turns = 12
+isolation = "worktree"
+background = false
+
+developer_instructions = """
+Read the diff and report defects. Do not edit files.
+"""
+```
+
+`name` and `description` are required. `tools` is the allowlist; an empty list
+inherits every tool the parent may use. `disallowed_tools` is removed after the
+allowlist is resolved. `isolation` is `worktree` (default) or `none`; `none` is
+accepted only when `tools` is a non-empty read-only list (`read`, `grep`,
+`find`, `ls`, `lsp`, `lsp_diagnostics`, `web_fetch`, `web_search`).
+`permission_mode` is `default`, `accept-edits`, `plan`, or `read-only`.
+`background = true` makes `agent` start background work by default.
+
+Child agents cannot invoke orchestration tools (`agent`, task tools,
+`workflow`, `list_agents`, `agent_workspaces`); a definition that names one is
+rejected. `codemode` can be granted, but its script manifest also excludes
+orchestration tools. Fork mode does not lift this restriction.
 
 ## Background tasks
 
-Use `{"action":"start", ...}` to run a single, parallel, or chained invocation
-in the background. The returned `taskId` is used with `status`, `wait`,
-`cancel`, `result`, and `message`. At most eight background invocations run at
-once, and up to 64 task records are retained. The task continues when `wait`
-times out; cancelling a wait only stops waiting.
+`agent` returns a `task_id` for background work. At most eight background
+invocations run at once, and up to 64 task records are retained. Use
+`task_list` to enumerate records, `task_get` for one record, and `task_stop` to
+cancel. A stopped task keeps its record and releases its worktree according to
+the retention policy.
 
-## Sending messages to a running task
-
-Use `{"action":"message","taskId":"...","message":"..."}` to add input to a
-running background task. The optional `mode` is `steer` (the default) or
-`follow_up`:
-
-- `steer` input is queued and drained at the child run's next turn boundary,
-after the current assistant/tool turn and before the next model request. It
-does not abort an in-flight provider request.
-- `follow_up` input is queued and drained when the child would otherwise stop,
-so it starts another turn instead of completing the task.
-
-Delivery uses the same queue semantics as a session's `AgentQueueHandle`. The
-input joins the child agent's conversation, so it stays inside the task's
-isolated worktree and permission context and cannot change the child's tool
-allowlist. Messages are in-memory only: they are not written to the task store
-and do not survive a restart. A task that is cancelling, already finished, or
-restored as `interrupted` returns `interrupted`/`not-running` instead of
-accepting the message; an unknown `taskId` is an error. Cancelling a task
-discards its pending messages. Parallel invocations share one task inbox, so
-whichever child run reaches a boundary first consumes the queued input;
-chained invocations deliver it to the currently running child.
-
-Each background task record includes its ID, invocation kind (`single`,
-`parallel`, or `chain`), status, requested agents and prompts, optional working
-directories, parent session ID when available, start/end timestamps, and a
-truncated result or error summary. Worktree branch/path and delivery details
-continue to live in the managed `subagent-worktrees` delivery manifest.
-
-## Persistence and interruption
+Each record includes its ID, invocation kind (`single`, `parallel`, or
+`chain`), status, requested agents and tasks, optional working directories,
+parent session ID when available, start/end timestamps, and a truncated result
+or error summary. Worktree branch/path and delivery details live in the managed
+`subagent-worktrees` delivery manifest.
 
 Task metadata is written atomically to
-`<workspace>/.vanora/subagents/tasks.json`. The file is bounded to the same 64
-records; when it grows, the oldest terminal records are pruned. Persisted
-prompts and results are capped at 4,000 characters each.
+`<workspace>/.vanora/subagents/tasks.json`. The file is bounded to 64 records;
+the oldest terminal records are pruned first. Persisted tasks and results are
+capped at 4,000 characters each.
 
-On startup the task store is loaded into the new session. A task persisted as
-`running` or `cancelling` is restored as `interrupted`: `status` and `result`
-show the retained metadata and an explanatory error, but the task is not
-resumed, and its process and workspace work are not restarted. Terminal
-records (`completed`, `failed`, `cancelled`, and `interrupted`) are restored as
-is.
+On startup the store is loaded into the new session. A task persisted as
+`running` or `cancelling` is restored as `interrupted`: `task_get` returns the
+retained metadata and an explanatory error, but the task is not resumed. A
+malformed store is ignored with a warning; persistence failures do not stop the
+background job.
 
-A malformed or unreadable store is ignored with a warning rather than blocking
-the session. Writes are best effort: a persistence failure emits a warning and
-does not prevent the background job from running.
+## Messages
+
+`send_message` adds input to a running task. `mode` is `steer` (the default) or
+`follow_up`:
+
+- `steer` input is queued and drained at the child's next turn boundary, after
+the current assistant/tool turn and before the next model request. It does not
+abort an in-flight provider request.
+- `follow_up` input is queued and drained when the child would otherwise stop,
+so it starts another turn.
+
+Delivery uses the session queue semantics and stays inside the task's worktree
+and permission context; it cannot change the child's tool allowlist. Messages
+are in-memory only and do not survive a restart. A cancelling, finished, or
+restored task returns `not-running`; an unknown task ID is an error. Stopping a
+task discards its pending messages. Parallel runs share one inbox, so whichever
+child reaches a boundary first consumes queued input.
 
 ## Task options
 
@@ -66,19 +95,12 @@ Each task in `tasks` or `chain` accepts `owns` and `context`.
 - `owns` lists repository-relative paths or prefixes the lane expects to change.
   Overlapping values produce a warning; they do not block the run.
 - `context: "fork"` starts the child from the parent conversation instead of a
-  fresh context. The default is `fresh`. Forked children still cannot start
-  subagents.
+  fresh context. The default is `fresh`.
 
 Ignored files can be copied into a child worktree by listing them in
 `.worktreeinclude` at the repository root. At most eight child agents run at
 once across a session; a new run that would exceed the cap fails before its
 worktree is created.
-
-`subagent({action:"list"})` reports built-in roles. `/tasks` in the TUI lists
-live and finished runs with their agents, models, and status.
-A definition may set `isolation: none` to run without a worktree. This is only
-accepted when `tools` is a non-empty read-only list (`read`, `grep`, `find`,
-`ls`, `lsp`, `lsp_diagnostics`). The default is `isolation: worktree`.
 
 `schema` on a task is a JSON Schema object. The child is told to return only
 JSON matching it, and the runtime rejects the task when the final response is
@@ -87,3 +109,22 @@ not valid JSON or misses the schema's required fields/types.
 `subagents.notifyParent` (default `false`) queues a short completion notice into
 the parent session when a background run settles. It is delivered at the next
 turn boundary; it does not start a turn by itself.
+
+In the TUI sidebar, `Ctrl-B` focuses the run list, `Up`/`Down` select a run,
+`Enter` previews its output, and `s` steers a running run: type the message in
+the prompt and submit it. `Esc` cancels the selection or the steer draft.
+
+## Workflow and web tools
+
+`workflow` runs a JavaScript orchestration script with `agent`, `parallel`,
+`pipeline`, `phase`, and the read-only tools; it cannot edit files, run shell
+commands, or fetch arbitrary URLs outside `web_fetch`/`web_search`. Scripts
+receive `args`. Runs appear in `/workflows` and use the same cell registry as
+codemode.
+
+`web_fetch` fetches an http(s) URL, rejects localhost and private/link-local
+addresses, limits the response to 2 MiB, and converts HTML to text.
+`web_search` posts `{"query", "limit"}` to `VANORA_SEARCH_URL` and reads
+`{"results":[{"title","url","snippet"}]}`; `VANORA_SEARCH_API_KEY` is sent as a
+bearer token. Without `VANORA_SEARCH_URL`, `web_search` reports that the
+backend is not configured.

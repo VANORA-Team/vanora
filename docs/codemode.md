@@ -113,11 +113,11 @@ script later fails.
 ## Workflow helpers
 
 `agent(input)`, `parallel(tasks)`, `pipeline(items, mapper)`, and `phase(name)`
-are available in every script. `agent` calls `tools.subagent`; `parallel` waits
+are available in every script. `agent` calls `tools.agent`; `parallel` waits
 for an array of promises; `pipeline` runs a mapper over items one at a time;
 `phase` prints a `## phase: <name>` marker. Intermediate results stay in script
 variables and only the final value and output reach the parent conversation.
 
-Set `workflow: true` to expose only `subagent` and the read-only file tools
+The separate `workflow` tool exposes `agent` and the read-only file tools
 (`read`, `grep`, `find`, `ls`). Workflow scripts cannot edit files or run shell
 commands; the child agents do the writes in their own worktrees.
