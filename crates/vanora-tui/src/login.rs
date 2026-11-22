@@ -1502,15 +1502,14 @@ pub(super) fn open_test_auth_type_panel(app: &mut App) {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use crate::{
         widgets::{equivalence, text},
         wrap_text,
     };
 
-    // One shared initializer: a second `Once` that picks a different palette wins the race
-    // against the other test modules and leaves colour assertions reading the wrong theme.
+    /// The theme is process-wide and set once, so these tests take the same built-in theme as
+    /// every other test instead of racing them to it.
     fn init_theme() {
         crate::widgets::init_test_theme();
     }

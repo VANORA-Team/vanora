@@ -1676,17 +1676,14 @@ pub(super) fn open_for_test(app: &mut App, config_path: PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Once;
-
     use crossterm::event::{KeyEventKind, KeyEventState};
 
     use super::*;
 
+    /// The theme is process-wide and set once, so these tests take the same built-in theme as
+    /// every other test instead of racing them to it.
     fn init_theme() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let _ = crate::theme::initialize(None);
-        });
+        crate::widgets::init_test_theme();
     }
 
     fn key(code: KeyCode) -> KeyEvent {
