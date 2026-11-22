@@ -140,9 +140,6 @@ pub struct SessionReadSnapshot {
     pub entries: Vec<Value>,
     /// Current labels by target entry ID, matching Pi's `labelsById` map.
     pub labels: HashMap<String, SessionEntryLabel>,
-    /// Nested projection of the entries. Empty when loaded with
-    /// [`SessionReadHandle::load_flat`].
-    pub tree: Vec<Value>,
     pub active_leaf: Option<String>,
     pub last_assistant_text: Option<String>,
 }
@@ -361,6 +358,11 @@ fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value) {
 impl SessionReadSnapshot {
     /// Project flat entries into a nested tree for callers that need it.
     /// The depth budget includes the outer tree array and all encoded values.
+    ///
+    /// Each entry adds two levels, so a linear session nests as deep as it is
+    /// long, and dropping, cloning, or serializing a `Value` recurses once per
+    /// level. Keep the budget small enough for the caller's stack, as the RPC
+    /// `get_tree` limit does; a tree view can be built from `entries` instead.
     pub fn nested_tree(
         &self,
         order: SessionTreeOrder,
@@ -473,15 +475,9 @@ impl SessionReadHandle {
         Ok(path)
     }
 
-    /// Load a consistent snapshot, including the nested entry tree.
-    pub fn load(&self) -> Result<SessionReadSnapshot> {
-        let mut snapshot = self.load_flat()?;
-        snapshot.tree = snapshot.nested_tree(SessionTreeOrder::Append, usize::MAX, Value::clone)?;
-        Ok(snapshot)
-    }
-
     /// Load a consistent snapshot with entries in append order and their parent IDs.
-    /// The `tree` field is empty. Use [`Self::load`] for the nested projection.
+    /// Use [`SessionReadSnapshot::nested_tree`] with a depth budget when a
+    /// caller needs the nested projection.
     pub fn load_flat(&self) -> Result<SessionReadSnapshot> {
         self.load_projected(None).map(|(snapshot, _)| snapshot)
     }
@@ -686,7 +682,6 @@ impl SessionReadHandle {
             fork_messages,
             entries,
             labels,
-            tree: Vec::new(),
             active_leaf: snapshot.active_leaf.map(|leaf| leaf.to_string()),
             last_assistant_text,
         };

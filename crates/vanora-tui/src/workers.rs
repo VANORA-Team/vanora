@@ -3125,7 +3125,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 Ok(()) => {
                                     let labels = session
                                         .session_read_handle()
-                                        .and_then(|reader| reader.load().ok())
+                                        .and_then(|reader| reader.load_flat().ok())
                                         .map(|snapshot| snapshot.labels)
                                         .unwrap_or_default();
                                     let stored = labels.get(&target.to_string());
@@ -3193,7 +3193,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             let session_file = reader
                                 .as_ref()
                                 .and_then(|reader| reader.session_file());
-                            let result = reader.map(|reader| reader.load()).unwrap_or_else(|| {
+                            let result = reader.map(|reader| reader.load_flat()).unwrap_or_else(|| {
                                 Err(anyhow::anyhow!("session reader is unavailable"))
                             });
                             let (session_name, stats, error) = match result {

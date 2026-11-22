@@ -5633,7 +5633,7 @@ module.exports = function (vanora) {
             session.goal_state().current().unwrap().title,
             "Align /goal with Codex"
         );
-        let snapshot = session.session_read_handle().unwrap().load().unwrap();
+        let snapshot = session.session_read_handle().unwrap().load_flat().unwrap();
         assert_eq!(snapshot.goal["goal"]["title"], "Align /goal with Codex");
 
         // Codex refuses a second goal while the first one is unfinished.
@@ -5710,7 +5710,7 @@ module.exports = function (vanora) {
             .unwrap_err();
         assert!(error.to_string().contains("title"), "{error:#}");
 
-        let snapshot = session.session_read_handle().unwrap().load().unwrap();
+        let snapshot = session.session_read_handle().unwrap().load_flat().unwrap();
         assert_eq!(snapshot.goal["goal"], Value::Null);
     }
 
@@ -6875,14 +6875,16 @@ module.exports = function (vanora) {
         assert_eq!(label_entry.data["targetId"], json!(message.id.to_string()));
         assert_eq!(label_entry.data["label"], json!("checkpoint"));
 
-        let view = session.session_read_handle().unwrap().load().unwrap();
+        let view = session.session_read_handle().unwrap().load_flat().unwrap();
         let label = &view.labels[&message.id.to_string()];
         assert_eq!(label.label, "checkpoint");
         assert_eq!(label.timestamp_ms, label_entry.created_at_ms);
         assert_eq!(view.fork_messages.len(), 1);
         assert_eq!(view.stats.total_messages, 1);
-        let node = view
-            .tree
+        let tree = view
+            .nested_tree(SessionTreeOrder::Append, 64, Value::clone)
+            .unwrap();
+        let node = tree
             .iter()
             .find(|node| node["entry"]["id"] == json!(message.id.to_string()))
             .unwrap();

@@ -2,6 +2,8 @@
 //! clipboard, settings, scoped-model, durable-task, model, thinking, agent, and
 //! queue commands, plus the helpers those handlers rely on.
 
+use std::rc::Rc;
+
 use crate::*;
 
 pub(crate) fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
@@ -947,112 +949,112 @@ fn session_tree_sort_active_first(ids: &mut [EntryId], active_path: &HashSet<Ent
     }
 }
 
-fn flatten_session_tree_node(
-    tree: &SessionTreeState,
+/// A node waiting to be flattened, with the indentation its row starts from.
+struct FlattenFrame {
     id: EntryId,
-    prefix: &str,
+    prefix: Rc<str>,
     is_last: bool,
     is_root: bool,
-    items: &mut Vec<BranchPickerItem>,
+}
+
+fn push_flatten_children(
+    stack: &mut Vec<FlattenFrame>,
+    children: &[EntryId],
+    prefix: &Rc<str>,
+    is_root: bool,
 ) {
-    let Some(node) = tree.nodes.get(&id) else {
-        return;
-    };
-    if !session_tree_node_is_visible(tree, node) {
-        if tree.folded.contains(&id) {
-            return;
-        }
-        let child_prefix = if is_root {
-            prefix.to_owned()
-        } else if is_last {
-            format!("{prefix}   ")
-        } else {
-            format!("{prefix}│  ")
-        };
-        for (index, child) in node.children.iter().enumerate() {
-            flatten_session_tree_node(
-                tree,
-                *child,
-                &child_prefix,
-                index + 1 == node.children.len(),
-                is_root,
-                items,
-            );
-        }
-        return;
-    }
-    let folded = tree.folded.contains(&id);
-    let has_children = !node.children.is_empty();
-    let fold = if has_children {
-        if folded { "⊞" } else { "⊟" }
-    } else {
-        "─"
-    };
-    let connector = if is_root {
-        String::new()
-    } else if is_last {
-        format!("└{fold} ")
-    } else {
-        format!("├{fold} ")
-    };
-    let fold_marker = if is_root && folded && has_children {
-        "⊞ "
-    } else {
-        ""
-    };
-    let label_timestamp = if tree.show_label_timestamps {
-        node.label_timestamp
-            .as_deref()
-            .and_then(format_label_timestamp)
-    } else {
-        None
-    };
-    items.push(BranchPickerItem {
-        point: BranchPoint::At(Some(id)),
-        prompt: None,
-        entry_id: Some(id),
-        row: BranchPickerRow::Tree(TreeRow {
-            prefix: format!("{prefix}{connector}"),
-            fold_marker,
-            on_active_path: tree.active_path.contains(&id),
-            label: node.label.clone(),
-            label_timestamp,
-            content: session_tree_text_runs(node),
-        }),
-    });
-    if folded {
-        return;
-    }
-    let child_prefix = if is_root {
-        prefix.to_owned()
-    } else if is_last {
-        format!("{prefix}   ")
-    } else {
-        format!("{prefix}│  ")
-    };
-    for (index, child) in node.children.iter().enumerate() {
-        flatten_session_tree_node(
-            tree,
-            *child,
-            &child_prefix,
-            index + 1 == node.children.len(),
-            false,
-            items,
-        );
+    // Reversed, so the first child is popped and flattened first.
+    for (index, child) in children.iter().enumerate().rev() {
+        stack.push(FlattenFrame {
+            id: *child,
+            prefix: Rc::clone(prefix),
+            is_last: index + 1 == children.len(),
+            is_root,
+        });
     }
 }
 
+/// The indentation under a node, shared by all of its children.
+fn flatten_child_prefix(prefix: &Rc<str>, is_last: bool, is_root: bool) -> Rc<str> {
+    if is_root {
+        Rc::clone(prefix)
+    } else if is_last {
+        Rc::from(format!("{prefix}   "))
+    } else {
+        Rc::from(format!("{prefix}│  "))
+    }
+}
+
+/// Flatten the tree into rows in pre-order. A session nests as deep as it is
+/// long, so this walks with an explicit stack instead of recursing.
 pub(crate) fn flatten_session_tree(tree: &SessionTreeState) -> Vec<BranchPickerItem> {
     let mut items = Vec::new();
-    for (index, root) in tree.roots.iter().enumerate() {
-        flatten_session_tree_node(
-            tree,
-            *root,
-            "",
-            index + 1 == tree.roots.len(),
-            true,
-            &mut items,
-        );
+    let mut stack = Vec::new();
+    push_flatten_children(&mut stack, &tree.roots, &Rc::from(""), true);
+    while let Some(FlattenFrame {
+        id,
+        prefix,
+        is_last,
+        is_root,
+    }) = stack.pop()
+    {
+        let Some(node) = tree.nodes.get(&id) else {
+            continue;
+        };
+        if !session_tree_node_is_visible(tree, node) {
+            if tree.folded.contains(&id) {
+                continue;
+            }
+            // A hidden node keeps its children at its own level and keeps
+            // the root flag of its parent.
+            let child_prefix = flatten_child_prefix(&prefix, is_last, is_root);
+            push_flatten_children(&mut stack, &node.children, &child_prefix, is_root);
+            continue;
+        }
+        let folded = tree.folded.contains(&id);
+        let has_children = !node.children.is_empty();
+        let fold = if has_children {
+            if folded { "⊞" } else { "⊟" }
+        } else {
+            "─"
+        };
+        let connector = if is_root {
+            String::new()
+        } else if is_last {
+            format!("└{fold} ")
+        } else {
+            format!("├{fold} ")
+        };
+        let fold_marker = if is_root && folded && has_children {
+            "⊞ "
+        } else {
+            ""
+        };
+        let label_timestamp = if tree.show_label_timestamps {
+            node.label_timestamp
+                .as_deref()
+                .and_then(format_label_timestamp)
+        } else {
+            None
+        };
+        items.push(BranchPickerItem {
+            point: BranchPoint::At(Some(id)),
+            prompt: None,
+            entry_id: Some(id),
+            row: BranchPickerRow::Tree(TreeRow {
+                prefix: format!("{prefix}{connector}"),
+                fold_marker,
+                on_active_path: tree.active_path.contains(&id),
+                label: node.label.clone(),
+                label_timestamp,
+                content: session_tree_text_runs(node),
+            }),
+        });
+        if folded {
+            continue;
+        }
+        let child_prefix = flatten_child_prefix(&prefix, is_last, is_root);
+        push_flatten_children(&mut stack, &node.children, &child_prefix, false);
     }
     items
 }
@@ -1130,89 +1132,127 @@ fn session_tree_remote_parent_id(entry: &Value) -> Option<EntryId> {
         .and_then(|id| id.parse().ok())
 }
 
+/// Walk a nested tree in pre-order with an explicit stack: a session nests as
+/// deep as it is long, too deep to recurse over.
 fn collect_remote_tree_tool_names(nodes: &[Value], tool_names: &mut HashMap<String, String>) {
-    for node in nodes {
-        let entry = node.get("entry").unwrap_or(node);
-        if entry.get("kind").and_then(Value::as_str) == Some("message")
-            && entry.pointer("/data/type").and_then(Value::as_str) == Some("assistant")
-            && let Some(calls) = entry
-                .pointer("/data/payload/tool_calls")
-                .and_then(Value::as_array)
-        {
-            for call in calls {
-                if let (Some(id), Some(name)) = (
-                    call.get("id").and_then(Value::as_str),
-                    call.get("name").and_then(Value::as_str),
-                ) {
-                    tool_names.insert(id.to_owned(), name.to_owned());
-                }
-            }
-        }
-        if let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) {
-            for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("toolCall")
-                    && let (Some(id), Some(name)) = (
-                        block.get("id").and_then(Value::as_str),
-                        block.get("name").and_then(Value::as_str),
-                    )
-                {
-                    tool_names.insert(id.to_owned(), name.to_owned());
-                }
-            }
-        }
+    let mut stack = nodes.iter().rev().collect::<Vec<_>>();
+    while let Some(node) = stack.pop() {
+        collect_entry_tool_names(node.get("entry").unwrap_or(node), tool_names);
         if let Some(children) = node.get("children").and_then(Value::as_array) {
-            collect_remote_tree_tool_names(children, tool_names);
+            stack.extend(children.iter().rev());
         }
     }
 }
 
-fn insert_remote_session_tree_node(
-    node: &Value,
-    inherited_parent: Option<EntryId>,
+/// Record the tool name of each tool call in one entry, raw or Pi-shaped.
+fn collect_entry_tool_names(entry: &Value, tool_names: &mut HashMap<String, String>) {
+    if entry.get("kind").and_then(Value::as_str) == Some("message")
+        && entry.pointer("/data/type").and_then(Value::as_str) == Some("assistant")
+        && let Some(calls) = entry
+            .pointer("/data/payload/tool_calls")
+            .and_then(Value::as_array)
+    {
+        for call in calls {
+            if let (Some(id), Some(name)) = (
+                call.get("id").and_then(Value::as_str),
+                call.get("name").and_then(Value::as_str),
+            ) {
+                tool_names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+    if let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("toolCall")
+                && let (Some(id), Some(name)) = (
+                    block.get("id").and_then(Value::as_str),
+                    block.get("name").and_then(Value::as_str),
+                )
+            {
+                tool_names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+}
+
+/// One tree node without its children. `label` and `label_timestamp` are the
+/// node's own, falling back to the entry's fields.
+fn session_tree_node(
+    entry: &Value,
+    label: Option<&str>,
+    label_timestamp: Option<String>,
+    parent_id: Option<EntryId>,
+    tool_names: &HashMap<String, String>,
+) -> SessionTreeNode {
+    SessionTreeNode {
+        parent_id,
+        children: Vec::new(),
+        text: session_tree_remote_entry_text(entry, tool_names),
+        label: label
+            .or_else(|| entry.get("label").and_then(Value::as_str))
+            .filter(|label| !label.is_empty())
+            .map(sanitize_single_line),
+        label_timestamp: label_timestamp.or_else(|| {
+            entry
+                .get("labelTimestamp")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }),
+    }
+}
+
+/// Insert the nodes of a nested tree in pre-order and return its roots. A
+/// node whose ID does not parse is skipped together with its subtree.
+fn insert_remote_session_tree_nodes(
+    tree: &[Value],
     tool_names: &HashMap<String, String>,
     nodes: &mut HashMap<EntryId, SessionTreeNode>,
-) -> Option<EntryId> {
-    let entry = node.get("entry").unwrap_or(node);
-    let id = entry
-        .get("id")
-        .and_then(Value::as_str)?
-        .parse::<EntryId>()
-        .ok()?;
-    let parent_id = session_tree_remote_parent_id(entry).or(inherited_parent);
-    let mut children = Vec::new();
-    if let Some(child_nodes) = node.get("children").and_then(Value::as_array) {
-        for child in child_nodes {
-            if let Some(child_id) =
-                insert_remote_session_tree_node(child, Some(id), tool_names, nodes)
-            {
-                children.push(child_id);
+) -> Vec<EntryId> {
+    let mut roots = Vec::new();
+    let mut stack = tree
+        .iter()
+        .rev()
+        .map(|node| (node, None))
+        .collect::<Vec<(&Value, Option<EntryId>)>>();
+    while let Some((node, inherited_parent)) = stack.pop() {
+        let entry = node.get("entry").unwrap_or(node);
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<EntryId>().ok())
+        else {
+            continue;
+        };
+        let label = node
+            .get("label")
+            .or_else(|| entry.get("label"))
+            .and_then(Value::as_str);
+        let label_timestamp = node
+            .get("labelTimestamp")
+            .or_else(|| entry.get("labelTimestamp"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let parent_id = session_tree_remote_parent_id(entry).or(inherited_parent);
+        nodes.insert(
+            id,
+            session_tree_node(entry, label, label_timestamp, parent_id, tool_names),
+        );
+        match inherited_parent {
+            Some(parent) => {
+                if let Some(parent) = nodes.get_mut(&parent) {
+                    parent.children.push(id);
+                }
             }
+            None => roots.push(id),
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            stack.extend(children.iter().rev().map(|child| (child, Some(id))));
         }
     }
-    let label = node
-        .get("label")
-        .or_else(|| entry.get("label"))
-        .and_then(Value::as_str)
-        .filter(|label| !label.is_empty())
-        .map(sanitize_single_line);
-    let label_timestamp = node
-        .get("labelTimestamp")
-        .or_else(|| entry.get("labelTimestamp"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    nodes.insert(
-        id,
-        SessionTreeNode {
-            parent_id,
-            children,
-            text: session_tree_remote_entry_text(entry, tool_names),
-            label,
-            label_timestamp,
-        },
-    );
-    Some(id)
+    roots
 }
 
+/// Build the tree view from a nested tree, such as a server's `get_tree`.
 pub(crate) fn session_tree_state_from_values(
     tree: &[Value],
     leaf_id: Option<&str>,
@@ -1220,15 +1260,93 @@ pub(crate) fn session_tree_state_from_values(
     let mut tool_names = HashMap::new();
     collect_remote_tree_tool_names(tree, &mut tool_names);
     let mut nodes = HashMap::new();
-    let mut roots = Vec::new();
-    for node in tree {
-        if let Some(id) = insert_remote_session_tree_node(node, None, &tool_names, &mut nodes) {
-            roots.push(id);
-        }
-    }
+    let roots = insert_remote_session_tree_nodes(tree, &tool_names, &mut nodes);
     if nodes.is_empty() {
         return Err("server returned an empty session tree".to_owned());
     }
+    Ok(finish_session_tree_state(nodes, roots, leaf_id))
+}
+
+/// Build the tree view of a local session from its flat entries, in append
+/// order, without the nested projection: a linear session nests as deep as it
+/// is long. The result matches [`session_tree_state_from_values`] over
+/// `nested_tree(SessionTreeOrder::Append, ..)` of the same snapshot.
+pub(crate) fn session_tree_state_from_entries(
+    entries: &[Value],
+    labels: &HashMap<String, vanora_core::SessionEntryLabel>,
+    leaf_id: Option<&str>,
+) -> Result<SessionTreeState, String> {
+    let mut tool_names = HashMap::new();
+    for entry in entries {
+        collect_entry_tool_names(entry, &mut tool_names);
+    }
+    let mut index_by_id = HashMap::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+            index_by_id.insert(id, index);
+        }
+    }
+    // Place each entry like the nested projection does: under an earlier
+    // entry named by `parent_id`, else as a root. Entries whose ID does not
+    // parse are left out with everything below them.
+    let mut placed_ids = Vec::<Option<EntryId>>::with_capacity(entries.len());
+    let mut nodes = HashMap::with_capacity(entries.len());
+    let mut roots = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let raw_id = entry.get("id").and_then(Value::as_str);
+        let structural_parent = entry
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .filter(|parent| Some(*parent) != raw_id)
+            .and_then(|parent| index_by_id.get(parent).copied())
+            .filter(|parent| *parent < index);
+        let placed = match (
+            raw_id.and_then(|id| id.parse::<EntryId>().ok()),
+            structural_parent,
+        ) {
+            (Some(id), Some(parent)) => placed_ids[parent].map(|parent| (id, Some(parent))),
+            (Some(id), None) => Some((id, None)),
+            (None, _) => None,
+        };
+        placed_ids.push(placed.map(|(id, _)| id));
+        let Some((id, structural_parent)) = placed else {
+            continue;
+        };
+        let label = raw_id.and_then(|id| labels.get(id));
+        let label_timestamp =
+            label.and_then(|label| vanora_core::pi_iso_timestamp(label.timestamp_ms));
+        let parent_id = session_tree_remote_parent_id(entry).or(structural_parent);
+        nodes.insert(
+            id,
+            session_tree_node(
+                entry,
+                label.map(|label| label.label.as_str()),
+                label_timestamp,
+                parent_id,
+                &tool_names,
+            ),
+        );
+        match structural_parent {
+            Some(parent) => {
+                if let Some(parent) = nodes.get_mut(&parent) {
+                    parent.children.push(id);
+                }
+            }
+            None => roots.push(id),
+        }
+    }
+    if nodes.is_empty() {
+        return Err("session has no readable entries".to_owned());
+    }
+    Ok(finish_session_tree_state(nodes, roots, leaf_id))
+}
+
+/// Mark the path to the leaf and order each branch with that path first.
+fn finish_session_tree_state(
+    mut nodes: HashMap<EntryId, SessionTreeNode>,
+    mut roots: Vec<EntryId>,
+    leaf_id: Option<&str>,
+) -> SessionTreeState {
     let leaf = leaf_id
         .and_then(|id| id.parse::<EntryId>().ok())
         .filter(|id| nodes.contains_key(id));
@@ -1244,7 +1362,7 @@ pub(crate) fn session_tree_state_from_values(
         session_tree_sort_active_first(&mut node.children, &active_path);
     }
     session_tree_sort_active_first(&mut roots, &active_path);
-    Ok(SessionTreeState {
+    SessionTreeState {
         nodes,
         roots,
         active_path,
@@ -1253,7 +1371,7 @@ pub(crate) fn session_tree_state_from_values(
         filter: SessionTreeFilter::Default,
         search_query: LineEditor::default(),
         show_label_timestamps: false,
-    })
+    }
 }
 
 pub(crate) fn refresh_branch_picker_tree(picker: &mut BranchPicker) {
@@ -1358,25 +1476,28 @@ pub(crate) fn open_branch_tree(
         app.status = "Session tree is available for local tabs".to_owned();
         return;
     };
-    let snapshot = match reader.load() {
+    let snapshot = match reader.load_flat() {
         Ok(snapshot) => snapshot,
         Err(error) => {
             app.status = format!("Could not load session: {error:#}");
             return;
         }
     };
-    if snapshot.tree.is_empty() {
+    if snapshot.entries.is_empty() {
         app.status = "No session entries to show".to_owned();
         return;
     }
-    let mut tree =
-        match session_tree_state_from_values(&snapshot.tree, snapshot.active_leaf.as_deref()) {
-            Ok(tree) => tree,
-            Err(error) => {
-                app.status = format!("Could not read session tree: {error}");
-                return;
-            }
-        };
+    let mut tree = match session_tree_state_from_entries(
+        &snapshot.entries,
+        &snapshot.labels,
+        snapshot.active_leaf.as_deref(),
+    ) {
+        Ok(tree) => tree,
+        Err(error) => {
+            app.status = format!("Could not read session tree: {error}");
+            return;
+        }
+    };
     tree.filter = app.tree_filter_mode;
     let items = flatten_session_tree(&tree);
     if items.is_empty() {
@@ -1995,7 +2116,7 @@ pub(crate) fn handle_tui_copy_command(
     }
     let mut read_error = None;
     let text = match session_reader {
-        Some(reader) => match reader.load() {
+        Some(reader) => match reader.load_flat() {
             Ok(snapshot) => snapshot.last_assistant_text,
             Err(error) => {
                 read_error = Some(format!("{error:#}"));
@@ -3525,7 +3646,7 @@ pub(crate) fn handle_tui_session_info_command(
         app.status = "Reading session information…".to_owned();
         clear_submitted_command(app, prompt);
         tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || reader.load()).await;
+            let result = tokio::task::spawn_blocking(move || reader.load_flat()).await;
             let event = match result {
                 Ok(Ok(snapshot)) => UiEvent::SessionInfoFinished {
                     session_name: snapshot.session_name,
