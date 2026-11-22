@@ -221,6 +221,8 @@ pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
         && !app.show_todos
         && !app.show_goal
         && !app.show_workflows
+        && !app.show_tasks
+        && app.sidebar_preview.is_none()
 }
 
 fn subagent_run_rank(status: BackgroundSubagentStatus) -> u8 {

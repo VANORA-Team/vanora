@@ -540,7 +540,14 @@ pub(crate) fn draw(
 ) -> DrawnRows {
     let area = frame.area();
     let (width, height) = (area.width, area.height);
-    let safe_width = usize::from(width.max(1));
+    let sidebar_visible = crate::subagent_sidebar_visible(app, width);
+    let sidebar_width = if sidebar_visible {
+        34u16.min(width / 3)
+    } else {
+        0
+    };
+    let content_width = width.saturating_sub(sidebar_width);
+    let safe_width = usize::from(content_width.max(1));
     let safe_height = height.max(1);
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
         && app.access_panel.is_none()
@@ -1019,7 +1026,6 @@ pub(crate) fn draw(
     // The flash is the last layer, the way pi composites it after every overlay: a copy
     // confirmation stays visible even over an open picker.
     paint_flash(frame, app);
-    let sidebar_visible = crate::subagent_sidebar_visible(app, width);
     if !sidebar_visible && width < 100 && !app.subagent_runs.is_empty() {
         let running = app
             .subagent_runs
@@ -1041,7 +1047,6 @@ pub(crate) fn draw(
         );
     }
     if sidebar_visible {
-        let sidebar_width = 34u16.min(width / 3);
         let bottom = footer_start_row.min(usize::from(height)).saturating_sub(1);
         if sidebar_width > 0 && bottom > 1 {
             let area = Rect::new(
