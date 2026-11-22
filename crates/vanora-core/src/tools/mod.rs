@@ -3033,6 +3033,10 @@ fn definition_permission_mode(
     }
 }
 
+fn turn_limit_exceeded(turn: usize, max_turns: Option<u64>) -> bool {
+    max_turns.is_some_and(|max| turn as u64 > max)
+}
+
 fn definition_thinking_level(definition: &SubagentDefinition) -> Result<Option<ThinkingLevel>> {
     let Some(effort) = definition.effort.as_deref() else {
         return Ok(None);
@@ -3183,8 +3187,7 @@ async fn run_one_subagent(
     let limit_cancel = child_cancellation.clone();
     let mut sink = move |event: AgentEvent| -> Result<()> {
         if let AgentEvent::TurnStart { turn } = event
-            && let Some(max) = max_turns
-            && turn as u64 > max
+            && turn_limit_exceeded(turn, max_turns)
         {
             limit_flag.store(true, Ordering::Release);
             limit_cancel.cancel();
@@ -4728,6 +4731,13 @@ mod flat_tool_tests {
             workflow.input_schema.get("required").is_none(),
             "workflow must default to start"
         );
+    }
+
+    #[test]
+    fn uses_the_turn_limit_as_an_exclusive_bound() {
+        assert!(!super::turn_limit_exceeded(1, Some(1)));
+        assert!(super::turn_limit_exceeded(2, Some(1)));
+        assert!(!super::turn_limit_exceeded(100, None));
     }
 
     #[test]
