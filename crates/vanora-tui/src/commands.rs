@@ -1728,9 +1728,23 @@ fn write_clipboard_with_arboard(text: &str) -> std::result::Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Writes `text` to the system clipboard: arboard first, because it is a real
-/// clipboard owner, then the platform's local helpers, because arboard has no
-/// backend on a bare X11 or Wayland session without a clipboard manager.
+/// Writes `text` to the system clipboard.
+///
+/// On Linux the local helpers run first: `wl-copy` and `xclip` fork a process
+/// that keeps owning the selection, while arboard can return success and lose
+/// the contents when its clipboard object drops. Other platforms have a
+/// persistent system clipboard, so arboard is the primary path there.
+#[cfg(target_os = "linux")]
+fn write_clipboard_system(text: &str) -> std::result::Result<(), String> {
+    let tools = clipboard_fallback_tools();
+    match write_clipboard_with_tools(&tools, text, run_clipboard_tool) {
+        Ok(()) => Ok(()),
+        Err(helper_error) => write_clipboard_with_arboard(text)
+            .map_err(|arboard_error| format!("{helper_error}; {arboard_error}")),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn write_clipboard_system(text: &str) -> std::result::Result<(), String> {
     match write_clipboard_with_arboard(text) {
         Ok(()) => Ok(()),
