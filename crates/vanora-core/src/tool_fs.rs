@@ -10,7 +10,10 @@ use std::{
     io::ErrorKind,
     path::{Component, Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail};
@@ -132,6 +135,10 @@ pub trait ToolFileSystem: Send + Sync {
     ) -> ToolFileSystemFuture<'a, ToolPath> {
         Box::pin(async move { Ok(ToolPath::new(local_root.to_string_lossy().into_owned())) })
     }
+
+    /// Set whether the backend may resolve paths outside its workspace root.
+    /// Full access enables both; other sandbox modes leave them false.
+    fn set_file_access(&self, _read_outside: bool, _write_outside: bool) {}
 
     /// Resolve an existing user path and enforce workspace containment.
     fn resolve_existing<'a>(
@@ -379,9 +386,14 @@ impl ToolWorkspace {
             lsp: Some(lsp),
             ..Self::new(
                 ToolPath::new(root.to_string_lossy().into_owned()),
-                Arc::new(LocalToolFileSystem),
+                Arc::new(LocalToolFileSystem::default()),
             )
         })
+    }
+
+    pub(crate) fn set_file_access(&self, read_outside: bool, write_outside: bool) {
+        self.file_system
+            .set_file_access(read_outside, write_outside);
     }
 
     pub(crate) fn local_root(&self) -> Option<PathBuf> {
@@ -448,10 +460,19 @@ impl ToolWorkspace {
 
 /// Local filesystem backend used by the CLI and as the default for headless
 /// sessions.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LocalToolFileSystem;
+#[derive(Debug, Default)]
+pub struct LocalToolFileSystem {
+    read_outside: AtomicBool,
+    write_outside: AtomicBool,
+}
 
 impl ToolFileSystem for LocalToolFileSystem {
+    fn set_file_access(&self, read_outside: bool, write_outside: bool) {
+        self.read_outside.store(read_outside, Ordering::Release);
+        self.write_outside
+            .store(write_outside, Ordering::Release);
+    }
+
     fn local_path(&self, path: &ToolPath) -> Option<PathBuf> {
         Some(local_path(path))
     }
@@ -473,7 +494,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                     return Err(error).with_context(|| format!("resolve {}", candidate.display()));
                 }
             };
-            if !canonical.starts_with(&root) {
+            if !self.read_outside.load(Ordering::Acquire) && !canonical.starts_with(&root) {
                 bail!("path escapes the working directory: {input}");
             }
             Ok(ToolPath::new(canonical.to_string_lossy().into_owned()))
@@ -488,7 +509,7 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let candidate = normalize_absolute_path(&resolve_path(&root, input));
-            if !candidate.starts_with(&root) {
+            if !self.write_outside.load(Ordering::Acquire) && !candidate.starts_with(&root) {
                 bail!("path escapes the working directory: {input}");
             }
             let parent = candidate
@@ -503,7 +524,9 @@ impl ToolFileSystem for LocalToolFileSystem {
             let canonical_ancestor = existing_ancestor.canonicalize().with_context(|| {
                 format!("resolve parent directory {}", existing_ancestor.display())
             })?;
-            if !canonical_ancestor.starts_with(&root) {
+            if !self.write_outside.load(Ordering::Acquire)
+                && !canonical_ancestor.starts_with(&root)
+            {
                 bail!("path escapes the working directory: {input}");
             }
 
@@ -545,7 +568,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             let root = local_path(root);
             let path = local_path(path);
             let parent = path.parent().context("file path has no parent directory")?;
-            if !path.starts_with(&root) {
+            if !self.write_outside.load(Ordering::Acquire) && !path.starts_with(&root) {
                 bail!("path escapes the working directory: {}", path.display());
             }
 
@@ -568,7 +591,9 @@ impl ToolFileSystem for LocalToolFileSystem {
             if canonical_ancestor.as_path() != existing_ancestor {
                 bail!("path changed while preparing write: {}", path.display());
             }
-            if !canonical_ancestor.starts_with(&root) {
+            if !self.write_outside.load(Ordering::Acquire)
+                && !canonical_ancestor.starts_with(&root)
+            {
                 bail!("path escapes the working directory: {}", path.display());
             }
             let ancestor_metadata = fs::metadata(&canonical_ancestor)
@@ -609,7 +634,10 @@ impl ToolFileSystem for LocalToolFileSystem {
                 let canonical_component = fs::canonicalize(&current)
                     .await
                     .with_context(|| format!("resolve parent directory {}", current.display()))?;
-                if canonical_component != current || !canonical_component.starts_with(&root) {
+                if canonical_component != current
+                    || (!self.write_outside.load(Ordering::Acquire)
+                        && !canonical_component.starts_with(&root))
+                {
                     bail!(
                         "path changed or escapes the working directory: {}",
                         path.display()
@@ -1099,12 +1127,55 @@ mod tests {
         let root = directory.path().canonicalize()?;
         let target = root.join("unicode name.txt");
         fs::write(&target, "content").await?;
-        let file_system = LocalToolFileSystem;
+        let file_system = LocalToolFileSystem::default();
         let root = ToolPath::new(root.to_string_lossy().into_owned());
         let resolved = file_system
             .resolve_for_write(&root, "@unicode\u{00a0}name.txt")
             .await?;
         assert_eq!(resolved.as_str(), target.canonicalize()?.to_string_lossy());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_access_controls_paths_outside_the_workspace() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).await?;
+        let outside = directory.path().join("outside.txt");
+        fs::write(&outside, "outside").await?;
+        let workspace = ToolWorkspace::local(&root)?;
+        let outside_path = outside.to_string_lossy().into_owned();
+        assert!(
+            workspace
+                .file_system
+                .resolve_existing(&workspace.root, &outside_path)
+                .await
+                .is_err()
+        );
+        workspace.set_file_access(true, true);
+        assert!(
+            workspace
+                .file_system
+                .resolve_existing(&workspace.root, &outside_path)
+                .await
+                .is_ok()
+        );
+        let written = directory.path().join("written.txt");
+        assert!(
+            workspace
+                .file_system
+                .resolve_for_write(&workspace.root, &written.to_string_lossy())
+                .await
+                .is_ok()
+        );
+        workspace.set_file_access(false, false);
+        assert!(
+            workspace
+                .file_system
+                .resolve_existing(&workspace.root, &outside_path)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1117,7 +1188,7 @@ mod tests {
         fs::write(root.join("ignored.txt"), "ignored").await?;
         fs::write(root.join("kept.txt"), "kept").await?;
 
-        let file_system = LocalToolFileSystem;
+        let file_system = LocalToolFileSystem::default();
         let root = ToolPath::new(root.to_string_lossy().into_owned());
         let walk = file_system.walk_entries(&root, 100).await?;
         let paths = walk

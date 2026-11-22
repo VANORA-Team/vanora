@@ -2915,7 +2915,7 @@ mod skill_read_tests {
             "Use descriptive headings.\n"
         );
 
-        let mut custom = ToolWorkspace::new(local.root.clone(), Arc::new(LocalToolFileSystem));
+        let mut custom = ToolWorkspace::new(local.root.clone(), Arc::new(LocalToolFileSystem::default()));
         custom.set_skill_catalog(catalog);
         assert!(
             read_file(&read_reference, &custom, None, &cancellation)
