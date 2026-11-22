@@ -174,6 +174,8 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
             Some("read" | "status") => ToolCapability::ReadOnly,
             _ => ToolCapability::Shell,
         },
+        "agent" | "send_message" | "task_stop" | "workflow" => ToolCapability::Subagent,
+        "task_list" | "task_get" | "list_agents" | "agent_workspaces" => ToolCapability::ReadOnly,
         "subagent" => match input_action(input) {
             Some("list" | "workspaces" | "status" | "wait" | "result") => ToolCapability::ReadOnly,
             _ => ToolCapability::Subagent,

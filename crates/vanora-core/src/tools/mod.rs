@@ -548,14 +548,31 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
+            name: "workflow".to_owned(),
+            description: "Run or manage an orchestration script with `agent`, `parallel`, `pipeline`, `phase`, and read-only file tools. `start` returns a run id; `status`, `result`, and `cancel` use it. Scripts receive `args` and cannot write files or run shell commands.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string","enum":["start","status","result","cancel"],"default":"start"},
+                    "script":{"type":"string","minLength":1},
+                    "args":{"type":"object"},
+                    "run_id":{"type":"string","minLength":1},
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000}
+                },
+                "required":["action"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
             name: "codemode".to_owned(),
             description: crate::codemode::create_description(&[], None, None),
             input_schema: json!({
                 "type":"object",
                 "properties":{
                     "code":{"type":"string","minLength":1},
-                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Return a running cell after this many milliseconds instead of waiting for the script to finish. Omit to wait for completion."},
-                    "workflow":{"type":"boolean","description":"Expose only subagent and read-only file tools."}
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Return a running cell after this many milliseconds instead of waiting for the script to finish. Omit to wait for completion."}
                 },
                 "required":["code"],
                 "additionalProperties":false
@@ -618,6 +635,7 @@ pub(crate) const ORCHESTRATION_TOOL_NAMES: &[&str] = &[
     "send_message",
     "list_agents",
     "agent_workspaces",
+    "workflow",
     "subagent",
 ];
 
@@ -965,6 +983,107 @@ where
                 persist_codemode_store,
             ))
             .await;
+        }
+        "workflow" => {
+            let action = call
+                .input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("start");
+            match action {
+                "start" => {
+                    let Some(script) = call.input.get("script").and_then(Value::as_str) else {
+                        return error_result(
+                            "workflow start requires a string field `script`".to_owned(),
+                        );
+                    };
+                    let args = call.input.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let code = format!("const args = {args};\n{script}");
+                    let mut input = json!({"code": code, "workflow": true, "yield_time_ms": 0});
+                    if let Some(yield_time) = call.input.get("yield_time_ms") {
+                        input["yield_time_ms"] = yield_time.clone();
+                    }
+                    return Box::pin(crate::codemode::execute(
+                        &call.id,
+                        &input,
+                        root,
+                        workspace,
+                        command_executor,
+                        permissions,
+                        interaction,
+                        session_allowed_tools,
+                        mcp,
+                        goal,
+                        todos,
+                        persist_goal,
+                        persist_todos,
+                        persist_plan,
+                        emit_event,
+                        codemode_store,
+                        persist_codemode_store,
+                        subagent_config,
+                        background_subagents,
+                        cancellation,
+                        allowed_tools,
+                        model_image_resize,
+                        reviewer,
+                    ))
+                    .await;
+                }
+                "status" | "result" => {
+                    let Some(run_id) = call.input.get("run_id").and_then(Value::as_str) else {
+                        return error_result(format!(
+                            "workflow {action} requires a string field `run_id`"
+                        ));
+                    };
+                    let yield_time = if action == "status" {
+                        0
+                    } else {
+                        call.input
+                            .get("yield_time_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(120_000)
+                    };
+                    let input = json!({"cell_id": run_id, "yield_time_ms": yield_time});
+                    return Box::pin(crate::codemode::execute_wait(
+                        &input,
+                        permission_mode_for(permissions),
+                        interaction,
+                        session_allowed_tools,
+                        goal,
+                        todos,
+                        persist_goal,
+                        persist_todos,
+                        emit_event,
+                        codemode_store,
+                        persist_codemode_store,
+                    ))
+                    .await;
+                }
+                "cancel" => {
+                    let Some(run_id) = call.input.get("run_id").and_then(Value::as_str) else {
+                        return error_result(
+                            "workflow cancel requires a string field `run_id`".to_owned(),
+                        );
+                    };
+                    let input = json!({"cell_id": run_id});
+                    return Box::pin(crate::codemode::execute_terminate(
+                        &input,
+                        permission_mode_for(permissions),
+                        interaction,
+                        session_allowed_tools,
+                        goal,
+                        todos,
+                        persist_goal,
+                        persist_todos,
+                        emit_event,
+                        codemode_store,
+                        persist_codemode_store,
+                    ))
+                    .await;
+                }
+                other => return error_result(format!("unknown workflow action {other:?}")),
+            }
         }
         "codemode" => {
             let result = Box::pin(crate::codemode::execute(
