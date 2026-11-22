@@ -26,6 +26,7 @@ use crate::{
         is_protected_path,
     },
     plugins::{PluginActions, PluginManager},
+    provider::ThinkingLevel,
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentManager, BackgroundSubagentMessageOutcome, BackgroundSubagentResult,
@@ -43,7 +44,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tempfile::Builder as TempFileBuilder;
@@ -3015,6 +3019,40 @@ fn append_grant_component(key: &mut String, value: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn definition_permission_mode(
+    definition: &SubagentDefinition,
+    parent: PermissionMode,
+) -> Result<PermissionMode> {
+    match definition.permission_mode.as_deref() {
+        None | Some("default") | Some("accept-edits") => Ok(parent),
+        Some("read-only" | "plan") => Ok(PermissionMode::ReadOnly),
+        Some(other) => bail!(
+            "subagent {:?} has unsupported permission_mode {other:?}; expected default, accept-edits, plan, or read-only",
+            definition.name
+        ),
+    }
+}
+
+fn definition_thinking_level(definition: &SubagentDefinition) -> Result<Option<ThinkingLevel>> {
+    let Some(effort) = definition.effort.as_deref() else {
+        return Ok(None);
+    };
+    let level = match effort {
+        "minimal" => ThinkingLevel::Minimal,
+        "low" => ThinkingLevel::Low,
+        "medium" => ThinkingLevel::Medium,
+        "high" => ThinkingLevel::High,
+        "xhigh" => ThinkingLevel::Xhigh,
+        "max" => ThinkingLevel::Max,
+        other => bail!(
+            "subagent {:?} has unsupported model_reasoning_effort {other:?}; expected minimal, low, medium, high, xhigh, or max",
+            definition.name
+        ),
+    };
+    Ok(Some(level))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_one_subagent(
     task: SubagentTask,
     definition: SubagentDefinition,
@@ -3031,6 +3069,27 @@ async fn run_one_subagent(
     if cancellation.is_cancelled() {
         bail!("subagent execution cancelled before start");
     }
+    let max_turns = definition.max_turns;
+    let limit_reached = Arc::new(AtomicBool::new(false));
+    let child_cancellation = CancellationToken::new();
+    let cancel_forwarder = {
+        let child = child_cancellation.clone();
+        let parent = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = parent.cancelled() => child.cancel(),
+                _ = child.cancelled() => {}
+            }
+        })
+    };
+    let child_permission_mode = definition_permission_mode(&definition, permission_mode)?;
+    let child_request_options = {
+        let mut options = config.request_options.clone();
+        if let Some(level) = definition_thinking_level(&definition)? {
+            options.reasoning = Some(level);
+        }
+        options
+    };
     let allowed_tools = if definition.tools.is_empty() {
         definitions()
             .into_iter()
@@ -3120,7 +3179,18 @@ async fn run_one_subagent(
     let mut no_persist_message = |_message: &crate::model::Message| -> Result<()> { Ok(()) };
     let mut no_persist_goal = |_goal: &GoalState| -> Result<()> { Ok(()) };
     let mut no_persist_todos = |_todos: &TodoState| -> Result<()> { Ok(()) };
-    let mut sink = |_event: AgentEvent| -> Result<()> { Ok(()) };
+    let limit_flag = Arc::clone(&limit_reached);
+    let limit_cancel = child_cancellation.clone();
+    let mut sink = move |event: AgentEvent| -> Result<()> {
+        if let AgentEvent::TurnStart { turn } = event
+            && let Some(max) = max_turns
+            && turn as u64 > max
+        {
+            limit_flag.store(true, Ordering::Release);
+            limit_cancel.cancel();
+        }
+        Ok(())
+    };
     let child_access = SessionPermissions::new(
         crate::legacy_permission_preset(permission_mode),
         PermissionRules::empty(),
@@ -3129,11 +3199,11 @@ async fn run_one_subagent(
     .file_access();
     child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
     let mut child_permissions = SessionPermissions::new(
-        crate::legacy_permission_preset(permission_mode),
+        crate::legacy_permission_preset(child_permission_mode),
         PermissionRules::empty(),
         false,
     );
-    let cancelled = crate::agent::run_prompt(
+    let result = crate::agent::run_prompt(
         &provider,
         &mut messages,
         child_root,
@@ -3154,18 +3224,27 @@ async fn run_one_subagent(
         None,
         &mut child_mid_convo,
         task.task,
-        cancellation,
+        &child_cancellation,
         inbox,
         &system_prompt,
         Some(&allowed_tools),
         &mut no_persist_message,
         &mut no_persist_goal,
         &mut no_persist_todos,
-        &config.request_options,
+        &child_request_options,
         &mut sink,
     )
-    .await?;
-    if cancelled || cancellation.is_cancelled() {
+    .await;
+    cancel_forwarder.abort();
+    let cancelled = result?;
+    if cancelled || child_cancellation.is_cancelled() {
+        if limit_reached.load(Ordering::Acquire) {
+            bail!(
+                "subagent {:?} exceeded max_turns {}",
+                definition.name,
+                max_turns.unwrap_or_default()
+            );
+        }
         bail!("subagent execution cancelled");
     }
 
@@ -4615,6 +4694,8 @@ mod subagent_result_tests {
 mod flat_tool_tests {
     use std::collections::HashSet;
 
+    use crate::PermissionMode;
+
     #[test]
     fn exposes_flat_orchestration_and_web_tools() {
         let names = super::definitions()
@@ -4647,5 +4728,38 @@ mod flat_tool_tests {
             workflow.input_schema.get("required").is_none(),
             "workflow must default to start"
         );
+    }
+
+    #[test]
+    fn maps_definition_permission_and_effort() {
+        let mut definition = crate::subagents::SubagentDefinition {
+            id: "test".to_owned(),
+            name: "test".to_owned(),
+            builtin: false,
+            description: String::new(),
+            tools: Vec::new(),
+            model: None,
+            isolation: crate::subagents::SubagentIsolation::Worktree,
+            disallowed_tools: Vec::new(),
+            permission_mode: None,
+            max_turns: None,
+            effort: None,
+            instructions: String::new(),
+        };
+        definition.permission_mode = Some("read-only".to_owned());
+        assert_eq!(
+            super::definition_permission_mode(&definition, PermissionMode::Allow).unwrap(),
+            PermissionMode::ReadOnly
+        );
+        definition.permission_mode = Some("unknown".to_owned());
+        assert!(super::definition_permission_mode(&definition, PermissionMode::Allow).is_err());
+
+        definition.effort = Some("high".to_owned());
+        assert_eq!(
+            super::definition_thinking_level(&definition).unwrap(),
+            Some(crate::provider::ThinkingLevel::High)
+        );
+        definition.effort = Some("turbo".to_owned());
+        assert!(super::definition_thinking_level(&definition).is_err());
     }
 }

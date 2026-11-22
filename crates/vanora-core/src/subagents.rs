@@ -138,7 +138,6 @@ pub struct SubagentDefinition {
     pub disallowed_tools: Vec<String>,
     pub permission_mode: Option<String>,
     pub max_turns: Option<u64>,
-    pub background: bool,
     /// Reasoning effort selector, stored as `model_reasoning_effort` in TOML.
     pub effort: Option<String>,
     /// Instructions from `developer_instructions`.
@@ -158,7 +157,6 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
-            background: false,
             effort: None,
             instructions: "Complete the assigned task independently. Inspect before changing, keep the diff minimal, and report what changed and how it was checked. Do not merge into the parent checkout.".to_owned(),
         },
@@ -176,7 +174,6 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
-            background: false,
             effort: None,
             instructions: "Implement the assigned change in your worktree. Read the surrounding code first, keep the diff minimal, and run focused checks. Report changed files and test results. Do not merge into the parent checkout.".to_owned(),
         },
@@ -194,7 +191,6 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
-            background: false,
             effort: None,
             instructions: "Stay read-only. Trace the real execution path, cite files and symbols, and report risks. Do not edit files.".to_owned(),
         },
@@ -212,7 +208,6 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
-            background: false,
             effort: None,
             instructions: "Review without editing. Lead with concrete correctness, regression, and missing-test findings. Avoid style-only comments.".to_owned(),
         },
@@ -356,8 +351,6 @@ struct AgentToml {
     #[serde(default)]
     isolation: Option<String>,
     #[serde(default)]
-    background: bool,
-    #[serde(default)]
     developer_instructions: String,
 }
 
@@ -374,6 +367,12 @@ fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
         );
     }
     validate_name(&name).with_context(|| format!("invalid subagent name in {}", path.display()))?;
+    if fields.max_turns == Some(0) {
+        bail!(
+            "subagent definition {} must set max_turns above zero",
+            path.display()
+        );
+    }
     let description = fields.description.trim().to_owned();
     if description.is_empty() {
         bail!(
@@ -393,7 +392,6 @@ fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
         disallowed_tools: fields.disallowed_tools,
         permission_mode: fields.permission_mode,
         max_turns: fields.max_turns,
-        background: fields.background,
         effort: fields.model_reasoning_effort,
         instructions: fields.developer_instructions.trim().to_owned(),
     })
@@ -648,7 +646,6 @@ mod tests {
                 disallowed_tools: Vec::new(),
                 permission_mode: None,
                 max_turns: None,
-                background: false,
                 effort: None,
                 instructions: String::new(),
             })
