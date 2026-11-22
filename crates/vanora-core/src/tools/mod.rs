@@ -3368,13 +3368,15 @@ async fn run_one_subagent(
         }
         Ok(())
     };
-    let child_access = SessionPermissions::new(
-        crate::legacy_permission_preset(permission_mode),
-        PermissionRules::empty(),
-        false,
-    )
-    .file_access();
-    child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
+    if worktree_root.is_some() {
+        let child_access = SessionPermissions::new(
+            crate::legacy_permission_preset(child_permission_mode),
+            PermissionRules::empty(),
+            false,
+        )
+        .file_access();
+        child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
+    }
     let mut child_permissions = SessionPermissions::new(
         crate::legacy_permission_preset(child_permission_mode),
         PermissionRules::empty(),
