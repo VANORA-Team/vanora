@@ -15,13 +15,32 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
-const MAX_PROCESS_WAIT: Duration = Duration::from_secs(300);
+/// The `waitMs` window codex's `exec_command` accepts: 250-30000 ms, 10000 by default.
+const START_WAIT: WaitRange = WaitRange {
+    default_ms: 10_000,
+    min_ms: 250,
+    max_ms: 30_000,
+};
 
-/// How long `start` waits for initial output before it returns the session id.
-const PROCESS_START_WAIT: Duration = Duration::from_secs(10);
+/// The `waitMs` window codex's empty `write_stdin` poll accepts: 5000-300000 ms, 5000 by
+/// default.
+const READ_WAIT: WaitRange = WaitRange {
+    default_ms: 5_000,
+    min_ms: 0,
+    max_ms: 300_000,
+};
 
-/// How long `read` waits for new output. The call returns as soon as there is any.
-const PROCESS_READ_WAIT: Duration = Duration::from_secs(5);
+struct WaitRange {
+    default_ms: u64,
+    min_ms: u64,
+    max_ms: u64,
+}
+
+impl WaitRange {
+    fn default_duration(&self) -> Duration {
+        Duration::from_millis(self.default_ms)
+    }
+}
 
 pub(super) async fn run_process(
     input: &Value,
@@ -56,7 +75,7 @@ pub(super) async fn run_process(
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
                 result = executor.working_directory(root) => result?,
             };
-            let wait = process_wait(input, PROCESS_START_WAIT)?;
+            let wait = process_wait(input, &START_WAIT)?;
             let snapshot = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
@@ -78,7 +97,7 @@ pub(super) async fn run_process(
         "read" => {
             validate_process_fields(input, &["action", "sessionId", "waitMs"])?;
             let session_id = string_arg(input, "sessionId")?;
-            let wait = process_wait(input, PROCESS_READ_WAIT)?;
+            let wait = process_wait(input, &READ_WAIT)?;
             let snapshot = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
@@ -111,20 +130,18 @@ pub(super) async fn run_process(
     }
 }
 
-fn process_wait(input: &Value, default: Duration) -> Result<Duration> {
-    match input.get("waitMs") {
-        None => Ok(default),
-        Some(value) => {
-            let max_milliseconds = MAX_PROCESS_WAIT.as_millis();
-            let milliseconds = value.as_u64().with_context(|| {
-                format!("process field `waitMs` must be an integer from 0 to {max_milliseconds}")
-            })?;
-            if u128::from(milliseconds) > max_milliseconds {
-                bail!("process field `waitMs` must be from 0 to {max_milliseconds}");
-            }
-            Ok(Duration::from_millis(milliseconds))
-        }
+fn process_wait(input: &Value, range: &WaitRange) -> Result<Duration> {
+    let (min, max) = (range.min_ms, range.max_ms);
+    let Some(value) = input.get("waitMs") else {
+        return Ok(range.default_duration());
+    };
+    let milliseconds = value.as_u64().with_context(|| {
+        format!("process field `waitMs` must be an integer from {min} to {max}")
+    })?;
+    if !(min..=max).contains(&milliseconds) {
+        bail!("process field `waitMs` must be from {min} to {max}");
     }
+    Ok(Duration::from_millis(milliseconds))
 }
 
 fn validate_process_fields(input: &Value, allowed: &[&str]) -> Result<()> {

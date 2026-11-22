@@ -227,7 +227,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "process".to_owned(),
-            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. `start` accepts an optional `timeout` in seconds that terminates the process group when it expires, and `tty: true` to allocate a PTY for terminal-oriented programs; the default uses separate pipes. Stdin writes have a bounded wait and may be partially delivered if the process stops reading. Use bash for short commands.".to_owned(),
+            description: "Runs a command, returning output or a session ID for ongoing interaction. `start` starts a session, `read` returns recent output, `write` sends stdin, and `terminate` stops the process group. Non-empty writes default to a 250 ms wait; empty reads poll with a longer window. Use bash for commands that finish on their own.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -235,7 +235,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "command": {"type": "string", "description": "Shell command to start."},
                     "sessionId": {"type": "string", "description": "ID returned by process start."},
                     "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
-                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."},
+                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Wait before yielding output. `start` defaults to 10000 ms, effective range 250-30000 ms; an empty `read` defaults to 5000 ms and may wait up to 300000 ms."},
                     "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
                     "tty": {"type": "boolean", "description": "Allocate a PTY for `start`. Defaults to false (separate stdout/stderr pipes)."},
                     "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated"], "description": "use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},
@@ -3261,6 +3261,60 @@ mod tool_alignment_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_wait_windows_match_codex() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let error = run_process(
+            &json!({"action": "start", "command": "true", "waitMs": 100}),
+            &root,
+            &executor,
+            &cancellation,
+            "call-process-short-start-wait",
+            &mut emit,
+        )
+        .await
+        .err()
+        .expect("start rejects a wait below its 250 ms floor");
+        assert!(
+            error.to_string().contains("250 to 30000"),
+            "unexpected error: {error:#}"
+        );
+
+        // An empty poll may ask for codex's full window; a session that already exited
+        // still answers at once.
+        let start = run_process(
+            &json!({"action": "start", "command": "true", "waitMs": 250}),
+            &root,
+            &executor,
+            &cancellation,
+            "call-process-long-read-wait",
+            &mut emit,
+        )
+        .await?;
+        let session_id = process_session_id(&start.content);
+        let started = std::time::Instant::now();
+        run_process(
+            &json!({"action": "read", "sessionId": session_id, "waitMs": 240000}),
+            &root,
+            &executor,
+            &cancellation,
+            "call-process-long-read",
+            &mut emit,
+        )
+        .await?;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "an exited session made the read wait {:?}",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_local_executor_only_keeps_sessions_while_unconfined() {
         let executor = LocalToolCommandExecutor::default();
@@ -3280,7 +3334,7 @@ mod tool_alignment_tests {
             &json!({
                 "action": "start",
                 "command": "printf '\\342'; sleep 0.4; printf '\\202\\254'; sleep 0.2",
-                "waitMs": 100
+                "waitMs": 250
             }),
             &root,
             &executor,
