@@ -187,6 +187,7 @@ pub async fn run() -> Result<()> {
                 "--model, --api-key, and provider-specific endpoint options require --provider or VANORA_PROVIDER"
             );
         }
+        let signed_out = false;
         let (provider, model, auth, autocomplete_models) = if let Some(model) = args.model.as_ref()
         {
             let provider = requested_provider
@@ -532,6 +533,8 @@ pub async fn run() -> Result<()> {
                 thinking_autocomplete_items,
                 scoped_model_options,
                 keymap,
+                signed_out,
+                login_model: None,
             })),
             tab,
             resumed_transcript,

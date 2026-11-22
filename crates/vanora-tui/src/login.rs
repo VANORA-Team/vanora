@@ -182,6 +182,11 @@ pub(super) fn handle_login_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
+/// Opens the login panel on the auth-type step, as `/login` does.
+pub(super) fn open(app: &mut App) {
+    show_auth_type_for(app, None);
+}
+
 fn parse_login_command(prompt: &str) -> Option<std::result::Result<Option<String>, String>> {
     let trimmed = prompt.trim();
     let argument = trimmed.strip_prefix("/login")?;

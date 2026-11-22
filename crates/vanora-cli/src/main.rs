@@ -1361,7 +1361,7 @@ async fn build_run_config(
                         requested_provider.id()
                     )
                 } else {
-                    "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
+                    "no authenticated provider chat model is available; run vanora in a terminal and sign in with /login, set a provider API key, or pass --provider and --model".to_owned()
                 }
             })?;
         let auth = vanora_core::apply_configured_model_auth(

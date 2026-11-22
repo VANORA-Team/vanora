@@ -199,6 +199,10 @@ fn current_model_provider(app: &App) -> Option<&str> {
 /// Pi also appends the routed model's own thinking level (`→ id • level`); the
 /// app only records the routed id, so the routed part carries no level here.
 fn footer_model_right(app: &App, stats_left_width: usize, width: usize) -> String {
+    // A signed-out tab has no model to qualify or think with.
+    if app.needs_login {
+        return sanitize_single_line(&app.model_label);
+    }
     let thinking = match app.thinking_selection {
         crate::ThinkingSelection::Unspecified => String::new(),
         crate::ThinkingSelection::Off => " • thinking off".to_owned(),
@@ -276,6 +280,18 @@ mod tests {
 
         app.model_autocomplete_items.truncate(1);
         assert_eq!(footer_model_right(&app, 10, 80), "gpt-5 • thinking off");
+    }
+
+    #[test]
+    fn a_signed_out_tab_shows_no_model_and_no_thinking_level() {
+        let mut app = test_app();
+        app.enter_signed_out(Some("openai/gpt-5".to_owned()));
+        app.thinking_selection = ThinkingSelection::Level(crate::ThinkingLevel::High);
+        app.model_autocomplete_items = vec![
+            crate::prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            crate::prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+        ];
+        assert_eq!(footer_model_right(&app, 10, 80), "no-model");
     }
 
     #[test]

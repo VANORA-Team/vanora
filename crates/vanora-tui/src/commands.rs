@@ -4004,7 +4004,12 @@ pub(crate) fn open_model_picker(app: &mut App) {
     }
     let items = app.model_autocomplete_items.clone();
     if items.is_empty() {
-        app.status = "No models are available for this session".to_owned();
+        app.status = if app.needs_login {
+            "No models are available until you sign in · run /login to sign in to a provider"
+                .to_owned()
+        } else {
+            "No models are available for this session".to_owned()
+        };
         return;
     }
     let scope = if app.scoped_models.is_empty() {

@@ -388,6 +388,12 @@ struct LocalSessionMode {
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     scoped_model_options: Vec<ScopedModelOption>,
     keymap: keymap::KeymapCell,
+    /// Whether the TUI started with no signed-in provider, so `settings` holds the signed-out
+    /// placeholder model and every new tab starts signed out.
+    signed_out: bool,
+    /// The `provider/model` the first login in this TUI switched to; new signed-out tabs switch
+    /// to it instead of asking to sign in again.
+    login_model: Option<String>,
 }
 
 #[derive(Clone)]
@@ -405,19 +411,25 @@ impl SessionMode {
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
         match self {
-            Self::Local(local) => Ok(Tab::new(NewTabParams {
-                id,
-                session: local.settings.create_session()?,
-                settings: local.settings.clone(),
-                provider: local.provider.clone(),
-                api: local.api,
-                model: local.model.clone(),
-                model_autocomplete_items: local.model_autocomplete_items.clone(),
-                thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
-                scoped_model_options: local.scoped_model_options.clone(),
-                keymap: local.keymap.clone(),
-                event_tx,
-            })),
+            Self::Local(local) => {
+                let mut tab = Tab::new(NewTabParams {
+                    id,
+                    session: local.settings.create_session()?,
+                    settings: local.settings.clone(),
+                    provider: local.provider.clone(),
+                    api: local.api,
+                    model: local.model.clone(),
+                    model_autocomplete_items: local.model_autocomplete_items.clone(),
+                    thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
+                    scoped_model_options: local.scoped_model_options.clone(),
+                    keymap: local.keymap.clone(),
+                    event_tx,
+                });
+                if local.signed_out {
+                    tab.app.enter_signed_out(local.login_model.clone());
+                }
+                Ok(tab)
+            }
             Self::Remote(remote) => {
                 let session_id = match remote.access.session_id() {
                     Some(session_id) => session_id.to_owned(),
@@ -5097,6 +5109,12 @@ struct App {
     session_info_pending: bool,
     model_switch_pending: bool,
     model_switch_uncertain: bool,
+    /// Set while the tab's session runs on the signed-out placeholder model: prompts stay in the
+    /// editor until `/login` or `/model` selects a model with a credential.
+    needs_login: bool,
+    /// A `provider/model` the main loop switches this tab to, set when a login finishes while
+    /// the tab is signed out.
+    pending_login_model: Option<String>,
     thinking_selection: ThinkingSelection,
     thinking_switch_pending: bool,
     thinking_switch_uncertain: bool,
@@ -6017,6 +6035,8 @@ impl App {
             session_info_pending: false,
             model_switch_pending: false,
             model_switch_uncertain: false,
+            needs_login: false,
+            pending_login_model: None,
             thinking_selection: ThinkingSelection::Unspecified,
             thinking_switch_pending: false,
             thinking_switch_uncertain: false,
@@ -6340,7 +6360,27 @@ impl App {
             || self.branch_picker.is_some()
     }
 
+    /// Put a tab whose session runs on the signed-out placeholder model into the signed-out
+    /// state. With a model an earlier login in this TUI selected, the main loop switches the tab
+    /// to it; otherwise the login panel opens so the first thing on screen is a way to sign in.
+    fn enter_signed_out(&mut self, login_model: Option<String>) {
+        self.needs_login = true;
+        self.model_label = SIGNED_OUT_MODEL_LABEL.to_owned();
+        self.current_model_value = None;
+        self.thinking_autocomplete_items = prompt_model_thinking_items(false, None);
+        self.status = SIGNED_OUT_STATUS.to_owned();
+        match login_model {
+            Some(model) => self.pending_login_model = Some(model),
+            None => login::open(self),
+        }
+    }
+
     fn update_model_info(&mut self, model_info: &serde_json::Value) {
+        // The placeholder model is not a model the user can chat with, so the footer, the model
+        // picker and the thinking levels keep the signed-out state until a real switch lands.
+        if self.needs_login {
+            return;
+        }
         let provider = model_info
             .get("provider")
             .and_then(serde_json::Value::as_str);
@@ -7684,6 +7724,8 @@ impl App {
                 self.model_switch_pending = false;
                 if let Some(model_info) = model_info {
                     self.model_switch_uncertain = false;
+                    // The session only accepts a switch to a model it found a credential for.
+                    let was_signed_out = std::mem::take(&mut self.needs_login);
                     self.update_model_info(&model_info);
                     let model = model_info
                         .get("id")
@@ -7692,6 +7734,11 @@ impl App {
                     self.status = if self.remote_access.is_some() {
                         format!(
                             "Selected {} · other tabs on this remote session share the model",
+                            sanitize_terminal_text(model)
+                        )
+                    } else if was_signed_out {
+                        format!(
+                            "Signed in · selected {} · ready for your prompt",
                             sanitize_terminal_text(model)
                         )
                     } else {
@@ -7779,6 +7826,8 @@ impl App {
                 self.model_switch_pending = false;
                 if let Some(model_info) = model_info {
                     self.model_switch_uncertain = false;
+                    // Cycling only visits authenticated models.
+                    self.needs_login = false;
                     self.update_model_info(&model_info);
                     if let Some(selection) = thinking_level
                         .as_deref()
@@ -13655,6 +13704,31 @@ fn default_model_identity(value: &str) -> Option<(Option<&str>, &str)> {
         Some(_) => None,
         None => Some((None, value)),
     }
+}
+
+/// The footer's model label while no provider is signed in, as Pi shows it.
+const SIGNED_OUT_MODEL_LABEL: &str = "no-model";
+
+/// What a signed-out tab says when it opens and when it holds a prompt back.
+const SIGNED_OUT_STATUS: &str =
+    "Not signed in · run /login to sign in to a provider, or set a provider API key and restart";
+
+/// The provider a signed-out session is created on. Its chat API accepts a client without a
+/// credential, so the session can exist before any login.
+const SIGNED_OUT_PROVIDER: &str = "anthropic";
+
+/// The model id a signed-out session is created with. It names no catalog model, so it never
+/// equals a model a login makes available: switching to any real model after `/login` replaces
+/// the session's credential-less provider client instead of keeping it as the same model.
+const SIGNED_OUT_MODEL: &str = "no-model";
+
+/// The provider and model a TUI with no signed-in provider starts its sessions on. Prompts are
+/// held back while a tab uses it, so no request ever reaches the provider with it.
+fn signed_out_placeholder_model() -> Result<(ProviderKind, String)> {
+    Ok((
+        SIGNED_OUT_PROVIDER.parse::<ProviderKind>()?,
+        SIGNED_OUT_MODEL.to_owned(),
+    ))
 }
 
 /// Prefer the configured `defaultModel` over Pi's initial-model pick when it names an
