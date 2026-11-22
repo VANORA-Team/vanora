@@ -2333,6 +2333,25 @@ fn plan_system_prompt(base: &str, active: bool) -> String {
     )
 }
 
+/// Composes the prompt a turn actually sends: the session prompt, plan mode,
+/// and the permissions in force right now.
+///
+/// The permissions block is rebuilt every turn because `sandbox_active` can
+/// change between turns; a stale block would tell the model it is confined
+/// after the sandbox has gone away, which is worse than saying nothing.
+fn active_system_prompt(
+    base: &str,
+    permissions: &crate::permissions::SessionPermissions,
+    boundary: crate::permissions::Boundary,
+) -> String {
+    let with_plan = plan_system_prompt(base, permissions.plan.is_active());
+    let context = permissions.context(boundary);
+    format!(
+        "{with_plan}\n\n<permissions instructions>\n{}\n</permissions instructions>",
+        crate::permissions::render_permissions_instructions(&context).trim_end()
+    )
+}
+
 fn build_command_executor(
     tool_dir: &Path,
     sandbox_mode: SandboxMode,
@@ -4795,10 +4814,13 @@ impl AgentSession {
                     )
                     .await?;
                 }
-                let active_system_prompt = plan_system_prompt(
-                    &system_prompt,
-                    permission.plan.is_active(),
-                );
+                let boundary = if permission.sandbox_active {
+                    crate::permissions::Boundary::InsideSandbox
+                } else {
+                    crate::permissions::Boundary::SandboxUnavailable
+                };
+                let active_system_prompt =
+                    active_system_prompt(&system_prompt, permission, boundary);
                 // Borrow the provider only for this foreground turn. A model or
                 // thinking switch can replace `provider` and `request_options`
                 // before the next turn, so the reviewer is rebuilt each pass.

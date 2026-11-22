@@ -816,6 +816,90 @@ impl<'a> PermissionContext<'a> {
     }
 }
 
+/// Model-visible description of the permissions in force for one turn.
+///
+/// The rendering is driven by what [`decide`] will actually do, not by the
+/// preset name alone: a preset whose sandbox never came up must not tell the
+/// model it is confined. Every fact here comes from the context, so a caller
+/// that reports a different boundary gets a correspondingly different text.
+pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> String {
+    let mut text = String::new();
+    match (context.sandbox_active, context.boundary) {
+        (true, Boundary::InsideSandbox) => {
+            let mode = context.preset.sandbox_mode();
+            text.push_str("<permission_profile type=\"managed\">\n");
+            text.push_str(&format!("sandbox_mode is `{}`. ", mode));
+            text.push_str(sandbox_mode_sentence(mode));
+            text.push('\n');
+            text.push_str(
+                "Shell commands (bash, process start/write/terminate) run inside this sandbox without an approval prompt.\n",
+            );
+            text.push_str("</permission_profile>\n");
+        }
+        (true, _) => {
+            let mode = context.preset.sandbox_mode();
+            text.push_str("<permission_profile type=\"managed\">\n");
+            text.push_str(&format!("sandbox_mode is `{}`. ", mode));
+            text.push_str(sandbox_mode_sentence(mode));
+            text.push('\n');
+            text.push_str(
+                "This call leaves the sandbox, so it is subject to the approval policy below.\n",
+            );
+            text.push_str("</permission_profile>\n");
+        }
+        (false, Boundary::SandboxUnavailable) => {
+            text.push_str("<permission_profile type=\"disabled\">\n");
+            text.push_str(
+                "No sandbox is active in this session. Shell commands are not confined; \
+                 approval is required for every command that permission policy does not allow outright.\n",
+            );
+            text.push_str("</permission_profile>\n");
+        }
+        (false, _) => {
+            text.push_str("<permission_profile type=\"disabled\">\n");
+            text.push_str(&format!("Permission preset is `{}`. ", context.preset));
+            text.push_str(
+                "No sandbox confines this call; permission policy decides it directly.\n",
+            );
+            text.push_str("</permission_profile>\n");
+        }
+    }
+    text.push_str("\n# Escalation Requests\n\n");
+    if context.sandbox_active {
+        text.push_str(
+            "To run one command outside the sandbox, set `sandboxPermissions` to `\"require_escalated\"` \
+             and pass a non-empty `justification` explaining why the command must leave the sandbox. \
+             Escalating without a justification is rejected. Do not escalate a command that works inside \
+             the sandbox; continue with the sandboxed result instead.\n",
+        );
+    } else {
+        text.push_str(
+            "There is no sandbox to escalate out of. Run the command directly; permission policy either \
+             allows it or asks the user. Do not pass `sandboxPermissions: \"require_escalated\"` just to \
+             get attention.\n",
+        );
+    }
+    text.push_str(
+        "\n`write`, `edit`, `agent`, `workflow`, and MCP tools always run outside the shell sandbox. \
+         `.git` and `.env` paths are denied regardless of preset.\n",
+    );
+    text
+}
+
+fn sandbox_mode_sentence(mode: SandboxMode) -> &'static str {
+    match mode {
+        SandboxMode::ReadOnly => {
+            "The sandbox only permits reading files; commands that write are denied inside it."
+        }
+        SandboxMode::WorkspaceWrite => {
+            "The sandbox permits reading files and writing inside the workspace; writes elsewhere are denied inside it."
+        }
+        SandboxMode::DangerFullAccess => {
+            "The sandbox does not restrict filesystem access."
+        }
+    }
+}
+
 /// One tool call offered to an [`AutoReviewer`].
 #[derive(Clone, Debug)]
 pub struct ReviewRequest {
@@ -955,6 +1039,92 @@ fn approval_decision(context: &PermissionContext<'_>, review: bool) -> Decision 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn render_for(preset: PermissionPreset, sandbox_active: bool, boundary: Boundary) -> String {
+        let rules = PermissionRules::empty();
+        let context = PermissionContext::new(preset, boundary, &rules)
+            .with_sandbox_active(sandbox_active);
+        render_permissions_instructions(&context)
+    }
+
+    #[test]
+    fn permissions_instructions_report_full_access_as_unconfined() {
+        let text = render_for(
+            PermissionPreset::FullAccess,
+            false,
+            Boundary::OutsideSandbox,
+        );
+        assert!(text.contains("<permission_profile type=\"disabled\">"), "{text}");
+        assert!(text.contains("No sandbox confines this call"), "{text}");
+        assert!(!text.contains("type=\"managed\""), "{text}");
+        assert!(text.contains("There is no sandbox to escalate out of"), "{text}");
+    }
+
+    #[test]
+    fn permissions_instructions_report_an_active_workspace_write_sandbox() {
+        let text = render_for(
+            PermissionPreset::AskForApproval,
+            true,
+            Boundary::InsideSandbox,
+        );
+        assert!(text.contains("<permission_profile type=\"managed\">"), "{text}");
+        assert!(text.contains("sandbox_mode is `workspace-write`"), "{text}");
+        assert!(text.contains("run inside this sandbox without an approval prompt"), "{text}");
+        assert!(text.contains("require_escalated"), "{text}");
+        assert!(!text.contains("disabled"), "{text}");
+    }
+
+    #[test]
+    fn permissions_instructions_report_an_unavailable_sandbox_rather_than_the_preset() {
+        let text = render_for(
+            PermissionPreset::AskForApproval,
+            false,
+            Boundary::SandboxUnavailable,
+        );
+        assert!(text.contains("<permission_profile type=\"disabled\">"), "{text}");
+        assert!(text.contains("No sandbox is active in this session"), "{text}");
+        assert!(
+            !text.contains("run inside this sandbox without an approval prompt"),
+            "an unavailable sandbox must not claim commands are confined: {text}"
+        );
+        assert!(!text.contains("workspace-write"), "{text}");
+    }
+
+    #[test]
+    fn permissions_instructions_report_read_only_mode() {
+        let text = render_for(
+            PermissionPreset::ReadOnly,
+            true,
+            Boundary::InsideSandbox,
+        );
+        assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
+        assert!(text.contains("only permits reading files"), "{text}");
+    }
+
+    #[test]
+    fn permissions_instructions_track_plan_mode_as_read_only() {
+        let rules = PermissionRules::empty();
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::FullAccess,
+            PermissionRules::empty(),
+            true,
+        );
+        permissions.plan.activate(&mut permissions.preset);
+        let context = permissions.context(Boundary::InsideSandbox);
+        let text = render_permissions_instructions(&context);
+        assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
+        let _ = rules;
+    }
+
+    #[test]
+    fn permissions_instructions_note_outside_sandbox_calls_follow_the_policy() {
+        let text = render_for(
+            PermissionPreset::AskForApproval,
+            true,
+            Boundary::OutsideSandbox,
+        );
+        assert!(text.contains("This call leaves the sandbox"), "{text}");
+    }
 
     fn rules(text: &str) -> PermissionRules {
         PermissionRules::from_json(text).expect("valid permission rules")

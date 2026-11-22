@@ -68,6 +68,25 @@ pub(crate) fn build_system_prompt(
     prompt
 }
 
+#[cfg(test)]
+mod permissions_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn static_prompts_do_not_embed_the_permissions_block() {
+        // The block reflects per-turn sandbox state; baking it into the static
+        // prompt would ship a stale answer after the sandbox changes.
+        let built = build_system_prompt(None, &[], &[]);
+        for prompt in [SYSTEM_PROMPT, built.as_str()] {
+            assert!(
+                !prompt.contains("<permissions instructions>"),
+                "static prompt must not embed the per-turn permissions block"
+            );
+            assert!(!prompt.contains("<permission_profile"), "{prompt}");
+        }
+    }
+}
+
 fn escape_xml_attribute(value: &str) -> String {
     value
         .replace('&', "&amp;")

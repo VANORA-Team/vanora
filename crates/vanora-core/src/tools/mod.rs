@@ -219,7 +219,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "bash".to_owned(),
             description: "Run a shell command with the working directory as its current directory. Commands that finish within the yield window return their output and exit status. A command still running after `yieldMs` returns a process session ID; use the process tool with that sessionId to read more output, write stdin, or terminate it. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum time to wait before returning a session ID for a still-running command. Defaults to 10000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"Use the session sandbox by default. Escalation requires approval and a justification."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum time to wait before returning a session ID for a still-running command. Defaults to 10000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -238,7 +238,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."},
                     "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
                     "tty": {"type": "boolean", "description": "Allocate a PTY for `start`. Defaults to false (separate stdout/stderr pipes)."},
-                    "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated"], "description": "Use the session sandbox by default. Escalation requires approval and a justification."},
+                    "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated"], "description": "use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},
                     "justification": {"type": "string", "description": "Why this process must leave the sandbox; required for escalation."}
                 },
                 "required": ["action"],
@@ -2519,6 +2519,21 @@ async fn run_one_subagent(
             definition.instructions
         )
     };
+    // A child runs through the local executor with no OS sandbox, so its
+    // permissions block must say exactly that instead of inheriting the
+    // parent's answer.
+    let child_permission_facts = SessionPermissions::new(
+        crate::legacy_permission_preset(permission_mode),
+        PermissionRules::empty(),
+        false,
+    );
+    let system_prompt = format!(
+        "{system_prompt}\n\n<permissions instructions>\n{}\n</permissions instructions>",
+        crate::permissions::render_permissions_instructions(
+            &child_permission_facts.context(crate::permissions::Boundary::SandboxUnavailable)
+        )
+        .trim_end()
+    );
 
     let mut messages = Vec::new();
     let mut child_goal = GoalState::default();
