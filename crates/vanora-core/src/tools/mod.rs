@@ -2547,6 +2547,13 @@ async fn run_one_subagent(
     let mut no_persist_goal = |_goal: &GoalState| Ok(());
     let mut no_persist_todos = |_todos: &TodoState| Ok(());
     let mut sink = |_event| Ok(());
+    let child_access = SessionPermissions::new(
+        crate::legacy_permission_preset(permission_mode),
+        PermissionRules::empty(),
+        false,
+    )
+    .file_access();
+    child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
     let mut child_permissions = SessionPermissions::new(
         crate::legacy_permission_preset(permission_mode),
         PermissionRules::empty(),
