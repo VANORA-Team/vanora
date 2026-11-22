@@ -1282,6 +1282,7 @@ async fn validate_fork_preview(
 /// Structured lifecycle and output events emitted by the headless agent runtime.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum AgentEvent {
     AgentStart,
     Warning {
