@@ -330,9 +330,36 @@ impl BundledAdapter {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run_cli().await {
+/// Stack for the thread that runs the CLI: the 8 MiB main threads usually
+/// get on Linux and macOS. Windows gives its main thread only 1 MiB, which
+/// unoptimized builds overflow while polling the larger command futures
+/// (`serve`, `--print`, `--mode json|rpc`), so the CLI runs on its own thread
+/// with the same stack on every platform.
+const CLI_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    let cli = thread::Builder::new()
+        .name("vanora".into())
+        .stack_size(CLI_THREAD_STACK_BYTES)
+        .spawn(|| {
+            // What `#[tokio::main]` builds, but on this thread instead of
+            // the main one. The runtime drops once the CLI returns, before
+            // the process exits, as it did there.
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("start the async runtime")?
+                .block_on(run_cli())
+        });
+    let result = match cli {
+        // A panic was already reported by the hook on the CLI thread;
+        // resuming it here keeps the panic exit status.
+        Ok(cli) => cli
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(error) => Err(error).context("start the CLI thread"),
+    };
+    match result {
         Ok(code) => code,
         Err(error) => {
             eprintln!("vanora: {error:#}");
@@ -396,7 +423,7 @@ async fn run_cli() -> Result<ExitCode> {
         let adapter = BundledAdapter::from_name(&args.adapter)
             .with_context(|| format!("unknown channel adapter {:?}", args.adapter))?;
         // Boxed so the adapters' large futures do not grow this frame, which
-        // runs on the main thread's stack.
+        // runs on the CLI thread's stack.
         Box::pin(adapter.run()).await?;
         return Ok(ExitCode::SUCCESS);
     }
