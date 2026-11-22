@@ -517,7 +517,7 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
     if workflow {
-        const WORKFLOW_TOOLS: &[&str] = &["subagent", "read", "grep", "find", "ls"];
+        const WORKFLOW_TOOLS: &[&str] = &["agent", "read", "grep", "find", "ls"];
         definitions.retain(|tool| WORKFLOW_TOOLS.contains(&tool.name.as_str()));
     } else {
         definitions.extend(

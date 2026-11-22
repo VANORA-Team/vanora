@@ -457,39 +457,71 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
-            name: "subagent".to_owned(),
-            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Set a task's `context` to `fork` to inherit the parent conversation; the default is `fresh`. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. Each configured agent's description says when it applies; choose by description and delegate proactively without waiting for the user to ask. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed. Built-in roles are `default`, `worker`, `explorer`, and `reviewer`; their models resolve from the `subagents` settings before the parent model.".to_owned(),
+            name: "agent".to_owned(),
+            description: "Spawn one subagent, a parallel batch, a chain, or a step graph. Each run gets an isolated Git worktree; the parent workspace is not modified. Use task_list and task_get to follow runs, task_stop to cancel, and send_message to steer. Project-defined agents require confirmation. Child agents cannot spawn agents.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "action":{"type":"string","enum":["list","workspaces","start","status","wait","cancel","result","message"]},
-                    "taskId":{"type":"string","minLength":1},
-                    "timeoutMs":{"type":"integer","minimum":0,"maximum":30000},
-                    "message":{"type":"string","minLength":1},
-                    "mode":{"type":"string","enum":["steer","follow_up"]},
                     "agent":{"type":"string"},
                     "task":{"type":"string"},
-                    "cwd":{"type":"string"},
-                    "owns":{"type":"array","items":{"type":"string"}},
-                    "context":{"type":"string","enum":["fresh","fork"]},
                     "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
+                    "steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"id":{"type":"string"},"agent":{"type":"string"},"task":{"type":"string"},"needs":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"}},"required":["id","agent","task"],"additionalProperties":false}},
+                    "cwd":{"type":"string"},
+                    "context":{"type":"string","enum":["fresh","fork"]},
+                    "schema":{"type":"object"},
                     "agentScope":{"type":"string","enum":["user","project","both"]}
                 },
                 "oneOf":[
-                    {"properties":{"action":{"const":"list"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"additionalProperties":false},
-                    {"properties":{"action":{"const":"workspaces"}},"required":["action"],"additionalProperties":false},
-                    {"properties":{"action":{"const":"start"},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"owns":{"type":"array","items":{"type":"string"}},"context":{"type":"string","enum":["fresh","fork"]},"schema":{"type":"object"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"oneOf":[{"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},{"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["chain"]}]}},{"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["tasks"]}]}}],"additionalProperties":false},
-                    {"properties":{"action":{"const":"status"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
-                    {"properties":{"action":{"const":"wait"},"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["action","taskId"],"additionalProperties":false},
-                    {"properties":{"action":{"const":"cancel"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
-                    {"properties":{"action":{"const":"result"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
-                    {"properties":{"action":{"const":"message"},"taskId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["action","taskId","message"],"additionalProperties":false},
-                    {"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"owns":{"type":"array","items":{"type":"string"}},"context":{"type":"string","enum":["fresh","fork"]},"schema":{"type":"object"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["agent","task"],"not":{"required":["action"]},"additionalProperties":false},                    {"properties":{"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["tasks"],"not":{"required":["action"]},"additionalProperties":false},
-                    {"properties":{"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["chain"],"not":{"required":["action"]},"additionalProperties":false}
+                    {"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]},{"required":["steps"]}]}},
+                    {"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["steps"]}]}},
+                    {"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["steps"]}]}},
+                    {"required":["steps"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["chain"]}]}}
                 ],
                 "additionalProperties":false
             }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "task_list".to_owned(),
+            description: "List subagent runs in this session.".to_owned(),
+            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "task_get".to_owned(),
+            description: "Get one subagent run by taskId, including its output.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1}},"required":["taskId"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "task_stop".to_owned(),
+            description: "Request cancellation of a running subagent task.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1}},"required":["taskId"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "send_message".to_owned(),
+            description: "Queue steering or follow-up input for a running subagent task.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["taskId","message"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "list_agents".to_owned(),
+            description: "List configured subagent definitions.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"agentScope":{"type":"string","enum":["user","project","both"]}},"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "agent_workspaces".to_owned(),
+            description: "List persisted isolated subagent worktrees.".to_owned(),
+            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
@@ -563,6 +595,17 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     ]
 }
 
+pub(crate) const ORCHESTRATION_TOOL_NAMES: &[&str] = &[
+    "agent",
+    "task_list",
+    "task_get",
+    "task_stop",
+    "send_message",
+    "list_agents",
+    "agent_workspaces",
+    "subagent",
+];
+
 pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result<Vec<ToolSpec>> {
     let definitions = definitions();
     let Some(allowed_tools) = allowed_tools else {
@@ -570,8 +613,8 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
     };
 
     for name in allowed_tools {
-        if name == "subagent" {
-            bail!("child agents cannot invoke the subagent tool recursively");
+        if ORCHESTRATION_TOOL_NAMES.contains(&name.as_str()) {
+            bail!("child agents cannot invoke orchestration tool {name:?}");
         }
         if !definitions.iter().any(|tool| tool.name == name.as_str()) {
             bail!("subagent definition names an unsupported tool {name:?}");
@@ -937,8 +980,9 @@ where
             .await;
             return result;
         }
-        "subagent" => {
-            return match Box::pin(run_subagents(
+        "agent" => {
+            return match Box::pin(run_task_tool(
+                "start",
                 &call.input,
                 root,
                 workspace,
@@ -952,6 +996,124 @@ where
             ))
             .await
             {
+                Ok((content, is_error)) => {
+                    finalize_tool_result(ToolResult::text(content, is_error))
+                }
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        "task_get" => {
+            return match Box::pin(run_task_tool(
+                "result",
+                &call.input,
+                root,
+                workspace,
+                command_executor,
+                permission_mode_for(permissions),
+                interaction,
+                session_allowed_tools,
+                subagent_config,
+                background_subagents,
+                cancellation,
+            ))
+            .await
+            {
+                Ok((content, is_error)) => {
+                    finalize_tool_result(ToolResult::text(content, is_error))
+                }
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        "task_stop" => {
+            return match Box::pin(run_task_tool(
+                "cancel",
+                &call.input,
+                root,
+                workspace,
+                command_executor,
+                permission_mode_for(permissions),
+                interaction,
+                session_allowed_tools,
+                subagent_config,
+                background_subagents,
+                cancellation,
+            ))
+            .await
+            {
+                Ok((content, is_error)) => {
+                    finalize_tool_result(ToolResult::text(content, is_error))
+                }
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        "send_message" => {
+            return match Box::pin(run_task_tool(
+                "message",
+                &call.input,
+                root,
+                workspace,
+                command_executor,
+                permission_mode_for(permissions),
+                interaction,
+                session_allowed_tools,
+                subagent_config,
+                background_subagents,
+                cancellation,
+            ))
+            .await
+            {
+                Ok((content, is_error)) => {
+                    finalize_tool_result(ToolResult::text(content, is_error))
+                }
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        "list_agents" => {
+            return match Box::pin(run_task_tool(
+                "list",
+                &call.input,
+                root,
+                workspace,
+                command_executor,
+                permission_mode_for(permissions),
+                interaction,
+                session_allowed_tools,
+                subagent_config,
+                background_subagents,
+                cancellation,
+            ))
+            .await
+            {
+                Ok((content, is_error)) => {
+                    finalize_tool_result(ToolResult::text(content, is_error))
+                }
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        "agent_workspaces" => {
+            return match Box::pin(run_task_tool(
+                "workspaces",
+                &call.input,
+                root,
+                workspace,
+                command_executor,
+                permission_mode_for(permissions),
+                interaction,
+                session_allowed_tools,
+                subagent_config,
+                background_subagents,
+                cancellation,
+            ))
+            .await
+            {
+                Ok((content, is_error)) => {
+                    finalize_tool_result(ToolResult::text(content, is_error))
+                }
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        "task_list" => {
+            return match list_subagent_runs(background_subagents) {
                 Ok((content, is_error)) => {
                     finalize_tool_result(ToolResult::text(content, is_error))
                 }
@@ -2081,6 +2243,75 @@ async fn run_subagents(
     Ok((output, any_error))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_task_tool(
+    action: &str,
+    input: &Value,
+    root: &Path,
+    workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    config: &SubagentConfig,
+    background_subagents: Option<&BackgroundSubagentManager>,
+    cancellation: &CancellationToken,
+) -> Result<(String, bool)> {
+    let mut input = input.clone();
+    if let Some(object) = input.as_object_mut() {
+        object.insert("action".to_owned(), json!(action));
+    }
+    run_subagents(
+        &input,
+        root,
+        workspace,
+        command_executor,
+        permission_mode,
+        interaction,
+        session_allowed_tools,
+        config,
+        background_subagents,
+        cancellation,
+    )
+    .await
+}
+
+fn list_subagent_runs(
+    background_subagents: Option<&BackgroundSubagentManager>,
+) -> Result<(String, bool)> {
+    let manager = background_subagents
+        .context("background subagent lifecycle is unavailable in this agent")?;
+    let runs = manager.runs();
+    let mut output = format!("Subagent runs ({}):", runs.len());
+    for run in runs {
+        let status = match run.status {
+            BackgroundSubagentStatus::Running => "running",
+            BackgroundSubagentStatus::Cancelling => "cancelling",
+            BackgroundSubagentStatus::Completed => "completed",
+            BackgroundSubagentStatus::Failed => "failed",
+            BackgroundSubagentStatus::Cancelled => "cancelled",
+            BackgroundSubagentStatus::Interrupted => "interrupted",
+        };
+        let agent = run
+            .steps
+            .first()
+            .map(|step| step.agent.as_str())
+            .unwrap_or("-");
+        output.push_str(&format!(
+            "\n- {}  {}  {}  {}/{} done",
+            run.task_id,
+            status,
+            agent,
+            run.steps
+                .iter()
+                .filter(|step| step.status.is_terminal())
+                .count(),
+            run.steps.len()
+        ));
+    }
+    Ok((output, false))
+}
+
 fn validate_background_control_input(input: &Value, action: &str) -> Result<()> {
     let object = input
         .as_object()
@@ -2653,7 +2884,7 @@ async fn run_one_subagent(
     let allowed_tools = if definition.tools.is_empty() {
         definitions()
             .into_iter()
-            .filter(|tool| tool.name != "subagent")
+            .filter(|tool| !ORCHESTRATION_TOOL_NAMES.contains(&tool.name.as_str()))
             .map(|tool| tool.name.to_owned())
             .collect::<HashSet<_>>()
     } else {

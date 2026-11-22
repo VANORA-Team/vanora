@@ -382,7 +382,7 @@ mod tests {
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("\"read\""), "{}", result.content);
         assert!(
-            result.content.contains("\"subagent\""),
+            result.content.contains("\"agent\""),
             "{}",
             result.content
         );

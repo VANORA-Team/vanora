@@ -316,8 +316,8 @@ for (const item of __manifest) {
 Object.freeze(tools);
 Object.freeze(ALL_TOOLS);
 async function agent(input) {
-    if (typeof input === "string") return tools.subagent({ agent: "default", task: input });
-    return tools.subagent(input);
+    if (typeof input === "string") return tools.agent({ agent: "default", task: input });
+    return tools.agent(input);
 }
 async function parallel(tasks) {
     if (!Array.isArray(tasks)) throw new TypeError("parallel expects an array");
