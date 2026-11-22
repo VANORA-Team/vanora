@@ -463,7 +463,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agent".to_owned(),
-            description: "Spawn one subagent, a parallel batch, or a chain. Each run gets an isolated Git worktree; the parent workspace is not modified. Use task_list and task_get to follow runs, task_stop to cancel, and send_message to steer. Project-defined agents require confirmation. Child agents cannot spawn agents.".to_owned(),
+            description: "Delegate independent work to one subagent, a parallel batch, or a chain. Prefer this for read-only reviews, separate files, and parallelizable research; do not use it for trivial or same-file edits. Each run gets an isolated Git worktree unless the definition is read-only with isolation=none. Use task_list/task_get to follow runs, task_stop to cancel, and send_message to steer. Project-defined agents require confirmation; child agents cannot spawn agents.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -517,7 +517,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_agents".to_owned(),
-            description: "List configured subagent definitions.".to_owned(),
+            description: "List configured subagent definitions. Call this before agent when you do not know which role fits the task.".to_owned(),
             input_schema: json!({"type":"object","properties":{"agentScope":{"type":"string","enum":["user","project","both"]}},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
