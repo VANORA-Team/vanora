@@ -4,7 +4,7 @@
 //! directory from the environment or create directories; callers choose the
 //! directories and the scope explicitly.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -134,7 +134,14 @@ pub struct SubagentDefinition {
     /// Optional provider model selector.
     pub model: Option<String>,
     pub isolation: SubagentIsolation,
-    /// Instructions from the Markdown body after the frontmatter.
+    /// Tool names removed from the resolved allowlist.
+    pub disallowed_tools: Vec<String>,
+    pub permission_mode: Option<String>,
+    pub max_turns: Option<u64>,
+    pub background: bool,
+    /// Reasoning effort selector, stored as `model_reasoning_effort` in TOML.
+    pub effort: Option<String>,
+    /// Instructions from `developer_instructions`.
     pub instructions: String,
 }
 
@@ -148,6 +155,11 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             tools: Vec::new(),
             model: None,
             isolation: SubagentIsolation::Worktree,
+            disallowed_tools: Vec::new(),
+            permission_mode: None,
+            max_turns: None,
+            background: false,
+            effort: None,
             instructions: "Complete the assigned task independently. Inspect before changing, keep the diff minimal, and report what changed and how it was checked. Do not merge into the parent checkout.".to_owned(),
         },
         SubagentDefinition {
@@ -161,6 +173,11 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .collect(),
             model: None,
             isolation: SubagentIsolation::Worktree,
+            disallowed_tools: Vec::new(),
+            permission_mode: None,
+            max_turns: None,
+            background: false,
+            effort: None,
             instructions: "Implement the assigned change in your worktree. Read the surrounding code first, keep the diff minimal, and run focused checks. Report changed files and test results. Do not merge into the parent checkout.".to_owned(),
         },
         SubagentDefinition {
@@ -174,6 +191,11 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .collect(),
             model: None,
             isolation: SubagentIsolation::Worktree,
+            disallowed_tools: Vec::new(),
+            permission_mode: None,
+            max_turns: None,
+            background: false,
+            effort: None,
             instructions: "Stay read-only. Trace the real execution path, cite files and symbols, and report risks. Do not edit files.".to_owned(),
         },
         SubagentDefinition {
@@ -187,6 +209,11 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .collect(),
             model: None,
             isolation: SubagentIsolation::Worktree,
+            disallowed_tools: Vec::new(),
+            permission_mode: None,
+            max_turns: None,
+            background: false,
+            effort: None,
             instructions: "Review without editing. Lead with concrete correctness, regression, and missing-test findings. Avoid style-only comments.".to_owned(),
         },
     ]
@@ -246,7 +273,7 @@ fn read_scope(
     let mut source_paths = BTreeMap::<String, PathBuf>::new();
 
     for path in paths {
-        if path.extension().is_none_or(|extension| extension != "md") || !path.is_file() {
+        if path.extension().is_none_or(|extension| extension != "toml") || !path.is_file() {
             continue;
         }
         let definition = parse_definition(&path)?;
@@ -301,161 +328,67 @@ pub fn validate_definition_isolation(definition: &SubagentDefinition) -> Result<
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct AgentToml {
+    name: String,
+    description: String,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    disallowed_tools: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    model_reasoning_effort: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
+    max_turns: Option<u64>,
+    #[serde(default)]
+    isolation: Option<String>,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    developer_instructions: String,
+}
+
 fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
     let source = fs::read_to_string(path)
         .with_context(|| format!("read subagent definition {}", path.display()))?;
-    let (frontmatter, instructions) = split_frontmatter(&source)
+    let fields: AgentToml = toml::from_str(&source)
         .with_context(|| format!("parse subagent definition {}", path.display()))?;
-    let fields = parse_frontmatter(frontmatter)
-        .with_context(|| format!("parse frontmatter in {}", path.display()))?;
-
-    let name = fields
-        .name
-        .filter(|name| !name.trim().is_empty())
-        .with_context(|| {
-            format!(
-                "subagent definition {} is missing a non-empty name",
-                path.display()
-            )
-        })?;
-    validate_name(&name).with_context(|| format!("invalid subagent name in {}", path.display()))?;
-    let description = fields
-        .description
-        .filter(|description| !description.trim().is_empty())
-        .with_context(|| {
-            format!(
-                "subagent definition {} is missing a non-empty description",
-                path.display()
-            )
-        })?;
+    let name = fields.name.trim().to_owned();
+    if name.is_empty() {
+        bail!(
+            "subagent definition {} is missing a non-empty name",
+            path.display()
+        );
+    }
+    validate_name(&name)
+        .with_context(|| format!("invalid subagent name in {}", path.display()))?;
+    let description = fields.description.trim().to_owned();
+    if description.is_empty() {
+        bail!(
+            "subagent definition {} is missing a non-empty description",
+            path.display()
+        );
+    }
 
     Ok(SubagentDefinition {
         id: name.clone(),
         name,
         builtin: false,
         description,
-        tools: fields.tools.unwrap_or_default(),
+        tools: fields.tools,
         model: fields.model.filter(|model| !model.trim().is_empty()),
         isolation: parse_isolation(fields.isolation.as_deref(), path)?,
-        instructions: instructions.trim().to_owned(),
+        disallowed_tools: fields.disallowed_tools,
+        permission_mode: fields.permission_mode,
+        max_turns: fields.max_turns,
+        background: fields.background,
+        effort: fields.model_reasoning_effort,
+        instructions: fields.developer_instructions.trim().to_owned(),
     })
-}
-
-fn split_frontmatter(source: &str) -> Result<(&str, &str)> {
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let mut lines = source.split_inclusive('\n');
-    let first = lines.next().unwrap_or_default();
-    if first.trim_end_matches(['\r', '\n']) != "---" {
-        bail!("expected `---` at the start of the file");
-    }
-
-    let frontmatter_start = first.len();
-    let mut offset = frontmatter_start;
-    for line in lines {
-        let line_without_newline = line.trim_end_matches(['\r', '\n']);
-        if line_without_newline.trim() == "---" {
-            return Ok((
-                &source[frontmatter_start..offset],
-                &source[offset + line.len()..],
-            ));
-        }
-        offset += line.len();
-    }
-    bail!("unterminated frontmatter; expected closing `---`")
-}
-
-#[derive(Default)]
-struct ParsedFields {
-    name: Option<String>,
-    description: Option<String>,
-    tools: Option<Vec<String>>,
-    model: Option<String>,
-    isolation: Option<String>,
-}
-
-fn parse_frontmatter(frontmatter: &str) -> Result<ParsedFields> {
-    let lines = frontmatter.lines().collect::<Vec<_>>();
-    let mut fields = ParsedFields::default();
-    let mut seen = HashSet::new();
-    let mut index = 0;
-
-    while index < lines.len() {
-        let line = lines[index];
-        index += 1;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if line.starts_with(char::is_whitespace) {
-            // Nested values for unknown keys are intentionally ignored. A
-            // `tools` block is consumed together with its parent field below.
-            continue;
-        }
-
-        let (key, raw_value) = line
-            .split_once(':')
-            .with_context(|| format!("expected a `key: value` frontmatter entry: {line:?}"))?;
-        let key = key.trim();
-        if key.is_empty() {
-            bail!("frontmatter contains an empty key");
-        }
-
-        let recognized = matches!(
-            key,
-            "name" | "description" | "tools" | "model" | "isolation"
-        );
-        if recognized && !seen.insert(key.to_owned()) {
-            bail!("frontmatter contains duplicate `{key}` fields");
-        }
-
-        let value = strip_yaml_comment(raw_value.trim()).trim();
-        match key {
-            "name" => fields.name = Some(parse_scalar(value)?),
-            "description" => {
-                if let Some(header) = parse_block_scalar_header(value)? {
-                    fields.description = Some(parse_block_scalar(&lines, &mut index, header)?);
-                } else {
-                    fields.description = Some(parse_scalar(value)?);
-                }
-            }
-            "model" => fields.model = Some(parse_scalar(value)?),
-            "isolation" => fields.isolation = Some(parse_scalar(value)?),
-            "tools" => {
-                if value.is_empty() {
-                    let mut tools = Vec::new();
-                    while index < lines.len() {
-                        let candidate = lines[index];
-                        let candidate_trimmed = candidate.trim();
-                        if candidate_trimmed.is_empty() || candidate_trimmed.starts_with('#') {
-                            index += 1;
-                            continue;
-                        }
-                        if !candidate.starts_with(char::is_whitespace) {
-                            break;
-                        }
-                        let item = candidate_trimmed
-                            .strip_prefix('-')
-                            .map(str::trim)
-                            .with_context(|| {
-                                format!("expected a `- tool` item in tools list: {candidate:?}")
-                            })?;
-                        let item = parse_scalar(strip_yaml_comment(item).trim())?;
-                        if !item.is_empty() {
-                            tools.push(item);
-                        }
-                        index += 1;
-                    }
-                    fields.tools = Some(tools);
-                } else {
-                    fields.tools = Some(parse_tools(value)?);
-                }
-            }
-            // Unknown top-level keys are ignored, including their values.
-            _ => {}
-        }
-    }
-
-    Ok(fields)
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -472,339 +405,6 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_tools(value: &str) -> Result<Vec<String>> {
-    let value = value.trim();
-    let contents = if value.starts_with('[') {
-        value
-            .strip_suffix(']')
-            .with_context(|| format!("unterminated tools list: {value:?}"))?
-            .trim()
-    } else {
-        value
-    };
-    split_yaml_items(contents)
-}
-
-fn split_yaml_items(value: &str) -> Result<Vec<String>> {
-    let mut items = Vec::new();
-    let mut start = 0;
-    let mut quote = None;
-    let chars = value.char_indices().collect::<Vec<_>>();
-    let mut index = 0;
-
-    while index < chars.len() {
-        let (position, ch) = chars[index];
-        match quote {
-            Some('"') if ch == '\\' => index += 1,
-            Some(current) if ch == current => {
-                if current == '\'' && chars.get(index + 1).is_some_and(|(_, next)| *next == '\'') {
-                    index += 1;
-                } else {
-                    quote = None;
-                }
-            }
-            None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if ch == ',' => {
-                push_tool_item(&mut items, &value[start..position])?;
-                start = position + ch.len_utf8();
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    if quote.is_some() {
-        bail!("unterminated quoted tool name in {value:?}");
-    }
-    push_tool_item(&mut items, &value[start..])?;
-    Ok(items)
-}
-
-fn push_tool_item(items: &mut Vec<String>, raw: &str) -> Result<()> {
-    let item = parse_scalar(strip_yaml_comment(raw.trim()).trim())?;
-    if !item.is_empty() {
-        items.push(item);
-    }
-    Ok(())
-}
-
-fn parse_scalar(value: &str) -> Result<String> {
-    let value = value.trim();
-    if value.is_empty() || value == "null" || value == "~" {
-        return Ok(String::new());
-    }
-    if let Some(value) = value.strip_prefix('"') {
-        let mut content = String::new();
-        let mut chars = value.chars();
-        let mut closed = false;
-        while let Some(ch) = chars.next() {
-            match ch {
-                '"' => {
-                    if chars.any(|rest| !rest.is_whitespace()) {
-                        bail!("unexpected text after quoted scalar: {value:?}");
-                    }
-                    closed = true;
-                    break;
-                }
-                '\\' => {
-                    let escaped = chars.next().with_context(|| {
-                        format!("trailing escape in double-quoted scalar: {value:?}")
-                    })?;
-                    content.push(match escaped {
-                        '\\' => '\\',
-                        '"' => '"',
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        other => {
-                            bail!("unsupported escape sequence `\\{other}` in scalar")
-                        }
-                    });
-                }
-                other => content.push(other),
-            }
-        }
-        if !closed {
-            bail!("unterminated double-quoted scalar: {value:?}");
-        }
-        return Ok(content);
-    }
-    if let Some(quoted) = value.strip_prefix('\'') {
-        let mut output = String::new();
-        let mut chars = quoted.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    output.push('\'');
-                    continue;
-                }
-                if chars.any(|rest| !rest.is_whitespace()) {
-                    bail!("unexpected text after quoted scalar: {value:?}");
-                }
-                return Ok(output);
-            }
-            output.push(ch);
-        }
-        bail!("unterminated single-quoted scalar: {value:?}");
-    }
-    Ok(value.to_owned())
-}
-
-#[derive(Clone, Copy)]
-struct BlockScalarHeader {
-    folded: bool,
-    chomping: Chomping,
-    indentation: Option<usize>,
-}
-
-#[derive(Clone, Copy)]
-enum Chomping {
-    Clip,
-    Strip,
-    Keep,
-}
-
-/// Parse the small, useful subset of YAML block-scalar headers used by agent
-/// descriptions. Returning `None` means this is an ordinary scalar; a value
-/// beginning with `|` or `>` must be a valid block-scalar header.
-fn parse_block_scalar_header(value: &str) -> Result<Option<BlockScalarHeader>> {
-    let Some(style) = value.chars().next() else {
-        return Ok(None);
-    };
-    if style != '|' && style != '>' {
-        return Ok(None);
-    }
-
-    let mut chomping = None;
-    let mut indentation = None;
-    for modifier in value[style.len_utf8()..].chars() {
-        match modifier {
-            '+' | '-' if chomping.is_none() => {
-                chomping = Some(if modifier == '+' {
-                    Chomping::Keep
-                } else {
-                    Chomping::Strip
-                });
-            }
-            '1'..='9' if indentation.is_none() => {
-                indentation = Some(modifier.to_digit(10).expect("ASCII digit") as usize);
-            }
-            _ => bail!("invalid YAML block-scalar header: {value:?}"),
-        }
-    }
-
-    Ok(Some(BlockScalarHeader {
-        folded: style == '>',
-        chomping: chomping.unwrap_or(Chomping::Clip),
-        indentation,
-    }))
-}
-
-fn parse_block_scalar(
-    lines: &[&str],
-    index: &mut usize,
-    header: BlockScalarHeader,
-) -> Result<String> {
-    let start = *index;
-    while *index < lines.len() {
-        let line = lines[*index];
-        if line.trim().is_empty() {
-            if line.contains('\t') {
-                bail!("tabs are not allowed in YAML block-scalar indentation: {line:?}");
-            }
-            *index += 1;
-            continue;
-        }
-
-        let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
-        if indentation == 0 {
-            if line.starts_with('\t') {
-                bail!("tabs are not allowed in YAML block-scalar indentation: {line:?}");
-            }
-            break;
-        }
-        *index += 1;
-    }
-
-    let raw_lines = &lines[start..*index];
-    let content_indentation = match header.indentation {
-        Some(indentation) => indentation,
-        None => raw_lines
-            .iter()
-            .find(|line| !line.trim().is_empty())
-            .map(|line| line.bytes().take_while(|byte| *byte == b' ').count())
-            .unwrap_or(1),
-    };
-
-    let mut content_lines = Vec::with_capacity(raw_lines.len());
-    for line in raw_lines {
-        if line.trim().is_empty() {
-            content_lines.push("");
-            continue;
-        }
-        let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
-        if indentation < content_indentation {
-            bail!(
-                "block-scalar line is indented by {indentation} spaces, expected at least {content_indentation}: {line:?}"
-            );
-        }
-        content_lines.push(&line[content_indentation..]);
-    }
-
-    let mut value = if header.folded {
-        fold_block_lines(&content_lines)
-    } else {
-        let mut value = String::new();
-        for line in &content_lines {
-            value.push_str(line);
-            value.push('\n');
-        }
-        value
-    };
-
-    match header.chomping {
-        Chomping::Keep => {}
-        Chomping::Strip => value.truncate(value.trim_end_matches('\n').len()),
-        Chomping::Clip => {
-            let had_trailing_newline = value.ends_with('\n');
-            value.truncate(value.trim_end_matches('\n').len());
-            if had_trailing_newline {
-                value.push('\n');
-            }
-        }
-    }
-    Ok(value)
-}
-
-fn fold_block_lines(lines: &[&str]) -> String {
-    let mut value = String::new();
-    let mut index = 0;
-
-    // Leading empty lines are preserved as line breaks before the first text
-    // line. A run of k empty lines between ordinary lines folds to k line
-    // breaks (rather than k + 1), while a trailing run keeps all physical
-    // line breaks for the chomping indicator to handle below.
-    while index < lines.len() && lines[index].is_empty() {
-        value.push('\n');
-        index += 1;
-    }
-
-    while index < lines.len() {
-        let current = lines[index];
-        value.push_str(current);
-        index += 1;
-
-        if index == lines.len() {
-            value.push('\n');
-            break;
-        }
-
-        if lines[index].is_empty() {
-            let blank_start = index;
-            while index < lines.len() && lines[index].is_empty() {
-                index += 1;
-            }
-            let blank_count = index - blank_start;
-
-            if index == lines.len() {
-                for _ in 0..=blank_count {
-                    value.push('\n');
-                }
-                break;
-            }
-
-            let next = lines[index];
-            let more_indented =
-                current.starts_with(char::is_whitespace) || next.starts_with(char::is_whitespace);
-            let line_break_count = blank_count + if more_indented { 1 } else { 0 };
-            for _ in 0..line_break_count {
-                value.push('\n');
-            }
-            value.push_str(next);
-            index += 1;
-            continue;
-        }
-
-        let next = lines[index];
-        if current.starts_with(char::is_whitespace) || next.starts_with(char::is_whitespace) {
-            value.push('\n');
-        } else {
-            value.push(' ');
-        }
-    }
-
-    value
-}
-
-fn strip_yaml_comment(value: &str) -> &str {
-    let mut quote = None;
-    let chars = value.char_indices().collect::<Vec<_>>();
-    let mut index = 0;
-    while index < chars.len() {
-        let (position, ch) = chars[index];
-        match quote {
-            Some('"') if ch == '\\' => index += 1,
-            Some(current) if ch == current => {
-                if current == '\'' && chars.get(index + 1).is_some_and(|(_, next)| *next == '\'') {
-                    index += 1;
-                } else {
-                    quote = None;
-                }
-            }
-            None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if ch == '#'
-                && (position == 0 || value[..position].ends_with(char::is_whitespace)) =>
-            {
-                return &value[..position];
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    value
-}
-
-/// Maximum characters of the parent system prompt spent on the agent catalog.
 pub const MAX_SUBAGENT_CATALOG_CHARS: usize = 4_000;
 
 /// Render the configured agents as a compact system-prompt block. The model
@@ -874,9 +474,9 @@ mod tests {
     fn write_agent(directory: &Path, name: &str, description: &str) -> Result<()> {
         fs::create_dir_all(directory)?;
         fs::write(
-            directory.join(format!("{name}.md")),
+            directory.join(format!("{name}.toml")),
             format!(
-                "---\nname: {name}\ndescription: {description}\ntools: [read]\n---\nInstructions\n"
+                "name = \"{name}\"\ndescription = \"{description}\"\ntools = [\"read\"]\ndeveloper_instructions = \"Instructions\"\n"
             ),
         )?;
         Ok(())
@@ -997,8 +597,8 @@ mod tests {
         let user = directory.path().join("user");
         write_agent(&user, "reader", "Read-only")?;
         fs::write(
-            user.join("reader.md"),
-            "---\nname: reader\ndescription: Read-only\ntools: [read]\nisolation: none\n---\nRead.\n",
+            user.join("reader.toml"),
+            "name = \"reader\"\ndescription = \"Read-only\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Read.\"\n",
         )?;
         let definitions =
             discover_agents(&user, directory.path().join("project"), AgentScope::User)?;
@@ -1031,6 +631,11 @@ mod tests {
                 tools: Vec::new(),
                 model: None,
                 isolation: SubagentIsolation::Worktree,
+                disallowed_tools: Vec::new(),
+                permission_mode: None,
+                max_turns: None,
+                background: false,
+                effort: None,
                 instructions: String::new(),
             })
             .collect::<Vec<_>>();

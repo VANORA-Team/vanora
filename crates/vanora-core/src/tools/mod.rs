@@ -2890,8 +2890,17 @@ async fn run_one_subagent(
     } else {
         definition.tools.iter().cloned().collect::<HashSet<_>>()
     };
+    let disallowed = definition
+        .disallowed_tools
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>();
+    let allowed_tools = allowed_tools
+        .difference(&disallowed)
+        .cloned()
+        .collect::<HashSet<_>>();
     // Validate the definition before making a provider request. This also
-    // rejects `subagent`, which is deliberately unavailable inside children.
+    // rejects orchestration tools, which are deliberately unavailable inside children.
     definitions_for(Some(&allowed_tools))?;
     let provider =
         config.provider_client(Some(&config.resolve_subagent_model(&definition).model))?;
@@ -4362,8 +4371,8 @@ mod subagent_list_tests {
 
         std::fs::create_dir_all(&config.agent_project_dir)?;
         std::fs::write(
-            config.agent_project_dir.join("worker.md"),
-            "---\nname: worker\ndescription: project worker\ntools: [read]\n---\nInstructions\n",
+            config.agent_project_dir.join("worker.toml"),
+            "name = \"worker\"\ndescription = \"project worker\"\ntools = [\"read\"]\ndeveloper_instructions = \"Instructions\"\n",
         )?;
         assert_eq!(
             project_agent_names(&config)?,
