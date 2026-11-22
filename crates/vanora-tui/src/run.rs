@@ -2752,10 +2752,8 @@ pub async fn run() -> Result<()> {
                                 ClipboardCopySource::TranscriptSelection,
                             );
                         }
-                        if let Some(text) = tabs[active_tab].app.apply_prompt_selection_release()
-                        {
-                            tabs[active_tab].app.status =
-                                "Copying prompt selection…".to_owned();
+                        if let Some(text) = tabs[active_tab].app.apply_prompt_selection_release() {
+                            tabs[active_tab].app.status = "Copying prompt selection…".to_owned();
                             spawn_clipboard_copy(
                                 &event_tx,
                                 tabs[active_tab].id,

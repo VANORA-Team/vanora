@@ -88,12 +88,11 @@ use vanora_core::{
     CancellationToken, CompactionEntryData, ConfiguredProviderModels, DEFAULT_HTTP_IDLE_TIMEOUT_MS,
     EntryId, GoalState, GoalStatus, LocalToolFileSystem, ModelConfig, ModelCycleDirection,
     ModelRecord, NavigateTreeOptions, PermissionMode, PreferredTransport, PromptTemplateCommand,
-    PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode,
-    RawImageContent, RunConfig,
-    ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
-    TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
-    TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
-    format_http_idle_timeout,
+    PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent,
+    RunConfig, ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill,
+    SkillCatalog, TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel,
+    ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
+    ToolPath, VanoraSettings, format_http_idle_timeout,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -2301,9 +2300,7 @@ impl SettingsRow {
             Self::FollowUpMode => {
                 "Queued follow-ups: one-at-a-time delivers one message, all delivers the whole queue"
             }
-            Self::Transport => {
-                "Preferred transport for providers that support multiple transports"
-            }
+            Self::Transport => "Preferred transport for providers that support multiple transports",
             Self::HttpIdleTimeout => {
                 "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes."
             }
@@ -13535,8 +13532,8 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
 /// The row and column are clamped to the painted input rows, so a drag that leaves the editor
 /// still maps to its nearest edge instead of the layout's last row.
 fn prompt_grapheme_at(layout: &PromptLayout, hit: EditorInputHit, mouse: MouseEvent) -> usize {
-    let visible_row = usize::from(mouse.row.saturating_sub(hit.first_row))
-        .min(hit.rows.saturating_sub(1));
+    let visible_row =
+        usize::from(mouse.row.saturating_sub(hit.first_row)).min(hit.rows.saturating_sub(1));
     let line_index = (hit.scroll + visible_row).min(layout.lines.len().saturating_sub(1));
     let target = usize::from(mouse.column).saturating_sub(hit.padding);
     let target = layout

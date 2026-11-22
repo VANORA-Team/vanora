@@ -13520,12 +13520,8 @@ fn prompt_selection_highlights_the_dragged_range_with_selected_bg() {
         cursor: 5,
         dragged: true,
     };
-    let rows = crate::widgets::composer::prompt_rows(
-        &layout,
-        1,
-        80,
-        Some(("hello world", &selection)),
-    );
+    let rows =
+        crate::widgets::composer::prompt_rows(&layout, 1, 80, Some(("hello world", &selection)));
     let selected = theme::bg("selectedBg").bg;
     let mut column = 0usize;
     for span in &rows[0].spans {
@@ -13582,7 +13578,11 @@ fn prompt_selection_is_cleared_by_keyboard_editing() {
     assert_eq!(app.prompt_selection, None, "an edit drops the highlight");
 
     app.prompt_selection = Some(selection);
-    handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        80,
+    );
     assert_eq!(app.prompt_selection, None, "Esc drops the highlight");
 }
 
@@ -14787,7 +14787,11 @@ fn warnings_picker_enter_toggles_and_persists() {
     let mut app = test_app();
     open_settings_picker(&mut app);
     open_warnings_picker_at(&mut app, path.clone());
-    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
     assert!(!app.anthropic_extra_usage_warning);
     assert_eq!(
         vanora_core::read_anthropic_extra_usage_warning_at(&path).unwrap(),
@@ -14795,7 +14799,11 @@ fn warnings_picker_enter_toggles_and_persists() {
     );
     assert_eq!(settings_row_value(&app, SettingsRow::Warnings), "off");
     assert!(app.warnings_picker.is_some());
-    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
     assert!(app.anthropic_extra_usage_warning);
     assert_eq!(
         vanora_core::read_anthropic_extra_usage_warning_at(&path).unwrap(),
@@ -14816,7 +14824,11 @@ fn warnings_picker_escape_returns_to_settings() {
     let mut app = test_app();
     open_settings_picker(&mut app);
     open_warnings_picker_at(&mut app, path);
-    handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        80,
+    );
     assert!(app.warnings_picker.is_none());
     assert!(app.settings_picker.is_some(), "Escape returns to settings");
     assert_eq!(app.status, "Settings");
@@ -14830,7 +14842,11 @@ fn warnings_picker_save_failure_keeps_the_setting() {
     std::fs::create_dir(&path).unwrap();
     let mut app = test_app();
     open_warnings_picker_at(&mut app, path);
-    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
     assert!(app.anthropic_extra_usage_warning);
     assert!(app.warnings_picker.is_some());
     assert!(

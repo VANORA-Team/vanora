@@ -349,13 +349,10 @@ fn input_rows(
         } else {
             (vec![text::span(style, line)], 0)
         };
-        let spans = match selection
-            .and_then(|(prompt, selection)| {
-                prompt_selection_columns(prompt, layout, selection, line_index)
-            }) {
-            Some((start, end)) => {
-                highlight_selection_columns(text::line(spans), start, end).spans
-            }
+        let spans = match selection.and_then(|(prompt, selection)| {
+            prompt_selection_columns(prompt, layout, selection, line_index)
+        }) {
+            Some((start, end)) => highlight_selection_columns(text::line(spans), start, end).spans,
             None => spans,
         };
         let padding = width.saturating_sub(display_width(label) + line_width + cursor_width);

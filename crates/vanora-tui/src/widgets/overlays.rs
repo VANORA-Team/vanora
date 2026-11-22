@@ -427,10 +427,24 @@ fn hint_content(app: &App, hints: &[PickerHint]) -> String {
 /// One dim picker footer row, clipped to `width` so a narrow terminal never wraps a hint into
 /// the rows above it.
 fn hint_row(app: &App, width: u16, hints: &[PickerHint]) -> Line<'static> {
-    muted_row(text::clip_text(
-        &hint_content(app, hints),
-        usize::from(width.max(1)),
-    ))
+    let keymap = app.keymap.current();
+    let mut spans = vec![text::span(theme::fg("dim"), "  ")];
+    for (index, (actions, label)) in hints.iter().enumerate() {
+        if index > 0 {
+            spans.push(text::span(theme::fg("dim"), " · "));
+        }
+        let keys = actions
+            .iter()
+            .map(|action| primary_display_keys(&keymap, action))
+            .collect::<Vec<_>>()
+            .join("/");
+        if !keys.is_empty() {
+            spans.push(text::span(theme::fg("dim"), keys));
+            spans.push(text::span(theme::fg("dim"), " "));
+        }
+        spans.push(text::span(theme::fg("muted"), *label));
+    }
+    text::clip(text::line(spans), width.max(1))
 }
 
 /// The key a footer hint names for `action`: the primary binding, because every alternate stays
@@ -441,7 +455,7 @@ fn primary_display_keys(keymap: &keymap::Keymap, action: &str) -> String {
         .split(" / ")
         .next()
         .unwrap_or_default()
-        .to_owned()
+        .to_lowercase()
 }
 
 /// The label column pi's select list uses before the description column.
@@ -986,10 +1000,12 @@ fn select_keys_display(keymap: &keymap::Keymap) -> String {
 
 /// The glyph pi's hints print for an arrow key.
 fn arrow_glyph(key: &str) -> Option<&'static str> {
-    match key {
-        "Up" => Some("↑"),
-        "Down" => Some("↓"),
-        _ => None,
+    if key.eq_ignore_ascii_case("up") {
+        Some("↑")
+    } else if key.eq_ignore_ascii_case("down") {
+        Some("↓")
+    } else {
+        None
     }
 }
 
@@ -1012,23 +1028,39 @@ fn session_picker_hint_runs(app: &App, picker: &SessionPicker, width: u16) -> [V
             Vec::new(),
         ];
     }
-    let first = hint_steps_text([
+    let first = [
         (select_keys_display(&keymap), "select"),
         (keys(keymap::INPUT_TAB), "scope"),
         (keys(keymap::SESSION_TOGGLE_NAMED_FILTER), "named"),
         (keys(keymap::SESSION_TOGGLE_PATH), "path"),
         (keys(keymap::SESSION_TOGGLE_SORT), "sort"),
         (keys(keymap::SESSION_DELETE), "delete"),
-    ]);
-    let second = hint_steps_text([
+    ];
+    let second = [
         (keys(keymap::SELECT_CONFIRM), "open"),
         (keys(keymap::SESSION_RENAME), "rename"),
         (keys(keymap::SELECT_CANCEL), "cancel"),
-    ]);
+    ];
     [
-        clip_runs([row_run(Some("muted"), first)], width),
-        clip_runs([row_run(Some("muted"), second)], width),
+        hint_step_runs(&first, width),
+        hint_step_runs(&second, width),
     ]
+}
+
+/// One hint row split into dim key and muted description runs, clipped to `width`.
+fn hint_step_runs(steps: &[(String, &'static str)], width: usize) -> Vec<RowRun> {
+    let mut runs = Vec::new();
+    for (index, (keys, label)) in steps.iter().enumerate() {
+        if index > 0 {
+            runs.push(row_run(Some("dim"), " · "));
+        }
+        if !keys.is_empty() {
+            runs.push(row_run(Some("dim"), keys.clone()));
+            runs.push(row_run(Some("dim"), " "));
+        }
+        runs.push(row_run(Some("muted"), *label));
+    }
+    clip_runs(runs, width)
 }
 
 /// The message pi prints for an empty list, naming the key that widens the filter.
@@ -1178,7 +1210,7 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
                 (&rename.name[..byte], &rename.name[byte..])
             });
         rows.push(muted_row(
-            "  Rename session · Enter save · Esc cancel · Ctrl+U clear",
+            "  Rename session · Enter save · esc cancel · Ctrl+U clear",
         ));
         rows.push(text::line(vec![
             text::plain("  "),
@@ -1696,7 +1728,7 @@ fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
             text::plain(sanitize_single_line(after)),
             text::plain("]"),
         ]));
-        rows.push(muted_row("  Enter save  Esc cancel"));
+        rows.push(muted_row("  Enter save  esc cancel"));
     }
     if picker.items.is_empty() {
         rows.push(muted_row("  No entries found"));
@@ -3770,7 +3802,7 @@ mod tests {
         });
         let rows = settings_picker(&app, 80);
         let footer = &rows[rows.len() - 2];
-        assert_eq!(row_text(footer), "  Enter/Space to change · Esc to cancel");
+        assert_eq!(row_text(footer), "  enter/Space to change · esc to cancel");
         assert_eq!(footer.spans[0].style, theme::fg("dim"));
         assert_eq!(
             text::line_width(&rows[rows.len() - 1]),
@@ -4269,15 +4301,15 @@ mod tests {
         let rows = session_picker(&app, 100);
         assert_eq!(
             row_text(&rows[2]),
-            "↑↓ select · Tab scope · Ctrl+N named · Ctrl+P path · Ctrl+S sort · Ctrl+D delete",
+            "↑↓ select · tab scope · ctrl+n named · ctrl+p path · ctrl+s sort · ctrl+d delete",
             "the first hint row walks and filters the list"
         );
         assert_eq!(
             row_text(&rows[3]),
-            "Enter open · Ctrl+R rename · Esc cancel",
+            "enter open · ctrl+r rename · esc cancel",
             "the second hint row carries the actions"
         );
-        assert_eq!(rows[3].spans[0].style.fg, theme::fg("muted").fg);
+        assert_eq!(rows[3].spans[0].style.fg, theme::fg("dim").fg);
     }
 
     /// Two picker items: the open session with a file and an age of a minute, and an older
@@ -4532,7 +4564,7 @@ mod tests {
         let app = app_with(|app| app.session_picker = Some(picker));
         assert_eq!(
             row_text(&session_picker(&app, 80)[5]),
-            "  No named sessions found. Press Ctrl+N to show all.",
+            "  No named sessions found. Press ctrl+n to show all.",
             "the named filter names the key that drops it"
         );
 
@@ -4544,7 +4576,7 @@ mod tests {
         let app = app_with(|app| app.session_picker = Some(picker));
         assert_eq!(
             row_text(&session_picker(&app, 80)[5]),
-            "  No sessions in current folder. Press Tab to view all.",
+            "  No sessions in current folder. Press tab to view all.",
             "the current scope names the key that widens it"
         );
 
@@ -4574,7 +4606,7 @@ mod tests {
         );
         assert_eq!(
             row_text(&rows[2]),
-            "Delete session? Enter confirm · Esc cancel",
+            "Delete session? enter confirm · esc cancel",
             "the first hint row asks for the confirmation"
         );
         assert_eq!(rows[2].spans[0].style.fg, theme::fg("error").fg);
@@ -4639,7 +4671,7 @@ mod tests {
 
         assert_eq!(
             row_text(&rows[2]),
-            "  type to search · Up/Down move · PageUp/PageDown page · Alt+Left/Alt+Right fold · Shift+L label · Shift+T label times · Ctrl+O filter · Enter open · Esc cancel",
+            "  type to search · up/down move · pageup/pagedown page · alt+left/alt+right fold · shift+l label · shift+t label times · ctrl+o filter · enter open · esc cancel",
             "the help row carries the tree keys in pi's `keys label` shape"
         );
         assert_eq!(rows[2].spans[0].style.fg, theme::fg("muted").fg);
@@ -4721,10 +4753,10 @@ mod tests {
         }
         let joined = rows.iter().map(row_text).collect::<Vec<_>>().join(" ");
         for expected in [
-            "Up/Down move",
-            "Alt+Left/Alt+Right fold",
-            "Shift+T label times",
-            "Esc cancel",
+            "up/down move",
+            "alt+left/alt+right fold",
+            "shift+t label times",
+            "esc cancel",
         ] {
             assert!(joined.contains(expected), "the help carries {expected:?}");
         }
@@ -4948,7 +4980,7 @@ mod tests {
         assert_panel_hint(
             "thinking",
             &rows,
-            &["Up/Down select", "Enter apply", "Esc cancel"],
+            &["up/down select", "enter apply", "esc cancel"],
         );
         assert!(
             row_text(&rows[2]).starts_with("→ "),
@@ -4966,7 +4998,7 @@ mod tests {
         assert_panel_hint(
             "theme",
             &rows,
-            &["Up/Down preview", "Enter save", "Esc cancel"],
+            &["up/down preview", "enter save", "esc cancel"],
         );
         assert!(
             row_text(&rows[2]).starts_with("→ "),
@@ -4982,12 +5014,12 @@ mod tests {
         let rows = session_picker(&session, 240);
         assert_eq!(
             row_text(&rows[2]),
-            "↑↓ select · Tab scope · Ctrl+N named · Ctrl+P path · Ctrl+S sort · Ctrl+D delete",
+            "↑↓ select · tab scope · ctrl+n named · ctrl+p path · ctrl+s sort · ctrl+d delete",
             "the first hint row carries the walk and the filters"
         );
         assert_eq!(
             row_text(&rows[3]),
-            "Enter open · Ctrl+R rename · Esc cancel",
+            "enter open · ctrl+r rename · esc cancel",
             "the second hint row carries the actions"
         );
         assert!(
@@ -5012,10 +5044,10 @@ mod tests {
         let help = row_text(&rows[2]);
         for hint in [
             "type to search",
-            "Up/Down move",
-            "Shift+L label",
-            "Enter open",
-            "Esc cancel",
+            "up/down move",
+            "shift+l label",
+            "enter open",
+            "esc cancel",
         ] {
             assert!(
                 help.contains(hint),
@@ -5044,7 +5076,7 @@ mod tests {
             });
         });
         let rows = branch_picker(&fork, 240);
-        assert_panel_hint("fork", &rows, &["↑↓ select", "Enter open", "Esc cancel"]);
+        assert_panel_hint("fork", &rows, &["↑↓ select", "enter open", "esc cancel"]);
         assert_eq!(
             row_text(&rows[6]),
             "› turn 1",
@@ -5061,7 +5093,7 @@ mod tests {
         assert_panel_hint(
             "settings",
             &rows,
-            &["Enter/Space to change", "Esc to cancel"],
+            &["enter/Space to change", "esc to cancel"],
         );
         assert!(
             row_text(&rows[2]).starts_with("→ "),
@@ -5080,11 +5112,11 @@ mod tests {
             &rows,
             &[
                 "type filter",
-                "Up/Down select",
-                "Tab scope",
-                "Enter switch",
-                "Ctrl+S default",
-                "Esc cancel",
+                "up/down select",
+                "tab scope",
+                "enter switch",
+                "ctrl+s default",
+                "esc cancel",
             ],
         );
         assert!(
@@ -5106,13 +5138,13 @@ mod tests {
             "scoped models",
             &rows,
             &[
-                "Enter toggle",
-                "Ctrl+A all",
-                "Ctrl+X clear",
-                "Ctrl+P provider",
-                "Alt+Up/Alt+Down reorder",
-                "Ctrl+S save",
-                "Esc close",
+                "enter toggle",
+                "ctrl+a all",
+                "ctrl+x clear",
+                "ctrl+p provider",
+                "alt+up/alt+down reorder",
+                "ctrl+s save",
+                "esc close",
             ],
         );
         assert!(
@@ -5178,7 +5210,7 @@ mod tests {
         assert_eq!(row_text(&rows[11]), "→ Trust project plugins");
         assert_eq!(rows[11].spans[0].style.fg, theme::fg("accent").fg);
         assert_eq!(row_text(&rows[12]), "  Don't trust project plugins");
-        assert_eq!(row_text(&rows[14]), "  ↑↓ select · Enter save · Esc cancel");
+        assert_eq!(row_text(&rows[14]), "  ↑↓ select · enter save · esc cancel");
     }
 
     #[test]
@@ -5247,7 +5279,7 @@ mod tests {
         assert!(!rows[3].spans[1].style.add_modifier.contains(Modifier::BOLD));
         assert_eq!(
             row_text(&rows[12]),
-            "  ↑↓ select · Enter open · Esc cancel",
+            "  ↑↓ select · enter open · esc cancel",
             "the footer carries pi's keys under the list"
         );
     }
@@ -5291,7 +5323,7 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|row| row_text(row) == "  ↑↓ select · Enter open · Esc cancel"),
+                .any(|row| row_text(row) == "  ↑↓ select · enter open · esc cancel"),
             "the footer stays after the counter"
         );
     }
@@ -5316,7 +5348,7 @@ mod tests {
         assert_panel_hint(
             "fork empty",
             &rows,
-            &["↑↓ select", "Enter open", "Esc cancel"],
+            &["↑↓ select", "enter open", "esc cancel"],
         );
     }
 
@@ -5386,13 +5418,7 @@ mod tests {
     /// The ANSI form of one picker footer hint row, built from the content the line builder
     /// paints.
     fn legacy_hint_row(app: &App, width: u16, hints: &[PickerHint]) -> String {
-        theme::foreground(
-            "muted",
-            &format!(
-                "{}\n",
-                text::clip_text(&hint_content(app, hints), usize::from(width.max(1)))
-            ),
-        )
+        format!("{}\n", text::to_ansi(&[hint_row(app, width, hints)]))
     }
 
     /// The ANSI form of the fork list's footer hint row.
@@ -5598,7 +5624,7 @@ mod tests {
                     });
                 overlay.push_str(&theme::foreground(
                     "muted",
-                    "  Rename session · Enter save · Esc cancel · Ctrl+U clear\n",
+                    "  Rename session · Enter save · esc cancel · Ctrl+U clear\n",
                 ));
                 overlay.push_str(&format!(
                     "  {}{}{}\n",
@@ -5743,7 +5769,7 @@ mod tests {
                         theme::foreground("accent", "▏"),
                         sanitize_single_line(after)
                     ));
-                    overlay.push_str(&theme::foreground("muted", "  Enter save  Esc cancel\n"));
+                    overlay.push_str(&theme::foreground("muted", "  Enter save  esc cancel\n"));
                 }
                 if picker.items.is_empty() {
                     overlay.push_str(&theme::foreground("muted", "  No entries found\n"));
