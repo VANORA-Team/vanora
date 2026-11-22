@@ -1223,6 +1223,16 @@ impl AgentSession {
 
     /// List independent sessions registered for team messaging.
     pub fn team_sessions(&self) -> Vec<crate::team::TeamSession> {
+        if let (Some(root), Some(id)) = (
+            self.subagent_config
+                .agent_user_dir
+                .parent()
+                .map(|parent| parent.join("team")),
+            self.session_id(),
+        ) {
+            let name = self.session_name();
+            let _ = crate::team::register_named(&root, &id.to_string(), name.as_deref());
+        }
         self.subagent_config
             .agent_user_dir
             .parent()

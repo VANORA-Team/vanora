@@ -20,6 +20,8 @@ const SESSION_TTL_SECS: u64 = 300;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TeamSession {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub updated_at: u64,
 }
 
@@ -62,6 +64,10 @@ fn inboxes_dir(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn register(root: &Path, id: &str) -> Result<()> {
+    register_named(root, id, None)
+}
+
+pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Result<()> {
     validate_id(id)?;
     let directory = sessions_dir(root);
     fs::create_dir_all(&directory)
@@ -70,6 +76,7 @@ pub(crate) fn register(root: &Path, id: &str) -> Result<()> {
     let temporary = directory.join(format!("{id}.json.tmp"));
     let session = TeamSession {
         id: id.to_owned(),
+        name: name.map(str::to_owned),
         updated_at: now(),
     };
     fs::write(&temporary, serde_json::to_vec(&session)?)
@@ -116,9 +123,17 @@ pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
 pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str) -> Result<()> {
     validate_id(target)?;
     let known = list(root)?;
-    if !known.iter().any(|session| session.id == target) {
-        bail!("team session {target:?} is not registered");
-    }
+    let matches = known
+        .iter()
+        .filter(|session| {
+            session.id == target || session.name.as_deref() == Some(target)
+        })
+        .collect::<Vec<_>>();
+    let target = match matches.as_slice() {
+        [session] => session.id.clone(),
+        [] => bail!("team session {target:?} is not registered"),
+        _ => bail!("team session name {target:?} is ambiguous"),
+    };
     let directory = inboxes_dir(root);
     fs::create_dir_all(&directory)
         .with_context(|| format!("create team inboxes {}", directory.display()))?;
