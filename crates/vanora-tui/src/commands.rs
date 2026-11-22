@@ -1573,6 +1573,7 @@ pub(crate) fn install_branch_tree(
     app.status = "Session tree".to_owned();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_tui_tree_command(
     app: &mut App,
     tab_id: usize,

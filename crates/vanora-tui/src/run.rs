@@ -833,6 +833,17 @@ pub async fn run() -> Result<()> {
                 if let UiEvent::TabResumed { result } = event {
                     let placed = resumed_tab(&mode, next_tab_id, &event_tx, *result);
                     place_resumed_tab(&mut tabs, &mut active_tab, &mut next_tab_id, tab_id, placed);
+                } else if let UiEvent::BranchedTabReady { result, prompt } = event {
+                    place_branched_tab(
+                        &mut tabs,
+                        &mut active_tab,
+                        &mut next_tab_id,
+                        &mode,
+                        &event_tx,
+                        tab_id,
+                        *result,
+                        prompt,
+                    );
                 } else {
                     dispatch_worker_event_with_notification(
                         &mut tabs,
@@ -1497,20 +1508,25 @@ pub async fn run() -> Result<()> {
                             next_tab_id += 1;
                         }
                         Action::ResumeTab(session_id) => {
-                            match mode
-                                .create_resumed_tab(next_tab_id, session_id, event_tx.clone())
+                            // The session file is parsed in full; keep it off the loop.
+                            tabs[active_tab].app.status = RESUME_LOADING_STATUS.to_owned();
+                            let mode = mode.clone();
+                            let event_tx = event_tx.clone();
+                            let requester = tabs[active_tab].id;
+                            tokio::spawn(async move {
+                                let loaded = tokio::task::spawn_blocking(move || {
+                                    mode.load_resumed_session(session_id)
+                                })
                                 .await
-                            {
-                                Ok(tab) => {
-                                    tabs.push(tab);
-                                    active_tab = tabs.len() - 1;
-                                    next_tab_id += 1;
-                                }
-                                Err(error) => {
-                                    tabs[active_tab].app.status =
-                                        format!("Could not resume session: {error:#}");
-                                }
-                            }
+                                .map_err(|error| format!("resume task failed: {error}"))
+                                .and_then(|result| result.map_err(|error| format!("{error:#}")));
+                                let _ = event_tx.send((
+                                    requester,
+                                    UiEvent::TabResumed {
+                                        result: Box::new(loaded),
+                                    },
+                                ));
+                            });
                         }
                         Action::Suspend => {
                             #[cfg(unix)]
@@ -2623,23 +2639,27 @@ pub async fn run() -> Result<()> {
                     if let Some((source_id, point, prompt)) =
                         tabs[active_tab].app.pending_branch.take()
                     {
-                        match mode
-                            .create_branched_tab(next_tab_id, source_id, point, event_tx.clone())
+                        // The store parses and copies the session file, so the branch is
+                        // created off the event loop and the tab is built from the reply.
+                        tabs[active_tab].app.status = "Opening branch…".to_owned();
+                        let mode = mode.clone();
+                        let event_tx = event_tx.clone();
+                        let requester = tabs[active_tab].id;
+                        tokio::spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                mode.create_branched_session(source_id, point)
+                            })
                             .await
-                        {
-                            Ok(mut tab) => {
-                                if let Some(prompt) = prompt {
-                                    tab.app.set_prompt(prompt);
-                                }
-                                tabs.push(tab);
-                                active_tab = tabs.len() - 1;
-                                next_tab_id += 1;
-                            }
-                            Err(error) => {
-                                tabs[active_tab].app.status =
-                                    format!("Could not open branch: {error:#}");
-                            }
-                        }
+                            .map_err(|error| format!("branch task failed: {error}"))
+                            .and_then(|result| result.map_err(|error| format!("{error:#}")));
+                            let _ = event_tx.send((
+                                requester,
+                                UiEvent::BranchedTabReady {
+                                    result: Box::new(result),
+                                    prompt,
+                                },
+                            ));
+                        });
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
@@ -3127,6 +3147,17 @@ pub async fn run() -> Result<()> {
                             &mut next_tab_id,
                             tab_id,
                             placed,
+                        );
+                    } else if let UiEvent::BranchedTabReady { result, prompt } = event {
+                        place_branched_tab(
+                            &mut tabs,
+                            &mut active_tab,
+                            &mut next_tab_id,
+                            &mode,
+                            &event_tx,
+                            tab_id,
+                            *result,
+                            prompt,
                         );
                     } else {
                         dispatch_worker_event_with_notification(

@@ -469,16 +469,6 @@ impl SessionMode {
         }
     }
 
-    async fn create_resumed_tab(
-        &self,
-        id: usize,
-        session_id: SessionId,
-        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-    ) -> Result<Tab> {
-        let (session, transcript) = self.load_resumed_session(session_id)?;
-        self.create_tab_from_resumed(id, session, transcript, event_tx)
-    }
-
     /// Builds the tab around a session that was already loaded off the event loop.
     fn create_tab_from_resumed(
         &self,
@@ -509,13 +499,13 @@ impl SessionMode {
         }
     }
 
-    async fn create_branched_tab(
+    /// Creates the branch and loads it. The store parses and copies the session file, so
+    /// callers run this in the blocking pool and build the tab from the result.
+    fn create_branched_session(
         &self,
-        id: usize,
         source_id: SessionId,
         point: BranchPoint,
-        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-    ) -> Result<Tab> {
+    ) -> Result<(AgentSession, Transcript)> {
         match self {
             Self::Local(local) => {
                 let at = match point {
@@ -529,21 +519,7 @@ impl SessionMode {
                     branch.id,
                 )?;
                 let transcript = transcript_from_session(&local.settings.store, branch.id)?;
-                let mut tab = Tab::new(NewTabParams {
-                    id,
-                    session,
-                    settings: local.settings.clone(),
-                    provider: local.provider.clone(),
-                    api: local.api,
-                    model: local.model.clone(),
-                    model_autocomplete_items: local.model_autocomplete_items.clone(),
-                    thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
-                    scoped_model_options: local.scoped_model_options.clone(),
-                    keymap: local.keymap.clone(),
-                    event_tx,
-                });
-                tab.app.transcript.merge_history_after_header(transcript);
-                Ok(tab)
+                Ok((session, transcript))
             }
             Self::Remote(_) => bail!("branch selection is not available for remote tabs"),
         }
@@ -570,6 +546,11 @@ enum UiEvent {
     /// A stored session loaded off the event loop, ready to become a tab.
     TabResumed {
         result: Box<ResumedSessionResult>,
+    },
+    /// A branch created and loaded off the event loop, ready to become a tab.
+    BranchedTabReady {
+        result: Box<ResumedSessionResult>,
+        prompt: Option<String>,
     },
     /// The `/resume` picker rows listed off the event loop.
     SessionsLoaded {
@@ -6102,6 +6083,45 @@ fn resumed_tab(
     })
 }
 
+/// Builds the tab a branch created off the event loop, or reports why it could not open.
+#[allow(clippy::too_many_arguments)]
+fn place_branched_tab(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    next_tab_id: &mut usize,
+    mode: &SessionMode,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    requester: usize,
+    result: ResumedSessionResult,
+    prompt: Option<String>,
+) {
+    match result {
+        Ok((session, transcript)) => {
+            match mode.create_tab_from_resumed(*next_tab_id, session, transcript, event_tx.clone())
+            {
+                Ok(mut tab) => {
+                    if let Some(prompt) = prompt {
+                        tab.app.set_prompt(prompt);
+                    }
+                    tabs.push(tab);
+                    *active_tab = tabs.len() - 1;
+                    *next_tab_id += 1;
+                }
+                Err(error) => {
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                        tab.app.status = format!("Could not open branch: {error:#}");
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                tab.app.status = format!("Could not open branch: {error}");
+            }
+        }
+    }
+}
+
 /// Makes the one tab a resume built the active tab, or reports the failure on the tab that asked
 /// for the resume and leaves the tab list alone.
 fn place_resumed_tab(
@@ -7613,6 +7633,7 @@ impl App {
         match event {
             // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
             UiEvent::TabResumed { .. } => {}
+            UiEvent::BranchedTabReady { .. } => {}
             UiEvent::PromptAutocompleteResults {
                 request_id,
                 key,
@@ -11064,28 +11085,77 @@ fn user_agent_dir() -> Result<PathBuf> {
 /// How long a closing tab waits for its workers before detaching them.
 const SHUTDOWN_WORKER_GRACE: Duration = Duration::from_millis(300);
 
+/// The closed tab's id and the worker handles its caller may still choose to wait for.
+type TabWorkers = (
+    usize,
+    Option<JoinHandle<Result<()>>>,
+    Option<JoinHandle<()>>,
+);
+
+/// Tells the tab's session to shut down and takes its worker handles, so the caller decides
+/// whether to wait for them.
+fn begin_tab_shutdown(tab: Tab) -> TabWorkers {
+    let Tab {
+        id,
+        mut app,
+        prompt_tx,
+        queue_tx,
+        setting_tx,
+        cancel_tx,
+        worker,
+        interaction_worker,
+        ..
+    } = tab;
+    app.abandon_interactions();
+    cancel_tx.send_replace(CancelCommand::Shutdown);
+    drop(prompt_tx);
+    drop(queue_tx);
+    drop(setting_tx);
+    drop(cancel_tx);
+    (id, worker, interaction_worker)
+}
+
+/// Hands a closed tab's workers to a task that waits for them with a grace window. The event
+/// loop does not wait: a worker parked in a long tool call must not hold a frame back.
+fn detach_tab(
+    tab: Tab,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    deferred_events: &mut VecDeque<(usize, UiEvent)>,
+) {
+    let (tab_id, worker, interaction_worker) = begin_tab_shutdown(tab);
+    tokio::spawn(async move {
+        if let Some(worker) = worker {
+            let _ = time::timeout(SHUTDOWN_WORKER_GRACE, worker).await;
+        }
+        if let Some(interaction_worker) = interaction_worker {
+            let _ = time::timeout(SHUTDOWN_WORKER_GRACE, interaction_worker).await;
+        }
+    });
+    drain_tab_events(tab_id, event_rx, deferred_events);
+}
+
 async fn shutdown_tab(
     tab: Tab,
     event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
     deferred_events: &mut VecDeque<(usize, UiEvent)>,
 ) {
-    let mut tab = tab;
-    let tab_id = tab.id;
-    tab.cancel_tx.send_replace(CancelCommand::Shutdown);
-    tab.app.abandon_interactions();
-    drop(tab.prompt_tx);
-    drop(tab.queue_tx);
-    drop(tab.setting_tx);
-    drop(tab.cancel_tx);
+    let (tab_id, worker, interaction_worker) = begin_tab_shutdown(tab);
     // Exit must never wait on a worker that is parked in a long tool call.
-    // Detaching the handle leaves the task to observe `Shutdown` on its own.
-    if let Some(worker) = tab.worker {
+    if let Some(worker) = worker {
         let _ = time::timeout(SHUTDOWN_WORKER_GRACE, worker).await;
     }
-    if let Some(interaction_worker) = tab.interaction_worker {
+    if let Some(interaction_worker) = interaction_worker {
         let _ = time::timeout(SHUTDOWN_WORKER_GRACE, interaction_worker).await;
     }
+    drain_tab_events(tab_id, event_rx, deferred_events);
+}
 
+/// Drops the queued events that name a tab that no longer exists.
+fn drain_tab_events(
+    tab_id: usize,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    deferred_events: &mut VecDeque<(usize, UiEvent)>,
+) {
     let mut deferred = VecDeque::new();
     while let Some((event_tab_id, event)) = deferred_events.pop_front() {
         if event_tab_id == tab_id {
@@ -11853,13 +11923,13 @@ async fn close_tab_at(
     if tabs.len() == 1 {
         if matches!(&mode, SessionMode::Remote(_)) {
             let tab = tabs.remove(*active_tab);
-            shutdown_tab(tab, event_rx, deferred_events).await;
+            detach_tab(tab, event_rx, deferred_events);
             return Ok(true);
         }
         match mode.create_tab(*next_tab_id, event_tx.clone()).await {
             Ok(replacement) => {
                 let old_tab = tabs.remove(*active_tab);
-                shutdown_tab(old_tab, event_rx, deferred_events).await;
+                detach_tab(old_tab, event_rx, deferred_events);
                 tabs.push(replacement);
                 *next_tab_id += 1;
                 *active_tab = 0;
@@ -11880,7 +11950,7 @@ async fn close_tab_at(
             .app
             .pending_remote_agent_setting()
             .filter(|pending| pending.owner_tab_id == tab.id);
-        shutdown_tab(tab, event_rx, deferred_events).await;
+        detach_tab(tab, event_rx, deferred_events);
         if let (Some(session_id), Some(pending)) = (remote_session_id.as_deref(), pending_setting) {
             for sibling in tabs
                 .iter_mut()

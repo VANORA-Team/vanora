@@ -4053,6 +4053,70 @@ async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
     );
 }
 
+#[tokio::test]
+async fn detach_tab_returns_without_waiting_for_a_busy_worker() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (prompt_tx, _prompt_rx) = mpsc::unbounded_channel();
+    let (queue_tx, _queue_rx) = mpsc::unbounded_channel();
+    let (dequeue_tx, _dequeue_rx) = mpsc::unbounded_channel();
+    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+    let tab = Tab {
+        id: 7,
+        title: "Busy tab".to_owned(),
+        app: test_app(),
+        autocomplete_root: None,
+        git_branch: None,
+        session_reader: None,
+        session_store: None,
+        session_id: None,
+        bash_control: BashControlHandle::default(),
+        queue_control: None,
+        remote_session_id: None,
+        prompt_tx,
+        queue_tx,
+        dequeue_tx,
+        setting_tx,
+        remote_interaction_tx: None,
+        cancel_tx,
+        worker: Some(tokio::spawn(async {
+            time::sleep(Duration::from_secs(30)).await;
+            Ok::<(), anyhow::Error>(())
+        })),
+        interaction_worker: Some(tokio::spawn(async {
+            time::sleep(Duration::from_secs(30)).await;
+        })),
+    };
+    let mut deferred_events = VecDeque::from([
+        (8, UiEvent::CommandRefreshFailed("other tab".to_owned())),
+        (7, UiEvent::CommandRefreshFailed("closed tab".to_owned())),
+    ]);
+    event_tx
+        .send((7, UiEvent::CommandRefreshFailed("closed tab".to_owned())))
+        .unwrap();
+    event_tx
+        .send((9, UiEvent::CommandRefreshFailed("new tab".to_owned())))
+        .unwrap();
+
+    let started = Instant::now();
+    detach_tab(tab, &mut event_rx, &mut deferred_events);
+
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "closing a tab waited for its workers: {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(*cancel_rx.borrow(), CancelCommand::Shutdown));
+    assert_eq!(
+        deferred_events
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        vec![8, 9],
+        "events for the closed tab are dropped, the others stay queued"
+    );
+}
+
 #[test]
 fn reset_double_key_timers_clears_pending_quit_and_tree_actions() {
     let mut app = test_app();
@@ -9603,7 +9667,7 @@ fn worker_events_are_applied_in_bounded_batches() {
     assert!(!more);
     assert_eq!(
         applied,
-        (0..crate::run::WORKER_EVENT_BATCH as usize + 5).collect::<Vec<_>>()
+        (0..crate::run::WORKER_EVENT_BATCH + 5).collect::<Vec<_>>()
     );
 }
 
