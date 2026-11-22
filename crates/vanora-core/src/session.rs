@@ -1207,6 +1207,16 @@ impl AgentSession {
         self.queue.clone()
     }
 
+    /// Send steering input to a running background subagent task.
+    pub fn message_subagent_run(
+        &self,
+        task_id: &str,
+        message: impl Into<String>,
+    ) -> Result<BackgroundSubagentMessageOutcome> {
+        self.background_subagents
+            .message(task_id, message, PromptBehavior::Steer)
+    }
+
     /// Return the session's current subagent runs, including live and finished
     /// delegate and batch runs.
     pub fn subagent_runs(&self) -> Vec<crate::subagent_runtime::BackgroundSubagentSnapshot> {

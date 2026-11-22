@@ -608,7 +608,7 @@ impl BackgroundSubagentContext {
 
 /// Result of submitting input to a background task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BackgroundSubagentMessageOutcome {
+pub enum BackgroundSubagentMessageOutcome {
     /// The input was queued for delivery at the child run's next boundary.
     Accepted,
     /// The task was restored from persistence after a restart and is not
