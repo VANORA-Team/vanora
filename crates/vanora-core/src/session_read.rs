@@ -1,6 +1,6 @@
 //! Read-only projections of a persisted or in-memory session.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,6 +169,13 @@ pub struct SessionStatsSnapshot {
     pub total_messages: usize,
     pub tokens: SessionStatsTokens,
     pub cost: f64,
+    /// Cost grouped by the `provider/model` label in effect when each usage was
+    /// recorded. Usage with no identifiable label is grouped under `unknown`.
+    pub cost_by_model: BTreeMap<String, f64>,
+    /// Extra dollars paid to re-bill prompt tokens a cache hit would have served.
+    /// Persisted usage carries no such field, so this stays 0 and the session
+    /// info omits the row.
+    pub cache_rebilled: f64,
     pub context_usage: Option<Value>,
 }
 
@@ -191,12 +198,20 @@ pub(crate) fn compute_session_stats(
         session_id: session_id.map(|id| id.to_string()),
         ..SessionStatsSnapshot::default()
     };
+    // Usage recorded before any model change belongs to the header's model.
+    let mut model_label = header_model_label(&snapshot.metadata.0);
     for entry in &snapshot.entries {
+        if entry.kind == "model_change" {
+            if let Some(label) = model_change_label(&entry.data) {
+                model_label = Some(label);
+            }
+            continue;
+        }
         if entry.kind == BRANCH_SUMMARY_ENTRY_KIND {
             if let Some(summary) = BranchSummaryData::from_entry(entry)
                 && let Some(usage) = summary.usage.as_ref()
             {
-                add_session_usage(&mut stats, usage);
+                add_session_usage(&mut stats, usage, model_label.as_deref());
             }
             continue;
         }
@@ -205,7 +220,7 @@ pub(crate) fn compute_session_stats(
             // conversation message. Read usage only from the Pi-shaped field so
             // the copy embedded in `details` cannot be counted twice.
             if let Some(usage) = entry.data.get("usage").filter(|usage| usage.is_object()) {
-                add_session_usage(&mut stats, usage);
+                add_session_usage(&mut stats, usage, model_label.as_deref());
             }
             continue;
         }
@@ -233,7 +248,7 @@ pub(crate) fn compute_session_stats(
                     .cloned()
                     .or_else(|| compaction_checkpoint_usage(Some(payload)));
                 if let Some(usage) = usage {
-                    add_session_usage(&mut stats, &usage);
+                    add_session_usage(&mut stats, &usage, model_label.as_deref());
                 }
             }
             continue;
@@ -271,7 +286,7 @@ pub(crate) fn compute_session_stats(
                             .and_then(|replay| replay.get("usage"))
                     });
                 if let Some(usage) = usage {
-                    add_session_usage(&mut stats, usage);
+                    add_session_usage(&mut stats, usage, model_label.as_deref());
                 }
             }
             Some("tool_result") => {
@@ -280,7 +295,7 @@ pub(crate) fn compute_session_stats(
                     .and_then(|payload| payload.get("replay"))
                     .and_then(|replay| replay.get("usage"))
                 {
-                    add_session_usage(&mut stats, usage);
+                    add_session_usage(&mut stats, usage, model_label.as_deref());
                 }
             }
             _ => {}
@@ -293,6 +308,20 @@ pub(crate) fn compute_session_stats(
         .saturating_add(stats.tokens.cache_read)
         .saturating_add(stats.tokens.cache_write);
     stats
+}
+
+/// The `provider/model` label recorded in a session header, when both parts exist.
+fn header_model_label(metadata: &Value) -> Option<String> {
+    let provider = metadata.get("provider").and_then(Value::as_str)?;
+    let model = metadata.get("model").and_then(Value::as_str)?;
+    Some(format!("{provider}/{model}"))
+}
+
+/// The `provider/model` label a `model_change` entry switches to.
+fn model_change_label(data: &Value) -> Option<String> {
+    let provider = data.get("provider").and_then(Value::as_str)?;
+    let model = data.get("modelId").and_then(Value::as_str)?;
+    Some(format!("{provider}/{model}"))
 }
 
 fn is_compaction_checkpoint_payload(payload: Option<&Value>) -> bool {
@@ -322,7 +351,10 @@ fn compaction_checkpoint_usage(payload: Option<&Value>) -> Option<Value> {
         .cloned()
 }
 
-fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value) {
+/// Label for usage no header or `model_change` entry attributes to a model.
+const UNKNOWN_MODEL_LABEL: &str = "unknown";
+
+fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value, model_label: Option<&str>) {
     let bucket = |snake_case: &str, camel_case: &str| {
         usage
             .get(snake_case)
@@ -352,6 +384,11 @@ fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value) {
         .and_then(Value::as_f64)
     {
         stats.cost += cost;
+        let bucket = stats
+            .cost_by_model
+            .entry(model_label.unwrap_or(UNKNOWN_MODEL_LABEL).to_owned())
+            .or_insert(0.0);
+        *bucket += cost;
     }
 }
 

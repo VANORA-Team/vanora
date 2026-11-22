@@ -4462,6 +4462,54 @@ fn session_info_splits_the_prompt_into_cached_and_uncached_tokens_and_reports_co
 }
 
 #[test]
+fn session_info_lists_cost_per_model_and_hides_cache_rebilled_without_data() {
+    let mut stats = vanora_core::SessionStatsSnapshot {
+        cost: 2.25,
+        ..vanora_core::SessionStatsSnapshot::default()
+    };
+    stats
+        .cost_by_model
+        .insert("anthropic/claude".to_owned(), 2.0);
+    stats.cost_by_model.insert("openai/gpt".to_owned(), 0.25);
+    let mut transcript = Transcript::default();
+    append_session_info(&mut transcript, None, None, &stats);
+
+    let text = without_theme_markers(&transcript.text);
+    // Ascending provider/model order, indented like the cached/uncached rows.
+    assert!(
+        text.contains("Cost\nTotal: $2.250\n  anthropic/claude: $2.000\n  openai/gpt: $0.250\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Cache Re-billed"), "{text}");
+
+    // A re-billed cache cost appears only when the session recorded one.
+    let stats = vanora_core::SessionStatsSnapshot {
+        cache_rebilled: 0.125,
+        ..stats
+    };
+    let mut transcript = Transcript::default();
+    append_session_info(&mut transcript, None, None, &stats);
+    let text = without_theme_markers(&transcript.text);
+    assert!(text.contains("\n  openai/gpt: $0.250\n"), "{text}");
+    assert!(text.contains("Cache Re-billed: $0.125\n"), "{text}");
+
+    // A cost without a model breakdown keeps the total as the only cost row.
+    let mut transcript = Transcript::default();
+    append_session_info(
+        &mut transcript,
+        None,
+        None,
+        &vanora_core::SessionStatsSnapshot {
+            cost: 0.5,
+            ..vanora_core::SessionStatsSnapshot::default()
+        },
+    );
+    let text = without_theme_markers(&transcript.text);
+    assert!(text.contains("Cost\nTotal: $0.500\n"), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("  ")), "{text}");
+}
+
+#[test]
 fn terminal_progress_tracks_the_active_run_and_compaction() {
     let mut app = test_app();
     assert!(!app.terminal_progress_active());

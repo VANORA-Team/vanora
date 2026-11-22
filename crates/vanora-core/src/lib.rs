@@ -6604,6 +6604,176 @@ module.exports = function (vanora) {
     }
 
     #[test]
+    fn session_cost_groups_every_usage_kind_under_the_header_model() {
+        let entries = vec![
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "response",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 10, "cost": {"total": 0.5}}
+                    }
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "tool_result",
+                    "payload": {
+                        "id": "call",
+                        "content": "result",
+                        "is_error": false,
+                        "replay": {"usage": {"cacheRead": 3, "cost": {"total": 0.25}}}
+                    }
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: COMPACTION_ENTRY_KIND.to_owned(),
+                data: json!({
+                    "summary": "Earlier work",
+                    "tokensBefore": 100,
+                    "fromHook": false,
+                    "usage": {"input_tokens": 4, "cost": {"total": 0.25}}
+                }),
+            },
+        ];
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::new(json!({"provider": "anthropic", "model": "claude-x"})),
+            entries,
+            active_leaf: None,
+        };
+
+        let stats = compute_session_stats(&snapshot, None);
+
+        assert_eq!(stats.cost, 1.0);
+        assert_eq!(stats.cost_by_model.len(), 1);
+        assert_eq!(
+            stats.cost_by_model.get("anthropic/claude-x").copied(),
+            Some(1.0)
+        );
+        assert_eq!(stats.cache_rebilled, 0.0);
+    }
+
+    #[test]
+    fn session_cost_follows_model_change_entries() {
+        let entries = vec![
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "first",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 10, "cost": {"total": 0.5}}
+                    }
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "model_change".to_owned(),
+                data: json!({"provider": "openai", "modelId": "gpt-5"}),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "second",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 20, "cost": {"total": 1.5}}
+                    }
+                }),
+            },
+        ];
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::new(json!({"provider": "anthropic", "model": "claude-x"})),
+            entries,
+            active_leaf: None,
+        };
+
+        let stats = compute_session_stats(&snapshot, None);
+
+        assert_eq!(stats.cost, 2.0);
+        assert_eq!(
+            stats.cost_by_model.get("anthropic/claude-x").copied(),
+            Some(0.5)
+        );
+        assert_eq!(stats.cost_by_model.get("openai/gpt-5").copied(), Some(1.5));
+        assert_eq!(stats.cost_by_model.len(), 2);
+    }
+
+    #[test]
+    fn session_cost_uses_unknown_without_a_model_label() {
+        let entries = vec![
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "response",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 10, "cost": {"total": 0.4}}
+                    }
+                }),
+            },
+            // Usage without a reported cost must not create a bucket.
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "free",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 5}
+                    }
+                }),
+            },
+        ];
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            entries,
+            active_leaf: None,
+        };
+
+        let stats = compute_session_stats(&snapshot, None);
+
+        assert_eq!(stats.cost, 0.4);
+        assert_eq!(stats.cost_by_model.len(), 1);
+        assert_eq!(stats.cost_by_model.get("unknown").copied(), Some(0.4));
+    }
+
+    #[test]
     fn user_at_entries_are_fork_messages() {
         let id = EntryId::new();
         let entries = [SessionEntry {

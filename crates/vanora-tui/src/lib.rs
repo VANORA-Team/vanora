@@ -11467,6 +11467,21 @@ fn append_session_info(
         transcript.end_theme_style();
         transcript.push('\n');
         line(transcript, "Total:", &format!("${:.3}", stats.cost));
+        // Ascending `provider/model` order keeps the breakdown stable across runs.
+        for (model, cost) in &stats.cost_by_model {
+            line(
+                transcript,
+                &format!("  {}:", sanitize_single_line(model)),
+                &format!("${cost:.3}"),
+            );
+        }
+        if stats.cache_rebilled.is_finite() && stats.cache_rebilled > 0.0 {
+            line(
+                transcript,
+                "Cache Re-billed:",
+                &format!("${:.3}", stats.cache_rebilled),
+            );
+        }
     }
     transcript.push('\n');
 }
