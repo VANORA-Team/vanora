@@ -882,6 +882,13 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
         .find(|entry| entry.kind == "goal_state")
         .expect("persisted goal_state entry");
     assert_eq!(goal_entry.data["goal"]["title"], "Align /goal with Codex");
+    // Running the goal records usage checkpoints, so a refused replacement must
+    // be checked against the entry count it started from.
+    let goal_entries_before = persisted
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == "goal_state")
+        .count();
 
     // A second goal is refused, like Codex, without touching the stored goal.
     let records = project
@@ -910,6 +917,6 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
             .iter()
             .filter(|entry| entry.kind == "goal_state")
             .count(),
-        1
+        goal_entries_before
     );
 }
