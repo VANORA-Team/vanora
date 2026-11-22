@@ -2077,10 +2077,10 @@ fn a_streamed_tail_settles_at_its_blank_lines_and_renders_like_one_parse() {
 
     let settled = streamed.text.rfind("\n\n").map_or(0, |blank| blank + 2);
     {
-        let cache = streamed.cache.borrow();
-        let cache = cache
+        let layout = streamed.layout.borrow();
+        let cache = layout
             .as_ref()
-            .expect("the streamed render filled the cache");
+            .expect("the streamed render filled the layout");
         let tail = cache.blocks.last().expect("the transcript has blocks");
         assert_eq!(
             tail.text_start, settled,
@@ -9810,7 +9810,8 @@ fn terminal_events_drain_a_key_burst_until_the_first_other_event() {
         modifiers: KeyModifiers::NONE,
     });
     deferred.push_back(mouse);
-    let batch = drain_terminal_events(&mut deferred, &mut pending_input)
+    let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
         .expect("a queued event needs no terminal");
     assert_eq!(batch, [key_press('a')], "one event per iteration");
     assert_eq!(deferred.len(), 3, "the rest stays queued in order");
@@ -9822,7 +9823,8 @@ fn terminal_events_apply_one_key_per_iteration() {
     let mut deferred: VecDeque<Event> = (0..40)
         .map(|index| key_press(char::from(b'a' + index)))
         .collect();
-    let batch = drain_terminal_events(&mut deferred, &mut pending_input)
+    let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
         .expect("a queued event needs no terminal");
     assert_eq!(
         batch,
