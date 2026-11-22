@@ -117,31 +117,16 @@ pub(crate) fn interaction_rows(
     )
 }
 
-/// The row under the editor content for every state that shows a hint instead of input.
+/// The row under the editor content for every state that shows a hint instead of the prompt.
 ///
-/// Only the access-panel controls, the interaction keys and the tab keys are painted here.
-/// The status row (`widgets::status::status_line`) already spells out the login, picker and
-/// panel keys, and view-only mode names itself there, so those states fall through to the
-/// state match below and the caller paints the prompt or interaction rows instead. The editor
-/// while editing or running, and the question input row, are not hints either: they return
-/// `None` and the caller paints the input layout.
+/// An interaction never lands here: its keys belong to a hint row of their own, above the
+/// editor, so the editor keeps its input rows for the answer the reader is typing.
 pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
     if let Some(panel) = &app.access_panel {
         return Some(text::line(vec![text::plain(access_panel_controls(panel))]));
     }
     match app.state {
-        RunState::Editing | RunState::Running => None,
-        RunState::AwaitingInteraction => {
-            match app.current_interaction().map(|request| request.kind()) {
-                Some(InteractionKind::Permission { .. }) => Some(text::line(vec![text::plain(
-                    " a Allow once · s Allow session · d Deny · Esc cancel ",
-                )])),
-                Some(InteractionKind::PlanApproval { .. }) => Some(text::line(vec![text::plain(
-                    " 1 Execute · 2 Accept edits · 3 Keep planning · 4 Deny · Esc cancel ",
-                )])),
-                Some(InteractionKind::Question { .. }) | None => None,
-            }
-        }
+        RunState::Editing | RunState::Running | RunState::AwaitingInteraction => None,
         _ => {
             let keys = app.keymap.current();
             Some(text::line(vec![text::plain(format!(
@@ -152,6 +137,38 @@ pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
             ))]))
         }
     }
+}
+
+/// The interaction banner: the question the agent asked, followed by the keys that answer it.
+///
+/// It is painted above the editor box, never inside it, so asking a question or a permission
+/// never takes the row the reader types the answer on. Both rows are folded onto one line each.
+pub(crate) fn interaction_banner(app: &App) -> Vec<Line<'static>> {
+    let Some(request) = app.current_interaction() else {
+        return Vec::new();
+    };
+    let (prompt, hint) = match request.kind() {
+        InteractionKind::Question { question, choices } => {
+            let hint = if choices.is_empty() {
+                " Enter answer · Esc cancel ".to_owned()
+            } else {
+                " 1-9 choose · ↑/↓ pick · Enter answer · Esc cancel ".to_owned()
+            };
+            (sanitize_single_line(question), hint)
+        }
+        InteractionKind::Permission { tool_name, .. } => (
+            format!("Allow tool {}?", sanitize_single_line(tool_name)),
+            " a Allow once · s Allow session · d Deny · Esc cancel ".to_owned(),
+        ),
+        InteractionKind::PlanApproval { .. } => (
+            "Approve the proposed plan?".to_owned(),
+            " 1 Execute · 2 Accept edits · 3 Keep planning · 4 Deny · Esc cancel ".to_owned(),
+        ),
+    };
+    vec![
+        text::line(vec![text::plain(format!(" {prompt}"))]),
+        text::line(vec![text::plain(hint)]),
+    ]
 }
 
 /// The autocomplete menu rows: up to five candidates and the `(i/n)` indicator below them.
@@ -575,7 +592,9 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 7 * 3);
+        // Six states still paint a hint row: the five access-panel cases and the tab hint. An
+        // interaction moved its keys to the banner above the editor.
+        assert_eq!(cases, 6 * 3);
     }
 
     #[test]
@@ -787,7 +806,9 @@ mod tests {
     ///
     /// The scoped-models editor, the durable panel, the pickers and view-only mode leave their
     /// keys to the status row (`widgets::status::status_line`), so the composer paints no hint
-    /// row for them; the question, waiting and editing states paint the input rows instead.
+    /// row for them; the question, waiting and editing states paint the input rows instead. An
+    /// interaction keeps its keys on a banner row above the editor, so it paints no hint row
+    /// either and the editor keeps the row the answer is typed on.
     fn hint_fixtures() -> Vec<(&'static str, App, bool)> {
         let access_panel = |identity: RemoteAccess,
                             created_token: Option<RemoteCreatedGrant>,
@@ -972,7 +993,7 @@ mod tests {
                 false,
             ),
             ("view-only guest", view_only, false),
-            ("permission interaction", permission, true),
+            ("permission interaction", permission, false),
             ("tab hint", connecting, true),
             ("question interaction", question, false),
             ("waiting without a hint", waiting, false),
@@ -1122,19 +1143,7 @@ mod tests {
             Some(legacy_access_panel_controls(panel))
         } else {
             match app.state {
-                RunState::Editing | RunState::Running => None,
-                RunState::AwaitingInteraction => {
-                    match app.current_interaction().map(UiInteractionRequest::kind) {
-                        Some(InteractionKind::Permission { .. }) => Some(
-                            " a Allow once · s Allow session · d Deny · Esc cancel ".to_owned(),
-                        ),
-                        Some(InteractionKind::PlanApproval { .. }) => Some(
-                            " 1 Execute · 2 Accept edits · 3 Keep planning · 4 Deny · Esc cancel "
-                                .to_owned(),
-                        ),
-                        Some(InteractionKind::Question { .. }) | None => None,
-                    }
-                }
+                RunState::Editing | RunState::Running | RunState::AwaitingInteraction => None,
                 _ => Some(format!(
                     " {} new · {} switch · {} close · Ctrl+W delete word · Esc/q close ",
                     keymap_keys.display_keys(keymap::TAB_NEW),

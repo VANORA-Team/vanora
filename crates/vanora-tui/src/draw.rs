@@ -636,9 +636,14 @@ pub(crate) fn draw(
     // draws it under the editor rows. The dock still owns those rows, so the box and the menu move
     // up together instead of the box growing taller.
     let autocomplete_start_row = footer_start_row.saturating_sub(autocomplete_rows);
+    // The interaction's prompt and key hints own rows above the editor box, so an ask or a
+    // permission prompt never takes the row the answer is typed on.
+    let interaction_rows_ = widgets::composer::interaction_banner(app);
+    let interaction_hint_rows = interaction_rows_.len();
     let editor_bottom_row = autocomplete_start_row.saturating_sub(1);
     let editor_top_row = editor_bottom_row.saturating_sub(input_rows + 1);
-    let pending_start_row = editor_top_row.saturating_sub(pending_rows);
+    let hint_row = editor_top_row.saturating_sub(interaction_hint_rows);
+    let pending_start_row = hint_row.saturating_sub(pending_rows);
     let editor_content_start = editor_top_row.saturating_add(1);
     // The prompt rows the frame paints, reported so a press can map its cell back to the prompt.
     let prompt_input = prompt_layout.as_ref().map(|_| EditorInputHit {
@@ -846,6 +851,12 @@ pub(crate) fn draw(
         paint_line(frame, pending_start_row.saturating_add(offset), line);
     }
 
+    for (offset, line) in widgets::composer::pad_rows_left(interaction_rows_, editor_padding)
+        .into_iter()
+        .enumerate()
+    {
+        paint_line(frame, hint_row.saturating_add(offset), line);
+    }
     paint_line(
         frame,
         editor_top_row,

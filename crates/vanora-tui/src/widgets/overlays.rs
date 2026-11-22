@@ -15,13 +15,13 @@ use ratatui::{style::Modifier, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
-    MODEL_CATALOG_REFRESH_FAILED, ModelScope, ModelThinkingLevelChoice, ModelThinkingStage,
-    PermissionPreset, PickerMouseActivate, PickerMouseHits, PickerMousePanel, PickerMouseRow,
-    PickerMouseTarget, SCOPED_MODELS_VISIBLE, ScopedModelsEditor, ScopedModelsEditorItem,
-    SessionPicker, SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection,
-    ToolCallDetails, display_width, distinct_model_name, filtered_scoped_models_indices, keymap,
-    login, model_picker_identity, model_thinking_level_choices, permission_preset_description,
+    App, BranchPicker, BranchPickerKind, BranchPickerRow, LineEditor, MODEL_CATALOG_REFRESH_FAILED,
+    ModelScope, ModelThinkingLevelChoice, ModelThinkingStage, PermissionPreset,
+    PickerMouseActivate, PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget,
+    SCOPED_MODELS_VISIBLE, ScopedModelsEditor, ScopedModelsEditorItem, SessionPicker,
+    SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, ToolCallDetails,
+    display_width, distinct_model_name, filtered_scoped_models_indices, keymap, login,
+    model_picker_identity, model_thinking_level_choices, permission_preset_description,
     permission_preset_label, sanitize_single_line, sanitize_terminal_text,
     scoped_selection_is_enabled, session_picker_item_label, session_picker_item_stats,
     session_picker_tree_prefixes, settings_row_value, streaming_arguments_preview, theme,
@@ -157,7 +157,9 @@ fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) {
     if app.access_panel.is_none() && app.durable_panel.is_none() {
         push_block(lines, live_bash(app, width));
         push_block(lines, streaming_tool_calls(app, width));
-        push_block(lines, interaction(app));
+        // The interaction itself is painted by the dock: its prompt and key hints sit above the
+        // editor, so asking a question or a permission never replaces the row the reader types on,
+        // and the transcript keeps the history it scrolled to.
     }
 }
 
@@ -567,19 +569,6 @@ fn select_row_with_cursor(
     }
 }
 
-/// `content` as one row per newline, each row carrying `style`; a span never carries a line break.
-fn styled_rows(style: ratatui::style::Style, content: &str) -> Vec<Line<'static>> {
-    content
-        .split('\n')
-        .map(|row| text::line(vec![text::span(style, row.to_owned())]))
-        .collect()
-}
-
-/// Rows that carry no theme color, as the interaction prompt text was appended.
-fn plain_rows(content: &str) -> Vec<Line<'static>> {
-    styled_rows(theme::style(None, None), content)
-}
-
 fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
     let details_key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
     let mut rows = Vec::new();
@@ -614,68 +603,6 @@ fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
             &details_key,
             app.output_pad.min(1),
         ));
-    }
-    block(rows)
-}
-
-fn interaction(app: &App) -> Vec<Line<'static>> {
-    let Some(request) = app.current_interaction() else {
-        return Vec::new();
-    };
-    let mut rows = vec![text::line(vec![text::plain("── Agent interaction ──")])];
-    match request.kind() {
-        InteractionKind::Question { question, choices } => {
-            rows.extend(plain_rows(&sanitize_terminal_text(question)));
-            for (index, choice) in choices.iter().enumerate() {
-                let marker = if index == app.interaction_choice {
-                    "›"
-                } else {
-                    " "
-                };
-                rows.push(text::line(vec![text::plain(format!(
-                    " {marker} {}. {}",
-                    index + 1,
-                    sanitize_terminal_text(choice)
-                ))]));
-            }
-            rows.push(text::line(vec![text::plain(
-                "Type a custom answer · Shift+Enter for a new line · Enter to answer.",
-            )]));
-        }
-        InteractionKind::Permission { tool_name, input } => {
-            let input = serde_json::to_string_pretty(&input).unwrap_or_else(|_| "{}".to_owned());
-            rows.extend(plain_rows(&format!(
-                "Allow tool {} with input:",
-                sanitize_terminal_text(tool_name)
-            )));
-            rows.extend(plain_rows(&sanitize_terminal_text(&input)));
-            for (index, choice) in ["Allow once", "Allow session", "Deny"].iter().enumerate() {
-                let marker = if index == app.interaction_choice {
-                    "›"
-                } else {
-                    " "
-                };
-                rows.push(text::line(vec![text::plain(format!(" {marker} {choice}"))]));
-            }
-            rows.push(text::line(vec![text::plain(
-                "Press a/s/d or ↑/↓ and Enter.",
-            )]));
-        }
-        InteractionKind::PlanApproval { plan } => {
-            rows.extend(plain_rows(&sanitize_terminal_text(plan)));
-            for (index, (_, label)) in crate::PLAN_APPROVAL_CHOICES.iter().enumerate() {
-                let marker = if index == app.interaction_choice {
-                    "›"
-                } else {
-                    " "
-                };
-                rows.push(text::line(vec![text::plain(format!(
-                    " {marker} {}. {label}",
-                    index + 1
-                ))]));
-            }
-            rows.push(text::line(vec![text::plain("Press 1-4 or ↑/↓ and Enter.")]));
-        }
     }
     block(rows)
 }
@@ -5760,66 +5687,8 @@ mod tests {
                 overlay.push_str(&text::to_ansi(&rows));
             }
         }
-        if app.access_panel.is_none()
-            && app.durable_panel.is_none()
-            && let Some(request) = app.current_interaction()
-        {
-            overlay.push_str("\n── Agent interaction ──\n");
-            match request.kind() {
-                InteractionKind::Question { question, choices } => {
-                    overlay.push_str(&sanitize_terminal_text(question));
-                    overlay.push('\n');
-                    for (index, choice) in choices.iter().enumerate() {
-                        let marker = if index == app.interaction_choice {
-                            "›"
-                        } else {
-                            " "
-                        };
-                        overlay.push_str(&format!(
-                            " {marker} {}. {}\n",
-                            index + 1,
-                            sanitize_terminal_text(choice)
-                        ));
-                    }
-                    overlay.push_str(
-                        "Type a custom answer · Shift+Enter for a new line · Enter to answer.\n",
-                    );
-                }
-                InteractionKind::Permission { tool_name, input } => {
-                    let input =
-                        serde_json::to_string_pretty(&input).unwrap_or_else(|_| "{}".to_owned());
-                    overlay.push_str(&format!(
-                        "Allow tool {} with input:\n{}\n",
-                        sanitize_terminal_text(tool_name),
-                        sanitize_terminal_text(&input)
-                    ));
-                    for (index, choice) in
-                        ["Allow once", "Allow session", "Deny"].iter().enumerate()
-                    {
-                        let marker = if index == app.interaction_choice {
-                            "›"
-                        } else {
-                            " "
-                        };
-                        overlay.push_str(&format!(" {marker} {}\n", choice));
-                    }
-                    overlay.push_str("Press a/s/d or ↑/↓ and Enter.\n");
-                }
-                InteractionKind::PlanApproval { plan } => {
-                    overlay.push_str(&sanitize_terminal_text(plan));
-                    overlay.push('\n');
-                    for (index, (_, label)) in crate::PLAN_APPROVAL_CHOICES.iter().enumerate() {
-                        let marker = if index == app.interaction_choice {
-                            "›"
-                        } else {
-                            " "
-                        };
-                        overlay.push_str(&format!(" {marker} {}. {label}\n", index + 1));
-                    }
-                    overlay.push_str("Press 1-4 or ↑/↓ and Enter.\n");
-                }
-            }
-        }
+        // The interaction is painted by the dock above the editor, not by the document, so the
+        // overlay carries no interaction rows: asking a question never moves the history.
         if let Some(picker) = &app.thinking_picker {
             overlay.push('\n');
             overlay.push_str(&legacy_picker_border(width));
