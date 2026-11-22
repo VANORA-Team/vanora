@@ -7,6 +7,7 @@ mod grep;
 mod ls;
 mod process;
 mod read;
+mod web;
 mod write;
 
 use self::{
@@ -533,6 +534,20 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
+            name: "web_fetch".to_owned(),
+            description: "Fetch an http(s) URL and return bounded text. HTML is converted to plain text. Private and local addresses are refused. Read-only.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"url":{"type":"string","minLength":1},"prompt":{"type":"string"}},"required":["url"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "web_search".to_owned(),
+            description: "Search the web through the configured backend and return titles, URLs, and snippets. Read-only. Set VANORA_SEARCH_URL (and optionally VANORA_SEARCH_API_KEY) to configure the backend.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
             name: "codemode".to_owned(),
             description: crate::codemode::create_description(&[], None, None),
             input_schema: json!({
@@ -980,6 +995,18 @@ where
             .await;
             return result;
         }
+        "web_search" => {
+            return match Box::pin(web::search(&call.input, cancellation)).await {
+                Ok(text) => finalize_tool_result(ToolResult::text(text, false)),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        "web_fetch" => {
+            return match Box::pin(web::fetch(&call.input, cancellation)).await {
+                Ok(text) => finalize_tool_result(ToolResult::text(text, false)),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
         "agent" => {
             return match Box::pin(run_task_tool(
                 "start",
@@ -1146,6 +1173,8 @@ pub(crate) fn is_stateless_tool(name: &str) -> bool {
                 | "ask"
                 | "lsp"
                 | "lsp_diagnostics"
+                | "web_fetch"
+                | "web_search"
         )
 }
 

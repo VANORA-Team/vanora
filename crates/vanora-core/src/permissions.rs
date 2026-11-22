@@ -169,6 +169,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         "goal" | "todo" | "exit_plan_mode" => ToolCapability::State,
         "write" | "edit" => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
+        "web_fetch" | "web_search" => ToolCapability::ReadOnly,
         "process" => match input_action(input) {
             Some("read" | "status") => ToolCapability::ReadOnly,
             _ => ToolCapability::Shell,

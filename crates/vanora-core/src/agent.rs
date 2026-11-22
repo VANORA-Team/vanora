@@ -1798,7 +1798,17 @@ async fn run_prompt_inner(
             && tool_calls.iter().all(|call| {
                 matches!(
                     call.name.as_str(),
-                    "read" | "grep" | "find" | "ls" | "write" | "edit" | "bash" | "process" | "ask"
+                    "read"
+                        | "grep"
+                        | "find"
+                        | "ls"
+                        | "write"
+                        | "edit"
+                        | "bash"
+                        | "process"
+                        | "ask"
+                        | "web_fetch"
+                        | "web_search"
                 ) || call.name.starts_with("mcp__")
             });
         // The budget is checked before each tool execution, but the wrap-up

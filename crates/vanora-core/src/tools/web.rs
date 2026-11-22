@@ -1,0 +1,258 @@
+//! Minimal `web_fetch`: fetch a URL, bound the response, and return text.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use serde_json::Value;
+
+use crate::CancellationToken;
+
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Result<String> {
+    let raw = input
+        .get("url")
+        .and_then(Value::as_str)
+        .context("web_fetch requires a string `url`")?;
+    let url = reqwest::Url::parse(raw).with_context(|| format!("invalid URL {raw:?}"))?;
+    validate_url(&url).await?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .context("build web_fetch client")?;
+    let request = client.get(url.clone()).send();
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => bail!("web_fetch cancelled"),
+        response = request => response.context("web_fetch request failed")?,
+    };
+    if !response.status().is_success() {
+        bail!("web_fetch returned HTTP {}", response.status());
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_html = content_type.contains("text/html") || content_type.contains("application/xhtml");
+    let is_text =
+        is_html || content_type.starts_with("text/") || content_type.contains("application/json");
+    if !is_text {
+        bail!("web_fetch does not return content type {content_type:?}");
+    }
+
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = tokio::select! {
+        _ = cancellation.cancelled() => bail!("web_fetch cancelled"),
+        chunk = stream.next() => chunk,
+    } {
+        let chunk = chunk.context("read web_fetch response")?;
+        if body.len() + chunk.len() > MAX_BYTES {
+            bail!(
+                "web_fetch response exceeds {} MiB",
+                MAX_BYTES / (1024 * 1024)
+            );
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&body);
+    Ok(if is_html {
+        html_to_text(&text)
+    } else {
+        text.into_owned()
+    })
+}
+
+async fn validate_url(url: &reqwest::Url) -> Result<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("web_fetch only supports http and https");
+    }
+    let host = url.host_str().context("web_fetch URL has no host")?;
+    if host.eq_ignore_ascii_case("localhost") {
+        bail!("web_fetch refuses localhost");
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        ensure_public_ip(ip)?;
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolve web_fetch host {host:?}"))?;
+    let mut any = false;
+    for address in addresses {
+        any = true;
+        ensure_public_ip(address.ip())?;
+    }
+    if !any {
+        bail!("web_fetch host {host:?} did not resolve");
+    }
+    Ok(())
+}
+
+fn ensure_public_ip(ip: IpAddr) -> Result<()> {
+    let private = match ip {
+        IpAddr::V4(ip) => is_private_v4(ip),
+        IpAddr::V6(ip) => is_private_v6(ip),
+    };
+    if private {
+        bail!("web_fetch refuses private or local address {ip}");
+    }
+    Ok(())
+}
+
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+}
+
+fn is_private_v6(ip: Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || ip.is_multicast()
+}
+
+fn html_to_text(html: &str) -> String {
+    let mut output = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        output.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            break;
+        };
+        let tag = rest[start + 1..start + end].trim().to_ascii_lowercase();
+        let name = tag.split_whitespace().next().unwrap_or("");
+        if matches!(name, "script" | "style") {
+            let closing = format!("</{name}");
+            let Some(close_start) = rest[start + end + 1..].to_ascii_lowercase().find(&closing)
+            else {
+                break;
+            };
+            let after = start + end + 1 + close_start;
+            let Some(close_end) = rest[after..].find('>') else {
+                break;
+            };
+            rest = &rest[after + close_end + 1..];
+            continue;
+        }
+        if matches!(
+            name,
+            "p" | "br" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        ) {
+            output.push('\n');
+        }
+        rest = &rest[start + end + 1..];
+    }
+    output.push_str(rest);
+    let decoded = output
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    decoded
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Search through an operator-configured JSON backend. The endpoint receives
+/// `{"query", "limit"}` and returns `{"results":[{"title","url","snippet"}]}`.
+pub(crate) async fn search(input: &Value, cancellation: &CancellationToken) -> Result<String> {
+    let query = input
+        .get("query")
+        .and_then(Value::as_str)
+        .filter(|query| !query.trim().is_empty())
+        .context("web_search requires a non-empty string `query`")?;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 20);
+    let endpoint = std::env::var("VANORA_SEARCH_URL")
+        .context("web_search backend is not configured; set VANORA_SEARCH_URL")?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("build web_search client")?;
+    let mut request = client
+        .post(endpoint)
+        .json(&serde_json::json!({"query": query.trim(), "limit": limit}));
+    if let Ok(key) = std::env::var("VANORA_SEARCH_API_KEY") {
+        request = request.bearer_auth(key);
+    }
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => bail!("web_search cancelled"),
+        response = request.send() => response.context("web_search request failed")?,
+    };
+    if !response.status().is_success() {
+        bail!("web_search returned HTTP {}", response.status());
+    }
+    let value: Value = response.json().await.context("parse web_search response")?;
+    format_search_results(&value)
+}
+
+fn format_search_results(value: &Value) -> Result<String> {
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .context("web_search response is missing a `results` array")?;
+    if results.is_empty() {
+        return Ok("No search results.".to_owned());
+    }
+    let mut output = String::new();
+    for (index, result) in results.iter().enumerate() {
+        let title = result
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("(untitled)");
+        let url = result.get("url").and_then(Value::as_str).unwrap_or("");
+        let snippet = result.get("snippet").and_then(Value::as_str).unwrap_or("");
+        output.push_str(&format!("{}. {title}\n   {url}\n   {snippet}\n", index + 1));
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_private_addresses() {
+        for host in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "::1", "fd00::1"] {
+            let ip: IpAddr = host.parse().expect("ip");
+            assert!(ensure_public_ip(ip).is_err(), "{host}");
+        }
+        assert!(ensure_public_ip("93.184.216.34".parse().expect("ip")).is_ok());
+    }
+
+    #[test]
+    fn formats_search_results() {
+        let value = serde_json::json!({
+            "results": [{"title": "Example", "url": "https://example.com", "snippet": "A result"}]
+        });
+        let text = format_search_results(&value).expect("format");
+        assert!(text.contains("Example"));
+        assert!(text.contains("https://example.com"));
+        assert!(text.contains("A result"));
+    }
+
+    #[test]
+    fn strips_tags_scripts_and_entities() {
+        let text = html_to_text("<h1>Title</h1><script>bad()</script><p>One &amp; two</p>");
+        assert_eq!(text, "Title\nOne & two");
+    }
+}
