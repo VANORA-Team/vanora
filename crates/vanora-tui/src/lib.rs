@@ -2452,8 +2452,8 @@ const CLIPBOARD_COPY_FAILED_FLASH: &str = "Copy failed";
 const USER_MESSAGE_BACKGROUND_TOKEN: &str = "userMessageBg";
 const THINKING_START_MARKER: &str = "\u{e000}vanora-thinking:start\u{e001}";
 const THINKING_END_MARKER: &str = "\u{e000}vanora-thinking:end\u{e001}";
-/// A collapsible compaction or branch summary card; the payload after the prefix is
-/// `<kind>:<tokensBefore>:<entry id>`.
+/// A collapsible compaction, branch, or skill card; the payload after the prefix is
+/// `<kind>:<tokensBefore>:<entry id>` and a skill card appends `<name>` as a fourth field.
 const SUMMARY_CARD_START_MARKER_PREFIX: &str = "\u{e000}vanora-summary-card:";
 const SUMMARY_CARD_END_MARKER: &str = "\u{e000}vanora-summary-card:end\u{e001}";
 /// How many rendered tool cards the transcript keeps; a long session paints many more.
@@ -4336,26 +4336,54 @@ fn transcript_image_marker(index: usize) -> String {
 }
 
 /// The marker that opens one collapsible summary card in the transcript text.
-fn summary_card_marker(kind: SummaryCardKind, tokens_before: u64, id: EntryId) -> String {
+fn summary_card_marker(
+    kind: SummaryCardKind,
+    tokens_before: u64,
+    id: EntryId,
+    name: &str,
+) -> String {
+    let name = match kind {
+        SummaryCardKind::Skill => format!(":{}", encode_summary_card_name(name)),
+        SummaryCardKind::Compaction | SummaryCardKind::Branch => String::new(),
+    };
     format!(
-        "{SUMMARY_CARD_START_MARKER_PREFIX}{}:{tokens_before}:{id}{TOOL_DETAIL_MARKER_SUFFIX}",
+        "{SUMMARY_CARD_START_MARKER_PREFIX}{}:{tokens_before}:{id}{name}{TOOL_DETAIL_MARKER_SUFFIX}",
         kind.marker_name()
     )
 }
 
 /// The card a summary marker names, as the parser reads it back from the text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct SummaryCard {
     kind: SummaryCardKind,
     tokens_before: u64,
     id: EntryId,
+    /// A skill card's name; the summary kinds leave it empty.
+    name: String,
 }
 
-/// Which summary a card carries; the two share pi's collapsible card and differ in their label.
+impl SummaryCard {
+    /// The one-line title a collapsed card shows.
+    fn collapsed_title(&self) -> String {
+        self.kind
+            .summary_title(self.tokens_before)
+            .unwrap_or_else(|| self.name.clone())
+    }
+
+    /// The bold heading an open card shows above its body.
+    fn heading(&self) -> String {
+        self.kind
+            .summary_heading(self.tokens_before)
+            .unwrap_or_else(|| self.name.clone())
+    }
+}
+
+/// Which collapsible card a marker carries; they share pi's card frame and differ in their label.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SummaryCardKind {
     Compaction,
     Branch,
+    Skill,
 }
 
 impl SummaryCardKind {
@@ -4363,6 +4391,7 @@ impl SummaryCardKind {
         match self {
             Self::Compaction => "compaction",
             Self::Branch => "branch",
+            Self::Skill => "skill",
         }
     }
 
@@ -4370,6 +4399,7 @@ impl SummaryCardKind {
         match name {
             "compaction" => Some(Self::Compaction),
             "branch" => Some(Self::Branch),
+            "skill" => Some(Self::Skill),
             _ => None,
         }
     }
@@ -4378,55 +4408,108 @@ impl SummaryCardKind {
         match self {
             Self::Compaction => "[compaction]",
             Self::Branch => "[branch]",
+            Self::Skill => "[skill]",
         }
     }
 
     /// pi's collapsed line: a compaction names the tokens it replaced, a branch summary does not.
-    fn collapsed_title(self, tokens_before: u64) -> String {
+    ///
+    /// A skill card has no summary title; it shows its name instead.
+    fn summary_title(self, tokens_before: u64) -> Option<String> {
         match self {
             Self::Compaction if tokens_before > 0 => {
-                format!("Compacted from {tokens_before} tokens")
+                Some(format!("Compacted from {tokens_before} tokens"))
             }
-            Self::Compaction => "Compacted".to_owned(),
-            Self::Branch => "Branch summary".to_owned(),
+            Self::Compaction => Some("Compacted".to_owned()),
+            Self::Branch => Some("Branch summary".to_owned()),
+            Self::Skill => None,
         }
     }
 
-    /// pi's markdown heading above the summary body.
-    fn heading(self, tokens_before: u64) -> String {
+    /// pi's markdown heading above the summary body, which a skill card replaces with its name.
+    fn summary_heading(self, tokens_before: u64) -> Option<String> {
         match self {
-            Self::Branch => "Branch Summary".to_owned(),
-            Self::Compaction => self.collapsed_title(tokens_before),
+            Self::Branch => Some("Branch Summary".to_owned()),
+            Self::Compaction => self.summary_title(tokens_before),
+            Self::Skill => None,
         }
     }
 }
 
-/// Reads the `<kind>:<tokensBefore>:<entry id>` payload between the marker prefix and suffix.
+/// Reads the `<kind>:<tokensBefore>:<entry id>[:<skill name>]` payload between the marker prefix
+/// and suffix. Older markers without the skill name field keep parsing.
 fn summary_card_from_marker(marker: &str) -> Option<SummaryCard> {
-    let mut fields = marker.splitn(3, ':');
+    let mut fields = marker.splitn(4, ':');
     let kind = SummaryCardKind::from_marker_name(fields.next()?)?;
     let tokens_before = fields.next()?.parse::<u64>().ok()?;
     let id = fields.next()?.parse::<EntryId>().ok()?;
+    let name = match kind {
+        SummaryCardKind::Skill => decode_summary_card_name(fields.next()?)?,
+        SummaryCardKind::Compaction | SummaryCardKind::Branch => String::new(),
+    };
     Some(SummaryCard {
         kind,
         tokens_before,
         id,
+        name,
     })
 }
 
-/// The card rows of a collapsed summary: pi's bold label, a blank row, then its one-line summary
-/// and the key that opens it.
+/// Encodes a skill name into one marker field: bytes outside the marker-safe set become `%XX`, so
+/// a name cannot end the marker or add a field.
+fn encode_summary_card_name(name: &str) -> String {
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Reverses [`encode_summary_card_name`]; a malformed field decodes to `None` and the marker is
+/// dropped as invalid.
+fn decode_summary_card_name(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = encoded.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The card rows of a collapsed summary: pi's bold label and one summary row naming its title and
+/// the key that opens it. A skill card puts its label, name, and hint on one row.
 fn summary_card_collapsed_rows(card: &SummaryCard, expand_key: &str) -> Vec<Line<'static>> {
-    let label = widgets::text::line(vec![widgets::text::span(
-        theme::fg("customMessageLabel").add_modifier(Modifier::BOLD),
-        card.kind.label(),
-    )]);
-    let text_style = theme::fg("customMessageText");
-    let summary = widgets::text::line(vec![
+    let label = |text: &'static str| {
         widgets::text::span(
-            text_style,
-            format!("{} (", card.kind.collapsed_title(card.tokens_before)),
-        ),
+            theme::fg("customMessageLabel").add_modifier(Modifier::BOLD),
+            text,
+        )
+    };
+    let text_style = theme::fg("customMessageText");
+    if card.kind == SummaryCardKind::Skill {
+        return vec![widgets::text::line(vec![
+            label(card.kind.label()),
+            widgets::text::span(text_style, format!(" {}", card.name)),
+            widgets::text::span(text_style, " ("),
+            widgets::text::span(theme::fg("dim"), expand_key.to_lowercase()),
+            widgets::text::span(text_style, " to expand)"),
+        ])];
+    }
+    let label = widgets::text::line(vec![label(card.kind.label())]);
+    let summary = widgets::text::line(vec![
+        widgets::text::span(text_style, format!("{} (", card.collapsed_title())),
         widgets::text::span(theme::fg("dim"), expand_key.to_lowercase()),
         widgets::text::span(text_style, " to expand)"),
     ]);
@@ -4439,7 +4522,7 @@ fn summary_card_collapsed_rows(card: &SummaryCard, expand_key: &str) -> Vec<Line
 }
 
 /// The rows an open summary card starts with: pi's bold label, a blank row, and the bold heading
-/// above the markdown body that follows them.
+/// above the markdown body that follows them. A skill card's heading is its name.
 fn summary_card_expanded_header_rows(card: &SummaryCard) -> Vec<Line<'static>> {
     let label = widgets::text::line(vec![widgets::text::span(
         theme::fg("customMessageLabel").add_modifier(Modifier::BOLD),
@@ -4447,7 +4530,7 @@ fn summary_card_expanded_header_rows(card: &SummaryCard) -> Vec<Line<'static>> {
     )]);
     let heading = widgets::text::line(vec![widgets::text::span(
         theme::fg("customMessageText").add_modifier(Modifier::BOLD),
-        card.kind.heading(card.tokens_before),
+        card.heading(),
     )]);
     vec![
         label,

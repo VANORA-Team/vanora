@@ -6755,6 +6755,147 @@ fn summary_card_hint_names_the_configured_expand_key_in_lowercase() {
 }
 
 #[test]
+fn submitted_skill_commands_render_as_collapsed_skill_cards() {
+    init_test_theme();
+    let mut app = test_app();
+    run::append_submitted_prompt(&mut app.transcript, "/skill:review check the diff", "", 0);
+
+    let (rows, _, hits) = render_summary_cards(&app);
+    let collapsed = rows.join("\n");
+    assert!(
+        collapsed.contains("[skill] review (ctrl+o to expand)"),
+        "the skill card starts collapsed: {collapsed}"
+    );
+    assert!(
+        !collapsed.contains("check the diff"),
+        "the arguments stay hidden until the card opens: {collapsed}"
+    );
+    assert!(
+        !collapsed.contains("/skill:review"),
+        "the submitted command is not repeated as a user message: {collapsed}"
+    );
+    let title_row = rows
+        .iter()
+        .position(|row| row.contains("[skill] review"))
+        .expect("the skill card title row");
+    let card_id = hits
+        .iter()
+        .find_map(|(card, row)| (*row == title_row).then_some(*card))
+        .expect("a click on the title row opens the card");
+
+    app.toggle_summary_card(card_id);
+    let (rows, _, _) = render_summary_cards(&app);
+    let expanded = rows.join("\n");
+    assert!(expanded.contains("[skill]"));
+    assert!(expanded.contains("review"));
+    assert!(
+        expanded.contains("check the diff"),
+        "the open card shows the skill arguments: {expanded}"
+    );
+
+    app.toggle_summary_card(card_id);
+    let (rows, _, _) = render_summary_cards(&app);
+    assert_eq!(
+        rows.join("\n"),
+        collapsed,
+        "a second click on the card collapses it again"
+    );
+}
+
+#[test]
+fn resumed_skill_blocks_render_as_skill_cards_without_their_xml_tags() {
+    init_test_theme();
+    let entry = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: None,
+        created_at_ms: 0,
+        kind: "message".to_owned(),
+        data: json!({
+            "type": "user",
+            "payload": "<skill name=\"review\" location=\"/tmp/review/SKILL.md\">\nReferences are relative to /tmp/review.\n\nReview the diff carefully.\n</skill>\n\nfocus on tests"
+        }),
+    };
+    let entry_id = entry.id;
+    let snapshot = vanora_core::SessionSnapshot {
+        id: vanora_core::SessionId::new(),
+        created_at_ms: 0,
+        metadata: vanora_core::SessionMetadata::empty(),
+        active_leaf: Some(entry_id),
+        entries: vec![entry],
+    };
+    let mut app = test_app();
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+
+    let (rows, _, hits) = render_summary_cards(&app);
+    let collapsed = rows.join("\n");
+    assert!(
+        collapsed.contains("[skill] review (ctrl+o to expand)"),
+        "the resumed skill starts collapsed: {collapsed}"
+    );
+    assert!(
+        !collapsed.contains("<skill") && !collapsed.contains("</skill>"),
+        "the card drops the XML shell: {collapsed}"
+    );
+    assert!(
+        !collapsed.contains("Review the diff carefully"),
+        "the body stays hidden until the card opens: {collapsed}"
+    );
+    let title_row = rows
+        .iter()
+        .position(|row| row.contains("[skill] review"))
+        .expect("the resumed skill card title row");
+    assert!(
+        hits.contains(&(entry_id, title_row)),
+        "the resumed card keeps its entry as the click target: {hits:?}"
+    );
+
+    app.toggle_all_tool_details();
+    let (rows, _, _) = render_summary_cards(&app);
+    let expanded = rows.join("\n");
+    assert!(expanded.contains("References are relative to /tmp/review."));
+    assert!(expanded.contains("Review the diff carefully."));
+    assert!(
+        expanded.contains("focus on tests"),
+        "the arguments after the closing tag stay in the card: {expanded}"
+    );
+    assert!(!expanded.contains("</skill>"));
+}
+
+#[test]
+fn prompts_that_are_not_skill_invocations_stay_user_messages() {
+    init_test_theme();
+    let mut app = test_app();
+    run::append_submitted_prompt(&mut app.transcript, "a plain prompt", "", 0);
+    let (rows, _, _) = render_summary_cards(&app);
+    let text = rows.join("\n");
+    assert!(text.contains("a plain prompt"), "{text}");
+    assert!(!text.contains("[skill]"), "{text}");
+
+    let unterminated = vanora_core::SessionEntry {
+        id: vanora_core::EntryId::new(),
+        parent_id: None,
+        created_at_ms: 0,
+        kind: "message".to_owned(),
+        data: json!({"type": "user", "payload": "<skill name=\"review\">\nunterminated"}),
+    };
+    let snapshot = vanora_core::SessionSnapshot {
+        id: vanora_core::SessionId::new(),
+        created_at_ms: 0,
+        metadata: vanora_core::SessionMetadata::empty(),
+        active_leaf: Some(unterminated.id),
+        entries: vec![unterminated],
+    };
+    app.transcript = transcript_from_snapshot(&snapshot).unwrap();
+    let (rows, _, _) = render_summary_cards(&app);
+    let text = rows.join("\n");
+    assert!(
+        text.contains("unterminated"),
+        "a skill block without its closing tag falls back to a user message: {text}"
+    );
+    assert!(!text.contains("[skill]"), "{text}");
+}
+
+#[test]
 fn session_tree_entry_text_marks_roles_kinds_and_labels() {
     let tools = HashMap::from([("call-1".to_owned(), "read".to_owned())]);
     let (text, label) = session_tree_entry_text(

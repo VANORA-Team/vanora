@@ -45,13 +45,17 @@ pub(crate) fn transcript_from_snapshot(
                         .is_some_and(|images| !images.is_empty());
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
-                    let image_marker = if has_images { " [image]" } else { "" };
-                    append_user_transcript_message(
-                        &mut transcript,
-                        &text,
-                        image_marker,
-                        preferences::current().output_pad.min(1),
-                    );
+                    if let Some((name, content)) = parse_skill_message(&text) {
+                        append_skill_card(&mut transcript, entry.id, name, &content);
+                    } else {
+                        let image_marker = if has_images { " [image]" } else { "" };
+                        append_user_transcript_message(
+                            &mut transcript,
+                            &text,
+                            image_marker,
+                            preferences::current().output_pad.min(1),
+                        );
+                    }
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }
@@ -145,6 +149,33 @@ pub(crate) fn transcript_from_snapshot(
     Ok(transcript)
 }
 
+/// The name and body of a user message that starts with pi's `<skill name="…">…</skill>` block.
+///
+/// The outer tags are dropped and any text after the closing tag is kept as the invocation's
+/// arguments, so the card shows everything the user asked for. `None` means the message stays a
+/// normal user message.
+pub(crate) fn parse_skill_message(text: &str) -> Option<(&str, String)> {
+    const CLOSE_TAG: &str = "</skill>";
+    let rest = text.strip_prefix("<skill ")?;
+    let rest = rest.strip_prefix("name=\"")?;
+    let name_end = rest.find('"')?;
+    let name = &rest[..name_end];
+    if name.is_empty() {
+        return None;
+    }
+    let open_end = rest[name_end + 1..].find('>')? + name_end + 1;
+    let body_and_args = &rest[open_end + 1..];
+    let close_start = body_and_args.find(CLOSE_TAG)?;
+    let body = body_and_args[..close_start].trim();
+    let args = body_and_args[close_start + CLOSE_TAG.len()..].trim();
+    let content = match (body.is_empty(), args.is_empty()) {
+        (true, _) => args.to_owned(),
+        (false, true) => body.to_owned(),
+        (false, false) => format!("{body}\n\n{args}"),
+    };
+    Some((name, content))
+}
+
 /// Appends a summary entry as pi's collapsible card: the marker that names the card and its
 /// entry, the markdown summary the open card shows, and the end marker.
 ///
@@ -157,12 +188,38 @@ pub(crate) fn append_summary_card(
     tokens_before: u64,
     summary: &str,
 ) {
+    append_summary_card_with_name(transcript, kind, id, tokens_before, "", summary);
+}
+
+/// Appends a skill invocation as the same collapsible card, with the skill name in its marker.
+pub(crate) fn append_skill_card(
+    transcript: &mut Transcript,
+    id: EntryId,
+    name: &str,
+    content: &str,
+) {
+    append_summary_card_with_name(transcript, SummaryCardKind::Skill, id, 0, name, content);
+}
+
+fn append_summary_card_with_name(
+    transcript: &mut Transcript,
+    kind: SummaryCardKind,
+    id: EntryId,
+    tokens_before: u64,
+    name: &str,
+    summary: &str,
+) {
     if !transcript.is_empty() && !transcript.ends_with('\n') {
         transcript.push('\n');
     }
     transcript.push('\n');
     transcript.begin_theme_style("customMessageText", Some("customMessageBg"));
-    transcript.push_escaped_str(&summary_card_marker(kind, tokens_before, id));
+    transcript.push_escaped_str(&summary_card_marker(
+        kind,
+        tokens_before,
+        id,
+        &sanitize_single_line(name),
+    ));
     let summary = sanitize_terminal_text(summary);
     if !summary.trim().is_empty() {
         transcript.begin_markdown();

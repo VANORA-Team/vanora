@@ -1,5 +1,36 @@
 use super::*;
 
+/// Appends the prompt a user submitted to the transcript.
+///
+/// A `/skill:<name>` command becomes a collapsible skill card showing the name and its arguments;
+/// every other prompt stays a normal user message. The session still receives `prompt` unchanged.
+pub(crate) fn append_submitted_prompt(
+    transcript: &mut Transcript,
+    prompt: &str,
+    attached: &str,
+    output_pad: usize,
+) {
+    if let Some((name, arguments)) = skill_command_parts(prompt) {
+        append_skill_card(transcript, EntryId::new(), name, arguments);
+    } else {
+        append_user_transcript_message(
+            transcript,
+            &sanitize_terminal_text(prompt),
+            attached,
+            output_pad,
+        );
+    }
+}
+
+/// Splits pi's `/skill:<name> <arguments>` prompt form into the skill name and its arguments.
+///
+/// An empty name is not a skill command, so its prompt stays a user message.
+fn skill_command_parts(prompt: &str) -> Option<(&str, &str)> {
+    let rest = prompt.strip_prefix("/skill:")?;
+    let (name, arguments) = rest.split_once(' ').unwrap_or((rest, ""));
+    (!name.is_empty()).then_some((name, arguments.trim()))
+}
+
 /// Persist one HTTP idle timeout choice and apply it to new HTTP clients.
 ///
 /// A failed save reports the error and leaves the settings row value unchanged.
@@ -1260,9 +1291,9 @@ pub async fn run() -> Result<()> {
                                         format!(" [{} image(s) attached]", pending_images.len())
                                     };
                                     let output_pad = tabs[active_tab].app.output_pad.min(1);
-                                    append_user_transcript_message(
+                                    append_submitted_prompt(
                                         &mut tabs[active_tab].app.transcript,
-                                        &sanitize_terminal_text(&prompt),
+                                        &prompt,
                                         &attached,
                                         output_pad,
                                     );
