@@ -69,13 +69,33 @@ pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Re
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build web_fetch client")?;
-    let request = client.get(url.clone()).send();
-    let response = tokio::select! {
-        _ = cancellation.cancelled() => bail!("web_fetch cancelled"),
-        response = request => response.context("web_fetch request failed")?,
+    let mut current = url.clone();
+    let mut redirects = 0;
+    let response = loop {
+        validate_url(&current).await?;
+        let request = client.get(current.clone()).send();
+        let response = tokio::select! {
+            _ = cancellation.cancelled() => bail!("web_fetch cancelled"),
+            response = request => response.context("web_fetch request failed")?,
+        };
+        if !response.status().is_redirection() {
+            break response;
+        }
+        if redirects >= 5 {
+            bail!("web_fetch exceeded the redirect limit");
+        }
+        redirects += 1;
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .context("web_fetch redirect is missing a Location header")?;
+        current = current
+            .join(location)
+            .with_context(|| format!("invalid web_fetch redirect {location:?}"))?;
     };
     if !response.status().is_success() {
         bail!("web_fetch returned HTTP {}", response.status());
