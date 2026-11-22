@@ -359,11 +359,9 @@ pub async fn run() -> Result<()> {
                 .iter()
                 .flat_map(|provider| provider.models.iter().cloned())
                 .collect::<Vec<_>>();
-            let selected = select_configured_default_model(
-                &candidates,
-                configured_default_model.as_deref(),
-            )
-            .or_else(|| vanora_core::select_configured_chat_model(&candidates));
+            let selected =
+                select_configured_default_model(&candidates, configured_default_model.as_deref())
+                    .or_else(|| vanora_core::select_configured_chat_model(&candidates));
             match selected {
                 Some((selected_provider, selected_model)) => {
                     let auth = vanora_core::apply_configured_model_auth(
@@ -848,8 +846,7 @@ pub async fn run() -> Result<()> {
             }
         }
         for tab in &mut tabs {
-            let login_open =
-                tab.app.login.is_some() || crate::im_setup::is_animating(&tab.app);
+            let login_open = tab.app.login.is_some() || crate::im_setup::is_animating(&tab.app);
             login::poll(&mut tab.app);
             if crate::im_setup::poll(&mut tab.app) {
                 changed = true;
@@ -1014,8 +1011,8 @@ pub async fn run() -> Result<()> {
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
                     let login_handled = login::handle_key(&mut tabs[active_tab].app, key);
-                    let im_handled =
-                        !login_handled && crate::im_setup::handle_key(&mut tabs[active_tab].app, key);
+                    let im_handled = !login_handled
+                        && crate::im_setup::handle_key(&mut tabs[active_tab].app, key);
                     let panel_handled = login_handled || im_handled;
                     let autocomplete_action = if panel_handled {
                         None

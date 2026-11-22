@@ -1021,10 +1021,7 @@ pub fn read_preferred_transport_at(path: &Path) -> Result<Option<PreferredTransp
         .with_context(|| format!("invalid transport in {}", path.display()))
 }
 
-fn edit_preferred_transport(
-    path: &Path,
-    transport: Option<PreferredTransport>,
-) -> Result<()> {
+fn edit_preferred_transport(path: &Path, transport: Option<PreferredTransport>) -> Result<()> {
     let existing = read_settings_text(path)?;
     let (bom, body) = match existing.as_deref() {
         Some(text) => split_settings_bom(text),
@@ -1061,16 +1058,9 @@ fn edit_preferred_transport(
 ///
 /// Other keys, unknown keys, and their original formatting are preserved. The
 /// file is replaced atomically only after the complete new document validates.
-pub fn persist_anthropic_extra_usage_warning_at(
-    path: &Path,
-    enabled: Option<bool>,
-) -> Result<()> {
-    edit_anthropic_extra_usage_warning(path, enabled).with_context(|| {
-        format!(
-            "save warnings.anthropicExtraUsage in {}",
-            path.display()
-        )
-    })
+pub fn persist_anthropic_extra_usage_warning_at(path: &Path, enabled: Option<bool>) -> Result<()> {
+    edit_anthropic_extra_usage_warning(path, enabled)
+        .with_context(|| format!("save warnings.anthropicExtraUsage in {}", path.display()))
 }
 
 /// Read `warnings.anthropicExtraUsage` from an explicit settings file.
@@ -1089,12 +1079,10 @@ pub fn read_anthropic_extra_usage_warning_at(path: &Path) -> Result<Option<bool>
     let Some(value) = warnings.get("anthropicExtraUsage") else {
         return Ok(None);
     };
-    value.as_bool().map(Some).with_context(|| {
-        format!(
-            "invalid warnings.anthropicExtraUsage in {}",
-            path.display()
-        )
-    })
+    value
+        .as_bool()
+        .map(Some)
+        .with_context(|| format!("invalid warnings.anthropicExtraUsage in {}", path.display()))
 }
 
 fn edit_anthropic_extra_usage_warning(path: &Path, enabled: Option<bool>) -> Result<()> {
@@ -2463,7 +2451,10 @@ mod tests {
         persist_preferred_transport_at(&path, Some(PreferredTransport::WebsocketCached))?;
 
         let saved = fs::read_to_string(&path)?;
-        assert!(saved.contains("\"transport\":\"websocket-cached\""), "{saved}");
+        assert!(
+            saved.contains("\"transport\":\"websocket-cached\""),
+            "{saved}"
+        );
         assert!(saved.contains("\"theme\":\"dark\""), "{saved}");
         assert!(saved.contains("\"unknown\":{\"keep\":true}"), "{saved}");
         assert_eq!(
@@ -2495,7 +2486,10 @@ mod tests {
         let path = directory.path().join("settings.json");
         write_settings(path.clone(), r#"{"transport":"carrier-pigeon"}"#)?;
         let error = read_preferred_transport_at(&path).unwrap_err();
-        assert!(format!("{error:#}").contains("invalid transport"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("invalid transport"),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -2584,10 +2578,7 @@ mod tests {
         let path = directory.path().join("settings.json");
         assert_eq!(read_install_telemetry_at(&path)?, None);
 
-        write_settings(
-            path.clone(),
-            r#"{"enableInstallTelemetry":"yes"}"#,
-        )?;
+        write_settings(path.clone(), r#"{"enableInstallTelemetry":"yes"}"#)?;
 
         let error = read_install_telemetry_at(&path).unwrap_err();
         assert!(
@@ -3382,18 +3373,10 @@ mod tests {
         let _guard = lock_http_idle_timeout();
         let directory = tempfile::tempdir()?;
         let user = directory.path().join("user");
-        for raw in [
-            "\"true\"",
-            "1",
-            "null",
-            "{\"enabled\":false}",
-            "[]",
-        ] {
+        for raw in ["\"true\"", "1", "null", "{\"enabled\":false}", "[]"] {
             write_settings(
                 user.join("settings.json"),
-                &format!(
-                    r#"{{"warnings":{{"anthropicExtraUsage":{raw}}},"theme":"dark"}}"#
-                ),
+                &format!(r#"{{"warnings":{{"anthropicExtraUsage":{raw}}},"theme":"dark"}}"#),
             )?;
             let settings = VanoraSettings::load(directory.path(), &user);
             assert!(
@@ -3423,10 +3406,7 @@ mod tests {
 
         assert_eq!(read_anthropic_extra_usage_warning_at(&path)?, Some(false));
         let saved = fs::read_to_string(&path)?;
-        assert!(
-            saved.contains(r#""anthropicExtraUsage":false"#),
-            "{saved}"
-        );
+        assert!(saved.contains(r#""anthropicExtraUsage":false"#), "{saved}");
         assert!(saved.contains(r#""theme":"dark""#), "{saved}");
         assert!(saved.contains(r#""unknown":{"keep":true}"#), "{saved}");
 
@@ -3442,7 +3422,8 @@ mod tests {
     fn anthropic_extra_usage_warning_save_failure_leaves_the_file_unchanged() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("settings.json");
-        let original = "{\n  \"warnings\": {\"anthropicExtraUsage\": true},\n\"theme\": \"dark\",\n";
+        let original =
+            "{\n  \"warnings\": {\"anthropicExtraUsage\": true},\n\"theme\": \"dark\",\n";
         write_settings(path.clone(), original)?;
 
         let error = persist_anthropic_extra_usage_warning_at(&path, Some(false))

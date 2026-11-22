@@ -12113,7 +12113,8 @@ fn a_left_press_on_a_search_button_steps_the_matches() {
     let on_previous = mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 12);
     assert!(run::search_button_press(&mut app, &hits, on_previous));
     assert_eq!(
-        search(&app).current, 0,
+        search(&app).current,
+        0,
         "the press wraps back to the previous match"
     );
 
@@ -12190,7 +12191,10 @@ fn the_search_box_puts_a_button_per_direction_on_its_bottom_rule() {
         .previous
         .clone()
         .expect("a wide box names the previous key");
-    let next = laid_out.next.clone().expect("a wide box names the next key");
+    let next = laid_out
+        .next
+        .clone()
+        .expect("a wide box names the next key");
     assert!(
         previous.end < next.start,
         "the arrows sit side by side on the rule: {previous:?} {next:?}"
@@ -12230,11 +12234,7 @@ fn the_search_box_drops_the_button_labels_and_then_the_buttons_themselves() {
     let next = narrow.next.expect("a narrow box still paints the arrows");
     assert_eq!(line_columns(bottom, &previous), "↑", "the label is dropped");
     assert_eq!(line_columns(bottom, &next), "↓", "the label is dropped");
-    assert_eq!(
-        text::line_width(bottom),
-        24,
-        "the rule still fills the box"
-    );
+    assert_eq!(text::line_width(bottom), 24, "the rule still fills the box");
 
     let narrowest = search_box_at(&searching, 7);
     assert!(
@@ -12278,7 +12278,10 @@ fn the_search_box_highlights_only_the_button_under_the_pointer() {
     let idle = search_box_at(&searching, 80);
     let selected = theme::bg("selectedBg").bg;
     assert!(
-        idle.rows[2].spans.iter().all(|span| span.style.bg != selected),
+        idle.rows[2]
+            .spans
+            .iter()
+            .all(|span| span.style.bg != selected),
         "no button is highlighted without a pointer on it"
     );
 
@@ -12286,11 +12289,8 @@ fn the_search_box_highlights_only_the_button_under_the_pointer() {
         (SearchButton::Previous, "↑ Shift+Enter"),
         (SearchButton::Next, "↓ Enter"),
     ] {
-        let hovered = widgets::status::search_box(
-            &searching,
-            80,
-            &search_button_labels(Some(button)),
-        );
+        let hovered =
+            widgets::status::search_box(&searching, 80, &search_button_labels(Some(button)));
         let highlighted = hovered.rows[2]
             .spans
             .iter()
@@ -12576,10 +12576,7 @@ fn the_search_box_pans_a_long_query_so_the_cursor_stays_visible() {
 
     let end = search(query.chars().count());
     let rows = search_rows(&end, 30);
-    assert_eq!(
-        text::line_width(&search_box_at(&end, 30).rows[1]),
-        30
-    );
+    assert_eq!(text::line_width(&search_box_at(&end, 30).rows[1]), 30);
     assert!(
         !rows[1].contains('0'),
         "the head of the query scrolls out: {:?}",
@@ -15005,45 +15002,45 @@ fn session_query_quotes_keep_a_phrase_together() {
     assert_eq!(filtered, [0], "the quoted phrase keeps its word order");
 }
 
-    #[test]
-    fn windows_keys_dispatch_through_the_keymap() {
-        let key = |code, modifiers| KeyEvent::new(code, modifiers);
-        let windows_app = || {
-            let mut app = test_app();
-            app.keymap = keymap::KeymapCell::on_platform(keymap::KeybindingPlatform::Windows, None);
-            app
-        };
+#[test]
+fn windows_keys_dispatch_through_the_keymap() {
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    let windows_app = || {
+        let mut app = test_app();
+        app.keymap = keymap::KeymapCell::on_platform(keymap::KeybindingPlatform::Windows, None);
+        app
+    };
 
-        let mut app = windows_app();
-        assert!(matches!(
-            handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::CONTROL), 80),
-            Action::CycleModel(ModelCycleDirection::Forward)
-        ));
-        assert!(matches!(
-            handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::ALT), 80),
-            Action::CycleModel(ModelCycleDirection::Backward)
-        ));
+    let mut app = windows_app();
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::CONTROL), 80),
+        Action::CycleModel(ModelCycleDirection::Forward)
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::ALT), 80),
+        Action::CycleModel(ModelCycleDirection::Backward)
+    ));
 
-        // Ctrl+F also moves the cursor right, but in the editor it opens the search, and the
-        // search closes on it again.
-        app.set_prompt("draft".to_owned());
-        handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80);
-        assert!(app.search.is_some(), "ctrl+f opens the search");
-        handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80);
-        assert!(app.search.is_none(), "ctrl+f closes the search");
-        assert_eq!(app.prompt, "draft");
+    // Ctrl+F also moves the cursor right, but in the editor it opens the search, and the
+    // search closes on it again.
+    app.set_prompt("draft".to_owned());
+    handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80);
+    assert!(app.search.is_some(), "ctrl+f opens the search");
+    handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80);
+    assert!(app.search.is_none(), "ctrl+f closes the search");
+    assert_eq!(app.prompt, "draft");
 
-        let mut app = windows_app();
-        app.state = RunState::Running;
-        assert!(matches!(
-            handle_key(&mut app, key(KeyCode::Char('q'), KeyModifiers::CONTROL), 80),
-            Action::QueueFollowUp
-        ));
-        assert!(matches!(
-            handle_key(&mut app, key(KeyCode::Char('q'), KeyModifiers::ALT), 80),
-            Action::Dequeue
-        ));
-    }
+    let mut app = windows_app();
+    app.state = RunState::Running;
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('q'), KeyModifiers::CONTROL), 80),
+        Action::QueueFollowUp
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('q'), KeyModifiers::ALT), 80),
+        Action::Dequeue
+    ));
+}
 fn open_warnings_from_settings(app: &mut App) {
     open_settings_picker(app);
     let row = available_settings_rows(app)
@@ -15226,4 +15223,3 @@ fn anthropic_subscription_warnings_respect_the_disabled_switch() {
         "enabling the switch lets a later model show it"
     );
 }
-

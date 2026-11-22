@@ -58,7 +58,11 @@ impl SearchBox {
             .is_some_and(|span| span.contains(&column))
         {
             Some(SearchButton::Previous)
-        } else if self.next.as_ref().is_some_and(|span| span.contains(&column)) {
+        } else if self
+            .next
+            .as_ref()
+            .is_some_and(|span| span.contains(&column))
+        {
             Some(SearchButton::Next)
         } else {
             None
@@ -162,22 +166,17 @@ fn bottom_rule(
     let available = inner.saturating_sub(BUTTON_GAP * 2 + 1);
     let named_previous = format!("↑ {}", buttons.previous);
     let named_next = format!("↓ {}", buttons.next);
-    let (previous, next, separator) = if display_width(&named_previous)
-        + display_width(" · ")
-        + display_width(&named_next)
-        <= available
-    {
-        (named_previous, named_next, " · ")
-    } else {
-        ("↑".to_owned(), "↓".to_owned(), " ")
-    };
+    let (previous, next, separator) =
+        if display_width(&named_previous) + display_width(" · ") + display_width(&named_next)
+            <= available
+        {
+            (named_previous, named_next, " · ")
+        } else {
+            ("↑".to_owned(), "↓".to_owned(), " ")
+        };
     let controls = display_width(&previous) + display_width(separator) + display_width(&next);
     let show = controls <= available;
-    let block = if show {
-        controls + BUTTON_GAP * 2
-    } else {
-        0
-    };
+    let block = if show { controls + BUTTON_GAP * 2 } else { 0 };
     let trailing = usize::from(show && inner > block);
     let left = inner.saturating_sub(block + trailing);
 

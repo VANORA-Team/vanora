@@ -141,8 +141,7 @@ pub(crate) fn paint_search_box(
         if usize::from(pointer_row) != buttons_row {
             return None;
         }
-        laid_out
-            .button_at(usize::from(pointer_column).checked_sub(column)?)
+        laid_out.button_at(usize::from(pointer_column).checked_sub(column)?)
     });
     if let Some(button) = hovered {
         laid_out = widgets::status::search_box(
@@ -821,10 +820,12 @@ pub(crate) fn draw(
             paint_jump_to_latest(frame, app, row, output_padding, output_width)
         })
         .flatten();
-    let search_buttons = app.search.as_ref().map_or_else(
-        SearchButtonHits::default,
-        |search| paint_search_box(frame, app, search, safe_width),
-    );
+    let search_buttons = app
+        .search
+        .as_ref()
+        .map_or_else(SearchButtonHits::default, |search| {
+            paint_search_box(frame, app, search, safe_width)
+        });
 
     // The dock clips an open picker from the bottom: a panel taller than the rows left above the
     // editor keeps its first rows instead of painting over the footer.
