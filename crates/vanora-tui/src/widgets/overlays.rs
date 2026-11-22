@@ -169,6 +169,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Thinking,
         PickerMouseActivate::Select,
         thinking_picker_block(app, width),
+        width,
     );
     push_picker_block(
         lines,
@@ -176,6 +177,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Theme,
         PickerMouseActivate::Select,
         theme_picker_block(app, width),
+        width,
     );
     push_picker_block(
         lines,
@@ -183,6 +185,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Permissions,
         PickerMouseActivate::Select,
         permissions_picker_block(app, width),
+        width,
     );
     push_picker_block(
         lines,
@@ -190,6 +193,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Session,
         PickerMouseActivate::Select,
         session_picker_block(app, width),
+        width,
     );
     let branch = match app.branch_picker.as_ref().map(|picker| picker.kind) {
         Some(BranchPickerKind::Fork) => PickerMouseTarget::Fork,
@@ -201,6 +205,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         branch,
         PickerMouseActivate::Confirm,
         branch_picker_block(app, width),
+        width,
     );
     push_picker_block(
         lines,
@@ -208,14 +213,19 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Settings,
         PickerMouseActivate::Toggle,
         settings_picker_block(app, width),
+        width,
     );
-    push_block(lines, block(model_thinking_picker_block(app, width).rows));
+    push_block(
+        lines,
+        block(model_thinking_picker_block(app, width).framed(width).rows),
+    );
     push_picker_block(
         lines,
         &mut rows,
         PickerMouseTarget::Trust,
         PickerMouseActivate::Select,
         trust_picker_block(app, width),
+        width,
     );
     push_picker_block(
         lines,
@@ -223,6 +233,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Model,
         PickerMouseActivate::Select,
         model_picker_block(app, width),
+        width,
     );
     push_picker_block(
         lines,
@@ -230,6 +241,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::ScopedModels,
         PickerMouseActivate::Toggle,
         scoped_models_editor_block(app, width),
+        width,
     );
     push_block(lines, login_panel(app));
     rows
@@ -266,6 +278,21 @@ impl PickerBlock {
             self.rows.push(row);
         }
     }
+
+    /// Frames the block the way pi's docked pickers are: one full-width rule above the first row
+    /// and one below the last. An empty block gets no frame, and the top rule moves every item
+    /// offset down by one.
+    fn framed(mut self, width: u16) -> Self {
+        if self.rows.is_empty() {
+            return self;
+        }
+        self.rows.insert(0, picker_border_row(width));
+        self.rows.push(picker_border_row(width));
+        for (offset, _) in &mut self.items {
+            *offset += 1;
+        }
+        self
+    }
 }
 
 /// Appends one framed picker block and records the row span of its panel and of its items.
@@ -275,7 +302,9 @@ fn push_picker_block(
     target: PickerMouseTarget,
     activate: PickerMouseActivate,
     picker: PickerBlock,
+    width: u16,
 ) {
+    let picker = picker.framed(width);
     if picker.rows.is_empty() {
         return;
     }
@@ -319,6 +348,14 @@ fn block(rows: impl IntoIterator<Item = Line<'static>>) -> Vec<Line<'static>> {
 /// A row that paints nothing, like the empty lines the overlay newlines wrapped into.
 fn blank_row() -> Line<'static> {
     text::line(Vec::new())
+}
+
+/// pi's picker rule: one full-width row of `─` in the border colour.
+fn picker_border_row(width: u16) -> Line<'static> {
+    text::line(vec![text::span(
+        theme::fg("border"),
+        "─".repeat(usize::from(width.max(1))),
+    )])
 }
 
 /// The picker header row over a block title.
@@ -608,7 +645,7 @@ fn thinking_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.thinking_picker else {
         return PickerBlock::default();
     };
-    let mut rows = PickerBlock::new([header_row("── Thinking level ──")]);
+    let mut rows = PickerBlock::new([header_row("Thinking level")]);
     let current = match app.thinking_selection {
         ThinkingSelection::Unspecified => None,
         selection => Some(thinking_selection_label(selection)),
@@ -651,7 +688,7 @@ fn permissions_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.permission_preset_picker else {
         return PickerBlock::default();
     };
-    let mut rows = PickerBlock::new([header_row("── Permissions ──")]);
+    let mut rows = PickerBlock::new([header_row("Permissions")]);
     for (index, preset) in PermissionPreset::ALL.iter().enumerate() {
         let mut description = permission_preset_description(*preset).to_owned();
         if app.permission_preset == Some(*preset) {
@@ -700,7 +737,7 @@ fn theme_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.theme_picker else {
         return PickerBlock::default();
     };
-    let mut rows = PickerBlock::new([header_row("── Theme ──")]);
+    let mut rows = PickerBlock::new([header_row("Theme")]);
     for (index, setting) in picker.items.iter().enumerate() {
         let (label, description) = theme_picker_item(setting);
         rows.push_item(
@@ -1784,7 +1821,7 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
     {
         return PickerBlock::default();
     }
-    let mut rows = PickerBlock::new([header_row("── Settings ──")]);
+    let mut rows = PickerBlock::new([header_row("Settings")]);
     let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
@@ -1861,8 +1898,8 @@ fn model_thinking_picker_block(app: &App, width: u16) -> PickerBlock {
         ModelThinkingStage::Levels { model } => Some(model),
     };
     let title = match levels {
-        Some(model) => format!("── Default thinking level for {model} ──"),
-        None => "── Default thinking level per model ──".to_owned(),
+        Some(model) => format!("Default thinking level for {model}"),
+        None => "Default thinking level per model".to_owned(),
     };
     let mut rows = PickerBlock::new([header_row(title)]);
     match levels {
@@ -2038,7 +2075,7 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.model_picker else {
         return PickerBlock::default();
     };
-    let mut rows = PickerBlock::new([header_row("── Select model ──")]);
+    let mut rows = PickerBlock::new([header_row("Select model")]);
     if app.scoped_models.is_empty() {
         rows.push(warning_row(MODEL_PICKER_NO_SCOPE_WARNING));
     } else {
@@ -2134,8 +2171,7 @@ fn scoped_models_subtitle(app: &App) -> String {
     )
 }
 
-/// pi's title over the scope editor: the accent colour and bold, without the rules the other
-/// pickers put around their titles.
+/// pi's title over the scope editor: the accent colour and bold.
 fn scoped_models_title_runs() -> Vec<RowRun> {
     let mut title = row_run(Some("accent"), "Model Configuration");
     title.bold = true;
@@ -2299,7 +2335,8 @@ fn login_panel(app: &App) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::ops::Range;
     use std::path::PathBuf;
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2309,10 +2346,11 @@ mod tests {
     use crate::widgets::{equivalence, init_test_theme, text};
     use crate::{
         BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, EntryId, InteractionKind,
-        ModelCatalogRefreshRequest, ModelScope, PromptAutocompleteItem, RunState, ScopedModel,
-        ScopedModelsEditor, ScopedModelsEditorItem, SessionId, SessionPicker, SessionPickerItem,
-        SessionRenameEditor, SessionScope, SessionSort, SessionTreeFilter, SessionTreeState,
-        SettingsPicker, SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
+        ModelCatalogRefreshRequest, ModelScope, ModelThinkingPicker, ModelThinkingStage,
+        PermissionPresetPicker, PromptAutocompleteItem, RunState, ScopedModel, ScopedModelsEditor,
+        ScopedModelsEditorItem, SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor,
+        SessionScope, SessionSort, SessionTreeFilter, SessionTreeState, SettingsPicker,
+        SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
         TreeLabelEditor, TreeRow, TreeTextRun, TrustPicker, UiInteractionRequest,
         filtered_model_picker_items, filtered_session_picker_items, overlay_lines,
         scoped_model_key, wrap_text,
@@ -3191,14 +3229,208 @@ mod tests {
         assert_eq!(rows.len(), overlay.len() - 1);
         assert_eq!(
             row_text(&rows[0]),
-            "── Thinking level ──",
-            "the header starts the wrapped rows"
+            "─".repeat(80),
+            "the top border starts the wrapped rows"
+        );
+        assert_eq!(
+            row_text(&rows[1]),
+            "Thinking level",
+            "the plain title follows the top border"
         );
     }
 
     #[test]
     fn overlay_lines_of_an_empty_overlay_has_no_rows() {
         assert!(overlay_lines(&[], 80).is_empty());
+    }
+
+    /// The rows one picker panel covers in the wrapped dock, its top border through its bottom
+    /// border.
+    fn picker_panel_rows(
+        rows: &[Line<'static>],
+        hits: &DockPickerRows,
+        target: Option<PickerMouseTarget>,
+        border: &str,
+    ) -> Range<usize> {
+        match target {
+            Some(target) => hits
+                .panels
+                .iter()
+                .find(|(_, panel_target)| *panel_target == target)
+                .map(|(range, _)| range.clone())
+                .unwrap_or_else(|| panic!("{target:?} paints no panel")),
+            None => {
+                let first = rows
+                    .iter()
+                    .position(|row| row_text(row) == border)
+                    .expect("the picker paints a top border");
+                let last = rows
+                    .iter()
+                    .rposition(|row| row_text(row) == border)
+                    .expect("the picker paints a bottom border");
+                first..last + 1
+            }
+        }
+    }
+
+    #[test]
+    fn every_picker_paints_a_border_above_and_below_a_plain_title() {
+        init_test_theme();
+        let width = 80u16;
+        let border = "─".repeat(usize::from(width));
+        let cases = [
+            (
+                "thinking",
+                Some(PickerMouseTarget::Thinking),
+                app_with(|app| app.thinking_picker = Some(thinking_picker())),
+                "Thinking level",
+            ),
+            (
+                "theme",
+                Some(PickerMouseTarget::Theme),
+                app_with(|app| {
+                    app.theme_picker = Some(ThemePicker {
+                        items: vec!["dark".to_owned(), "light".to_owned()],
+                        selected: 0,
+                    });
+                }),
+                "Theme",
+            ),
+            (
+                "permissions",
+                Some(PickerMouseTarget::Permissions),
+                app_with(|app| {
+                    app.permission_preset_picker = Some(PermissionPresetPicker {
+                        selected: 0,
+                        setting_tx: None,
+                    });
+                }),
+                "Permissions",
+            ),
+            (
+                "session",
+                Some(PickerMouseTarget::Session),
+                app_with(|app| {
+                    app.session_picker = Some(session_picker_state(session_items(3), 0, None));
+                }),
+                "Resume Session (All)",
+            ),
+            (
+                "tree",
+                Some(PickerMouseTarget::Tree),
+                app_with(|app| {
+                    app.branch_picker = Some(BranchPicker {
+                        session_id: SessionId::new(),
+                        kind: BranchPickerKind::Tree,
+                        items: tree_items(3),
+                        selected: 0,
+                        tree: Some(session_tree(SessionTreeFilter::Default, "", false)),
+                    });
+                }),
+                "Session Tree",
+            ),
+            (
+                "fork",
+                Some(PickerMouseTarget::Fork),
+                app_with(|app| {
+                    app.branch_picker = Some(BranchPicker {
+                        session_id: SessionId::new(),
+                        kind: BranchPickerKind::Fork,
+                        items: fork_items(3),
+                        selected: 0,
+                        tree: None,
+                    });
+                }),
+                "Fork from Message",
+            ),
+            (
+                "settings",
+                Some(PickerMouseTarget::Settings),
+                app_with(|app| {
+                    app.settings_picker = Some(SettingsPicker {
+                        items: vec![SettingsRow::Theme, SettingsRow::AutoRetry],
+                        selected: 0,
+                    });
+                }),
+                "Settings",
+            ),
+            (
+                "trust",
+                Some(PickerMouseTarget::Trust),
+                app_with(|app| {
+                    app.trust_picker = Some(trust_picker_state(&[("alpha", "hash")], &[]));
+                }),
+                "Project trust",
+            ),
+            (
+                "model",
+                Some(PickerMouseTarget::Model),
+                app_with(|app| {
+                    app.model_picker =
+                        Some(app.model_picker_with(model_items(3), LineEditor::default(), 0));
+                }),
+                "Select model",
+            ),
+            (
+                "scoped models",
+                Some(PickerMouseTarget::ScopedModels),
+                app_with(|app| {
+                    app.scoped_models_editor = Some(ScopedModelsEditor {
+                        items: scoped_items(3),
+                        selected: 0,
+                        enabled_ids: None,
+                        dirty: false,
+                    });
+                }),
+                "Model Configuration",
+            ),
+            (
+                "model thinking",
+                None,
+                app_with(|app| {
+                    app.model_thinking_picker = Some(ModelThinkingPicker {
+                        settings_path: PathBuf::from("/work/vanora/settings.json"),
+                        models: model_items(2),
+                        overrides: BTreeMap::new(),
+                        stage: ModelThinkingStage::Models,
+                        selected: 0,
+                    });
+                }),
+                "Default thinking level per model",
+            ),
+        ];
+
+        for (label, target, app, title) in cases {
+            let (rows, hits) = transcript_dock(&app, width, usize::from(width));
+            let panel = picker_panel_rows(&rows, &hits, target, &border);
+            assert_eq!(
+                row_text(&rows[panel.start]),
+                border,
+                "{label}: the panel opens with a full-width top border"
+            );
+            assert_eq!(
+                row_text(&rows[panel.end - 1]),
+                border,
+                "{label}: the panel closes with a full-width bottom border"
+            );
+            assert_eq!(
+                rows[panel.clone()]
+                    .iter()
+                    .filter(|row| row_text(row) == border)
+                    .count(),
+                2,
+                "{label}: the picker draws one border above and one below"
+            );
+            let title_row = row_text(&rows[panel.start + 1]);
+            assert!(
+                title_row.contains(title),
+                "{label}: the plain title follows the top border: {title_row:?}"
+            );
+            assert!(
+                !title_row.contains("──"),
+                "{label}: the title carries no rule of its own: {title_row:?}"
+            );
+        }
     }
 
     #[test]
@@ -5097,6 +5329,14 @@ mod tests {
         }
     }
 
+    /// The ANSI form of one picker border row and the blank row its block trails.
+    fn legacy_picker_border(width: u16) -> String {
+        format!(
+            "{}\n",
+            theme::foreground("border", &"─".repeat(usize::from(width.max(1))))
+        )
+    }
+
     /// The ANSI overlay string the row builders replaced, frozen as the oracle's expectation.
     ///
     /// Copied verbatim from `draw` before the conversion: it concatenates the same blocks, in the
@@ -5170,7 +5410,9 @@ mod tests {
             }
         }
         if let Some(picker) = &app.thinking_picker {
-            overlay.push_str(&theme::foreground("accent", "\n── Thinking level ──\n"));
+            overlay.push('\n');
+            overlay.push_str(&legacy_picker_border(width));
+            overlay.push_str(&theme::foreground("accent", "Thinking level\n"));
             let current = match app.thinking_selection {
                 ThinkingSelection::Unspecified => None,
                 selection => Some(thinking_selection_label(selection)),
@@ -5196,9 +5438,12 @@ mod tests {
                 overlay.push('\n');
             }
             overlay.push_str(&legacy_hint_row(app, width, &thinking_picker_hints()));
+            overlay.push_str(&legacy_picker_border(width));
         }
         if let Some(picker) = &app.theme_picker {
-            overlay.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
+            overlay.push('\n');
+            overlay.push_str(&legacy_picker_border(width));
+            overlay.push_str(&theme::foreground("accent", "Theme\n"));
             for (index, setting) in picker.items.iter().enumerate() {
                 let (label, description) = theme_picker_item(setting);
                 overlay.push_str(&legacy_select_row(
@@ -5211,9 +5456,11 @@ mod tests {
                 overlay.push('\n');
             }
             overlay.push_str(&legacy_hint_row(app, width, &theme_picker_hints()));
+            overlay.push_str(&legacy_picker_border(width));
         }
         if let Some(picker) = &app.session_picker {
             overlay.push('\n');
+            overlay.push_str(&legacy_picker_border(width));
             overlay.push_str(&legacy_row(&session_picker_header_runs(picker, width)));
             overlay.push('\n');
             for runs in session_picker_hint_runs(app, picker, width) {
@@ -5282,10 +5529,12 @@ mod tests {
                 )));
                 overlay.push('\n');
             }
+            overlay.push_str(&legacy_picker_border(width));
         }
         if let Some(picker) = &app.branch_picker {
             if matches!(picker.kind, BranchPickerKind::Fork) {
                 overlay.push('\n');
+                overlay.push_str(&legacy_picker_border(width));
                 overlay.push_str(&legacy_row(&fork_title_runs()));
                 overlay.push('\n');
                 overlay.push_str(&theme::foreground(
@@ -5335,8 +5584,10 @@ mod tests {
                     }
                 }
                 overlay.push_str(&legacy_fork_hint_row(app, width));
+                overlay.push_str(&legacy_picker_border(width));
             } else {
                 overlay.push('\n');
+                overlay.push_str(&legacy_picker_border(width));
                 overlay.push_str(&legacy_row(&tree_title_runs()));
                 overlay.push('\n');
                 for runs in tree_help_runs(app, width) {
@@ -5410,6 +5661,7 @@ mod tests {
                         ),
                     ));
                 }
+                overlay.push_str(&legacy_picker_border(width));
             }
         }
         if let Some(picker) = &app.settings_picker
@@ -5418,7 +5670,9 @@ mod tests {
             && app.thinking_picker.is_none()
             && app.model_thinking_picker.is_none()
         {
-            overlay.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
+            overlay.push('\n');
+            overlay.push_str(&legacy_picker_border(width));
+            overlay.push_str(&theme::foreground("accent", "Settings\n"));
             let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
             const VISIBLE_PICKER_ITEMS: usize = 10;
             let start = picker
@@ -5463,9 +5717,12 @@ mod tests {
                     text::clip_text(&settings_hint_content(app), usize::from(width.max(1)))
                 ),
             ));
+            overlay.push_str(&legacy_picker_border(width));
         }
         if let Some(picker) = &app.model_picker {
-            overlay.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
+            overlay.push('\n');
+            overlay.push_str(&legacy_picker_border(width));
+            overlay.push_str(&theme::foreground("accent", "Select model\n"));
             if app.scoped_models.is_empty() {
                 overlay.push_str(&theme::foreground(
                     "warning",
@@ -5538,11 +5795,13 @@ mod tests {
                 None => {}
             }
             overlay.push_str(&legacy_hint_row(app, width, &model_picker_hints(app)));
+            overlay.push_str(&legacy_picker_border(width));
         }
         if let Some(editor) = &app.scoped_models_editor {
             let filtered = filtered_scoped_models_indices(&editor.items, &app.scoped_models_query);
             let selected = editor.selected.min(filtered.len().saturating_sub(1));
             overlay.push('\n');
+            overlay.push_str(&legacy_picker_border(width));
             overlay.push_str(&legacy_row(&scoped_models_title_runs()));
             overlay.push('\n');
             overlay.push_str(&theme::foreground(
@@ -5595,6 +5854,7 @@ mod tests {
             }
             overlay.push_str(&legacy_row(&scoped_models_footer_runs(app, editor, width)));
             overlay.push('\n');
+            overlay.push_str(&legacy_picker_border(width));
         }
         if let Some(panel) = login::render_panel(app) {
             overlay.push_str(&text::to_ansi(&panel));

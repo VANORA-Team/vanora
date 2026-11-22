@@ -2077,10 +2077,10 @@ fn a_streamed_tail_settles_at_its_blank_lines_and_renders_like_one_parse() {
 
     let settled = streamed.text.rfind("\n\n").map_or(0, |blank| blank + 2);
     {
-        let layout = streamed.layout.borrow();
-        let cache = layout
+        let cache = streamed.cache.borrow();
+        let cache = cache
             .as_ref()
-            .expect("the streamed render filled the layout");
+            .expect("the streamed render filled the cache");
         let tail = cache.blocks.last().expect("the transcript has blocks");
         assert_eq!(
             tail.text_start, settled,
@@ -9810,8 +9810,7 @@ fn terminal_events_drain_a_key_burst_until_the_first_other_event() {
         modifiers: KeyModifiers::NONE,
     });
     deferred.push_back(mouse);
-    let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
-    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input)
         .expect("a queued event needs no terminal");
     assert_eq!(batch, [key_press('a')], "one event per iteration");
     assert_eq!(deferred.len(), 3, "the rest stays queued in order");
@@ -9823,8 +9822,7 @@ fn terminal_events_apply_one_key_per_iteration() {
     let mut deferred: VecDeque<Event> = (0..40)
         .map(|index| key_press(char::from(b'a' + index)))
         .collect();
-    let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
-    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input)
         .expect("a queued event needs no terminal");
     assert_eq!(
         batch,
@@ -11908,14 +11906,14 @@ fn picker_row(rows: &[String], marker: &str) -> usize {
 /// border.
 fn editor_box_rows(rows: &[String]) -> (usize, usize) {
     let rule = "─".repeat(80);
-    let top = rows
-        .iter()
-        .position(|row| row.trim_end() == rule)
-        .expect("the editor draws a rule for its top border");
     let bottom = rows
         .iter()
         .rposition(|row| row.trim_end() == rule)
         .expect("the editor draws a rule for its bottom border");
+    let top = rows[..bottom]
+        .iter()
+        .rposition(|row| row.trim_end() == rule)
+        .expect("the editor draws a rule for its top border");
     (top, bottom)
 }
 
@@ -12034,10 +12032,20 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
         dock_rows > 1,
         "{label}: the picker rows come out of the transcript window: {dock_rows}"
     );
+    let border = rows[dock_start].trim();
+    assert_eq!(
+        border.chars().count(),
+        78,
+        "{label}: the picker opens on a content-width top border: {rows:?}"
+    );
+    assert!(
+        border.chars().all(|ch| ch == '─'),
+        "{label}: the first dock row is the top border: {rows:?}"
+    );
     assert_eq!(
         picker_row(&rows, marker),
-        dock_start,
-        "{label}: the picker opens on the row under the transcript: {rows:?}"
+        dock_start + 1,
+        "{label}: the title follows the top border: {rows:?}"
     );
     assert_eq!(
         editor_box_rows(&rows).0,
@@ -12070,7 +12078,7 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
     );
     assert_eq!(
         picker_row(&scrolled_rows, marker),
-        dock_start,
+        dock_start + 1,
         "{label}: the panel keeps its screen row: {scrolled_rows:?}"
     );
     for offset in 0..dock_rows {
@@ -12134,25 +12142,27 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
     let (pwd, stats) = (footer[0].to_string(), footer[1].to_string());
     let rule = "─".repeat(80);
 
-    // 24 rows hold the whole picker: header, scope warning, filter, ten items, the model name
-    // row, the hint row and the closing blank.
+    // 24 rows hold the whole picker: the top border, the header, the scope warning, the filter,
+    // ten items, the model name row, the hint row and the bottom border; the dock clips the
+    // trailing blank row.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
     let (editor_top, _) = editor_box_rows(&rows);
-    assert_eq!(picker_row(&rows, "Select model"), drawn.painted_rows + 1);
+    assert_eq!(picker_row(&rows, "Select model"), drawn.painted_rows + 2);
     assert_eq!(
         editor_top - (drawn.painted_rows + 1),
-        16,
-        "the whole picker takes its content rows: {rows:?}"
+        17,
+        "the whole picker takes its content rows and both borders: {rows:?}"
     );
     assert!(
         rows.iter().any(|row| row.contains("type filter")),
         "the picker keeps its hint row: {rows:?}"
     );
 
-    // 12 rows hold five dock rows: the picker is clipped from the bottom, above the editor.
+    // 12 rows hold five dock rows: the top border, the title, the scope warning, the filter and
+    // the first item, clipped from the bottom above the editor.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 12);
     assert_eq!(drawn.painted_rows, 1, "the history keeps one row");
-    assert_eq!(picker_row(&rows, "Select model"), 2);
+    assert_eq!(picker_row(&rows, "Select model"), 3);
     assert_eq!(
         editor_box_rows(&rows).0,
         7,
@@ -12166,19 +12176,17 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
     assert_eq!(rows[10].trim_end(), pwd.trim_end());
     assert_eq!(rows[11].trim_end(), stats.trim_end());
 
-    // 8 rows hold the header row alone.
+    // 8 rows hold the top border alone.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 8);
     assert_eq!(drawn.painted_rows, 1);
-    assert_eq!(picker_row(&rows, "Select model"), 2);
     assert_eq!(
-        editor_box_rows(&rows).0,
-        3,
-        "the editor's top border: {rows:?}"
+        rows[2].trim(),
+        "─".repeat(78),
+        "the top border is the only picker row: {rows:?}"
     );
-    assert_eq!(rows[3].trim_end(), rule);
     assert!(
-        !rows.iter().any(|row| row.contains("No matching models")),
-        "only the header row fits: {rows:?}"
+        !rows.iter().any(|row| row.contains("Select model")),
+        "only the top border fits: {rows:?}"
     );
     assert_eq!(rows[6].trim_end(), pwd.trim_end());
     assert_eq!(rows[7].trim_end(), stats.trim_end());
@@ -12438,8 +12446,8 @@ fn a_press_off_the_picker_rows_keeps_the_transcript_path() {
         "a transcript press still starts a selection"
     );
 
-    // A picker only takes the presses on its item rows: the panel's hint row keeps the
-    // transcript path, and a press there changes no selection.
+    // A picker only takes the presses on its item rows: the bottom border keeps the transcript
+    // path, and a press there changes no selection.
     let mut app = scrollable_app();
     app.model_picker = Some(model_picker_state(3));
     let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
@@ -12455,7 +12463,7 @@ fn a_press_off_the_picker_rows_keeps_the_transcript_path() {
     assert_eq!(app.model_picker.as_ref().expect("open").selected, 0);
     assert!(
         !drawn.picker.items.iter().any(|(row, _)| *row == panel.last),
-        "the hint row is not an item row"
+        "the bottom border is not an item row"
     );
 }
 
