@@ -10424,23 +10424,6 @@ fn project_trust_decision(
     }
 }
 
-/// The FNV-1a offset and prime the panel fingerprints fold their inputs with: a fingerprint is
-/// only compared between frames, so it has to be cheap, not cryptographic.
-pub(crate) const FINGERPRINT_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FINGERPRINT_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-pub(crate) fn fingerprint_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FINGERPRINT_PRIME);
-    }
-    hash
-}
-
-/// Folds `value` into `hash`, so a change in a count alone still changes the fingerprint.
-pub(crate) fn fingerprint_len(hash: u64, value: usize) -> u64 {
-    fingerprint_bytes(hash, &(value as u64).to_le_bytes())
-}
 
 pub use run::run;
 async fn choose_remote_session(

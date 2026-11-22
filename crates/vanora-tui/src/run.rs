@@ -187,7 +187,7 @@ pub async fn run() -> Result<()> {
                 "--model, --api-key, and provider-specific endpoint options require --provider or VANORA_PROVIDER"
             );
         }
-        let signed_out = false;
+        let mut signed_out = false;
         let (provider, model, auth, autocomplete_models) = if let Some(model) = args.model.as_ref()
         {
             let provider = requested_provider
@@ -219,36 +219,54 @@ pub async fn run() -> Result<()> {
                 .iter()
                 .flat_map(|provider| provider.models.iter().cloned())
                 .collect::<Vec<_>>();
-            let (selected_provider, selected_model) = select_configured_default_model(
+            let selected = select_configured_default_model(
                 &candidates,
                 configured_default_model.as_deref(),
             )
-            .or_else(|| vanora_core::select_configured_chat_model(&candidates))
-            .with_context(|| {
-                if let Some(requested_provider) = &requested_provider {
-                    format!(
-                        "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
-                        requested_provider.id()
+            .or_else(|| vanora_core::select_configured_chat_model(&candidates));
+            match selected {
+                Some((selected_provider, selected_model)) => {
+                    let auth = vanora_core::apply_configured_model_auth(
+                        &selected_provider.provider,
+                        &selected_model.id,
+                        selected_provider.auth.clone(),
                     )
-                } else {
-                    "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
+                    .await?;
+                    if args.api.is_some() {
+                        validate_provider_api(&selected_provider.provider, args.api)?;
+                    }
+                    (
+                        selected_provider.provider.clone(),
+                        selected_model.id.clone(),
+                        auth,
+                        autocomplete_models,
+                    )
                 }
-            })?;
-            let auth = vanora_core::apply_configured_model_auth(
-                &selected_provider.provider,
-                &selected_model.id,
-                selected_provider.auth.clone(),
-            )
-            .await?;
-            if args.api.is_some() {
-                validate_provider_api(&selected_provider.provider, args.api)?;
+                // An explicit provider or API is a selection the user made, so finding nothing for
+                // it stays an error instead of a session on some other provider.
+                None if requested_provider.is_some() || args.api.is_some() => {
+                    match &requested_provider {
+                        Some(requested_provider) => bail!(
+                            "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
+                            requested_provider.id()
+                        ),
+                        None => bail!(
+                            "no authenticated provider chat model uses the requested API; configure provider auth or pass --provider and --model"
+                        ),
+                    }
+                }
+                // Nothing is signed in yet: open the TUI anyway so `/login` can fix that.
+                None => {
+                    signed_out = true;
+                    let (provider, model) = signed_out_placeholder_model()?;
+                    (
+                        provider,
+                        model,
+                        vanora_core::ResolvedProviderAuth::default(),
+                        autocomplete_models,
+                    )
+                }
             }
-            (
-                selected_provider.provider.clone(),
-                selected_model.id.clone(),
-                auth,
-                autocomplete_models,
-            )
         };
         let model_record = autocomplete_models
             .iter()
@@ -690,6 +708,15 @@ pub async fn run() -> Result<()> {
             if crate::im_setup::poll(&mut tab.app) {
                 changed = true;
             }
+            if let Some((text, label)) = crate::im_setup::take_copy_request(&mut tab.app) {
+                spawn_clipboard_copy(
+                    &event_tx,
+                    tab.id,
+                    text,
+                    false,
+                    ClipboardCopySource::ImSetup(label),
+                );
+            }
             // `poll` closes the panel and writes `app.status` when a login finishes
             // or disconnects; catching the transition here paints the last login
             // frame and the status line on the iteration that made the change.
@@ -925,6 +952,10 @@ pub async fn run() -> Result<()> {
                                     &prompt,
                                 )
                                 || handle_tui_hotkeys_command(&mut tabs[active_tab].app, &prompt)
+                                || crate::im_setup::handle_command(
+                                    &mut tabs[active_tab].app,
+                                    &prompt,
+                                )
                                 || login::handle_login_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_logout_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_export_command(

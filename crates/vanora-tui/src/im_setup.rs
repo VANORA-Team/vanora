@@ -887,74 +887,7 @@ pub(super) fn argument_suggestions(prefix: &str) -> Vec<PromptAutocompleteItem> 
     super::rank_prompt_autocomplete_items(prefix, items)
 }
 
-impl ImSetupUi {
-    /// Every input `render_panel` reads, folded so the dock row cache can key
-    /// on it. Moving parts (the spinner) fold in their frame.
-    pub(super) fn panel_fingerprint(&self) -> u64 {
-        let mut hash = fold_str(
-            crate::FINGERPRINT_OFFSET,
-            &self.config_path.to_string_lossy(),
-        );
-        hash = fold_len(hash, self.step.number());
-        hash = fold_str(hash, self.platform.map_or("", |platform| platform.key));
-        if let Step::Platform { selected } = &self.step {
-            hash = fold_len(hash, *selected);
-        }
-        if let Step::CheckFailed { message } = &self.step {
-            hash = fold_str(hash, message);
-        }
-        if let Step::Review { error } = &self.step {
-            hash = fold_str(hash, error.as_deref().unwrap_or_default());
-        }
-        hash = fold_len(hash, matches!(self.step, Step::Done) as usize);
-        hash = fold_len(hash, self.focus);
-        hash = fold_str(hash, self.form_error.as_deref().unwrap_or_default());
-        for input in &self.form {
-            hash = fold_len(hash, input.input.cursor);
-            hash = fold_str(hash, &input.input.value());
-            hash = fold_str(hash, input.source.unwrap_or_default());
-        }
-        if let Some(verified) = &self.verified {
-            hash = fold_str(hash, &verified.identity);
-            hash = fold_len(hash, verified.notes.len());
-        }
-        if let Some(pairing) = &self.pairing {
-            hash = fold_str(hash, &pairing.code);
-            hash = fold_str(hash, pairing.instance.as_deref().unwrap_or_default());
-            hash = fold_len(
-                hash,
-                match &pairing.state {
-                    PairState::Starting => 0,
-                    PairState::Waiting => 1,
-                    PairState::Paired => 2,
-                    PairState::Stopped(_) => 3,
-                },
-            );
-            if let PairState::Stopped(message) = &pairing.state {
-                hash = fold_str(hash, message);
-            }
-            for line in pairing.log.iter().chain(&pairing.ignored) {
-                hash = fold_str(hash, line);
-            }
-            hash = fold_str(hash, pairing.hint.unwrap_or_default());
-            hash = fold_len(hash, pairing.manual.is_some() as usize);
-            if let Some(manual) = &pairing.manual {
-                hash = fold_str(hash, &manual.value());
-                hash = fold_len(hash, manual.cursor);
-            }
-            hash = fold_str(hash, pairing.manual_error.as_deref().unwrap_or_default());
-        }
-        for owner in &self.owners {
-            hash = fold_str(hash, &owner.entry);
-        }
-        hash = fold_len(hash, (self.storage == SecretStorage::Environment) as usize);
-        hash = fold_len(hash, self.saved.is_some() as usize);
-        if is_animating_ui(self) {
-            hash = fold_str(hash, self.spinner());
-        }
-        hash
-    }
-}
+impl ImSetupUi {}
 
 fn is_animating_ui(ui: &ImSetupUi) -> bool {
     matches!(ui.step, Step::Checking { .. })
@@ -962,14 +895,6 @@ fn is_animating_ui(ui: &ImSetupUi) -> bool {
             && ui.pairing.as_ref().is_some_and(|pairing| {
                 matches!(pairing.state, PairState::Starting | PairState::Waiting)
             }))
-}
-
-fn fold_str(hash: u64, value: &str) -> u64 {
-    crate::fingerprint_bytes(crate::fingerprint_len(hash, value.len()), value.as_bytes())
-}
-
-fn fold_len(hash: u64, value: usize) -> u64 {
-    crate::fingerprint_len(hash, value)
 }
 
 /// The panel rows, framed like the login panel: a blank row first and last.
@@ -1955,16 +1880,6 @@ mod tests {
         assert!(text.contains("Step 1 of 6 · Platform"), "{text}");
         let wide = panel_text(&app, 160);
         assert!(wide.contains("● Platform › Create bot"), "{wide}");
-    }
-
-    #[test]
-    fn the_fingerprint_follows_the_state() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let mut app = test_app(&directory);
-        let first = ui(&app).panel_fingerprint();
-        assert_eq!(first, ui(&app).panel_fingerprint());
-        handle_key(&mut app, key(KeyCode::Down));
-        assert_ne!(first, ui(&app).panel_fingerprint());
     }
 
     #[test]

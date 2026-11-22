@@ -244,6 +244,10 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         width,
     );
     push_block(lines, login_panel(app));
+    push_block(
+        lines,
+        crate::im_setup::render_panel(app, width).unwrap_or_default(),
+    );
     rows
 }
 
