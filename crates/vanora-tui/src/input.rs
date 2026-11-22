@@ -19,6 +19,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.model_thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
+        || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
         || app.branch_picker.is_some()
         || app.tree_label_edit.is_some()
@@ -2928,6 +2929,47 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return Action::None;
     }
 
+    // The `Warnings` submenu opens from /settings and leaves the settings list underneath, so
+    // it receives keys until Escape returns to the list.
+    if app.theme_picker.is_none()
+        && let Some(picker) = app.warnings_picker.take()
+    {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let enabled = !app.anthropic_extra_usage_warning;
+                match vanora_core::persist_anthropic_extra_usage_warning_at(
+                    &picker.settings_path,
+                    Some(enabled),
+                ) {
+                    Ok(()) => {
+                        app.anthropic_extra_usage_warning = enabled;
+                        app.status = format!(
+                            "Anthropic extra usage warning: {}",
+                            if enabled { "enabled" } else { "disabled" }
+                        );
+                    }
+                    Err(error) => {
+                        app.status = format!(
+                            "Anthropic extra usage warning: could not save: {}",
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        );
+                    }
+                }
+                app.warnings_picker = Some(picker);
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Settings".to_owned();
+                return Action::None;
+            }
+            _ => {
+                app.warnings_picker = Some(picker);
+                return Action::None;
+            }
+        }
+    }
+
     // The theme selector opens from this picker and leaves it underneath, so it must receive keys
     // until it closes; otherwise this branch would consume its navigation and cancel.
     if app.theme_picker.is_none()
@@ -2968,6 +3010,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         SettingsRow::ModelThinking => {
                             app.settings_picker = Some(picker);
                             open_model_thinking_picker(app);
+                            return Action::None;
+                        }
+                        SettingsRow::Warnings => {
+                            app.settings_picker = Some(picker);
+                            open_warnings_picker(app);
                             return Action::None;
                         }
                         _ => {

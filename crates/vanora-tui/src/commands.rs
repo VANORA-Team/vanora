@@ -1857,6 +1857,7 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
         || app.thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
+        || app.warnings_picker.is_some()
         || app.scoped_models_editor.is_some()
         || app.durable_panel.is_some()
         || app.branch_picker.is_some()
@@ -2561,6 +2562,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::QuietStartup,
         SettingsRow::DoubleEscape,
         SettingsRow::TreeFilter,
+        SettingsRow::Warnings,
         SettingsRow::SkillCommands,
         SettingsRow::ShowImages,
         SettingsRow::ImageWidth,
@@ -2651,6 +2653,13 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::QuietStartup => bool_value(app.quiet_startup).to_owned(),
         SettingsRow::DoubleEscape => app.double_escape_action.as_str().to_owned(),
         SettingsRow::TreeFilter => app.tree_filter_mode.label().to_owned(),
+        SettingsRow::Warnings => {
+            if app.anthropic_extra_usage_warning {
+                "1 enabled".to_owned()
+            } else {
+                "off".to_owned()
+            }
+        }
         SettingsRow::SkillCommands => bool_value(app.enable_skill_commands).to_owned(),
         SettingsRow::ShowImages => bool_value(app.show_images).to_owned(),
         SettingsRow::ImageWidth => app.image_width_cells.to_string(),
@@ -2687,6 +2696,22 @@ pub(crate) fn open_settings_picker(app: &mut App) {
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
     app.status = "Settings".to_owned();
+}
+
+/// Open the `Warnings` submenu against the user settings file.
+pub(crate) fn open_warnings_picker(app: &mut App) {
+    open_warnings_picker_at(app, theme::settings_path());
+}
+
+/// Open the `Warnings` submenu against an explicit settings file.
+pub(crate) fn open_warnings_picker_at(app: &mut App, settings_path: PathBuf) {
+    app.warnings_picker = Some(WarningsPicker {
+        settings_path,
+        selected: 0,
+    });
+    app.cancel_prompt_autocomplete();
+    app.scroll_from_bottom = 0;
+    app.status = "Warnings".to_owned();
 }
 
 /// Open the per-model thinking picker against the user settings file.

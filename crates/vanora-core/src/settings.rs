@@ -94,6 +94,9 @@ pub struct VanoraSettings {
     /// HTTP header or body idle timeout in milliseconds from `httpIdleTimeoutMs`.
     /// Zero disables the timeout.
     pub http_idle_timeout_ms: u64,
+    /// Whether `warnings.anthropicExtraUsage` warns when an Anthropic subscription
+    /// credential may draw from paid extra usage.
+    pub anthropic_extra_usage_warning: bool,
 }
 
 impl Default for VanoraSettings {
@@ -115,6 +118,7 @@ impl Default for VanoraSettings {
             task_completion_notification_mode: TaskCompletionNotificationMode::default(),
             codemode_workers: None,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+            anthropic_extra_usage_warning: true,
         }
     }
 }
@@ -351,6 +355,17 @@ impl VanoraSettings {
             read_http_idle_timeout_ms,
         ) {
             self.http_idle_timeout_ms = timeout_ms;
+        }
+        if let Some(warnings) = fields.get("warnings").and_then(Value::as_object)
+            && let Some(enabled) = read_setting(
+                path,
+                "warnings.anthropicExtraUsage",
+                warnings.get("anthropicExtraUsage"),
+                "a boolean",
+                Value::as_bool,
+            )
+        {
+            self.anthropic_extra_usage_warning = enabled;
         }
         if let Some(trusted) = fields.get("trustedPlugins") {
             match trusted.as_object() {
@@ -841,6 +856,100 @@ fn edit_http_idle_timeout(path: &Path, timeout_ms: Option<u64>) -> Result<()> {
             &timeout_ms.to_string(),
         )?),
         None => remove_top_level_member(body, "httpIdleTimeoutMs")?,
+    };
+    let Some(edited) = edited else {
+        return Ok(());
+    };
+    validate_settings_object(&edited, path).context("validate updated settings")?;
+
+    let mut content = String::with_capacity(bom.len() + edited.len());
+    content.push_str(bom);
+    content.push_str(&edited);
+    write_settings_file(path, &content)
+}
+
+/// Persist `warnings.anthropicExtraUsage` in an explicit settings file. `None`
+/// removes the key and drops the `warnings` object when it becomes empty.
+///
+/// Other keys, unknown keys, and their original formatting are preserved. The
+/// file is replaced atomically only after the complete new document validates.
+pub fn persist_anthropic_extra_usage_warning_at(
+    path: &Path,
+    enabled: Option<bool>,
+) -> Result<()> {
+    edit_anthropic_extra_usage_warning(path, enabled).with_context(|| {
+        format!(
+            "save warnings.anthropicExtraUsage in {}",
+            path.display()
+        )
+    })
+}
+
+/// Read `warnings.anthropicExtraUsage` from an explicit settings file.
+///
+/// A missing file, `warnings` object, or key reads as `None`; a malformed file
+/// or a non-boolean value is reported as an error.
+pub fn read_anthropic_extra_usage_warning_at(path: &Path) -> Result<Option<bool>> {
+    let Some(text) = read_settings_text(path)? else {
+        return Ok(None);
+    };
+    let (_, body) = split_settings_bom(&text);
+    let fields = parse_settings_object(body, path)?;
+    let Some(warnings) = fields.get("warnings").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(value) = warnings.get("anthropicExtraUsage") else {
+        return Ok(None);
+    };
+    value.as_bool().map(Some).with_context(|| {
+        format!(
+            "invalid warnings.anthropicExtraUsage in {}",
+            path.display()
+        )
+    })
+}
+
+fn edit_anthropic_extra_usage_warning(path: &Path, enabled: Option<bool>) -> Result<()> {
+    let existing = read_settings_text(path)?;
+    let (bom, body) = match existing.as_deref() {
+        Some(text) => split_settings_bom(text),
+        None => {
+            if enabled.is_none() {
+                return Ok(());
+            }
+            ("", "{\n}\n")
+        }
+    };
+    validate_settings_object(body, path)?;
+
+    let object = scan_top_level_object(body)?;
+    let mut warnings = object
+        .members
+        .iter()
+        .rev()
+        .find(|member| member.key == "warnings")
+        .and_then(|member| {
+            serde_json::from_str::<Value>(&body[member.value_start..member.value_end]).ok()
+        })
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    match enabled {
+        Some(enabled) => {
+            warnings.insert("anthropicExtraUsage".to_owned(), Value::Bool(enabled));
+        }
+        None => {
+            if warnings.remove("anthropicExtraUsage").is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    let edited = if warnings.is_empty() {
+        remove_top_level_member(body, "warnings")?
+    } else {
+        let encoded =
+            serde_json::to_string(&Value::Object(warnings)).context("serialize warnings")?;
+        Some(set_top_level_member(body, "warnings", &encoded)?)
     };
     let Some(edited) = edited else {
         return Ok(());
@@ -2784,6 +2893,112 @@ mod tests {
         let missing = directory.path().join("missing/settings.json");
         persist_http_idle_timeout_at(&missing, None)?;
         assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_extra_usage_warning_defaults_true_and_parses_booleans() -> Result<()> {
+        let _guard = lock_http_idle_timeout();
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        assert!(
+            VanoraSettings::default().anthropic_extra_usage_warning,
+            "the warning is enabled by default"
+        );
+        assert!(
+            VanoraSettings::load(directory.path(), &user).anthropic_extra_usage_warning,
+            "missing settings keep the default"
+        );
+
+        for (raw, expected) in [("true", true), ("false", false)] {
+            write_settings(
+                user.join("settings.json"),
+                &format!(r#"{{"warnings":{{"anthropicExtraUsage":{raw}}}}}"#),
+            )?;
+            let settings = VanoraSettings::load(directory.path(), &user);
+            assert_eq!(
+                settings.anthropic_extra_usage_warning, expected,
+                "raw: {raw}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_extra_usage_warning_invalid_values_keep_the_default() -> Result<()> {
+        let _guard = lock_http_idle_timeout();
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        for raw in [
+            "\"true\"",
+            "1",
+            "null",
+            "{\"enabled\":false}",
+            "[]",
+        ] {
+            write_settings(
+                user.join("settings.json"),
+                &format!(
+                    r#"{{"warnings":{{"anthropicExtraUsage":{raw}}},"theme":"dark"}}"#
+                ),
+            )?;
+            let settings = VanoraSettings::load(directory.path(), &user);
+            assert!(
+                settings.anthropic_extra_usage_warning,
+                "raw: {raw} keeps the default"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_extra_usage_warning_persists_and_preserves_other_keys() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            concat!(
+                "{\n",
+                "  \"theme\":\"dark\",\n",
+                "  \"warnings\":{\"anthropicExtraUsage\":true},\n",
+                "  \"unknown\":{\"keep\":true}\n",
+                "}\n",
+            ),
+        )?;
+
+        persist_anthropic_extra_usage_warning_at(&path, Some(false))?;
+
+        assert_eq!(read_anthropic_extra_usage_warning_at(&path)?, Some(false));
+        let saved = fs::read_to_string(&path)?;
+        assert!(
+            saved.contains(r#""anthropicExtraUsage":false"#),
+            "{saved}"
+        );
+        assert!(saved.contains(r#""theme":"dark""#), "{saved}");
+        assert!(saved.contains(r#""unknown":{"keep":true}"#), "{saved}");
+
+        persist_anthropic_extra_usage_warning_at(&path, None)?;
+        assert_eq!(read_anthropic_extra_usage_warning_at(&path)?, None);
+        let saved = fs::read_to_string(&path)?;
+        assert!(!saved.contains("warnings"), "{saved}");
+        assert!(saved.contains(r#""theme":"dark""#), "{saved}");
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_extra_usage_warning_save_failure_leaves_the_file_unchanged() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        let original = "{\n  \"warnings\": {\"anthropicExtraUsage\": true},\n\"theme\": \"dark\",\n";
+        write_settings(path.clone(), original)?;
+
+        let error = persist_anthropic_extra_usage_warning_at(&path, Some(false))
+            .expect_err("malformed settings must be rejected");
+        assert!(
+            format!("{error:#}").contains("parse"),
+            "unexpected error: {error:#}"
+        );
+        assert_eq!(fs::read_to_string(&path)?, original);
         Ok(())
     }
 }

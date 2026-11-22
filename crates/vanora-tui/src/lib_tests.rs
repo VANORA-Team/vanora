@@ -5358,6 +5358,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::QuietStartup,
             SettingsRow::DoubleEscape,
             SettingsRow::TreeFilter,
+            SettingsRow::Warnings,
             SettingsRow::SkillCommands,
             SettingsRow::ShowImages,
             SettingsRow::ImageWidth,
@@ -5373,7 +5374,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 34);
+    assert_eq!(available_settings_rows(&app).len(), 35);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
@@ -5413,6 +5414,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
     assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "false");
     assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "tree");
     assert_eq!(settings_row_value(&app, SettingsRow::TreeFilter), "default");
+    assert_eq!(settings_row_value(&app, SettingsRow::Warnings), "1 enabled");
     assert_eq!(settings_row_value(&app, SettingsRow::SkillCommands), "true");
     assert_eq!(settings_row_value(&app, SettingsRow::ShowImages), "true");
     assert_eq!(settings_row_value(&app, SettingsRow::ImageWidth), "60");
@@ -13981,3 +13983,169 @@ fn session_query_quotes_keep_a_phrase_together() {
             Action::Dequeue
         ));
     }
+fn open_warnings_from_settings(app: &mut App) {
+    open_settings_picker(app);
+    let row = available_settings_rows(app)
+        .iter()
+        .position(|row| *row == SettingsRow::Warnings)
+        .expect("the settings list offers the warnings submenu");
+    app.settings_picker
+        .as_mut()
+        .expect("settings open")
+        .selected = row;
+    handle_key(app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+}
+
+#[test]
+fn settings_lists_the_warnings_row_after_the_tree_filter() {
+    let mut app = test_app();
+    let rows = available_settings_rows(&app);
+    let row = rows
+        .iter()
+        .position(|row| *row == SettingsRow::Warnings)
+        .expect("the settings list offers the warnings submenu");
+    assert_eq!(rows[row - 1], SettingsRow::TreeFilter);
+    assert_eq!(rows[row + 1], SettingsRow::SkillCommands);
+    assert_eq!(SettingsRow::Warnings.label(), "Warnings");
+    assert_eq!(
+        SettingsRow::Warnings.description(),
+        "Enable or disable individual warnings"
+    );
+    assert_eq!(settings_row_value(&app, SettingsRow::Warnings), "1 enabled");
+    app.anthropic_extra_usage_warning = false;
+    assert_eq!(settings_row_value(&app, SettingsRow::Warnings), "off");
+}
+
+#[test]
+fn settings_enter_opens_the_warnings_submenu_over_settings() {
+    init_test_theme();
+    let mut app = test_app();
+    open_warnings_from_settings(&mut app);
+    assert!(app.settings_picker.is_some(), "settings stays underneath");
+    assert!(app.warnings_picker.is_some());
+    assert_eq!(app.status, "Warnings");
+}
+
+#[test]
+fn warnings_picker_enter_toggles_and_persists() {
+    init_test_theme();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = test_app();
+    open_settings_picker(&mut app);
+    open_warnings_picker_at(&mut app, path.clone());
+    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+    assert!(!app.anthropic_extra_usage_warning);
+    assert_eq!(
+        vanora_core::read_anthropic_extra_usage_warning_at(&path).unwrap(),
+        Some(false)
+    );
+    assert_eq!(settings_row_value(&app, SettingsRow::Warnings), "off");
+    assert!(app.warnings_picker.is_some());
+    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+    assert!(app.anthropic_extra_usage_warning);
+    assert_eq!(
+        vanora_core::read_anthropic_extra_usage_warning_at(&path).unwrap(),
+        Some(true)
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""theme":"dark""#)
+    );
+}
+
+#[test]
+fn warnings_picker_escape_returns_to_settings() {
+    init_test_theme();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    let mut app = test_app();
+    open_settings_picker(&mut app);
+    open_warnings_picker_at(&mut app, path);
+    handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80);
+    assert!(app.warnings_picker.is_none());
+    assert!(app.settings_picker.is_some(), "Escape returns to settings");
+    assert_eq!(app.status, "Settings");
+}
+
+#[test]
+fn warnings_picker_save_failure_keeps_the_setting() {
+    init_test_theme();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::create_dir(&path).unwrap();
+    let mut app = test_app();
+    open_warnings_picker_at(&mut app, path);
+    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+    assert!(app.anthropic_extra_usage_warning);
+    assert!(app.warnings_picker.is_some());
+    assert!(
+        app.status
+            .starts_with("Anthropic extra usage warning: could not save: "),
+        "{}",
+        app.status
+    );
+}
+
+#[test]
+fn anthropic_subscription_warnings_show_once_per_app() {
+    let mut app = test_app();
+    app.update_model_info(&json!({
+        "provider": "anthropic",
+        "id": "claude",
+        "credentialType": "oauth"
+    }));
+    let warning_count = app
+        .transcript
+        .text
+        .matches(ANTHROPIC_SUBSCRIPTION_AUTH_WARNING)
+        .count();
+    assert_eq!(warning_count, 1);
+    assert!(app.anthropic_warning_shown);
+
+    app.update_model_info(&json!({
+        "provider": "anthropic",
+        "id": "claude-other",
+        "credentialType": "oauth"
+    }));
+    assert_eq!(
+        app.transcript
+            .text
+            .matches(ANTHROPIC_SUBSCRIPTION_AUTH_WARNING)
+            .count(),
+        1,
+        "the same app does not repeat the warning"
+    );
+}
+
+#[test]
+fn anthropic_subscription_warnings_respect_the_disabled_switch() {
+    let mut app = test_app();
+    app.anthropic_extra_usage_warning = false;
+    app.update_model_info(&json!({
+        "provider": "anthropic",
+        "id": "claude",
+        "credentialType": "oauth"
+    }));
+    assert!(
+        !app.transcript
+            .text
+            .contains(ANTHROPIC_SUBSCRIPTION_AUTH_WARNING)
+    );
+    assert!(!app.anthropic_warning_shown);
+
+    app.anthropic_extra_usage_warning = true;
+    app.update_model_info(&json!({
+        "provider": "anthropic",
+        "id": "claude",
+        "credentialType": "oauth"
+    }));
+    assert!(
+        app.transcript
+            .text
+            .contains(ANTHROPIC_SUBSCRIPTION_AUTH_WARNING),
+        "enabling the switch lets a later model show it"
+    );
+}

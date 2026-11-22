@@ -2178,6 +2178,8 @@ pub async fn run() -> Result<()> {
                                             ),
                                         };
                                 }
+                                // `Warnings` opens its submenu in the key handler.
+                                _ => {}
                             }
                         }
                         Action::SelectModel(value) => {

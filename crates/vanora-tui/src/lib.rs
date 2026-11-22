@@ -110,6 +110,9 @@ use vanora_protocol::{
 };
 use widgets::{markdown::MarkdownLayout, text};
 
+/// Pi's warning when an Anthropic subscription credential may bill extra usage.
+const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Disable this warning in /settings.";
+
 /// Whether this argv opens the interactive frontend instead of the headless CLI.
 ///
 /// Help and version requests stay with the CLI parser, and a positional prompt
@@ -1996,6 +1999,13 @@ struct SettingsPicker {
     selected: usize,
 }
 
+/// The `Warnings` submenu. It opens from the settings list and leaves it
+/// underneath; Escape returns to the list.
+struct WarningsPicker {
+    settings_path: PathBuf,
+    selected: usize,
+}
+
 /// One project plugin hash and whether the saved settings trust that exact hash.
 struct TrustPlugin {
     name: String,
@@ -2191,6 +2201,7 @@ enum SettingsRow {
     QuietStartup,
     DoubleEscape,
     TreeFilter,
+    Warnings,
     SkillCommands,
     ShowImages,
     ImageWidth,
@@ -2230,6 +2241,7 @@ impl SettingsRow {
             Self::QuietStartup => "Quiet startup",
             Self::DoubleEscape => "Double-escape action",
             Self::TreeFilter => "Tree filter mode",
+            Self::Warnings => "Warnings",
             Self::SkillCommands => "Skill commands",
             Self::ShowImages => "Show images",
             Self::ImageWidth => "Image width",
@@ -2293,6 +2305,7 @@ impl SettingsRow {
             Self::TreeFilter => {
                 "Initial session tree filter: default, no-tools, user-only, labeled-only, or all"
             }
+            Self::Warnings => "Enable or disable individual warnings",
             Self::SkillCommands => "List /skill:* commands in prompt autocomplete",
             Self::ShowImages => "Render image previews in tool output and messages",
             Self::ImageWidth => "Thumbnail width for image previews in terminal cells (1-200)",
@@ -5246,6 +5259,10 @@ struct App {
     remote_queue_follow_up: Vec<String>,
     /// Whether the current provider credential is a subscription (OAuth) credential.
     subscription_credential: bool,
+    /// Whether `warnings.anthropicExtraUsage` may warn about paid extra usage.
+    anthropic_extra_usage_warning: bool,
+    /// Set after this app has appended the Anthropic extra-usage warning.
+    anthropic_warning_shown: bool,
     spinner_frame: usize,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     streaming_thinking: BTreeMap<usize, String>,
@@ -5329,6 +5346,7 @@ struct App {
     /// The newest `/resume` listing; rows from a superseded request are dropped.
     session_picker_request_id: u64,
     settings_picker: Option<SettingsPicker>,
+    warnings_picker: Option<WarningsPicker>,
     trust_picker: Option<TrustPicker>,
     scoped_models: Vec<ScopedModel>,
     scoped_model_options: Vec<ScopedModelOption>,
@@ -5495,6 +5513,7 @@ impl Tab {
         });
         app.task_completion_notification_mode = settings.task_completion_notification_mode;
         app.http_idle_timeout_ms = settings.settings.http_idle_timeout_ms;
+        app.anthropic_extra_usage_warning = settings.settings.anthropic_extra_usage_warning;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.model_thinking_levels = settings.settings.model_thinking_levels.clone();
         app.scoped_model_options = scoped_model_options;
@@ -6152,6 +6171,8 @@ impl App {
             remote_queue_steering: Vec::new(),
             remote_queue_follow_up: Vec::new(),
             subscription_credential: false,
+            anthropic_extra_usage_warning: true,
+            anthropic_warning_shown: false,
             spinner_frame: 0,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
@@ -6210,6 +6231,7 @@ impl App {
             session_picker: None,
             session_picker_request_id: 0,
             settings_picker: None,
+            warnings_picker: None,
             trust_picker: None,
             scoped_models: Vec::new(),
             scoped_model_options: Vec::new(),
@@ -6382,6 +6404,7 @@ impl App {
             || self.model_thinking_picker.is_some()
             || self.session_picker.is_some()
             || self.settings_picker.is_some()
+            || self.warnings_picker.is_some()
             || self.trust_picker.is_some()
             || self.scoped_models_editor.is_some()
             || self.branch_picker.is_some()
@@ -6475,6 +6498,17 @@ impl App {
             .get("credentialType")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|kind| kind == "oauth");
+        if provider == Some("anthropic")
+            && self.subscription_credential
+            && self.anthropic_extra_usage_warning
+            && !self.anthropic_warning_shown
+        {
+            self.anthropic_warning_shown = true;
+            self.transcript.push_str(&format!(
+                "\n[warning] {ANTHROPIC_SUBSCRIPTION_AUTH_WARNING}\n"
+            ));
+            self.follow_output();
+        }
         self.context_window = model_info
             .get("contextWindow")
             .and_then(serde_json::Value::as_u64);
@@ -13404,6 +13438,7 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
+        || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
         || app.branch_picker.is_some()
         || app.durable_panel.is_some()

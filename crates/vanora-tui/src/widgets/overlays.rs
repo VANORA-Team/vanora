@@ -217,6 +217,10 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
     );
     push_block(
         lines,
+        block(warnings_picker_block(app, width).framed(width).rows),
+    );
+    push_block(
+        lines,
         block(model_thinking_picker_block(app, width).framed(width).rows),
     );
     push_picker_block(
@@ -1828,6 +1832,7 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         || app.theme_picker.is_some()
         || app.thinking_picker.is_some()
         || app.model_thinking_picker.is_some()
+        || app.warnings_picker.is_some()
     {
         return PickerBlock::default();
     }
@@ -1877,6 +1882,37 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         &settings_hint_content(app),
         usize::from(width.max(1)),
     )));
+    rows
+}
+
+/// The `Warnings` submenu footer: toggle the one warning or return to settings.
+fn warnings_picker_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_CONFIRM], "toggle"),
+        (&[keymap::SELECT_CANCEL], "back"),
+    ]
+}
+
+fn warnings_picker_block(app: &App, width: u16) -> PickerBlock {
+    let Some(picker) = &app.warnings_picker else {
+        return PickerBlock::default();
+    };
+    let mut rows = PickerBlock::new([header_row("Warnings")]);
+    let label = if app.anthropic_extra_usage_warning {
+        "✓ Anthropic extra usage"
+    } else {
+        "  Anthropic extra usage"
+    };
+    rows.push_item(
+        [select_row(
+            label,
+            "Warn when Anthropic subscription auth may use paid extra usage",
+            picker.selected == 0,
+            width,
+        )],
+        0,
+    );
+    rows.push(hint_row(app, width, &warnings_picker_hints()));
     rows
 }
 
