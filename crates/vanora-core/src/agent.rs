@@ -1105,10 +1105,14 @@ async fn run_prompt_inner(
             && let Some(root) = &team_root
         {
             for message in crate::team::drain(root, session_id).unwrap_or_default() {
-                if message.mode == "steer" {
-                    queue.steer(message.text);
-                } else {
-                    queue.follow_up(message.text);
+                match message.mode.as_str() {
+                    "steer" => {
+                        queue.steer(message.text);
+                    }
+                    "stop" => cancellation.cancel(),
+                    _ => {
+                        queue.follow_up(message.text);
+                    }
                 }
             }
         }
@@ -1116,10 +1120,14 @@ async fn run_prompt_inner(
             && let Some(root) = &team_root
         {
             for message in crate::team::drain(root, session_id).unwrap_or_default() {
-                if message.mode == "steer" {
-                    queue.steer(message.text);
-                } else {
-                    queue.follow_up(message.text);
+                match message.mode.as_str() {
+                    "steer" => {
+                        queue.steer(message.text);
+                    }
+                    "stop" => cancellation.cancel(),
+                    _ => {
+                        queue.follow_up(message.text);
+                    }
                 }
             }
         }

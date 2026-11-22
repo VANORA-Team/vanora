@@ -3173,9 +3173,13 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 ))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::TeamMessage { session: target, message } => {
+                        SessionSettingRequest::TeamMessage {
+                            session: target,
+                            message,
+                            mode,
+                        } => {
                             let result = session
-                                .send_team_message(&target, &message)
+                                .send_team_message(&target, &message, &mode)
                                 .map(|()| format!("Queued a message for team session {target}."))
                                 .unwrap_or_else(|error| format!("Team message failed: {error:#}"));
                             event_tx

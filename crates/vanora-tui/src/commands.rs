@@ -326,7 +326,21 @@ pub(crate) fn handle_tui_team_command(
         return false;
     }
     let argument = argument.trim();
-    if let Some(message) = argument.strip_prefix("message") {
+    if let Some(target) = argument.strip_prefix("stop") {
+        let target = target.trim();
+        if target.is_empty() {
+            app.status = "Usage: /team stop <session>".to_owned();
+        } else if let Some(tx) = setting_tx {
+            let _ = tx.send(SessionSettingRequest::TeamMessage {
+                session: target.to_owned(),
+                message: "stop requested from /team".to_owned(),
+                mode: "stop".to_owned(),
+            });
+            app.status = format!("Stop requested for {target}.");
+        } else {
+            app.status = "Team control is unavailable in this view.".to_owned();
+        }
+    } else if let Some(message) = argument.strip_prefix("message") {
         let message = message.trim_start();
         let Some((target, text)) = message.split_once(char::is_whitespace) else {
             app.status = "Usage: /team message <session> <text>".to_owned();
@@ -341,6 +355,7 @@ pub(crate) fn handle_tui_team_command(
             let _ = tx.send(SessionSettingRequest::TeamMessage {
                 session: target.to_owned(),
                 message: text.to_owned(),
+                mode: "follow_up".to_owned(),
             });
             app.status = format!("Queued a message for {target}.");
         } else {

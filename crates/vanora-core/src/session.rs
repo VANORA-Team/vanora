@@ -1232,7 +1232,7 @@ impl AgentSession {
     }
 
     /// Send a message to another registered team session.
-    pub fn send_team_message(&self, target: &str, message: &str) -> Result<()> {
+    pub fn send_team_message(&self, target: &str, message: &str, mode: &str) -> Result<()> {
         let root = self
             .subagent_config
             .agent_user_dir
@@ -1243,7 +1243,7 @@ impl AgentSession {
             .session_id()
             .map(|id| id.to_string())
             .context("team messaging requires a persisted session")?;
-        crate::team::send(&root, &session_id, target, message, "follow_up")
+        crate::team::send(&root, &session_id, target, message, mode)
     }
 
     /// List shared team tasks.

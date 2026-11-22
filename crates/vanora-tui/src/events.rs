@@ -609,7 +609,11 @@ pub(crate) enum SessionSettingRequest {
     /// Return team sessions and shared tasks to the requesting tab.
     Team,
     /// Send a message to an independent team session.
-    TeamMessage { session: String, message: String },
+    TeamMessage {
+        session: String,
+        message: String,
+        mode: String,
+    },
 }
 
 pub(crate) struct PendingRemotePrompt {
