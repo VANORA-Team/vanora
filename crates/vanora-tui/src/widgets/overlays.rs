@@ -247,7 +247,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         scoped_models_editor_block(app, width),
         width,
     );
-    push_block(lines, login_panel(app));
+    push_block(lines, login_panel(app, width));
     push_block(
         lines,
         crate::im_setup::render_panel(app, width).unwrap_or_default(),
@@ -358,7 +358,7 @@ fn blank_row() -> Line<'static> {
     text::line(Vec::new())
 }
 
-/// pi's picker rule: one full-width row of `─` in the border colour.
+/// pi's docked rule: one full-width row of `─` in the border colour.
 fn picker_border_row(width: u16) -> Line<'static> {
     text::line(vec![text::span(
         theme::fg("border"),
@@ -2407,8 +2407,19 @@ fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {
     rows
 }
 
-fn login_panel(app: &App) -> Vec<Line<'static>> {
-    login::render_panel(app).unwrap_or_default()
+/// The login panel rows framed the way pi's docked login components are: one full-width rule
+/// above the content and one below. The leading separator row and trailing blank row the panel
+/// carries stay outside the frame, and an empty panel gets no frame.
+fn login_panel(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(mut panel) = login::render_panel(app) else {
+        return Vec::new();
+    };
+    let last = panel.len().saturating_sub(1);
+    if last > 1 {
+        panel.insert(last, picker_border_row(width));
+        panel.insert(1, picker_border_row(width));
+    }
+    panel
 }
 
 #[cfg(test)]
@@ -3268,6 +3279,52 @@ mod tests {
         assert!(crate::login::handle_key(&mut app, down));
         let changed = rows_text(&transcript_dock(&app, 80, 80).0);
         assert_ne!(first, changed, "a login selection change repaints the dock");
+    }
+
+    #[test]
+    fn the_login_panel_is_framed_by_rules_around_a_plain_title() {
+        init_test_theme();
+        let width = 80u16;
+        let border = "─".repeat(usize::from(width));
+        let app = app_with(crate::login::open_test_auth_type_panel);
+        let (rows, hits) = transcript_dock(&app, width, usize::from(width));
+        let panel = picker_panel_rows(&rows, &hits, None, &border);
+        let unframed = crate::login::render_panel(&app).expect("the fixture opens a login panel");
+        assert_eq!(
+            login_panel(&app, width).len(),
+            unframed.len() + 2,
+            "the frame adds one rule above and one below the panel rows"
+        );
+        assert_eq!(
+            row_text(&rows[panel.start]),
+            border,
+            "the panel opens with a full-width top border"
+        );
+        assert_eq!(
+            row_text(&rows[panel.end - 1]),
+            border,
+            "the panel closes with a full-width bottom border"
+        );
+        assert_eq!(
+            rows[panel.clone()]
+                .iter()
+                .filter(|row| row_text(row) == border)
+                .count(),
+            2,
+            "the panel draws one border above and one below"
+        );
+        let title_row = row_text(&rows[panel.start + 1]);
+        assert_eq!(title_row, "Login", "the plain title follows the top border");
+        assert!(
+            !title_row.contains("──"),
+            "the title carries no rule of its own: {title_row:?}"
+        );
+
+        let closed = test_app();
+        assert!(
+            login_panel(&closed, width).is_empty(),
+            "a closed login panel paints no frame"
+        );
     }
 
     #[test]
@@ -5481,6 +5538,23 @@ mod tests {
         )
     }
 
+    /// The login panel's ANSI rows with the rules `login_panel` paints above and below the
+    /// content, inside the panel's leading separator and trailing newline rows.
+    fn legacy_login_panel(app: &App, width: u16) -> Option<String> {
+        let panel = login::render_panel(app)?;
+        let mut rows = text::to_ansi(&panel)
+            .split('\n')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let last = rows.len().saturating_sub(1);
+        if last > 1 {
+            let border = theme::foreground("border", &"─".repeat(usize::from(width.max(1))));
+            rows.insert(last, border.clone());
+            rows.insert(1, border);
+        }
+        Some(rows.join("\n"))
+    }
+
     /// The ANSI overlay string the row builders replaced, frozen as the oracle's expectation.
     ///
     /// Copied verbatim from `draw` before the conversion: it concatenates the same blocks, in the
@@ -6005,8 +6079,8 @@ mod tests {
             overlay.push('\n');
             overlay.push_str(&legacy_picker_border(width));
         }
-        if let Some(panel) = login::render_panel(app) {
-            overlay.push_str(&text::to_ansi(&panel));
+        if let Some(panel) = legacy_login_panel(app, width) {
+            overlay.push_str(&panel);
         }
         overlay
     }

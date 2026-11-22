@@ -1008,7 +1008,7 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
         Phase::AuthType {
             options, selected, ..
         } => {
-            lines.push(accent_row("── Login ──"));
+            lines.push(accent_bold_row("Login"));
             for (index, option) in options.iter().enumerate() {
                 let marker = if index == *selected { "›" } else { " " };
                 let row = format!("{marker} {}", option.label);
@@ -1109,11 +1109,6 @@ fn accent_bold_row(title: impl Into<String>) -> Line<'static> {
         super::theme::fg("accent").add_modifier(Modifier::BOLD),
         title.into(),
     )])
-}
-
-/// A login panel header row in the theme's accent colour.
-fn accent_row(title: impl Into<String>) -> Line<'static> {
-    text::line(vec![text::span(super::theme::fg("accent"), title.into())])
 }
 
 /// A login panel row in `token`'s foreground.
@@ -1773,7 +1768,7 @@ mod tests {
             Phase::AuthType {
                 options, selected, ..
             } => {
-                text.push_str(&crate::theme::foreground("accent", "\n── Login ──\n"));
+                text.push_str(&legacy_bold_accent("\nLogin\n"));
                 for (index, option) in options.iter().enumerate() {
                     let marker = if index == *selected { "›" } else { " " };
                     let line = format!("{marker} {}", option.label);
