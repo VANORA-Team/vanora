@@ -5987,7 +5987,7 @@ fn tool_summary_paths_shorten_home_and_workspace_without_changing_input() {
             Some(&workspace),
             Some(&home)
         ),
-        "cat src/main.rs ~/notes.txt"
+        format!("cat src/main.rs ~{}notes.txt", std::path::MAIN_SEPARATOR)
     );
     let bash = bash_detail(&format!("cat {}", file_text));
     assert_eq!(
