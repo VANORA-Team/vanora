@@ -24,8 +24,8 @@ use crate::{
     login, model_picker_identity, model_thinking_level_choices, permission_preset_description,
     permission_preset_label, sanitize_single_line, sanitize_terminal_text,
     scoped_selection_is_enabled, session_picker_item_label, session_picker_item_stats,
-    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
-    widgets::text,
+    session_picker_tree_prefixes, settings_row_value, streaming_arguments_preview, theme,
+    thinking_selection_label, unix_now_ms, widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -1085,11 +1085,12 @@ fn session_picker_item_prefix(item: &SessionPickerItem, picker: &SessionPicker) 
     prefix
 }
 
-/// One session row: pi's `› ` cursor, the name in its state colour, and the entry count with the
-/// age pushed to the right edge.
+/// One session row: pi's `› ` cursor, the tree prefix while the sort threads the sessions, the
+/// name in its state colour, and the entry count with the age pushed to the right edge.
 fn session_picker_row_runs(
     picker: &SessionPicker,
     item: &SessionPickerItem,
+    prefix: &str,
     selected: bool,
     now_ms: u64,
     width: u16,
@@ -1101,12 +1102,15 @@ fn session_picker_row_runs(
         session_picker_item_stats(item, now_ms)
     );
     let right_width = display_width(&right);
+    let prefix_width = display_width(prefix);
     let name = text::clip_text(
         &session_picker_item_label(item),
-        width.saturating_sub(2 + right_width + 2).max(10),
+        width
+            .saturating_sub(2 + prefix_width + right_width + 2)
+            .max(10),
     );
     let spacing = width
-        .saturating_sub(2 + display_width(&name) + right_width)
+        .saturating_sub(2 + prefix_width + display_width(&name) + right_width)
         .max(1);
     let mut name_run = row_run(session_picker_name_color(item, picker), name);
     name_run.bold = selected;
@@ -1119,6 +1123,7 @@ fn session_picker_row_runs(
     let mut runs = clip_runs(
         [
             row_run(selected.then_some("accent"), cursor),
+            row_run(Some("dim"), prefix),
             name_run,
             row_run(None, " ".repeat(spacing)),
             row_run(Some(right_color), right),
@@ -1179,6 +1184,7 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
         rows.push(runs_row(session_picker_empty_runs(app, picker, width)));
     }
     let now_ms = unix_now_ms();
+    let prefixes = session_picker_tree_prefixes(&picker.items, filtered, picker.sort);
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
         .selected
@@ -1194,6 +1200,7 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
             [runs_row(session_picker_row_runs(
                 picker,
                 &picker.items[*item_index],
+                &prefixes[index],
                 index == picker.selected,
                 now_ms,
                 width,
@@ -2352,8 +2359,7 @@ mod tests {
         SessionScope, SessionSort, SessionTreeFilter, SessionTreeState, SettingsPicker,
         SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
         TreeLabelEditor, TreeRow, TreeTextRun, TrustPicker, UiInteractionRequest,
-        filtered_model_picker_items, filtered_session_picker_items, overlay_lines,
-        scoped_model_key, wrap_text,
+        filtered_model_picker_items, overlay_lines, scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -2421,6 +2427,7 @@ mod tests {
                 cwd: None,
                 last_message_at_ms: None,
                 path: None,
+                parent_session: None,
             })
             .collect()
     }
@@ -4170,7 +4177,7 @@ mod tests {
 
         let rows = session_picker(&app, 100);
         let title = "Resume Session (Current Folder)";
-        let status = "◉ Current Folder | ○ All  Name: All  Sort: Recent";
+        let status = "◉ Current Folder | ○ All  Name: All  Sort: Threaded";
         let header = row_text(&rows[1]);
         assert_eq!(
             header,
@@ -4192,7 +4199,7 @@ mod tests {
         );
         assert_eq!(rows[1].spans[0].style.fg, theme::fg("accent").fg);
         assert!(
-            header.ends_with("Name: All  Sort: Recent"),
+            header.ends_with("Name: All  Sort: Threaded"),
             "the header names the name filter and the sort: {header:?}"
         );
     }
@@ -4247,6 +4254,7 @@ mod tests {
                 cwd: None,
                 last_message_at_ms: Some(now_ms - 90_000),
                 path: Some(PathBuf::from("/work/.vanora/sessions/current.jsonl")),
+                parent_session: None,
             },
             SessionPickerItem {
                 id: SessionId::new(),
@@ -4256,6 +4264,7 @@ mod tests {
                 cwd: None,
                 last_message_at_ms: Some(now_ms - 30 * 60_000),
                 path: None,
+                parent_session: None,
             },
         ]
     }
@@ -4305,6 +4314,7 @@ mod tests {
             cwd: None,
             last_message_at_ms: None,
             path: None,
+            parent_session: None,
         });
         let mut picker = session_picker_state(items, 0, None);
         picker.current_session = Some(current);
@@ -4361,6 +4371,75 @@ mod tests {
         assert!(
             !named.style.add_modifier.contains(Modifier::BOLD),
             "the unselected name keeps its weight"
+        );
+    }
+
+    #[test]
+    fn session_picker_threaded_rows_put_the_tree_prefix_before_the_name() {
+        init_test_theme();
+        let parent = SessionId::new();
+        let first_child = SessionId::new();
+        let last_child = SessionId::new();
+        let grandchild = SessionId::new();
+        let child_item = |id: SessionId, name: &str, parent: SessionId| SessionPickerItem {
+            id,
+            name: name.to_owned(),
+            display_name: None,
+            entries: 1,
+            cwd: None,
+            last_message_at_ms: None,
+            path: None,
+            parent_session: Some(parent.to_string()),
+        };
+        let mut parent_item = session_items(1).remove(0);
+        parent_item.id = parent;
+        parent_item.name = "parent".to_owned();
+        let items = vec![
+            child_item(first_child, "first child", parent),
+            child_item(grandchild, "grandchild", first_child),
+            child_item(last_child, "last child", parent),
+            parent_item,
+        ];
+        let app = app_with(|app| {
+            app.session_picker = Some(session_picker_state(items, 0, None));
+        });
+
+        let rows = session_picker(&app, 80);
+        let body = rows.iter().map(row_text).collect::<Vec<_>>();
+        assert!(
+            body[5].starts_with("› parent"),
+            "a root starts at the cursor: {:?}",
+            body[5]
+        );
+        assert!(
+            body[6].starts_with("     ├─ first child"),
+            "the first child gets the branch under a continuing root: {:?}",
+            body[6]
+        );
+        assert!(
+            body[7].starts_with("     │  └─ grandchild"),
+            "the grandchild keeps the parent's line above it: {:?}",
+            body[7]
+        );
+        assert!(
+            body[8].starts_with("     └─ last child"),
+            "the last child closes the branch: {:?}",
+            body[8]
+        );
+        assert_eq!(
+            rows[6].spans[1].content.as_ref(),
+            "   ├─ ",
+            "the prefix is its own run in front of the name"
+        );
+        assert_eq!(
+            rows[6].spans[1].style.fg,
+            theme::fg("dim").fg,
+            "pi paints the tree prefix dim"
+        );
+        assert_eq!(
+            rows[6].spans[2].content.as_ref(),
+            "first child",
+            "the name follows the prefix"
         );
     }
 
@@ -5489,7 +5568,7 @@ mod tests {
                     sanitize_single_line(after)
                 ));
             }
-            let filtered = filtered_session_picker_items(
+            let filtered_indices = crate::filtered_session_picker_indices(
                 &picker.items,
                 &picker.query,
                 picker.scope,
@@ -5497,6 +5576,12 @@ mod tests {
                 picker.sort,
                 picker.named_only,
             );
+            let prefixes =
+                crate::session_picker_tree_prefixes(&picker.items, &filtered_indices, picker.sort);
+            let filtered = filtered_indices
+                .iter()
+                .map(|index| &picker.items[*index])
+                .collect::<Vec<_>>();
             if filtered.is_empty() {
                 overlay.push_str(&legacy_row(&session_picker_empty_runs(app, picker, width)));
                 overlay.push('\n');
@@ -5516,6 +5601,7 @@ mod tests {
                 overlay.push_str(&legacy_row(&session_picker_row_runs(
                     picker,
                     item,
+                    &prefixes[index],
                     index == picker.selected,
                     now_ms,
                     width,

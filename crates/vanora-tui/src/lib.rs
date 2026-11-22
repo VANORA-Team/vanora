@@ -1451,6 +1451,8 @@ struct SessionPickerItem {
     last_message_at_ms: Option<u64>,
     /// The session file; Ctrl+P shows it in place of the age.
     path: Option<PathBuf>,
+    /// The session this one was forked from; the `Threaded` sort nests it under that parent.
+    parent_session: Option<String>,
 }
 
 impl SessionPickerItem {
@@ -1477,7 +1479,7 @@ impl SessionPicker {
             query: LineEditor::default(),
             scope: SessionScope::All,
             pending_delete: None,
-            sort: SessionSort::Recent,
+            sort: SessionSort::Threaded,
             current_dir,
             current_session,
             show_path: false,
@@ -1524,6 +1526,7 @@ impl SessionScope {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SessionSort {
+    Threaded,
     Recent,
     Name,
 }
@@ -1531,13 +1534,15 @@ enum SessionSort {
 impl SessionSort {
     fn toggle(self) -> Self {
         match self {
+            Self::Threaded => Self::Recent,
             Self::Recent => Self::Name,
-            Self::Name => Self::Recent,
+            Self::Name => Self::Threaded,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Threaded => "Threaded",
             Self::Recent => "Recent",
             Self::Name => "Name",
         }
@@ -1547,7 +1552,8 @@ impl SessionSort {
 /// The sessions the picker shows: `Current` keeps the sessions created in the tab's working
 /// directory, `named_only` keeps the sessions the user named, and a non-empty query keeps the
 /// names or ids that contain it, case-insensitively.
-/// `Recent` keeps the store's newest-first order; `Name` sorts by lowercased name.
+/// `Recent` keeps the store's newest-first order; `Name` sorts by lowercased name; `Threaded`
+/// keeps that order at every tree level, after each parent.
 fn filtered_session_picker_indices(
     items: &[SessionPickerItem],
     query: &str,
@@ -1584,13 +1590,140 @@ fn filtered_session_picker_indices(
             }
         })
         .collect::<Vec<_>>();
-    if sort == SessionSort::Name {
-        filtered.sort_by_cached_key(|(_, item)| item.name.to_lowercase());
+    match sort {
+        SessionSort::Recent => filtered
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>(),
+        SessionSort::Name => {
+            filtered.sort_by_cached_key(|(_, item)| item.name.to_lowercase());
+            filtered
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        }
+        SessionSort::Threaded => {
+            let indices = filtered
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            session_picker_tree_rows(items, &indices)
+                .into_iter()
+                .map(|row| indices[row.position])
+                .collect()
+        }
     }
-    filtered
+}
+
+/// One row of the `Threaded` order: the item's position in the newest-first list, its depth, and
+/// the lines its ancestors draw.
+struct SessionPickerTreeRow {
+    position: usize,
+    depth: usize,
+    is_last: bool,
+    ancestor_continues: Vec<bool>,
+}
+
+/// The `Threaded` order: every root newest first, then its subtree depth first. A parent the
+/// filter dropped leaves its children as roots, and a cycle keeps each session once.
+fn session_picker_tree_rows(
+    items: &[SessionPickerItem],
+    filtered: &[usize],
+) -> Vec<SessionPickerTreeRow> {
+    let positions_by_id = filtered
+        .iter()
+        .enumerate()
+        .map(|(position, index)| (items[*index].id.to_string(), position))
+        .collect::<HashMap<_, _>>();
+    let mut children = vec![Vec::new(); filtered.len()];
+    let mut roots = Vec::new();
+    for position in 0..filtered.len() {
+        let parent = items[filtered[position]]
+            .parent_session
+            .as_deref()
+            .and_then(|parent| positions_by_id.get(parent))
+            .copied()
+            .filter(|parent| *parent != position);
+        match parent {
+            Some(parent) => children[parent].push(position),
+            None => roots.push(position),
+        }
+    }
+    let mut rows = Vec::with_capacity(filtered.len());
+    let mut visited = vec![false; filtered.len()];
+    let mut pending = roots
         .into_iter()
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>()
+        .rev()
+        .map(|position| (position, 0, false, Vec::new()))
+        .collect::<Vec<_>>();
+    push_session_picker_tree_rows(&mut pending, &mut visited, &children, &mut rows);
+    for position in 0..filtered.len() {
+        if visited[position] {
+            continue;
+        }
+        pending.push((position, 0, false, Vec::new()));
+        push_session_picker_tree_rows(&mut pending, &mut visited, &children, &mut rows);
+    }
+    rows
+}
+
+/// Walks the pending subtree starts depth first, skipping sessions a cycle already emitted.
+fn push_session_picker_tree_rows(
+    pending: &mut Vec<(usize, usize, bool, Vec<bool>)>,
+    visited: &mut [bool],
+    children: &[Vec<usize>],
+    rows: &mut Vec<SessionPickerTreeRow>,
+) {
+    while let Some((position, depth, is_last, ancestor_continues)) = pending.pop() {
+        if visited[position] {
+            continue;
+        }
+        visited[position] = true;
+        rows.push(SessionPickerTreeRow {
+            position,
+            depth,
+            is_last,
+            ancestor_continues: ancestor_continues.clone(),
+        });
+        let continues = depth > 0 && !is_last;
+        let child_count = children[position].len();
+        for (child_slot, child) in children[position].iter().enumerate().rev() {
+            let mut child_ancestor_continues = ancestor_continues.clone();
+            child_ancestor_continues.push(continues);
+            pending.push((
+                *child,
+                depth + 1,
+                child_slot + 1 == child_count,
+                child_ancestor_continues,
+            ));
+        }
+    }
+}
+
+/// The `Threaded` row prefixes, aligned with `filtered`: a root has none, and a child gets one
+/// `│  ` or three spaces per ancestor and a `├─ ` or `└─ ` branch. Other sorts stay flat.
+fn session_picker_tree_prefixes(
+    items: &[SessionPickerItem],
+    filtered: &[usize],
+    sort: SessionSort,
+) -> Vec<String> {
+    let mut prefixes = vec![String::new(); filtered.len()];
+    if sort != SessionSort::Threaded {
+        return prefixes;
+    }
+    for row in session_picker_tree_rows(items, filtered) {
+        if row.depth == 0 {
+            continue;
+        }
+        let mut prefix = row
+            .ancestor_continues
+            .iter()
+            .map(|continues| if *continues { "│  " } else { "   " })
+            .collect::<String>();
+        prefix.push_str(if row.is_last { "└─ " } else { "├─ " });
+        prefixes[row.position] = prefix;
+    }
+    prefixes
 }
 
 /// The session items the picker shows, in display order.

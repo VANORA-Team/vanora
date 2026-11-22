@@ -7667,6 +7667,14 @@ fn session_item(id: SessionId, name: &str, cwd: Option<&str>) -> SessionPickerIt
         cwd: cwd.map(PathBuf::from),
         last_message_at_ms: None,
         path: None,
+        parent_session: None,
+    }
+}
+
+fn threaded_item(id: SessionId, name: &str, parent: Option<SessionId>) -> SessionPickerItem {
+    SessionPickerItem {
+        parent_session: parent.map(|parent| parent.to_string()),
+        ..session_item(id, name, None)
     }
 }
 
@@ -7736,10 +7744,11 @@ fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
         assert_eq!(item.entries, summary.entry_count);
         assert_eq!(item.cwd, summary.cwd.clone().map(PathBuf::from));
         assert_eq!(item.path, Some(store.session_path(summary.id)));
+        assert_eq!(item.parent_session, summary.parent_session);
     }
     assert_eq!(picker.selected, 0);
     assert_eq!(picker.scope, SessionScope::All);
-    assert_eq!(picker.sort, SessionSort::Recent);
+    assert_eq!(picker.sort, SessionSort::Threaded);
     assert_eq!(picker.current_dir, Some(directory.path().to_path_buf()));
     assert_eq!(picker.current_session, Some(created[0]));
     assert_eq!(app.status, "Resume session");
@@ -8097,7 +8106,132 @@ fn session_picker_rename_uses_the_filtered_selection() {
 }
 
 #[test]
-fn session_picker_sorts_by_recent_or_name() {
+fn session_picker_sort_toggle_cycles_threaded_recent_and_name() {
+    assert_eq!(SessionSort::Threaded.label(), "Threaded");
+    assert_eq!(SessionSort::Threaded.toggle(), SessionSort::Recent);
+    assert_eq!(SessionSort::Recent.toggle(), SessionSort::Name);
+    assert_eq!(SessionSort::Name.toggle(), SessionSort::Threaded);
+}
+
+#[test]
+fn session_picker_threaded_puts_each_parent_before_its_subtree() {
+    let parent = SessionId::new();
+    let child = SessionId::new();
+    let sibling = SessionId::new();
+    let grandchild = SessionId::new();
+    let other_root = SessionId::new();
+    let items = vec![
+        threaded_item(child, "child", Some(parent)),
+        threaded_item(other_root, "other root", None),
+        threaded_item(sibling, "sibling", Some(parent)),
+        threaded_item(grandchild, "grandchild", Some(child)),
+        threaded_item(parent, "parent", None),
+    ];
+    let filtered = filtered_session_picker_indices(
+        &items,
+        "",
+        SessionScope::All,
+        None,
+        SessionSort::Threaded,
+        false,
+    );
+    assert_eq!(
+        filtered
+            .iter()
+            .map(|index| items[*index].id)
+            .collect::<Vec<_>>(),
+        [other_root, parent, child, grandchild, sibling],
+        "roots stay newest first and each parent opens its subtree depth first"
+    );
+}
+
+#[test]
+fn session_picker_threaded_emits_a_cycle_once() {
+    let first = SessionId::new();
+    let second = SessionId::new();
+    let third = SessionId::new();
+    let items = vec![
+        threaded_item(first, "first", Some(third)),
+        threaded_item(second, "second", Some(first)),
+        threaded_item(third, "third", Some(second)),
+    ];
+    let filtered = filtered_session_picker_indices(
+        &items,
+        "",
+        SessionScope::All,
+        None,
+        SessionSort::Threaded,
+        false,
+    );
+    let mut seen = filtered.clone();
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        [0, 1, 2],
+        "a parent cycle lists every session exactly once"
+    );
+}
+
+#[test]
+fn session_picker_threaded_prefixes_indent_each_depth() {
+    let parent = SessionId::new();
+    let first_child = SessionId::new();
+    let last_child = SessionId::new();
+    let grandchild = SessionId::new();
+    let items = vec![
+        threaded_item(first_child, "first child", Some(parent)),
+        threaded_item(grandchild, "grandchild", Some(first_child)),
+        threaded_item(last_child, "last child", Some(parent)),
+        threaded_item(parent, "parent", None),
+    ];
+    let filtered = filtered_session_picker_indices(
+        &items,
+        "",
+        SessionScope::All,
+        None,
+        SessionSort::Threaded,
+        false,
+    );
+    assert_eq!(filtered, [3, 0, 1, 2]);
+    assert_eq!(
+        session_picker_tree_prefixes(&items, &filtered, SessionSort::Threaded),
+        ["", "   ├─ ", "   │  └─ ", "   └─ "],
+        "roots stay flush and every depth adds its ancestor line and branch"
+    );
+    assert!(
+        session_picker_tree_prefixes(&items, &filtered, SessionSort::Recent)
+            .iter()
+            .all(String::is_empty),
+        "the other sorts stay flat"
+    );
+}
+
+#[test]
+fn session_picker_threaded_roots_a_child_whose_parent_the_filter_hides() {
+    let parent = SessionId::new();
+    let child = SessionId::new();
+    let items = vec![
+        threaded_item(parent, "parent", None),
+        threaded_item(child, "child note", Some(parent)),
+    ];
+    let filtered = filtered_session_picker_indices(
+        &items,
+        "child",
+        SessionScope::All,
+        None,
+        SessionSort::Threaded,
+        false,
+    );
+    assert_eq!(filtered, [1], "the child is the only match");
+    assert_eq!(
+        session_picker_tree_prefixes(&items, &filtered, SessionSort::Threaded),
+        [""],
+        "a child whose parent the query hides starts a root"
+    );
+}
+
+#[test]
+fn session_picker_sorts_threaded_recent_or_name() {
     let zeta = SessionId::new();
     let alpha = SessionId::new();
     let beta = SessionId::new();
@@ -8111,7 +8245,35 @@ fn session_picker_sorts_by_recent_or_name() {
         None,
     ));
     let picker = app.session_picker.as_ref().unwrap();
+    assert_eq!(picker.sort, SessionSort::Threaded);
+    assert_eq!(
+        filtered_session_picker_items(
+            &picker.items,
+            &picker.query,
+            picker.scope,
+            picker.current_dir.as_deref(),
+            picker.sort,
+            picker.named_only,
+        )
+        .iter()
+        .map(|item| item.id)
+        .collect::<Vec<_>>(),
+        [zeta, alpha, beta],
+        "Threaded keeps the roots in store order"
+    );
+
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            80,
+        ),
+        Action::None
+    ));
+    let picker = app.session_picker.as_ref().unwrap();
     assert_eq!(picker.sort, SessionSort::Recent);
+    assert_eq!(app.status, "Sorting sessions by Recent");
+    assert_eq!(picker.selected, 0, "the sort change resets the selection");
     assert_eq!(
         filtered_session_picker_items(
             &picker.items,
@@ -8138,7 +8300,6 @@ fn session_picker_sorts_by_recent_or_name() {
     ));
     let picker = app.session_picker.as_ref().unwrap();
     assert_eq!(picker.sort, SessionSort::Name);
-    assert_eq!(picker.selected, 0, "the sort change resets the selection");
     assert_eq!(
         filtered_session_picker_items(
             &picker.items,
@@ -8330,7 +8491,7 @@ fn session_picker_sort_follows_a_keymap_override() {
     ));
     assert_eq!(
         app.session_picker.as_ref().unwrap().sort,
-        SessionSort::Recent,
+        SessionSort::Threaded,
         "the overridden default key no longer sorts"
     );
 
@@ -8342,7 +8503,11 @@ fn session_picker_sort_follows_a_keymap_override() {
         ),
         Action::None
     ));
-    assert_eq!(app.session_picker.as_ref().unwrap().sort, SessionSort::Name);
+    assert_eq!(
+        app.session_picker.as_ref().unwrap().sort,
+        SessionSort::Recent,
+        "the bound key still cycles the sort"
+    );
     let _ = std::fs::remove_file(path);
 }
 

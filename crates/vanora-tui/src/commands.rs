@@ -535,6 +535,7 @@ fn request_session_picker(
                             cwd: summary.cwd.map(PathBuf::from),
                             last_message_at_ms: summary.last_message_at_ms,
                             path: Some(store.session_path(summary.id)),
+                            parent_session: summary.parent_session,
                         })
                         .collect::<Vec<_>>()
                 })
