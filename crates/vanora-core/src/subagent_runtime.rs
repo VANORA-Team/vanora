@@ -962,8 +962,6 @@ impl BackgroundSubagentManager {
             if let Some(persistence) = &task_persistence {
                 persistence.settle(&task_id_for_persistence, &snapshot, now_ms());
             }
-            run_for_task.publish(snapshot);
-            run_for_task.release_threads();
             {
                 let mut tasks = lock(&task_registry);
                 if let Some(task) = tasks.get_mut(&task_id_for_persistence)
@@ -972,6 +970,8 @@ impl BackgroundSubagentManager {
                     inbox.clear_queue();
                 }
             }
+            run_for_task.publish(snapshot);
+            run_for_task.release_threads();
             let runs = lock(&task_registry)
                 .values()
                 .map(|task| task.state.borrow().clone())
