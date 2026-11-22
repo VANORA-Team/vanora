@@ -2,7 +2,9 @@
 
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     net::IpAddr,
     path::{Path, PathBuf},
 };
@@ -14,11 +16,21 @@ use url::Url;
 const DEFAULT_CONFIG_PATH: &str = "~/.vanora/im.json";
 const DEFAULT_STATE_PATH: &str = "~/.vanora/im/state.sqlite";
 
+/// Channel adapters built into the `vanora` executable.
+///
+/// A channel names one with `adapter` instead of `command`, and the bridge
+/// starts it as `vanora channel <adapter>` from the running executable.
+pub const BUNDLED_ADAPTERS: [&str; 4] = ["telegram", "discord", "feishu", "wecom"];
+
 /// Top-level bridge configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImConfig {
-    pub server: ServerConfig,
+    /// The Vanora server the bridge drives. Required for `vanora im`;
+    /// `vanora serve --im` connects the bridge to its own server, and then
+    /// only `server.url` is read, when present.
+    #[serde(default)]
+    pub server: Option<ServerConfig>,
     /// `instance:sender_id` entries allowed to control agent sessions.
     pub owners: Vec<String>,
     #[serde(default = "default_state_path")]
@@ -48,8 +60,12 @@ pub struct ServerConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelConfig {
     pub name: String,
-    /// Program and arguments. The adapter speaks the channel protocol on
-    /// standard input and output.
+    /// A bundled adapter from [`BUNDLED_ADAPTERS`]. Set this or `command`.
+    #[serde(default)]
+    pub adapter: Option<String>,
+    /// Program and arguments of an external adapter. The adapter speaks the
+    /// channel protocol on standard input and output.
+    #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -96,24 +112,8 @@ impl ImConfig {
         if self.channels.iter().all(|channel| !channel.enabled) {
             bail!("at least one channel must be enabled");
         }
-        let url = Url::parse(&self.server.url)
-            .with_context(|| format!("parse server URL {:?}", self.server.url))?;
-        match url.scheme() {
-            "http" | "https" => {}
-            scheme => bail!("server URL must use http or https, not {scheme:?}"),
-        }
-        if url.scheme() == "http" && !url.host_str().is_some_and(is_loopback_host) {
-            bail!("a non-loopback server requires https");
-        }
-        if self.server.token.as_deref().unwrap_or_default().is_empty()
-            && self
-                .server
-                .token_env
-                .as_deref()
-                .unwrap_or_default()
-                .is_empty()
-        {
-            bail!("server.token or server.tokenEnv is required");
+        if let Some(server) = &self.server {
+            server.validate_url()?;
         }
         let mut names = std::collections::HashSet::new();
         for channel in self.channels.iter().filter(|channel| channel.enabled) {
@@ -123,11 +123,23 @@ impl ImConfig {
             if !names.insert(channel.name.as_str()) {
                 bail!("duplicate channel name {:?}", channel.name);
             }
-            if channel.command.is_empty() || channel.command[0].trim().is_empty() {
-                bail!("channel {:?} needs a program to run", channel.name);
-            }
+            channel.validate()?;
         }
         Ok(())
+    }
+
+    /// The configured server, which `vanora im` requires.
+    pub fn require_server(&self) -> Result<&ServerConfig> {
+        let server = self.server.as_ref().context(
+            "the IM configuration has no `server`; add one, or run the bridge \
+             inside the server with `vanora serve --im`",
+        )?;
+        if server.token.as_deref().unwrap_or_default().is_empty()
+            && server.token_env.as_deref().unwrap_or_default().is_empty()
+        {
+            bail!("server.token or server.tokenEnv is required");
+        }
+        Ok(server)
     }
 
     /// Whether `sender_id` on `instance` may drive an agent session.
@@ -153,16 +165,11 @@ impl ImConfig {
 
     /// The token used for the server connection.
     pub fn server_token(&self) -> Result<String> {
-        if let Some(token) = self
-            .server
-            .token
-            .as_deref()
-            .filter(|token| !token.is_empty())
-        {
+        let server = self.require_server()?;
+        if let Some(token) = server.token.as_deref().filter(|token| !token.is_empty()) {
             return Ok(token.to_owned());
         }
-        let name = self
-            .server
+        let name = server
             .token_env
             .as_deref()
             .context("server.tokenEnv is required when server.token is absent")?;
@@ -171,6 +178,74 @@ impl ImConfig {
             bail!("server token environment variable {name} is empty");
         }
         Ok(token)
+    }
+}
+
+impl ServerConfig {
+    /// Check the server URL: http or https, and https unless it is loopback.
+    pub fn validate_url(&self) -> Result<()> {
+        let url =
+            Url::parse(&self.url).with_context(|| format!("parse server URL {:?}", self.url))?;
+        match url.scheme() {
+            "http" | "https" => {}
+            scheme => bail!("server URL must use http or https, not {scheme:?}"),
+        }
+        if url.scheme() == "http" && !url.host_str().is_some_and(is_loopback_host) {
+            bail!("a non-loopback server requires https");
+        }
+        Ok(())
+    }
+}
+
+impl ChannelConfig {
+    fn validate(&self) -> Result<()> {
+        match (&self.adapter, self.command.first()) {
+            (Some(_), Some(_)) => {
+                bail!(
+                    "channel {:?} sets both `adapter` and `command`; use one",
+                    self.name
+                )
+            }
+            (Some(adapter), None) => {
+                if !BUNDLED_ADAPTERS.contains(&adapter.as_str()) {
+                    bail!(
+                        "channel {:?} names unknown adapter {adapter:?}; bundled adapters are {}",
+                        self.name,
+                        BUNDLED_ADAPTERS.join(", ")
+                    );
+                }
+            }
+            (None, Some(program)) if !program.trim().is_empty() => {}
+            (None, _) => bail!(
+                "channel {:?} needs an `adapter` ({}) or a `command`",
+                self.name,
+                BUNDLED_ADAPTERS.join(", ")
+            ),
+        }
+        Ok(())
+    }
+
+    /// The program and arguments that start this channel's adapter.
+    ///
+    /// A bundled adapter runs from the current executable as
+    /// `<vanora> channel <adapter>`, so the bridge must run inside `vanora`.
+    pub fn program(&self) -> Result<(OsString, Vec<OsString>)> {
+        if let Some(adapter) = &self.adapter {
+            let executable = env::current_exe()
+                .context("locate the vanora executable that runs bundled adapters")?;
+            return Ok((
+                executable.into_os_string(),
+                vec!["channel".into(), adapter.into()],
+            ));
+        }
+        let (program, arguments) = self
+            .command
+            .split_first()
+            .with_context(|| format!("channel {:?} has no command", self.name))?;
+        Ok((
+            program.into(),
+            arguments.iter().map(OsString::from).collect(),
+        ))
     }
 }
 
@@ -288,6 +363,66 @@ mod tests {
         let mut value = minimal();
         value["server"]["url"] = serde_json::json!("https://agent.example.com:7717");
         config(value).expect("https");
+    }
+
+    #[test]
+    fn a_channel_can_name_a_bundled_adapter() {
+        let mut value = minimal();
+        value["channels"] = serde_json::json!([{ "name": "tg", "adapter": "telegram" }]);
+        let config = config(value).expect("bundled adapter");
+        let (program, arguments) = config.channels[0].program().expect("program");
+        assert_eq!(
+            PathBuf::from(program),
+            env::current_exe().expect("test executable")
+        );
+        assert_eq!(
+            arguments,
+            vec![OsString::from("channel"), "telegram".into()]
+        );
+    }
+
+    #[test]
+    fn a_channel_needs_exactly_one_known_adapter_or_command() {
+        for (channel, message) in [
+            (
+                serde_json::json!({ "name": "x", "adapter": "irc" }),
+                "unknown adapter",
+            ),
+            (
+                serde_json::json!({ "name": "x", "adapter": "telegram", "command": ["a"] }),
+                "both",
+            ),
+            (serde_json::json!({ "name": "x" }), "needs an `adapter`"),
+            (
+                serde_json::json!({ "name": "x", "command": [" "] }),
+                "needs an `adapter`",
+            ),
+        ] {
+            let mut value = minimal();
+            value["channels"] = serde_json::json!([channel]);
+            let error = config(value).expect_err("invalid channel");
+            assert!(error.to_string().contains(message), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn the_server_is_optional_until_the_bridge_needs_it() {
+        let mut value = minimal();
+        value.as_object_mut().expect("object").remove("server");
+        let config = config(value).expect("valid without a server");
+        let error = config
+            .require_server()
+            .expect_err("vanora im needs a server");
+        assert!(error.to_string().contains("vanora serve --im"), "{error:#}");
+    }
+
+    #[test]
+    fn a_configured_server_needs_a_token() {
+        let mut value = minimal();
+        value["server"] = serde_json::json!({ "url": "http://127.0.0.1:7717" });
+        let config = config(value).expect("the URL is valid");
+        let error = config.require_server().expect_err("missing token");
+        assert!(error.to_string().contains("tokenEnv"), "{error:#}");
     }
 
     #[test]

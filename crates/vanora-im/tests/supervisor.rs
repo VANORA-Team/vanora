@@ -13,17 +13,18 @@ use vanora_im::{ChannelConfig, ImConfig, ServerConfig, spawn_channels};
 
 fn config(program: &str) -> ImConfig {
     ImConfig {
-        server: ServerConfig {
+        server: Some(ServerConfig {
             url: "http://127.0.0.1:7717".into(),
             token: Some("test-token".into()),
             token_env: None,
-        },
+        }),
         owners: vec!["echo:owner".into()],
         state: "~/.vanora/im/state.sqlite".into(),
         locale: "en".into(),
         spool_retention_days: 7,
         channels: vec![ChannelConfig {
             name: "echo".into(),
+            adapter: None,
             command: vec![program.into()],
             env: BTreeMap::new(),
             enabled: true,
@@ -154,6 +155,20 @@ async fn a_broken_adapter_fails_startup() {
         format!("{error:#}").contains("hello") || format!("{error:#}").contains("handshake"),
         "unexpected startup error: {error:#}"
     );
+}
+
+#[test]
+fn the_documented_example_configuration_is_valid() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/im/im.json");
+    let config = ImConfig::load(std::path::Path::new(path)).expect("examples/im/im.json");
+    assert!(
+        config.server.is_none(),
+        "the example runs inside the server"
+    );
+    for channel in &config.channels {
+        let adapter = channel.adapter.as_deref().expect("bundled adapter");
+        assert!(vanora_im::BUNDLED_ADAPTERS.contains(&adapter));
+    }
 }
 
 #[test]

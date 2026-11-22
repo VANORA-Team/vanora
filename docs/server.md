@@ -21,6 +21,9 @@ This describes the server transport currently implemented by `vanora serve`.
 The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one
 agent process; it is not a second transport for the multi-session server.
 
+To drive sessions from Telegram, Discord, Feishu, or WeCom, run the chat bridge
+inside the server with `vanora serve --im`; see [Chat IM bridge](im.md).
+
 ## Start the server
 
 For a Linux CI download, unpack the `vanora-<target>.tar.gz` file inside

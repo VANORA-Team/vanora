@@ -1,0 +1,218 @@
+# Chat IM bridge
+
+The IM bridge lets you drive Vanora sessions from Telegram, Discord, Feishu
+(Lark), and WeCom. Each chat binds to one server session: messages become
+prompts, answers stream back into the chat, and tool permission requests and
+questions arrive as buttons or numbered prompts.
+
+```text
+chat platform ⇄ channel adapter ⇄ IM bridge ⇄ Vanora server ⇄ sessions
+               (child process,     (vanora im or
+                JSON lines)         vanora serve --im)
+```
+
+The four adapters are compiled into the `vanora` executable. The bridge starts
+each one as a child process (`vanora channel <adapter>`) and speaks a
+platform-neutral protocol with it over standard input and output. The bridge
+itself is a client of the Vanora server and uses the same HTTP and WebSocket
+API as the TUI; see [Vanora server mode](server.md).
+
+## Quick start
+
+1. Create a bot on the platform and note its credentials (see
+   [Adapters](#adapters)).
+2. Write `~/.vanora/im.json`:
+
+   ```json
+   {
+     "owners": ["telegram:123456789"],
+     "channels": [{ "name": "telegram", "adapter": "telegram" }]
+   }
+   ```
+
+3. Start the server with the bridge inside it:
+
+   ```sh
+   TELEGRAM_BOT_TOKEN='123456:ABC…' vanora serve --im --model <model-id> --tool-dir .
+   ```
+
+4. Message the bot. Only senders listed in `owners` can drive a session; see
+   [Finding your sender ID](#finding-your-sender-id).
+
+`vanora serve --im` connects the bridge to its own server with the owner token
+held in memory, so no token is written to the configuration. `--im` without a
+value reads `~/.vanora/im.json`; `--im FILE` reads another file.
+
+The server's permission mode applies to chat sessions too. With the default
+`ask`, every tool call that needs approval is posted to the chat.
+
+### Running the bridge as its own process
+
+`vanora im [--config FILE]` runs the bridge against a server that is already
+running, for example on another host. The configuration then needs `server`:
+
+```json
+{
+  "server": { "url": "https://vanora.example:7717", "tokenEnv": "VANORA_SERVER_TOKEN" },
+  "owners": ["telegram:123456789"],
+  "channels": [{ "name": "telegram", "adapter": "telegram" }]
+}
+```
+
+Plain `http` is accepted only for a loopback server. Prefer `tokenEnv` over
+writing the token into the file. Stop the bridge with Ctrl+C.
+
+When `vanora serve --im` listens with TLS, set `server.url` to an `https` URL
+whose host matches the certificate; the bridge still uses the owner token.
+
+## Configuration
+
+A complete example lives in [`examples/im/im.json`](../examples/im/im.json).
+
+| Field | Meaning |
+| --- | --- |
+| `owners` | Required. `instance:sender_id` entries allowed to use the bot. Matching is exact. |
+| `channels` | Required. One entry per adapter process; at least one must be enabled. |
+| `server` | `url` plus `token` or `tokenEnv`. Required for `vanora im`; with `vanora serve --im` only `url` is read. |
+| `state` | Bridge database, default `~/.vanora/im/state.sqlite`. Downloaded attachments go to `spool/` next to it. |
+| `locale` | Locale passed to adapters, default `en`. |
+| `spoolRetentionDays` | Days downloaded attachments are kept, default `7`; `0` keeps them forever. |
+
+Each channel entry:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Unique name used in logs and for the spool directory. |
+| `adapter` | A bundled adapter: `telegram`, `discord`, `feishu`, or `wecom`. |
+| `command` | Instead of `adapter`: the program and arguments of an external adapter. |
+| `env` | Extra environment variables for the adapter process. |
+| `enabled` | Default `true`. |
+| `inheritEnv` | Default `true`. Set `false` to give the adapter only `env` plus a minimal base environment. |
+
+Adapters never receive `VANORA_*` variables or the variable named by
+`server.tokenEnv`. Platform credentials can come from the bridge's environment
+or from `env`; prefer the environment so secrets stay out of the file.
+
+### Finding your sender ID
+
+An owner entry is the adapter's instance name, a colon, and the sender ID the
+platform reports: the numeric user ID on Telegram and Discord, the `open_id`
+(`ou_…`) on Feishu, and the user ID on WeCom. The easiest way to find it is to
+message the bot: the bridge logs
+
+```text
+vanora im: ignoring message from 123456789 on telegram: not an owner
+```
+
+Add `telegram:123456789` to `owners` and restart. The instance name defaults
+to the adapter name and can be changed with the adapter's `*_INSTANCE`
+variable, which lets two bots of the same platform run in one bridge.
+
+## Using the bot
+
+Send any text to prompt the chat's session. The first message creates a
+session for the chat; a forum topic or thread gets its own. In group chats the
+bot reacts only when it is mentioned, replied to, or sent a command.
+
+| Command | Action |
+| --- | --- |
+| `/help` | List the commands. |
+| `/new` | Start a fresh session and bind the chat to it. |
+| `/use <id\|prefix>` | Bind the chat to an existing session. |
+| `/sessions` | List sessions on the server. |
+| `/status` | Show the bound session's state. |
+| `/abort` | Cancel the active run. |
+| `/model` | List models; `/model <provider>/<model>` switches. |
+| `/allow <n> [once\|session]` | Approve a permission request or run a plan. |
+| `/deny <n>` | Refuse a permission request or keep planning. |
+| `/answer <n> <text>` | Answer a question. |
+
+Group chats can also address the bot as `/command@BotName`. Permission
+requests and questions show buttons where the platform supports them, and a
+numbered `/allow`, `/deny`, or `/answer` prompt otherwise. Images sent to the
+bot are passed to the model; other files are saved in the spool directory and
+their paths are given to the agent.
+
+## Adapters
+
+### Telegram
+
+Create a bot with BotFather. In groups, either disable privacy mode or mention
+the bot.
+
+| Variable | Meaning |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Required. |
+| `TELEGRAM_INSTANCE` | Instance name, default `telegram`. |
+| `TELEGRAM_API_BASE` | Bot API origin, default `https://api.telegram.org`. |
+
+### Discord
+
+Create an application with a bot user and enable the **Message Content**
+privileged intent; without it Discord closes the gateway connection and the
+adapter stops with an error.
+
+| Variable | Meaning |
+| --- | --- |
+| `DISCORD_BOT_TOKEN` | Required. |
+| `DISCORD_INSTANCE` | Instance name, default `discord`. |
+| `DISCORD_API_BASE` | REST origin, default `https://discord.com/api/v10`. |
+| `DISCORD_GATEWAY_URL` | Gateway URL; looked up from the API when unset. |
+
+### Feishu / Lark
+
+Create a custom app with the bot capability and subscribe to message events
+over HTTP callbacks. Point the event request URL at
+`https://<public-host>/feishu/event`, forwarded to `FEISHU_LISTEN`. Replies are
+interactive cards, because Feishu lets the bot edit only cards and the bridge
+streams answers by editing its message.
+
+| Variable | Meaning |
+| --- | --- |
+| `FEISHU_APP_ID` | Required. |
+| `FEISHU_APP_SECRET` | Required. |
+| `FEISHU_VERIFICATION_TOKEN` | Callback verification token, checked when set. |
+| `FEISHU_ENCRYPT_KEY` | Encrypt key of encrypted callbacks; also verifies their signatures. |
+| `FEISHU_LISTEN` | Callback listener, default `127.0.0.1:8090`. |
+| `FEISHU_API_BASE` | API origin, default `https://open.feishu.cn`; use `https://open.larksuite.com` for Lark. |
+| `FEISHU_INSTANCE` | Instance name, default `feishu`. |
+| `FEISHU_BOT_OPEN_ID` | The bot's `open_id`; looked up from the bot info API when unset. Group mentions count only once it is known. |
+
+### WeCom
+
+Create a self-built app and enable receiving messages through the API. Set the
+callback URL to `https://<public-host>/wecom/callback`, forwarded to
+`WECOM_LISTEN`, with the same token and EncodingAESKey. WeCom chats are direct
+messages with text only.
+
+| Variable | Meaning |
+| --- | --- |
+| `WECOM_CORP_ID` | Required. Callbacks addressed to another corp are rejected. |
+| `WECOM_CORP_SECRET` | Required. The app secret. |
+| `WECOM_AGENT_ID` | Required. The app's AgentId. |
+| `WECOM_TOKEN` | Required. Callback token. |
+| `WECOM_ENCODING_AES_KEY` | Required. The 43-character EncodingAESKey. |
+| `WECOM_LISTEN` | Callback listener, default `127.0.0.1:8091`. |
+| `WECOM_API_BASE` | API origin, default `https://qyapi.weixin.qq.com`. |
+| `WECOM_INSTANCE` | Instance name, default `wecom`. |
+
+## External adapters
+
+A channel with `command` runs any program that speaks the channel protocol on
+standard input and output. The protocol, its capability declaration, and a
+small adapter-side helper (`AdapterSession`) are in the `vanora-channel`
+crate; `vanora-channel-echo` in `vanora-im` is a minimal adapter. Set
+`inheritEnv` to `false` for a third-party adapter that should not see the
+bridge's environment.
+
+## Operation
+
+- The bridge restarts an adapter that exits, with backoff. A restarted adapter
+  must report the same instance name.
+- Outbound posts and edits are kept in the state database until the adapter
+  confirms them and are sent again after a crash.
+- Answers stream by editing the posted message, paced by the limits the adapter
+  declares. Platforms without editing get a placeholder and then the final
+  answer.
+- Each standalone adapter binary (`vanora-channel-telegram` and so on) still
+  builds from its crate; `vanora channel <adapter>` runs the same code.

@@ -32,6 +32,7 @@ pub mod config;
 pub mod crypto;
 pub mod event;
 pub mod hello;
+pub mod process;
 pub mod server;
 
 pub use adapter::FeishuAdapter;
@@ -39,4 +40,5 @@ pub use api::FeishuApi;
 pub use config::FeishuConfig;
 pub use event::{Callback, ImageDownload, NormalizedMessage};
 pub use hello::{capabilities, channel_hello};
+pub use process::run;
 pub use server::Webhook;

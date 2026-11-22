@@ -1,0 +1,23 @@
+{
+  "owners": [
+    "telegram:123456789",
+    "discord:123456789012345678",
+    "feishu:ou_0123456789abcdef0123456789abcdef",
+    "wecom:zhangsan"
+  ],
+  "channels": [
+    { "name": "telegram", "adapter": "telegram" },
+    { "name": "discord", "adapter": "discord" },
+    {
+      "name": "feishu",
+      "adapter": "feishu",
+      "env": { "FEISHU_LISTEN": "127.0.0.1:8090" }
+    },
+    {
+      "name": "wecom",
+      "adapter": "wecom",
+      "enabled": false,
+      "env": { "WECOM_LISTEN": "127.0.0.1:8091" }
+    }
+  ]
+}

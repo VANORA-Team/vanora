@@ -188,7 +188,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS].\nModel catalogs: vanora update --models.",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. See docs/im.md.\nModel catalogs: vanora update --models.",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -258,18 +258,76 @@ struct ServeArgs {
     /// PEM private key for HTTPS. Required with --tls-cert and for remote listeners.
     #[arg(long, value_name = "PEM_FILE", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
+
+    /// Also run the chat IM bridge in this process, connected to this server
+    /// with its owner token. FILE defaults to ~/.vanora/im.json.
+    #[arg(
+        long,
+        value_name = "FILE",
+        num_args = 0..=1,
+        default_missing_value = "~/.vanora/im.json"
+    )]
+    im: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "vanora im",
     version,
-    about = "Run the chat IM bridge for channel adapters"
+    about = "Run the chat IM bridge against a running Vanora server",
+    after_help = "To run the bridge inside the server instead, use `vanora serve --im [FILE]`."
 )]
 struct ImArgs {
     /// Path to the IM bridge configuration.
     #[arg(long, value_name = "FILE", default_value = "~/.vanora/im.json")]
     config: PathBuf,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vanora channel",
+    version,
+    about = "Run a bundled IM channel adapter on standard input and output",
+    long_about = "Run a bundled IM channel adapter on standard input and output. \
+                  The IM bridge starts this for channels configured with \"adapter\"; \
+                  it is not meant to be run by hand."
+)]
+struct ChannelArgs {
+    /// The adapter to run.
+    #[arg(value_parser = clap::builder::PossibleValuesParser::new(vanora_im::BUNDLED_ADAPTERS))]
+    adapter: String,
+}
+
+/// A channel adapter compiled into the `vanora` executable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BundledAdapter {
+    Telegram,
+    Discord,
+    Feishu,
+    Wecom,
+}
+
+impl BundledAdapter {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "telegram" => Some(Self::Telegram),
+            "discord" => Some(Self::Discord),
+            "feishu" => Some(Self::Feishu),
+            "wecom" => Some(Self::Wecom),
+            _ => None,
+        }
+    }
+
+    /// Speak the channel protocol on standard input and output until the
+    /// bridge closes the channel.
+    async fn run(self) -> Result<()> {
+        match self {
+            Self::Telegram => vanora_channel_telegram::run().await,
+            Self::Discord => vanora_channel_discord::run().await,
+            Self::Feishu => vanora_channel_feishu::run().await,
+            Self::Wecom => vanora_channel_wecom::run().await,
+        }
+    }
 }
 
 #[tokio::main]
@@ -329,6 +387,20 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
 
 async fn run_cli() -> Result<ExitCode> {
     let argv = env::args_os().collect::<Vec<_>>();
+    // Standard output belongs to the channel protocol here, so this runs
+    // before anything else could write to it.
+    if argv.get(1).is_some_and(|argument| argument == "channel") {
+        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
+        let args =
+            ChannelArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
+        let adapter = BundledAdapter::from_name(&args.adapter)
+            .with_context(|| format!("unknown channel adapter {:?}", args.adapter))?;
+        // Boxed so the adapters' large futures do not grow this frame, which
+        // runs on the main thread's stack.
+        Box::pin(adapter.run()).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if argv.get(1).is_some_and(|argument| argument == "serve") {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
@@ -904,6 +976,12 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         Err(error) => return Err(error).context("read VANORA_SERVER_TOKEN"),
     };
     vanora_server::validate_owner_token(&owner_token)?;
+    // Read the IM configuration before binding, so a mistake fails fast.
+    let im_config = args
+        .im
+        .as_deref()
+        .map(vanora_im::ImConfig::load)
+        .transpose()?;
 
     let tls = match (args.tls_cert.as_ref(), args.tls_key.as_ref()) {
         (Some(cert), Some(key)) => Some(vanora_server::TlsConfig::from_pem_files(cert, key).await?),
@@ -1062,8 +1140,23 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
     }
 
+    // The bridge talks to this server like any client, with the owner token
+    // held in memory. Its adapters start now; it contacts the server only
+    // when chat messages arrive, after `serve` accepts connections below.
+    let im_bridge = match im_config {
+        Some(im_config) => {
+            let server = embedded_im_server(&im_config, address, tls.is_some(), &owner_token)?;
+            Some(
+                Box::pin(vanora_im::start(im_config, Some(server)))
+                    .await
+                    .context("start the IM bridge")?,
+            )
+        }
+        None => None,
+    };
+
     let grants_database = user_config_dir.join("grants.sqlite");
-    match (tls, durable) {
+    let result = match (tls, durable) {
         (Some(tls), Some(durable)) => {
             vanora_server::serve_tls(
                 listener,
@@ -1092,7 +1185,38 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
             vanora_server::serve_without_durable(listener, sessions, owner_token, grants_database)
                 .await
         }
+    };
+    if let Some(im_bridge) = im_bridge {
+        im_bridge.stop().await;
     }
+    result
+}
+
+/// The server endpoint `vanora serve --im` hands its own bridge.
+///
+/// A plain loopback listener is reached directly. Behind TLS the certificate
+/// names a host, so the IM configuration must give `server.url` with it.
+fn embedded_im_server(
+    im_config: &vanora_im::ImConfig,
+    address: SocketAddr,
+    tls: bool,
+    owner_token: &str,
+) -> Result<vanora_im::ServerConfig> {
+    let url = match &im_config.server {
+        Some(server) => server.url.clone(),
+        None if !tls => format!("http://{address}"),
+        None => bail!(
+            "`vanora serve --im` with TLS needs `server.url` in the IM configuration, \
+             an https URL whose host matches the certificate"
+        ),
+    };
+    let server = vanora_im::ServerConfig {
+        url,
+        token: Some(owner_token.to_owned()),
+        token_env: None,
+    };
+    server.validate_url()?;
+    Ok(server)
 }
 
 fn restore_session_model_selection(
@@ -1905,6 +2029,61 @@ mod tests {
             build_interaction_response(&permission, "s"),
             InteractionResponse::Permission(PermissionDecision::AllowSession)
         );
+    }
+
+    #[test]
+    fn every_bundled_adapter_the_bridge_knows_runs_from_vanora() {
+        for name in vanora_im::BUNDLED_ADAPTERS {
+            assert!(
+                BundledAdapter::from_name(name).is_some(),
+                "`vanora channel {name}` is not wired up"
+            );
+        }
+        assert_eq!(BundledAdapter::from_name("irc"), None);
+        ChannelArgs::try_parse_from(["vanora channel", "irc"]).expect_err("unknown adapter");
+        let args = ChannelArgs::try_parse_from(["vanora channel", "wecom"]).expect("wecom");
+        assert_eq!(args.adapter, "wecom");
+    }
+
+    #[test]
+    fn serve_im_defaults_to_the_user_configuration() {
+        let args = ServeArgs::try_parse_from(["vanora serve", "--im"]).expect("--im");
+        assert_eq!(args.im, Some(PathBuf::from("~/.vanora/im.json")));
+        let args =
+            ServeArgs::try_parse_from(["vanora serve", "--im", "bridge.json"]).expect("--im FILE");
+        assert_eq!(args.im, Some(PathBuf::from("bridge.json")));
+        let args = ServeArgs::try_parse_from(["vanora serve"]).expect("no bridge");
+        assert_eq!(args.im, None);
+    }
+
+    fn im_config(value: serde_json::Value) -> vanora_im::ImConfig {
+        serde_json::from_value(value).expect("IM configuration")
+    }
+
+    #[test]
+    fn the_embedded_bridge_reaches_its_own_server_with_the_owner_token() {
+        let address: SocketAddr = "127.0.0.1:7717".parse().expect("address");
+        let config = im_config(serde_json::json!({
+            "owners": ["tg:1"],
+            "channels": [{ "name": "tg", "adapter": "telegram" }]
+        }));
+        let server = embedded_im_server(&config, address, false, "owner-token").expect("loopback");
+        assert_eq!(server.url, "http://127.0.0.1:7717");
+        assert_eq!(server.token.as_deref(), Some("owner-token"));
+        assert_eq!(server.token_env, None);
+
+        let error =
+            embedded_im_server(&config, address, true, "owner-token").expect_err("TLS needs a URL");
+        assert!(error.to_string().contains("server.url"), "{error:#}");
+
+        let config = im_config(serde_json::json!({
+            "server": { "url": "https://vanora.example:7717", "tokenEnv": "UNUSED" },
+            "owners": ["tg:1"],
+            "channels": [{ "name": "tg", "adapter": "telegram" }]
+        }));
+        let server = embedded_im_server(&config, address, true, "owner-token").expect("TLS");
+        assert_eq!(server.url, "https://vanora.example:7717");
+        assert_eq!(server.token.as_deref(), Some("owner-token"));
     }
 
     fn argv(values: &[&str]) -> Vec<OsString> {

@@ -178,10 +178,9 @@ pub async fn spawn_channels(
             locale: config.locale.clone(),
             secret_env: config
                 .server
-                .token_env
                 .iter()
+                .filter_map(|server| server.token_env.clone())
                 .filter(|name| !name.is_empty())
-                .cloned()
                 .collect(),
         };
         tokio::spawn(channel_task(
@@ -286,7 +285,7 @@ async fn connect_once(
     shutdown: &mut watch::Receiver<bool>,
     ready: &mut Option<oneshot::Sender<Result<(String, Capabilities)>>>,
 ) -> Result<()> {
-    let mut command = build_command(runtime);
+    let mut command = build_command(runtime)?;
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -454,9 +453,10 @@ const BASE_ENV: &[&str] = &[
 ];
 
 /// Build the child command, removing bridge-owned secrets from its environment.
-fn build_command(runtime: &ChannelRuntime) -> Command {
-    let mut command = Command::new(&runtime.config.command[0]);
-    command.args(&runtime.config.command[1..]);
+fn build_command(runtime: &ChannelRuntime) -> Result<Command> {
+    let (program, arguments) = runtime.config.program()?;
+    let mut command = Command::new(program);
+    command.args(arguments);
     if !runtime.config.inherit_env {
         command.env_clear();
         for key in BASE_ENV {
@@ -485,7 +485,7 @@ fn build_command(runtime: &ChannelRuntime) -> Command {
             command.env_remove(key);
         }
     }
-    command
+    Ok(command)
 }
 
 /// Create a directory readable only by the bridge user on Unix.
@@ -531,6 +531,7 @@ mod tests {
         let runtime = ChannelRuntime {
             config: ChannelConfig {
                 name: "test".into(),
+                adapter: None,
                 command: vec![
                     "sh".into(),
                     "-c".into(),
@@ -548,7 +549,11 @@ mod tests {
             secret_env: Vec::new(),
             shared: Default::default(),
         };
-        let output = build_command(&runtime).output().await.expect("run adapter");
+        let output = build_command(&runtime)
+            .expect("build the adapter command")
+            .output()
+            .await
+            .expect("run adapter");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|visible");
     }
 
@@ -557,6 +562,7 @@ mod tests {
         let runtime = ChannelRuntime {
             config: ChannelConfig {
                 name: "test".into(),
+                adapter: None,
                 command: vec!["adapter".into()],
                 env: BTreeMap::from([
                     ("agent_token".into(), "leak".into()),
@@ -571,7 +577,7 @@ mod tests {
             secret_env: vec!["AGENT_TOKEN".into()],
             shared: Default::default(),
         };
-        let command = build_command(&runtime);
+        let command = build_command(&runtime).expect("build the adapter command");
         let envs: Vec<(String, Option<String>)> = command
             .as_std()
             .get_envs()

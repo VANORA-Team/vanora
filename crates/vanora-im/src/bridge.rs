@@ -36,7 +36,7 @@ impl Bridge {
     pub async fn start(config: ImConfig, channels: Vec<Channel>) -> Result<Self> {
         config.validate()?;
         let token = config.server_token()?;
-        let client = RemoteServerClient::new(&config.server.url, token)
+        let client = RemoteServerClient::new(&config.require_server()?.url, token)
             .context("create the Vanora server client")?;
         let state =
             Arc::new(State::open(&config.state_path()).context("open the IM bridge state")?);

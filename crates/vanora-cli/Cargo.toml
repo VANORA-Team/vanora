@@ -17,6 +17,10 @@ anyhow.workspace = true
 clap = { version = "=4.6.7", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
+vanora-channel-discord = { path = "../vanora-channel-discord" }
+vanora-channel-feishu = { path = "../vanora-channel-feishu" }
+vanora-channel-telegram = { path = "../vanora-channel-telegram" }
+vanora-channel-wecom = { path = "../vanora-channel-wecom" }
 vanora-core = { path = "../vanora-core" }
 vanora-im = { path = "../vanora-im" }
 vanora-protocol = { path = "../vanora-protocol" }
