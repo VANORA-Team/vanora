@@ -4715,7 +4715,7 @@ mod subagent_result_tests {
 mod flat_tool_tests {
     use std::collections::HashSet;
 
-    use crate::PermissionMode;
+    use crate::{BackgroundSubagentManager, PermissionMode};
 
     #[test]
     fn exposes_flat_orchestration_and_web_tools() {
@@ -4749,6 +4749,30 @@ mod flat_tool_tests {
             workflow.input_schema.get("required").is_none(),
             "workflow must default to start"
         );
+    }
+
+    #[tokio::test]
+    async fn sibling_roster_lists_runs_with_task_ids() {
+        let manager = BackgroundSubagentManager::new();
+        let start = crate::subagent_runtime::BackgroundSubagentStart {
+            kind: crate::subagent_runtime::BackgroundSubagentKind::Single,
+            tasks: vec![crate::subagent_runtime::BackgroundSubagentTaskSpec {
+                agent: "worker".to_owned(),
+                prompt: "inspect".to_owned(),
+                cwd: None,
+                owns: Vec::new(),
+                context: crate::SubagentContext::Fresh,
+                model: None,
+                model_source: None,
+                schema: None,
+            }],
+            parent_session_id: None,
+        };
+        let registration = manager.begin_run(start, false).expect("run registration");
+        let roster = super::sibling_roster(&manager);
+        assert!(roster.contains(registration.run.task_id()), "{roster}");
+        assert!(roster.contains("worker"), "{roster}");
+        assert!(roster.contains("running"), "{roster}");
     }
 
     #[test]
