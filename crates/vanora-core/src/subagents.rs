@@ -364,8 +364,7 @@ fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
             path.display()
         );
     }
-    validate_name(&name)
-        .with_context(|| format!("invalid subagent name in {}", path.display()))?;
+    validate_name(&name).with_context(|| format!("invalid subagent name in {}", path.display()))?;
     let description = fields.description.trim().to_owned();
     if description.is_empty() {
         bail!(
