@@ -34,6 +34,7 @@ const TERMINAL: &str = "terminal";
 const SHOW_IMAGES: &str = "showImages";
 const IMAGE_WIDTH_CELLS: &str = "imageWidthCells";
 const SHOW_TERMINAL_PROGRESS: &str = "showTerminalProgress";
+const CLEAR_ON_SHRINK: &str = "clearOnShrink";
 const IMAGES: &str = "images";
 const AUTO_RESIZE: &str = "autoResize";
 const BLOCK_IMAGES: &str = "blockImages";
@@ -286,6 +287,8 @@ pub(crate) struct TuiPreferences {
     pub(crate) show_hardware_cursor: bool,
     /// `terminal.showTerminalProgress`: report runs through the terminal's OSC 9;4 indicator.
     pub(crate) show_terminal_progress: bool,
+    /// `terminal.clearOnShrink`: erase the rows a shrunk frame no longer covers.
+    pub(crate) clear_on_shrink: bool,
     /// `fullscreenScrollbar`: draw the transcript scrollbar automatically, always, or never.
     pub(crate) fullscreen_scrollbar: ScrollbarMode,
     /// `fullscreenCopyOnSelect`: copy a mouse selection to the clipboard when the drag ends.
@@ -323,6 +326,7 @@ impl Default for TuiPreferences {
             block_images: false,
             show_hardware_cursor: false,
             show_terminal_progress: false,
+            clear_on_shrink: false,
             fullscreen_scrollbar: ScrollbarMode::Auto,
             fullscreen_copy_on_select: true,
             fullscreen_wheel_scroll_lines: None,
@@ -405,6 +409,10 @@ impl TuiPreferences {
             terminal.and_then(|section| section.get(SHOW_TERMINAL_PROGRESS)),
             defaults.show_terminal_progress,
         );
+        let clear_on_shrink = bool_setting(
+            terminal.and_then(|section| section.get(CLEAR_ON_SHRINK)),
+            defaults.clear_on_shrink,
+        );
         let fullscreen_scrollbar = value
             .get(FULLSCREEN_SCROLLBAR)
             .and_then(Value::as_str)
@@ -467,6 +475,7 @@ impl TuiPreferences {
             block_images,
             show_hardware_cursor,
             show_terminal_progress,
+            clear_on_shrink,
             fullscreen_scrollbar,
             fullscreen_copy_on_select,
             fullscreen_wheel_scroll_lines,
@@ -580,6 +589,10 @@ impl TuiPreferences {
 
     pub(crate) fn next_show_terminal_progress(&self) -> bool {
         !self.show_terminal_progress
+    }
+
+    pub(crate) fn next_clear_on_shrink(&self) -> bool {
+        !self.clear_on_shrink
     }
 
     pub(crate) fn next_fullscreen_scrollbar(&self) -> ScrollbarMode {
@@ -912,6 +925,22 @@ pub(crate) fn set_show_terminal_progress(value: bool) -> Result<()> {
     )
 }
 
+/// Persist `terminal.clearOnShrink`. A failed write leaves the in-memory
+/// preference unchanged, so the settings row keeps showing the value the
+/// renderer is actually using.
+pub(crate) fn set_clear_on_shrink(value: bool) -> Result<()> {
+    if let Some(path) = SETTINGS_PATH.get() {
+        persist_nested_value(path, &[TERMINAL, CLEAR_ON_SHRINK], json!(value))?;
+    }
+    if let Some(preferences) = CURRENT.get() {
+        preferences
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_on_shrink = value;
+    }
+    Ok(())
+}
+
 pub(crate) fn set_fullscreen_scrollbar(value: ScrollbarMode) -> Result<()> {
     persist(FULLSCREEN_SCROLLBAR, json!(value.as_str()), |preferences| {
         preferences.fullscreen_scrollbar = value;
@@ -1040,6 +1069,7 @@ mod tests {
         assert!(!defaults.block_images);
         assert!(!defaults.show_hardware_cursor);
         assert!(!defaults.show_terminal_progress);
+        assert!(!defaults.clear_on_shrink);
         assert_eq!(defaults.fullscreen_scrollbar, ScrollbarMode::Auto);
         assert!(defaults.fullscreen_copy_on_select);
         assert_eq!(defaults.fullscreen_wheel_scroll_lines, None);
@@ -1066,7 +1096,8 @@ mod tests {
             "terminal": {
                 "showImages": false,
                 "imageWidthCells": 500,
-                "showTerminalProgress": true
+                "showTerminalProgress": true,
+                "clearOnShrink": true
             },
             "images": {"autoResize": false, "blockImages": true},
             "showHardwareCursor": true,
@@ -1097,6 +1128,7 @@ mod tests {
         assert!(clamped.block_images);
         assert!(clamped.show_hardware_cursor);
         assert!(clamped.show_terminal_progress);
+        assert!(clamped.clear_on_shrink);
         assert_eq!(clamped.fullscreen_scrollbar, ScrollbarMode::Hidden);
         assert!(!clamped.fullscreen_copy_on_select);
         assert_eq!(clamped.fullscreen_wheel_scroll_lines, Some(100));
@@ -1119,7 +1151,8 @@ mod tests {
             "terminal": {
                 "showImages": "no",
                 "imageWidthCells": "wide",
-                "showTerminalProgress": "yes"
+                "showTerminalProgress": "yes",
+                "clearOnShrink": "yes"
             },
             "images": {"autoResize": 1, "blockImages": null},
             "showHardwareCursor": "always",
@@ -1143,6 +1176,7 @@ mod tests {
         assert!(!invalid.block_images);
         assert!(!invalid.show_hardware_cursor);
         assert!(!invalid.show_terminal_progress);
+        assert!(!invalid.clear_on_shrink);
         assert_eq!(invalid.fullscreen_scrollbar, ScrollbarMode::Auto);
         assert!(invalid.fullscreen_copy_on_select);
         assert_eq!(invalid.fullscreen_wheel_scroll_lines, None);
@@ -1169,6 +1203,30 @@ mod tests {
         assert_eq!(low.image_width_cells, 1);
         assert_eq!(low.fullscreen_wheel_scroll_lines, Some(1));
         assert_eq!(low.markdown_code_block_indent, "");
+    }
+
+    #[test]
+    fn clear_on_shrink_round_trips_and_reports_a_write_failure() {
+        let path = temp_settings_path("clear-on-shrink");
+        fs::write(
+            &path,
+            r#"{"theme":"light","terminal":{"showImages":false}}"#,
+        )
+        .unwrap();
+
+        persist_nested_value(&path, &[TERMINAL, CLEAR_ON_SHRINK], json!(true)).unwrap();
+
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["terminal"]["showImages"], false);
+        assert_eq!(value["terminal"]["clearOnShrink"], true);
+        assert!(TuiPreferences::load_from(&path).clear_on_shrink);
+        let _ = fs::remove_file(path);
+
+        let directory = tempfile::tempdir().unwrap();
+        let blocked = directory.path().join("settings.json");
+        fs::create_dir(&blocked).unwrap();
+        assert!(persist_nested_value(&blocked, &[TERMINAL, CLEAR_ON_SHRINK], json!(true)).is_err());
     }
 
     #[test]
@@ -1212,6 +1270,7 @@ mod tests {
         persist_nested_value(&path, &["terminal", "showImages"], json!(false)).unwrap();
         persist_nested_value(&path, &["terminal", "imageWidthCells"], json!(80)).unwrap();
         persist_nested_value(&path, &["terminal", "showTerminalProgress"], json!(true)).unwrap();
+        persist_nested_value(&path, &[TERMINAL, CLEAR_ON_SHRINK], json!(true)).unwrap();
         persist_nested_value(&path, &["images", "autoResize"], json!(false)).unwrap();
         persist_nested_value(&path, &["images", "blockImages"], json!(true)).unwrap();
         persist_value(&path, SHOW_HARDWARE_CURSOR, json!(true)).unwrap();
@@ -1232,6 +1291,7 @@ mod tests {
         assert_eq!(value["terminal"]["showImages"], false);
         assert_eq!(value["terminal"]["imageWidthCells"], 80);
         assert_eq!(value["terminal"]["showTerminalProgress"], true);
+        assert_eq!(value["terminal"]["clearOnShrink"], true);
         assert_eq!(value["images"]["autoResize"], false);
         assert_eq!(value["images"]["blockImages"], true);
         assert_eq!(value["showHardwareCursor"], true);
@@ -1251,6 +1311,7 @@ mod tests {
         assert!(loaded.block_images);
         assert!(loaded.show_hardware_cursor);
         assert!(loaded.show_terminal_progress);
+        assert!(loaded.clear_on_shrink);
         assert_eq!(loaded.fullscreen_scrollbar, ScrollbarMode::Hidden);
         assert!(!loaded.fullscreen_copy_on_select);
         assert_eq!(loaded.fullscreen_wheel_scroll_lines, Some(10));
@@ -1381,6 +1442,9 @@ mod tests {
         assert!(preferences.next_block_images());
         assert!(preferences.next_show_hardware_cursor());
         assert!(preferences.next_show_terminal_progress());
+        assert!(preferences.next_clear_on_shrink());
+        preferences.clear_on_shrink = true;
+        assert!(!preferences.next_clear_on_shrink());
         preferences.image_width_cells = 60;
         for expected in [80, 20, 40, 60] {
             preferences.image_width_cells = preferences.next_image_width_cells();

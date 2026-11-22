@@ -189,6 +189,9 @@ pub(crate) struct MainScreenRenderer {
     /// The logical line the hardware cursor sits on after the last write.
     hardware_cursor_row: usize,
     previous_viewport_top: usize,
+    /// `terminal.clearOnShrink`: erase the rows a shrunk frame dropped instead
+    /// of leaving them untouched.
+    clear_on_shrink: bool,
 }
 
 impl MainScreenRenderer {
@@ -196,6 +199,11 @@ impl MainScreenRenderer {
     /// a first frame at the cursor.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Set whether a shrunk frame erases the rows it dropped.
+    pub(crate) fn set_clear_on_shrink(&mut self, enabled: bool) {
+        self.clear_on_shrink = enabled;
     }
 
     /// Move the cursor past the last rendered row so later output (a shell
@@ -281,21 +289,26 @@ impl MainScreenRenderer {
                 ),
             );
             output.push('\r');
-            let clear_start_offset = usize::from(!lines.is_empty());
-            if clear_start_offset > 0 {
-                push_move_down(&mut output, clear_start_offset);
-            }
-            for index in 0..extra_lines {
-                output.push('\r');
-                output.push_str(ERASE_LINE);
-                if index + 1 < extra_lines {
-                    push_move_down(&mut output, 1);
+            // Without `clearOnShrink` the dropped rows stay as they are; the
+            // cursor still moves to the new end of content and the tracked
+            // state below keeps later growth and diffs correct.
+            if self.clear_on_shrink {
+                let clear_start_offset = usize::from(!lines.is_empty());
+                if clear_start_offset > 0 {
+                    push_move_down(&mut output, clear_start_offset);
                 }
+                for index in 0..extra_lines {
+                    output.push('\r');
+                    output.push_str(ERASE_LINE);
+                    if index + 1 < extra_lines {
+                        push_move_down(&mut output, 1);
+                    }
+                }
+                push_move_up(
+                    &mut output,
+                    (extra_lines + clear_start_offset).saturating_sub(1),
+                );
             }
-            push_move_up(
-                &mut output,
-                (extra_lines + clear_start_offset).saturating_sub(1),
-            );
             output.push_str(SYNC_END);
             self.hardware_cursor_row = target_row;
             self.previous_lines = lines;
@@ -542,15 +555,42 @@ mod tests {
     }
 
     #[test]
-    fn shrinking_content_erases_the_rows_it_dropped() {
+    fn shrinking_content_with_clear_on_shrink_erases_the_rows_it_dropped() {
         let mut renderer = MainScreenRenderer::default();
+        renderer.set_clear_on_shrink(true);
         renderer.render(lines(&["a", "b", "c"]), 10, 5);
 
-        let output = renderer.render(lines(&["a", "b"]), 10, 5);
+        let output = renderer.render(lines(&["a"]), 10, 5);
 
         assert_eq!(
             output,
-            format!("{SYNC_START}\x1b[1A\r\x1b[1B\r{ERASE_LINE}\x1b[1A{SYNC_END}")
+            format!(
+                "{SYNC_START}\x1b[2A\r\x1b[1B\r{ERASE_LINE}\x1b[1B\r{ERASE_LINE}\x1b[2A{SYNC_END}"
+            )
+        );
+        assert_eq!(renderer.render(lines(&["a"]), 10, 5), "");
+        assert_eq!(
+            renderer.render(lines(&["a", "b"]), 10, 5),
+            format!("{SYNC_START}\r\n{ERASE_LINE}b{SYNC_END}")
+        );
+    }
+
+    #[test]
+    fn shrinking_content_without_clear_on_shrink_leaves_the_dropped_rows_alone() {
+        let mut renderer = MainScreenRenderer::default();
+        renderer.render(lines(&["a", "b", "c"]), 10, 5);
+
+        let output = renderer.render(lines(&["a"]), 10, 5);
+
+        assert!(!output.contains(ERASE_LINE));
+        assert!(!output.contains(CLEAR_SCREEN));
+        assert_eq!(output, format!("{SYNC_START}\x1b[2A\r{SYNC_END}"));
+        // The shortened frame is remembered, so repeating it writes nothing and
+        // growing again only paints the new row.
+        assert_eq!(renderer.render(lines(&["a"]), 10, 5), "");
+        assert_eq!(
+            renderer.render(lines(&["a", "b"]), 10, 5),
+            format!("{SYNC_START}\r\n{ERASE_LINE}b{SYNC_END}")
         );
     }
 

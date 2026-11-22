@@ -5352,6 +5352,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::EditorPadding,
             SettingsRow::OutputPadding,
             SettingsRow::AutocompleteMaxVisible,
+            SettingsRow::ClearOnShrink,
             SettingsRow::HideThinking,
             SettingsRow::ShowCacheMissNotices,
             SettingsRow::QuietStartup,
@@ -5372,7 +5373,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 33);
+    assert_eq!(available_settings_rows(&app).len(), 34);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
@@ -5399,6 +5400,10 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutocompleteMaxVisible),
         "5"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::ClearOnShrink),
+        "false"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "false");
     assert_eq!(
@@ -5498,6 +5503,32 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         expires_at_ms: None,
     });
     assert_eq!(available_settings_rows(&app), vec![SettingsRow::Theme]);
+}
+
+#[test]
+fn settings_clear_on_shrink_row_matches_pi() {
+    init_test_theme();
+    let app = test_app();
+    let rows = available_settings_rows(&app);
+    let index = rows
+        .iter()
+        .position(|row| *row == SettingsRow::ClearOnShrink)
+        .expect("the settings list offers the clear-on-shrink toggle");
+    assert_eq!(rows[index - 1], SettingsRow::AutocompleteMaxVisible);
+    let terminal_progress = rows
+        .iter()
+        .position(|row| *row == SettingsRow::TerminalProgress)
+        .expect("the settings list offers the terminal progress toggle");
+    assert!(index < terminal_progress);
+    assert_eq!(SettingsRow::ClearOnShrink.label(), "Clear on shrink");
+    assert_eq!(
+        SettingsRow::ClearOnShrink.description(),
+        "Clear empty rows when content shrinks (may cause flicker)"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::ClearOnShrink),
+        "false"
+    );
 }
 
 #[test]

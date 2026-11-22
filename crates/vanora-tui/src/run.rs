@@ -583,6 +583,12 @@ pub async fn run() -> Result<()> {
     let termination_signal = TerminationSignal::new()?;
     let session = TerminalSession::enter(tui_mode)?;
     let terminal_io = session.terminal_io();
+    if tui_mode == preferences::TuiMode::Regular {
+        terminal_io
+            .lock()
+            .main_screen
+            .set_clear_on_shrink(preferences::current().clear_on_shrink);
+    }
     let terminal_io_for_listener = terminal_io.clone();
     let termination_listener = tokio::spawn(async move {
         let exit_code = termination_signal.wait().await.unwrap_or(1);
@@ -1861,6 +1867,25 @@ pub async fn run() -> Result<()> {
                                             ),
                                         };
                                 }
+                                SettingsRow::ClearOnShrink => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_clear_on_shrink();
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_clear_on_shrink(value) {
+                                            Ok(()) => {
+                                                terminal_io
+                                                    .lock()
+                                                    .main_screen
+                                                    .set_clear_on_shrink(value);
+                                                format!("Clear on shrink: {}", bool_value(value))
+                                            }
+                                            Err(error) => format!(
+                                                "Clear on shrink: {} · could not save: {}",
+                                                bool_value(value),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
                                 SettingsRow::HideThinking => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)
                                         .next_hide_thinking_block();
@@ -2693,6 +2718,9 @@ pub async fn run() -> Result<()> {
                         // printed while the terminal was released (the external editor
                         // banner), so start a fresh frame below it.
                         terminal_state.main_screen.reset();
+                        terminal_state
+                            .main_screen
+                            .set_clear_on_shrink(preferences::current().clear_on_shrink);
                         main_screen_size = None;
                     } else {
                         // ratatui still holds the previous frame, and the alternate screen

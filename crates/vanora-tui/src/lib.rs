@@ -2185,6 +2185,7 @@ enum SettingsRow {
     EditorPadding,
     OutputPadding,
     AutocompleteMaxVisible,
+    ClearOnShrink,
     HideThinking,
     ShowCacheMissNotices,
     QuietStartup,
@@ -2223,6 +2224,7 @@ impl SettingsRow {
             Self::EditorPadding => "Editor padding",
             Self::OutputPadding => "Output padding",
             Self::AutocompleteMaxVisible => "Autocomplete max items",
+            Self::ClearOnShrink => "Clear on shrink",
             Self::HideThinking => "Hide thinking",
             Self::ShowCacheMissNotices => "Cache miss notices",
             Self::QuietStartup => "Quiet startup",
@@ -2277,6 +2279,7 @@ impl SettingsRow {
                 "Horizontal padding for messages, tool output, and command output"
             }
             Self::AutocompleteMaxVisible => "Max visible items in autocomplete dropdown (3-20)",
+            Self::ClearOnShrink => "Clear empty rows when content shrinks (may cause flicker)",
             Self::HideThinking => {
                 "Start with thinking blocks hidden; the thinking toggle flips them"
             }
