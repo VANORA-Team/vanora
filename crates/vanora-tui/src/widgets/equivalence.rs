@@ -156,7 +156,7 @@ pub(crate) fn test_tab(id: usize, title: &str, state: crate::RunState) -> crate:
         bash_control: crate::BashControlHandle::default(),
         queue_control: None,
         remote_session_id: None,
-        prompt_tx,
+        prompt_tx: Some(prompt_tx),
         queue_tx,
         dequeue_tx,
         setting_tx,

@@ -1443,7 +1443,17 @@ pub async fn run() -> Result<()> {
                                     text: prompt.clone(),
                                     images: pending_images.clone(),
                                 };
-                                if tabs[active_tab].prompt_tx.send(prompt_request).is_ok() {
+                                let sent = match &mode {
+                                    SessionMode::Local(_) => tabs[active_tab]
+                                        .setting_tx
+                                        .send(SessionSettingRequest::Prompt(prompt_request))
+                                        .is_ok(),
+                                    SessionMode::Remote(_) => tabs[active_tab]
+                                        .prompt_tx
+                                        .as_ref()
+                                        .is_some_and(|tx| tx.send(prompt_request).is_ok()),
+                                };
+                                if sent {
                                     tabs[active_tab].app.notification_prompt = Some(prompt.clone());
                                     tabs[active_tab].app.notification_assistant_text = None;
                                     tabs[active_tab].app.uncertain_queue_drafts.clear();

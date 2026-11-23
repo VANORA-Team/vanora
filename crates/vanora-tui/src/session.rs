@@ -350,7 +350,6 @@ pub(crate) struct RemoteConnectionParams<'a> {
 pub(crate) struct SessionWorkerParams {
     pub(crate) tab_id: usize,
     pub(crate) session: AgentSession,
-    pub(crate) prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
     pub(crate) queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
     pub(crate) dequeue_rx: mpsc::UnboundedReceiver<()>,
     pub(crate) setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,

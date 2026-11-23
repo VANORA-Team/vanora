@@ -77,6 +77,7 @@ pub(crate) enum PromptJumpDirection {
     Backward,
 }
 
+#[derive(Clone)]
 pub(crate) struct TuiPrompt {
     pub(crate) text: String,
     pub(crate) images: Vec<RawImageContent>,

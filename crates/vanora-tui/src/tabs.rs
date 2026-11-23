@@ -14,7 +14,9 @@ pub(crate) struct Tab {
     pub(crate) bash_control: BashControlHandle,
     pub(crate) queue_control: Option<AgentQueueHandle>,
     pub(crate) remote_session_id: Option<String>,
-    pub(crate) prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
+    /// Remote tabs send prompts here; a local session takes them on `setting_tx` so prompts
+    /// and settings keep one order, and has no prompt channel.
+    pub(crate) prompt_tx: Option<mpsc::UnboundedSender<TuiPrompt>>,
     pub(crate) queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
     pub(crate) dequeue_tx: mpsc::UnboundedSender<()>,
     pub(crate) setting_tx: mpsc::UnboundedSender<SessionSettingRequest>,
@@ -123,7 +125,6 @@ impl Tab {
             session.auto_retry_enabled(),
         );
         app.permission_preset = Some(session.permission_preset());
-        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
         let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
         let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();
         let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
@@ -136,7 +137,6 @@ impl Tab {
         let worker = tokio::spawn(run_session_worker(SessionWorkerParams {
             tab_id: id,
             session,
-            prompt_rx,
             queue_rx,
             dequeue_rx,
             setting_rx,
@@ -158,7 +158,7 @@ impl Tab {
             bash_control,
             queue_control,
             remote_session_id: None,
-            prompt_tx,
+            prompt_tx: None,
             queue_tx,
             dequeue_tx,
             setting_tx,
@@ -233,7 +233,7 @@ impl Tab {
             bash_control: BashControlHandle::default(),
             queue_control: None,
             remote_session_id: Some(session_id),
-            prompt_tx,
+            prompt_tx: Some(prompt_tx),
             queue_tx,
             dequeue_tx,
             setting_tx,

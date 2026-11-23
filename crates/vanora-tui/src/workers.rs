@@ -220,6 +220,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                 }
                 for (_, request) in pending_settings.drain() {
                     match request {
+                        // Remote tabs submit prompts on their own channel.
+                        SessionSettingRequest::Prompt(_) => {}
                         SessionSettingRequest::RefreshAgentSettings { sync_id } => {
                             pending_agent_settings_refreshes.insert(sync_id);
                         }
@@ -791,6 +793,8 @@ pub(crate) async fn run_remote_session_connection(
                     let id = format!("t{tab_id}-set-{}", *next_command_id);
                     *next_command_id += 1;
                     match setting {
+                        // Remote tabs submit prompts on their own channel.
+                        SessionSettingRequest::Prompt(_) => {}
                         SessionSettingRequest::RefreshAgentSettings { sync_id } => {
                             request_agent_settings_refresh(
                                 tab_id,
@@ -3015,7 +3019,6 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     let SessionWorkerParams {
         tab_id,
         mut session,
-        mut prompt_rx,
         mut queue_rx,
         mut dequeue_rx,
         mut setting_rx,
@@ -3029,10 +3032,6 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     let mut setting_channel_open = true;
     loop {
         let run = tokio::select! {
-            prompt = prompt_rx.recv() => match prompt {
-                Some(prompt) => Some(SessionRun::Prompt(prompt)),
-                None => return Ok(()),
-            },
             request = queue_rx.recv(), if queue_channel_open => {
                 if let Some(request) = request {
                     let queue = session.queue_handle();
@@ -3064,7 +3063,11 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
             request = setting_rx.recv(), if setting_channel_open => {
                 if let Some(request) = request {
                     let mut start_goal = false;
+                    let mut queued_prompt = None;
                     match request {
+                        SessionSettingRequest::Prompt(prompt) => {
+                            queued_prompt = Some(prompt);
+                        }
                         SessionSettingRequest::Name(request) => {
                             let changed = request.name.is_some();
                             let result = if let Some(name) = request.name.as_deref() {
@@ -3504,7 +3507,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                     if start_goal {
                         Some(SessionRun::Goal)
                     } else {
-                        None
+                        queued_prompt.map(SessionRun::Prompt)
                     }
                 } else {
                     setting_channel_open = false;

@@ -537,6 +537,10 @@ pub(crate) struct SessionInfoRequest {
 
 #[derive(Clone)]
 pub(crate) enum SessionSettingRequest {
+    /// A prompt the user submitted. Prompts share this channel with the settings so the
+    /// worker applies every submission in the order it was sent; the TUI never has to
+    /// wait for one submission before accepting the next.
+    Prompt(TuiPrompt),
     Model(ModelSwitchRequest),
     CycleModel(ModelCycleDirection),
     PromptCommands,
