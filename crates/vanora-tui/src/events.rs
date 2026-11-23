@@ -653,6 +653,8 @@ pub(crate) enum Action {
     DeleteSession(SessionId),
     CopyLastMessage,
     CopyTranscriptSelection,
+    /// Copies the text selected inside a card's viewport.
+    CopyCardSelection,
     CopyPromptSelection,
     CopyPromptInput,
     SetTreeLabel {

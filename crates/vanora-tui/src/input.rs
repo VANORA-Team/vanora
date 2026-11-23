@@ -924,6 +924,31 @@ fn editor_delete_char_forward(key: &KeyEvent, keymap: &keymap::Keymap) -> bool {
         || (key.code == KeyCode::Delete && key.modifiers == KeyModifiers::SHIFT)
 }
 
+/// The copy a live mouse selection asks for: the prompt's screen selection, else a selection made
+/// inside a card's viewport, else the transcript's drag selection, else `None` when nothing is
+/// selected.
+pub(crate) fn selection_copy_action(app: &App) -> Option<Action> {
+    if app
+        .prompt_selection
+        .is_some_and(|selection| selection.dragged)
+    {
+        return Some(Action::CopyPromptSelection);
+    }
+    if app
+        .card_selection
+        .is_some_and(|selection| selection.dragged)
+    {
+        return Some(Action::CopyCardSelection);
+    }
+    if app
+        .transcript_selection
+        .is_some_and(|selection| selection.dragged)
+    {
+        return Some(Action::CopyTranscriptSelection);
+    }
+    None
+}
+
 /// Pi's `app.message.copy`: with copy-on-select off, a live transcript selection is what the key
 /// copies; otherwise it copies the last assistant message.
 fn message_copy_action(app: &App) -> Action {
@@ -2348,10 +2373,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // A prompt screen selection lives only until the next key: any edit, cursor move, submit,
     // Esc, scroll or panel key must not leave a highlight behind. The one exception is the copy
     // key that reads the selection while copy-on-select is off.
-    let copies_prompt_selection = !app.copy_on_select
-        && app.prompt_selection.is_some()
+    let copies_prompt_selection = app.prompt_selection.is_some()
         && prompt_editor_active(app)
-        && keymap.matches(&key, keymap::MESSAGE_COPY);
+        && (keymap.matches(&key, keymap::INPUT_COPY)
+            || (!app.copy_on_select && keymap.matches(&key, keymap::MESSAGE_COPY)));
     if !copies_prompt_selection {
         app.prompt_selection = None;
     }
@@ -2359,7 +2384,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // can consume it: the first press does what the state below decides (close the panel, clear
     // the draft, abort the command), and the second press inside the window quits. Nothing can
     // leave Ctrl+C without a way out.
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
+    {
         let now = Instant::now();
         if app
             .last_ctrl_c
@@ -2374,6 +2402,13 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // nothing reaches the prompt editor or a panel until it closes.
     if app.search.is_some() {
         return handle_transcript_search_key(app, &keymap, &key);
+    }
+    // Esc takes the focus from a focused card before it does anything else; the card stays open
+    // where it was scrolled.
+    if key.code == KeyCode::Esc && key.modifiers.is_empty() && app.blur_card() {
+        app.card_selection = None;
+        app.status = "Card unfocused · click it to scroll again".to_owned();
+        return Action::None;
     }
     // Pi opens the transcript search from the plain editor and its scroll panels, but a picker or
     // an interruption panel keeps the key for itself.
@@ -4154,7 +4189,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return message_copy_action(app);
         }
         if keymap.matches(&key, keymap::INPUT_COPY) {
-            return Action::CopyPromptInput;
+            return selection_copy_action(app).unwrap_or(Action::CopyPromptInput);
         }
         if keymap.matches(&key, keymap::THINKING_SAVE) {
             return Action::SaveThinkingLevel;

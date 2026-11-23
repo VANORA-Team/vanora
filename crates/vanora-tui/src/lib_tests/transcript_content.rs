@@ -153,11 +153,16 @@ fn finished_bash_block_paints_pis_box_and_status() {
     assert!(text.contains("$ printf hi"), "{text}");
     assert!(text.contains("hi"), "{text}");
     assert!(text.contains("(exit 1)"), "{text}");
-    assert_eq!(
-        text.matches(&"─".repeat(40)).count(),
-        2,
-        "the finished block keeps the box's top and bottom rules: {text}"
+    let rows_text = text.lines().collect::<Vec<_>>();
+    assert!(
+        rows_text[0].starts_with("╭─ $ printf hi") && rows_text[0].ends_with('╮'),
+        "the command heads the frame: {text}"
     );
+    assert!(
+        rows_text[2].starts_with('╰') && rows_text[2].contains("(exit 1)"),
+        "the exit code rides on the bottom border: {text}"
+    );
+    assert_eq!(rows[0].spans[0].style.fg, theme::fg("bashMode").fg);
 
     let cancelled = BashBlock {
         cancelled: true,
@@ -1139,8 +1144,8 @@ fn a_tool_card_preview_paints_thumbnail_cells_the_placement_can_read() {
     assert!(!rows.is_empty(), "the expanded card paints the preview");
     assert!(
         rows.iter()
-            .all(|row| row.column == 0 && row.cells.len() == 27),
-        "cached thumbnails start before the shared output margin is applied"
+            .all(|row| row.column == 2 && row.cells.len() == 27),
+        "every thumbnail row paints 27 half-block cells inside the card's frame"
     );
 }
 
@@ -1399,8 +1404,8 @@ fn assistant_text_trims_trailing_blank_rows_before_a_tool_card() {
         .expect("the tool card is painted");
     assert_eq!(
         title_index,
-        text_index + 3,
-        "pi leaves two blank rows between assistant text and the card: {rows:?}"
+        text_index + 2,
+        "one blank row separates assistant text from the card: {rows:?}"
     );
     assert!(
         rows[text_index + 1..title_index]
@@ -1443,26 +1448,116 @@ fn replay_keeps_one_margin_and_one_spacer_between_message_and_tool_blocks() {
     let first_tool = row("read first");
     let second_tool = row("read second");
     let after = row("After tools.");
-    assert_eq!(
-        [before, first_tool, second_tool, after],
-        [user + 3, user + 6, user + 10, user + 13],
-        "{rows:?}"
-    );
-    for (row, text) in [
-        (user, "User prompt"),
-        (before, "Before tools."),
-        (first_tool, "read first"),
-        (second_tool, "read second"),
-        (after, "After tools."),
+    // Each block follows the one above it after exactly one blank row. A user message's band
+    // keeps its own padding row below its text, and a card's title sits in its top border.
+    for (above, below) in [
+        (user, before),
+        (before, first_tool),
+        (first_tool, second_tool),
+        (second_tool, after),
     ] {
+        let bottom = rows[..below]
+            .iter()
+            .rposition(|text| !strip_ansi(text).trim().is_empty())
+            .expect("the block above is visible");
+        assert!(bottom >= above, "{rows:?}");
+        assert_eq!(
+            below,
+            bottom + 2,
+            "one blank row above row {below}: {rows:?}"
+        );
+    }
+    for (row, text) in [(before, "Before tools."), (after, "After tools.")] {
         assert_eq!(strip_ansi(&rows[row]).trim_end(), format!(" {text}"));
     }
-    for (row, token) in [(user, "userMessageBg"), (first_tool, "toolSuccessBg")] {
-        for column in [0, width - 1] {
-            assert_eq!(
-                buffer[(column, row as u16)].bg,
-                theme::color(token).expect("fixture background")
-            );
-        }
+    for column in [0, width - 1] {
+        assert_eq!(
+            buffer[(column, user as u16)].bg,
+            theme::color("userMessageBg").expect("fixture background")
+        );
+    }
+}
+
+#[test]
+fn a_replayed_run_of_tool_calls_keeps_one_blank_row_between_cards() {
+    init_test_theme();
+    // Each tool call is its own assistant message with no text, the way a session records a run
+    // of calls; one carries an empty text part.
+    let mut entries: Vec<vanora_core::SessionEntry> = Vec::new();
+    let mut push = |data: serde_json::Value| {
+        let entry = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: entries.last().map(|entry| entry.id),
+            created_at_ms: entries.len() as _,
+            kind: "message".to_owned(),
+            data,
+        };
+        entries.push(entry);
+    };
+    push(json!({"type": "user", "payload": "run the checks"}));
+    for (id, command, content) in [
+        ("call-1", "make lint", json!([])),
+        ("call-2", "make test", json!([{"type": "text", "text": ""}])),
+        ("call-3", "make docs", json!([])),
+    ] {
+        push(json!({
+            "type": "assistant",
+            "payload": {
+                "content": content,
+                "tool_calls": [{"id": id, "name": "bash", "input": {"command": command}}]
+            }
+        }));
+        push(json!({
+            "type": "tool_result",
+            "payload": {"id": id, "content": "ok", "is_error": false}
+        }));
+    }
+    push(json!({
+        "type": "assistant",
+        "payload": {"content": [{"type": "text", "text": "All green."}]}
+    }));
+    let snapshot = vanora_core::SessionSnapshot {
+        id: vanora_core::SessionId::new(),
+        created_at_ms: 0,
+        metadata: vanora_core::SessionMetadata::empty(),
+        active_leaf: entries.last().map(|entry| entry.id),
+        entries,
+    };
+    let transcript = transcript_from_snapshot(&snapshot).unwrap();
+
+    let expanded = HashSet::new();
+    let toggled = HashSet::new();
+    let request = TranscriptRenderRequest {
+        expanded: &expanded,
+        all_tool_details_expanded: false,
+        focused: None,
+        width: 60,
+        workspace_root: None,
+        hide_thinking: false,
+        toggled_thinking: &toggled,
+        summary_cards_expanded: false,
+        toggled_summary_cards: &HashSet::new(),
+        tool_details_key: "Ctrl+O",
+    };
+    let rows = transcript.with_rendered(&request, |rendered| {
+        (0..rendered.line_count())
+            .map(|index| line_text(rendered.line(index)))
+            .collect::<Vec<_>>()
+    });
+    let titles = ["$ make lint", "$ make test", "$ make docs", "All green."].map(|title| {
+        rows.iter()
+            .position(|row| row.contains(title))
+            .unwrap_or_else(|| panic!("{title} is painted: {rows:?}"))
+    });
+    for pair in titles.windows(2) {
+        let bottom = rows[..pair[1]]
+            .iter()
+            .rposition(|row| !row.trim().is_empty())
+            .expect("the earlier card is painted");
+        assert_eq!(
+            pair[1],
+            bottom + 2,
+            "one blank row separates consecutive cards: {rows:?}"
+        );
     }
 }

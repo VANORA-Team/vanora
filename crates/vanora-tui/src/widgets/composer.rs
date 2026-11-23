@@ -18,56 +18,83 @@ use crate::{
     prompt_selection_columns, sanitize_single_line, theme, thinking_theme_token, widgets::text,
 };
 
-/// The spinner glyphs the working-status border cycles through.
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// The gutter in front of the first prompt row: it hangs off the status band above the editor.
+const GUTTER_FIRST: &str = "╰─ ";
+/// The gutter in front of every other prompt row.
+const GUTTER_CONTINUATION: &str = "   ";
+/// The gutter of the top visible row while rows are scrolled off above it.
+const GUTTER_MORE_ABOVE: &str = " ↑ ";
+/// The gutter of the bottom visible row while rows are scrolled off below it.
+const GUTTER_MORE_BELOW: &str = " ↓ ";
+/// The columns the gutter takes in front of every input row.
+pub(crate) const GUTTER_WIDTH: usize = 3;
+/// What an empty editor invites the reader to type.
+pub(crate) const PLACEHOLDER: &str = "Ask Vanora anything…";
 
-/// The editor's horizontal inset and wrap width. Without an inset, Pi leaves the last column
-/// available to its cursor at the end of a full line.
-pub(crate) fn editor_columns(width: usize, padding: usize) -> (usize, usize) {
-    let padding = padding.min(width.saturating_sub(1) / 2);
-    let reserved = usize::from(padding == 0);
-    let layout_width = width.saturating_sub(padding * 2 + reserved).max(1);
-    (padding, layout_width)
+/// Puts the editor gutter, and `padding` blank columns after it, in front of each input row.
+///
+/// `first_line` is the prompt line the first row shows, `hidden_below` the lines scrolled off
+/// below the last row. The first prompt line hangs off the status band with `╰─`; a scrolled
+/// editor marks the edge that has more lines with an arrow instead.
+pub(crate) fn gutter_rows(
+    app: &App,
+    mut rows: Vec<Line<'static>>,
+    first_line: usize,
+    hidden_below: usize,
+    padding: usize,
+) -> Vec<Line<'static>> {
+    let count = rows.len();
+    for (offset, row) in rows.iter_mut().enumerate() {
+        let line_index = first_line + offset;
+        let (gutter, style) = if line_index == 0 {
+            (GUTTER_FIRST, border_style(app))
+        } else if offset == 0 && first_line > 0 {
+            (GUTTER_MORE_ABOVE, theme::fg("dim"))
+        } else if offset + 1 == count && hidden_below > 0 {
+            (GUTTER_MORE_BELOW, theme::fg("dim"))
+        } else {
+            (GUTTER_CONTINUATION, Style::default())
+        };
+        let mut prefix = gutter.to_owned();
+        prefix.push_str(&" ".repeat(padding));
+        row.spans.insert(0, text::span(style, prefix));
+    }
+    rows
 }
 
-/// The editor's top border: the working-status spinner, else the hidden-lines-above marker.
-pub(crate) fn editor_top_border(app: &App, width: usize, hidden_above: usize) -> Line<'static> {
-    let border = border_style(app);
-    let working_status = match app.state {
-        RunState::Running if app.manual_compaction_pending => Some("Compacting context…"),
-        RunState::Running => Some("Working…"),
-        RunState::Cancelling => Some("Cancelling…"),
-        RunState::AwaitingInteraction => Some("Waiting for your reply…"),
-        RunState::Connecting => Some("Connecting…"),
-        RunState::Uncertain => Some("Turn state uncertain…"),
-        _ => None,
-    };
-    let spans = if let Some(working_status) = working_status {
-        let frame = app.spinner_frame % SPINNER.len();
-        let spinner = SPINNER[frame];
-        let fill = width.saturating_sub(6 + display_width(working_status));
-        vec![
-            text::span(border, "── "),
-            text::span(border, spinner),
-            text::span(theme::fg("muted"), format!(" {working_status} ")),
-            text::span(border, "─".repeat(fill)),
-        ]
-    } else if hidden_above > 0 {
-        vec![text::span(border, scroll_border('↑', hidden_above, width))]
-    } else {
-        vec![text::span(border, "─".repeat(width))]
-    };
+/// The input row of an empty editor: the cursor, the placeholder, and the thinking-level key on
+/// the right edge while the row has the room for it.
+pub(crate) fn placeholder_row(app: &App, width: usize) -> Line<'static> {
+    let cursor = text::span(theme::fg("text").add_modifier(Modifier::REVERSED), " ");
+    let mut spans = vec![cursor];
+    let placeholder_width = display_width(PLACEHOLDER);
+    if width > placeholder_width + 1 {
+        spans.push(text::span(
+            theme::fg("dim").add_modifier(Modifier::ITALIC),
+            PLACEHOLDER,
+        ));
+    }
+    let used = text::line_width(&text::line(spans.clone()));
+    let keys = app.keymap.current();
+    let hint_key = keys
+        .action_keys(keymap::THINKING_CYCLE)
+        .first()
+        .cloned()
+        .map(|key| key.to_lowercase());
+    if let Some(key) = hint_key {
+        let label = " to change thinking";
+        let hint_width = display_width(&key) + display_width(label);
+        if used + 4 + hint_width <= width {
+            spans.push(text::plain(" ".repeat(width - used - hint_width - 1)));
+            spans.push(text::span(theme::fg("accent"), key));
+            spans.push(text::span(
+                theme::fg("dim").add_modifier(Modifier::ITALIC),
+                label,
+            ));
+            spans.push(text::plain(" "));
+        }
+    }
     text::line(spans)
-}
-
-/// The editor's bottom border, carrying the hidden-lines-below marker when rows are scrolled off.
-pub(crate) fn editor_bottom_border(app: &App, width: usize, hidden_below: usize) -> Line<'static> {
-    let content = if hidden_below > 0 {
-        scroll_border('↓', hidden_below, width)
-    } else {
-        "─".repeat(width)
-    };
-    text::line(vec![text::span(border_style(app), content)])
 }
 
 /// The prompt input rows visible for `layout`, scrolled to the cursor row and padded to `width`.
@@ -88,18 +115,6 @@ pub(crate) fn prompt_rows(
         |_, _, _| "",
         selection,
     )
-}
-
-/// Add `padding` blank columns to the left of each row.
-pub(crate) fn pad_rows_left(mut rows: Vec<Line<'static>>, padding: usize) -> Vec<Line<'static>> {
-    if padding == 0 {
-        return rows;
-    }
-    for row in &mut rows {
-        row.spans
-            .insert(0, text::span(Style::default(), " ".repeat(padding)));
-    }
-    rows
 }
 
 /// The interaction-question input rows: the `? ` label, the scroll marker and the same cursor.
@@ -148,43 +163,299 @@ pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
     }
 }
 
-/// The interaction banner: the question the agent asked, followed by the keys that answer it.
+/// The most rows a question, or the call an approval names, takes inside the interaction panel.
+const PANEL_TEXT_ROWS: usize = 4;
+
+/// The interaction panel docked above the working row: the question the agent asked or the call it
+/// wants to make, the answers as selectable options, and the keys in the bottom border.
 ///
-/// It is painted above the editor box, never inside it, so asking a question or a permission
-/// never takes the row the reader types the answer on. Both rows are folded onto one line each.
-pub(crate) fn interaction_banner(app: &App) -> Vec<Line<'static>> {
+/// It is framed like a tool card, a blank row away from the transcript above it and from the
+/// working row below it, in the warning color for an approval and the accent color for a
+/// question. A terminal without `max_rows` rows to spare gets the two-row compact form instead,
+/// and the panel never takes the row the reader types an answer on.
+pub(crate) fn interaction_banner(app: &App, width: usize, max_rows: usize) -> Vec<Line<'static>> {
     let Some(request) = app.current_interaction() else {
         return Vec::new();
     };
-    let (prompt, hint) = match request.kind() {
-        InteractionKind::Question { question, choices } => {
-            let hint = if choices.is_empty() {
-                " Enter answer · Esc cancel ".to_owned()
-            } else {
-                " 1-9 choose · ↑/↓ pick · Enter answer · Esc cancel ".to_owned()
+    let panel = interaction_panel(app, request.kind(), width);
+    if panel.len() <= max_rows {
+        return panel;
+    }
+    compact_interaction_banner(request.kind())
+}
+
+/// One answer an approval offers: the key that picks it, what it does, and its color.
+struct PanelOption {
+    key: &'static str,
+    label: &'static str,
+    token: &'static str,
+}
+
+/// The approval's answers on one row: the selected one is a solid chip in its color, the others
+/// show their key in that color and their label in muted text.
+fn option_row(options: &[PanelOption], selected: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (index, option) in options.iter().enumerate() {
+        if index > 0 {
+            spans.push(text::plain("   "));
+        }
+        if index == selected {
+            spans.push(text::span(
+                theme::fg(option.token).add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                format!(" {} {} ", option.key, option.label),
+            ));
+        } else {
+            spans.push(text::span(
+                theme::fg(option.token).add_modifier(Modifier::BOLD),
+                format!(" {}", option.key),
+            ));
+            spans.push(text::span(
+                theme::fg("muted"),
+                format!(" {} ", option.label),
+            ));
+        }
+    }
+    text::line(spans)
+}
+
+/// `rows` wrapped to `width`, cut to `limit` rows with an ellipsis row when there were more.
+fn capped_rows(rows: &[Line<'static>], width: usize, limit: usize) -> Vec<Line<'static>> {
+    let mut wrapped = text::wrap_lines(rows, width.max(1));
+    if wrapped.len() > limit {
+        wrapped.truncate(limit);
+        wrapped.push(text::line(vec![text::span(theme::fg("dim"), "…")]));
+    }
+    wrapped
+}
+
+/// The framed panel for one interaction, a blank row above it and the frame's own blank row below.
+fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Line<'static>> {
+    // One column of margin on either side lines the panel up with the transcript's cards.
+    let inner = width.saturating_sub(2 + text::FRAME_COLUMNS).max(8);
+    let keys = |hints: &[(&str, &str)]| {
+        hints
+            .iter()
+            .map(|(key, label)| format!("{key} {label}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let (title, body, hint, border) = match kind {
+        InteractionKind::Permission { tool_name, input } => {
+            let detail = crate::ToolCallDetails {
+                name: tool_name.clone(),
+                input: input.clone(),
+                output: None,
+                output_newlines: 0,
+                preview_details: None,
+                result_details: None,
+                finished: false,
+                output_truncated: false,
+                image_previews: Vec::new(),
+                is_error: false,
+                duration_ms: None,
             };
-            (sanitize_single_line(question), hint)
+            let call = crate::tool_call_title(&detail, app.workspace_root.as_deref());
+            let mut body = capped_rows(&[call], inner, PANEL_TEXT_ROWS);
+            body.push(text::line(Vec::new()));
+            body.push(option_row(
+                &[
+                    PanelOption {
+                        key: "a",
+                        label: "Allow once",
+                        token: "success",
+                    },
+                    PanelOption {
+                        key: "s",
+                        label: "Allow for this session",
+                        token: "accent",
+                    },
+                    PanelOption {
+                        key: "d",
+                        label: "Deny",
+                        token: "error",
+                    },
+                ],
+                app.interaction_choice.min(2),
+            ));
+            let title = vec![
+                text::span(theme::fg("warning").add_modifier(Modifier::BOLD), "!"),
+                text::span(
+                    theme::fg("text").add_modifier(Modifier::BOLD),
+                    format!(" Allow {}?", sanitize_single_line(tool_name)),
+                ),
+            ];
+            (
+                title,
+                body,
+                keys(&[("↑↓", "select"), ("enter", "confirm"), ("esc", "cancel")]),
+                "warning",
+            )
+        }
+        InteractionKind::PlanApproval { .. } => {
+            let options = crate::PLAN_APPROVAL_CHOICES
+                .iter()
+                .enumerate()
+                .map(|(index, (decision, label))| PanelOption {
+                    key: ["1", "2", "3"][index.min(2)],
+                    label,
+                    token: match decision {
+                        crate::PlanDecision::Execute => "success",
+                        crate::PlanDecision::Deny => "error",
+                        _ => "accent",
+                    },
+                })
+                .collect::<Vec<_>>();
+            let body = vec![
+                text::line(vec![text::span(
+                    theme::fg("muted"),
+                    "The agent proposed a plan and waits for your decision.",
+                )]),
+                text::line(Vec::new()),
+                option_row(&options, app.interaction_choice.min(options.len() - 1)),
+            ];
+            let title = vec![
+                text::span(theme::fg("warning").add_modifier(Modifier::BOLD), "!"),
+                text::span(
+                    theme::fg("text").add_modifier(Modifier::BOLD),
+                    " Approve the plan?",
+                ),
+            ];
+            (
+                title,
+                body,
+                keys(&[("↑↓", "select"), ("enter", "confirm"), ("esc", "cancel")]),
+                "warning",
+            )
+        }
+        InteractionKind::Question { question, choices } => {
+            let question = text::line(vec![text::span(
+                theme::fg("text"),
+                sanitize_single_line(question),
+            )]);
+            let mut body = capped_rows(&[question], inner, PANEL_TEXT_ROWS);
+            // The selection only answers while nothing is typed; a typed answer wins.
+            let picking = app.interaction_input.is_empty();
+            if !choices.is_empty() {
+                body.push(text::line(Vec::new()));
+                for (index, choice) in choices.iter().enumerate() {
+                    let selected = picking && index == app.interaction_choice;
+                    body.push(text::line(vec![
+                        text::span(
+                            theme::fg("accent").add_modifier(Modifier::BOLD),
+                            if selected { "❯ " } else { "  " },
+                        ),
+                        text::span(
+                            theme::fg(if selected { "accent" } else { "dim" }),
+                            format!("{} ", index + 1),
+                        ),
+                        text::span(
+                            if selected {
+                                theme::fg("text").add_modifier(Modifier::BOLD)
+                            } else {
+                                theme::fg("muted")
+                            },
+                            sanitize_single_line(choice),
+                        ),
+                    ]));
+                }
+            }
+            let hint = if choices.is_empty() {
+                keys(&[
+                    ("type", "your answer"),
+                    ("enter", "send"),
+                    ("esc", "cancel"),
+                ])
+            } else {
+                keys(&[
+                    ("↑↓", "pick"),
+                    ("or type", "an answer"),
+                    ("enter", "send"),
+                    ("esc", "cancel"),
+                ])
+            };
+            let title = vec![
+                text::span(theme::fg("accent").add_modifier(Modifier::BOLD), "?"),
+                text::span(theme::fg("text").add_modifier(Modifier::BOLD), " Question"),
+            ];
+            (title, body, hint, "accent")
+        }
+    };
+    let framed = text::framed_box(
+        title,
+        &body,
+        Some(text::span(theme::fg("dim"), hint)),
+        theme::fg(border),
+        None,
+        inner,
+    );
+    let mut rows = vec![text::line(Vec::new())];
+    rows.extend(framed.into_iter().map(|mut row| {
+        if text::line_width(&row) > 0 {
+            row.spans.insert(0, text::plain(" "));
+        }
+        row
+    }));
+    rows
+}
+
+/// The two-row form a short terminal gets: the question folded onto one row, then its keys.
+fn compact_interaction_banner(kind: &InteractionKind) -> Vec<Line<'static>> {
+    let (mark, prompt, keys): (&str, String, Vec<(&str, &str)>) = match kind {
+        InteractionKind::Question { question, choices } => {
+            let keys = if choices.is_empty() {
+                vec![("Enter", "answer"), ("Esc", "cancel")]
+            } else {
+                vec![("↑/↓", "pick"), ("Enter", "answer"), ("Esc", "cancel")]
+            };
+            ("?", sanitize_single_line(question), keys)
         }
         InteractionKind::Permission { tool_name, .. } => (
+            "!",
             format!("Allow tool {}?", sanitize_single_line(tool_name)),
-            " a Allow once · s Allow session · d Deny · Esc cancel ".to_owned(),
+            vec![
+                ("a", "Allow once"),
+                ("s", "Allow session"),
+                ("d", "Deny"),
+                ("Esc", "cancel"),
+            ],
         ),
         InteractionKind::PlanApproval { .. } => (
+            "!",
             "Approve the proposed plan?".to_owned(),
-            " 1 Execute · 2 Accept edits · 3 Keep planning · 4 Deny · Esc cancel ".to_owned(),
+            vec![
+                ("1", "Execute"),
+                ("2", "Keep planning"),
+                ("3", "Deny"),
+                ("Esc", "cancel"),
+            ],
         ),
     };
+    let mut hint = vec![text::plain("   ")];
+    for (index, (key, label)) in keys.into_iter().enumerate() {
+        if index > 0 {
+            hint.push(text::span(theme::fg("dim"), " · "));
+        }
+        hint.push(text::span(
+            theme::fg("accent").add_modifier(Modifier::BOLD),
+            key,
+        ));
+        hint.push(text::span(theme::fg("muted"), format!(" {label}")));
+    }
     vec![
-        text::line(vec![text::plain(format!(" {prompt}"))]),
-        text::line(vec![text::plain(hint)]),
+        text::line(vec![
+            text::plain(" "),
+            text::span(theme::fg("warning").add_modifier(Modifier::BOLD), mark),
+            text::plain(" "),
+            text::span(theme::fg("text").add_modifier(Modifier::BOLD), prompt),
+        ]),
+        text::line(hint),
     ]
 }
 
-/// The autocomplete menu rows: up to five candidates and the `(i/n)` indicator below them.
-pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Line<'static>> {
-    let Some(menu) = &app.prompt_autocomplete_menu else {
-        return Vec::new();
-    };
+/// The candidates the autocomplete menu shows in `rows` rows: the first one's index and how many,
+/// a window kept around the selection.
+pub(crate) fn autocomplete_window(app: &App, rows: usize) -> Option<(usize, usize)> {
+    let menu = app.prompt_autocomplete_menu.as_ref()?;
     let visible_items = rows
         .min(menu.items.len())
         .min(app.autocomplete_max_visible.max(1));
@@ -192,32 +463,78 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
         .selected
         .saturating_sub(visible_items / 2)
         .min(menu.items.len().saturating_sub(visible_items));
+    Some((visible_start, visible_items))
+}
+
+/// The autocomplete menu rows: up to five candidates and the `(i/n)` indicator below them.
+///
+/// The labels line up in one column so the descriptions start together; the selected candidate
+/// sits on the `selectedBg` band behind a `❯` cursor.
+pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Line<'static>> {
+    let Some(menu) = &app.prompt_autocomplete_menu else {
+        return Vec::new();
+    };
+    let Some((visible_start, visible_items)) = autocomplete_window(app, rows) else {
+        return Vec::new();
+    };
+    let visible = (visible_start..menu.items.len()).take(visible_items);
+    let label_column = visible
+        .clone()
+        .map(|index| display_width(&sanitize_single_line(&menu.items[index].label)))
+        .max()
+        .unwrap_or(0)
+        .min(width / 2);
     let mut lines = Vec::new();
-    for index in (visible_start..menu.items.len()).take(visible_items) {
+    for index in visible {
         let item = &menu.items[index];
-        let marker = if index == menu.selected { "›" } else { " " };
-        let line = format!(
-            " {marker} {}  {}",
-            sanitize_single_line(&item.label),
-            sanitize_single_line(&item.description)
-        );
-        let padding = width.saturating_sub(display_width(&line));
-        let content = format!("{line}{}", " ".repeat(padding));
-        lines.push(if index == menu.selected {
-            text::line(vec![text::span(
-                theme::style(Some("text"), Some("selectedBg")),
-                content,
-            )])
+        let selected = index == menu.selected;
+        let band = if selected {
+            theme::bg("selectedBg")
         } else {
-            text::line(vec![text::span(theme::fg("muted"), content)])
-        });
+            Style::default()
+        };
+        let label = text::clip_text(&sanitize_single_line(&item.label), label_column.max(1));
+        let label_width = display_width(&label);
+        let mut spans = vec![
+            text::span(band, "   "),
+            text::span(
+                band.patch(theme::fg(if selected { "accent" } else { "dim" })),
+                if selected { "❯ " } else { "  " },
+            ),
+            text::span(
+                band.patch(theme::fg(if selected { "text" } else { "muted" }))
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                label,
+            ),
+            text::span(band, " ".repeat(label_column - label_width + 2)),
+        ];
+        let used = 5 + label_column + 2;
+        let description = sanitize_single_line(&item.description);
+        if !description.is_empty() && used < width {
+            let room = width - used;
+            let description = if display_width(&description) > room {
+                format!("{}…", text::clip_text(&description, room.saturating_sub(1)))
+            } else {
+                description
+            };
+            spans.push(text::span(
+                band.patch(theme::fg(if selected { "muted" } else { "dim" })),
+                description,
+            ));
+        }
+        let fill = width.saturating_sub(text::line_width(&text::line(spans.clone())));
+        spans.push(text::span(band, " ".repeat(fill)));
+        lines.push(text::line(spans));
     }
     if rows > visible_items {
-        lines.push(muted(format!(
-            "  ({}/{})",
-            menu.selected + 1,
-            menu.items.len()
-        )));
+        lines.push(text::line(vec![text::span(
+            theme::fg("dim"),
+            format!("     {}/{}", menu.selected + 1, menu.items.len()),
+        )]));
     }
     lines
 }
@@ -322,33 +639,9 @@ fn dim_row(content: String, width: usize) -> Line<'static> {
     text::line(vec![text::span(theme::fg("dim"), content)])
 }
 
-/// One styled span in the muted hint style.
-fn muted(hint: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
-    text::line(vec![text::span(theme::fg("muted"), hint)])
-}
-
-/// The thinking-coloured border style of the editor box.
+/// The thinking-coloured style of the editor gutter.
 fn border_style(app: &App) -> Style {
     theme::fg(thinking_theme_token(app.thinking_selection))
-}
-
-/// The label a hidden-lines marker carries, centred in the border with `─` filling the rest.
-fn scroll_border(direction: char, hidden: usize, width: usize) -> String {
-    let label = format!(" {direction} {hidden} more ");
-    let label_width = display_width(&label);
-    if label_width + 2 <= width {
-        let left = (width - label_width) / 2;
-        format!(
-            "{}{}{}",
-            "─".repeat(left),
-            label,
-            "─".repeat(width - left - label_width)
-        )
-    } else {
-        let label = format!("─── {direction} {hidden} more ");
-        let remaining = width.saturating_sub(display_width(&label));
-        format!("{label}{}", "─".repeat(remaining))
-    }
 }
 
 /// The rows of `layout` from the cursor row down, each labelled, cursor-marked and padded to `width`.
@@ -500,79 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn editor_borders_paint_the_same_cells_as_the_ansi_rows() {
-        init_test_theme();
-        let mut cases = 0;
-        for state in [
-            RunState::Connecting,
-            RunState::Editing,
-            RunState::Running,
-            RunState::AwaitingInteraction,
-            RunState::Cancelling,
-            RunState::Uncertain,
-            RunState::Unavailable,
-        ] {
-            for compaction in [false, true] {
-                for spinner in [0usize, 9] {
-                    for width in [40usize, 80, 120] {
-                        for hidden in [0usize, 1] {
-                            let mut app = test_app();
-                            app.state = state;
-                            app.manual_compaction_pending = compaction;
-                            app.spinner_frame = spinner;
-                            app.thinking_selection =
-                                crate::ThinkingSelection::Level(crate::ThinkingLevel::High);
-                            assert_same_row(
-                                &format!(
-                                    "top border {state:?} compaction {compaction} spinner {spinner} width {width} hidden {hidden}"
-                                ),
-                                &editor_top_border(&app, width, hidden),
-                                &legacy_editor_top_border(&app, width, hidden),
-                                width as u16,
-                            );
-                            assert_same_row(
-                                &format!(
-                                    "bottom border {state:?} compaction {compaction} spinner {spinner} width {width} hidden {hidden}"
-                                ),
-                                &editor_bottom_border(&app, width, hidden),
-                                &legacy_editor_bottom_border(&app, width, hidden),
-                                width as u16,
-                            );
-                            cases += 2;
-                        }
-                    }
-                }
-            }
-        }
-        assert_eq!(cases, 7 * 2 * 2 * 3 * 2 * 2);
-    }
-
-    #[test]
-    fn hidden_line_markers_paint_the_same_cells_as_the_ansi_rows() {
-        init_test_theme();
-        let app = test_app();
-        let mut cases = 0;
-        for hidden in [1usize, 2, 7, 12, 99] {
-            for width in [40usize, 80, 120] {
-                assert_same_row(
-                    &format!("hidden above {hidden} width {width}"),
-                    &editor_top_border(&app, width, hidden),
-                    &legacy_editor_top_border(&app, width, hidden),
-                    width as u16,
-                );
-                assert_same_row(
-                    &format!("hidden below {hidden} width {width}"),
-                    &editor_bottom_border(&app, width, hidden),
-                    &legacy_editor_bottom_border(&app, width, hidden),
-                    width as u16,
-                );
-                cases += 2;
-            }
-        }
-        assert_eq!(cases, 5 * 3 * 2);
-    }
-
-    #[test]
     fn hint_rows_paint_the_same_cells_as_the_ansi_rows() {
         init_test_theme();
         let mut cases = 0;
@@ -628,32 +848,6 @@ mod tests {
                 "{state:?} keeps the tab hint as its input row"
             );
         }
-    }
-
-    #[test]
-    fn autocomplete_rows_paint_the_same_cells_as_the_ansi_rows() {
-        init_test_theme();
-        let mut cases = 0;
-        for items in [0usize, 1, 5, 6] {
-            for selected in selections(items) {
-                for rows in [0usize, 1, 3, 5, 6] {
-                    let mut app = test_app();
-                    app.prompt_autocomplete_menu = Some(autocomplete_menu(items, selected));
-                    for width in [40usize, 80, 120] {
-                        assert_same_rows(
-                            &format!(
-                                "autocomplete items {items} selected {selected} rows {rows} width {width}"
-                            ),
-                            &autocomplete_rows(&app, rows, width),
-                            &legacy_autocomplete_rows(&app, rows, width),
-                            width as u16,
-                        );
-                        cases += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(cases, (1 + 1 + 2 + 2) * 5 * 3);
     }
 
     #[test]
@@ -790,26 +984,6 @@ mod tests {
             ("trailing newline", "first\n".to_owned()),
             ("empty", String::new()),
         ]
-    }
-
-    fn selections(items: usize) -> Vec<usize> {
-        let mut selections = vec![0, items.saturating_sub(1)];
-        selections.dedup();
-        selections
-    }
-
-    fn autocomplete_menu(items: usize, selected: usize) -> crate::PromptAutocompleteMenu {
-        crate::PromptAutocompleteMenu {
-            items: (0..items)
-                .map(|index| crate::PromptAutocompleteItem {
-                    value: format!("value-{index}"),
-                    label: format!("label-{index}"),
-                    description: format!("description {index}"),
-                    is_directory: index % 2 == 0,
-                })
-                .collect(),
-            selected,
-        }
     }
 
     /// Fixture states paired with whether the composer still paints a hint row for them.
@@ -1088,65 +1262,6 @@ mod tests {
         (rendered, cursor_width)
     }
 
-    fn legacy_editor_top_border(app: &App, width: usize, hidden_above: usize) -> String {
-        let border_token = thinking_theme_token(app.thinking_selection);
-        let border = |text: &str| theme::foreground(border_token, text);
-        let working_status = match app.state {
-            RunState::Running if app.manual_compaction_pending => Some("Compacting context…"),
-            RunState::Running => Some("Working…"),
-            RunState::Cancelling => Some("Cancelling…"),
-            RunState::AwaitingInteraction => Some("Waiting for your reply…"),
-            RunState::Connecting => Some("Connecting…"),
-            RunState::Uncertain => Some("Turn state uncertain…"),
-            _ => None,
-        };
-        if let Some(working_status) = working_status {
-            const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-            let frame = app.spinner_frame % SPINNER.len();
-            let spinner = SPINNER[frame];
-            let fill = width.saturating_sub(6 + display_width(working_status));
-            format!(
-                "{}{}{}{}",
-                border("── "),
-                border(spinner),
-                theme::foreground("muted", &format!(" {working_status} ")),
-                border(&"─".repeat(fill))
-            )
-        } else if hidden_above > 0 {
-            border(&legacy_scroll_border('↑', hidden_above, width))
-        } else {
-            border(&"─".repeat(width))
-        }
-    }
-
-    fn legacy_editor_bottom_border(app: &App, width: usize, hidden_below: usize) -> String {
-        let border_token = thinking_theme_token(app.thinking_selection);
-        let border = |text: &str| theme::foreground(border_token, text);
-        if hidden_below > 0 {
-            border(&legacy_scroll_border('↓', hidden_below, width))
-        } else {
-            border(&"─".repeat(width))
-        }
-    }
-
-    fn legacy_scroll_border(direction: char, hidden: usize, width: usize) -> String {
-        let label = format!(" {direction} {hidden} more ");
-        let label_width = display_width(&label);
-        if label_width + 2 <= width {
-            let left = (width - label_width) / 2;
-            format!(
-                "{}{}{}",
-                "─".repeat(left),
-                label,
-                "─".repeat(width - left - label_width)
-            )
-        } else {
-            let label = format!("─── {direction} {hidden} more ");
-            let remaining = width.saturating_sub(display_width(&label));
-            format!("{label}{}", "─".repeat(remaining))
-        }
-    }
-
     fn legacy_hint_row(app: &App) -> Option<String> {
         let keymap_keys = app.keymap.current();
         if let Some(panel) = &app.access_panel {
@@ -1186,38 +1301,138 @@ mod tests {
             } => " Full-access guest · sharing controls require the owner · Esc close ".to_owned(),
         }
     }
+    fn waiting_on(kind: InteractionKind) -> App {
+        let mut app = test_app();
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions
+            .push_back(UiInteractionRequest::Remote { id: 1, kind });
+        app
+    }
 
-    fn legacy_autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<String> {
-        let mut lines = Vec::new();
-        if rows > 0
-            && let Some(menu) = &app.prompt_autocomplete_menu
-        {
-            let visible_items = rows.min(menu.items.len()).min(5);
-            let visible_start = menu
-                .selected
-                .saturating_sub(visible_items / 2)
-                .min(menu.items.len().saturating_sub(visible_items));
-            for index in (visible_start..menu.items.len()).take(visible_items) {
-                let item = &menu.items[index];
-                let marker = if index == menu.selected { "›" } else { " " };
-                let line = format!(
-                    " {marker} {}  {}",
-                    sanitize_single_line(&item.label),
-                    sanitize_single_line(&item.description)
-                );
-                let padding = width.saturating_sub(display_width(&line));
-                let line = format!("{line}{}", " ".repeat(padding));
-                lines.push(if index == menu.selected {
-                    theme::foreground("text", &theme::background("selectedBg", &line))
-                } else {
-                    theme::foreground("muted", &line)
-                });
-            }
-            if rows > visible_items {
-                let line = format!("  ({}/{})", menu.selected + 1, menu.items.len());
-                lines.push(theme::foreground("muted", &line));
-            }
+    fn panel_texts(rows: &[Line<'static>]) -> Vec<String> {
+        rows.iter().map(row_text).collect()
+    }
+
+    #[test]
+    fn a_permission_panel_names_the_call_and_frames_its_answers() {
+        init_test_theme();
+        let mut app = waiting_on(InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: json!({ "command": "cargo test" }),
+        });
+        let rows = interaction_banner(&app, 80, 40);
+        let texts = panel_texts(&rows);
+        assert!(
+            texts[0].is_empty(),
+            "a blank row keeps the panel off the transcript"
+        );
+        assert!(texts[1].starts_with(" ╭─ ! Allow bash? "), "{texts:?}");
+        assert!(
+            texts[2].contains("$ cargo test"),
+            "the call it would run: {texts:?}"
+        );
+        let options = texts
+            .iter()
+            .position(|row| row.contains("Allow once"))
+            .expect("the answers row");
+        assert!(
+            texts[options].contains("Allow for this session") && texts[options].contains("Deny")
+        );
+        assert!(
+            texts[options + 1].contains("enter confirm") && texts[options + 1].contains("╯"),
+            "the keys ride on the bottom border: {texts:?}"
+        );
+        assert!(
+            texts.last().is_some_and(String::is_empty),
+            "and a blank row closes it"
+        );
+        for row in &texts[1..texts.len() - 1] {
+            assert_eq!(display_width(row), 79, "{row:?} spans the panel");
         }
-        lines
+        let chip = |app: &App| {
+            interaction_banner(app, 80, 40)
+                .into_iter()
+                .flat_map(|line| line.spans)
+                .find(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+                .map(|span| span.content.to_string())
+        };
+        assert_eq!(chip(&app).as_deref(), Some(" a Allow once "));
+        app.interaction_choice = 2;
+        assert_eq!(
+            chip(&app).as_deref(),
+            Some(" d Deny "),
+            "the selected answer is the solid chip"
+        );
+    }
+
+    #[test]
+    fn a_plan_approval_offers_the_three_answers_its_keys_choose() {
+        init_test_theme();
+        let app = waiting_on(InteractionKind::PlanApproval {
+            plan: "1. do it".to_owned(),
+        });
+        let text = panel_texts(&interaction_banner(&app, 100, 40)).join("\n");
+        assert!(text.contains("Approve the plan?"), "{text}");
+        for (key, (_, label)) in ["1", "2", "3"].iter().zip(crate::PLAN_APPROVAL_CHOICES) {
+            assert!(
+                text.contains(&format!("{key} {label}")),
+                "{key} {label}: {text}"
+            );
+        }
+        assert!(
+            !text.contains("Accept edits"),
+            "no answer the keys cannot pick: {text}"
+        );
+    }
+
+    #[test]
+    fn a_question_lists_its_choices_and_marks_the_one_enter_sends() {
+        init_test_theme();
+        let mut app = waiting_on(InteractionKind::Question {
+            question: "Which file?".to_owned(),
+            choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
+        });
+        app.interaction_choice = 1;
+        let texts = panel_texts(&interaction_banner(&app, 80, 40));
+        assert!(texts[1].contains("? Question"), "{texts:?}");
+        assert!(texts.iter().any(|row| row.contains("Which file?")));
+        assert!(
+            texts.iter().any(|row| row.contains("  1 src/main.rs")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|row| row.contains("❯ 2 src/lib.rs")),
+            "{texts:?}"
+        );
+
+        app.interaction_input = "src/other.rs".to_owned();
+        let typed = panel_texts(&interaction_banner(&app, 80, 40));
+        assert!(
+            !typed.iter().any(|row| row.contains('❯')),
+            "a typed answer wins over the selection: {typed:?}"
+        );
+    }
+
+    #[test]
+    fn a_short_terminal_gets_the_compact_interaction_rows() {
+        init_test_theme();
+        let app = waiting_on(InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: json!({ "command": "ls" }),
+        });
+        let rows = panel_texts(&interaction_banner(&app, 80, 4));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0], " ! Allow tool bash?");
+        assert!(rows[1].contains("a Allow once"));
+    }
+
+    #[test]
+    fn the_working_row_leaves_a_waiting_tab_to_its_panel() {
+        init_test_theme();
+        let app = waiting_on(InteractionKind::Question {
+            question: "Continue?".to_owned(),
+            choices: Vec::new(),
+        });
+        assert_eq!(crate::widgets::status_line::working_label(&app), None);
     }
 }

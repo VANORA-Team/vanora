@@ -93,7 +93,16 @@ impl Transcript {
     }
 
     /// Adds the plain row that separates adjacent message or tool components.
+    ///
+    /// A tool card ends on a blank row of its own, which already separates it from what follows,
+    /// so after a card this only ends the card's row.
     pub(crate) fn separate_message(&mut self) {
+        if ends_with_tool_card(&self.text) {
+            if !self.text.ends_with('\n') {
+                self.push('\n');
+            }
+            return;
+        }
         if self
             .text
             .strip_suffix(MARKDOWN_END_MARKER)
@@ -182,7 +191,19 @@ impl Transcript {
                     self.call_detail_ids.insert(call_id.clone(), detail_id);
                 }
                 self.tool_order.push(detail_id);
-                self.separate_message();
+                // A card always starts after one blank row, whether it follows text, a thinking
+                // block or a user message: its top border never touches the row above it. A card
+                // ends on a blank row of its own, so one that follows another card needs no more.
+                let wanted = if self.text.is_empty() {
+                    0
+                } else if ends_with_tool_card(&self.text) {
+                    1
+                } else {
+                    2
+                };
+                for _ in trailing_newlines(&self.text)..wanted {
+                    self.text.push('\n');
+                }
                 self.text.push_str(&tool_detail_marker(detail_id));
                 self.text.push('\n');
                 self.note_text_change();
@@ -526,6 +547,39 @@ impl Transcript {
         self.note_text_change();
         self.drop_render_cache();
         self.rebuild_tool_order();
+    }
+}
+
+/// Whether the last block `text` paints is a tool card, past the newlines that follow it.
+fn ends_with_tool_card(text: &str) -> bool {
+    let trimmed = text.trim_end_matches('\n');
+    trimmed.ends_with(TOOL_DETAIL_MARKER_SUFFIX)
+        && trimmed
+            .rfind(TRANSCRIPT_MARKER_LEAD)
+            .is_some_and(|start| trimmed[start..].starts_with(TOOL_DETAIL_MARKER_PREFIX))
+}
+
+/// The newlines `text` ends on, looking through the end markers that close a styled, markdown or
+/// thinking run, since those paint no row of their own.
+fn trailing_newlines(text: &str) -> usize {
+    let mut rest = text;
+    let mut count = 0;
+    loop {
+        if let Some(stripped) = rest.strip_suffix('\n') {
+            count += 1;
+            rest = stripped;
+        } else if let Some(stripped) = [
+            MARKDOWN_END_MARKER,
+            TRANSCRIPT_THEME_STYLE_END_MARKER,
+            THINKING_END_MARKER,
+        ]
+        .iter()
+        .find_map(|marker| rest.strip_suffix(marker))
+        {
+            rest = stripped;
+        } else {
+            return count;
+        }
     }
 }
 

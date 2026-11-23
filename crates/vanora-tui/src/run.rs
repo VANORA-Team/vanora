@@ -1161,10 +1161,10 @@ pub async fn run() -> Result<()> {
                         tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.transcript_autoscroll = None;
                     }
-                    let app = &tabs[active_tab].app;
-                    let editor_width = usize::from(draw::main_column_width(app, width));
-                    let (_, input_width) =
-                        widgets::composer::editor_columns(editor_width, app.editor_padding_x);
+                    let input_width = prompt_input_width(
+                        &tabs[active_tab].app,
+                        editor_width(&tabs[active_tab].app, width),
+                    );
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
                     let login_handled = login::handle_key(&mut tabs[active_tab].app, key);
@@ -1698,6 +1698,8 @@ pub async fn run() -> Result<()> {
                                         false,
                                         ClipboardCopySource::TranscriptSelection,
                                     );
+                                    // A copied selection is done with: its highlight goes.
+                                    tabs[active_tab].app.transcript_selection = None;
                                 }
                                 // The selection outlived the rows it was dragged over, so the key
                                 // falls back to the message it copies without a selection.
@@ -1712,6 +1714,21 @@ pub async fn run() -> Result<()> {
                                     );
                                 }
                             }
+                        }
+                        Action::CopyCardSelection => {
+                            let tab_id = tabs[active_tab].id;
+                            if let Some(text) = tabs[active_tab].app.selected_card_text() {
+                                tabs[active_tab].app.status = "Copying card selection…".to_owned();
+                                spawn_clipboard_copy(
+                                    &event_tx,
+                                    tab_id,
+                                    text,
+                                    false,
+                                    ClipboardCopySource::TranscriptSelection,
+                                );
+                            }
+                            // A copied selection is done with: its highlight goes.
+                            tabs[active_tab].app.card_selection = None;
                         }
                         Action::CopyPromptSelection => {
                             let tab_id = tabs[active_tab].id;
@@ -1730,6 +1747,7 @@ pub async fn run() -> Result<()> {
                                         false,
                                         ClipboardCopySource::TranscriptSelection,
                                     );
+                                    tabs[active_tab].app.prompt_selection = None;
                                 }
                                 // The selection covered no text, so the key falls back to the
                                 // message it copies without a selection.
@@ -2800,6 +2818,9 @@ pub async fn run() -> Result<()> {
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
                         tabs[active_tab].app.transcript_scrollbar_grab = 0;
                         tabs[active_tab].app.prompt_selection = None;
+                        tabs[active_tab].app.card_selection = None;
+                        tabs[active_tab].app.card_scrollbar_drag = None;
+                        tabs[active_tab].app.card_autoscroll = None;
                         // A docked picker keeps a press on its own rows: the press selected the
                         // row, or it is the picker's confirm key, which runs through the key path
                         // on the next turn so the mouse and the keyboard share one activation.
@@ -2811,8 +2832,23 @@ pub async fn run() -> Result<()> {
                         if let PickerMouseEvent::Key(key) = &picker_press {
                             deferred_terminal_events.push_back(Event::Key(*key));
                         }
+                        let autocomplete_press = last_rows
+                            .autocomplete
+                            .iter()
+                            .find(|(row, _)| *row == mouse.row)
+                            .map(|(_, index)| *index);
                         if !matches!(picker_press, PickerMouseEvent::Ignored) {
                             // The picker took the press; no tab, link or selection starts from it.
+                        } else if let Some(index) = autocomplete_press {
+                            // A press on a candidate selects it and completes it, the way Tab
+                            // does, through the key path on the next turn.
+                            if let Some(menu) = &mut tabs[active_tab].app.prompt_autocomplete_menu {
+                                menu.selected = index.min(menu.items.len().saturating_sub(1));
+                            }
+                            deferred_terminal_events.push_back(Event::Key(KeyEvent::new(
+                                KeyCode::Tab,
+                                KeyModifiers::NONE,
+                            )));
                         } else if jump_to_latest_press(
                             &mut tabs[active_tab].app,
                             jump_to_latest_hit,
@@ -2871,34 +2907,118 @@ pub async fn run() -> Result<()> {
                             // the screen selection a drag extends.
                             tabs[active_tab].app.begin_prompt_selection(editor, mouse);
                         } else {
-                            match transcript_press(transcript_rows, mouse) {
-                                TranscriptPress::Scrollbar => {
-                                    // The press grabbed the track: a drag scrolls the window from
-                                    // the grip it started with, and no text selection starts
-                                    // from the scrollbar column.
-                                    tabs[active_tab].app.mark_transcript_scroll(Instant::now());
-                                    if begin_transcript_scrollbar_drag(
-                                        &mut tabs[active_tab].app,
-                                        transcript_rows,
-                                        mouse,
-                                    ) {
-                                        changed = true;
-                                    }
-                                }
-                                TranscriptPress::Selection(cell) => {
-                                    let selection = transcript_press_selection(
-                                        &mut tabs[active_tab].app,
-                                        transcript_rows,
-                                        cell,
-                                        Instant::now(),
+                            // Presses on a card: the scrollbar of an open viewport takes the thumb
+                            // (a press on its track jumps the thumb there first), the viewport's
+                            // text starts a selection held in the card body's own rows, and the
+                            // body of a collapsed card that hides content opens it into a
+                            // viewport. Each gives the card the focus; a press anywhere else takes
+                            // it away and leaves the viewport open. A card's top border still
+                            // expands it on release.
+                            let app = &mut tabs[active_tab].app;
+                            let card = last_rows
+                                .tool_cards
+                                .iter()
+                                .find(|hit| hit.contains(mouse.row))
+                                .copied();
+                            let viewport = card
+                                .and_then(|hit| hit.viewport.map(|viewport| (hit.id, viewport)));
+                            let mut card_took_press = true;
+                            if let Some((id, viewport)) = viewport
+                                && viewport.on_scrollbar(mouse.row, mouse.column)
+                            {
+                                app.focus_card_viewport(id);
+                                let window_row = viewport.window_row(mouse.row) as usize;
+                                let (thumb_start, thumb_rows) = viewport.geometry.thumb();
+                                let grab = if (thumb_start..thumb_start + thumb_rows)
+                                    .contains(&window_row)
+                                {
+                                    window_row - thumb_start
+                                } else {
+                                    let grab = thumb_rows / 2;
+                                    app.set_card_viewport_start(
+                                        id,
+                                        viewport
+                                            .geometry
+                                            .start_for_thumb(window_row.saturating_sub(grab)),
                                     );
-                                    tabs[active_tab].app.transcript_selection = Some(selection);
+                                    grab
+                                };
+                                app.card_scrollbar_drag = Some((id, grab));
+                                changed = true;
+                            } else if let Some((id, viewport)) = viewport
+                                && viewport.in_body(mouse.row)
+                            {
+                                app.focus_card_viewport(id);
+                                let start = app
+                                    .card_viewport_start(id)
+                                    .unwrap_or(viewport.geometry.start);
+                                let cell = (
+                                    start + viewport.window_row(mouse.row) as usize,
+                                    viewport.text_column_at(mouse.column),
+                                );
+                                app.card_selection = Some(CardSelection {
+                                    id,
+                                    anchor: cell,
+                                    cursor: cell,
+                                    dragged: false,
+                                });
+                                changed = true;
+                            } else if let Some(hit) = card
+                                && hit.scrollable
+                                && hit.viewport.is_none()
+                                && hit.title_row != Some(mouse.row)
+                            {
+                                // Opening the viewport moves the card's rows, so this press
+                                // starts no selection.
+                                if app.focus_card_viewport(hit.id) {
+                                    changed = true;
                                 }
-                                TranscriptPress::Nothing => {}
+                            } else {
+                                card_took_press = false;
+                                let keeps_focus = card
+                                    .is_some_and(|hit| app.transcript.focused_card == Some(hit.id));
+                                if !keeps_focus && app.blur_card() {
+                                    changed = true;
+                                }
+                            }
+                            if card_took_press {
+                                // The card handled the press; no transcript selection starts.
+                            } else {
+                                match transcript_press(transcript_rows, mouse) {
+                                    TranscriptPress::Scrollbar => {
+                                        // The press grabbed the track: a drag scrolls the window from
+                                        // the grip it started with, and no text selection starts
+                                        // from the scrollbar column.
+                                        tabs[active_tab].app.mark_transcript_scroll(Instant::now());
+                                        if begin_transcript_scrollbar_drag(
+                                            &mut tabs[active_tab].app,
+                                            transcript_rows,
+                                            mouse,
+                                        ) {
+                                            changed = true;
+                                        }
+                                    }
+                                    TranscriptPress::Selection(cell) => {
+                                        let selection = transcript_press_selection(
+                                            &mut tabs[active_tab].app,
+                                            transcript_rows,
+                                            cell,
+                                            Instant::now(),
+                                        );
+                                        tabs[active_tab].app.transcript_selection = Some(selection);
+                                    }
+                                    TranscriptPress::Nothing => {}
+                                }
                             }
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
+                        // A drag on a card's scrollbar moves its thumb, and a drag that started
+                        // in a card's text extends that selection, scrolling the card while the
+                        // pointer is past its edge; neither reaches the transcript.
+                        if card_mouse_drag(&mut tabs[active_tab].app, mouse, Instant::now()) {
+                            changed = true;
+                        }
                         // A held track stays visible while the pointer holds it, even when the
                         // drag repeats the row it already reached.
                         if tabs[active_tab].app.transcript_scrollbar_drag {
@@ -2940,6 +3060,17 @@ pub async fn run() -> Result<()> {
                         tabs[active_tab].app.transcript_autoscroll = None;
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
                         tabs[active_tab].app.transcript_scrollbar_grab = 0;
+                        // A card's thumb or selection drag ends here; a press in a card's text
+                        // that never moved selected nothing.
+                        tabs[active_tab].app.card_scrollbar_drag = None;
+                        tabs[active_tab].app.card_autoscroll = None;
+                        if tabs[active_tab]
+                            .app
+                            .card_selection
+                            .is_some_and(|selection| !selection.dragged)
+                        {
+                            tabs[active_tab].app.card_selection = None;
+                        }
                         if let Some(text) = apply_transcript_release(
                             &mut tabs[active_tab].app,
                             transcript_rows,
@@ -2956,6 +3087,8 @@ pub async fn run() -> Result<()> {
                                 false,
                                 ClipboardCopySource::TranscriptSelection,
                             );
+                            // Copy-on-select copied it on release; the highlight goes with it.
+                            tabs[active_tab].app.transcript_selection = None;
                         }
                         if let Some(text) = tabs[active_tab].app.apply_prompt_selection_release() {
                             tabs[active_tab].app.status = "Copying prompt selection…".to_owned();
@@ -2966,15 +3099,48 @@ pub async fn run() -> Result<()> {
                                 false,
                                 ClipboardCopySource::TranscriptSelection,
                             );
+                            tabs[active_tab].app.prompt_selection = None;
                         }
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
-                        // The press pastes, like Ctrl+V, and leaves a live transcript drag
-                        // selection to the paste path: only a left press drops the selection. The
-                        // paste changes the prompt, so its screen selection cannot outlive it.
-                        tabs[active_tab].app.prompt_selection = None;
+                        // With a mouse selection on screen the press copies it, the way a terminal
+                        // copies its own selection on a right click, and clears its highlight.
+                        // Without one it pastes, like Ctrl+V; the paste changes the prompt, so a
+                        // prompt screen selection cannot outlive it.
                         let tab_id = tabs[active_tab].id;
-                        request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
+                        let selected = match selection_copy_action(&tabs[active_tab].app) {
+                            Some(Action::CopyPromptSelection) => tabs[active_tab]
+                                .app
+                                .selected_prompt_text()
+                                .map(|text| (text, "Copying prompt selection…")),
+                            Some(Action::CopyCardSelection) => tabs[active_tab]
+                                .app
+                                .selected_card_text()
+                                .map(|text| (text, "Copying card selection…")),
+                            Some(_) => tabs[active_tab]
+                                .app
+                                .transcript_selection
+                                .and_then(|selection| transcript_rows.selected_text(&selection))
+                                .map(|text| (text, "Copying transcript selection…")),
+                            None => None,
+                        }
+                        .filter(|(text, _)| !text.trim().is_empty());
+                        if let Some((text, status)) = selected {
+                            tabs[active_tab].app.status = status.to_owned();
+                            spawn_clipboard_copy(
+                                &event_tx,
+                                tab_id,
+                                text,
+                                false,
+                                ClipboardCopySource::TranscriptSelection,
+                            );
+                            tabs[active_tab].app.transcript_selection = None;
+                            tabs[active_tab].app.prompt_selection = None;
+                            tabs[active_tab].app.card_selection = None;
+                        } else {
+                            tabs[active_tab].app.prompt_selection = None;
+                            request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
+                        }
                     }
                     MouseEventKind::Moved => {
                         // A bare pointer move follows the hover cell only: it starts no selection
@@ -2990,28 +3156,59 @@ pub async fn run() -> Result<()> {
                         // Scrolling changes the text under the highlight, so a prompt screen
                         // selection ends with the frame that painted it.
                         tabs[active_tab].app.prompt_selection = None;
-                        match handle_picker_mouse(
-                            &mut tabs[active_tab].app,
-                            &last_rows.picker,
-                            mouse,
-                        ) {
-                            // The wheel over a picker panel moves its selection one row, through
-                            // the selection key the picker already answers.
-                            PickerMouseEvent::Key(key) => {
-                                deferred_terminal_events.push_back(Event::Key(key));
+                        let direction: i8 = if mouse.kind == MouseEventKind::ScrollUp {
+                            -1
+                        } else {
+                            1
+                        };
+                        // The wheel over the focused card scrolls inside it.
+                        let over_card = tabs[active_tab]
+                            .app
+                            .transcript
+                            .focused_card
+                            .and_then(|id| last_rows.tool_cards.iter().find(|hit| hit.id == id))
+                            .is_some_and(|hit| hit.contains(mouse.row));
+                        // The wheel over the autocomplete menu walks its candidates.
+                        let over_autocomplete = last_rows
+                            .autocomplete
+                            .first()
+                            .zip(last_rows.autocomplete.last())
+                            .is_some_and(|((first, _), (last, _))| {
+                                mouse.row >= *first && mouse.row <= last.saturating_add(1)
+                            });
+                        if over_card {
+                            if tabs[active_tab].app.scroll_card_viewport(direction) {
+                                changed = true;
                             }
-                            PickerMouseEvent::Handled => {}
-                            PickerMouseEvent::Ignored => {
-                                let app = &mut tabs[active_tab].app;
-                                let direction = if mouse.kind == MouseEventKind::ScrollUp {
-                                    -1
+                        } else if over_autocomplete {
+                            if let Some(menu) = &mut tabs[active_tab].app.prompt_autocomplete_menu {
+                                let last = menu.items.len().saturating_sub(1);
+                                menu.selected = if direction < 0 {
+                                    menu.selected.saturating_sub(1)
                                 } else {
-                                    1
+                                    (menu.selected + 1).min(last)
                                 };
-                                app.scroll_with_wheel(
-                                    direction,
-                                    mouse.modifiers.contains(KeyModifiers::ALT),
-                                );
+                                changed = true;
+                            }
+                        } else {
+                            match handle_picker_mouse(
+                                &mut tabs[active_tab].app,
+                                &last_rows.picker,
+                                mouse,
+                            ) {
+                                // The wheel over a picker panel moves its selection one row, through
+                                // the selection key the picker already answers.
+                                PickerMouseEvent::Key(key) => {
+                                    deferred_terminal_events.push_back(Event::Key(key));
+                                }
+                                PickerMouseEvent::Handled => {}
+                                PickerMouseEvent::Ignored => {
+                                    let app = &mut tabs[active_tab].app;
+                                    app.scroll_with_wheel(
+                                        direction,
+                                        mouse.modifiers.contains(KeyModifiers::ALT),
+                                    );
+                                }
                             }
                         }
                     }
@@ -3045,6 +3242,10 @@ pub async fn run() -> Result<()> {
             last_rows.document_rows,
             flash_now,
         ) {
+            changed = true;
+        }
+        // A selection drag held past a card viewport's edge scrolls the card the same way.
+        if advance_card_autoscroll(&mut tabs[active_tab].app, flash_now) {
             changed = true;
         }
         for tab in &mut tabs {
@@ -3213,8 +3414,22 @@ pub async fn run() -> Result<()> {
                 {
                     let app = &mut tabs[active_tab].app;
                     app.record_transcript_geometry(last_rows.document_rows, last_rows.painted_rows);
-                    // The offset can grow when output arrives below a frozen window. That
-                    // compensation did not move the window or activate the scrollbar.
+                    // A reveal of the focused tool card, or a card toggled in place, moved the
+                    // window once; the offset it settled on becomes the reader's, so the next
+                    // scroll starts from there.
+                    if let Some(offset) = last_rows.revealed_scroll.take() {
+                        let top = last_rows
+                            .document_rows
+                            .saturating_sub(last_rows.painted_rows);
+                        app.scroll_from_bottom = offset.min(top);
+                        app.reveal_focused_tool_detail = false;
+                        app.freeze_while_away_from_bottom();
+                    }
+                    app.card_anchor = None;
+                    app.last_tool_cards = last_rows.tool_cards.clone();
+                    // The offset can grow when output arrives below a frozen window, and a reveal
+                    // or a card toggled in place moves it with the frame. Neither is a scroll by
+                    // the reader, so neither activates the scrollbar.
                     painted_scroll.0 = app.scroll_from_bottom;
                     // Replacing the rows truncates them when the document got shorter, so a
                     // search never matches a row the last frame no longer drew. A frame that
@@ -3250,6 +3465,12 @@ pub async fn run() -> Result<()> {
         // next thing that changes the screen: a frame deadline, a spinner tick, or an input event.
         let wake_at = if dirty {
             clock.deadline(Instant::now())
+        } else if tabs[active_tab].app.transcript_autoscroll.is_some()
+            || tabs[active_tab].app.card_autoscroll.is_some()
+        {
+            // A drag held still past an edge sends no events, so the tick has to keep scrolling
+            // it; sleeping the idle wait would stall the scroll until the pointer moves again.
+            Instant::now() + TICK
         } else if widgets::tab_strip::frame_is_animated(
             &tabs,
             active_tab,
@@ -3337,10 +3558,10 @@ pub async fn run() -> Result<()> {
         let session_id = tab.session_id.map(|id| id.to_string());
         if tui_mode == preferences::TuiMode::Fullscreen {
             print_fullscreen_exit_output(&tab.app, session_id.as_deref(), exit_width);
-            // The transcript option prints history; pi's resume line follows it. The
-            // resume-hint option already printed that line.
+            // The transcript option prints history; pi's resume line follows it. The banner and
+            // the resume-hint option already carry the resume command.
             if preferences::current().fullscreen_exit_output
-                != preferences::FullscreenExitOutput::ResumeHint
+                == preferences::FullscreenExitOutput::Transcript
             {
                 print_resume_hint(session_id.as_deref());
             }

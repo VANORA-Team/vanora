@@ -319,19 +319,33 @@ fn restore_terminal(
     let _ = terminal::disable_raw_mode();
 }
 
-/// The text a fullscreen exit prints after leaving the alternate screen.
+/// The text a fullscreen exit prints after leaving the alternate screen. `rendered` is the
+/// transcript or the banner, already rendered, for the outputs that print one.
 pub(crate) fn fullscreen_exit_output_text(
     output: preferences::FullscreenExitOutput,
-    transcript: Option<&str>,
+    rendered: Option<&str>,
     session_id: Option<&str>,
 ) -> String {
     match output {
-        preferences::FullscreenExitOutput::Transcript => transcript.unwrap_or_default().to_owned(),
+        preferences::FullscreenExitOutput::Banner
+        | preferences::FullscreenExitOutput::Transcript => rendered.unwrap_or_default().to_owned(),
         preferences::FullscreenExitOutput::ResumeHint => match session_id {
             Some(session_id) => format!("To resume this session: vanora --resume {session_id}"),
             None => "To resume a session: vanora --resume <session-id>".to_owned(),
         },
     }
+}
+
+/// The exit banner as ANSI rows `width` columns wide, painted through the same cells a frame uses
+/// so its colours match the TUI's.
+pub(crate) fn exit_banner_ansi(session_id: Option<&str>, width: u16) -> Vec<String> {
+    let lines = widgets::header::exit_banner(session_id, usize::from(width));
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).max(1);
+    let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, width.max(1), height));
+    for (row, line) in lines.iter().enumerate() {
+        paint::paint_text_line(&mut buffer, u16::try_from(row).unwrap_or(u16::MAX), line);
+    }
+    main_screen::buffer_to_lines(&buffer)
 }
 
 /// The most document rows a fullscreen exit prints. A conversation can be thousands of rows, and
@@ -361,8 +375,7 @@ pub(crate) fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
         toggled_summary_cards: &app.toggled_summary_cards,
         tool_details_key: &tool_details_key,
     };
-    let mut document_prefix = widgets::header::header(app);
-    document_prefix.push(widgets::progress::progress_summary(app));
+    let document_prefix = document_opening(app, output_width);
     // The rows printed on exit stay in the scrollback, so they are laid out at the width asked
     // for even when the frame loop was holding a layout through a resize.
     app.transcript.hold_layout_width(false);
@@ -425,9 +438,16 @@ pub(crate) fn print_resume_hint(session_id: Option<&str>) {
 /// left the alternate screen.
 pub(crate) fn print_fullscreen_exit_output(app: &App, session_id: Option<&str>, width: u16) {
     let output = preferences::current().fullscreen_exit_output;
-    let transcript = (output == preferences::FullscreenExitOutput::Transcript)
-        .then(|| fullscreen_transcript_ansi(app, width).join("\n"));
-    let text = fullscreen_exit_output_text(output, transcript.as_deref(), session_id);
+    let rendered = match output {
+        preferences::FullscreenExitOutput::Banner => {
+            Some(exit_banner_ansi(session_id, width).join("\n"))
+        }
+        preferences::FullscreenExitOutput::Transcript => {
+            Some(fullscreen_transcript_ansi(app, width).join("\n"))
+        }
+        preferences::FullscreenExitOutput::ResumeHint => None,
+    };
+    let text = fullscreen_exit_output_text(output, rendered.as_deref(), session_id);
     if text.is_empty() {
         return;
     }

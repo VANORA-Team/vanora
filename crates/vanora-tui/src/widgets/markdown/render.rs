@@ -63,7 +63,7 @@ pub(super) fn append_layout(
             if is_closing_fence(line, character, minimum_length) {
                 layout.fence = None;
                 let mut row = Styled::default();
-                row.foreground("mdCodeBlockBorder", "```");
+                row.decoration("mdCodeBlockBorder", CODE_BLOCK_CLOSE, true);
                 rows.push(row.spans, has_newline);
                 if index + 1 < lines.len() && !lines[index + 1].is_empty() {
                     rows.push(Vec::new(), true);
@@ -83,7 +83,14 @@ pub(super) fn append_layout(
                 highlight_code_line(line, &language, &mut fence.in_block_comment)
             };
             let mut row = Styled::default();
-            row.plain(&source.code_block_indent);
+            row.decoration(
+                "mdCodeBlockBorder",
+                &format!(
+                    "{CODE_BLOCK_RAIL}{}",
+                    code_rail_indent(&source.code_block_indent)
+                ),
+                false,
+            );
             row.extend(highlighted);
             rows.push(row.spans, has_newline);
             index += 1;
@@ -126,9 +133,9 @@ pub(super) fn append_layout(
                 continue;
             }
             block_spacing(rows, &mut last_was_paragraph);
-            let opening = format!("```{language}");
+            let opening = code_block_opening(language);
             let mut row = Styled::default();
-            row.foreground("mdCodeBlockBorder", &opening);
+            row.decoration("mdCodeBlockBorder", &opening, true);
             rows.push(row.spans, has_newline);
             layout.lists.clear();
             let cut = stop_at_cut && has_newline && fence_rows_are_final(source, &language_name);

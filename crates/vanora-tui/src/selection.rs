@@ -315,6 +315,93 @@ pub(crate) fn apply_transcript_release(
     None
 }
 
+/// Applies a left drag to a card and reports whether it changed anything.
+///
+/// A held scrollbar thumb follows the pointer, keeping the row it was grabbed by under it. A
+/// selection started in a card's text extends to the cell under the pointer; while the pointer is
+/// above or below the card's window the card scrolls, one row now and one per interval after
+/// (see [`advance_card_autoscroll`]), and the selection's end follows the edge row into the text
+/// the scroll reveals.
+pub(crate) fn card_mouse_drag(app: &mut App, mouse: MouseEvent, now: Instant) -> bool {
+    if let Some((id, grab)) = app.card_scrollbar_drag {
+        let Some(viewport) = app.card_viewport_hit(id) else {
+            return false;
+        };
+        let thumb_start = (viewport.window_row(mouse.row) - grab as isize).max(0) as usize;
+        let start = viewport.geometry.start_for_thumb(thumb_start);
+        return app.set_card_viewport_start(id, start);
+    }
+    let Some(selection) = app.card_selection else {
+        return false;
+    };
+    let Some(viewport) = app.card_viewport_hit(selection.id) else {
+        return false;
+    };
+    let window_row = viewport.window_row(mouse.row);
+    let height = viewport.geometry.height.max(1) as isize;
+    let direction: i8 = if window_row < 0 {
+        -1
+    } else if window_row >= height {
+        1
+    } else {
+        0
+    };
+    let mut changed = false;
+    if direction == 0 {
+        app.card_autoscroll = None;
+    } else if app
+        .card_autoscroll
+        .is_none_or(|(_, held, _)| held != direction)
+    {
+        changed |= app.scroll_card_viewport_by(selection.id, isize::from(direction));
+        app.card_autoscroll = Some((selection.id, direction, now));
+    }
+    let start = app.card_viewport_start(selection.id).unwrap_or(0);
+    let cursor = (
+        start + window_row.clamp(0, height - 1) as usize,
+        viewport.text_column_at(mouse.column),
+    );
+    if let Some(selection) = app.card_selection.as_mut()
+        && (selection.cursor != cursor || !selection.dragged)
+    {
+        selection.dragged |= cursor != selection.anchor;
+        selection.cursor = cursor;
+        changed = true;
+    }
+    changed
+}
+
+/// Scrolls the card a held selection drag points past, one row per interval, and moves the
+/// selection's end onto the row the scroll brought to the card's edge.
+pub(crate) fn advance_card_autoscroll(app: &mut App, now: Instant) -> bool {
+    let Some((id, direction, last)) = app.card_autoscroll else {
+        return false;
+    };
+    if now.saturating_duration_since(last) < TRANSCRIPT_AUTOSCROLL_INTERVAL {
+        return false;
+    }
+    app.card_autoscroll = Some((id, direction, now));
+    if !app.scroll_card_viewport_by(id, isize::from(direction)) {
+        return false;
+    }
+    let (Some(viewport), Some(start)) = (app.card_viewport_hit(id), app.card_viewport_start(id))
+    else {
+        return true;
+    };
+    if let Some(selection) = app
+        .card_selection
+        .as_mut()
+        .filter(|selection| selection.id == id)
+    {
+        selection.cursor.0 = if direction < 0 {
+            start
+        } else {
+            start + viewport.geometry.height.saturating_sub(1)
+        };
+    }
+    true
+}
+
 /// Whether `event` leaves the transcript frame it painted unchanged: a left drag that repeats the
 /// cell the selection already ends on, or the track row the scrollbar window is already dragged
 /// to, paints exactly the frame that is on screen.
@@ -408,8 +495,9 @@ pub(crate) fn slice_display_columns(text: &str, start: usize, end: usize) -> Str
     selected
 }
 
-/// Restyles the cells of `line` in `start..=end` with the `selectedBg` token, leaving every other
-/// cell untouched.
+/// Restyles the cells of `line` in `start..=end` with the selection style (the `selectedBg` token,
+/// or reverse video when the theme leaves it unset), leaving every other cell and every frame glyph
+/// untouched.
 ///
 /// Spans that embed a terminal escape sequence (an OSC 8 hyperlink) are kept whole so splitting
 /// them cannot break the sequence; they simply keep their own background.
@@ -418,11 +506,12 @@ pub(crate) fn highlight_selection_columns(
     start: usize,
     end: usize,
 ) -> Line<'static> {
-    let background = theme::bg("selectedBg");
+    let background = theme::selection_style();
     let mut spans = Vec::new();
     let mut column = 0usize;
     for span in line.spans {
-        if span.content.contains('\x1b') {
+        // A frame glyph is never part of the selection, so it never takes the highlight.
+        if span.content.contains('\x1b') || text::is_decoration(span.style) {
             column += display_width(&span.content);
             spans.push(span);
             continue;

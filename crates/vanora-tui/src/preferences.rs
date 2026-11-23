@@ -126,11 +126,15 @@ impl TuiMode {
 }
 
 /// What a fullscreen exit prints after leaving the alternate screen. Pi stores
-/// this as `fullscreenExitOutput` with the values `transcript` and `resume-hint`.
+/// this as `fullscreenExitOutput` with the values `transcript` and `resume-hint`;
+/// Vanora adds `banner`, its default.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum FullscreenExitOutput {
-    /// Print the current tab's rendered transcript to the main screen.
+    /// Print the Vanora mark with the command that resumes the current session, and nothing of
+    /// the conversation: the terminal looks the way it did before Vanora started, plus that.
     #[default]
+    Banner,
+    /// Print the current tab's rendered transcript to the main screen.
     Transcript,
     /// Print the command that resumes the current session.
     ResumeHint,
@@ -139,6 +143,7 @@ pub(crate) enum FullscreenExitOutput {
 impl FullscreenExitOutput {
     fn parse(value: &str) -> Option<Self> {
         match value {
+            "banner" => Some(Self::Banner),
             "transcript" => Some(Self::Transcript),
             "resume-hint" => Some(Self::ResumeHint),
             _ => None,
@@ -147,6 +152,7 @@ impl FullscreenExitOutput {
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Banner => "banner",
             Self::Transcript => "transcript",
             Self::ResumeHint => "resume-hint",
         }
@@ -154,8 +160,9 @@ impl FullscreenExitOutput {
 
     fn next(self) -> Self {
         match self {
+            Self::Banner => Self::Transcript,
             Self::Transcript => Self::ResumeHint,
-            Self::ResumeHint => Self::Transcript,
+            Self::ResumeHint => Self::Banner,
         }
     }
 }
@@ -294,7 +301,8 @@ pub(crate) struct TuiPreferences {
     pub(crate) clear_on_shrink: bool,
     /// `fullscreenScrollbar`: draw the transcript scrollbar automatically, always, or never.
     pub(crate) fullscreen_scrollbar: ScrollbarMode,
-    /// `fullscreenCopyOnSelect`: copy a mouse selection to the clipboard when the drag ends.
+    /// `fullscreenCopyOnSelect`: copy a mouse selection to the clipboard when the drag ends. Off by
+    /// default: a selection stays highlighted until a right click or the copy key copies it.
     pub(crate) fullscreen_copy_on_select: bool,
     /// `fullscreenWheelScrollLines`: transcript rows per wheel notch; `None` means automatic.
     pub(crate) fullscreen_wheel_scroll_lines: Option<usize>,
@@ -331,10 +339,10 @@ impl Default for TuiPreferences {
             show_terminal_progress: false,
             clear_on_shrink: false,
             fullscreen_scrollbar: ScrollbarMode::Auto,
-            fullscreen_copy_on_select: true,
+            fullscreen_copy_on_select: false,
             fullscreen_wheel_scroll_lines: None,
             tui_mode: TuiMode::Fullscreen,
-            fullscreen_exit_output: FullscreenExitOutput::Transcript,
+            fullscreen_exit_output: FullscreenExitOutput::Banner,
             default_project_trust: ProjectTrustMode::Ask,
             markdown_mermaid: MarkdownMermaidMode::Streaming,
             markdown_code_block_indent: "  ".to_owned(),
@@ -1135,12 +1143,15 @@ mod tests {
         assert!(!defaults.show_terminal_progress);
         assert!(!defaults.clear_on_shrink);
         assert_eq!(defaults.fullscreen_scrollbar, ScrollbarMode::Auto);
-        assert!(defaults.fullscreen_copy_on_select);
+        assert!(
+            !defaults.fullscreen_copy_on_select,
+            "a selection waits for a right click or the copy key"
+        );
         assert_eq!(defaults.fullscreen_wheel_scroll_lines, None);
         assert_eq!(defaults.tui_mode, TuiMode::Fullscreen);
         assert_eq!(
             defaults.fullscreen_exit_output,
-            FullscreenExitOutput::Transcript
+            FullscreenExitOutput::Banner
         );
         assert_eq!(defaults.default_project_trust, ProjectTrustMode::Ask);
         assert_eq!(defaults.markdown_mermaid, MarkdownMermaidMode::Streaming);
@@ -1242,13 +1253,10 @@ mod tests {
         assert!(!invalid.show_terminal_progress);
         assert!(!invalid.clear_on_shrink);
         assert_eq!(invalid.fullscreen_scrollbar, ScrollbarMode::Auto);
-        assert!(invalid.fullscreen_copy_on_select);
+        assert!(!invalid.fullscreen_copy_on_select);
         assert_eq!(invalid.fullscreen_wheel_scroll_lines, None);
         assert_eq!(invalid.tui_mode, TuiMode::Fullscreen);
-        assert_eq!(
-            invalid.fullscreen_exit_output,
-            FullscreenExitOutput::Transcript
-        );
+        assert_eq!(invalid.fullscreen_exit_output, FullscreenExitOutput::Banner);
         assert_eq!(invalid.default_project_trust, ProjectTrustMode::Ask);
         assert_eq!(invalid.markdown_mermaid, MarkdownMermaidMode::Streaming);
         assert_eq!(invalid.markdown_code_block_indent, "  ");
@@ -1562,7 +1570,7 @@ mod tests {
             preferences.fullscreen_scrollbar = preferences.next_fullscreen_scrollbar();
             assert_eq!(preferences.fullscreen_scrollbar, expected);
         }
-        assert!(!preferences.next_fullscreen_copy_on_select());
+        assert!(preferences.next_fullscreen_copy_on_select());
         for expected in [Some(1), Some(3), Some(5), Some(10), None] {
             preferences.fullscreen_wheel_scroll_lines =
                 preferences.next_fullscreen_wheel_scroll_lines();
@@ -1573,8 +1581,9 @@ mod tests {
             assert_eq!(preferences.tui_mode, expected);
         }
         for expected in [
-            FullscreenExitOutput::ResumeHint,
             FullscreenExitOutput::Transcript,
+            FullscreenExitOutput::ResumeHint,
+            FullscreenExitOutput::Banner,
         ] {
             preferences.fullscreen_exit_output = preferences.next_fullscreen_exit_output();
             assert_eq!(preferences.fullscreen_exit_output, expected);

@@ -34,7 +34,7 @@
     "customMessageBg": "okhsl(295 25% 91%)",
     "customMessageText": "muted",
     "customMessageLabel": "violet",
-    "toolPendingBg": "okhsl(248 3% 91%)",
+    "toolPendingBg": "okhsl(250 18% 91%)",
     "toolSuccessBg": "okhsl(156 21% 91%)",
     "toolErrorBg": "okhsl(24 23% 91%)",
     "toolTitle": "text",

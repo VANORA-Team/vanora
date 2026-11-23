@@ -1,47 +1,106 @@
 //! The progress summary row and the expandable goal/plan panel.
 
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span},
+};
 
 use crate::{
     App, GoalStatus, TodoItem, TodoStatus, keymap, sanitize_single_line, theme, widgets::text,
 };
 
-pub(crate) fn progress_summary(app: &App) -> Line<'static> {
-    let completed = app
-        .todo_state
-        .items()
+/// The token a goal status is painted in, wherever the goal shows.
+fn goal_status_token(status: GoalStatus) -> &'static str {
+    match status {
+        GoalStatus::Active => "accent",
+        GoalStatus::Paused | GoalStatus::Blocked => "warning",
+        GoalStatus::Completed => "success",
+        GoalStatus::UsageLimited | GoalStatus::BudgetLimited => "error",
+    }
+}
+
+/// A plan's completion as an eight-cell meter: `▰` for the share done, `▱` for the rest.
+pub(crate) fn plan_meter(completed: usize, total: usize) -> String {
+    const CELLS: usize = 8;
+    if total == 0 {
+        return "▱".repeat(CELLS);
+    }
+    let filled = (completed * CELLS + total / 2) / total;
+    format!(
+        "{}{}",
+        "▰".repeat(filled.min(CELLS)),
+        "▱".repeat(CELLS - filled.min(CELLS))
+    )
+}
+
+/// The one-row summary under the welcome block: the goal and its state, the plan's progress, and
+/// the key that opens the details. A session with neither a goal nor a plan gets no row at all.
+pub(crate) fn progress_summary(app: &App) -> Option<Line<'static>> {
+    let items = app.todo_state.items();
+    let goal = app.goal_state.current();
+    if goal.is_none() && items.is_empty() {
+        return None;
+    }
+    let completed = items
         .iter()
         .filter(|item| item.status == TodoStatus::Completed)
         .count();
-    let goal = app.goal_state.current().map_or_else(
-        || "Goal: none".to_owned(),
-        |goal| {
-            let usage = match goal.token_budget {
-                Some(budget) => format!(" · {}/{} tokens", goal.tokens_used, budget),
-                None if goal.tokens_used > 0 => format!(" · {} tokens", goal.tokens_used),
-                None => String::new(),
-            };
-            format!(
-                "Goal #{} [{}]{usage}: {}",
-                goal.id,
-                goal.status.label(),
-                sanitize_single_line(&goal.title)
-            )
-        },
-    );
+    let separator = || text::span(theme::fg("dim"), "  ·  ");
+    let mut spans = vec![text::plain(" ")];
+    if let Some(goal) = goal {
+        let token = goal_status_token(goal.status);
+        spans.push(text::span(theme::fg(token), "◎"));
+        spans.push(text::span(
+            theme::fg("text").add_modifier(Modifier::BOLD),
+            format!(" Goal #{}", goal.id),
+        ));
+        spans.push(text::span(
+            theme::fg(token),
+            format!(" {}", goal.status.label()),
+        ));
+        spans.push(text::span(
+            theme::fg("muted"),
+            format!("  {}", sanitize_single_line(&goal.title)),
+        ));
+        let usage = match goal.token_budget {
+            Some(budget) => Some(format!(" · {}/{} tokens", goal.tokens_used, budget)),
+            None if goal.tokens_used > 0 => Some(format!(" · {} tokens", goal.tokens_used)),
+            None => None,
+        };
+        if let Some(usage) = usage {
+            spans.push(text::span(theme::fg("dim"), usage));
+        }
+    }
+    if !items.is_empty() {
+        if goal.is_some() {
+            spans.push(separator());
+        }
+        let token = if completed == items.len() {
+            "success"
+        } else {
+            "accent"
+        };
+        spans.push(text::span(
+            theme::fg(token),
+            plan_meter(completed, items.len()),
+        ));
+        spans.push(text::span(
+            theme::fg("muted"),
+            format!(" Plan {completed}/{}", items.len()),
+        ));
+    }
     let details_key = app.keymap.current().display_keys(keymap::PROGRESS_TOGGLE);
-    let details = if app.show_progress_details {
-        format!("{details_key} hide")
-    } else {
-        format!("{details_key} details")
-    };
-    text::line(vec![text::span(
-        theme::fg("muted"),
-        format!(
-            " {goal} · Plan {completed}/{} · {details} ",
-            app.todo_state.items().len()
-        ),
-    )])
+    spans.push(separator());
+    spans.push(text::span(theme::fg("accent"), details_key.to_lowercase()));
+    spans.push(text::span(
+        theme::fg("dim").add_modifier(Modifier::ITALIC),
+        if app.show_progress_details {
+            " hide"
+        } else {
+            " details"
+        },
+    ));
+    Some(text::line(spans))
 }
 
 pub(crate) fn progress_panel(app: &App) -> Vec<Line<'static>> {
@@ -99,16 +158,10 @@ pub(crate) fn goal_lines(app: &App) -> Vec<Line<'static>> {
         ];
     };
 
-    let status = match goal.status {
-        GoalStatus::Active => text::span(theme::fg("accent"), goal.status.label()),
-        GoalStatus::Paused | GoalStatus::Blocked => {
-            text::span(theme::fg("warning"), goal.status.label())
-        }
-        GoalStatus::Completed => text::span(theme::fg("success"), goal.status.label()),
-        GoalStatus::UsageLimited | GoalStatus::BudgetLimited => {
-            text::span(theme::fg("error"), goal.status.label())
-        }
-    };
+    let status = text::span(
+        theme::fg(goal_status_token(goal.status)),
+        goal.status.label(),
+    );
     let mut lines = vec![
         text::line(vec![
             text::span(theme::fg("dim"), "•"),
@@ -187,7 +240,7 @@ pub(crate) fn plan_step_line(first: bool, item: &TodoItem) -> Line<'static> {
         text::plain("    ")
     };
     let (marker, marker_token, text_token) = match item.status {
-        TodoStatus::Completed => ("✔", "success", "dim"),
+        TodoStatus::Completed => ("✓", "success", "dim"),
         TodoStatus::InProgress => ("□", "accent", "text"),
         TodoStatus::Pending => ("□", "dim", "dim"),
         TodoStatus::Blocked => ("!", "error", "text"),

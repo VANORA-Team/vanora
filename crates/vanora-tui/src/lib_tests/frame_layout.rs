@@ -7,9 +7,9 @@ use super::*;
 fn quiet_startup_hides_the_header_rows() {
     init_test_theme();
     let mut app = test_app();
-    assert_eq!(widgets::header::header(&app).len(), 7);
+    assert_eq!(widgets::header::header(&app, 80).len(), 5);
     app.quiet_startup = true;
-    assert!(widgets::header::header(&app).is_empty());
+    assert!(widgets::header::header(&app, 80).is_empty());
 }
 
 /// Paints a document whose opening rows are `opening` and whose body is `body`, in a window of
@@ -350,7 +350,7 @@ fn the_copy_flash_stays_on_top_of_an_open_overlay() {
     );
 }
 
-fn model_picker_state(count: usize) -> ModelPicker {
+pub(super) fn model_picker_state(count: usize) -> ModelPicker {
     let items = (0..count)
         .map(|index| PromptAutocompleteItem {
             value: format!("test-provider/model-{index}"),
@@ -388,19 +388,16 @@ fn picker_row(rows: &[String], marker: &str) -> usize {
         .unwrap_or_else(|| panic!("the row {marker:?} is painted: {rows:?}"))
 }
 
-/// The rows the editor box draws, in row order: its top border, its input rows and its bottom
-/// border.
+/// The rows the editor's dock opens and closes on: the working row above the status band, and
+/// the editor's first input row below it.
 fn editor_box_rows(rows: &[String]) -> (usize, usize) {
-    let rule = "─".repeat(80);
-    let bottom = rows
+    let band = rows
         .iter()
-        .rposition(|row| row.trim_end() == rule)
-        .expect("the editor draws a rule for its bottom border");
-    let top = rows[..bottom]
-        .iter()
-        .rposition(|row| row.trim_end() == rule)
-        .expect("the editor draws a rule for its top border");
-    (top, bottom)
+        .position(|row| row.starts_with("╰─ "))
+        .map(|input| input - 1)
+        .or_else(|| rows.iter().rposition(|row| row.contains("test-model")))
+        .expect("the dock paints the status band");
+    (band - 1, band + 1)
 }
 
 #[test]
@@ -477,7 +474,7 @@ fn the_open_search_floats_in_the_top_right_without_moving_the_dock() {
 }
 
 #[test]
-fn the_composer_has_one_fixed_blank_row_above_it() {
+fn the_transcript_runs_down_to_the_working_row() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
         1,
@@ -490,11 +487,10 @@ fn the_composer_has_one_fixed_blank_row_above_it() {
     let (editor_top, _) = editor_box_rows(&rows);
 
     assert_eq!(
-        drawn.painted_rows + 2,
+        drawn.painted_rows + 1,
         editor_top,
-        "one dock row sits between the transcript and the editor's top border"
+        "the transcript runs down to the row above the working row"
     );
-    assert!(rows[editor_top - 1].trim().is_empty());
     assert!(
         !rows[1..editor_top]
             .iter()
@@ -514,7 +510,7 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
         "{label}: the docked panel keeps the transcript unselectable"
     );
     let (rows, drawn) = draw_rows(&app, tabs, 80, 24);
-    let dock_rows = closed.painted_rows + 1 - drawn.painted_rows;
+    let dock_rows = closed.painted_rows - drawn.painted_rows;
     let dock_start = drawn.painted_rows + 1;
     assert!(
         dock_rows > 1,
@@ -527,8 +523,10 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
         "{label}: the picker opens on a content-width top border: {rows:?}"
     );
     assert!(
-        border.chars().all(|ch| ch == '─'),
-        "{label}: the first dock row is the top border: {rows:?}"
+        border.starts_with('╭')
+            && border.ends_with('╮')
+            && border.chars().skip(1).take(76).all(|ch| ch == '─'),
+        "{label}: the first dock row is the rounded top border: {rows:?}"
     );
     assert_eq!(
         picker_row(&rows, marker),
@@ -626,19 +624,16 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
     )];
     let mut app = scrollable_app();
     app.model_picker = Some(model_picker_state(10));
-    let footer = widgets::footer::footer_lines(&app, &tabs, 0, 80);
-    let (pwd, stats) = (footer[0].to_string(), footer[1].to_string());
-    let rule = "─".repeat(80);
+    let band = |rows: &[String]| rows.iter().position(|row| row.contains("test-model"));
 
     // 24 rows hold the whole picker: the top border, the header, the scope warning, the filter,
-    // ten items, the model name row, the hint row and the bottom border; the dock clips the
-    // trailing blank row.
+    // ten items, the model name row, the hint row, the bottom border and its trailing blank row.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
     let (editor_top, _) = editor_box_rows(&rows);
     assert_eq!(picker_row(&rows, "Select model"), drawn.painted_rows + 2);
     assert_eq!(
         editor_top - (drawn.painted_rows + 1),
-        17,
+        18,
         "the whole picker takes its content rows and both borders: {rows:?}"
     );
     assert!(
@@ -646,38 +641,43 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
         "the picker keeps its hint row: {rows:?}"
     );
 
-    // 12 rows hold five dock rows: the top border, the title, the scope warning, the filter and
-    // the first item, clipped from the bottom above the editor.
+    // 12 rows hold seven dock rows: the top border, the title, the scope warning, the filter and
+    // the first three items, clipped from the bottom above the working row.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 12);
     assert_eq!(drawn.painted_rows, 1, "the history keeps one row");
     assert_eq!(picker_row(&rows, "Select model"), 3);
     assert_eq!(
         editor_box_rows(&rows).0,
-        7,
-        "the editor's top border: {rows:?}"
+        9,
+        "the working row above the band: {rows:?}"
     );
-    assert_eq!(rows[7].trim_end(), rule);
+    assert!(
+        band(&rows).is_some(),
+        "the band stays under the clipped picker: {rows:?}"
+    );
     assert!(
         !rows.iter().any(|row| row.contains("type filter")),
         "the clipped rows never reach the hint or the footer: {rows:?}"
     );
-    assert_eq!(rows[10].trim_end(), pwd.trim_end());
-    assert_eq!(rows[11].trim_end(), stats.trim_end());
 
-    // 8 rows hold the top border alone.
+    // 8 rows hold the top border, the title and the scope warning.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 8);
     assert_eq!(drawn.painted_rows, 1);
     assert_eq!(
         rows[2].trim(),
-        "─".repeat(78),
-        "the top border is the only picker row: {rows:?}"
+        format!("╭{}╮", "─".repeat(76)),
+        "the top border opens the picker: {rows:?}"
     );
+    assert_eq!(picker_row(&rows, "Select model"), 3);
     assert!(
-        !rows.iter().any(|row| row.contains("Select model")),
-        "only the top border fits: {rows:?}"
+        !rows.iter().any(|row| row.contains("model-0")),
+        "the items are clipped: {rows:?}"
     );
-    assert_eq!(rows[6].trim_end(), pwd.trim_end());
-    assert_eq!(rows[7].trim_end(), stats.trim_end());
+    assert_eq!(
+        band(&rows),
+        Some(6),
+        "the band sits above the input: {rows:?}"
+    );
 }
 
 #[test]
@@ -691,7 +691,7 @@ fn a_picker_yields_the_dock_when_no_row_is_left_above_the_editor() {
     let mut app = scrollable_app();
     app.model_picker = Some(model_picker_state(10));
 
-    let (rows, drawn) = draw_rows(&app, &tabs, 80, 6);
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 4);
 
     assert_eq!(
         drawn.painted_rows, 1,
@@ -1141,53 +1141,6 @@ fn assert_picker_rows_paint_their_items(
 }
 
 #[test]
-fn the_footer_keeps_two_rows_until_the_terminal_has_room_for_one() {
-    init_test_theme();
-    let tabs = vec![crate::widgets::equivalence::test_tab(
-        1,
-        "Session 1",
-        RunState::Editing,
-    )];
-    let mut app = test_app();
-    app.state = RunState::Editing;
-    let footer = widgets::footer::footer_lines(&app, &tabs, 0, 80);
-    let pwd = footer[0].to_string();
-    let stats = footer[1].to_string();
-
-    for height in [24u16, 12, 8, 6] {
-        let (rows, _) = draw_rows(&app, &tabs, 80, height);
-        let last = usize::from(height) - 1;
-        assert_eq!(
-            rows[last - 1].trim_end(),
-            pwd.trim_end(),
-            "a {height}-row terminal keeps the pwd row above the last row"
-        );
-        assert_eq!(
-            rows[last].trim_end(),
-            stats.trim_end(),
-            "a {height}-row terminal keeps the stats row on the last row"
-        );
-    }
-
-    let (rows, _) = draw_rows(&app, &tabs, 80, 5);
-    assert_eq!(
-        rows[4].trim_end(),
-        pwd.trim_end(),
-        "a five-row terminal keeps the pwd row and drops the stats row: {rows:?}"
-    );
-    assert!(
-        !rows.iter().any(|row| row.contains(&stats)),
-        "the stats row is the one the footer shrinks away: {rows:?}"
-    );
-
-    let (rows, _) = draw_rows(&app, &tabs, 80, 4);
-    assert!(
-        !rows.iter().any(|row| row.contains(&pwd)),
-        "under five rows the footer is gone: {rows:?}"
-    );
-}
-
-#[test]
 fn the_input_keeps_five_rows_and_grows_to_thirty_percent_of_the_terminal() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
@@ -1255,9 +1208,9 @@ fn the_autocomplete_menu_paints_below_the_editor_box() {
         "the box moves up by the rows the menu reserves"
     );
     assert_eq!(
-        drawn.painted_rows + 2,
+        drawn.painted_rows + 1,
         top,
-        "the blank dock row stays above the box"
+        "the transcript still ends on the row above the box"
     );
     // Shrinking the list must not move the box: that resize is what made the dock flicker.
     app.prompt_autocomplete_menu
@@ -1546,4 +1499,554 @@ fn the_first_frame_after_each_streamed_delta_keeps_the_frozen_rows() {
         assert_eq!(frame.transcript.rows, frozen.transcript.rows);
         app.record_transcript_geometry(frame.document_rows, frame.painted_rows);
     }
+}
+
+#[test]
+fn the_status_band_stays_while_the_terminal_has_three_rows() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.session_name = Some("named session".to_owned());
+
+    for height in [24u16, 12, 7] {
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, height);
+        let input = usize::from(drawn.editor_input.expect("the editor paints").first_row);
+        assert_eq!(input, usize::from(height) - 1, "the input is the last row");
+        assert!(
+            rows[input - 1].contains("test-model"),
+            "a {height}-row terminal keeps the band above the input: {rows:?}"
+        );
+        assert!(
+            rows[input].starts_with("╰─ "),
+            "the input hangs off the band: {rows:?}"
+        );
+        assert!(
+            rows[input - 2].trim_end().ends_with("named session"),
+            "the working row above the band names the session: {rows:?}"
+        );
+    }
+
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 5);
+    let input = usize::from(drawn.editor_input.expect("the editor paints").first_row);
+    assert!(rows[input - 1].contains("test-model"), "{rows:?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("named session")),
+        "a short terminal drops the working row first: {rows:?}"
+    );
+}
+
+#[test]
+fn a_scroll_past_the_top_paints_the_top_window_whole() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    for line in 0..80 {
+        app.transcript.push_str(&format!("line {line}\n"));
+    }
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let top = drawn.document_rows - drawn.painted_rows;
+    assert!(top > 0, "the document outgrows the window");
+
+    app.scroll_from_bottom = top;
+    let (at_top, _) = draw_rows(&app, &tabs, 80, 24);
+    assert!(
+        at_top.iter().any(|row| row.contains("line 5")),
+        "{at_top:?}"
+    );
+    // A wheel notch past the top, before the frame loop clamps the offset, and the top key's
+    // request for every row above.
+    for past in [top + 3, usize::MAX] {
+        app.scroll_from_bottom = past;
+        let (rows, _) = draw_rows(&app, &tabs, 80, 24);
+        assert_eq!(
+            rows, at_top,
+            "a scroll past the top paints the top window, not a short one"
+        );
+    }
+}
+
+/// An app whose transcript ends on a bash card hiding most of its 30 output rows.
+fn app_with_long_bash_card() -> App {
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.transcript.push_str("intro\n");
+    let output = (1..=30)
+        .map(|line| format!("out {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    push_tool_call(&mut app.transcript, "call-1", "make all", &output);
+    app
+}
+
+#[test]
+fn a_reveal_reports_the_offset_it_settled_on_once() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = app_with_long_bash_card();
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.revealed_scroll, None, "no reveal, no offset to adopt");
+
+    // F4 browses the cards from the keyboard and reveals the one it lands on.
+    app.focus_tool_details();
+    assert!(app.reveal_focused_tool_detail);
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert!(
+        drawn.revealed_scroll.is_some(),
+        "the frame reports where the reveal put the window, for the loop to adopt"
+    );
+}
+
+#[test]
+fn clicking_a_card_title_toggles_it_and_leaves_the_prompt_typeable() {
+    init_test_theme();
+    let mut app = app_with_long_bash_card();
+    app.toggle_tool_detail_by_id(1);
+    assert!(
+        app.expanded_tool_details.contains(&1),
+        "the click expands the card"
+    );
+    assert_eq!(
+        app.tool_detail_focus, None,
+        "a click does not enter the keyboard browsing mode"
+    );
+    assert!(
+        !app.reveal_focused_tool_detail,
+        "the card is under the pointer already"
+    );
+    assert!(
+        crate::input::prompt_editor_active(&app),
+        "the prompt still takes the keys the reader types"
+    );
+}
+
+#[test]
+fn a_collapsed_card_reports_its_rows_and_that_it_scrolls() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let app = app_with_long_bash_card();
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 30);
+    let hit = drawn
+        .tool_cards
+        .iter()
+        .find(|hit| hit.id == 1)
+        .expect("the card is on screen");
+    assert!(hit.scrollable, "the card hides most of its output");
+    let title = usize::from(hit.title_row.expect("its top border is on screen"));
+    assert!(rows[title].contains("$ make all"), "{rows:?}");
+    assert!(
+        rows[usize::from(hit.last_row)]
+            .trim_start()
+            .starts_with('╰'),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_focused_card_scrolls_its_body_in_a_framed_viewport() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = app_with_long_bash_card();
+    assert!(app.focus_card_viewport(1));
+    let (rows, drawn) = draw_card_frame(&mut app, &tabs);
+    let hit = *drawn
+        .tool_cards
+        .iter()
+        .find(|hit| hit.id == 1)
+        .expect("the focused card is on screen");
+    let card = &rows[usize::from(hit.first_row)..=usize::from(hit.last_row)];
+    assert!(
+        card[0].contains("╭❯ "),
+        "the focused card is framed as focused: {card:?}"
+    );
+    assert!(
+        card.iter().any(|row| row.contains("out 30")),
+        "it opens at the end: {card:?}"
+    );
+    assert!(
+        card.iter().any(|row| row.contains('┃')),
+        "the right rail is a scrollbar: {card:?}"
+    );
+    assert!(
+        card.last().is_some_and(|row| row.contains("of 30")),
+        "the bottom border names the range: {card:?}"
+    );
+
+    // The wheel walks the viewport up to the top and stops there.
+    for _ in 0..20 {
+        app.scroll_card_viewport(-1);
+    }
+    assert!(!app.scroll_card_viewport(-1), "the top stops the wheel");
+    let (rows, _) = draw_card_frame(&mut app, &tabs);
+    assert!(rows.iter().any(|row| row.contains("│ out 1 ")), "{rows:?}");
+    assert!(rows.iter().any(|row| row.contains("1–")), "{rows:?}");
+
+    // Losing the focus keeps the card open at the row it was scrolled to, in its own frame.
+    assert!(app.blur_card());
+    assert!(!app.blur_card(), "no card holds the focus any more");
+    let (rows, drawn) = draw_card_frame(&mut app, &tabs);
+    assert!(
+        !rows.iter().any(|row| row.contains("╭❯ ")),
+        "the card is no longer framed as focused: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("│ out 1 ")),
+        "it keeps its scroll position: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("click to scroll")),
+        "{rows:?}"
+    );
+    assert!(
+        drawn
+            .tool_cards
+            .iter()
+            .any(|hit| hit.id == 1 && hit.viewport.is_some()),
+        "the viewport stays open"
+    );
+    assert!(
+        !app.scroll_card_viewport(1),
+        "the wheel leaves a card without the focus alone"
+    );
+}
+
+/// Draws `app` in an 80×40 window the way the frame loop does: the cards the frame painted are
+/// the ones the next mouse event and scroll act on.
+fn draw_card_frame(app: &mut App, tabs: &[Tab]) -> (Vec<String>, DrawnRows) {
+    let (rows, drawn) = draw_rows(app, tabs, 80, 40);
+    app.last_tool_cards = drawn.tool_cards.clone();
+    (rows, drawn)
+}
+
+#[test]
+fn a_card_scrollbar_thumb_drags_the_window_with_it() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = app_with_long_bash_card();
+    app.focus_card_viewport(1);
+    draw_card_frame(&mut app, &tabs);
+    let viewport = app.card_viewport_hit(1).expect("the viewport is on screen");
+    let geometry = viewport.geometry;
+    assert!(
+        geometry.max > 0,
+        "the body outgrows the window: {geometry:?}"
+    );
+    assert_eq!(geometry.start, geometry.max, "a command opens at its end");
+    let (thumb_start, thumb_rows) = geometry.thumb();
+    assert_eq!(
+        thumb_start + thumb_rows,
+        geometry.height,
+        "the thumb sits at the bottom of the track"
+    );
+
+    let screen_row = |window_row: isize| (viewport.body_top + window_row) as u16;
+    let drag = |row: u16| {
+        mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            row,
+            viewport.rail_column,
+        )
+    };
+    // The thumb is held by its middle row, which stays under the pointer.
+    let grab = thumb_rows / 2;
+    app.card_scrollbar_drag = Some((1, grab));
+    assert!(card_mouse_drag(
+        &mut app,
+        drag(screen_row(grab as isize)),
+        Instant::now()
+    ));
+    assert_eq!(app.card_viewport_start(1), Some(0), "the top of the track");
+    assert!(
+        !card_mouse_drag(&mut app, drag(screen_row(-3)), Instant::now()),
+        "a drag above the track stays at the top"
+    );
+
+    let track = geometry.height - thumb_rows;
+    assert!(card_mouse_drag(
+        &mut app,
+        drag(screen_row((track / 2 + grab) as isize)),
+        Instant::now()
+    ));
+    let middle = app.card_viewport_start(1).expect("the viewport is open");
+    assert!(
+        middle > 0 && middle < geometry.max,
+        "half the track is the middle of the body: {middle} of {}",
+        geometry.max
+    );
+
+    assert!(card_mouse_drag(
+        &mut app,
+        drag(screen_row(geometry.height as isize + 4)),
+        Instant::now()
+    ));
+    assert_eq!(
+        app.card_viewport_start(1),
+        Some(geometry.max),
+        "a drag below the track reaches the end"
+    );
+}
+
+#[test]
+fn a_selection_in_a_card_scrolls_it_and_copies_every_row_it_passed() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = app_with_long_bash_card();
+    app.focus_card_viewport(1);
+    draw_card_frame(&mut app, &tabs);
+    let viewport = app.card_viewport_hit(1).expect("the viewport is on screen");
+    let start = viewport.geometry.start;
+    assert!(start >= 4, "there is text above the window: {viewport:?}");
+
+    // The press lands on the end of the window's last row; the drag leaves through its top.
+    let anchor = (
+        start + viewport.geometry.height - 1,
+        viewport.text_width - 1,
+    );
+    app.card_selection = Some(CardSelection {
+        id: 1,
+        anchor,
+        cursor: anchor,
+        dragged: false,
+    });
+    let above = mouse_event(
+        MouseEventKind::Drag(MouseButton::Left),
+        (viewport.body_top - 2) as u16,
+        viewport.text_column,
+    );
+    let now = Instant::now();
+    assert!(card_mouse_drag(&mut app, above, now));
+    assert_eq!(
+        app.card_viewport_start(1),
+        Some(start - 1),
+        "leaving the top scrolls the card a row at once"
+    );
+    assert_eq!(
+        app.card_selection.map(|selection| selection.cursor),
+        Some((start - 1, 0)),
+        "the selection's end is the row the scroll brought in"
+    );
+
+    // Held still past the edge, the drag keeps scrolling once per interval.
+    assert!(!advance_card_autoscroll(
+        &mut app,
+        now + TRANSCRIPT_AUTOSCROLL_INTERVAL / 2
+    ));
+    for step in 1..=3 {
+        assert!(advance_card_autoscroll(
+            &mut app,
+            now + TRANSCRIPT_AUTOSCROLL_INTERVAL * step
+        ));
+    }
+    assert_eq!(app.card_viewport_start(1), Some(start - 4));
+    let selection = app.card_selection.expect("the drag keeps its selection");
+    assert_eq!(selection.cursor, (start - 4, 0));
+    assert!(selection.dragged);
+
+    // Back inside the window, the scroll stops and the end follows the pointer.
+    let inside = mouse_event(
+        MouseEventKind::Drag(MouseButton::Left),
+        viewport.body_top as u16,
+        viewport.text_column,
+    );
+    card_mouse_drag(&mut app, inside, now);
+    assert_eq!(app.card_autoscroll, None);
+    assert!(!advance_card_autoscroll(
+        &mut app,
+        now + TRANSCRIPT_AUTOSCROLL_INTERVAL * 10
+    ));
+    assert_eq!(app.card_viewport_start(1), Some(start - 4));
+
+    // The copy reads the card's own rows, including the ones the window scrolled past.
+    let passed = {
+        let rows = app.transcript.card_viewport_rows.borrow();
+        (start - 4..start)
+            .map(|row| {
+                widgets::text::copy_row_text(&rows[&1][row])
+                    .trim()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let copied = app.selected_card_text().expect("the selection copies");
+    assert!(
+        copied.trim_start().starts_with(passed[0].as_str()),
+        "{copied:?} starts at {passed:?}"
+    );
+    for row in &passed {
+        assert!(copied.contains(row.as_str()), "{copied:?} misses {row:?}");
+    }
+    assert!(copied.contains("out 30"), "{copied:?}");
+    assert!(
+        !copied.contains(['│', '┃', '╭', '╰']),
+        "the frame stays out of the copy: {copied:?}"
+    );
+}
+
+#[test]
+fn the_autocomplete_rows_report_the_candidates_they_paint() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.prompt = "/m".to_owned();
+    app.cursor = 2;
+    app.prompt_autocomplete_menu = Some(crate::PromptAutocompleteMenu {
+        items: (0..3)
+            .map(|index| crate::PromptAutocompleteItem {
+                value: format!("/item-{index}"),
+                label: format!("/item-{index}"),
+                description: String::new(),
+                is_directory: false,
+            })
+            .collect(),
+        selected: 0,
+    });
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.autocomplete.len(), 3);
+    for (row, index) in &drawn.autocomplete {
+        assert!(
+            rows[usize::from(*row)].contains(&format!("/item-{index}")),
+            "row {row} paints candidate {index}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn a_user_message_carries_a_margin_bar_that_a_copy_leaves_out() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.quiet_startup = true;
+    append_user_transcript_message(&mut app.transcript, "please fix it", "");
+    app.transcript.push_str("Agent reply.\n");
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    // The band's first and last cells carry the OSC 133 prompt zone markers.
+    let rows = rows.iter().map(|row| strip_ansi(row)).collect::<Vec<_>>();
+
+    let user = rows
+        .iter()
+        .position(|row| row.contains("please fix it"))
+        .expect("the user message is painted");
+    assert!(
+        rows[user].starts_with(&format!("{USER_MESSAGE_BAR} please fix it")),
+        "the bar, one clear column, then the text: {rows:?}"
+    );
+    assert!(
+        rows[user - 1].starts_with(USER_MESSAGE_BAR),
+        "the bar covers the band's padding row too: {rows:?}"
+    );
+    let agent = rows
+        .iter()
+        .position(|row| row.contains("Agent reply."))
+        .expect("the agent text is painted");
+    assert!(!rows[agent].starts_with(USER_MESSAGE_BAR), "{rows:?}");
+
+    let row = drawn.transcript.first_row;
+    let selection = TranscriptSelection {
+        anchor: TranscriptCell {
+            document_row: usize::from(user as u16 - row) + drawn.transcript.first_line,
+            column: 0,
+        },
+        cursor: TranscriptCell {
+            document_row: usize::from(user as u16 - row) + drawn.transcript.first_line,
+            column: 79,
+        },
+        dragged: true,
+    };
+    assert_eq!(
+        drawn.transcript.selected_text(&selection).as_deref(),
+        Some("please fix it"),
+        "the bar is not part of the copied text"
+    );
+}
+
+#[test]
+fn a_card_expands_and_collapses_in_place() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = app_with_long_bash_card();
+    // Text after the card keeps the document taller than the window, the way a session is.
+    for line in 0..30 {
+        app.transcript.push_str(&format!("later line {line}\n"));
+    }
+    let title_row = |drawn: &DrawnRows| {
+        drawn
+            .tool_cards
+            .iter()
+            .find(|hit| hit.id == 1)
+            .and_then(|hit| hit.title_row)
+    };
+    // The frame loop's part: remember the cards, adopt the offset the frame settled on.
+    let frame = |app: &mut App| {
+        let (rows, drawn) = draw_rows(app, &tabs, 80, 40);
+        if let Some(offset) = drawn.revealed_scroll {
+            app.scroll_from_bottom = offset;
+        }
+        app.card_anchor = None;
+        app.last_tool_cards = drawn.tool_cards.clone();
+        (rows, drawn)
+    };
+
+    app.scroll_from_bottom = 12;
+    let (_, before) = frame(&mut app);
+    let row = title_row(&before).expect("the card's top border is on screen");
+
+    app.toggle_tool_detail_by_id(1);
+    let (rows, expanded) = frame(&mut app);
+    assert_eq!(
+        title_row(&expanded),
+        Some(row),
+        "the expanded card keeps its top border on the row it was clicked on: {rows:?}"
+    );
+    assert!(rows[usize::from(row)].contains("Hide details"), "{rows:?}");
+
+    app.toggle_tool_detail_by_id(1);
+    let (rows, collapsed) = frame(&mut app);
+    assert_eq!(
+        title_row(&collapsed),
+        Some(row),
+        "collapsing it again leaves it there too: {rows:?}"
+    );
 }

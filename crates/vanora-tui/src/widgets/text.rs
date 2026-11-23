@@ -36,12 +36,213 @@ pub(crate) fn line(spans: Vec<Span<'static>>) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The collapsed reasoning run: one italic row in the `thinkingText` colour.
+/// The collapsed reasoning run: one italic row in the `thinkingText` colour behind a `✻` mark.
+///
+/// The label is a control that shows the run when clicked, not text the agent wrote, so a
+/// selection skips it and a copy leaves its row out.
 pub(crate) fn thinking_label() -> Line<'static> {
-    line(vec![span(
-        crate::theme::fg("thinkingText").add_modifier(Modifier::ITALIC),
-        "Thinking...",
-    )])
+    line(vec![
+        span(frame_decoration(crate::theme::fg("thinkingText")), "✻ "),
+        span(
+            frame_decoration(crate::theme::fg("thinkingText").add_modifier(Modifier::ITALIC)),
+            "Thinking…",
+        ),
+    ])
+}
+
+/// Row metadata that rides on span styles, in `sub_modifier` bits no renderer uses.
+///
+/// A span's `sub_modifier` only removes attributes the cell would otherwise carry, and none of the
+/// TUI's styles ever add these, so setting them changes nothing on screen. They survive wrapping,
+/// clipping and restyling, which is what lets the copy path and the selection highlight tell the
+/// frame a widget draws from the text inside it, and a soft-wrapped row from a real line break.
+///
+/// A span tagged [`DECORATION_TAG`] is a frame glyph: never copied, never highlighted. With
+/// [`FRAME_ROW_TAG`] as well it belongs to a border row, which a copy leaves out entirely when it
+/// holds no text. An empty span tagged [`WRAP_TAG`] opens a row the wrapper continued from the row
+/// above, and [`WRAP_SPACE_TAG`] says the wrap dropped a space there.
+const DECORATION_TAG: Modifier = Modifier::RAPID_BLINK;
+const FRAME_ROW_TAG: Modifier = Modifier::SLOW_BLINK;
+const WRAP_TAG: Modifier = Modifier::HIDDEN;
+const WRAP_SPACE_TAG: Modifier = Modifier::SLOW_BLINK;
+
+/// `style` marked as a frame glyph: painted as usual, left out of a copy and the highlight.
+pub(crate) fn decoration(style: Style) -> Style {
+    style.remove_modifier(DECORATION_TAG)
+}
+
+/// `style` marked as the frame glyph of a border row: a copy leaves out the whole row when the
+/// border carries no text of its own.
+pub(crate) fn frame_decoration(style: Style) -> Style {
+    style.remove_modifier(DECORATION_TAG | FRAME_ROW_TAG)
+}
+
+/// Whether `style` marks a frame glyph.
+pub(crate) fn is_decoration(style: Style) -> bool {
+    style.sub_modifier.contains(DECORATION_TAG)
+}
+
+/// The zero-width span that opens a row the wrapper continued; `space` says it dropped a space.
+fn wrap_marker(space: bool) -> Span<'static> {
+    let tag = if space {
+        WRAP_TAG | WRAP_SPACE_TAG
+    } else {
+        WRAP_TAG
+    };
+    Span::styled("", Style::new().remove_modifier(tag))
+}
+
+/// Stands in, one per column, for a frame glyph in a row's copy text, so the columns of the row
+/// still line up with the screen while a copy can drop them.
+pub(crate) const COPY_DECORATION: char = '\u{f8ff}';
+/// Opens the copy text of a border row (zero width).
+pub(crate) const COPY_FRAME_ROW: char = '\u{2063}';
+/// Opens the copy text of a row the wrapper continued without a space (zero width).
+pub(crate) const COPY_JOIN: char = '\u{2060}';
+/// Opens the copy text of a row the wrapper continued at a space it dropped (zero width).
+pub(crate) const COPY_JOIN_SPACE: char = '\u{200b}';
+
+/// The text a selection reads from `line`: its visible text, with every frame glyph replaced by
+/// [`COPY_DECORATION`] (one per column) and the row's wrap and border markers in front.
+///
+/// The markers are zero-width, so a column of the copy text is still a column of the screen;
+/// [`copied_text`] turns the rows a selection covers into the text it copies.
+pub(crate) fn copy_row_text(line: &Line<'_>) -> String {
+    let mut prefix = String::new();
+    let mut body = String::new();
+    for span in &line.spans {
+        let tags = span.style.sub_modifier;
+        if span.content.is_empty() {
+            if tags.contains(WRAP_TAG) && !tags.contains(DECORATION_TAG) {
+                prefix.push(if tags.contains(WRAP_SPACE_TAG) {
+                    COPY_JOIN_SPACE
+                } else {
+                    COPY_JOIN
+                });
+            }
+            continue;
+        }
+        let visible = crate::line_text(&Line::from(span.clone()));
+        if tags.contains(DECORATION_TAG) {
+            if tags.contains(FRAME_ROW_TAG) && !prefix.contains(COPY_FRAME_ROW) {
+                prefix.push(COPY_FRAME_ROW);
+            }
+            for grapheme in visible.graphemes(true) {
+                for _ in 0..grapheme_width(grapheme) {
+                    body.push(COPY_DECORATION);
+                }
+            }
+        } else {
+            body.push_str(&visible);
+        }
+    }
+    prefix.push_str(&body);
+    prefix
+}
+
+/// The text a selection copies from the slices it took of `rows` (each a row's copy text and the
+/// part of it the selection covers).
+///
+/// Frame glyphs are left out, a border row with no text of its own is left out entirely, and a
+/// row the wrapper continued joins the row above it again (with the space the wrap dropped), so
+/// the copy keeps the line breaks of the text rather than the ones the screen width made.
+pub(crate) fn copied_text<'a>(rows: impl IntoIterator<Item = (&'a str, String)>) -> String {
+    let mut copied = String::new();
+    let mut first = true;
+    for (row, slice) in rows {
+        let text = slice
+            .chars()
+            .filter(|character| {
+                !matches!(
+                    *character,
+                    COPY_DECORATION | COPY_FRAME_ROW | COPY_JOIN | COPY_JOIN_SPACE
+                )
+            })
+            .collect::<String>();
+        let text = text.trim_end_matches(' ');
+        if row.contains(COPY_FRAME_ROW) && text.trim().is_empty() {
+            continue;
+        }
+        if first {
+            copied.push_str(text);
+            first = false;
+        } else if row.contains(COPY_JOIN_SPACE) {
+            if !copied.ends_with(' ') && !text.is_empty() {
+                copied.push(' ');
+            }
+            copied.push_str(text);
+        } else if row.contains(COPY_JOIN) {
+            copied.push_str(text);
+        } else {
+            copied.push('\n');
+            copied.push_str(text);
+        }
+    }
+    copied
+}
+
+/// The columns a [`framed_box`] takes around its rows: `│ ` on the left and ` │` on the right.
+pub(crate) const FRAME_COLUMNS: usize = 4;
+
+/// Frames `body` in a rounded box whose rows are `inner` columns wide.
+///
+/// The top border carries `title` after a `─` lead (or `corner`, when given, in its place); the
+/// bottom border carries `meta` near its right end in the `dim` color. A body row wider than the
+/// box wraps inside it. The box ends on a blank row, so the block after it never touches the
+/// bottom border.
+pub(crate) fn framed_box(
+    title: Vec<Span<'static>>,
+    body: &[Line<'static>],
+    meta: Option<Span<'static>>,
+    border: Style,
+    corner: Option<&'static str>,
+    inner: usize,
+) -> Vec<Line<'static>> {
+    let width = inner + FRAME_COLUMNS;
+    // The border glyphs and rails are frame decoration: a copy keeps the title and the rows
+    // between the rails, and drops the bottom border with the meta text it carries.
+    let rail = decoration(border);
+    let edge = frame_decoration(border);
+    // `╭─ ` + title + ` ` + fill + `╮`, with at least one fill cell.
+    let title_room = width.saturating_sub(6);
+    let title = clip(line(title), u16::try_from(title_room).unwrap_or(u16::MAX));
+    let title_width = line_width(&title);
+    let mut top = vec![span(edge, corner.unwrap_or("╭─ "))];
+    top.extend(title.spans);
+    top.push(span(
+        edge,
+        format!(" {}╮", "─".repeat(width.saturating_sub(5 + title_width))),
+    ));
+    let mut lines = Vec::with_capacity(body.len() + 3);
+    lines.push(line(top));
+    for row in wrap_lines(body, inner) {
+        let used = line_width(&row);
+        let mut spans = vec![span(rail, "│ ")];
+        spans.extend(row.spans);
+        spans.push(plain(" ".repeat(inner.saturating_sub(used))));
+        spans.push(span(rail, " │"));
+        lines.push(line(spans));
+    }
+    let meta_width = meta
+        .as_ref()
+        .map_or(0, |meta| crate::display_width(meta.content.as_ref()));
+    let bottom = match meta {
+        Some(mut meta) if meta_width + 6 <= width => {
+            meta.style = frame_decoration(meta.style);
+            vec![
+                span(edge, format!("╰{} ", "─".repeat(width - 5 - meta_width))),
+                meta,
+                span(edge, " ─╯"),
+            ]
+        }
+        _ => vec![span(
+            edge,
+            format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
+        )],
+    };
+    lines.push(line(bottom));
+    lines.push(line(Vec::new()));
+    lines
 }
 
 /// Wraps `lines` to `width` columns, one output row per wrapped row.
@@ -83,27 +284,37 @@ fn wrap_line(source: &Line<'static>, width: usize) -> Vec<Line<'static>> {
         return vec![source.clone()];
     }
     let (glyphs, links) = glyphs_of(source);
-    let mut rows: Vec<Vec<Glyph>> = Vec::new();
+    // Every row with how it continues the row above: `None` for the row the line starts on,
+    // `Some(true)` after a space the wrap dropped, `Some(false)` straight on from a broken word.
+    let mut rows: Vec<(Vec<Glyph>, Option<bool>)> = Vec::new();
     let mut current: Vec<Glyph> = Vec::new();
+    let mut current_join: Option<bool> = None;
     let mut current_width = 0usize;
     // Whether the row being built holds the style a wrap carried and no text yet.
     let mut styled_row = false;
     for token in tokens_of(glyphs) {
         if token.width > width && !token.whitespace {
+            let mut next_join = current_join;
             if !current.is_empty() || styled_row {
-                rows.push(std::mem::take(&mut current));
+                next_join = Some(current.last().is_some_and(|glyph| glyph.whitespace));
+                rows.push((std::mem::take(&mut current), current_join));
             }
             styled_row = false;
             let mut broken = break_token(&token.glyphs, width);
             let last = broken.pop().unwrap_or_default();
             current_width = row_width(&last);
-            rows.extend(broken);
+            for piece in broken {
+                rows.push((piece, next_join));
+                next_join = Some(false);
+            }
+            current_join = next_join;
             current = last;
             continue;
         }
         let total = current_width + token.width;
         if total > width && current_width > 0 {
-            rows.push(std::mem::take(&mut current));
+            let ends_in_space = current.last().is_some_and(|glyph| glyph.whitespace);
+            rows.push((std::mem::take(&mut current), current_join));
             current_width = 0;
             // The space a row wraps at is dropped, not carried onto the next row. The row the wrap
             // opens still carries the style in force, as the ANSI wrapper's carry did, and a word
@@ -113,8 +324,10 @@ fn wrap_line(source: &Line<'static>, width: usize) -> Vec<Line<'static>> {
                     .glyphs
                     .iter()
                     .any(|glyph| glyph.link.is_some() || emits_style(glyph.style));
+                current_join = Some(true);
                 continue;
             }
+            current_join = Some(ends_in_space);
             current = token.glyphs;
             current_width = token.width;
             continue;
@@ -123,13 +336,19 @@ fn wrap_line(source: &Line<'static>, width: usize) -> Vec<Line<'static>> {
         current.extend(token.glyphs);
     }
     if !current.is_empty() || styled_row {
-        rows.push(current);
+        rows.push((current, current_join));
     }
     if rows.is_empty() {
         return vec![line(Vec::new())];
     }
     rows.into_iter()
-        .map(|row| row_line(trim_row(row), &links))
+        .map(|(row, join)| {
+            let mut row = row_line(trim_row(row), &links);
+            if let Some(space) = join {
+                row.spans.insert(0, wrap_marker(space));
+            }
+            row
+        })
         .collect()
 }
 
@@ -719,11 +938,15 @@ mod tests {
         init_test_theme();
         let label = thinking_label();
 
-        assert_eq!(text_of_line(&label), "Thinking...");
-        assert_eq!(
-            label.spans[0].style,
-            crate::theme::fg("thinkingText").add_modifier(Modifier::ITALIC)
+        assert_eq!(text_of_line(&label), "✻ Thinking…");
+        assert_eq!(label.spans[0].style.fg, crate::theme::fg("thinkingText").fg);
+        assert_eq!(label.spans[1].style.fg, crate::theme::fg("thinkingText").fg);
+        assert!(label.spans[1].style.add_modifier.contains(Modifier::ITALIC));
+        assert!(
+            label.spans.iter().all(|span| is_decoration(span.style)),
+            "the label is a control, so a selection skips it"
         );
+        assert_eq!(copy_all(&[label]), "", "a copy leaves the label's row out");
     }
 
     #[test]
@@ -873,13 +1096,14 @@ mod tests {
 
         assert_eq!(wrapped.len(), 2);
         for row in &wrapped {
-            assert_eq!(row.spans.len(), 1, "the label piece stays one link cell");
-            assert!(
-                row.spans[0]
-                    .content
-                    .starts_with("\x1b]8;;https://example.com")
-            );
-            assert!(row.spans[0].content.ends_with("\x1b]8;;\x1b\\"));
+            let spans = row
+                .spans
+                .iter()
+                .filter(|span| !span.content.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(spans.len(), 1, "the label piece stays one link cell");
+            assert!(spans[0].content.starts_with("\x1b]8;;https://example.com"));
+            assert!(spans[0].content.ends_with("\x1b]8;;\x1b\\"));
         }
     }
 
@@ -919,5 +1143,96 @@ mod tests {
         ];
         let parsed = from_ansi(&to_ansi(&lines));
         crate::widgets::equivalence::assert_same_lines("round trip", &lines, &parsed, 40);
+    }
+    /// The text a selection over every row of `lines` copies.
+    fn copy_all(lines: &[Line<'static>]) -> String {
+        let rows = lines.iter().map(copy_row_text).collect::<Vec<_>>();
+        copied_text(rows.iter().map(|row| (row.as_str(), row.clone())))
+    }
+
+    #[test]
+    fn the_copy_marker_takes_one_column_and_the_join_markers_none() {
+        assert_eq!(grapheme_width(&COPY_DECORATION.to_string()), 1);
+        for marker in [COPY_FRAME_ROW, COPY_JOIN, COPY_JOIN_SPACE] {
+            assert_eq!(grapheme_width(&marker.to_string()), 0, "{marker:?}");
+        }
+    }
+
+    #[test]
+    fn a_soft_wrapped_line_copies_as_one_line() {
+        init_test_theme();
+        let source = line(vec![plain("alpha beta gamma delta")]);
+        let wrapped = wrap_lines(std::slice::from_ref(&source), 11);
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(copy_all(&wrapped), "alpha beta gamma delta");
+
+        let word = line(vec![plain("abcdefghij")]);
+        let broken = wrap_lines(std::slice::from_ref(&word), 4);
+        assert_eq!(broken.len(), 3);
+        assert_eq!(
+            copy_all(&broken),
+            "abcdefghij",
+            "a broken word joins without a space"
+        );
+
+        let two = vec![line(vec![plain("one")]), line(vec![plain("two")])];
+        assert_eq!(
+            copy_all(&wrap_lines(&two, 40)),
+            "one\ntwo",
+            "real line breaks stay"
+        );
+    }
+
+    #[test]
+    fn a_framed_box_copies_its_title_and_text_without_the_frame() {
+        init_test_theme();
+        let body = vec![
+            line(vec![plain(
+                "first line of output that is long enough to wrap",
+            )]),
+            line(Vec::new()),
+            line(vec![plain("last")]),
+        ];
+        let rows = framed_box(
+            vec![plain("$ cargo test")],
+            &body,
+            Some(span(crate::theme::fg("dim"), "Took 1.2s")),
+            crate::theme::fg("border"),
+            None,
+            24,
+        );
+        assert_eq!(
+            copy_all(&rows[..rows.len() - 1]),
+            "$ cargo test\nfirst line of output that is long enough to wrap\n\nlast",
+            "no corner, rail, fill or bottom border, and the wrapped row joins again"
+        );
+        assert!(
+            rows[1]
+                .spans
+                .first()
+                .is_some_and(|span| is_decoration(span.style)),
+            "the rail is a frame glyph"
+        );
+    }
+
+    #[test]
+    fn the_selection_highlight_leaves_frame_glyphs_alone() {
+        init_test_theme();
+        let row = line(vec![
+            span(decoration(crate::theme::fg("border")), "│ "),
+            plain("text"),
+            span(decoration(crate::theme::fg("border")), " │"),
+        ]);
+        let highlighted = crate::highlight_selection_columns(row, 0, 7);
+        for span in &highlighted.spans {
+            let selected = span.style.bg == crate::theme::selection_style().bg
+                && span.style.add_modifier == crate::theme::selection_style().add_modifier;
+            assert_eq!(
+                selected,
+                !is_decoration(span.style),
+                "{:?} is highlighted only when it is text",
+                span.content
+            );
+        }
     }
 }

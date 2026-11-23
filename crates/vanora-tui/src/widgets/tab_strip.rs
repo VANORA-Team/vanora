@@ -67,22 +67,28 @@ pub(crate) fn tab_status_glyph(tab: &Tab, tick: usize) -> (String, &'static str)
             _ => ("?".to_owned(), "warning"),
         },
         TabActivity::Error => ("✗".to_owned(), "error"),
-        TabActivity::Idle => ("·".to_owned(), "muted"),
+        TabActivity::Idle => ("◇".to_owned(), "muted"),
     }
 }
 
-/// The title cells a label shows: the title when it fits, otherwise the title
-/// clipped to `width` with an ellipsis. The result never depends on the tick, so
-/// an overflowing title cannot animate the frame.
-///
-/// `render_tab_label` builds the clipped cells itself because `truncate_to_width`
-/// leaves style resets inside the string it returns, which a span would paint as
-/// literal text.
+/// The title cells a label shows: the title when it fits, otherwise the title clipped to `width`
+/// with an ellipsis. The result never depends on the tick, so an overflowing title cannot animate
+/// the frame.
 pub(crate) fn tab_title_for_width(title: &str, width: usize) -> String {
-    crate::truncate_to_width(title, width, "…", false)
+    if crate::display_width(title) <= width {
+        title.to_owned()
+    } else if width <= 1 {
+        text::clip_text(title, width)
+    } else {
+        format!("{}…", text::clip_text(title, width - 1))
+    }
 }
 
-/// One tab: rounded borders, the activity glyph, the title, and the close mark.
+/// One tab: a pill holding the activity glyph, the title, and the close mark.
+///
+/// The active tab sits on the status band's surface with its title in bold; the others keep the
+/// terminal background and muted text. Every label is `6 + title` columns wide with the close mark
+/// one column in from its right edge, which is where the mouse hit columns expect it.
 fn render_tab_label(
     title: &str,
     glyph: String,
@@ -92,47 +98,47 @@ fn render_tab_label(
 ) -> Line<'static> {
     let tab_width = tab_width.max(1);
     let title_width = tab_width.saturating_sub(6);
-    let border_style = theme::fg(if active { "accent" } else { "borderMuted" });
-    let title_style = theme::fg(if active { "text" } else { "muted" });
-    let mut spans = vec![
-        text::span(border_style, "╭"),
-        text::span(theme::fg(glyph_token), glyph),
-        text::span(border_style, " "),
-    ];
-    if crate::display_width(title) <= title_width {
-        let title = tab_title_for_width(title, title_width);
-        let padding = title_width.saturating_sub(crate::display_width(&title));
-        spans.push(text::span(
-            title_style,
-            format!("{title}{}", " ".repeat(padding)),
-        ));
-    } else if title_width <= 1 {
-        // `truncate_to_width` resets before the fragment when the ellipsis
-        // cannot fit, so the fragment keeps the terminal default colors.
-        let fragment = text::clip_text(title, title_width);
-        spans.push(text::plain(format!(
-            "{fragment}{}",
-            " ".repeat(title_width.saturating_sub(crate::display_width(&fragment)))
-        )));
+    let surface = if active {
+        theme::color("toolPendingBg")
+            .filter(|color| *color != ratatui::style::Color::Reset)
+            .map_or_else(ratatui::style::Style::default, |color| {
+                ratatui::style::Style::new().bg(color)
+            })
     } else {
-        // `truncate_to_width` resets before the ellipsis, so the ellipsis and
-        // the padding after it keep the terminal default colors.
-        let fragment = text::clip_text(title, title_width - 1);
-        let fragment_width = crate::display_width(&fragment);
-        if !fragment.is_empty() {
-            spans.push(text::span(title_style, fragment));
-        }
-        spans.push(text::plain(format!(
-            "…{}",
-            " ".repeat(title_width.saturating_sub(fragment_width + 1))
-        )));
-    }
-    // The ANSI builder leaves the space before the close mark and the closing
-    // corner outside every style, so both keep the terminal default.
-    spans.push(text::plain(" "));
-    spans.push(text::span(border_style, "×"));
-    spans.push(text::plain("╮"));
-    text::line(spans)
+        ratatui::style::Style::default()
+    };
+    let title_style = if active {
+        surface
+            .patch(theme::fg("text"))
+            .add_modifier(ratatui::style::Modifier::BOLD)
+    } else {
+        theme::fg("muted")
+    };
+    let title = tab_title_for_width(title, title_width);
+    let padding = title_width.saturating_sub(crate::display_width(&title));
+    // With a powerline font the active pill's outer columns become its rounded ends.
+    let symbols = crate::widgets::status_line::symbols();
+    let ends = surface
+        .bg
+        .filter(|_| active)
+        .zip(symbols.round_open.zip(symbols.round_close))
+        .map(|(color, ends)| (ratatui::style::Style::new().fg(color), ends));
+    let (open, close) = match ends {
+        Some((style, (open, close))) => (text::span(style, open), text::span(style, close)),
+        None => (text::span(surface, " "), text::span(surface, " ")),
+    };
+    text::line(vec![
+        open,
+        text::span(surface.patch(theme::fg(glyph_token)), glyph),
+        text::span(surface, " "),
+        text::span(title_style, title),
+        text::span(surface, " ".repeat(padding + 1)),
+        text::span(
+            surface.patch(theme::fg(if active { "muted" } else { "dim" })),
+            "×",
+        ),
+        close,
+    ])
 }
 
 /// The column width of every tab label at `width`.
@@ -334,13 +340,31 @@ mod tests {
     }
 
     #[test]
-    fn tab_labels_keep_rounded_border_close_and_exact_width() {
+    fn tab_labels_keep_the_close_mark_and_exact_width() {
         init_test_theme();
         let active = render_tab_label("session title", "·".to_owned(), "muted", true, 14);
         assert_eq!(text::line_width(&active), 14);
         let active_text = label_text(&active);
-        assert!(active_text.starts_with('╭'), "{active_text:?}");
-        assert!(active_text.ends_with("×╮"), "{active_text:?}");
+        assert!(active_text.starts_with(" · "), "{active_text:?}");
+        assert!(active_text.ends_with(" × "), "{active_text:?}");
+        assert!(
+            active
+                .spans
+                .iter()
+                .all(|span| span.style.bg == theme::bg("toolPendingBg").bg),
+            "the active pill sits on the band's surface"
+        );
+        assert!(
+            active
+                .spans
+                .iter()
+                .any(|span| span.content.contains("session")
+                    && span
+                        .style
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::BOLD)),
+            "the active title is bold"
+        );
         assert!(active_text.contains('·'));
         assert!(active_text.contains('…'), "{active_text:?}");
 

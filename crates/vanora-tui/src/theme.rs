@@ -716,12 +716,6 @@ pub fn foreground(token: &str, text: &str) -> String {
     styled(Some(token), None, text)
 }
 
-/// Only the frozen ANSI oracle copies use this now.
-#[cfg(test)]
-pub fn background(token: &str, text: &str) -> String {
-    styled(None, Some(token), text)
-}
-
 /// The cell color for a theme token, or `None` when the active theme leaves the
 /// token unset.
 ///
@@ -755,6 +749,16 @@ pub(crate) fn style(foreground: Option<&str>, background: Option<&str>) -> Style
     Style::new()
         .fg(foreground.and_then(color).unwrap_or(Color::Reset))
         .bg(background.and_then(color).unwrap_or(Color::Reset))
+}
+
+/// The style a selection paints in: the `selectedBg` panel, or reverse video when the theme leaves
+/// that panel to the terminal background (the generated theme of a terminal that reported no
+/// colours does), so a selection is visible in every theme.
+pub(crate) fn selection_style() -> Style {
+    match color("selectedBg") {
+        Some(color) if color != Color::Reset => Style::new().bg(color),
+        _ => Style::new().add_modifier(ratatui::style::Modifier::REVERSED),
+    }
 }
 
 /// The style for one foreground token.

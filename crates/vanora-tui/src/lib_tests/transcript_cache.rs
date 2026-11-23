@@ -242,7 +242,7 @@ fn thinking_blocks_can_be_hidden_in_the_rendered_transcript() {
     let toggled = HashSet::new();
     let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, &toggled, "Ctrl+O");
     assert!(shown.contains("private reasoning"));
-    assert!(!shown.contains("Thinking..."));
+    assert!(!shown.contains("Thinking…"));
     assert!(!shown.contains("[thinking]"));
     assert!(!shown.contains("[/thinking]"));
     assert!(shown.contains("before"));
@@ -252,7 +252,7 @@ fn thinking_blocks_can_be_hidden_in_the_rendered_transcript() {
     assert!(!hidden.contains("private reasoning"));
     assert!(!hidden.contains("[thinking]"));
     assert!(!hidden.contains("[/thinking]"));
-    assert!(hidden.contains("Thinking..."));
+    assert!(hidden.contains("Thinking…"));
     assert!(hidden.contains("before"));
     assert!(hidden.contains("after"));
 }
@@ -281,7 +281,7 @@ fn clicking_a_thinking_run_flips_it_against_the_global_default() {
 
     // Shown by default: the toggled run is the only collapsed one.
     let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, &toggled, "Ctrl+O");
-    assert_eq!(shown.matches("Thinking...").count(), 1);
+    assert_eq!(shown.matches("Thinking…").count(), 1);
     assert!(!shown.contains("first reasoning"));
     assert!(shown.contains("second reasoning"));
     let (rows, collapsed_hits) = thinking_rows(&transcript, false, &toggled);
@@ -301,7 +301,7 @@ fn clicking_a_thinking_run_flips_it_against_the_global_default() {
         .find(|row| {
             row.spans
                 .iter()
-                .any(|span| span.content.as_ref() == "Thinking...")
+                .any(|span| span.content.as_ref() == "Thinking…")
         })
         .expect("the collapsed run paints its label");
     let label_style = label
@@ -323,7 +323,7 @@ fn clicking_a_thinking_run_flips_it_against_the_global_default() {
 
     // Hidden by default: the same toggle expands the run instead.
     let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, &toggled, "Ctrl+O");
-    assert_eq!(hidden.matches("Thinking...").count(), 1);
+    assert_eq!(hidden.matches("Thinking…").count(), 1);
     assert!(hidden.contains("first reasoning"));
     assert!(!hidden.contains("second reasoning"));
 }
@@ -467,11 +467,15 @@ impl LegacyRender {
                 tracker.active_codes()
             };
             let in_band = legacy_paints_band(&self.band_ranges, line_start, line.len());
-            for row in wrap_text(&format!("{prefix}{line}"), width) {
-                rows.push(match (&band, in_band) {
-                    (Some(sequence), true) => band_row_ansi(&row, sequence, width),
-                    _ => row,
-                });
+            match (&band, in_band) {
+                // A user message wraps one column narrower, behind the clear column that keeps
+                // it off the margin bar.
+                (Some(sequence), true) => {
+                    for row in wrap_text(&format!("{prefix}{line}"), width.saturating_sub(1)) {
+                        rows.push(band_row_ansi(&format!(" {row}"), sequence, width));
+                    }
+                }
+                _ => rows.extend(wrap_text(&format!("{prefix}{line}"), width)),
             }
             update_style_tracker_from_text(line, &mut tracker);
             line_start += line.len() + 1;
@@ -1562,7 +1566,7 @@ fn toggling_one_thinking_run_parses_only_its_stretch_again() {
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| line_text(row).contains("Thinking..."))
+            .filter(|row| line_text(row).contains("Thinking…"))
             .count(),
         1,
         "only the toggled run collapses"
@@ -1594,7 +1598,7 @@ fn hiding_every_thinking_run_parses_only_the_runs_again() {
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| line_text(row).contains("Thinking..."))
+            .filter(|row| line_text(row).contains("Thinking…"))
             .count(),
         3,
         "every run collapses"
@@ -1857,9 +1861,9 @@ fn cached_tool_detail_lines_follow_transcript_order() {
     );
     assert_eq!(tool_lines.len(), 3);
     for (detail_id, line) in &tool_lines {
-        // The card opens with the Box(1, 1) blank band row; its title follows.
+        // The card's top border carries its title.
         assert!(
-            expected[*line + 1].contains(&format!("make target-{}", detail_id - 1)),
+            expected[*line].contains(&format!("make target-{}", detail_id - 1)),
             "detail {detail_id} points at its card title"
         );
     }
@@ -1926,7 +1930,7 @@ fn tool_card_cache_reuses_the_cards_a_rebuild_does_not_change() {
     let collapsed = HashSet::new();
     let settled = card(&transcript, &collapsed, None);
     assert!(
-        settled[1].trim_end().ends_with("$ make first"),
+        settled[0].contains("$ make first"),
         "the card opens with its call: {settled:?}"
     );
 
@@ -1947,7 +1951,7 @@ fn tool_card_cache_reuses_the_cards_a_rebuild_does_not_change() {
     );
     let streamed = card(&transcript, &collapsed, None);
     assert!(
-        streamed[3].trim_end().ends_with("first output"),
+        streamed[1].contains("│ first output "),
         "the card previews the output it just got: {streamed:?}"
     );
 

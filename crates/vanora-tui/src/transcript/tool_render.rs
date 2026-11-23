@@ -44,14 +44,12 @@ pub(crate) fn bash_block_rows(
     } else {
         "bashMode"
     };
-    let width = width.max(1);
-    let rule = || text::line(vec![text::span(theme::fg(color), "─".repeat(width))]);
-    let mut header = text::span(
-        theme::fg(color),
+    let inner = width.max(12) - text::FRAME_COLUMNS;
+    let header = text::span(
+        theme::fg(color).add_modifier(Modifier::BOLD),
         format!("$ {}", sanitize_single_line(&block.command)),
     );
-    header.style = header.style.add_modifier(Modifier::BOLD);
-    let mut rows = vec![rule(), text::line(vec![header])];
+    let mut rows = Vec::new();
     let output = sanitize_terminal_text(&block.output);
     let lines = output.lines().collect::<Vec<_>>();
     let hidden = lines.len().saturating_sub(20);
@@ -60,19 +58,15 @@ pub(crate) fn bash_block_rows(
     } else {
         &lines[lines.len().saturating_sub(20)..]
     };
-    if !visible.is_empty() {
-        rows.push(Line::default());
-        for line in visible {
-            rows.push(text::line(vec![text::span(
-                theme::fg("muted"),
-                (*line).to_owned(),
-            )]));
-        }
-    }
-    let mut status = Vec::new();
-    if hidden > 0 {
-        status.push(text::line(vec![text::span(
+    for line in visible {
+        rows.push(text::line(vec![text::span(
             theme::fg("muted"),
+            (*line).to_owned(),
+        )]));
+    }
+    if hidden > 0 {
+        rows.push(text::line(vec![text::span(
+            theme::fg("dim"),
             if expanded {
                 format!("({expand_key} to collapse)")
             } else {
@@ -80,33 +74,25 @@ pub(crate) fn bash_block_rows(
             },
         )]));
     }
-    if block.cancelled {
-        status.push(text::line(vec![text::span(
-            theme::fg("warning"),
-            "(cancelled)",
-        )]));
-    } else if block.is_error
-        && let Some(code) = block.exit_code
-    {
-        status.push(text::line(vec![text::span(
-            theme::fg("error"),
-            format!("(exit {code})"),
-        )]));
-    }
     if block.truncated
         && let Some(path) = block.full_output_path.as_deref()
     {
-        status.push(text::line(vec![text::span(
+        rows.push(text::line(vec![text::span(
             theme::fg("warning"),
             format!("Output truncated. Full output: {path}"),
         )]));
     }
-    if !status.is_empty() {
-        rows.push(Line::default());
-        rows.extend(status);
-    }
-    rows.push(rule());
-    rows
+    // The outcome rides on the bottom border, the way a card carries its timer.
+    let meta = if block.cancelled {
+        Some(text::span(theme::fg("warning"), "(cancelled)"))
+    } else if block.is_error
+        && let Some(code) = block.exit_code
+    {
+        Some(text::span(theme::fg("error"), format!("(exit {code})")))
+    } else {
+        None
+    };
+    text::framed_box(vec![header], &rows, meta, theme::fg(color), None, inner)
 }
 
 fn compact_tool_summary(value: &str) -> String {

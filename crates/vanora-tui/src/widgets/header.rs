@@ -1,75 +1,171 @@
-//! The rows that open the transcript document: the Vanora wordmark, version, the global key hints,
-//! and the onboarding lines.
+//! The welcome block that opens the transcript document: the Vanora mark and wordmark, the
+//! version, the onboarding line, the global key hints, and the resources the session loaded.
 
-use ratatui::text::Line;
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span},
+};
 
-use crate::{App, keymap, theme, widgets::text};
+use crate::{App, display_width, keymap, theme, widgets::text};
 
-/// The rows that open the transcript: a blank row, the Vanora wordmark with the version, the
-/// compact key hints, the startup-help hint, a blank row, and the onboarding line, then two rows per
-/// non-empty startup resource group (the `[Name]` title and its dim list), a blank row between the
-/// groups, and a closing blank row. Pi spaces the startup block off the rows around it the same way.
-/// `quietStartup` returns no rows at all, the blank rows included, so the progress summary follows
-/// the tab strip directly.
-pub(crate) fn header(app: &App) -> Vec<Line<'static>> {
+/// The Vanora mark: a "V" drawn in half blocks, three rows tall.
+const MARK: [&str; 3] = ["██     ██", " ▀█▄ ▄█▀ ", "   ▀█▀   "];
+/// The columns the mark takes, gap included, in front of the text beside it.
+const MARK_WIDTH: usize = 9 + 3;
+/// The narrowest document the mark is drawn in; a narrower one gets the text alone.
+const MARK_MIN_WIDTH: usize = 48;
+/// The theme ramp the mark is tinted with, from its top-left to its bottom-right corner.
+const MARK_RAMP: [&str; 4] = [
+    "thinkingLow",
+    "thinkingMedium",
+    "thinkingHigh",
+    "thinkingXhigh",
+];
+/// The column the resource names start in, so the group labels line up.
+const RESOURCE_LABEL_WIDTH: usize = 10;
+
+/// One row of the mark, each cell tinted by its distance along the diagonal.
+fn mark_row(row: usize) -> Vec<Span<'static>> {
+    let cells = MARK[row].chars().collect::<Vec<_>>();
+    let span_count = cells.len() + MARK.len();
+    cells
+        .into_iter()
+        .enumerate()
+        .map(|(column, cell)| {
+            let step = (column + row * 2) * MARK_RAMP.len() / span_count;
+            let token = MARK_RAMP[step.min(MARK_RAMP.len() - 1)];
+            text::span(
+                theme::fg(token).add_modifier(Modifier::BOLD),
+                cell.to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The global keys, each named in the accent color with what it does in dim text.
+fn key_hints(app: &App) -> Vec<Span<'static>> {
+    let keymap = app.keymap.current();
+    let hints = [
+        ("/".to_owned(), "commands"),
+        ("!".to_owned(), "shell"),
+        (keymap.display_keys(keymap::APP_INTERRUPT), "interrupt"),
+        (keymap.display_keys(keymap::APP_EXIT), "exit"),
+        (keymap.display_keys(keymap::TOOLS_EXPAND), "more"),
+    ];
+    let mut spans = Vec::new();
+    for (index, (key, label)) in hints.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(text::span(theme::fg("dim"), "  "));
+        }
+        spans.push(text::span(theme::fg("accent"), key.to_lowercase()));
+        spans.push(text::span(theme::fg("dim"), format!(" {label}")));
+    }
+    spans
+}
+
+/// The rows that open the transcript.
+///
+/// A blank row, then the mark with the wordmark and version, the onboarding line and the key hints
+/// beside it, a blank row, one row per non-empty startup resource group (its label, then its
+/// names), and a closing blank row. `quietStartup` returns no rows at all, the blank rows
+/// included, so the transcript follows the tab strip directly.
+pub(crate) fn header(app: &App, width: usize) -> Vec<Line<'static>> {
     if app.quiet_startup {
         return Vec::new();
     }
     let version = env!("CARGO_PKG_VERSION");
-    let keymap = app.keymap.current();
-    let hint = format!(
-        "{} interrupt · {}/{} clear/exit · / commands · ! bash · {} more",
-        keymap.display_keys(keymap::APP_INTERRUPT),
-        keymap.display_keys(keymap::APP_CLEAR),
-        keymap.display_keys(keymap::APP_EXIT),
-        keymap.display_keys(keymap::TOOLS_EXPAND),
-    );
-    let help = format!(
-        "Press {} to show full startup help and loaded resources.",
-        keymap.display_keys(keymap::TOOLS_EXPAND)
-    );
-    let mut lines = vec![
-        text::line(Vec::new()),
-        text::line(vec![
-            text::plain(" "),
-            text::span(theme::fg("accent"), "Vanora"),
-            text::plain("  "),
-            text::span(theme::fg("dim"), format!("v{version}")),
-        ]),
-        text::line(vec![text::plain(" "), text::span(theme::fg("muted"), hint)]),
-        text::line(vec![text::plain(" "), text::span(theme::fg("dim"), help)]),
-        text::line(vec![text::plain(" ")]),
-        text::line(vec![
-            text::plain(" "),
-            text::span(
-                theme::fg("dim"),
-                "Vanora can explain its own features and look up its docs. Ask it how to use or extend Vanora.",
-            ),
-        ]),
+    let with_mark = width >= MARK_MIN_WIDTH;
+    let text_rows: [Vec<Span<'static>>; 3] = [
+        vec![
+            text::span(theme::fg("text").add_modifier(Modifier::BOLD), "Vanora"),
+            text::span(theme::fg("dim"), format!("  v{version}")),
+        ],
+        vec![text::span(
+            theme::fg("muted").add_modifier(Modifier::ITALIC),
+            "Ask it how to use or extend Vanora; it can read its own docs.",
+        )],
+        key_hints(app),
     ];
-    for (index, (label, names)) in app
+    let mut lines = vec![text::line(Vec::new())];
+    for (row, spans) in text_rows.into_iter().enumerate() {
+        let mut line = vec![text::plain(" ")];
+        if with_mark {
+            line.extend(mark_row(row));
+            line.push(text::plain(" ".repeat(MARK_WIDTH - 9)));
+        }
+        line.extend(spans);
+        lines.push(text::line(line));
+    }
+    let groups = app
         .startup_resources
         .iter()
         .filter(|(_, names)| !names.is_empty())
-        .enumerate()
-    {
-        if index > 0 {
-            lines.push(text::line(Vec::new()));
-        }
-        lines.push(text::line(vec![text::span(
-            theme::fg("mdHeading"),
-            format!("[{label}]"),
-        )]));
-        lines.push(text::line(vec![text::span(
-            theme::fg("dim"),
-            format!("  {}", startup_resource_text(names)),
-        )]));
+        .collect::<Vec<_>>();
+    if !groups.is_empty() {
+        lines.push(text::line(Vec::new()));
+    }
+    let indent = if with_mark { MARK_WIDTH + 1 } else { 1 };
+    for (label, names) in groups {
+        let label = label.to_lowercase();
+        let padding = RESOURCE_LABEL_WIDTH
+            .saturating_sub(display_width(&label))
+            .max(1);
+        lines.push(text::line(vec![
+            text::plain(" ".repeat(indent)),
+            text::span(theme::fg("mdHeading"), label),
+            text::plain(" ".repeat(padding)),
+            text::span(theme::fg("dim"), startup_resource_text(names)),
+        ]));
     }
     lines.push(text::line(Vec::new()));
     lines
 }
 
-/// One resource group's dim list row content: every name joined with `, `.
+/// What a fullscreen exit leaves in the terminal: the mark with the wordmark and version beside
+/// it, and the command that resumes the session (or why there is none to resume).
+///
+/// A terminal narrower than the mark gets the two text rows alone.
+pub(crate) fn exit_banner(session_id: Option<&str>, width: usize) -> Vec<Line<'static>> {
+    let version = env!("CARGO_PKG_VERSION");
+    let resume = match session_id {
+        Some(session_id) => vec![
+            text::span(theme::fg("muted"), "Resume with "),
+            text::span(
+                theme::fg("accent").add_modifier(Modifier::BOLD),
+                format!("vanora --resume {session_id}"),
+            ),
+        ],
+        None => vec![text::span(
+            theme::fg("muted"),
+            "This session was not saved, so there is nothing to resume.",
+        )],
+    };
+    let text_rows: [Vec<Span<'static>>; 3] = [
+        vec![
+            text::span(theme::fg("text").add_modifier(Modifier::BOLD), "Vanora"),
+            text::span(theme::fg("dim"), format!("  v{version}")),
+        ],
+        resume,
+        Vec::new(),
+    ];
+    let with_mark = width >= MARK_MIN_WIDTH;
+    text_rows
+        .into_iter()
+        .enumerate()
+        .filter(|(row, spans)| with_mark || !spans.is_empty() || *row == 0)
+        .map(|(row, spans)| {
+            let mut line = vec![text::plain(" ")];
+            if with_mark {
+                line.extend(mark_row(row));
+                line.push(text::plain(" ".repeat(MARK_WIDTH - 9)));
+            }
+            line.extend(spans);
+            text::line(line)
+        })
+        .collect()
+}
+
+/// One resource group's names joined with `, `.
 ///
 /// The row is not capped, so a large catalog stays one row that the row painter clips to the
 /// terminal width instead of wrapping or hiding names behind a `+N more` counter.
@@ -118,30 +214,35 @@ mod tests {
     }
 
     #[test]
-    fn startup_block_is_spaced_off_the_rows_around_it() {
+    fn the_welcome_block_is_spaced_off_the_rows_around_it() {
         init_test_theme();
-        let lines = header(&test_app());
+        let lines = header(&test_app(), 100);
         assert_eq!(
             lines.len(),
-            7,
-            "a blank row above and below the five text rows"
+            5,
+            "a blank row above and below the three mark rows"
         );
+        assert!(is_blank(&lines[0]));
+        assert!(is_blank(&lines[4]));
+        assert!(row_text(&lines[1]).contains("Vanora"));
+        assert!(row_text(&lines[1]).contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(row_text(&lines[3]).contains("commands"));
         assert!(
-            is_blank(&lines[0]),
-            "the tab strip is followed by a blank row"
+            row_text(&lines[1]).starts_with(" ██"),
+            "the mark leads the wordmark: {:?}",
+            row_text(&lines[1])
         );
-        assert!(
-            is_blank(&lines[6]),
-            "the progress summary follows a blank row"
+    }
+
+    #[test]
+    fn a_narrow_document_drops_the_mark_but_keeps_the_text() {
+        init_test_theme();
+        let lines = header(&test_app(), 40);
+        assert_eq!(
+            row_text(&lines[1]).trim_start(),
+            format!("Vanora  v{}", env!("CARGO_PKG_VERSION"))
         );
-        assert!(
-            [1, 2, 3, 5].iter().all(|index| !is_blank(&lines[*index])),
-            "the wordmark, key hints, help hint, and onboarding stay in between"
-        );
-        assert!(
-            is_blank(&lines[4]),
-            "the onboarding line keeps its blank row above"
-        );
+        assert!(!lines.iter().any(|line| row_text(line).contains('█')));
     }
 
     #[test]
@@ -149,11 +250,14 @@ mod tests {
         init_test_theme();
         let mut app = test_app();
         app.quiet_startup = true;
-        assert!(header(&app).is_empty(), "no rows, so the blank rows go too");
+        assert!(
+            header(&app, 100).is_empty(),
+            "no rows, so the blank rows go too"
+        );
     }
 
     #[test]
-    fn each_resource_group_takes_a_title_row_and_an_indented_dim_list_row() {
+    fn each_resource_group_takes_one_aligned_row() {
         init_test_theme();
         let app = app_with_resources(vec![
             ("Context", vec!["AGENTS.md".to_owned()]),
@@ -161,46 +265,34 @@ mod tests {
             ("Prompts", Vec::new()),
             ("Themes", vec!["dark".to_owned()]),
         ]);
-        let lines = header(&app);
-        assert_eq!(
-            lines.len(),
-            7 + 3 * 2 + 2,
-            "two rows and a separator per group"
-        );
-        assert_eq!(row_text(&lines[6]), "[Context]");
-        assert_eq!(lines[6].spans[0].style.fg, theme::fg("mdHeading").fg);
-        assert_eq!(row_text(&lines[7]), "  AGENTS.md");
-        assert_eq!(lines[7].spans[0].style.fg, theme::fg("dim").fg);
-        assert!(is_blank(&lines[8]), "a blank row separates the groups");
-        assert_eq!(row_text(&lines[9]), "[Skills]");
-        assert_eq!(row_text(&lines[10]), "  alpha, beta");
-        assert!(is_blank(&lines[11]));
-        assert_eq!(row_text(&lines[12]), "[Themes]");
-        assert_eq!(row_text(&lines[13]), "  dark");
-        assert!(
-            is_blank(&lines[14]),
-            "the progress summary follows a blank row"
-        );
+        let lines = header(&app, 100);
+        assert_eq!(lines.len(), 5 + 1 + 3, "a separator and one row per group");
+        let rows = lines[5..8].iter().map(row_text).collect::<Vec<_>>();
+        assert_eq!(rows[0].trim(), "context   AGENTS.md");
+        assert_eq!(rows[1].trim(), "skills    alpha, beta");
+        assert_eq!(rows[2].trim(), "themes    dark");
+        let label = lines[5]
+            .spans
+            .iter()
+            .find(|span| span.content == "context")
+            .expect("the group label");
+        assert_eq!(label.style.fg, theme::fg("mdHeading").fg);
+        assert!(is_blank(&lines[8]), "the transcript follows a blank row");
     }
 
     #[test]
     fn a_long_resource_list_stays_one_row_and_is_clipped_to_the_width() {
         init_test_theme();
         let app = app_with_resources(vec![("Skills", names(40))]);
-        let lines = header(&app);
-        assert_eq!(lines.len(), 7 + 2, "no name cap adds no row");
-        let list = &lines[7];
+        let lines = header(&app, 100);
+        let list = &lines[5];
         let full = row_text(list);
-        assert!(full.starts_with("  name-0, name-1"));
         assert!(full.ends_with("name-39"));
-        assert!(
-            crate::display_width(&full) > 20,
-            "the row is wider than the terminal it is painted into"
-        );
+        assert!(crate::display_width(&full) > 100);
         assert_eq!(
-            painted_row(list, 20),
-            full.chars().take(20).collect::<String>(),
-            "the row is clipped at the right edge, not wrapped or shortened"
+            crate::display_width(painted_row(list, 30).trim_end()),
+            30,
+            "the row is clipped at the right edge, not wrapped"
         );
     }
 
@@ -209,5 +301,42 @@ mod tests {
         let catalog = names(10);
         assert_eq!(startup_resource_text(&catalog), catalog.join(", "));
         assert_eq!(startup_resource_text(&[]), "");
+    }
+
+    #[test]
+    fn the_exit_banner_is_the_mark_with_the_resume_command() {
+        init_test_theme();
+        let rows = exit_banner(Some("0198-abcd"), 100)
+            .iter()
+            .map(row_text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows.len(),
+            3,
+            "the mark's three rows and nothing else: {rows:?}"
+        );
+        assert!(rows[0].starts_with(" ██"), "{rows:?}");
+        assert!(rows[0].contains(&format!("Vanora  v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(
+            rows[1].contains("Resume with vanora --resume 0198-abcd"),
+            "{rows:?}"
+        );
+
+        let unsaved = exit_banner(None, 100)
+            .iter()
+            .map(row_text)
+            .collect::<Vec<_>>();
+        assert!(unsaved[1].contains("not saved"), "{unsaved:?}");
+
+        let narrow = exit_banner(Some("0198-abcd"), 30)
+            .iter()
+            .map(row_text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            narrow.len(),
+            2,
+            "a narrow terminal gets the text alone: {narrow:?}"
+        );
+        assert!(!narrow.iter().any(|row| row.contains('█')));
     }
 }

@@ -29,6 +29,23 @@ pub(crate) struct CachedToolDetail {
     pub(crate) revision: u64,
     /// Row offset of the tool rendering inside the owning block's rows.
     pub(crate) line_offset: usize,
+    /// The rows the card painted, its trailing blank row included.
+    pub(crate) rows: usize,
+    /// Whether the collapsed card hides content the reader can focus it to scroll through.
+    pub(crate) scrollable: bool,
+    /// Where the card's viewport window sits, when the card is open in one.
+    pub(crate) viewport: Option<crate::widgets::tool_card::ViewportGeometry>,
+}
+
+/// The transcript lines one tool card covers, from its top border to its bottom border.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolCardSpan {
+    pub(crate) id: u64,
+    pub(crate) first_line: usize,
+    /// Rows from the top border to the bottom border.
+    pub(crate) rows: usize,
+    pub(crate) scrollable: bool,
+    pub(crate) viewport: Option<crate::widgets::tool_card::ViewportGeometry>,
 }
 
 pub(crate) struct CachedBlock {
@@ -418,6 +435,39 @@ impl RenderedTranscript<'_> {
         self.line_starts.last().copied().unwrap_or(0).max(1)
     }
 
+    /// The tool cards that cover any of the lines `start..end`, in transcript order.
+    pub(crate) fn tool_card_spans(&self, start: usize, end: usize) -> Vec<ToolCardSpan> {
+        let first_block = match self.line_starts.binary_search(&start) {
+            Ok(index) => index,
+            Err(index) => index.saturating_sub(1),
+        };
+        let mut spans = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate().skip(first_block) {
+            let Some(&first_line) = self.line_starts.get(index) else {
+                break;
+            };
+            if first_line >= end {
+                break;
+            }
+            let (TranscriptBlockKind::Tool(id), Some(tool)) = (block.kind, block.tools.first())
+            else {
+                continue;
+            };
+            // A card starts its block; its trailing blank row is not part of the frame.
+            let rows = tool.rows.saturating_sub(1).min(block.lines.len()).max(1);
+            if first_line + rows > start {
+                spans.push(ToolCardSpan {
+                    id,
+                    first_line,
+                    rows,
+                    scrollable: tool.scrollable,
+                    viewport: tool.viewport,
+                });
+            }
+        }
+        spans
+    }
+
     pub(crate) fn line(&self, index: usize) -> &Line<'static> {
         if self.line_starts.last().copied().unwrap_or(0) == 0 {
             return &widgets::text::EMPTY_LINE;
@@ -485,7 +535,7 @@ impl RenderedTranscript<'_> {
             let valid = plain.valid.min(rows).min(plain.rows.len());
             let text = Arc::make_mut(&mut plain.rows);
             text.truncate(valid);
-            text.extend((valid..rows).map(|index| line_text(self.line(index))));
+            text.extend((valid..rows).map(|index| widgets::text::copy_row_text(self.line(index))));
             plain.valid = rows;
         }
         Arc::clone(&plain.rows)

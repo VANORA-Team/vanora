@@ -511,7 +511,7 @@ fn markdown_bare_urls_autolink_and_hide_comments() {
 fn markdown_partial_code_fences_are_literal() {
     let rendered = render_markdown_text("```rust\nfn main() {}\n``", 80);
     let lines = plain_lines(&rendered);
-    assert_eq!(lines, ["```rust", "  fn main() {}", "```"]);
+    assert_eq!(lines, ["╭─ rust", "│ fn main() {}", "╰─"]);
 }
 
 #[test]
@@ -865,11 +865,11 @@ fn markdown_unsupported_mermaid_keeps_the_code_block() {
     assert_eq!(
         lines,
         [
-            "```mermaid",
-            "  journey",
-            "    title My day",
-            "    Make tea: 5",
-            "```",
+            "╭─ mermaid",
+            "│ journey",
+            "│   title My day",
+            "│   Make tea: 5",
+            "╰─",
         ]
     );
 }
@@ -999,13 +999,13 @@ fn markdown_mermaid_art_wider_than_the_row_falls_back() {
     assert_eq!(
         lines,
         [
-            "```mermaid",
-            "  pie",
-            "    \"Dogs\" :",
+            "╭─ mermaid",
+            "│ pie",
+            "│   \"Dogs\" :",
             "40",
-            "    \"Cats\" :",
+            "│   \"Cats\" :",
             "60",
-            "```",
+            "╰─",
         ]
     );
 }

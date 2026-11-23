@@ -161,7 +161,7 @@ pub(crate) fn append_markdown_layout(
                 layout.fence = None;
                 push_markdown_line(
                     output,
-                    &theme::foreground("mdCodeBlockBorder", "```"),
+                    &theme::foreground("mdCodeBlockBorder", super::markdown::CODE_BLOCK_CLOSE),
                     has_newline,
                 );
                 if index + 1 < lines.len() && !lines[index + 1].is_empty() {
@@ -181,14 +181,24 @@ pub(crate) fn append_markdown_layout(
                 let fence = layout.fence.as_mut().expect("fence exists");
                 highlight_code_line(line, &language, &mut fence.in_block_comment)
             };
-            push_markdown_line(output, &format!("  {highlighted}"), has_newline);
+            push_markdown_line(
+                output,
+                &format!(
+                    "{}{highlighted}",
+                    theme::foreground(
+                        "mdCodeBlockBorder",
+                        &format!("{} ", super::markdown::CODE_BLOCK_RAIL)
+                    )
+                ),
+                has_newline,
+            );
             index += 1;
             continue;
         }
 
         if let Some((fence_char, fence_len, language)) = parse_markdown_fence(line) {
             add_markdown_block_spacing(output, &mut last_was_paragraph);
-            let opening = format!("```{language}");
+            let opening = super::markdown::code_block_opening(language);
             push_markdown_line(
                 output,
                 &theme::foreground("mdCodeBlockBorder", &opening),
@@ -424,7 +434,10 @@ pub(crate) fn close_markdown_layout(
         if !accumulated_ends_with_newline {
             output.push('\n');
         }
-        output.push_str(&theme::foreground("mdCodeBlockBorder", "```"));
+        output.push_str(&theme::foreground(
+            "mdCodeBlockBorder",
+            super::markdown::CODE_BLOCK_CLOSE,
+        ));
     }
 }
 

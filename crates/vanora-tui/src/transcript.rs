@@ -48,6 +48,15 @@ pub(crate) struct Transcript {
     /// Whether a layout at another width is kept while the terminal is being resized; see
     /// [`Transcript::hold_layout_width`].
     pub(crate) hold_layout_width: std::cell::Cell<bool>,
+    /// The collapsed tool cards the reader opened into a scrollable viewport, with the first body
+    /// row each shows (`None` for the card's own starting place). A viewport stays open, at its
+    /// scroll position, after the card loses focus.
+    pub(crate) card_viewports: BTreeMap<u64, Option<usize>>,
+    /// The viewport card the wheel and Esc act on, framed as focused.
+    pub(crate) focused_card: Option<u64>,
+    /// The whole wrapped body of every open viewport, as its last render laid it out, for copying
+    /// text selected inside it.
+    pub(crate) card_viewport_rows: RefCell<HashMap<u64, Arc<Vec<Line<'static>>>>>,
 }
 
 impl Default for Transcript {
@@ -69,6 +78,9 @@ impl Default for Transcript {
             layout: RefCell::new(None),
             truncated_to: std::cell::Cell::new(None),
             hold_layout_width: std::cell::Cell::new(false),
+            card_viewports: BTreeMap::new(),
+            focused_card: None,
+            card_viewport_rows: RefCell::new(HashMap::new()),
         }
     }
 }

@@ -60,7 +60,13 @@ impl Transcript {
         request: &TranscriptRenderRequest<'_>,
         f: impl FnOnce(&RenderedTranscript<'_>) -> R,
     ) -> R {
-        let key = RenderKey::new(request);
+        let mut key = RenderKey::new(request);
+        key.viewports = self
+            .card_viewports
+            .iter()
+            .map(|(id, offset)| (*id, *offset))
+            .collect();
+        key.focused_card = self.focused_card;
         self.refresh_render_cache(&key);
         let cache = self.layout.borrow();
         let cache = cache.as_ref().expect("render cache was refreshed");
@@ -298,7 +304,11 @@ impl Transcript {
         key: &RenderKey,
     ) -> Option<usize> {
         debug_assert!(previous.differs_only_in_toggles(key));
-        if previous.expanded == key.expanded && previous.focused == key.focused {
+        if previous.expanded == key.expanded
+            && previous.focused == key.focused
+            && previous.viewports == key.viewports
+            && previous.focused_card == key.focused_card
+        {
             return None;
         }
         let mut first_rebuilt = None;
@@ -545,23 +555,42 @@ impl Transcript {
     /// A card renders again whenever its block is rebuilt, and a full layout (a new width, a theme
     /// or preference change) rebuilds every block, so the rows are not kept between layouts. The
     /// collapsed card reads only the output rows it shows, which keeps a full layout cheap.
+    #[cfg(test)] // The perf bench measures the cards one at a time.
     pub(crate) fn tool_card_rows(
         &self,
         detail_id: u64,
         detail: &ToolCallDetails,
         key: &RenderKey,
     ) -> Arc<Vec<Line<'static>>> {
-        let expanded = key.is_expanded(detail_id);
-        let focused = key.focused == Some(detail_id);
-        Arc::new(widgets::tool_card::render_with_inset(
+        Arc::new(self.tool_card(detail_id, detail, key).lines)
+    }
+
+    /// One tool card as `key` shows it: expanded, collapsed, or scrolled in its viewport. A
+    /// viewport keeps its whole wrapped body, for copying text selected inside it.
+    pub(crate) fn tool_card(
+        &self,
+        detail_id: u64,
+        detail: &ToolCallDetails,
+        key: &RenderKey,
+    ) -> widgets::tool_card::CardRows {
+        let card = widgets::tool_card::render_card(
             detail,
-            expanded,
-            focused,
+            widgets::tool_card::CardView {
+                show_details: key.is_expanded(detail_id),
+                focused: key.focused == Some(detail_id),
+                viewport: key.viewport_of(detail_id),
+                viewport_focused: key.focused_card == Some(detail_id),
+            },
             key.width,
             key.workspace_root.as_deref(),
             &key.tool_details_key,
-            0,
-        ))
+        );
+        if let Some(rows) = &card.viewport_rows {
+            self.card_viewport_rows
+                .borrow_mut()
+                .insert(detail_id, Arc::clone(rows));
+        }
+        card
     }
 
     /// Re-renders a single block by replaying the parse over its own text range.
@@ -674,6 +703,10 @@ pub(crate) struct RenderKey {
     pub(crate) expanded: Vec<u64>,
     pub(crate) all_tool_details_expanded: bool,
     pub(crate) focused: Option<u64>,
+    /// The cards open in a viewport, with each one's first row, sorted by card.
+    pub(crate) viewports: Vec<(u64, Option<usize>)>,
+    /// The viewport card that has the focus.
+    pub(crate) focused_card: Option<u64>,
     /// The palette the rows were painted in: cached spans hold resolved colours, so a theme
     /// preview, save, or reload has to lay the transcript out again.
     pub(crate) theme_generation: u64,
@@ -707,6 +740,8 @@ impl RenderKey {
             expanded,
             all_tool_details_expanded: request.all_tool_details_expanded,
             focused: request.focused,
+            viewports: Vec::new(),
+            focused_card: None,
             theme_generation: theme::generation(),
             preferences_generation: preferences::generation(),
         }
@@ -714,6 +749,14 @@ impl RenderKey {
 
     pub(crate) fn is_expanded(&self, detail_id: u64) -> bool {
         self.all_tool_details_expanded || self.expanded.binary_search(&detail_id).is_ok()
+    }
+
+    /// The first row of card `detail_id`'s viewport, when it has one open.
+    pub(crate) fn viewport_of(&self, detail_id: u64) -> Option<Option<usize>> {
+        self.viewports
+            .binary_search_by_key(&detail_id, |(id, _)| *id)
+            .ok()
+            .map(|index| self.viewports[index].1)
     }
 
     /// Whether laying the transcript out with `other` only changes which tool cards are expanded or
@@ -737,6 +780,8 @@ impl RenderKey {
             expanded: _,
             all_tool_details_expanded,
             focused: _,
+            viewports: _,
+            focused_card: _,
             theme_generation,
             preferences_generation,
         } = self;
@@ -758,6 +803,8 @@ impl RenderKey {
     fn tool_card_changes(&self, other: &Self, detail_id: u64) -> bool {
         self.is_expanded(detail_id) != other.is_expanded(detail_id)
             || (self.focused == Some(detail_id)) != (other.focused == Some(detail_id))
+            || self.viewport_of(detail_id) != other.viewport_of(detail_id)
+            || (self.focused_card == Some(detail_id)) != (other.focused_card == Some(detail_id))
     }
 
     /// Whether thinking run `run` renders its content, `hide_thinking` flipped by its own toggle.

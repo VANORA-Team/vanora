@@ -162,6 +162,7 @@ impl Transcript {
                     if let Ok(detail_id) = marker_id.parse::<u64>() {
                         if let Some(detail) = self.tool_details.get(&detail_id) {
                             atom.kind = TranscriptBlockKind::Tool(detail_id);
+                            let card = self.tool_card(detail_id, detail, key);
                             atom.tools.push(CachedToolDetail {
                                 id: detail_id,
                                 revision: self
@@ -170,8 +171,11 @@ impl Transcript {
                                     .copied()
                                     .unwrap_or(0),
                                 line_offset: 0,
+                                rows: card.lines.len(),
+                                scrollable: card.scrollable,
+                                viewport: card.viewport,
                             });
-                            atom.append(&self.tool_card_rows(detail_id, detail, key));
+                            atom.append(&card.lines);
                         } else {
                             atom.append(&widgets::text::raw_rows("[tool details unavailable]"));
                         }
@@ -561,13 +565,20 @@ pub(crate) fn wrap_transcript_block_lines(
         if !is_last && index + 1 == content.rows.len() && widgets::text::is_blank_row(row) {
             break;
         }
-        let rows = widgets::text::wrap_lines(std::slice::from_ref(row), width);
         if content.band.get(index).copied().unwrap_or(false) {
-            lines.extend(
-                rows.into_iter()
-                    .map(|row| widgets::text::user_message_band_row(row, band_width)),
-            );
+            // A user message keeps one column clear between the margin bar and its text. The
+            // column is part of the band but not of the message, so a copy leaves it out.
+            let rows =
+                widgets::text::wrap_lines(std::slice::from_ref(row), width.saturating_sub(1));
+            lines.extend(rows.into_iter().map(|mut row| {
+                row.spans.insert(
+                    0,
+                    Span::styled(" ", widgets::text::decoration(Style::default())),
+                );
+                widgets::text::user_message_band_row(row, band_width)
+            }));
         } else {
+            let rows = widgets::text::wrap_lines(std::slice::from_ref(row), width);
             lines.extend(rows.into_iter().map(|mut wrapped| {
                 wrapped.style.bg = row.style.bg;
                 wrapped

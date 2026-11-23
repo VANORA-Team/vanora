@@ -181,6 +181,7 @@ impl App {
     pub(crate) fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
+                self.working_since = Some(Instant::now());
                 self.clear_retry_status();
                 self.streaming_tool_calls.clear();
                 self.retry_stream_start_offset = None;
@@ -417,6 +418,7 @@ impl App {
                 self.finish_assistant_markdown();
             }
             AgentEvent::AgentEnd => {
+                self.working_since = None;
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
@@ -428,6 +430,7 @@ impl App {
                 }
             }
             AgentEvent::AgentCancelled => {
+                self.working_since = None;
                 self.clear_retry_status();
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();

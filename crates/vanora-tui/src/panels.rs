@@ -36,7 +36,7 @@ pub(crate) fn plan_step_line(first: bool, item: &TodoItem) -> String {
         "    ".to_owned()
     };
     let (marker, marker_token, text_token) = match item.status {
-        TodoStatus::Completed => ("✔", "success", "dim"),
+        TodoStatus::Completed => ("✓", "success", "dim"),
         TodoStatus::InProgress => ("□", "accent", "text"),
         TodoStatus::Pending => ("□", "dim", "dim"),
         TodoStatus::Blocked => ("!", "error", "text"),

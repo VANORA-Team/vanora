@@ -34,8 +34,16 @@ use crate::{
 /// already keeps the pickers closed.
 pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines = transcript_document(app, width);
-    push_dock_blocks(&mut lines, app, width);
+    push_dock_blocks(&mut lines, app, picker_inner_width(width));
     lines
+}
+
+/// The columns a picker's frame takes around its rows: `│ ` on the left and ` │` on the right.
+const PICKER_FRAME_COLUMNS: u16 = 4;
+
+/// The width a docked picker lays its rows out in, inside its frame.
+fn picker_inner_width(width: u16) -> u16 {
+    width.saturating_sub(PICKER_FRAME_COLUMNS).max(1)
 }
 
 /// The rows the transcript document appends after the history: the streamed tool calls and the
@@ -67,7 +75,7 @@ pub(crate) fn transcript_dock(
 /// Builds the dock rows and their mouse hits from the live picker state.
 fn dock_rows(app: &App, width: u16, output_width: usize) -> (Vec<Line<'static>>, DockPickerRows) {
     let mut lines = Vec::new();
-    let rows = push_dock_blocks(&mut lines, app, width);
+    let rows = push_dock_blocks(&mut lines, app, picker_inner_width(width));
     wrap_dock_rows(&lines, rows, output_width)
 }
 
@@ -163,8 +171,9 @@ fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) {
     }
 }
 
-/// The `!` command still running: pi's bordered box, command row, the live output tail, and the
-/// loader line with the cancel key.
+/// The `!` command still running: the command in the frame's top border, the live output tail
+/// inside it, and the spinner with the cancel key in its bottom border, the frame a finished
+/// command keeps.
 fn live_bash(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(bash) = &app.live_bash else {
         return Vec::new();
@@ -175,37 +184,37 @@ fn live_bash(app: &App, width: u16) -> Vec<Line<'static>> {
     } else {
         "bashMode"
     };
-    let width = usize::from(width.max(1));
-    let rule = || text::line(vec![text::span(theme::fg(color), "─".repeat(width))]);
-    let mut rows = vec![rule()];
-    let mut header = vec![text::span(
-        theme::fg(color),
+    let inner = usize::from(width.max(1)).max(12) - text::FRAME_COLUMNS;
+    let header = text::span(
+        theme::fg(color).add_modifier(Modifier::BOLD),
         format!("$ {}", sanitize_single_line(&bash.command)),
-    )];
-    header[0].style = header[0].style.add_modifier(Modifier::BOLD);
-    rows.push(text::line(header));
+    );
     let output = sanitize_terminal_text(&bash.output);
-    let lines = output.lines().collect::<Vec<_>>();
-    if !lines.is_empty() {
-        rows.push(blank_row());
-        for line in lines.iter().rev().take(20).rev() {
-            rows.push(text::line(vec![text::span(
-                theme::fg("muted"),
-                (*line).to_owned(),
-            )]));
-        }
-    }
+    let rows = output
+        .lines()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| text::line(vec![text::span(theme::fg("muted"), line.to_owned())]))
+        .collect::<Vec<_>>();
     let cancel = primary_display_keys(&app.keymap.current(), keymap::SELECT_CANCEL);
     let spinner = SPINNER[app.spinner_frame % SPINNER.len()];
-    rows.push(text::line(vec![
-        text::span(theme::fg(color), spinner),
-        text::span(
+    let mut framed = text::framed_box(
+        vec![header],
+        &rows,
+        Some(text::span(
             theme::fg("muted"),
-            format!(" Running... ({cancel} to cancel)"),
-        ),
-    ]));
-    rows.push(rule());
-    rows
+            format!("{spinner} Running... ({cancel} to cancel)"),
+        )),
+        theme::fg(color),
+        None,
+        inner,
+    );
+    // The dock adds its own blank row after the block.
+    framed.pop();
+    framed
 }
 
 /// Appends the rows the dock pins above the editor, recording the rows a mouse event can hit.
@@ -347,15 +356,35 @@ impl PickerBlock {
         }
     }
 
-    /// Frames the block the way pi's docked pickers are: one full-width rule above the first row
-    /// and one below the last. An empty block gets no frame, and the top rule moves every item
-    /// offset down by one.
+    /// Frames the block in a rounded box whose rows are `width` columns wide: a top border above
+    /// the first row, a rail on either side of every row and a bottom border below the last. An
+    /// empty block gets no frame, and the top border moves every item offset down by one.
     fn framed(mut self, width: u16) -> Self {
         if self.rows.is_empty() {
             return self;
         }
-        self.rows.insert(0, picker_border_row(width));
-        self.rows.push(picker_border_row(width));
+        let inner = usize::from(width.max(1));
+        let border = theme::fg("borderAccent");
+        let rail = |row: Line<'static>| {
+            let row = text::clip(row, u16::try_from(inner).unwrap_or(u16::MAX));
+            let used = text::line_width(&row);
+            let mut spans = vec![text::span(border, "│ ")];
+            spans.extend(row.spans);
+            spans.push(text::plain(" ".repeat(inner.saturating_sub(used))));
+            spans.push(text::span(border, " │"));
+            text::line(spans)
+        };
+        let mut rows = Vec::with_capacity(self.rows.len() + 2);
+        rows.push(text::line(vec![text::span(
+            border,
+            format!("╭{}╮", "─".repeat(inner + 2)),
+        )]));
+        rows.extend(self.rows.into_iter().map(rail));
+        rows.push(text::line(vec![text::span(
+            border,
+            format!("╰{}╯", "─".repeat(inner + 2)),
+        )]));
+        self.rows = rows;
         for (offset, _) in &mut self.items {
             *offset += 1;
         }
@@ -418,7 +447,7 @@ fn blank_row() -> Line<'static> {
     text::line(Vec::new())
 }
 
-/// pi's docked rule: one full-width row of `─` in the border colour.
+/// A full-width rule in the border colour, the separator a picker draws between its parts.
 fn picker_border_row(width: u16) -> Line<'static> {
     text::line(vec![text::span(
         theme::fg("border"),
@@ -589,16 +618,19 @@ fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
             rows.push(blank_row());
         }
         // A partial JSON argument cannot be parsed as a value; the card still paints the call's
-        // title and pending background, and the raw arguments stay available in the detail view.
+        // title and its running frame. The raw arguments stay behind the detail view, so the
+        // collapsed card never prints half-written JSON.
         let input = crate::partial_tool_input(&call.arguments);
         let detail = ToolCallDetails {
             name: call.name.clone(),
             input,
             output: None,
             output_newlines: 0,
-            preview_details: Some(serde_json::json!({
-                "arguments": streaming_arguments_preview(&call.arguments)
-            })),
+            preview_details: app.show_streaming_tool_details.then(|| {
+                serde_json::json!({
+                    "arguments": streaming_arguments_preview(&call.arguments)
+                })
+            }),
             result_details: None,
             finished: false,
             output_truncated: false,
@@ -2613,17 +2645,17 @@ fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {
     rows
 }
 
-/// The login panel rows framed the way pi's docked login components are: one full-width rule
-/// above the content and one below. The leading separator row and trailing blank row the panel
-/// carries stay outside the frame, and an empty panel gets no frame.
+/// The login panel rows framed like every docked picker: a rounded box around the content. The
+/// leading separator row and trailing blank row the panel carries stay outside the frame, and an
+/// empty panel gets no frame.
 fn login_panel(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(mut panel) = login::render_panel(app) else {
         return Vec::new();
     };
     let last = panel.len().saturating_sub(1);
     if last > 1 {
-        panel.insert(last, picker_border_row(width));
-        panel.insert(1, picker_border_row(width));
+        let content = panel[1..last].to_vec();
+        panel.splice(1..last, PickerBlock::new(content).framed(width).rows);
     }
     panel
 }
@@ -2638,7 +2670,7 @@ mod tests {
     use ratatui::text::Line;
 
     use super::*;
-    use crate::widgets::{equivalence, init_test_theme, text};
+    use crate::widgets::{init_test_theme, text};
     use crate::{
         BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, BranchSummaryEditor,
         BranchSummaryPicker, EntryId, InteractionKind, ModelCatalogRefreshRequest, ModelScope,
@@ -2647,13 +2679,8 @@ mod tests {
         SessionPicker, SessionPickerItem, SessionRenameEditor, SessionScope, SessionSort,
         SessionTreeFilter, SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall,
         ThemePicker, ThinkingLevel, ThinkingPicker, TreeLabelEditor, TreeRow, TreeTextRun,
-        TrustPicker, UiInteractionRequest, filtered_model_picker_items, overlay_lines,
-        scoped_model_key, wrap_text,
+        TrustPicker, UiInteractionRequest, overlay_lines, scoped_model_key,
     };
-
-    /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
-    /// partial line that the overlay's separator newline terminates.
-    const BODIES: [&str; 2] = ["alpha\nbeta\n", "alpha\nbeta\npartial"];
 
     /// The list positions every picker case covers.
     const SELECTIONS: [(&str, usize); 3] = [("first", 0), ("middle", 1), ("last", 2)];
@@ -3392,29 +3419,6 @@ mod tests {
     }
 
     #[test]
-    fn overlay_rows_match_the_frozen_ansi_overlay() {
-        let cases = overlay_cases();
-        assert_eq!(cases.len(), 54, "every overlay state stays covered");
-        for (label, app) in cases {
-            for width in WIDTHS {
-                let legacy = legacy_transcript_overlay(&app, frame_width(width));
-                let rows = overlay_lines(&transcript_overlay(&app, frame_width(width)), width);
-                for body in BODIES {
-                    let expected = wrap_text(&format!("{body}{legacy}"), width);
-                    let mut lines = text::wrap_ansi(body, width);
-                    lines.extend(rows.iter().cloned());
-                    equivalence::assert_same_rows(
-                        &format!("{label} · body {body:?} · width {width}"),
-                        &lines,
-                        &expected,
-                        frame_width(width),
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn a_streaming_tool_call_paints_its_tool_card_without_a_preparing_block() {
         init_test_theme();
         let mut app = app_with(|app| {
@@ -3507,28 +3511,30 @@ mod tests {
         assert_eq!(
             login_panel(&app, width).len(),
             unframed.len() + 2,
-            "the frame adds one rule above and one below the panel rows"
+            "the frame adds one border above and one below the panel rows"
         );
         assert_eq!(
             row_text(&rows[panel.start]),
-            border,
-            "the panel opens with a full-width top border"
+            format!("╭{}╮", "─".repeat(78)),
+            "the panel opens with a rounded top border"
         );
         assert_eq!(
             row_text(&rows[panel.end - 1]),
-            border,
-            "the panel closes with a full-width bottom border"
+            format!("╰{}╯", "─".repeat(78)),
+            "the panel closes with a rounded bottom border"
         );
-        assert_eq!(
-            rows[panel.clone()]
+        assert!(
+            rows[panel.start + 1..panel.end - 1]
                 .iter()
-                .filter(|row| row_text(row) == border)
-                .count(),
-            2,
-            "the panel draws one border above and one below"
+                .all(|row| row_text(row).starts_with("│ ") && row_text(row).ends_with(" │")),
+            "every panel row sits between the rails"
         );
         let title_row = row_text(&rows[panel.start + 1]);
-        assert_eq!(title_row, "Login", "the plain title follows the top border");
+        assert_eq!(
+            title_row.trim_end_matches(['│', ' ']),
+            "│ Login",
+            "the plain title follows the top border"
+        );
         assert!(
             !title_row.contains("──"),
             "the title carries no rule of its own: {title_row:?}"
@@ -3578,14 +3584,47 @@ mod tests {
         assert_eq!(rows.len(), overlay.len() - 1);
         assert_eq!(
             row_text(&rows[0]),
-            "─".repeat(80),
+            format!("╭{}╮", "─".repeat(78)),
             "the top border starts the wrapped rows"
         );
         assert_eq!(
-            row_text(&rows[1]),
-            "Thinking level",
+            row_text(&rows[1]).trim_end_matches(['│', ' ']),
+            "│ Thinking level",
             "the plain title follows the top border"
         );
+    }
+
+    #[test]
+    fn every_overlay_state_frames_its_panels_inside_the_width() {
+        let cases = overlay_cases();
+        assert_eq!(cases.len(), 54, "every overlay state stays covered");
+        for (label, app) in cases {
+            for width in WIDTHS {
+                let rows = overlay_lines(&transcript_overlay(&app, frame_width(width)), width);
+                let mut inside = false;
+                for row in &rows {
+                    let text = row_text(row);
+                    assert!(
+                        text::line_width(row) <= width,
+                        "{label} · width {width}: {text:?} overflows"
+                    );
+                    if text.starts_with('╭') && text.ends_with('╮') {
+                        assert!(!inside, "{label}: a panel opens inside another");
+                        inside = true;
+                    } else if text.starts_with('╰') && text.ends_with('╯') {
+                        assert!(inside, "{label}: a panel closes that never opened");
+                        inside = false;
+                    } else if inside {
+                        assert!(
+                            text.starts_with("│ ") && text.ends_with(" │"),
+                            "{label} · width {width}: {text:?} sits between the rails"
+                        );
+                        assert_eq!(text::line_width(row), width, "{label}: {text:?}");
+                    }
+                }
+                assert!(!inside, "{label}: every panel closes");
+            }
+        }
     }
 
     #[test]
@@ -3609,13 +3648,14 @@ mod tests {
                 .map(|(range, _)| range.clone())
                 .unwrap_or_else(|| panic!("{target:?} paints no panel")),
             None => {
+                let _ = border;
                 let first = rows
                     .iter()
-                    .position(|row| row_text(row) == border)
+                    .position(|row| row_text(row).starts_with('╭'))
                     .expect("the picker paints a top border");
                 let last = rows
                     .iter()
-                    .rposition(|row| row_text(row) == border)
+                    .rposition(|row| row_text(row).starts_with('╰'))
                     .expect("the picker paints a bottom border");
                 first..last + 1
             }
@@ -3626,7 +3666,7 @@ mod tests {
     fn every_picker_paints_a_border_above_and_below_a_plain_title() {
         init_test_theme();
         let width = 80u16;
-        let border = "─".repeat(usize::from(width));
+        let border = String::new();
         let cases = [
             (
                 "thinking",
@@ -3756,21 +3796,22 @@ mod tests {
             let panel = picker_panel_rows(&rows, &hits, target, &border);
             assert_eq!(
                 row_text(&rows[panel.start]),
-                border,
-                "{label}: the panel opens with a full-width top border"
+                format!("╭{}╮", "─".repeat(usize::from(width) - 2)),
+                "{label}: the panel opens with a rounded top border"
             );
             assert_eq!(
                 row_text(&rows[panel.end - 1]),
-                border,
-                "{label}: the panel closes with a full-width bottom border"
+                format!("╰{}╯", "─".repeat(usize::from(width) - 2)),
+                "{label}: the panel closes with a rounded bottom border"
             );
+            let inner_rule = format!("│ {} │", "─".repeat(usize::from(width) - 4));
             assert_eq!(
                 rows[panel.clone()]
                     .iter()
-                    .filter(|row| row_text(row) == border)
+                    .filter(|row| row_text(row) == inner_rule)
                     .count(),
-                if label == "tree" { 3 } else { 2 },
-                "{label}: the picker draws its frame, and the tree its separate search rule"
+                usize::from(label == "tree"),
+                "{label}: only the tree draws a rule inside its frame, under its search"
             );
             let title_row = row_text(&rows[panel.start + 1]);
             assert!(
@@ -5648,621 +5689,6 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
-    }
-
-    /// The ANSI form of one session-picker row, built from the runs the line builder paints.
-    fn legacy_row(runs: &[RowRun]) -> String {
-        runs.iter()
-            .map(|run| {
-                let styled = theme::styled(run.foreground, run.background, &run.text);
-                let styled = if run.bold {
-                    format!("\x1b[1m{styled}\x1b[22m")
-                } else {
-                    styled
-                };
-                if run.reversed {
-                    format!("\x1b[7m{styled}\x1b[27m")
-                } else {
-                    styled
-                }
-            })
-            .collect()
-    }
-
-    /// The ANSI form of one select-list row, built from the content the line builder paints.
-    fn legacy_select_row(
-        cursor: &str,
-        label: &str,
-        description: &str,
-        selected: bool,
-        width: u16,
-    ) -> String {
-        let content = select_row_content(cursor, label, description, selected, width);
-        if selected {
-            let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
-            theme::styled(
-                Some("text"),
-                Some("selectedBg"),
-                &format!("{content}{}", " ".repeat(padding)),
-            )
-        } else {
-            theme::foreground("muted", &content)
-        }
-    }
-
-    /// The ANSI form of one settings row, built from the content the line builder paints.
-    fn legacy_settings_row(
-        label: &str,
-        value: &str,
-        label_width: usize,
-        selected: bool,
-        width: u16,
-    ) -> String {
-        let content = settings_row_content(label, value, label_width, selected, width);
-        if selected {
-            theme::foreground("accent", &content)
-        } else {
-            theme::foreground("muted", &content)
-        }
-    }
-
-    /// The ANSI form of one picker footer hint row, built from the content the line builder
-    /// paints.
-    fn legacy_hint_row(app: &App, width: u16, hints: &[PickerHint]) -> String {
-        format!("{}\n", text::to_ansi(&[hint_row(app, width, hints)]))
-    }
-
-    /// The ANSI form of the fork list's footer hint row.
-    fn legacy_fork_hint_row(app: &App, width: u16) -> String {
-        theme::foreground(
-            "muted",
-            &format!(
-                "{}\n",
-                text::clip_text(&fork_hint_content(app), usize::from(width.max(1)))
-            ),
-        )
-    }
-
-    fn legacy_model_picker_scope_row(scope: ModelScope) -> String {
-        let active = |text: &str| theme::foreground("accent", text);
-        let inactive = |text: &str| theme::foreground("muted", text);
-        let all = if scope == ModelScope::All {
-            active("all")
-        } else {
-            inactive("all")
-        };
-        let scoped = if scope == ModelScope::Scoped {
-            active("scoped")
-        } else {
-            inactive("scoped")
-        };
-        format!(
-            "{}{}{}{}",
-            theme::foreground("muted", "Scope: "),
-            all,
-            theme::foreground("muted", " | "),
-            scoped
-        )
-    }
-
-    fn legacy_model_picker_row(
-        app: &App,
-        item: &crate::PromptAutocompleteItem,
-        selected: bool,
-        width: u16,
-    ) -> String {
-        let content = model_picker_row_content(app, item, selected, width);
-        if selected {
-            let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
-            theme::styled(
-                Some("text"),
-                Some("selectedBg"),
-                &format!("{content}{}", " ".repeat(padding)),
-            )
-        } else {
-            theme::foreground("muted", &content)
-        }
-    }
-
-    /// The ANSI form of one picker border row and the blank row its block trails.
-    fn legacy_picker_border(width: u16) -> String {
-        format!(
-            "{}\n",
-            theme::foreground("border", &"─".repeat(usize::from(width.max(1))))
-        )
-    }
-
-    /// The login panel's ANSI rows with the rules `login_panel` paints above and below the
-    /// content, inside the panel's leading separator and trailing newline rows.
-    fn legacy_login_panel(app: &App, width: u16) -> Option<String> {
-        let panel = login::render_panel(app)?;
-        let mut rows = text::to_ansi(&panel)
-            .split('\n')
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let last = rows.len().saturating_sub(1);
-        if last > 1 {
-            let border = theme::foreground("border", &"─".repeat(usize::from(width.max(1))));
-            rows.insert(last, border.clone());
-            rows.insert(1, border);
-        }
-        Some(rows.join("\n"))
-    }
-
-    /// The ANSI overlay string the row builders replaced, frozen as the oracle's expectation.
-    ///
-    /// Copied verbatim from `draw` before the conversion: it concatenates the same blocks, in the
-    /// same order, into one string.
-    fn legacy_transcript_overlay(app: &App, width: u16) -> String {
-        let mut overlay = String::new();
-        if app.access_panel.is_none() && app.durable_panel.is_none() {
-            let rows = streaming_tool_calls(app, width);
-            if !rows.is_empty() {
-                overlay.push_str(&text::to_ansi(&rows));
-            }
-        }
-        // The interaction is painted by the dock above the editor, not by the document, so the
-        // overlay carries no interaction rows: asking a question never moves the history.
-        if let Some(picker) = &app.thinking_picker {
-            overlay.push('\n');
-            overlay.push_str(&legacy_picker_border(width));
-            overlay.push_str(&theme::foreground("accent", "Thinking level\n"));
-            let current = match app.thinking_selection {
-                ThinkingSelection::Unspecified => None,
-                selection => Some(thinking_selection_label(selection)),
-            };
-            for (index, item) in picker.items.iter().enumerate() {
-                let description = thinking_level_description(&item.value);
-                let description = if current == Some(item.value.as_str()) {
-                    if description.is_empty() {
-                        "current".to_owned()
-                    } else {
-                        format!("{description} · current")
-                    }
-                } else {
-                    description.to_owned()
-                };
-                overlay.push_str(&legacy_select_row(
-                    SELECT_CURSOR,
-                    &item.value,
-                    &description,
-                    index == picker.selected,
-                    width,
-                ));
-                overlay.push('\n');
-            }
-            overlay.push_str(&legacy_hint_row(app, width, &thinking_picker_hints()));
-            overlay.push_str(&legacy_picker_border(width));
-        }
-        if let Some(picker) = &app.theme_picker {
-            overlay.push('\n');
-            overlay.push_str(&legacy_picker_border(width));
-            overlay.push_str(&theme::foreground("accent", "Theme\n"));
-            for (index, setting) in picker.items.iter().enumerate() {
-                let (label, description) = theme_picker_item(setting);
-                overlay.push_str(&legacy_select_row(
-                    SELECT_CURSOR,
-                    &label,
-                    &description,
-                    index == picker.selected,
-                    width,
-                ));
-                overlay.push('\n');
-            }
-            overlay.push_str(&legacy_hint_row(app, width, &theme_picker_hints()));
-            overlay.push_str(&legacy_picker_border(width));
-        }
-        if let Some(picker) = &app.session_picker {
-            overlay.push('\n');
-            overlay.push_str(&legacy_picker_border(width));
-            overlay.push_str(&legacy_row(&session_picker_header_runs(picker, width)));
-            overlay.push('\n');
-            for runs in session_picker_hint_runs(app, picker, width) {
-                overlay.push_str(&legacy_row(&runs));
-                overlay.push('\n');
-            }
-            overlay.push_str(&legacy_row(&query_row_runs(&picker.query, width, true)));
-            overlay.push('\n');
-            if let Some(rename) = &picker.rename {
-                let cursor = rename.cursor.min(rename.name.graphemes(true).count());
-                let (before, after) = rename
-                    .name
-                    .grapheme_indices(true)
-                    .nth(cursor)
-                    .map_or((rename.name.as_str(), ""), |(byte, _)| {
-                        (&rename.name[..byte], &rename.name[byte..])
-                    });
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    "  Rename session · Enter save · esc cancel · Ctrl+U clear\n",
-                ));
-                overlay.push_str(&format!(
-                    "  {}{}{}\n",
-                    sanitize_single_line(before),
-                    theme::foreground("accent", "▏"),
-                    sanitize_single_line(after)
-                ));
-            }
-            let filtered_indices = crate::filtered_session_picker_indices(
-                &picker.items,
-                &picker.query,
-                picker.scope,
-                picker.current_dir.as_deref(),
-                picker.sort,
-                picker.named_only,
-            );
-            let prefixes =
-                crate::session_picker_tree_prefixes(&picker.items, &filtered_indices, picker.sort);
-            let filtered = filtered_indices
-                .iter()
-                .map(|index| &picker.items[*index])
-                .collect::<Vec<_>>();
-            if filtered.is_empty() {
-                overlay.push_str(&legacy_row(&session_picker_empty_runs(app, picker, width)));
-                overlay.push('\n');
-            }
-            let now_ms = unix_now_ms();
-            const VISIBLE_PICKER_ITEMS: usize = 10;
-            let start = picker
-                .selected
-                .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-            for (index, item) in filtered
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(VISIBLE_PICKER_ITEMS)
-            {
-                overlay.push_str(&legacy_row(&session_picker_row_runs(
-                    picker,
-                    item,
-                    &prefixes[index],
-                    index == picker.selected,
-                    now_ms,
-                    width,
-                )));
-                overlay.push('\n');
-            }
-            if filtered.len() > VISIBLE_PICKER_ITEMS {
-                overlay.push_str(&legacy_row(&session_picker_counter_runs(
-                    picker.selected,
-                    filtered.len(),
-                )));
-                overlay.push('\n');
-            }
-            overlay.push_str(&legacy_picker_border(width));
-        }
-        if let Some(picker) = &app.branch_picker {
-            if matches!(picker.kind, BranchPickerKind::Fork) {
-                overlay.push('\n');
-                overlay.push_str(&legacy_picker_border(width));
-                overlay.push_str(&legacy_row(&fork_title_runs()));
-                overlay.push('\n');
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    &format!(
-                        "{}\n",
-                        text::clip_text(FORK_DESCRIPTION, usize::from(width.max(1)))
-                    ),
-                ));
-                if picker.items.is_empty() {
-                    overlay.push_str(&theme::foreground("muted", "  No user messages found\n"));
-                } else {
-                    const VISIBLE_PICKER_ITEMS: usize = 10;
-                    let start = picker
-                        .selected
-                        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-                    let end = (start + VISIBLE_PICKER_ITEMS).min(picker.items.len());
-                    for (index, item) in picker
-                        .items
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .take(VISIBLE_PICKER_ITEMS)
-                    {
-                        let message = match &item.row {
-                            BranchPickerRow::Fork(message) => message.as_str(),
-                            BranchPickerRow::Tree(_) => "",
-                        };
-                        overlay.push_str(&legacy_row(&fork_message_runs(
-                            message,
-                            index == picker.selected,
-                            width,
-                        )));
-                        overlay.push('\n');
-                        overlay.push_str(&theme::foreground(
-                            "muted",
-                            &format!("  Message {} of {}\n", index + 1, picker.items.len()),
-                        ));
-                        overlay.push('\n');
-                    }
-                    if start > 0 || end < picker.items.len() {
-                        overlay.push_str(&theme::foreground(
-                            "muted",
-                            &format!("  ({}/{})\n", picker.selected + 1, picker.items.len()),
-                        ));
-                    }
-                }
-                overlay.push_str(&legacy_fork_hint_row(app, width));
-                overlay.push_str(&legacy_picker_border(width));
-            } else {
-                overlay.push('\n');
-                overlay.push_str(&legacy_picker_border(width));
-                overlay.push_str(&legacy_row(&tree_title_runs()));
-                overlay.push('\n');
-                for runs in tree_help_runs(app, width) {
-                    overlay.push_str(&legacy_row(&runs));
-                    overlay.push('\n');
-                }
-                if let Some(tree) = picker.tree.as_ref() {
-                    overlay.push_str(&legacy_row(&tree_search_runs(
-                        &tree.search_query,
-                        app.tree_label_edit.is_none(),
-                        width,
-                    )));
-                    overlay.push('\n');
-                }
-                overlay.push_str(&legacy_picker_border(width));
-                overlay.push('\n');
-                if let Some(editor) = &app.tree_label_edit {
-                    let cursor = editor.cursor.min(editor.text.graphemes(true).count());
-                    let (before, after) = editor
-                        .text
-                        .grapheme_indices(true)
-                        .nth(cursor)
-                        .map_or((editor.text.as_str(), ""), |(byte, _)| {
-                            (&editor.text[..byte], &editor.text[byte..])
-                        });
-                    overlay.push_str(&theme::foreground("muted", "  Label (empty to remove):\n"));
-                    overlay.push_str(&format!(
-                        "  > [{}{}{}]\n",
-                        sanitize_single_line(before),
-                        theme::foreground("accent", "▏"),
-                        sanitize_single_line(after)
-                    ));
-                    overlay.push_str(&theme::foreground("muted", "  Enter save  esc cancel\n"));
-                }
-                if picker.items.is_empty() {
-                    overlay.push_str(&theme::foreground("muted", "  No entries found\n"));
-                    overlay.push_str(&theme::foreground(
-                        "muted",
-                        &format!("  (0/0){}\n", tree_status_labels(picker)),
-                    ));
-                    overlay.push('\n');
-                } else {
-                    const VISIBLE_PICKER_ITEMS: usize = 10;
-                    let start = picker
-                        .selected
-                        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-                    let window = picker
-                        .items
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .take(VISIBLE_PICKER_ITEMS)
-                        .filter_map(|(index, item)| match &item.row {
-                            BranchPickerRow::Tree(tree) => {
-                                Some(tree_viewport_row(tree, index == picker.selected))
-                            }
-                            BranchPickerRow::Fork(_) => None,
-                        })
-                        .collect::<Vec<_>>();
-                    for runs in tree_viewport_runs(&window, width) {
-                        overlay.push_str(&legacy_row(&runs));
-                        overlay.push('\n');
-                    }
-                    overlay.push_str(&theme::foreground(
-                        "muted",
-                        &format!(
-                            "  ({}/{}){}\n",
-                            picker.selected + 1,
-                            picker.items.len(),
-                            tree_status_labels(picker)
-                        ),
-                    ));
-                    overlay.push('\n');
-                }
-                overlay.push_str(&legacy_picker_border(width));
-            }
-        }
-        if let Some(picker) = &app.settings_picker
-            && app.model_picker.is_none()
-            && app.theme_picker.is_none()
-            && app.thinking_picker.is_none()
-            && app.model_thinking_picker.is_none()
-        {
-            overlay.push('\n');
-            overlay.push_str(&legacy_picker_border(width));
-            overlay.push_str(&theme::foreground("accent", "Settings\n"));
-            let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
-            const VISIBLE_PICKER_ITEMS: usize = 10;
-            let start = picker
-                .selected
-                .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-            for (index, row) in picker
-                .items
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(VISIBLE_PICKER_ITEMS)
-            {
-                overlay.push_str(&legacy_settings_row(
-                    row.label(),
-                    &settings_row_value(app, *row),
-                    label_width,
-                    index == picker.selected,
-                    width,
-                ));
-                overlay.push('\n');
-            }
-            if picker.items.len() > VISIBLE_PICKER_ITEMS {
-                overlay.push_str(&theme::foreground(
-                    "dim",
-                    &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
-                ));
-                overlay.push('\n');
-            }
-            if let Some(row) = picker.items.get(picker.selected) {
-                overlay.push('\n');
-                let description = row.description_for(app);
-                for line in settings_description_lines(&description, width) {
-                    overlay.push_str(&theme::foreground("dim", &format!("{line}\n")));
-                }
-            }
-            overlay.push('\n');
-            overlay.push_str(&theme::foreground(
-                "dim",
-                &format!(
-                    "{}\n",
-                    text::clip_text(&settings_hint_content(app), usize::from(width.max(1)))
-                ),
-            ));
-            overlay.push_str(&legacy_picker_border(width));
-        }
-        if let Some(picker) = &app.model_picker {
-            overlay.push('\n');
-            overlay.push_str(&legacy_picker_border(width));
-            overlay.push_str(&theme::foreground("accent", "Select model\n"));
-            if app.scoped_models.is_empty() {
-                overlay.push_str(&theme::foreground(
-                    "warning",
-                    &format!("{MODEL_PICKER_NO_SCOPE_WARNING}\n"),
-                ));
-            } else {
-                overlay.push_str(&legacy_model_picker_scope_row(app.model_picker_scope));
-                overlay.push('\n');
-            }
-            overlay.push_str(&legacy_row(&query_row_runs(&picker.query, width, true)));
-            overlay.push('\n');
-            let filtered = filtered_model_picker_items(
-                &picker.items,
-                &picker.query,
-                app.model_picker_scope,
-                &app.scoped_models,
-                app.current_model_value.as_deref(),
-                app.default_model_value.as_deref(),
-            );
-            if filtered.is_empty() {
-                overlay.push_str(&theme::foreground("muted", "  No matching models\n"));
-            } else {
-                const VISIBLE_PICKER_ITEMS: usize = 10;
-                let start = picker
-                    .selected
-                    .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                    .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-                for (index, item) in filtered
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(VISIBLE_PICKER_ITEMS)
-                {
-                    overlay.push_str(&legacy_model_picker_row(
-                        app,
-                        item,
-                        index == picker.selected,
-                        width,
-                    ));
-                    overlay.push('\n');
-                }
-                if filtered.len() > VISIBLE_PICKER_ITEMS {
-                    overlay.push_str(&theme::foreground(
-                        "muted",
-                        &format!("  ({}/{})", picker.selected + 1, filtered.len()),
-                    ));
-                    overlay.push('\n');
-                }
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    &format!(
-                        "  Model Name: {}\n",
-                        model_picker_display_name(filtered[picker.selected])
-                    ),
-                ));
-            }
-            match model_picker_refresh_status(app) {
-                Some(ModelPickerRefreshStatus::Refreshing) => {
-                    overlay.push_str(&theme::foreground(
-                        "muted",
-                        "  Refreshing model catalogs…\n",
-                    ));
-                }
-                Some(ModelPickerRefreshStatus::Failed(status)) => {
-                    overlay.push_str(&theme::foreground(
-                        "error",
-                        &format!("{}\n", sanitize_single_line(status)),
-                    ));
-                }
-                None => {}
-            }
-            overlay.push_str(&legacy_hint_row(app, width, &model_picker_hints(app)));
-            overlay.push_str(&legacy_picker_border(width));
-        }
-        if let Some(editor) = &app.scoped_models_editor {
-            let filtered = filtered_scoped_models_indices(&editor.items, &app.scoped_models_query);
-            let selected = editor.selected.min(filtered.len().saturating_sub(1));
-            overlay.push('\n');
-            overlay.push_str(&legacy_picker_border(width));
-            overlay.push_str(&legacy_row(&scoped_models_title_runs()));
-            overlay.push('\n');
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!("{}\n", scoped_models_subtitle(app)),
-            ));
-            overlay.push_str(&legacy_row(&query_row_runs(
-                &app.scoped_models_query,
-                width,
-                true,
-            )));
-            overlay.push('\n');
-            if filtered.is_empty() {
-                overlay.push_str(&theme::foreground("muted", "  No matching models\n"));
-            } else {
-                let start = selected
-                    .saturating_sub(SCOPED_MODELS_VISIBLE / 2)
-                    .min(filtered.len().saturating_sub(SCOPED_MODELS_VISIBLE));
-                for (position, item_index) in filtered
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .skip(start)
-                    .take(SCOPED_MODELS_VISIBLE)
-                {
-                    let item = &editor.items[item_index];
-                    let enabled =
-                        scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key);
-                    overlay.push_str(&legacy_row(&scoped_models_row_runs(
-                        item,
-                        enabled,
-                        position == selected,
-                        width,
-                    )));
-                    overlay.push('\n');
-                }
-                if filtered.len() > SCOPED_MODELS_VISIBLE {
-                    overlay.push_str(&theme::foreground(
-                        "muted",
-                        &format!("  ({}/{})\n", selected + 1, filtered.len()),
-                    ));
-                }
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    &format!(
-                        "  Model Name: {}\n",
-                        scoped_models_model_name(&editor.items[filtered[selected]])
-                    ),
-                ));
-            }
-            overlay.push_str(&legacy_row(&scoped_models_footer_runs(app, editor, width)));
-            overlay.push('\n');
-            overlay.push_str(&legacy_picker_border(width));
-        }
-        if let Some(panel) = legacy_login_panel(app, width) {
-            overlay.push_str(&panel);
-        }
-        overlay
     }
 
     #[test]

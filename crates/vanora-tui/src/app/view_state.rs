@@ -23,9 +23,24 @@ impl App {
             .and_then(|index| self.tool_detail_ids().get(index).copied())
     }
 
+    /// The anchor that keeps card `id` on the window row the last frame painted its top border
+    /// on, when that border was on screen.
+    fn card_anchor_for(&self, id: u64) -> Option<(u64, usize)> {
+        self.last_tool_cards
+            .iter()
+            .find(|hit| hit.id == id)
+            .and_then(|hit| hit.title_offset)
+            .map(|offset| (id, offset))
+    }
+
     /// Flips every tool card and summary card at once; F4 still browses and flips one tool card
-    /// at a time.
+    /// at a time. The first card whose top border is on screen stays on its row, so the reader
+    /// keeps their place while the cards around it grow or shrink.
     pub(crate) fn toggle_all_tool_details(&mut self) {
+        self.card_anchor = self
+            .last_tool_cards
+            .iter()
+            .find_map(|hit| hit.title_offset.map(|offset| (hit.id, offset)));
         self.all_tool_details_expanded = !self.all_tool_details_expanded;
         self.expanded_tool_details.clear();
         self.summary_cards_expanded = self.all_tool_details_expanded;
@@ -89,24 +104,158 @@ impl App {
         if !self.expanded_tool_details.remove(&id) {
             self.expanded_tool_details.insert(id);
         }
-        self.reveal_focused_tool_detail = true;
-        self.follow_output();
+        self.keep_card_in_place_or_reveal(id);
         self.status =
             "Tool call focus · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return".to_owned();
     }
 
-    pub(crate) fn toggle_tool_detail_by_id(&mut self, id: u64) {
-        let ids = self.tool_detail_ids();
-        let Some(index) = ids.iter().position(|candidate| *candidate == id) else {
-            return;
+    /// After card `id` changed size: keeps it on its window row when it was on screen, and
+    /// otherwise reveals it, the way moving the F4 focus onto it does.
+    fn keep_card_in_place_or_reveal(&mut self, id: u64) {
+        match self.card_anchor_for(id) {
+            Some(anchor) => self.card_anchor = Some(anchor),
+            None => {
+                self.reveal_focused_tool_detail = true;
+                self.follow_output();
+            }
+        }
+    }
+
+    /// Opens collapsed card `id` into a scrollable viewport, when it is not open already, and
+    /// gives it the focus the wheel and Esc act on. The viewport stays open, at its scroll
+    /// position, after the focus moves on.
+    pub(crate) fn focus_card_viewport(&mut self, id: u64) -> bool {
+        let opened = !self.transcript.card_viewports.contains_key(&id);
+        self.transcript.card_viewports.entry(id).or_insert(None);
+        let focused = self.transcript.focused_card.replace(id) != Some(id);
+        if focused {
+            self.status =
+                "Card focused · wheel scrolls inside it · Esc or a click outside leaves".to_owned();
+        }
+        opened || focused
+    }
+
+    /// Takes the focus from the focused card; its viewport stays open where it was scrolled.
+    /// `false` when no card had the focus.
+    pub(crate) fn blur_card(&mut self) -> bool {
+        self.transcript.focused_card.take().is_some()
+    }
+
+    /// Where the last frame painted card `id`'s viewport, when it painted one.
+    pub(crate) fn card_viewport_hit(&self, id: u64) -> Option<CardViewportHit> {
+        self.last_tool_cards
+            .iter()
+            .find(|hit| hit.id == id)
+            .and_then(|hit| hit.viewport)
+    }
+
+    /// Moves card `id`'s viewport to show body row `start` first; `false` when it was there.
+    pub(crate) fn set_card_viewport_start(&mut self, id: u64, start: usize) -> bool {
+        let Some(viewport) = self.card_viewport_hit(id) else {
+            return false;
         };
-        self.tool_detail_focus = Some(index);
-        self.reveal_focused_tool_detail = true;
+        let start = start.min(viewport.geometry.max);
+        let previous = self
+            .transcript
+            .card_viewports
+            .insert(id, Some(start))
+            .flatten()
+            .unwrap_or(viewport.geometry.start);
+        previous != start
+    }
+
+    /// Scrolls card `id`'s viewport by `rows` body rows, up when negative; `false` when it could
+    /// not move.
+    pub(crate) fn scroll_card_viewport_by(&mut self, id: u64, rows: isize) -> bool {
+        let Some(current) = self.card_viewport_start(id) else {
+            return false;
+        };
+        self.set_card_viewport_start(id, current.saturating_add_signed(rows))
+    }
+
+    /// The first body row card `id`'s viewport shows or was just asked to show. Several mouse
+    /// events can arrive before the next frame lays the card out again, so they add up from the
+    /// position already asked for rather than the one last painted.
+    pub(crate) fn card_viewport_start(&self, id: u64) -> Option<usize> {
+        let viewport = self.card_viewport_hit(id)?;
+        Some(
+            self.transcript
+                .card_viewports
+                .get(&id)
+                .copied()
+                .flatten()
+                .unwrap_or(viewport.geometry.start)
+                .min(viewport.geometry.max),
+        )
+    }
+
+    /// Scrolls the focused card's viewport by one wheel notch; `false` when it could not move.
+    pub(crate) fn scroll_card_viewport(&mut self, direction: i8) -> bool {
+        let Some(id) = self.transcript.focused_card else {
+            return false;
+        };
+        let lines = self.wheel_scroll_lines.unwrap_or(3).max(1) as isize;
+        self.scroll_card_viewport_by(id, if direction < 0 { -lines } else { lines })
+    }
+
+    /// The text selected inside a card's viewport: its rows of the card body, each cut to the
+    /// selected columns, the frame and soft wraps handled the way a transcript copy handles them.
+    pub(crate) fn selected_card_text(&self) -> Option<String> {
+        let selection = self.card_selection?;
+        let viewport = self.card_viewport_hit(selection.id)?;
+        let rows = self
+            .transcript
+            .card_viewport_rows
+            .borrow()
+            .get(&selection.id)
+            .cloned()?;
+        let ((first, _), (last, _)) = selection.ordered();
+        let texts = (first..=last.min(rows.len().saturating_sub(1)))
+            .map(|row| {
+                let text = widgets::text::copy_row_text(&rows[row]);
+                let slice = selection
+                    .columns(row, viewport.text_width)
+                    .map(|(start, end)| slice_display_columns(&text, start, end))
+                    .unwrap_or_default();
+                (text, slice)
+            })
+            .collect::<Vec<_>>();
+        let copied = widgets::text::copied_text(
+            texts
+                .iter()
+                .map(|(text, slice)| (text.as_str(), slice.clone())),
+        );
+        (!copied.trim().is_empty()).then_some(copied)
+    }
+
+    /// Expands or collapses card `id` from a click on its top border.
+    ///
+    /// A click leaves the keyboard alone: it does not enter the F4 tool browsing mode, which owns
+    /// every key until Esc, so the reader can keep typing after toggling a card. The card stays on
+    /// the row it was clicked on and grows or shrinks below it.
+    pub(crate) fn toggle_tool_detail_by_id(&mut self, id: u64) {
+        if !self.tool_detail_ids().contains(&id) {
+            return;
+        }
+        self.card_anchor = self.card_anchor_for(id);
+        // An expanded card shows everything, so it needs no viewport of its own; collapsing it
+        // again returns the plain collapsed card.
+        if self.transcript.card_viewports.remove(&id).is_some() {
+            if self.transcript.focused_card == Some(id) {
+                self.transcript.focused_card = None;
+            }
+            if self
+                .card_selection
+                .is_some_and(|selection| selection.id == id)
+            {
+                self.card_selection = None;
+            }
+        }
         if !self.expanded_tool_details.remove(&id) {
             self.expanded_tool_details.insert(id);
-            self.status = "Tool details shown · Click or Enter to hide".to_owned();
+            self.status = "Tool details shown · Click the card's title to hide".to_owned();
         } else {
-            self.status = "Tool details hidden · Click or Enter to show".to_owned();
+            self.status = "Tool details hidden · Click the card's title to show".to_owned();
         }
     }
 
@@ -177,8 +326,7 @@ impl App {
         } else {
             self.expanded_tool_details.remove(&id);
         }
-        self.reveal_focused_tool_detail = true;
-        self.follow_output();
+        self.keep_card_in_place_or_reveal(id);
         self.status =
             "Tool call focus · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return".to_owned();
     }

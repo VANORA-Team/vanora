@@ -193,6 +193,16 @@ fn write_run(buffer: &mut Buffer, row: u16, column: u16, text: &str, style: Styl
                     cell.set_diff_option(CellDiffOption::ForcedWidth(forced));
                     cell.set_style(style);
                 }
+                // The label's other columns belong to the link cell. Marking them skipped keeps the
+                // diff from writing over the label now, and makes them differ from a plain blank
+                // later: once the link scrolls away, the cells under the rest of its label are
+                // repainted instead of keeping the label's old glyphs on screen.
+                for covered in 1..width {
+                    if let Some(cell) = cell_mut(buffer, row, column.saturating_add(covered)) {
+                        cell.reset();
+                        cell.set_diff_option(CellDiffOption::Skip);
+                    }
+                }
                 column = column.saturating_add(width);
             }
             continue;
@@ -462,6 +472,34 @@ mod tests {
         );
         assert_eq!(first[(5, 0)].symbol(), "!");
         assert!(first.diff(&second).is_empty());
+    }
+
+    #[test]
+    fn a_link_that_scrolls_away_repaints_every_column_of_its_label() {
+        let link = "\x1b]8;;file:///work/README.md\x1b\\README.md\x1b]8;;\x1b\\";
+        let mut with_link = empty_buffer(20, 1);
+        paint_text_line(
+            &mut with_link,
+            0,
+            &Line::from(vec![Span::raw("ab "), Span::raw(link)]),
+        );
+        let mut plain = empty_buffer(20, 1);
+        paint_text_line(&mut plain, 0, &Line::from("ab"));
+
+        let repainted = with_link
+            .diff(&plain)
+            .into_iter()
+            .map(|(column, _, _)| column)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            repainted,
+            (3..12).collect::<Vec<_>>(),
+            "the link cell and the eight cells under the rest of its label are written"
+        );
+        assert!(
+            plain.diff(&with_link).len() == 1,
+            "drawing the link writes its one cell"
+        );
     }
 
     #[test]

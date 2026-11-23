@@ -538,7 +538,7 @@ impl SettingsRow {
                 "Paint in the main screen so finished frames stay in scrollback, or fullscreen; restart to apply"
             }
             Self::FullscreenExitOutput => {
-                "Fullscreen exit prints the transcript, or a hint for resuming this session"
+                "Fullscreen exit prints the Vanora banner with the resume command, the transcript, or only the resume hint"
             }
             Self::DefaultProjectTrust => {
                 "Project plugin trust at startup: ask, always trust, or never load project plugins"

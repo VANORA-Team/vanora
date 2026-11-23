@@ -5,6 +5,7 @@ mod key_dispatch;
 mod model_pickers;
 mod mouse_selection;
 mod panel_rows;
+mod preview;
 mod runtime_status;
 mod sessions;
 mod settings_pickers;

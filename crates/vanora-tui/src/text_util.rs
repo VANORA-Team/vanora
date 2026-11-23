@@ -85,6 +85,7 @@ pub(crate) fn osc8_open(link: &Osc8Link) -> String {
     format!("\x1b]8;{};{}{}", link.params, link.url, link.terminator)
 }
 
+#[cfg(test)]
 pub(crate) fn osc8_close(link: &Osc8Link) -> String {
     format!("\x1b]8;;{}", link.terminator)
 }
@@ -152,6 +153,7 @@ pub(crate) fn is_cjk_break_grapheme(grapheme: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn active_osc8_close(prefix: &str) -> String {
     if !prefix.contains("\x1b]8;") {
         return String::new();
@@ -205,6 +207,7 @@ pub(crate) fn truncate_fragment_to_width(text: &str, max_width: usize) -> (Strin
     (result, kept_width)
 }
 
+#[cfg(test)]
 fn finalize_truncated_result(
     prefix: &str,
     prefix_width: usize,
@@ -226,6 +229,7 @@ fn finalize_truncated_result(
     result
 }
 
+#[cfg(test)]
 pub(crate) fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str, pad: bool) -> String {
     if max_width == 0 {
         return String::new();

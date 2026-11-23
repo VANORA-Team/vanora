@@ -39,6 +39,13 @@ pub(crate) struct DrawnRows {
     pub(crate) user_prompt_rows: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
     pub(crate) selection_expired: bool,
+    /// The scroll offset a pending reveal of the focused tool card settled on, for the frame loop
+    /// to adopt; see [`TranscriptHitRows::revealed_scroll`].
+    pub(crate) revealed_scroll: Option<usize>,
+    /// The screen rows of every tool card the frame painted.
+    pub(crate) tool_cards: Vec<ToolCardHit>,
+    /// The screen row of every autocomplete candidate the frame painted, with its index.
+    pub(crate) autocomplete: Vec<(u16, usize)>,
 }
 
 /// The cells of the jump-to-latest label the frame painted, so a press on it scrolls to the end
@@ -147,6 +154,112 @@ pub(crate) struct TranscriptHitRows {
     pub(crate) user_prompts: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
     pub(crate) selection_expired: bool,
+    /// The scroll offset a pending reveal of the focused tool card settled on. The frame loop
+    /// adopts it and drops the reveal, so the reveal moves the window once instead of pinning it.
+    pub(crate) revealed_scroll: Option<usize>,
+    /// The screen rows of every tool card the window painted.
+    pub(crate) tool_cards: Vec<ToolCardHit>,
+}
+
+/// The screen rows one tool card covers in a frame, so a press can focus it and the wheel can
+/// scroll it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ToolCardHit {
+    pub(crate) id: u64,
+    pub(crate) first_row: u16,
+    pub(crate) last_row: u16,
+    /// The row of the card's top border, when it is on screen: a press there still expands it.
+    pub(crate) title_row: Option<u16>,
+    /// The top border's row counted from the first row of the transcript window, when on screen.
+    pub(crate) title_offset: Option<usize>,
+    pub(crate) scrollable: bool,
+    /// Where the card's viewport sits on screen, when the card is open in one.
+    pub(crate) viewport: Option<CardViewportHit>,
+}
+
+impl ToolCardHit {
+    pub(crate) fn contains(&self, row: u16) -> bool {
+        row >= self.first_row && row <= self.last_row
+    }
+}
+
+/// An open card viewport on screen: where its window of body rows starts, the column its
+/// scrollbar runs in, and the columns its text covers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CardViewportHit {
+    pub(crate) geometry: crate::widgets::tool_card::ViewportGeometry,
+    /// The screen row of the window's first body row; above the screen when the card scrolled
+    /// partly off its top.
+    pub(crate) body_top: isize,
+    /// The screen column the scrollbar runs in.
+    pub(crate) rail_column: u16,
+    /// The screen column of the body's first text cell.
+    pub(crate) text_column: u16,
+    /// The columns of body text a row holds.
+    pub(crate) text_width: usize,
+}
+
+impl CardViewportHit {
+    /// The window row `row` is on, counted from the window's first body row; negative above it
+    /// and `height` or more below it.
+    pub(crate) fn window_row(&self, row: u16) -> isize {
+        row as isize - self.body_top
+    }
+
+    /// Whether screen row `row` shows one of the window's body rows.
+    pub(crate) fn in_body(&self, row: u16) -> bool {
+        let window_row = self.window_row(row);
+        window_row >= 0 && (window_row as usize) < self.geometry.height
+    }
+
+    /// Whether a press at `row`, `column` lands on the scrollbar.
+    pub(crate) fn on_scrollbar(&self, row: u16, column: u16) -> bool {
+        column == self.rail_column && self.in_body(row)
+    }
+
+    /// The body text column screen column `column` is over, clamped to the body's text.
+    pub(crate) fn text_column_at(&self, column: u16) -> usize {
+        usize::from(column.saturating_sub(self.text_column)).min(self.text_width.saturating_sub(1))
+    }
+}
+
+/// A text selection made inside a card's viewport, in the coordinates of the card's whole body,
+/// so the highlight moves with the text when the window scrolls and a copy reads the rows the
+/// window no longer shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CardSelection {
+    pub(crate) id: u64,
+    /// The body row and text column the press landed on.
+    pub(crate) anchor: (usize, usize),
+    /// The body row and text column the drag reached.
+    pub(crate) cursor: (usize, usize),
+    pub(crate) dragged: bool,
+}
+
+impl CardSelection {
+    /// The two ends in body order.
+    pub(crate) fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.cursor {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+
+    /// The text columns the selection covers on body row `row`, inclusive, when it covers any.
+    pub(crate) fn columns(&self, row: usize, text_width: usize) -> Option<(usize, usize)> {
+        let ((first_row, first_column), (last_row, last_column)) = self.ordered();
+        if row < first_row || row > last_row {
+            return None;
+        }
+        let start = if row == first_row { first_column } else { 0 };
+        let end = if row == last_row {
+            last_column
+        } else {
+            text_width.saturating_sub(1)
+        };
+        (start <= end).then_some((start, end))
+    }
 }
 
 /// The transcript window one paint covers and the protocol its rows are drawn with.
@@ -510,9 +623,9 @@ impl TranscriptRows {
             } else {
                 slice_display_columns(text, start.saturating_sub(pad), end.saturating_sub(pad))
             };
-            selected.push(selected_row.trim_end_matches(' ').to_owned());
+            selected.push((text, selected_row));
         }
-        Some(selected.join("\n"))
+        Some(text::copied_text(selected))
     }
 
     fn selected_window_text(&self, selection: &TranscriptSelection) -> Option<String> {
@@ -533,13 +646,10 @@ impl TranscriptRows {
             } else {
                 last_column
             };
-            selected.push(
-                slice_display_columns(&self.rows[index], start, end)
-                    .trim_end_matches(' ')
-                    .to_owned(),
-            );
+            let row = self.rows[index].as_str();
+            selected.push((row, slice_display_columns(row, start, end)));
         }
-        Some(selected.join("\n"))
+        Some(text::copied_text(selected))
     }
 
     /// What a left drag at `mouse` does to the selection: the cell it reaches, or `None` when the
@@ -681,11 +791,11 @@ pub(crate) struct TranscriptText {
 impl TranscriptText {
     pub(crate) fn from_lines(lines: &TranscriptLines<'_>) -> Self {
         Self {
-            prefix: lines.prefix.iter().map(line_text).collect(),
+            prefix: lines.prefix.iter().map(text::copy_row_text).collect(),
             cached: lines
                 .cached
                 .map_or_else(Arc::default, RenderedTranscript::plain_rows),
-            extra: lines.extra.iter().map(line_text).collect(),
+            extra: lines.extra.iter().map(text::copy_row_text).collect(),
         }
     }
 
@@ -789,7 +899,11 @@ pub(crate) fn preview_row_cells(line: &Line<'_>) -> Option<PreviewRow> {
             column += content.chars().count();
             continue;
         }
-        if !content.chars().all(|character| character == ' ') {
+        // Blanks and the rails of a card frame surround the thumbnail without being part of it.
+        if !content
+            .chars()
+            .all(|character| character == ' ' || character == '│')
+        {
             return None;
         }
         if cells.is_empty() {

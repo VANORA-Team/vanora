@@ -215,6 +215,8 @@ pub(crate) struct App {
     /// Set after this app has appended the Anthropic extra-usage warning.
     pub(crate) anthropic_warning_shown: bool,
     pub(crate) spinner_frame: usize,
+    /// When the current agent pass started, for the working row's timer.
+    pub(crate) working_since: Option<Instant>,
     pub(crate) streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     pub(crate) streaming_thinking: BTreeMap<usize, String>,
     pub(crate) streaming_text_content: Option<StreamingTextContent>,
@@ -242,6 +244,19 @@ pub(crate) struct App {
     pub(crate) all_tool_details_expanded: bool,
     pub(crate) tool_detail_focus: Option<usize>,
     pub(crate) reveal_focused_tool_detail: bool,
+    /// A card that just expanded or collapsed, with the row of the transcript window its top
+    /// border was on: the next frame keeps it on that row, so the card grows or shrinks in place
+    /// instead of the window following the end of the document.
+    pub(crate) card_anchor: Option<(u64, usize)>,
+    /// The tool cards the last frame painted, for a keyboard toggle to anchor the card it flips.
+    pub(crate) last_tool_cards: Vec<ToolCardHit>,
+    /// Text selected inside a card's viewport, held in the card body's own rows.
+    pub(crate) card_selection: Option<CardSelection>,
+    /// The card whose scrollbar thumb the pointer holds, with the thumb row it grabbed.
+    pub(crate) card_scrollbar_drag: Option<(u64, usize)>,
+    /// A selection drag held past a card viewport's edge: the card, the direction it scrolls, and
+    /// when it last scrolled.
+    pub(crate) card_autoscroll: Option<(u64, i8, Instant)>,
     pub(crate) show_streaming_tool_details: bool,
     pub(crate) scroll_from_bottom: usize,
     /// The document row the frozen window starts on, held still while new output grows the
@@ -524,6 +539,7 @@ impl App {
             anthropic_extra_usage_warning: true,
             anthropic_warning_shown: false,
             spinner_frame: 0,
+            working_since: None,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
             streaming_text_content: None,
@@ -546,6 +562,11 @@ impl App {
             all_tool_details_expanded: false,
             tool_detail_focus: None,
             reveal_focused_tool_detail: false,
+            card_anchor: None,
+            last_tool_cards: Vec::new(),
+            card_selection: None,
+            card_scrollbar_drag: None,
+            card_autoscroll: None,
             show_streaming_tool_details: false,
             scroll_from_bottom: 0,
             transcript_frozen_row: None,

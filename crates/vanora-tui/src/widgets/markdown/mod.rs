@@ -199,8 +199,33 @@ pub(crate) fn close_layout(
         lines.push(text::line(Vec::new()));
     }
     let mut row = Styled::default();
-    row.foreground("mdCodeBlockBorder", "```");
+    row.decoration("mdCodeBlockBorder", CODE_BLOCK_CLOSE, true);
     lines.push(text::line(row.spans));
+}
+
+/// The rail every code row of a fenced block starts with.
+pub(crate) const CODE_BLOCK_RAIL: &str = "│";
+/// The corner that closes a fenced code block.
+pub(crate) const CODE_BLOCK_CLOSE: &str = "╰─";
+
+/// The corner that opens a fenced code block, naming its language when the fence gives one.
+pub(crate) fn code_block_opening(language: &str) -> String {
+    let language = language.trim();
+    if language.is_empty() {
+        "╭─".to_owned()
+    } else {
+        format!("╭─ {language}")
+    }
+}
+
+/// The gap between the rail and the code: the configured indent, less the rail's own column.
+pub(crate) fn code_rail_indent(indent: &str) -> &str {
+    let mut characters = indent.char_indices();
+    match characters.next() {
+        Some((_, ' ')) => &indent[1..],
+        Some(_) => indent,
+        None => " ",
+    }
 }
 
 /// Rows accumulated for one segment, and whether the last one is already terminated.
@@ -312,6 +337,21 @@ impl Styled {
     /// A run painted with one theme foreground token.
     fn foreground(&mut self, token: &str, text: &str) {
         self.run(theme::fg(token), text);
+    }
+
+    /// A frame glyph painted in `token`: a code block's rail or corner. It is left out of a copy
+    /// and of the selection highlight; `border_row` marks a row the glyph is the only text of.
+    fn decoration(&mut self, token: &str, text: &str, border_row: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let style = theme::fg(token);
+        let style = if border_row {
+            text::frame_decoration(style)
+        } else {
+            text::decoration(style)
+        };
+        self.spans.push(text::span(style, text.to_owned()));
     }
 
     /// Text that carries no styling of its own.

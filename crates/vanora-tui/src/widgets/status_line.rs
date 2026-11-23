@@ -1,0 +1,965 @@
+//! The status band and the working row: the two rows that sit on top of the editor.
+//!
+//! The band is one powerline-style run that replaces the old two-row footer. The left group names
+//! the activity, the model and its thinking level, the working directory and the git branch; the
+//! right group carries the session spend. The gap between them is a context gauge: a rule whose
+//! filled part is the share of the context window the session uses, with the percentage riding on
+//! the boundary and the window size at its end.
+//!
+//! The band's surface is the theme's `toolPendingBg` panel, so every pi theme (and the generated
+//! `system` theme) dresses it without new color tokens. A theme that leaves that panel unset gets a
+//! flat band: the segments and separators keep their colors and the caps are left out.
+//!
+//! The working row sits above the band. It shows the spinner, the working label, the elapsed time
+//! and the interrupt key while a turn runs, and the session name on its right edge at all times.
+//!
+//! The band draws with plain Unicode by default. A terminal font with powerline glyphs gets the
+//! real thing (solid and rounded caps, thin arrows, the branch glyph): `VANORA_SYMBOLS=powerline`
+//! asks for it, `VANORA_SYMBOLS=unicode` refuses it, and without either the band follows Oh My
+//! Posh, whose prompt already needs those glyphs, when the shell it was started from runs it.
+
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[cfg(not(test))]
+use std::sync::OnceLock;
+
+use ratatui::{
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+};
+
+use crate::{
+    App, InteractionKind, RunState, ThinkingLevel, ThinkingSelection, display_width,
+    format_token_count, keymap, sanitize_single_line, theme, thinking_theme_token, widgets::text,
+};
+
+/// The braille spinner the activity mark and the working row cycle through.
+pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// The band's own mark while nothing runs.
+const IDLE_MARK: &str = "◆";
+/// The filled part of the context gauge.
+const GAUGE_USED: &str = "━";
+/// The free part of the context gauge.
+const GAUGE_FREE: &str = "─";
+/// The icon that marks automatic compaction beside the window size.
+const AUTO_ICON: &str = "⟲";
+/// The icon in front of the background run summary.
+const RUNS_ICON: &str = "⧉";
+/// The narrowest gauge the band draws; a smaller gap shows the bare percentage instead.
+const MIN_GAUGE_WIDTH: usize = 14;
+/// The narrowest a shortened path gets before the band drops it.
+const MIN_PATH_WIDTH: usize = 10;
+
+/// The glyphs the band and the tab strip draw their runs with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Symbols {
+    /// The separator between two segments of the left group.
+    pub(crate) left_separator: &'static str,
+    /// The separator between two segments of the right group.
+    pub(crate) right_separator: &'static str,
+    /// The solid cap that closes the left group.
+    pub(crate) left_cap: &'static str,
+    /// The solid cap that opens the right group.
+    pub(crate) right_cap: &'static str,
+    /// The rounded cap that opens a run, when the font has one.
+    pub(crate) round_open: Option<&'static str>,
+    /// The rounded cap that closes a run, when the font has one.
+    pub(crate) round_close: Option<&'static str>,
+    /// The git branch icon.
+    pub(crate) branch: &'static str,
+}
+
+/// Glyphs every terminal font carries.
+pub(crate) const UNICODE_SYMBOLS: Symbols = Symbols {
+    left_separator: "›",
+    right_separator: "·",
+    left_cap: "▶",
+    right_cap: "◀",
+    round_open: None,
+    round_close: None,
+    branch: "⑂",
+};
+
+/// The powerline glyphs of a patched (Nerd Font or Powerline) terminal font.
+pub(crate) const POWERLINE_SYMBOLS: Symbols = Symbols {
+    left_separator: "\u{e0b1}",
+    right_separator: "\u{e0b3}",
+    left_cap: "\u{e0b0}",
+    right_cap: "\u{e0b2}",
+    round_open: Some("\u{e0b6}"),
+    round_close: Some("\u{e0b4}"),
+    branch: "\u{e0a0}",
+};
+
+/// The environment variables Oh My Posh sets in the shell it draws the prompt of.
+const OH_MY_POSH_VARIABLES: [&str; 4] = ["POSH_THEME", "POSH_SHELL", "POSH_PID", "POSH_SESSION_ID"];
+
+/// The symbol set the environment asks for: `VANORA_SYMBOLS` when it names one, else powerline
+/// glyphs while Oh My Posh runs in the parent shell, else plain Unicode.
+pub(crate) fn symbols_from_env(lookup: impl Fn(&str) -> Option<String>) -> Symbols {
+    match lookup("VANORA_SYMBOLS")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("powerline" | "nerd" | "nerdfont") => return POWERLINE_SYMBOLS,
+        Some("unicode" | "plain" | "ascii") => return UNICODE_SYMBOLS,
+        _ => {}
+    }
+    if OH_MY_POSH_VARIABLES
+        .iter()
+        .any(|name| lookup(name).is_some_and(|value| !value.is_empty()))
+    {
+        POWERLINE_SYMBOLS
+    } else {
+        UNICODE_SYMBOLS
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The set a test renders with; plain Unicode unless the test switches it.
+    pub(crate) static TEST_SYMBOLS: std::cell::Cell<Symbols> =
+        const { std::cell::Cell::new(UNICODE_SYMBOLS) };
+}
+
+/// The symbol set this process draws with, read from the environment once.
+pub(crate) fn symbols() -> Symbols {
+    #[cfg(test)]
+    {
+        TEST_SYMBOLS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
+        *SYMBOLS.get_or_init(|| symbols_from_env(|name| env::var(name).ok()))
+    }
+}
+
+/// The glyph that stands for a thinking selection, so the level reads at a glance.
+pub(crate) fn thinking_glyph(selection: ThinkingSelection) -> &'static str {
+    match selection {
+        ThinkingSelection::Unspecified => "◇",
+        ThinkingSelection::Off => "⦸",
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => "○",
+        ThinkingSelection::Level(ThinkingLevel::Low) => "◔",
+        ThinkingSelection::Level(ThinkingLevel::Medium) => "◑",
+        ThinkingSelection::Level(ThinkingLevel::High) => "◒",
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => "◕",
+        ThinkingSelection::Level(ThinkingLevel::Max) => "◉",
+    }
+}
+
+/// The short level name the model segment carries after the model.
+fn thinking_short_label(selection: ThinkingSelection) -> Option<&'static str> {
+    match selection {
+        ThinkingSelection::Unspecified => None,
+        ThinkingSelection::Off => Some("off"),
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => Some("min"),
+        ThinkingSelection::Level(ThinkingLevel::Low) => Some("low"),
+        ThinkingSelection::Level(ThinkingLevel::Medium) => Some("med"),
+        ThinkingSelection::Level(ThinkingLevel::High) => Some("high"),
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some("xhigh"),
+        ThinkingSelection::Level(ThinkingLevel::Max) => Some("max"),
+    }
+}
+
+/// The surface the band's segments sit on, or `None` when the theme leaves the panel unset.
+fn band_surface() -> Option<Color> {
+    theme::color("toolPendingBg").filter(|color| *color != Color::Reset)
+}
+
+/// One segment of a group: its spans and the width they paint.
+#[derive(Clone)]
+struct Segment {
+    kind: SegmentKind,
+    spans: Vec<Span<'static>>,
+}
+
+impl Segment {
+    fn new(kind: SegmentKind, spans: Vec<Span<'static>>) -> Self {
+        Self { kind, spans }
+    }
+
+    fn width(&self) -> usize {
+        self.spans
+            .iter()
+            .map(|span| display_width(span.content.as_ref()))
+            .sum()
+    }
+}
+
+/// What a segment shows; the order of [`DROP_ORDER`] decides which ones go first on a narrow band.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SegmentKind {
+    Mark,
+    Model,
+    Path,
+    Git,
+    Runs,
+    Tokens,
+    Cache,
+    Cost,
+}
+
+/// The segments a band too narrow for everything gives up, first to last. The mark and the model
+/// are never dropped; the model is shortened instead.
+const DROP_ORDER: [SegmentKind; 6] = [
+    SegmentKind::Cache,
+    SegmentKind::Tokens,
+    SegmentKind::Git,
+    SegmentKind::Cost,
+    SegmentKind::Runs,
+    SegmentKind::Path,
+];
+
+/// The working directory the band names: the tab's root, relative to the home directory when it
+/// sits under it.
+pub(crate) fn display_path(root: Option<&Path>) -> String {
+    let Some(root) = root else {
+        return "remote session".to_owned();
+    };
+    let root = strip_verbatim_prefix(root);
+    let root = root.as_path();
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if let Some(home) = home
+        && let Ok(relative) = root.strip_prefix(&home)
+    {
+        return if relative.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~/{}", relative.display()).replace('\\', "/")
+        };
+    }
+    root.display().to_string()
+}
+
+/// `path` without the `\\?\` prefix a canonicalized Windows path carries (`\\?\UNC\` becomes
+/// `\\`), which only tells Windows APIs to skip path parsing and means nothing to the reader.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// `text` shortened from the left to `width` columns behind an ellipsis.
+fn truncate_left(text: &str, width: usize) -> String {
+    if display_width(text) <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut kept = Vec::new();
+    let mut used = 1;
+    for character in text.chars().rev() {
+        let character_width = display_width(&character.to_string());
+        if used + character_width > width {
+            break;
+        }
+        used += character_width;
+        kept.push(character);
+    }
+    kept.reverse();
+    format!("…{}", kept.into_iter().collect::<String>())
+}
+
+/// `text` shortened from the right to `width` columns behind an ellipsis.
+pub(crate) fn truncate_right(text: &str, width: usize) -> String {
+    if display_width(text) <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    format!("{}…", text::clip_text(text, width - 1))
+}
+
+fn available_provider_count(app: &App) -> usize {
+    app.model_autocomplete_items
+        .iter()
+        .filter_map(|item| item.value.split_once('/').map(|(provider, _)| provider))
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+fn current_model_provider(app: &App) -> Option<&str> {
+    app.current_model_value
+        .as_deref()
+        .and_then(|value| value.split_once('/'))
+        .map(|(provider, _)| provider)
+        .or_else(|| {
+            (!app.provider_label.is_empty() && app.provider_label != "Remote server")
+                .then_some(app.provider_label.as_str())
+        })
+}
+
+/// The model segment: the thinking glyph in the level's color, the model, the level name and the
+/// provider-routed model. `qualified` puts the provider in front of the model.
+fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -> Segment {
+    let model = sanitize_single_line(&app.model_label);
+    if app.needs_login {
+        return Segment::new(
+            SegmentKind::Model,
+            vec![text::span(surface.patch(theme::fg("warning")), model)],
+        );
+    }
+    let level_style = surface.patch(theme::fg(thinking_theme_token(app.thinking_selection)));
+    let mut spans = vec![
+        text::span(level_style, thinking_glyph(app.thinking_selection)),
+        text::span(surface, " "),
+    ];
+    let mut name = String::new();
+    if qualified && let Some(provider) = current_model_provider(app) {
+        name.push_str(provider);
+        name.push('/');
+    }
+    name.push_str(&model);
+    let level = thinking_short_label(app.thinking_selection)
+        .map(|label| format!(" {label}"))
+        .unwrap_or_default();
+    let routed = app
+        .last_routed_model
+        .as_deref()
+        .map(|routed| format!(" → {routed}"))
+        .unwrap_or_default();
+    let fixed = 2 + display_width(&level) + display_width(&routed);
+    let name = truncate_right(&name, max_width.saturating_sub(fixed).max(4));
+    spans.push(text::span(
+        surface
+            .patch(theme::fg("accent"))
+            .add_modifier(Modifier::BOLD),
+        name,
+    ));
+    if !level.is_empty() {
+        spans.push(text::span(level_style, level));
+    }
+    if !routed.is_empty() {
+        spans.push(text::span(surface.patch(theme::fg("muted")), routed));
+    }
+    Segment::new(SegmentKind::Model, spans)
+}
+
+/// The activity mark: the spinner while the tab works, a question mark while it waits for the
+/// reader, and the band's diamond otherwise.
+fn mark_segment(app: &App, surface: Style) -> Segment {
+    let (glyph, token) = if let Some(request) = app.current_interaction() {
+        match request.kind() {
+            InteractionKind::Permission { .. } | InteractionKind::PlanApproval { .. } => {
+                ("!", "warning")
+            }
+            InteractionKind::Question { .. } => ("?", "warning"),
+        }
+    } else if matches!(
+        app.state,
+        RunState::Running | RunState::Connecting | RunState::Cancelling
+    ) {
+        (SPINNER[app.spinner_frame % SPINNER.len()], "accent")
+    } else if matches!(app.state, RunState::Uncertain | RunState::Unavailable) {
+        ("✗", "error")
+    } else {
+        (IDLE_MARK, "borderAccent")
+    };
+    Segment::new(
+        SegmentKind::Mark,
+        vec![text::span(surface.patch(theme::fg(token)), glyph)],
+    )
+}
+
+/// The rows the band's right group would carry for `app`'s usage, in drop order.
+fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
+    let usage = app.session_usage.unwrap_or_default();
+    let muted = surface.patch(theme::fg("muted"));
+    let mut segments = Vec::new();
+    let mut tokens = Vec::new();
+    if usage.input > 0 {
+        tokens.push(format!("↑{}", format_token_count(usage.input)));
+    }
+    if usage.output > 0 {
+        tokens.push(format!("↓{}", format_token_count(usage.output)));
+    }
+    if !tokens.is_empty() {
+        segments.push(Segment::new(
+            SegmentKind::Tokens,
+            vec![text::span(muted, tokens.join(" "))],
+        ));
+    }
+    let mut cache = Vec::new();
+    if usage.cache_read > 0 {
+        cache.push(format!("R{}", format_token_count(usage.cache_read)));
+    }
+    if usage.cache_write > 0 {
+        cache.push(format!("W{}", format_token_count(usage.cache_write)));
+    }
+    if (usage.cache_read > 0 || usage.cache_write > 0)
+        && let Some(rate) = app.last_cache_hit_rate
+    {
+        cache.push(format!("{rate:.0}% hit"));
+    }
+    if !cache.is_empty() {
+        segments.push(Segment::new(
+            SegmentKind::Cache,
+            vec![text::span(surface.patch(theme::fg("dim")), cache.join(" "))],
+        ));
+    }
+    if usage.cost > 0.0 || app.subscription_credential {
+        let mut spans = vec![text::span(
+            surface.patch(theme::fg("warning")),
+            format!("${:.3}", usage.cost),
+        )];
+        if app.subscription_credential {
+            spans.push(text::span(muted, " sub"));
+        }
+        segments.push(Segment::new(SegmentKind::Cost, spans));
+    }
+    segments
+}
+
+/// The background run summary the band shows when the sidebar is not on screen.
+fn runs_segment(app: &App, surface: Style, sidebar_visible: bool) -> Option<Segment> {
+    if sidebar_visible || app.subagent_runs.is_empty() {
+        return None;
+    }
+    let running = app
+        .subagent_runs
+        .iter()
+        .filter(|run| !crate::subagent_run_terminal(run.status))
+        .count();
+    let completed = app
+        .subagent_runs
+        .iter()
+        .filter(|run| run.status == crate::BackgroundSubagentStatus::Completed)
+        .count();
+    Some(Segment::new(
+        SegmentKind::Runs,
+        vec![
+            text::span(surface.patch(theme::fg("accent")), RUNS_ICON),
+            text::span(
+                surface.patch(theme::fg("muted")),
+                format!(" {running} running · {completed} done"),
+            ),
+        ],
+    ))
+}
+
+/// What the band needs to know about the tab beside the app.
+pub(crate) struct BandContext<'a> {
+    pub(crate) root: Option<&'a Path>,
+    pub(crate) git_branch: Option<&'a str>,
+    /// Whether the subagent sidebar is on screen, which shows the runs the band would summarise.
+    pub(crate) sidebar_visible: bool,
+}
+
+/// Lays out one group: ` seg › seg › seg ` on the surface. `separator` joins the segments.
+fn group_spans(segments: &[Segment], separator: &str, surface: Style) -> Vec<Span<'static>> {
+    let separator_style = surface.patch(theme::fg("dim"));
+    let mut spans = vec![text::span(surface, " ")];
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 && segments[index - 1].kind == SegmentKind::Mark {
+            // The activity mark leads the model the way an icon leads its label.
+            spans.push(text::span(surface, " "));
+        } else if index > 0 {
+            spans.push(text::span(separator_style, format!(" {separator} ")));
+        }
+        spans.extend(segment.spans.iter().cloned());
+    }
+    spans.push(text::span(surface, " "));
+    spans
+}
+
+fn group_width(segments: &[Segment], separator: &str) -> usize {
+    if segments.is_empty() {
+        return 0;
+    }
+    let separators = segments
+        .windows(2)
+        .map(|pair| {
+            if pair[0].kind == SegmentKind::Mark {
+                1
+            } else {
+                display_width(separator) + 2
+            }
+        })
+        .sum::<usize>();
+    2 + separators + segments.iter().map(Segment::width).sum::<usize>()
+}
+
+/// The context gauge for a gap of `width` columns.
+fn gauge_spans(app: &App, width: usize) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let window = app.context_window.unwrap_or(0);
+    let window_label = if app.auto_compaction_enabled {
+        format!(" {} {AUTO_ICON}", format_token_count(window))
+    } else {
+        format!(" {}", format_token_count(window))
+    };
+    let percent = app.context_percent;
+    let percent_label = match percent {
+        Some(percent) => format!(" {percent:.0}% "),
+        None => " ? ".to_owned(),
+    };
+    let fill_token = match percent {
+        Some(percent) if percent > 90.0 => "error",
+        Some(percent) if percent > 70.0 => "warning",
+        _ => "borderAccent",
+    };
+    let fill = theme::fg(fill_token);
+    let free = theme::fg("borderMuted");
+    let label_style = theme::fg(match percent {
+        Some(percent) if percent > 70.0 => fill_token,
+        _ => "muted",
+    });
+    let fixed = display_width(&percent_label) + display_width(&window_label);
+    if width < MIN_GAUGE_WIDTH || width < fixed + 4 {
+        // Too narrow for a rule: the bare numbers, right-aligned in the gap.
+        let compact = match percent {
+            Some(percent) => format!("{percent:.0}%/{}", format_token_count(window)),
+            None => format!("?/{}", format_token_count(window)),
+        };
+        if display_width(&compact) + 1 > width {
+            return vec![text::plain(" ".repeat(width))];
+        }
+        return vec![
+            text::plain(" ".repeat(width - display_width(&compact) - 1)),
+            text::span(label_style, compact),
+            text::plain(" "),
+        ];
+    }
+    let rule = width - fixed;
+    let used = percent.map_or(0, |percent| {
+        ((rule as f64) * (percent / 100.0).clamp(0.0, 1.0)).round() as usize
+    });
+    let used = used.min(rule);
+    vec![
+        text::span(fill, GAUGE_USED.repeat(used)),
+        text::span(label_style, percent_label),
+        text::span(free, GAUGE_FREE.repeat(rule - used)),
+        text::span(theme::fg("dim"), window_label),
+    ]
+}
+
+/// The status band for `app` at `width` columns.
+pub(crate) fn status_band(app: &App, context: &BandContext<'_>, width: usize) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let symbols = symbols();
+    let surface_color = band_surface();
+    let surface = surface_color.map_or_else(Style::default, |color| Style::new().bg(color));
+    let cap_style = surface_color.map(|color| Style::new().fg(color));
+    let caps = usize::from(cap_style.is_some());
+    // The rounded caps that open the left group and close the right one, when the font has them.
+    let round_open = cap_style.and(symbols.round_open);
+    let round_close = cap_style.and(symbols.round_close);
+
+    let mut path = display_path(context.root);
+    let mut left = vec![mark_segment(app, surface)];
+    let model_index = left.len();
+    left.push(model_segment(app, surface, false, width));
+    let path_index = left.len();
+    left.push(Segment::new(
+        SegmentKind::Path,
+        vec![text::span(surface.patch(theme::fg("text")), path.clone())],
+    ));
+    if let Some(branch) = context.git_branch {
+        left.push(Segment::new(
+            SegmentKind::Git,
+            vec![
+                text::span(surface.patch(theme::fg("success")), symbols.branch),
+                text::span(
+                    surface.patch(theme::fg("success")),
+                    format!(" {}", sanitize_single_line(branch)),
+                ),
+            ],
+        ));
+    }
+    if let Some(runs) = runs_segment(app, surface, context.sidebar_visible) {
+        left.push(runs);
+    }
+    let mut right = usage_segments(app, surface);
+
+    let total = |left: &[Segment], right: &[Segment]| {
+        group_width(left, symbols.left_separator)
+            + group_width(right, symbols.right_separator)
+            + caps * (1 + usize::from(!right.is_empty()))
+            + usize::from(round_open.is_some())
+            + usize::from(round_close.is_some() && !right.is_empty())
+    };
+    // The gauge wants its minimum width plus a margin on each side; the segments give way to it
+    // in drop order, and the path shortens before it is dropped.
+    let budget = width.saturating_sub(MIN_GAUGE_WIDTH + 2);
+    for kind in DROP_ORDER {
+        if total(&left, &right) <= budget {
+            break;
+        }
+        if kind == SegmentKind::Path {
+            let over = total(&left, &right) - budget;
+            let path_width = display_width(&path);
+            if path_width.saturating_sub(over) >= MIN_PATH_WIDTH {
+                path = truncate_left(&path, path_width - over);
+                if let Some(segment) = left.iter_mut().find(|segment| segment.kind == kind) {
+                    segment.spans =
+                        vec![text::span(surface.patch(theme::fg("text")), path.clone())];
+                }
+                continue;
+            }
+        }
+        left.retain(|segment| segment.kind != kind);
+        right.retain(|segment| segment.kind != kind);
+    }
+    // A provider qualifier helps only when more than one provider is configured, and only when the
+    // band still has the room for it.
+    if available_provider_count(app) > 1 && current_model_provider(app).is_some() {
+        let qualified = model_segment(app, surface, true, width);
+        let mut trial = left.clone();
+        if let Some(model) = trial.get_mut(model_index) {
+            *model = qualified;
+        }
+        if total(&trial, &right) <= budget {
+            left = trial;
+        }
+    }
+    // Still too wide: the model shortens to what is left.
+    if total(&left, &right) > width {
+        let over = total(&left, &right) - width;
+        let model_width = left[model_index].width();
+        left[model_index] =
+            model_segment(app, surface, false, model_width.saturating_sub(over).max(6));
+    }
+    let _ = path_index;
+
+    let mut spans = Vec::new();
+    if let (Some(open), Some(cap)) = (round_open, cap_style) {
+        spans.push(text::span(cap, open));
+    }
+    spans.extend(group_spans(&left, symbols.left_separator, surface));
+    if let Some(cap) = cap_style {
+        spans.push(text::span(cap, symbols.left_cap));
+    }
+    let used = total(&left, &right);
+    let gap = width.saturating_sub(used);
+    if gap >= 2 {
+        spans.push(text::plain(" "));
+        spans.extend(gauge_spans(app, gap - 2));
+        spans.push(text::plain(" "));
+    } else {
+        spans.push(text::plain(" ".repeat(gap)));
+    }
+    if !right.is_empty() {
+        if let Some(cap) = cap_style {
+            spans.push(text::span(cap, symbols.right_cap));
+        }
+        spans.extend(group_spans(&right, symbols.right_separator, surface));
+        if let (Some(close), Some(cap)) = (round_close, cap_style) {
+            spans.push(text::span(cap, close));
+        }
+    }
+    text::clip(text::line(spans), u16::try_from(width).unwrap_or(u16::MAX))
+}
+
+/// The label the working row shows for the tab's state, or `None` while it is idle. A tab that
+/// waits for the reader shows none: the interaction panel above it already says what it waits for.
+pub(crate) fn working_label(app: &App) -> Option<&'static str> {
+    match app.state {
+        RunState::Running if app.manual_compaction_pending => Some("Compacting context…"),
+        RunState::Running => Some("Working…"),
+        RunState::Cancelling => Some("Cancelling…"),
+        RunState::Connecting => Some("Connecting…"),
+        RunState::Uncertain => Some("Turn state uncertain…"),
+        _ => None,
+    }
+}
+
+/// `elapsed` as the working row prints it: `12s`, `3m 05s`, `1h 02m`.
+pub(crate) fn format_elapsed(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3_600, (seconds % 3_600) / 60)
+    }
+}
+
+/// The row above the band: the spinner, the working label, the elapsed time and the interrupt key
+/// on the left while the tab works, and the session name on the right.
+pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static> {
+    let mut left = Vec::new();
+    if let Some(label) = working_label(app) {
+        let waiting = app.state == RunState::AwaitingInteraction;
+        let spinner = if waiting {
+            "◌"
+        } else {
+            SPINNER[app.spinner_frame % SPINNER.len()]
+        };
+        left.push(text::plain(" "));
+        left.push(text::span(
+            theme::fg(if waiting { "warning" } else { "accent" }),
+            spinner,
+        ));
+        left.push(text::plain(" "));
+        left.push(text::span(
+            theme::fg(if waiting { "warning" } else { "text" }),
+            label,
+        ));
+        if !waiting && let Some(since) = app.working_since {
+            let elapsed = now.saturating_duration_since(since).as_secs();
+            left.push(text::span(
+                theme::fg("dim"),
+                format!(" {}", format_elapsed(elapsed)),
+            ));
+        }
+        if matches!(app.state, RunState::Running | RunState::Connecting) {
+            let key = app
+                .keymap
+                .current()
+                .action_keys(keymap::APP_INTERRUPT)
+                .first()
+                .cloned();
+            if let Some(key) = key {
+                left.push(text::span(theme::fg("dim"), " · "));
+                left.push(text::span(theme::fg("muted"), key.to_lowercase()));
+                left.push(text::span(
+                    theme::fg("dim").add_modifier(Modifier::ITALIC),
+                    " to interrupt",
+                ));
+            }
+        }
+    }
+    let mut line = text::line(left);
+    let used = text::line_width(&line);
+    if let Some(name) = app.session_name.as_deref() {
+        let name = sanitize_single_line(name);
+        let room = width.saturating_sub(used + 3);
+        if room >= 6 {
+            let name = truncate_right(&name, room);
+            let name_width = display_width(&name);
+            line.spans.push(text::plain(
+                " ".repeat(width.saturating_sub(used + name_width + 1)),
+            ));
+            line.spans.push(text::span(
+                theme::fg("muted").add_modifier(Modifier::ITALIC),
+                name,
+            ));
+            line.spans.push(text::plain(" "));
+        }
+    }
+    text::clip(line, u16::try_from(width).unwrap_or(u16::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::{equivalence::test_app, init_test_theme};
+
+    fn band_text(app: &App, width: usize) -> String {
+        crate::line_text(&status_band(
+            app,
+            &BandContext {
+                root: Some(Path::new("/work/vanora")),
+                git_branch: Some("main"),
+                sidebar_visible: false,
+            },
+            width,
+        ))
+    }
+
+    fn usage_app() -> App {
+        let mut app = test_app();
+        app.model_label = "claude-opus".to_owned();
+        app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+        app.context_window = Some(200_000);
+        app.context_percent = Some(25.0);
+        app.session_usage = Some(crate::SessionUsageTotals {
+            input: 12_000,
+            output: 3_400,
+            cache_read: 50_000,
+            cache_write: 0,
+            cost: 0.25,
+        });
+        app
+    }
+
+    #[test]
+    fn the_band_fills_the_width_with_every_segment_and_the_gauge() {
+        init_test_theme();
+        let app = usage_app();
+        let line = status_band(
+            &app,
+            &BandContext {
+                root: Some(Path::new("/work/vanora")),
+                git_branch: Some("main"),
+                sidebar_visible: false,
+            },
+            120,
+        );
+        let text = crate::line_text(&line);
+        assert_eq!(text::line_width(&line), 120, "{text:?}");
+        for part in [
+            "◒ claude-opus high",
+            "/work/vanora",
+            "⑂ main",
+            "25%",
+            "200k",
+            "↑12k ↓3.4k",
+            "$0.250",
+        ] {
+            assert!(text.contains(part), "{part:?} missing from {text:?}");
+        }
+        assert!(text.contains(GAUGE_USED) && text.contains(GAUGE_FREE));
+    }
+
+    #[test]
+    fn a_narrow_band_drops_the_usage_before_the_model() {
+        init_test_theme();
+        let app = usage_app();
+        let narrow = band_text(&app, 52);
+        assert!(narrow.contains("claude-opus"), "{narrow:?}");
+        assert!(!narrow.contains("R50k"), "cache stats go first: {narrow:?}");
+        assert!(display_width(&narrow) <= 52);
+        let tiny = band_text(&app, 24);
+        assert!(display_width(&tiny) <= 24, "{tiny:?}");
+        assert!(tiny.contains("claude"), "{tiny:?}");
+    }
+
+    #[test]
+    fn a_full_context_turns_the_gauge_red() {
+        init_test_theme();
+        let mut app = usage_app();
+        app.context_percent = Some(95.0);
+        let line = status_band(
+            &app,
+            &BandContext {
+                root: None,
+                git_branch: None,
+                sidebar_visible: false,
+            },
+            100,
+        );
+        let fill = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(GAUGE_USED))
+            .expect("a filled gauge");
+        assert_eq!(fill.style.fg, theme::fg("error").fg);
+    }
+
+    #[test]
+    fn the_working_row_names_the_state_and_the_session() {
+        init_test_theme();
+        let mut app = test_app();
+        app.session_name = Some("footer fix".to_owned());
+        let idle = crate::line_text(&working_row(&app, 60, Instant::now()));
+        assert!(idle.trim_end().ends_with("footer fix"), "{idle:?}");
+        assert!(!idle.contains("Working"));
+
+        app.state = RunState::Running;
+        app.working_since = Some(Instant::now() - std::time::Duration::from_secs(75));
+        let running = crate::line_text(&working_row(&app, 80, Instant::now()));
+        assert!(running.contains("Working… 1m 15s"), "{running:?}");
+        assert!(running.contains("to interrupt"), "{running:?}");
+        assert!(running.trim_end().ends_with("footer fix"), "{running:?}");
+    }
+
+    #[test]
+    fn elapsed_time_reads_in_the_largest_two_units() {
+        assert_eq!(format_elapsed(0), "0s");
+        assert_eq!(format_elapsed(59), "59s");
+        assert_eq!(format_elapsed(61), "1m 01s");
+        assert_eq!(format_elapsed(3_725), "1h 02m");
+    }
+
+    #[test]
+    fn the_symbol_set_follows_the_environment() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        assert_eq!(symbols_from_env(env(&[])), UNICODE_SYMBOLS);
+        assert_eq!(
+            symbols_from_env(env(&[("POSH_THEME", "C:/themes/night.omp.json")])),
+            POWERLINE_SYMBOLS,
+            "an Oh My Posh shell has a powerline font"
+        );
+        assert_eq!(
+            symbols_from_env(env(&[("POSH_THEME", "x"), ("VANORA_SYMBOLS", "unicode")])),
+            UNICODE_SYMBOLS,
+            "the explicit setting wins"
+        );
+        assert_eq!(
+            symbols_from_env(env(&[("VANORA_SYMBOLS", "Powerline")])),
+            POWERLINE_SYMBOLS
+        );
+        assert_eq!(
+            symbols_from_env(env(&[("POSH_SHELL", "")])),
+            UNICODE_SYMBOLS,
+            "an empty variable is no sign of Oh My Posh"
+        );
+    }
+
+    #[test]
+    fn the_powerline_band_rounds_its_ends_and_keeps_the_width() {
+        init_test_theme();
+        TEST_SYMBOLS.with(|symbols| symbols.set(POWERLINE_SYMBOLS));
+        let app = usage_app();
+        let line = status_band(
+            &app,
+            &BandContext {
+                root: Some(Path::new("/work/vanora")),
+                git_branch: Some("main"),
+                sidebar_visible: false,
+            },
+            120,
+        );
+        TEST_SYMBOLS.with(|symbols| symbols.set(UNICODE_SYMBOLS));
+        let text = crate::line_text(&line);
+        assert_eq!(text::line_width(&line), 120, "{text:?}");
+        assert!(text.starts_with('\u{e0b6}'), "{text:?}");
+        assert!(text.trim_end().ends_with('\u{e0b4}'), "{text:?}");
+        assert!(text.contains("\u{e0a0} main"), "{text:?}");
+        assert!(
+            text.contains('\u{e0b0}') && text.contains('\u{e0b2}'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn verbatim_windows_paths_lose_their_prefix() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\E:\tmp\vanora-test")),
+            PathBuf::from(r"E:\tmp\vanora-test")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/work/vanora")),
+            PathBuf::from("/work/vanora")
+        );
+    }
+
+    #[test]
+    fn paths_shorten_from_the_left() {
+        assert_eq!(truncate_left("/a/very/long/path", 8), "…ng/path");
+        assert_eq!(truncate_left("short", 8), "short");
+    }
+}

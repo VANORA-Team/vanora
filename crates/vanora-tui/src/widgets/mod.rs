@@ -6,7 +6,6 @@
 
 pub(crate) mod ansi;
 pub(crate) mod composer;
-pub(crate) mod footer;
 pub(crate) mod header;
 pub(crate) mod markdown;
 pub(crate) mod mermaid;
@@ -14,6 +13,7 @@ pub(crate) mod overlays;
 pub(crate) mod progress;
 pub(crate) mod scrollbar;
 pub(crate) mod status;
+pub(crate) mod status_line;
 pub(crate) mod tab_strip;
 pub(crate) mod text;
 pub(crate) mod tool_card;
