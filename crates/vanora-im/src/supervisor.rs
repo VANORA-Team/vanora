@@ -89,6 +89,9 @@ struct ChannelRuntime {
     config: ChannelConfig,
     spool_dir: PathBuf,
     locale: String,
+    /// The bridge's `instance:sender_id` owner entries, so the handshake can
+    /// tell the adapter whose messages to forward.
+    owners: Vec<String>,
     /// Bridge-owned variables that must not reach the adapter, such as the
     /// one `server.tokenEnv` names.
     secret_env: Vec<String>,
@@ -176,6 +179,7 @@ pub async fn spawn_channels(
             config: channel.clone(),
             spool_dir: spool_dir.clone(),
             locale: config.locale.clone(),
+            owners: config.owners.clone(),
             secret_env: config
                 .server
                 .iter()
@@ -337,6 +341,9 @@ async fn connect_once(
             bridge: format!("vanora/{}", env!("CARGO_PKG_VERSION")),
             spool_dir: runtime.spool_dir.clone(),
             locale: runtime.locale.clone(),
+            // The adapter can then drop strangers' messages before it
+            // downloads their attachments; the bridge still checks owners.
+            allowed_senders: Some(allowed_senders(&runtime.owners, &hello.instance)),
         }),
     )
     .await
@@ -501,6 +508,66 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The sender IDs that `owners` lists for `instance`. Owner entries match
+/// `instance:sender_id` exactly, so the sender ID is everything after the
+/// instance and its colon.
+fn allowed_senders(owners: &[String], instance: &str) -> Vec<String> {
+    let prefix = format!("{instance}:");
+    owners
+        .iter()
+        .filter_map(|owner| owner.strip_prefix(prefix.as_str()))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+impl Channel {
+    /// A channel whose adapter accepts every action, for actor tests. Posts
+    /// get the message IDs `m1`, `m2`, and so on; the returned list collects
+    /// every record the adapter received.
+    pub(crate) fn accepting(
+        capabilities: Capabilities,
+        spool_dir: PathBuf,
+    ) -> (Self, Arc<Mutex<Vec<BridgeRecord>>>) {
+        let (outbound, mut received) = mpsc::channel::<Outbound>(OUTBOUND_CAPACITY);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let records = log.clone();
+        tokio::spawn(async move {
+            let mut posted = 0u64;
+            while let Some(outbound) = received.recv().await {
+                let reply_to = outbound.record.action_id().unwrap_or_default().to_owned();
+                let message_id = match &outbound.record {
+                    BridgeRecord::Post(_) => {
+                        posted += 1;
+                        Some(format!("m{posted}"))
+                    }
+                    BridgeRecord::Edit(edit) => Some(edit.message_id.clone()),
+                    _ => None,
+                };
+                records
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(outbound.record);
+                let _ = outbound.reply.send(Ok(ActionReply {
+                    reply_to,
+                    ok: true,
+                    message_id,
+                    error: None,
+                }));
+            }
+        });
+        let channel = Self {
+            name: "test".into(),
+            instance: "test".into(),
+            capabilities,
+            spool_dir,
+            outbound,
+            shared: Arc::new(ChannelShared::default()),
+        };
+        (channel, log)
+    }
+}
+
 fn sanitize_name(name: &str) -> String {
     name.chars()
         .map(|character| {
@@ -525,6 +592,19 @@ mod tests {
         assert_eq!(sanitize_name("../escape"), ".._escape");
     }
 
+    #[test]
+    fn the_handshake_names_the_owners_of_one_instance() {
+        let owners = [
+            "telegram:1".to_owned(),
+            "discord:2".to_owned(),
+            "telegram:a:b".to_owned(),
+            "telegram-work:3".to_owned(),
+        ];
+        assert_eq!(allowed_senders(&owners, "telegram"), ["1", "a:b"]);
+        assert_eq!(allowed_senders(&owners, "telegram-work"), ["3"]);
+        assert!(allowed_senders(&owners, "tele").is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn bridge_secrets_never_reach_an_adapter() {
@@ -546,6 +626,7 @@ mod tests {
             },
             spool_dir: PathBuf::from("."),
             locale: "en".into(),
+            owners: Vec::new(),
             secret_env: Vec::new(),
             shared: Default::default(),
         };
@@ -574,6 +655,7 @@ mod tests {
             },
             spool_dir: PathBuf::from("."),
             locale: "en".into(),
+            owners: Vec::new(),
             secret_env: vec!["AGENT_TOKEN".into()],
             shared: Default::default(),
         };

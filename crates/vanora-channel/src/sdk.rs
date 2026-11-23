@@ -1,11 +1,26 @@
-//! Small adapter-side session wrapper for the channel protocol.
+//! Adapter-side helpers for the channel protocol.
 //!
 //! An adapter writes [`Hello`], reads [`HelloOk`], and then exchanges records.
-//! This wrapper keeps framing and handshake validation in one place; adapters
-//! only implement platform behavior.
+//! [`AdapterSession`] keeps framing and handshake validation in one place.
+//! [`serve`] runs the rest of the adapter loop on top of it: every action runs
+//! in its own task with a deadline and always gets one reply, records the
+//! adapter cannot decode are answered, and inbound platform records are
+//! written as they arrive. Adapters only implement [`Platform`].
+//!
+//! [`InboundFilter`] drops messages the bridge would ignore before their
+//! attachments are downloaded, and [`ChatLanes`] keeps each chat's inbound
+//! records in order while slow downloads for different chats run side by side.
+
+mod filter;
+mod lanes;
+mod runner;
 
 use anyhow::{Result, bail};
 use tokio::io::{AsyncBufRead, AsyncWrite};
+
+pub use filter::InboundFilter;
+pub use lanes::{ChatLanes, lane_key};
+pub use runner::{DEFAULT_ACTION_DEADLINE, Inbound, Performed, Platform, ServeOptions, serve};
 
 use crate::{
     codec::{RecordReader, write_record},
@@ -131,6 +146,7 @@ mod tests {
                 bridge: "test".into(),
                 spool_dir: "/tmp".into(),
                 locale: "en".into(),
+                allowed_senders: None,
             }),
         )
         .await

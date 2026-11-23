@@ -168,6 +168,11 @@ impl Webhook {
     /// Queue a message record, downloading its images after the
     /// acknowledgement when it has any.
     async fn forward_message(&self, message: NormalizedMessage) -> (StatusCode, Value) {
+        // A message the bridge would ignore is acknowledged and dropped
+        // before its images are downloaded.
+        if !self.adapter.admits(&message.event) {
+            return (StatusCode::OK, json!({}));
+        }
         if message.downloads.is_empty() {
             let Some(slot) = self.reserve().await else {
                 return busy();
@@ -351,6 +356,31 @@ mod tests {
         };
         assert_eq!(message.event_id, "ev_1");
         assert_eq!(message.text, "hello");
+    }
+
+    #[tokio::test]
+    async fn messages_the_bridge_ignores_are_acknowledged_without_a_record() {
+        let config = config();
+        let filter = vanora_channel::sdk::InboundFilter::new(
+            "feishu",
+            &vanora_channel::HelloOk {
+                protocol: vanora_channel::PROTOCOL_VERSION,
+                bridge: "test".into(),
+                spool_dir: std::env::temp_dir(),
+                locale: "en".into(),
+                allowed_senders: Some(vec!["ou_owner".into()]),
+            },
+        );
+        let adapter = Arc::new(
+            FeishuAdapter::new(FeishuApi::new(&config).expect("api"), std::env::temp_dir())
+                .with_filter(filter),
+        );
+        let (records, mut received) = mpsc::channel(8);
+        let webhook =
+            Webhook::with_queue_wait(config, adapter, records, Duration::from_millis(200));
+        let (status, _) = webhook.receive(&HeaderMap::new(), &message_body()).await;
+        assert_eq!(status, StatusCode::OK, "Feishu must not redeliver it");
+        assert!(received.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -3,7 +3,8 @@
 //! One task owns the websocket. It answers heartbeats, keeps the session for
 //! resuming, and does only cheap, synchronous work per frame. Attachment
 //! downloads, interaction acknowledgements, and writes to the bridge run in
-//! other tasks, so slow work never delays a heartbeat.
+//! other tasks, so slow work never delays a heartbeat. Records keep gateway
+//! order within each chat; a slow download holds up only its own chat.
 
 use std::{
     collections::hash_map::RandomState,
@@ -20,7 +21,6 @@ use serde_json::{Value, json};
 use tokio::{
     net::TcpStream,
     sync::{Semaphore, mpsc},
-    task::JoinHandle,
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::{
@@ -30,7 +30,10 @@ use tokio_tungstenite::{
         protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
-use vanora_channel::{AdapterNotice, AdapterRecord, Attachment, NoticeLevel};
+use vanora_channel::{
+    AdapterNotice, AdapterRecord, Attachment, NoticeLevel,
+    sdk::{ChatLanes, InboundFilter, lane_key},
+};
 
 use crate::{
     api::{DiscordApi, gateway_connect_url, is_loopback_host},
@@ -66,14 +69,20 @@ const DOWNLOAD_CONCURRENCY: usize = 4;
 const RESUMABLE_CLOSE: u16 = 4000;
 /// Failed connections to the resume URL before the adapter identifies again.
 const RESUME_CONNECT_ATTEMPTS: u32 = 3;
+/// The lane of adapter notices that concern no chat.
+const NOTICE_LANE: &str = "";
 
-/// Where the adapter connects and where it spools downloaded attachments.
+/// Where the adapter connects, where it spools downloaded attachments, and
+/// which messages it forwards.
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     /// Fixed gateway URL; when absent the adapter asks `/gateway/bot`.
     pub url: Option<String>,
     pub token: String,
     pub spool_dir: PathBuf,
+    /// Drops messages the bridge would ignore before their attachments are
+    /// downloaded.
+    pub filter: InboundFilter,
 }
 
 /// Reconnect pacing.
@@ -319,13 +328,6 @@ struct Heartbeat {
     awaiting_ack: bool,
 }
 
-/// A record on its way to the bridge, kept in gateway order.
-enum Outbound {
-    Ready(Box<AdapterRecord>),
-    /// Work that is still running, such as attachment downloads.
-    Pending(JoinHandle<Vec<AdapterRecord>>),
-}
-
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Sink = SplitSink<Socket, Message>;
 
@@ -335,10 +337,8 @@ pub struct Gateway {
     config: GatewayConfig,
     timing: GatewayTiming,
     normalizer: Normalizer,
-    out: mpsc::Sender<AdapterRecord>,
-    /// Never blocks, so the socket loop cannot wait on the bridge.
-    queue: mpsc::UnboundedSender<Outbound>,
-    pending: Option<mpsc::UnboundedReceiver<Outbound>>,
+    /// Queuing never blocks, so the socket loop cannot wait on the bridge.
+    lanes: ChatLanes,
     downloads: Arc<Semaphore>,
     session: Option<ResumableSession>,
     sequence: Option<i64>,
@@ -348,16 +348,14 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    /// Call it inside a tokio runtime; the lanes start their writer task.
     pub fn new(api: DiscordApi, config: GatewayConfig, out: mpsc::Sender<AdapterRecord>) -> Self {
-        let (queue, pending) = mpsc::unbounded_channel();
         Self {
             api,
             config,
             timing: GatewayTiming::default(),
             normalizer: Normalizer::new(),
-            out,
-            queue,
-            pending: Some(pending),
+            lanes: ChatLanes::new(out),
             downloads: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
             session: None,
             sequence: None,
@@ -375,9 +373,6 @@ impl Gateway {
 
     /// Stay connected until a fatal gateway error occurs.
     pub async fn run(mut self) -> Result<()> {
-        if let Some(pending) = self.pending.take() {
-            tokio::spawn(forward(pending, self.out.clone()));
-        }
         let identify_url = match self.config.url.clone() {
             Some(url) => url,
             None => self
@@ -638,10 +633,15 @@ impl Gateway {
         let Some(message) = self.normalizer.message(&raw) else {
             return;
         };
+        // Strangers and guild chatter that does not address the bot are
+        // dropped here, before any attachment is downloaded.
+        if !self.config.filter.admits_message(&message.event) {
+            return;
+        }
+        let lane = lane_key(&message.event.chat);
         if message.pending.is_empty() {
-            self.enqueue(Outbound::Ready(Box::new(AdapterRecord::Message(Box::new(
-                message.event,
-            )))));
+            self.lanes
+                .push_ready(lane, vec![AdapterRecord::Message(Box::new(message.event))]);
             return;
         }
         let downloader = Downloader {
@@ -649,9 +649,8 @@ impl Gateway {
             spool_dir: self.config.spool_dir.clone(),
             permits: self.downloads.clone(),
         };
-        self.enqueue(Outbound::Pending(tokio::spawn(
-            downloader.complete(raw.id, message),
-        )));
+        self.lanes
+            .push(lane, tokio::spawn(downloader.complete(raw.id, message)));
     }
 
     fn ingest_interaction(&mut self, data: Value) {
@@ -662,11 +661,10 @@ impl Gateway {
             return;
         };
         // Spawned now, so the acknowledgement does not wait for earlier
-        // records; only the bridge delivery keeps the gateway order.
-        self.enqueue(Outbound::Pending(tokio::spawn(acknowledge(
-            self.api.clone(),
-            action,
-        ))));
+        // records; only the bridge delivery keeps the chat's order.
+        let lane = lane_key(&action.event.chat);
+        self.lanes
+            .push(lane, tokio::spawn(acknowledge(self.api.clone(), action)));
     }
 
     fn decode<T: DeserializeOwned>(&self, event: &str, data: Value) -> Option<T> {
@@ -683,33 +681,8 @@ impl Gateway {
     }
 
     fn announce(&self, level: NoticeLevel, message: String) {
-        self.enqueue(Outbound::Ready(Box::new(notice(level, message))));
-    }
-
-    fn enqueue(&self, record: Outbound) {
-        // The forwarder only stops when the bridge is gone.
-        let _ = self.queue.send(record);
-    }
-}
-
-/// Deliver queued records in order. Pending work keeps running while earlier
-/// records wait for the bridge.
-async fn forward(mut queue: mpsc::UnboundedReceiver<Outbound>, out: mpsc::Sender<AdapterRecord>) {
-    while let Some(item) = queue.recv().await {
-        let records = match item {
-            Outbound::Ready(record) => vec![*record],
-            Outbound::Pending(task) => task.await.unwrap_or_else(|error| {
-                vec![notice(
-                    NoticeLevel::Warn,
-                    format!("a discord event task failed: {error}"),
-                )]
-            }),
-        };
-        for record in records {
-            if out.send(record).await.is_err() {
-                return;
-            }
-        }
+        self.lanes
+            .push_ready(NOTICE_LANE.to_owned(), vec![notice(level, message)]);
     }
 }
 
@@ -889,8 +862,9 @@ mod tests {
         body::Body,
         http::{Request, Response, StatusCode},
     };
-    use tokio::net::TcpListener;
+    use tokio::{net::TcpListener, task::JoinHandle};
     use tokio_tungstenite::tungstenite::handshake::server;
+    use vanora_channel::{HelloOk, PROTOCOL_VERSION};
 
     use super::*;
 
@@ -1197,12 +1171,22 @@ mod tests {
         api_base: &str,
         spool_dir: PathBuf,
     ) -> (JoinHandle<Result<()>>, mpsc::Receiver<AdapterRecord>) {
+        start_filtered_gateway(url, api_base, spool_dir, InboundFilter::pass_all())
+    }
+
+    fn start_filtered_gateway(
+        url: String,
+        api_base: &str,
+        spool_dir: PathBuf,
+        filter: InboundFilter,
+    ) -> (JoinHandle<Result<()>>, mpsc::Receiver<AdapterRecord>) {
         let (out, records) = mpsc::channel(64);
         let api = DiscordApi::from_client(reqwest::Client::new(), api_base, "bot-token");
         let config = GatewayConfig {
             url: Some(url),
             token: "bot-token".to_owned(),
             spool_dir,
+            filter,
         };
         let timing = GatewayTiming {
             initial_backoff: Duration::from_millis(10),
@@ -1415,20 +1399,122 @@ mod tests {
             "the button press is acknowledged before the download ends"
         );
 
-        let message = timeout(Duration::from_secs(10), records.recv())
-            .await
-            .expect("the message arrives")
-            .expect("record");
+        // Heartbeats go unacknowledged from here on, so a "resuming" notice can arrive while the
+        // download runs. Notices belong to no chat, so they no longer queue behind it; skip them.
+        let mut chat_records = Vec::new();
+        while chat_records.len() < 2 {
+            let record = timeout(Duration::from_secs(10), records.recv())
+                .await
+                .expect("the chat's records arrive")
+                .expect("record");
+            if !matches!(record, AdapterRecord::Notice(_)) {
+                chat_records.push(record);
+            }
+        }
+        let mut chat_records = chat_records.into_iter();
+        let message = chat_records.next().expect("message");
         let AdapterRecord::Message(message) = message else {
             panic!("expected the message first, got {message:?}");
         };
         assert_eq!(message.attachments.len(), 1);
         assert_eq!(message.attachments[0].size, 4);
-        let action = timeout(Duration::from_secs(10), records.recv())
-            .await
-            .expect("the action arrives")
-            .expect("record");
+        let action = chat_records.next().expect("action");
         assert!(matches!(action, AdapterRecord::Action(_)), "{action:?}");
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&spool);
+    }
+
+    #[tokio::test]
+    async fn ignored_messages_are_dropped_before_their_attachments_download() {
+        const OWNER: &str = "1180000000000000030";
+        let (requests, mut request_paths) = mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let requests = requests.clone();
+            async move {
+                let _ = requests.send(request.uri().path().to_owned());
+                Response::new(Body::from("data"))
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the mock api");
+        let api_base = format!("http://{}", listener.local_addr().expect("api address"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let filter = InboundFilter::new(
+            "discord",
+            &HelloOk {
+                protocol: PROTOCOL_VERSION,
+                bridge: "test".to_owned(),
+                spool_dir: PathBuf::from("."),
+                locale: "en".to_owned(),
+                allowed_senders: Some(vec![OWNER.to_owned()]),
+            },
+        );
+
+        let spool = temp_spool("filter");
+        let mut mock = MockGateway::start().await;
+        let (task, mut records) =
+            start_filtered_gateway(mock.identify_url(), &api_base, spool.clone(), filter);
+        let (_, mut socket) = mock.accept().await;
+        send(&mut socket, hello(45_000)).await;
+        assert_eq!(receive(&mut socket).await.expect("identify")["op"], 2);
+        send(&mut socket, ready_frame(1, &mock.resume_url())).await;
+        let message = |sequence: i64, id: &str, author: &str, content: &str| {
+            json!({
+                "op": 0, "s": sequence, "t": "MESSAGE_CREATE",
+                "d": {
+                    "id": id,
+                    "channel_id": "1180000000000000200",
+                    "guild_id": "1180000000000000300",
+                    "author": { "id": author, "username": "someone" },
+                    "content": content,
+                    "attachments": [{
+                        "id": "1180000000000000500",
+                        "filename": "diagram.png",
+                        "size": 4,
+                        "url": format!("{api_base}/attachments/1/2/diagram.png"),
+                        "content_type": "image/png"
+                    }]
+                }
+            })
+        };
+        let mention = format!("<@{BOT_ID}> look");
+        // A stranger, and an owner who does not address the bot in a guild.
+        let stranger = message(2, "1180000000000000001", "1180000000000000099", &mention);
+        send(&mut socket, stranger).await;
+        send(
+            &mut socket,
+            message(3, "1180000000000000002", OWNER, "look"),
+        )
+        .await;
+        send(
+            &mut socket,
+            message(4, "1180000000000000003", OWNER, &mention),
+        )
+        .await;
+
+        let record = timeout(Duration::from_secs(10), records.recv())
+            .await
+            .expect("the owner's message arrives")
+            .expect("record");
+        let AdapterRecord::Message(event) = record else {
+            panic!("expected the owner's message, got {record:?}");
+        };
+        assert_eq!(event.event_id, "1180000000000000003");
+        assert_eq!(event.attachments.len(), 1);
+        let mut downloads = Vec::new();
+        while let Ok(path) = request_paths.try_recv() {
+            downloads.push(path);
+        }
+        assert_eq!(
+            downloads.len(),
+            1,
+            "only the owner's attachment: {downloads:?}"
+        );
+        assert!(records.try_recv().is_err());
 
         task.abort();
         let _ = std::fs::remove_dir_all(&spool);

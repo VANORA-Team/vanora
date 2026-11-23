@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::mpsc;
-use vanora_channel::AdapterRecord;
+use vanora_channel::{AdapterRecord, BridgeRecord};
 use vanora_client::RemoteServerClient;
 
 use crate::{
@@ -40,13 +40,11 @@ impl Bridge {
             .context("create the Vanora server client")?;
         let state =
             Arc::new(State::open(&config.state_path()).context("open the IM bridge state")?);
-        let mut registry = HashMap::new();
-        for channel in channels {
-            let channel = Arc::new(channel);
-            binding::spawn_outbox_recovery(channel.clone(), state.clone());
-            registry.insert(channel.name.clone(), channel);
-        }
-        Ok(Self {
+        let registry = channels
+            .into_iter()
+            .map(|channel| (channel.name.clone(), Arc::new(channel)))
+            .collect();
+        let bridge = Self {
             inner: Arc::new(BridgeInner {
                 client,
                 state,
@@ -54,7 +52,41 @@ impl Bridge {
                 channels: registry,
                 actors: Mutex::new(HashMap::new()),
             }),
-        })
+        };
+        for channel in bridge.channels() {
+            bridge.recover_outbox(&channel).await;
+        }
+        Ok(bridge)
+    }
+
+    /// Hand the actions a previous run persisted but never finished to the
+    /// workers of their chats, ahead of new traffic, so they are paced like
+    /// any other action.
+    async fn recover_outbox(&self, channel: &Arc<Channel>) {
+        let entries = match self.inner.state.pending_outbox(&channel.instance).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                eprintln!("vanora im: read outbox for {}: {error:#}", channel.instance);
+                return;
+            }
+        };
+        let (records, dropped) = binding::recovery_plan(entries);
+        for action_id in &dropped {
+            self.inner.state.complete_outbox(action_id);
+        }
+        for record in records {
+            let Some(chat) = recovered_chat(&record) else {
+                continue;
+            };
+            let key = BindingKey::new(&channel.instance, chat);
+            let actor = self.actor(key, channel.clone());
+            if actor.send(ActorMessage::Recover(Box::new(record))).is_err() {
+                eprintln!(
+                    "vanora im: the binding actor for {} stopped before recovery",
+                    channel.instance
+                );
+            }
+        }
     }
 
     /// Deliver one adapter record to the actor of its chat.
@@ -157,6 +189,16 @@ fn record_sender(record: &AdapterRecord) -> Option<&vanora_channel::Sender> {
         AdapterRecord::Message(message) => Some(&message.sender),
         AdapterRecord::Action(action) => Some(&action.sender),
         AdapterRecord::Notice(_) | AdapterRecord::Hello(_) | AdapterRecord::Reply(_) => None,
+    }
+}
+
+/// The chat a persisted outbox action belongs to.
+fn recovered_chat(record: &BridgeRecord) -> Option<&vanora_channel::ChatRef> {
+    match record {
+        BridgeRecord::Post(post) => Some(&post.chat),
+        BridgeRecord::Edit(edit) => Some(&edit.chat),
+        BridgeRecord::Delete(delete) => Some(&delete.chat),
+        BridgeRecord::Typing(_) | BridgeRecord::AnswerAction(_) | BridgeRecord::HelloOk(_) => None,
     }
 }
 

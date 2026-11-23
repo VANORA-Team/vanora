@@ -177,6 +177,9 @@ async fn drive(
                 bridge: format!("vanora-setup/{}", env!("CARGO_PKG_VERSION")),
                 spool_dir: spool_dir(),
                 locale: "en".into(),
+                // Pairing needs the messages of a sender who is not an owner
+                // yet, so the adapter must forward everything.
+                allowed_senders: None,
             }),
         )
         .await

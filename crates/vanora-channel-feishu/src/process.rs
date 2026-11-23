@@ -4,46 +4,44 @@
 //! receives Feishu callbacks on the address in `FEISHU_LISTEN`. Both the
 //! standalone `vanora-channel-feishu` binary and `vanora channel feishu` call it.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use crate::{
-    FeishuAdapter, FeishuApi, FeishuConfig, Webhook, adapter::error_reply, channel_hello, server,
+    FeishuAdapter, FeishuApi, FeishuConfig, Webhook, adapter::ACTION_DEADLINE, channel_hello,
+    server,
 };
-use anyhow::{Context, Result, anyhow};
-use serde_json::Value;
+use anyhow::{Context, Result};
 use tokio::{
-    io::{BufReader, Stdin, stdin, stdout},
-    sync::{Semaphore, mpsc},
+    io::{BufReader, stdin, stdout},
+    sync::mpsc,
+    time::Instant,
 };
 use vanora_channel::{
-    ActionError, AdapterRecord, BridgeRecord, HelloOk, MAX_RECORD_BYTES, PROTOCOL_VERSION,
-    RecordReader, codec::write_record, error_code,
+    ActionError, AdapterSession, BridgeRecord, error_code,
+    sdk::{self, InboundFilter, Performed, Platform, ServeOptions},
 };
 
-/// Adapter records waiting for the writer task.
+/// Adapter records waiting for the writer.
 const RECORD_CAPACITY: usize = 64;
 /// Actions executed at the same time. The bridge sends one action per chat
 /// at a time, so this bounds how many chats are served in parallel.
 const MAX_CONCURRENT_ACTIONS: usize = 16;
+/// Time between an action's own Feishu deadline and the runner's reply, so
+/// the action normally reports its own result. The reply still comes well
+/// before the bridge stops waiting after 30 seconds.
+const REPLY_MARGIN: Duration = Duration::from_secs(2);
 /// First wait before asking Feishu for the bot identity again.
 const BOT_INFO_RETRY: Duration = Duration::from_secs(5);
 /// Longest wait between bot identity lookups.
 const BOT_INFO_MAX_RETRY: Duration = Duration::from_secs(300);
 
-type BridgeReader = RecordReader<BufReader<Stdin>>;
-
 /// Run the adapter, configured from the environment, until the bridge closes
 /// the channel.
 pub async fn run() -> Result<()> {
     let config = FeishuConfig::from_env()?;
-    let mut bridge_out = stdout();
-    write_record(
-        &mut bridge_out,
-        &AdapterRecord::Hello(channel_hello(&config)),
-    )
-    .await?;
-    let mut bridge_in = RecordReader::new(BufReader::new(stdin()), MAX_RECORD_BYTES);
-    let hello_ok = read_hello_ok(&mut bridge_in).await?;
+    let session =
+        AdapterSession::start(BufReader::new(stdin()), stdout(), channel_hello(&config)).await?;
+    let hello_ok = session.hello_ok().clone();
     std::fs::create_dir_all(&hello_ok.spool_dir).with_context(|| {
         format!(
             "create the bridge spool directory {}",
@@ -52,31 +50,66 @@ pub async fn run() -> Result<()> {
     })?;
 
     let api = FeishuApi::new(&config)?;
-    let adapter = Arc::new(FeishuAdapter::new(api, hello_ok.spool_dir));
+    let filter = InboundFilter::new(&config.instance, &hello_ok);
+    let adapter = Arc::new(FeishuAdapter::new(api, hello_ok.spool_dir).with_filter(filter));
     match config.bot_open_id.clone() {
         Some(open_id) => adapter.set_bot_open_id(open_id),
         None => {
             tokio::spawn(resolve_bot_identity(Arc::clone(&adapter)));
         }
     }
-    let (records, mut pending) = mpsc::channel(RECORD_CAPACITY);
-    let webhook = Webhook::new(config, Arc::clone(&adapter), records.clone());
-
-    let writer = tokio::spawn(async move {
-        while let Some(record) = pending.recv().await {
-            if let Err(error) = write_record(&mut bridge_out, &record).await {
-                eprintln!("feishu: write a bridge record: {error:#}");
-                break;
-            }
-        }
-    });
+    let (records, inbox) = mpsc::channel(RECORD_CAPACITY);
+    let webhook = Webhook::new(config, Arc::clone(&adapter), records);
 
     tokio::select! {
-        result = server::serve(webhook) => result?,
-        result = forward_actions(bridge_in, adapter, records) => result?,
+        result = server::serve(webhook) => result,
+        result = sdk::serve(session, adapter, inbox, serve_options()) => result,
     }
-    writer.abort();
-    Ok(())
+}
+
+fn serve_options() -> ServeOptions {
+    ServeOptions::new("feishu")
+        .with_deadline(ACTION_DEADLINE + REPLY_MARGIN)
+        .with_concurrency(MAX_CONCURRENT_ACTIONS)
+}
+
+impl Platform for FeishuAdapter {
+    fn perform(
+        &self,
+        action: BridgeRecord,
+        deadline: Instant,
+    ) -> impl Future<Output = Performed> + Send {
+        self.perform_until(action, deadline)
+    }
+
+    /// Every published part carries a Feishu `uuid` derived from the action
+    /// id, so a repeated post cannot publish a part twice.
+    fn repeatable(&self, _action: &BridgeRecord) -> bool {
+        true
+    }
+}
+
+impl FeishuAdapter {
+    /// Run one action for the SDK runner, which replies on its own at
+    /// `deadline`.
+    async fn perform_until(&self, action: BridgeRecord, deadline: Instant) -> Performed {
+        // An action that waited for a slot gets less than its usual time.
+        let feishu_deadline = deadline
+            .checked_sub(REPLY_MARGIN)
+            .unwrap_or(deadline)
+            .min(Instant::now() + ACTION_DEADLINE);
+        match self.execute_until(action, feishu_deadline).await {
+            Some(outcome) => outcome.into_performed(),
+            // `serve` answers the handshake itself, and every other record
+            // has an id.
+            None => Performed::failed(ActionError {
+                code: error_code::INVALID_REQUEST.into(),
+                message: "the record is not an action".into(),
+                retry_after_ms: None,
+                permanent: true,
+            }),
+        }
+    }
 }
 
 /// Look up the bot's open_id until Feishu answers. Until then no group
@@ -99,169 +132,73 @@ async fn resolve_bot_identity(adapter: Arc<FeishuAdapter>) {
     }
 }
 
-/// Read bridge actions and run each in its own task, at most
-/// [`MAX_CONCURRENT_ACTIONS`] at a time, so one slow chat cannot hold up the
-/// replies of others. Every action gets exactly one reply, including records
-/// the adapter cannot decode.
-async fn forward_actions(
-    mut bridge_in: BridgeReader,
-    adapter: Arc<FeishuAdapter>,
-    records: mpsc::Sender<AdapterRecord>,
-) -> Result<()> {
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_ACTIONS));
-    loop {
-        let Some(line) = bridge_in.next_record().await? else {
-            return Ok(());
-        };
-        let record = match serde_json::from_slice::<BridgeRecord>(&line) {
-            Ok(BridgeRecord::HelloOk(_)) => {
-                eprintln!("feishu: ignoring a second hello_ok from the bridge");
-                continue;
-            }
-            Ok(record) => record,
-            Err(error) => {
-                match rejected_record(&line, &error) {
-                    Some(reply) => records
-                        .send(reply)
-                        .await
-                        .map_err(|_| anyhow!("the bridge stopped accepting records"))?,
-                    None => eprintln!("feishu: ignoring an undecodable bridge record: {error}"),
-                }
-                continue;
-            }
-        };
-        let permit = Arc::clone(&permits)
-            .acquire_owned()
-            .await
-            .context("the action limiter closed")?;
-        let adapter = Arc::clone(&adapter);
-        let records = records.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            run_action(adapter, record, records).await;
-        });
-    }
-}
-
-/// Execute one action and send its records. A panicking action still gets a
-/// failed reply.
-async fn run_action(
-    adapter: Arc<FeishuAdapter>,
-    record: BridgeRecord,
-    records: mpsc::Sender<AdapterRecord>,
-) {
-    let id = record.action_id().map(str::to_owned);
-    let outcome = tokio::spawn(async move { adapter.execute(record).await }).await;
-    let replies = match outcome {
-        Ok(Some(outcome)) => outcome.into_records(),
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            eprintln!("feishu: an action task failed: {error}");
-            id.map(|id| {
-                vec![AdapterRecord::Reply(error_reply(
-                    id,
-                    ActionError {
-                        code: error_code::TRANSIENT.into(),
-                        message: "the Feishu adapter failed while running the action".into(),
-                        retry_after_ms: None,
-                        permanent: false,
-                    },
-                ))]
-            })
-            .unwrap_or_default()
-        }
-    };
-    for reply in replies {
-        if records.send(reply).await.is_err() {
-            return;
-        }
-    }
-}
-
-/// The reply to a record the adapter cannot decode, when it names an id.
-fn rejected_record(line: &[u8], error: &serde_json::Error) -> Option<AdapterRecord> {
-    let value: Value = serde_json::from_slice(line).ok()?;
-    let id = value
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty())?;
-    let kind = value
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("untyped");
-    Some(AdapterRecord::Reply(error_reply(
-        id.to_owned(),
-        ActionError {
-            code: error_code::INVALID_REQUEST.into(),
-            message: format!("the Feishu adapter cannot decode this {kind} record: {error}"),
-            retry_after_ms: None,
-            permanent: true,
-        },
-    )))
-}
-
-async fn read_hello_ok(bridge_in: &mut BridgeReader) -> Result<HelloOk> {
-    let Some(line) = bridge_in.next_record().await? else {
-        return Err(anyhow!(
-            "the bridge closed the channel before the handshake"
-        ));
-    };
-    let record: BridgeRecord =
-        serde_json::from_slice(&line).context("decode the bridge handshake")?;
-    let BridgeRecord::HelloOk(hello_ok) = record else {
-        return Err(anyhow!(
-            "the bridge sent {record:?} instead of a hello_ok handshake"
-        ));
-    };
-    if hello_ok.protocol != PROTOCOL_VERSION {
-        return Err(anyhow!(
-            "the bridge speaks protocol {} but this adapter speaks {PROTOCOL_VERSION}",
-            hello_ok.protocol
-        ));
-    }
-    Ok(hello_ok)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use vanora_channel::{ChatKind, ChatRef, TypingAction, protocol::ActionOptions};
+
     use super::*;
 
-    fn decode_error(line: &[u8]) -> serde_json::Error {
-        serde_json::from_slice::<BridgeRecord>(line).expect_err("undecodable")
-    }
-
-    #[test]
-    fn unknown_records_with_an_id_are_rejected() {
-        let line = br#"{"type":"react","id":"a1","emoji":"+1"}"#;
-        let Some(AdapterRecord::Reply(reply)) = rejected_record(line, &decode_error(line)) else {
-            panic!("expected a reply");
+    fn adapter() -> FeishuAdapter {
+        let config = FeishuConfig {
+            app_id: "cli_1".into(),
+            app_secret: "secret".into(),
+            verification_token: None,
+            encrypt_key: None,
+            listen: "127.0.0.1:8090".parse().expect("address"),
+            api_base: "http://127.0.0.1:1".into(),
+            instance: "feishu".into(),
+            bot_open_id: None,
         };
-        assert_eq!(reply.reply_to, "a1");
-        assert!(!reply.ok);
-        let error = reply.error.expect("error");
-        assert_eq!(error.code, error_code::INVALID_REQUEST);
-        assert!(error.permanent);
-        assert!(error.message.contains("react"));
+        FeishuAdapter::new(
+            FeishuApi::new(&config).expect("api"),
+            PathBuf::from("/tmp/feishu-spool"),
+        )
     }
 
-    #[test]
-    fn malformed_actions_with_an_id_are_rejected() {
-        let line = br#"{"type":"post","id":"a2","chat":"not-a-chat"}"#;
-        let Some(AdapterRecord::Reply(reply)) = rejected_record(line, &decode_error(line)) else {
-            panic!("expected a reply");
-        };
-        assert_eq!(reply.reply_to, "a2");
-    }
-
-    #[test]
-    fn records_without_an_id_are_only_logged() {
-        for line in [
-            &b"not json"[..],
-            br#"{"type":"post"}"#,
-            br#"{"type":"post","id":"  "}"#,
-            br#"[1,2]"#,
-        ] {
-            assert!(rejected_record(line, &decode_error(line)).is_none());
+    fn chat() -> ChatRef {
+        ChatRef {
+            id: "oc_chat".into(),
+            thread_id: None,
+            kind: ChatKind::Group,
+            title: None,
         }
+    }
+
+    #[test]
+    fn the_action_deadline_leaves_room_before_the_bridge_gives_up() {
+        let options = serve_options();
+        assert!(options.action_deadline > ACTION_DEADLINE);
+        assert!(options.action_deadline < Duration::from_secs(30));
+        assert_eq!(options.max_concurrent_actions, Some(MAX_CONCURRENT_ACTIONS));
+    }
+
+    #[test]
+    fn deduplicated_posts_may_be_sent_again() {
+        let post = BridgeRecord::Post(Box::new(vanora_channel::PostAction {
+            id: "a1".into(),
+            chat: chat(),
+            document: vanora_channel::Document {
+                markdown: "hello".into(),
+                buttons: Vec::new(),
+                attachments: Vec::new(),
+            },
+            reply_to: None,
+            options: ActionOptions::default(),
+        }));
+        assert!(adapter().repeatable(&post));
+    }
+
+    #[tokio::test]
+    async fn performed_actions_carry_the_adapter_outcome() {
+        let typing = BridgeRecord::Typing(TypingAction {
+            id: "a1".into(),
+            chat: chat(),
+        });
+        let deadline = Instant::now() + serve_options().action_deadline;
+        let performed = adapter().perform(typing, deadline).await;
+        assert_eq!(performed.result, Ok(None));
+        assert!(performed.notices.is_empty());
     }
 }

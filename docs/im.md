@@ -137,15 +137,19 @@ or from `env`; prefer the environment so secrets stay out of the file.
 An owner entry is the adapter's instance name, a colon, and the sender ID the
 platform reports: the numeric user ID on Telegram and Discord, the `open_id`
 (`ou_…`) on Feishu, and the user ID on WeCom. The easiest way to find it is to
-message the bot: the bridge logs
+message the bot directly. The bridge tells each adapter its owners, so the
+Telegram, Discord, and Feishu adapters drop a stranger's message before they
+download its attachments, and log
 
 ```text
-vanora im: ignoring message from 123456789 on telegram: not an owner
+vanora channel: ignoring message from 123456789 on telegram: not an owner
 ```
 
-Add `telegram:123456789` to `owners` and restart. The instance name defaults
-to the adapter name and can be changed with the adapter's `*_INSTANCE`
-variable, which lets two bots of the same platform run in one bridge.
+The bridge logs the same with a `vanora im:` prefix for adapters that forward
+every message, such as WeCom and older external adapters. Add
+`telegram:123456789` to `owners` and restart. The instance name defaults to
+the adapter name and can be changed with the adapter's `*_INSTANCE` variable,
+which lets two bots of the same platform run in one bridge.
 
 ## Using the bot
 
@@ -238,18 +242,34 @@ messages with text only.
 ## External adapters
 
 A channel with `command` runs any program that speaks the channel protocol on
-standard input and output. The protocol, its capability declaration, and a
-small adapter-side helper (`AdapterSession`) are in the `vanora-channel`
-crate; `vanora-channel-echo` in `vanora-im` is a minimal adapter. Set
-`inheritEnv` to `false` for a third-party adapter that should not see the
-bridge's environment.
+standard input and output. The protocol, its capability declaration, and the
+adapter-side SDK are in the `vanora-channel` crate; `vanora-channel-echo` in
+`vanora-im` is a minimal adapter. Set `inheritEnv` to `false` for a
+third-party adapter that should not see the bridge's environment.
+
+The SDK's `sdk::serve` runs the adapter loop once `AdapterSession` has done
+the handshake: an adapter implements `Platform::perform` for one action, and
+`serve` runs every action in its own task with a deadline, always replies
+(with `outcome_unknown` for a post whose result was lost, so the bridge does
+not publish it twice), answers records it cannot decode with
+`invalid_request`, and writes the adapter's inbound records as they arrive.
+
+The bridge's `hello_ok` lists `allowed_senders`, the sender IDs of the
+instance's owners. `sdk::InboundFilter` uses it to drop messages the bridge
+would ignore (from other senders, and group messages that neither mention the
+bot nor start with `/`) before anything is downloaded; `sdk::ChatLanes` keeps
+each chat's records in order while downloads for different chats run side by
+side. The field is optional both ways: an older bridge sends no list and the
+filter then passes everything, an older adapter ignores it, and the bridge
+checks every message it receives either way.
 
 ## Operation
 
 - The bridge restarts an adapter that exits, with backoff. A restarted adapter
   must report the same instance name.
 - Outbound posts and edits are kept in the state database until the adapter
-  confirms them and are sent again after a crash.
+  confirms them and are sent again after a crash, behind the same pacing as
+  new messages; only the latest edit of each message is sent again.
 - Answers stream by editing the posted message, paced by the limits the adapter
   declares. Platforms without editing get a placeholder and then the final
   answer.

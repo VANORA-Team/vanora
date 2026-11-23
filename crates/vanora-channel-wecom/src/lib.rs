@@ -12,35 +12,31 @@ mod outbound;
 mod server;
 mod xml;
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncWrite, BufReader, stdin, stdout},
     net::TcpListener,
-    sync::{Semaphore, mpsc},
-    task::{Id as TaskId, JoinSet},
-    time::{Instant, timeout_at},
+    sync::mpsc,
+    time::Instant,
 };
 use vanora_channel::{
-    ActionError, ActionReply, AdapterRecord, BridgeRecord, Capabilities, Hello, LengthUnit,
-    MAX_RECORD_BYTES, MessageEvent, PROTOCOL_VERSION, PostAction, RecordReader, error_code,
-    validate_hello, write_record,
+    ActionError, AdapterSession, BridgeRecord, Capabilities, Hello, LengthUnit, MessageEvent,
+    PROTOCOL_VERSION, error_code,
+    sdk::{self, Performed, Platform, ServeOptions},
 };
 
-use crate::{
-    client::{SendFailure, WecomClient},
-    config::Config,
-    crypto::Crypto,
-    server::AppState,
-};
+use crate::{client::WecomClient, config::Config, crypto::Crypto, server::AppState};
 
 const MAX_TEXT_BYTES: usize = 2048;
 const INBOUND_QUEUE: usize = 256;
-/// The bridge waits 30 seconds for a reply, so every action, retries
-/// included, finishes well before that.
-const ACTION_DEADLINE: Duration = Duration::from_secs(25);
+/// The bridge waits 30 seconds for a reply, so every send, retries and the
+/// wait for a send slot included, gives up well before that.
+const SEND_DEADLINE: Duration = Duration::from_secs(25);
+/// Time between a send's own deadline and the runner's reply, so a send that
+/// used its whole budget still reports its own result.
+const REPLY_MARGIN: Duration = Duration::from_secs(2);
 /// WeCom limits concurrent calls to one API, so cap the sends in flight.
 const MAX_CONCURRENT_SENDS: usize = 8;
 
@@ -74,19 +70,27 @@ async fn run_with_config(config: Config) -> Result<()> {
         "vanora wecom: callback listening on {}",
         listener.local_addr()?
     );
-    let server = tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, server::router(state)).await {
-            eprintln!("vanora wecom: callback server stopped: {error}");
-        }
-    });
-    let result = run_session(
+    let mut server =
+        tokio::spawn(async move { axum::serve(listener, server::router(state)).await });
+    let session = run_session(
         client,
         hello(&config.instance),
         BufReader::new(stdin()),
         stdout(),
         inbound_rx,
-    )
-    .await;
+    );
+    // Without the callback server no message can arrive, so the adapter stops
+    // and the bridge restarts it.
+    let result = tokio::select! {
+        served = &mut server => match served {
+            Ok(Ok(())) => Err(anyhow!("the WeCom callback server stopped")),
+            Ok(Err(error)) => {
+                Err(anyhow::Error::new(error).context("the WeCom callback server stopped"))
+            }
+            Err(error) => Err(anyhow!("the WeCom callback server failed: {error}")),
+        },
+        result = session => result,
+    };
     server.abort();
     result
 }
@@ -100,201 +104,68 @@ async fn run_session<R, W>(
     client: Arc<WecomClient>,
     hello: Hello,
     reader: R,
-    mut writer: W,
-    mut inbound_rx: mpsc::Receiver<MessageEvent>,
+    writer: W,
+    inbound_rx: mpsc::Receiver<MessageEvent>,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut reader = RecordReader::new(reader, MAX_RECORD_BYTES);
-    handshake(&mut reader, &mut writer, hello).await?;
-    let sends = Arc::new(Semaphore::new(MAX_CONCURRENT_SENDS));
-    let mut posts = JoinSet::new();
-    let mut post_ids: HashMap<TaskId, String> = HashMap::new();
-    let mut reading = true;
-    loop {
-        if !reading && posts.is_empty() {
-            return Ok(());
-        }
-        tokio::select! {
-            // `RecordReader` is cancel safe, so a record half read when
-            // another branch wins is finished on the next pass.
-            record = reader.next_record(), if reading => match record {
-                Ok(Some(line)) => match incoming(&line) {
-                    Incoming::Post(post) => {
-                        let id = post.id.clone();
-                        let deadline = Instant::now() + ACTION_DEADLINE;
-                        let task = send_post(client.clone(), sends.clone(), post, deadline);
-                        post_ids.insert(posts.spawn(task).id(), id);
-                    }
-                    Incoming::Reply(reply) => {
-                        write_record(&mut writer, &AdapterRecord::Reply(reply)).await?;
-                    }
-                    Incoming::Ignore => {}
-                },
-                Ok(None) => reading = false,
-                Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
-                    return Err(error.context("read from the bridge"));
-                }
-                // An oversized record is dropped; the stream itself is intact.
-                Err(error) => eprintln!("vanora wecom: skipped a bridge record: {error:#}"),
-            },
-            Some(joined) = posts.join_next_with_id() => {
-                let reply = match joined {
-                    Ok((task, reply)) => {
-                        post_ids.remove(&task);
-                        reply
-                    }
-                    Err(error) => {
-                        eprintln!("vanora wecom: a post task failed: {error}");
-                        let Some(id) = post_ids.remove(&error.id()) else {
-                            continue;
-                        };
-                        let failure = SendFailure::Unknown("the adapter task failed".into());
-                        failed(id, failure.action_error())
-                    }
-                };
-                write_record(&mut writer, &AdapterRecord::Reply(reply)).await?;
-            }
-            message = inbound_rx.recv() => {
-                let Some(message) = message else {
-                    return Err(anyhow!("the WeCom callback server stopped"));
-                };
-                write_record(&mut writer, &AdapterRecord::Message(Box::new(message))).await?;
-            }
-        }
+    let session = AdapterSession::start(reader, writer, hello).await?;
+    sdk::serve(session, client, inbound_rx, serve_options()).await
+}
+
+fn serve_options() -> ServeOptions {
+    ServeOptions::new("WeCom")
+        .with_deadline(SEND_DEADLINE + REPLY_MARGIN)
+        .with_concurrency(MAX_CONCURRENT_SENDS)
+}
+
+impl Platform for WecomClient {
+    fn perform(
+        &self,
+        action: BridgeRecord,
+        deadline: Instant,
+    ) -> impl Future<Output = Performed> + Send {
+        perform_action(self, action, deadline)
     }
 }
 
-async fn handshake<R, W>(reader: &mut RecordReader<R>, writer: &mut W, hello: Hello) -> Result<()>
-where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    validate_hello(&hello)?;
-    write_record(writer, &AdapterRecord::Hello(hello)).await?;
-    let line = reader
-        .next_record()
-        .await?
-        .ok_or_else(|| anyhow!("bridge closed the channel before the handshake"))?;
-    let record: BridgeRecord =
-        serde_json::from_slice(&line).context("decode the bridge handshake")?;
-    let BridgeRecord::HelloOk(hello_ok) = record else {
-        bail!("bridge sent {record:?} instead of a hello_ok handshake");
-    };
-    if hello_ok.protocol != PROTOCOL_VERSION {
-        bail!(
-            "bridge protocol version {} is not supported by this adapter (expected {PROTOCOL_VERSION})",
-            hello_ok.protocol
-        );
-    }
-    Ok(())
-}
-
-/// What one record from the bridge asks of the adapter.
-enum Incoming {
-    /// Send a message; the reply comes when WeCom answers.
-    Post(Box<PostAction>),
-    /// Reply at once.
-    Reply(ActionReply),
-    Ignore,
-}
-
-fn incoming(line: &[u8]) -> Incoming {
-    let record = match serde_json::from_slice::<BridgeRecord>(line) {
-        Ok(record) => record,
-        Err(error) => {
-            // The bridge waits for a reply to every action it sends, so an
-            // action that cannot be decoded is still answered when its id is
-            // readable.
-            let id = serde_json::from_slice::<Value>(line)
-                .ok()
-                .and_then(|record| Some(record.get("id")?.as_str()?.to_owned()))
-                .filter(|id| !id.is_empty());
-            let Some(id) = id else {
-                eprintln!("vanora wecom: skipped an undecodable bridge record: {error}");
-                return Incoming::Ignore;
-            };
-            eprintln!("vanora wecom: rejected undecodable action {id}: {error}");
-            return Incoming::Reply(failed(
-                id,
-                ActionError {
-                    code: error_code::INVALID_REQUEST.into(),
-                    message: format!("the WeCom adapter could not decode the action: {error}"),
-                    retry_after_ms: None,
-                    permanent: true,
-                },
-            ));
-        }
-    };
-    match record {
-        BridgeRecord::Post(post) => Incoming::Post(post),
-        BridgeRecord::Edit(edit) => Incoming::Reply(unsupported(edit.id, "message edits")),
-        BridgeRecord::Delete(delete) => Incoming::Reply(unsupported(delete.id, "message deletes")),
-        BridgeRecord::Typing(typing) => {
-            Incoming::Reply(unsupported(typing.id, "typing indicators"))
-        }
-        BridgeRecord::AnswerAction(answer) => {
-            Incoming::Reply(unsupported(answer.id, "button acknowledgements"))
-        }
-        BridgeRecord::HelloOk(_) => {
-            eprintln!("vanora wecom: ignored a repeated hello_ok handshake");
-            Incoming::Ignore
-        }
-    }
-}
-
-/// Send one post and build its reply. Waiting for a send slot counts against
-/// the same deadline as the send itself.
-async fn send_post(
-    client: Arc<WecomClient>,
-    sends: Arc<Semaphore>,
-    post: Box<PostAction>,
+/// Run one action for the SDK runner, which replies on its own at `deadline`.
+async fn perform_action(
+    client: &WecomClient,
+    action: BridgeRecord,
     deadline: Instant,
-) -> ActionReply {
-    let result = match timeout_at(deadline, sends.acquire_owned()).await {
-        Ok(Ok(permit)) => {
-            let result = client
-                .send_message(&post.chat.id, &post.document.markdown, deadline)
-                .await;
-            drop(permit);
-            result
+) -> Performed {
+    match action {
+        BridgeRecord::Post(post) => {
+            // The wait for a send slot already counts against the deadline,
+            // as it did before the runner took over.
+            let send_deadline = deadline.checked_sub(REPLY_MARGIN).unwrap_or(deadline);
+            match client
+                .send_message(&post.chat.id, &post.document.markdown, send_deadline)
+                .await
+            {
+                Ok(message_id) => Performed::ok(message_id),
+                Err(failure) => Performed::failed(failure.action_error()),
+            }
         }
-        _ => Err(SendFailure::Transport(
-            "too many WeCom sends were in flight".into(),
-        )),
-    };
-    match result {
-        Ok(message_id) => ActionReply {
-            reply_to: post.id,
-            ok: true,
-            message_id,
-            error: None,
-        },
-        Err(failure) => failed(post.id, failure.action_error()),
+        BridgeRecord::Edit(_) => Performed::failed(unsupported("message edits")),
+        BridgeRecord::Delete(_) => Performed::failed(unsupported("message deletes")),
+        BridgeRecord::Typing(_) => Performed::failed(unsupported("typing indicators")),
+        BridgeRecord::AnswerAction(_) => Performed::failed(unsupported("button acknowledgements")),
+        // `serve` answers the handshake itself.
+        BridgeRecord::HelloOk(_) => Performed::failed(unsupported("hello_ok actions")),
     }
 }
 
-fn failed(action_id: String, error: ActionError) -> ActionReply {
-    ActionReply {
-        reply_to: action_id,
-        ok: false,
-        message_id: None,
-        error: Some(error),
+fn unsupported(feature: &str) -> ActionError {
+    ActionError {
+        code: error_code::UNSUPPORTED.into(),
+        message: format!("WeCom does not support {feature}"),
+        retry_after_ms: None,
+        permanent: true,
     }
-}
-
-fn unsupported(action_id: String, feature: &str) -> ActionReply {
-    failed(
-        action_id,
-        ActionError {
-            code: error_code::UNSUPPORTED.into(),
-            message: format!("WeCom does not support {feature}"),
-            retry_after_ms: None,
-            permanent: true,
-        },
-    )
 }
 
 fn hello(instance: &str) -> Hello {
@@ -327,14 +198,17 @@ mod tests {
         extract::State,
         routing::{get, post},
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tokio::{
         io::{DuplexStream, ReadHalf, WriteHalf, duplex, split},
         sync::Notify,
         task::JoinHandle,
         time::timeout,
     };
-    use vanora_channel::{ChatKind, ChatRef, HelloOk, Sender};
+    use vanora_channel::{
+        ActionReply, AdapterRecord, ChatKind, ChatRef, HelloOk, MAX_RECORD_BYTES, PostAction,
+        RecordReader, Sender, validate_hello, write_record,
+    };
 
     use super::*;
 
@@ -414,6 +288,7 @@ mod tests {
                     bridge: "test".into(),
                     spool_dir: "spool".into(),
                     locale: "en".into(),
+                    allowed_senders: None,
                 }))
                 .await;
             bridge

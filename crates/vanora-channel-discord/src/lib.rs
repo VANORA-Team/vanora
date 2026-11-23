@@ -9,16 +9,17 @@ mod config;
 mod gateway;
 mod normalize;
 
-use std::time::Duration;
+use std::{future::Future, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tokio::{
-    io::{BufReader, Stdin, stdin, stdout},
+    io::{BufReader, stdin, stdout},
     sync::mpsc,
+    time::Instant,
 };
 use vanora_channel::{
-    ActionError, ActionReply, AdapterRecord, BridgeRecord, Hello, HelloOk, MAX_RECORD_BYTES,
-    PROTOCOL_VERSION, RecordReader, codec::write_record, error_code, validate_hello,
+    ActionError, AdapterSession, BridgeRecord, error_code,
+    sdk::{self, InboundFilter, Performed, Platform, ServeOptions},
 };
 
 use crate::{
@@ -45,127 +46,45 @@ pub async fn run() -> Result<()> {
 async fn run_with(config: DiscordConfig, api: DiscordApi) -> Result<()> {
     // The bridge waits only briefly for the handshake, so it comes before any
     // Discord call; the gateway task looks up its URL afterwards.
-    let (hello_ok, mut bridge) = connect_bridge(capabilities::hello(&config.instance)).await?;
+    let session = AdapterSession::start(
+        BufReader::new(stdin()),
+        stdout(),
+        capabilities::hello(&config.instance),
+    )
+    .await?;
     let gateway_config = GatewayConfig {
         url: config.gateway_url.clone(),
         token: config.token.clone(),
-        spool_dir: hello_ok.spool_dir.clone(),
+        spool_dir: session.hello_ok().spool_dir.clone(),
+        filter: InboundFilter::new(&config.instance, session.hello_ok()),
     };
-    let mut gateway =
-        tokio::spawn(Gateway::new(api.clone(), gateway_config, bridge.records.clone()).run());
-
-    loop {
-        tokio::select! {
-            result = &mut gateway => {
-                return result.context("join the discord gateway task")?;
-            }
-            // Cancel safe: a record half read when another branch wins is kept.
-            record = bridge.reader.next_record() => {
-                let Some(record) = record? else {
-                    return Ok(());
-                };
-                let action: BridgeRecord =
-                    serde_json::from_slice(&record).context("decode a bridge record")?;
-                if matches!(action, BridgeRecord::HelloOk(_)) {
-                    bail!("the bridge sent a second hello_ok handshake");
-                }
-                // The bridge sends one action per chat at a time, so actions
-                // for different chats run side by side without reordering.
-                let api = api.clone();
-                let records = bridge.records.clone();
-                tokio::spawn(async move {
-                    let reply = execute(&api, action, ACTION_TIMEOUT).await;
-                    let _ = records.send(AdapterRecord::Reply(reply)).await;
-                });
-            }
-        }
+    let (records, inbox) = mpsc::channel(RECORD_QUEUE);
+    let mut gateway = tokio::spawn(Gateway::new(api.clone(), gateway_config, records).run());
+    // The bridge sends one action per chat at a time, so actions for
+    // different chats run side by side without reordering.
+    tokio::select! {
+        result = &mut gateway => result.context("join the discord gateway task")?,
+        result = sdk::serve(session, Arc::new(api), inbox, serve_options()) => result,
     }
 }
 
-/// The bridge connection after the handshake.
-struct Bridge {
-    reader: RecordReader<BufReader<Stdin>>,
-    records: mpsc::Sender<AdapterRecord>,
+fn serve_options() -> ServeOptions {
+    ServeOptions::new("discord").with_deadline(ACTION_TIMEOUT)
 }
 
-/// Perform the channel handshake and start the record writer.
-async fn connect_bridge(hello: Hello) -> Result<(HelloOk, Bridge)> {
-    validate_hello(&hello)?;
-    let mut writer = stdout();
-    write_record(&mut writer, &AdapterRecord::Hello(hello)).await?;
-    let mut reader = RecordReader::new(BufReader::new(stdin()), MAX_RECORD_BYTES);
-    let record = reader
-        .next_record()
-        .await?
-        .context("the bridge closed the channel before the handshake")?;
-    let handshake: BridgeRecord =
-        serde_json::from_slice(&record).context("decode the bridge handshake")?;
-    let BridgeRecord::HelloOk(hello_ok) = handshake else {
-        bail!("the bridge did not answer with a hello_ok handshake");
-    };
-    if hello_ok.protocol != PROTOCOL_VERSION {
-        bail!(
-            "bridge protocol version {} is not supported by this adapter (expected {PROTOCOL_VERSION})",
-            hello_ok.protocol
-        );
-    }
-    let (records, mut queue) = mpsc::channel(RECORD_QUEUE);
-    tokio::spawn(async move {
-        while let Some(record) = queue.recv().await {
-            if let Err(error) = write_record(&mut writer, &record).await {
-                eprintln!("vanora-channel-discord: write a bridge record: {error:#}");
-                return;
-            }
-        }
-    });
-    Ok((hello_ok, Bridge { reader, records }))
-}
-
-/// Execute one outbound action within `limit` and build its only reply.
-///
-/// The action runs in its own task, so a panic or a stalled request still
-/// produces a reply.
-async fn execute(api: &DiscordApi, action: BridgeRecord, limit: Duration) -> ActionReply {
-    let reply_to = action.action_id().unwrap_or_default().to_owned();
-    let repeatable = !matches!(action, BridgeRecord::Post(_));
-    let api = api.clone();
-    let mut task = tokio::spawn(async move { perform(&api, &action).await });
-    let outcome = match tokio::time::timeout(limit, &mut task).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => Err(unknown_outcome(
-            repeatable,
-            format!("the discord action failed: {error}"),
-        )),
-        Err(_) => {
-            task.abort();
-            Err(unknown_outcome(
-                repeatable,
-                format!(
-                    "the discord action did not finish within {} s",
-                    limit.as_secs_f32()
-                ),
-            ))
-        }
-    };
-    match outcome {
-        Ok(message_id) => ActionReply {
-            reply_to,
-            ok: true,
-            message_id,
-            error: None,
-        },
-        Err(error) => ActionReply {
-            reply_to,
-            ok: false,
-            message_id: None,
-            error: Some(error),
-        },
+impl Platform for DiscordApi {
+    fn perform(
+        &self,
+        action: BridgeRecord,
+        _deadline: Instant,
+    ) -> impl Future<Output = Performed> + Send {
+        perform_action(self, action)
     }
 }
 
-/// Perform one action and return the message id to report.
-async fn perform(api: &DiscordApi, action: &BridgeRecord) -> ApiResult<Option<String>> {
-    match action {
+/// Perform one action and report the message id.
+async fn perform_action(api: &DiscordApi, action: BridgeRecord) -> Performed {
+    let result: ApiResult<Option<String>> = match &action {
         BridgeRecord::Post(post) => api
             .post_message(&post.chat, &post.document, post.reply_to.as_deref())
             .await
@@ -189,27 +108,78 @@ async fn perform(api: &DiscordApi, action: &BridgeRecord) -> ApiResult<Option<St
             retry_after_ms: None,
             permanent: true,
         }),
-    }
-}
-
-/// A failure after which Discord may or may not have applied the action. The
-/// bridge must not repeat a post, or the message could appear twice.
-fn unknown_outcome(repeatable: bool, message: String) -> ActionError {
-    ActionError {
-        code: error_code::TRANSIENT.to_owned(),
-        message,
-        retry_after_ms: None,
-        permanent: !repeatable,
-    }
+    };
+    Performed::from(result)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
     use vanora_channel::{
-        ActionOptions, AnswerAction, ChatKind, ChatRef, Document, EditAction, PostAction,
+        ActionOptions, ActionReply, AdapterRecord, AnswerAction, ChatKind, ChatRef, Document,
+        EditAction, HelloOk, MAX_RECORD_BYTES, PROTOCOL_VERSION, PostAction, RecordReader,
+        write_record,
     };
 
     use super::*;
+
+    type BridgeReader = RecordReader<BufReader<ReadHalf<DuplexStream>>>;
+
+    /// Serve `api` over an in-memory channel and return the bridge's ends.
+    async fn serve_api(
+        api: DiscordApi,
+        deadline: Duration,
+    ) -> (BridgeReader, WriteHalf<DuplexStream>) {
+        let (adapter_side, bridge_side) = duplex(1 << 16);
+        let (adapter_read, adapter_write) = split(adapter_side);
+        let (bridge_read, mut bridge_write) = split(bridge_side);
+        let mut reader = RecordReader::new(BufReader::new(bridge_read), MAX_RECORD_BYTES);
+        let (_records, inbox) = mpsc::channel::<AdapterRecord>(1);
+        tokio::spawn(async move {
+            let session = AdapterSession::start(
+                BufReader::new(adapter_read),
+                adapter_write,
+                capabilities::hello("discord"),
+            )
+            .await?;
+            let options = serve_options().with_deadline(deadline);
+            sdk::serve(session, Arc::new(api), inbox, options).await
+        });
+        let hello: AdapterRecord = reader
+            .next_json()
+            .await
+            .expect("read the hello")
+            .expect("a hello");
+        assert!(matches!(hello, AdapterRecord::Hello(_)));
+        write_record(
+            &mut bridge_write,
+            &BridgeRecord::HelloOk(HelloOk {
+                protocol: PROTOCOL_VERSION,
+                bridge: "test".to_owned(),
+                spool_dir: std::env::temp_dir(),
+                locale: "en".to_owned(),
+                allowed_senders: None,
+            }),
+        )
+        .await
+        .expect("write the hello_ok");
+        (reader, bridge_write)
+    }
+
+    async fn next_reply(reader: &mut BridgeReader) -> ActionReply {
+        let record: AdapterRecord =
+            tokio::time::timeout(Duration::from_secs(5), reader.next_json())
+                .await
+                .expect("a reply in time")
+                .expect("read a reply")
+                .expect("the adapter keeps the channel open");
+        match record {
+            AdapterRecord::Reply(reply) => reply,
+            other => panic!("expected a reply, got {other:?}"),
+        }
+    }
 
     fn chat() -> ChatRef {
         ChatRef {
@@ -270,29 +240,62 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_action_still_gets_one_reply_before_the_deadline() {
         let api = silent_api().await;
-        let limit = Duration::from_millis(200);
-        let started = tokio::time::Instant::now();
-        let (posted, edited) = tokio::join!(
-            execute(&api, post("post-1"), limit),
-            execute(&api, edit("edit-1"), limit)
-        );
+        let (mut reader, mut writer) = serve_api(api, Duration::from_millis(200)).await;
+        let started = Instant::now();
+        write_record(&mut writer, &post("post-1"))
+            .await
+            .expect("send the post");
+        write_record(&mut writer, &edit("edit-1"))
+            .await
+            .expect("send the edit");
+        let mut replies = HashMap::new();
+        for _ in 0..2 {
+            let reply = next_reply(&mut reader).await;
+            replies.insert(reply.reply_to.clone(), reply);
+        }
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "both stalled actions are answered concurrently and in time"
         );
 
-        assert_eq!(posted.reply_to, "post-1");
+        let posted = &replies["post-1"];
         assert!(!posted.ok);
-        let error = posted.error.expect("post error");
-        assert_eq!(error.code, error_code::TRANSIENT);
+        let error = posted.error.clone().expect("post error");
+        assert_eq!(error.code, error_code::OUTCOME_UNKNOWN);
         assert!(error.permanent, "an unanswered post must not be repeated");
 
-        assert_eq!(edited.reply_to, "edit-1");
+        let edited = &replies["edit-1"];
         assert!(!edited.ok);
-        assert!(
-            !edited.error.expect("edit error").permanent,
-            "an edit is idempotent and may be retried"
+        let error = edited.error.clone().expect("edit error");
+        assert_eq!(error.code, error_code::TRANSIENT);
+        assert!(!error.permanent, "an edit is idempotent and may be retried");
+    }
+
+    #[tokio::test]
+    async fn undecodable_actions_are_answered_instead_of_stopping_the_adapter() {
+        let api = silent_api().await;
+        let (mut reader, mut writer) = serve_api(api, Duration::from_secs(5)).await;
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"{\"type\":\"react\",\"id\":\"r1\"}\n")
+            .await
+            .expect("send an unknown action");
+        let reply = next_reply(&mut reader).await;
+        assert_eq!(reply.reply_to, "r1");
+        assert_eq!(
+            reply.error.expect("error").code,
+            error_code::INVALID_REQUEST
         );
+        write_record(
+            &mut writer,
+            &BridgeRecord::AnswerAction(AnswerAction {
+                id: "answer-1".to_owned(),
+                action_id: "1180000000000000600".to_owned(),
+                text: None,
+                alert: false,
+            }),
+        )
+        .await
+        .expect("send an answer");
+        assert!(next_reply(&mut reader).await.ok, "the adapter still serves");
     }
 
     #[tokio::test]
@@ -304,9 +307,10 @@ mod tests {
             text: None,
             alert: false,
         });
-        let reply = execute(&api, answer, Duration::from_secs(5)).await;
-        assert_eq!(reply.reply_to, "answer-1");
-        assert!(reply.ok);
-        assert_eq!(reply.message_id, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let performed = tokio::time::timeout_at(deadline, api.perform(answer, deadline))
+            .await
+            .expect("an answer needs no Discord call");
+        assert_eq!(performed.result, Ok(None));
     }
 }

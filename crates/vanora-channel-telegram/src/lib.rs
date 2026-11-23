@@ -2,13 +2,14 @@
 //!
 //! The adapter long polls `getUpdates` and turns updates into protocol records
 //! while the bridge sends [`BridgeRecord`] actions back over standard input.
-//! Every action runs in its own task, so a slow Bot API call never holds up
-//! inbound updates; one loop owns standard output and writes what the tasks
-//! hand it.
+//! [`vanora_channel::sdk::serve`] runs every action in its own task, so a slow
+//! Bot API call never holds up inbound updates. Attachment downloads run side
+//! by side too, and only hold up later records of their own chat.
 
 use std::{
     collections::HashSet,
     env, fs,
+    future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -16,16 +17,17 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::{
-    io::{AsyncBufRead, AsyncWrite, BufReader, stdin, stdout},
-    sync::mpsc,
-    time::{sleep, timeout},
+    io::{BufReader, stdin, stdout},
+    sync::{Semaphore, mpsc},
+    time::{Instant, sleep},
 };
 use vanora_channel::{
-    ActionReply, AdapterNotice, AdapterRecord, AdapterSession, Attachment, AttachmentCapability,
+    ActionError, AdapterNotice, AdapterRecord, AdapterSession, Attachment, AttachmentCapability,
     AttachmentKind, BridgeRecord, ButtonsCapability, Capabilities, DeleteCapability, DeliveryMode,
-    EditCapability, Hello, InboundCapability, Limits, NoticeLevel, OutboundCapability,
-    PROTOCOL_VERSION, StreamingCapability, TextCapability, ThreadKind, ThreadsCapability,
-    error_code,
+    EditCapability, Hello, InboundCapability, Limits, MessageEvent, NoticeLevel,
+    OutboundCapability, PROTOCOL_VERSION, StreamingCapability, TextCapability, ThreadKind,
+    ThreadsCapability, error_code,
+    sdk::{self, ChatLanes, Inbound, InboundFilter, Performed, Platform, ServeOptions, lane_key},
 };
 
 use crate::{
@@ -53,6 +55,9 @@ const ACTION_DEADLINE: Duration = Duration::from_secs(25);
 const CALLBACK_ANSWER_FALLBACK: Duration = Duration::from_secs(10);
 /// Bots can delete a message only while it is younger than 48 hours.
 const DELETE_WINDOW_MS: u64 = 48 * 60 * 60 * 1000;
+/// Messages whose attachments download at the same time. Each download
+/// holds up to [`MAX_ATTACHMENT_BYTES`] in memory.
+const DOWNLOAD_CONCURRENCY: usize = 4;
 
 /// Run the adapter on standard input and output, configured from the
 /// environment, until the bridge closes the channel. Both the standalone
@@ -85,64 +90,15 @@ pub async fn run() -> Result<()> {
         }
     };
 
-    let (outbound, mut queue) = mpsc::channel(EVENT_CAPACITY);
+    let filter = InboundFilter::new(&config.instance, session.hello_ok());
+    let (outbound, inbox) = mpsc::channel(EVENT_CAPACITY);
     let adapter = Adapter::new(client, outbound);
-    tokio::spawn(poll_updates(adapter.clone(), bot, spool));
-    serve_bridge(&mut session, &adapter, &mut queue).await
+    tokio::spawn(Poller::new(adapter.clone(), bot, spool, filter).run());
+    sdk::serve(session, Arc::new(adapter), inbox, serve_options()).await
 }
 
-/// What the adapter's tasks hand to the loop that writes standard output.
-enum Outbound {
-    Record(Box<AdapterRecord>),
-    /// Write the notice, then stop the adapter with an error.
-    Fatal(Box<AdapterNotice>),
-}
-
-/// What one iteration of the adapter loop produced.
-enum Next {
-    Action(BridgeRecord),
-    Outbound(Outbound),
-    Closed,
-}
-
-/// Start an action task for every bridge record and write what the tasks
-/// produce, until the bridge closes the channel or a task reports a fatal error.
-async fn serve_bridge<R, W>(
-    session: &mut AdapterSession<R, W>,
-    adapter: &Adapter,
-    queue: &mut mpsc::Receiver<Outbound>,
-) -> Result<()>
-where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    loop {
-        let next = tokio::select! {
-            action = session.next_action() => match action.context("read bridge action")? {
-                Some(action) => Next::Action(action),
-                None => Next::Closed,
-            },
-            outbound = queue.recv() => match outbound {
-                Some(outbound) => Next::Outbound(outbound),
-                None => Next::Closed,
-            },
-        };
-        match next {
-            Next::Closed => return Ok(()),
-            Next::Action(action) => adapter.spawn_action(action),
-            Next::Outbound(Outbound::Record(record)) => {
-                session.send(*record).await.context("send record")?;
-            }
-            Next::Outbound(Outbound::Fatal(notice)) => {
-                let message = notice.message.clone();
-                session
-                    .send(AdapterRecord::Notice(*notice))
-                    .await
-                    .context("send record")?;
-                bail!(message);
-            }
-        }
-    }
+fn serve_options() -> ServeOptions {
+    ServeOptions::new("telegram").with_deadline(ACTION_DEADLINE)
 }
 
 struct Config {
@@ -290,32 +246,29 @@ impl PendingCallbacks {
     }
 }
 
-/// The result of one action: its reply and any notices about it.
-struct Handled {
-    reply: ActionReply,
-    notices: Vec<AdapterNotice>,
-}
-
-impl From<ActionReply> for Handled {
-    fn from(reply: ActionReply) -> Self {
-        Self {
-            reply,
-            notices: Vec::new(),
-        }
-    }
-}
-
-/// State shared by the poller, the action tasks and the writer loop.
+/// State shared by the poller and the action tasks.
 #[derive(Clone)]
 struct Adapter {
     client: TelegramClient,
     callbacks: PendingCallbacks,
-    outbound: mpsc::Sender<Outbound>,
+    outbound: mpsc::Sender<Inbound>,
     callback_fallback: Duration,
 }
 
+impl Platform for Adapter {
+    fn perform(
+        &self,
+        action: BridgeRecord,
+        _deadline: Instant,
+    ) -> impl Future<Output = Performed> + Send {
+        // Every Bot API call already finishes within the client's own, shorter
+        // budget; `serve` only guards against a stuck task.
+        self.handle(action)
+    }
+}
+
 impl Adapter {
-    fn new(client: TelegramClient, outbound: mpsc::Sender<Outbound>) -> Self {
+    fn new(client: TelegramClient, outbound: mpsc::Sender<Inbound>) -> Self {
         Self {
             client,
             callbacks: PendingCallbacks::default(),
@@ -324,54 +277,25 @@ impl Adapter {
         }
     }
 
-    /// Hand a record to the writer loop; false once the adapter is stopping.
+    /// Hand a record to the bridge writer; false once the adapter is stopping.
     async fn emit(&self, record: AdapterRecord) -> bool {
-        self.outbound
-            .send(Outbound::Record(Box::new(record)))
-            .await
-            .is_ok()
+        self.outbound.send(Inbound::Record(record)).await.is_ok()
     }
 
-    /// Run `action` in its own task. The task always produces exactly one
-    /// reply, even if the action panics or overruns [`ACTION_DEADLINE`].
-    fn spawn_action(&self, action: BridgeRecord) {
-        let Some(id) = action.action_id().map(str::to_owned) else {
-            return;
-        };
-        let is_post = matches!(action, BridgeRecord::Post(_));
-        let adapter = self.clone();
-        tokio::spawn(async move {
-            let worker = tokio::spawn({
-                let adapter = adapter.clone();
-                async move { adapter.handle(action).await }
-            });
-            let abort = worker.abort_handle();
-            let handled = match timeout(ACTION_DEADLINE, worker).await {
-                Ok(Ok(handled)) => handled,
-                Ok(Err(_)) => abandoned(&id, is_post, "the adapter failed while handling it"),
-                Err(_) => {
-                    abort.abort();
-                    abandoned(&id, is_post, "it did not finish in time")
-                }
-            };
-            if !adapter.emit(AdapterRecord::Reply(handled.reply)).await {
-                return;
-            }
-            for notice in handled.notices {
-                adapter.emit(AdapterRecord::Notice(notice)).await;
-            }
-        });
-    }
-
-    async fn handle(&self, action: BridgeRecord) -> Handled {
+    async fn handle(&self, action: BridgeRecord) -> Performed {
         let client = &self.client;
+        let failed = |error: ApiError| Performed::failed(error.into_action_error());
         match action {
-            BridgeRecord::HelloOk(_) => {
-                unreachable!("the session rejects a second handshake")
-            }
+            // `serve` answers the handshake itself, so this never happens.
+            BridgeRecord::HelloOk(_) => Performed::failed(ActionError {
+                code: error_code::INVALID_REQUEST.to_owned(),
+                message: "hello_ok is not an action".to_owned(),
+                retry_after_ms: None,
+                permanent: true,
+            }),
             BridgeRecord::Post(post) => match client.post(&post).await {
-                Ok(posted) => Handled {
-                    reply: ok_reply(&post.id, Some(posted.message_id)),
+                Ok(posted) => Performed {
+                    result: Ok(Some(posted.message_id)),
                     notices: posted
                         .undelivered
                         .map(|message| AdapterNotice {
@@ -382,19 +306,19 @@ impl Adapter {
                         .into_iter()
                         .collect(),
                 },
-                Err(error) => error_reply(&post.id, error).into(),
+                Err(error) => failed(error),
             },
             BridgeRecord::Edit(edit) => match client.edit(&edit).await {
-                Ok(()) => ok_reply(&edit.id, Some(edit.message_id.clone())).into(),
-                Err(error) => error_reply(&edit.id, error).into(),
+                Ok(()) => Performed::ok(Some(edit.message_id.clone())),
+                Err(error) => failed(error),
             },
             BridgeRecord::Delete(delete) => match client.delete(&delete).await {
-                Ok(()) => ok_reply(&delete.id, None).into(),
-                Err(error) => error_reply(&delete.id, error).into(),
+                Ok(()) => Performed::ok(None),
+                Err(error) => failed(error),
             },
             BridgeRecord::Typing(typing) => match client.typing(&typing).await {
-                Ok(()) => ok_reply(&typing.id, None).into(),
-                Err(error) => error_reply(&typing.id, error).into(),
+                Ok(()) => Performed::ok(None),
+                Err(error) => failed(error),
             },
             BridgeRecord::AnswerAction(answer) => {
                 // Cancel the fallback. If it already answered, Telegram calls
@@ -404,8 +328,8 @@ impl Adapter {
                     .answer_callback_query(&answer.action_id, answer.text.as_deref(), answer.alert)
                     .await
                 {
-                    Ok(()) => ok_reply(&answer.id, None).into(),
-                    Err(error) => error_reply(&answer.id, error).into(),
+                    Ok(()) => Performed::ok(None),
+                    Err(error) => failed(error),
                 }
             }
         }
@@ -450,126 +374,138 @@ impl Adapter {
     }
 }
 
-/// The reply for an action whose outcome the adapter lost. A post may already
-/// be out, and the bridge would publish it twice if it retried.
-fn abandoned(id: &str, is_post: bool, reason: &str) -> Handled {
-    let message = if is_post {
-        format!("telegram action {reason}; the message may have been delivered")
-    } else {
-        format!("telegram action {reason}")
-    };
-    error_reply(
-        id,
-        ApiError {
-            code: error_code::TRANSIENT,
-            message,
-            retry_after_ms: None,
-            permanent: is_post,
-            status: None,
-            outcome_unknown: is_post,
-        },
-    )
-    .into()
+/// Turns Telegram updates into records for the bridge.
+///
+/// Messages the bridge would ignore are dropped before their attachments are
+/// downloaded. Downloads run side by side, and each chat's records stay in
+/// update order on its lane, so one large file holds up only its own chat.
+struct Poller {
+    adapter: Adapter,
+    bot: BotUser,
+    spool: PathBuf,
+    filter: InboundFilter,
+    lanes: ChatLanes,
+    downloads: Arc<Semaphore>,
 }
 
-fn ok_reply(id: &str, message_id: Option<String>) -> ActionReply {
-    ActionReply {
-        reply_to: id.to_owned(),
-        ok: true,
-        message_id,
-        error: None,
+impl Poller {
+    /// Call it inside a tokio runtime; the lanes start their writer task.
+    fn new(adapter: Adapter, bot: BotUser, spool: PathBuf, filter: InboundFilter) -> Self {
+        let lanes = ChatLanes::new(adapter.outbound.clone());
+        Self {
+            adapter,
+            bot,
+            spool,
+            filter,
+            lanes,
+            downloads: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
+        }
     }
-}
 
-fn error_reply(id: &str, error: ApiError) -> ActionReply {
-    ActionReply {
-        reply_to: id.to_owned(),
-        ok: false,
-        message_id: None,
-        error: Some(error.into_action_error()),
-    }
-}
-
-async fn poll_updates(adapter: Adapter, bot: BotUser, spool: PathBuf) {
-    let mut offset = 0i64;
-    let mut backoff = INITIAL_BACKOFF;
-    loop {
-        match adapter.client.get_updates(offset).await {
-            Ok(updates) => {
-                backoff = INITIAL_BACKOFF;
-                for update in updates {
-                    offset = offset.max(update.update_id.saturating_add(1));
-                    for record in collect_records(&adapter, &bot, &spool, update).await {
-                        if !adapter.emit(record).await {
-                            return;
-                        }
+    /// Poll until the bridge writer stops or Telegram rejects the token.
+    ///
+    /// An update is acknowledged by the next `getUpdates` call even while its
+    /// attachments still download; holding the offset back would make every
+    /// call return the same updates at once.
+    async fn run(self) {
+        let mut offset = 0i64;
+        let mut backoff = INITIAL_BACKOFF;
+        while !self.adapter.outbound.is_closed() {
+            match self.adapter.client.get_updates(offset).await {
+                Ok(updates) => {
+                    backoff = INITIAL_BACKOFF;
+                    for update in updates {
+                        offset = offset.max(update.update_id.saturating_add(1));
+                        self.dispatch(update);
                     }
                 }
-            }
-            Err(error) if error.is_token_rejected() => {
-                // Every later call fails the same way; polling on would only
-                // hide the problem behind an endless stream of warnings.
-                let notice = notice(
-                    NoticeLevel::Error,
-                    format!(
-                        "telegram rejected the bot token ({}); stopping the adapter",
-                        error.message
-                    ),
-                );
-                let _ = adapter
-                    .outbound
-                    .send(Outbound::Fatal(Box::new(notice)))
-                    .await;
-                return;
-            }
-            Err(error) => {
-                let notice = AdapterRecord::Notice(notice(
-                    NoticeLevel::Warn,
-                    format!("telegram getUpdates failed: {}", error.message),
-                ));
-                if !adapter.emit(notice).await {
+                Err(error) if error.is_token_rejected() => {
+                    // Every later call fails the same way; polling on would
+                    // only hide the problem behind an endless stream of
+                    // warnings.
+                    let notice = notice(
+                        NoticeLevel::Error,
+                        format!(
+                            "telegram rejected the bot token ({}); stopping the adapter",
+                            error.message
+                        ),
+                    );
+                    let _ = self.adapter.outbound.send(Inbound::Fatal(notice)).await;
                     return;
                 }
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                Err(error) => {
+                    let notice = AdapterRecord::Notice(notice(
+                        NoticeLevel::Warn,
+                        format!("telegram getUpdates failed: {}", error.message),
+                    ));
+                    if !self.adapter.emit(notice).await {
+                        return;
+                    }
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
             }
         }
     }
-}
 
-async fn collect_records(
-    adapter: &Adapter,
-    bot: &BotUser,
-    spool: &Path,
-    update: telegram::Update,
-) -> Vec<AdapterRecord> {
-    let mut records = Vec::new();
-    if let Some(message) = &update.message {
-        records
-            .extend(message_records(&adapter.client, bot, spool, update.update_id, message).await);
-    }
-    if let Some(query) = &update.callback_query {
-        match update::action_event(query) {
-            Some(action) => {
-                // Register before forwarding so the bridge's answer finds it.
-                adapter.await_answer(&query.id);
-                records.push(AdapterRecord::Action(action));
+    /// Queue the records of one update on its chat's lane. Never waits.
+    fn dispatch(&self, update: telegram::Update) {
+        if let Some(message) = &update.message {
+            self.dispatch_message(update.update_id, message);
+        }
+        if let Some(query) = &update.callback_query {
+            match update::action_event(query) {
+                Some(action) => {
+                    // Register before forwarding so the bridge's answer finds it.
+                    self.adapter.await_answer(&query.id);
+                    self.lanes
+                        .push_ready(lane_key(&action.chat), vec![AdapterRecord::Action(action)]);
+                }
+                None => self.adapter.answer_now(&query.id),
             }
-            None => adapter.answer_now(&query.id),
         }
     }
-    records
+
+    fn dispatch_message(&self, update_id: i64, message: &telegram::Message) {
+        let (event, media) = update::message_event(update_id, message, &self.bot);
+        if !self.filter.admits_message(&event) {
+            return;
+        }
+        let key = lane_key(&event.chat);
+        if media.is_empty() {
+            if !event.text.trim().is_empty() {
+                self.lanes
+                    .push_ready(key, vec![AdapterRecord::Message(Box::new(event))]);
+            }
+            return;
+        }
+        let task = tokio::spawn(message_records(
+            self.adapter.client.clone(),
+            self.spool.clone(),
+            Arc::clone(&self.downloads),
+            event,
+            media,
+        ));
+        self.lanes.push(key, task);
+    }
 }
 
+/// Download a message's media into the spool, then build its records: the
+/// message first, then a notice for every attachment that was skipped.
 async fn message_records(
-    client: &TelegramClient,
-    bot: &BotUser,
-    spool: &Path,
-    update_id: i64,
-    message: &telegram::Message,
+    client: TelegramClient,
+    spool: PathBuf,
+    downloads: Arc<Semaphore>,
+    mut event: MessageEvent,
+    media: Vec<MediaRequest>,
 ) -> Vec<AdapterRecord> {
-    let (mut event, media) = update::message_event(update_id, message, bot);
     let mut notices: Vec<AdapterRecord> = Vec::new();
+    // One slot covers the message's downloads, which run one after another.
+    let _slot = if media.iter().any(|request| !request.too_large()) {
+        downloads.acquire_owned().await.ok()
+    } else {
+        None
+    };
     for request in media {
         if request.too_large() {
             notices.push(AdapterRecord::Notice(notice(
@@ -578,7 +514,7 @@ async fn message_records(
             )));
             continue;
         }
-        match download_attachment(client, spool, &request).await {
+        match download_attachment(&client, &spool, &request).await {
             Ok(attachment) => event.attachments.push(attachment),
             Err(error) => notices.push(AdapterRecord::Notice(notice(
                 NoticeLevel::Warn,
@@ -648,7 +584,10 @@ fn notice(level: NoticeLevel, message: impl Into<String>) -> AdapterNotice {
 mod tests {
     use axum::http::StatusCode;
     use serde_json::json;
-    use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
+    use tokio::{
+        io::{DuplexStream, ReadHalf, WriteHalf, duplex, split},
+        time::timeout,
+    };
     use vanora_channel::{
         ActionOptions, AnswerAction, ChatKind, ChatRef, Document, HelloOk, MAX_RECORD_BYTES,
         PostAction, read_record, write_record,
@@ -710,6 +649,7 @@ mod tests {
                         bridge: "test".into(),
                         spool_dir: std::env::temp_dir(),
                         locale: "en".into(),
+                        allowed_senders: None,
                     }))
                     .await;
             }
@@ -717,10 +657,61 @@ mod tests {
         (session.expect("handshake"), bridge)
     }
 
-    async fn adapter(mock: &MockTelegram) -> (Adapter, mpsc::Receiver<Outbound>) {
+    async fn adapter(mock: &MockTelegram) -> (Adapter, mpsc::Receiver<Inbound>) {
         let client = TelegramClient::new(&mock.base, "TEST:TOKEN").expect("client");
         let (outbound, queue) = mpsc::channel(EVENT_CAPACITY);
         (Adapter::new(client, outbound), queue)
+    }
+
+    fn poller(adapter: &Adapter, spool: &Path, filter: InboundFilter) -> Poller {
+        Poller::new(adapter.clone(), bot(), spool.to_path_buf(), filter)
+    }
+
+    /// The next record the poller hands to the bridge writer.
+    async fn next_record(queue: &mut mpsc::Receiver<Inbound>) -> AdapterRecord {
+        match timeout(Duration::from_secs(10), queue.recv())
+            .await
+            .expect("a record in time")
+            .expect("the adapter keeps running")
+        {
+            Inbound::Record(record) => record,
+            Inbound::Fatal(notice) => panic!("unexpected fatal notice {notice:?}"),
+        }
+    }
+
+    fn document_update(update_id: i64, from: i64, chat: i64) -> telegram::Update {
+        serde_json::from_value(json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "date": 1,
+                "from": { "id": from, "first_name": "Ada" },
+                "chat": { "id": chat, "type": "private" },
+                "document": { "file_id": "d", "file_name": "report.pdf", "file_size": 4 }
+            }
+        }))
+        .expect("document fixture")
+    }
+
+    fn text_update(update_id: i64, from: i64, chat: i64, text: &str) -> telegram::Update {
+        serde_json::from_value(json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "date": 1,
+                "from": { "id": from, "first_name": "Ada" },
+                "chat": { "id": chat, "type": "private" },
+                "text": text
+            }
+        }))
+        .expect("text fixture")
+    }
+
+    fn temp_spool(name: &str) -> PathBuf {
+        let spool =
+            std::env::temp_dir().join(format!("vanora-telegram-{name}-{}", std::process::id()));
+        fs::create_dir_all(&spool).expect("spool");
+        spool
     }
 
     fn chat() -> ChatRef {
@@ -843,10 +834,15 @@ mod tests {
         )
         .await;
         mock.delay("sendMessage", Duration::from_millis(500));
-        let (adapter, mut queue) = adapter(&mock).await;
-        let (mut session, mut bridge) = session().await;
+        let (adapter, queue) = adapter(&mock).await;
+        let (session, mut bridge) = session().await;
         let inbound = adapter.clone();
-        tokio::spawn(async move { serve_bridge(&mut session, &adapter, &mut queue).await });
+        tokio::spawn(sdk::serve(
+            session,
+            Arc::new(adapter),
+            queue,
+            serve_options(),
+        ));
 
         bridge
             .send(BridgeRecord::Post(Box::new(post("p1", "slow"))))
@@ -890,11 +886,14 @@ mod tests {
         let mut action = post("p2", "caption text");
         action.document.attachments = vec![image(&file, "plot.png")];
 
-        let handled = adapter.handle(BridgeRecord::Post(Box::new(action))).await;
-        assert!(handled.reply.ok, "the text is out; a retry would repeat it");
-        assert_eq!(handled.reply.message_id.as_deref(), Some("42"));
-        assert_eq!(handled.notices.len(), 1);
-        let warning = &handled.notices[0];
+        let performed = adapter.handle(BridgeRecord::Post(Box::new(action))).await;
+        assert_eq!(
+            performed.result,
+            Ok(Some("42".to_owned())),
+            "the text is out; a retry would repeat it"
+        );
+        assert_eq!(performed.notices.len(), 1);
+        let warning = &performed.notices[0];
         assert_eq!(warning.level, NoticeLevel::Warn);
         assert!(warning.message.contains("plot.png"), "{}", warning.message);
         assert_eq!(
@@ -906,13 +905,13 @@ mod tests {
     #[tokio::test]
     async fn an_unanswered_press_is_answered_without_text_after_the_fallback() {
         let mock = MockTelegram::ok().await;
-        let (mut adapter, _queue) = adapter(&mock).await;
+        let (mut adapter, mut queue) = adapter(&mock).await;
         adapter.callback_fallback = Duration::from_millis(50);
 
-        let records =
-            collect_records(&adapter, &bot(), Path::new("."), callback_update("cb-1")).await;
-        match records.as_slice() {
-            [AdapterRecord::Action(action)] => {
+        poller(&adapter, Path::new("."), InboundFilter::pass_all())
+            .dispatch(callback_update("cb-1"));
+        match next_record(&mut queue).await {
+            AdapterRecord::Action(action) => {
                 assert_eq!(action.action_id, "cb-1");
                 assert_eq!(action.value, "token-1");
             }
@@ -932,11 +931,16 @@ mod tests {
     #[tokio::test]
     async fn the_bridge_answer_carries_its_text_and_cancels_the_fallback() {
         let mock = MockTelegram::ok().await;
-        let (mut adapter, _queue) = adapter(&mock).await;
+        let (mut adapter, mut queue) = adapter(&mock).await;
         adapter.callback_fallback = Duration::from_millis(200);
 
-        collect_records(&adapter, &bot(), Path::new("."), callback_update("cb-2")).await;
-        let handled = adapter
+        poller(&adapter, Path::new("."), InboundFilter::pass_all())
+            .dispatch(callback_update("cb-2"));
+        assert!(matches!(
+            next_record(&mut queue).await,
+            AdapterRecord::Action(_)
+        ));
+        let performed = adapter
             .handle(BridgeRecord::AnswerAction(AnswerAction {
                 id: "ans-1".into(),
                 action_id: "cb-2".into(),
@@ -944,7 +948,7 @@ mod tests {
                 alert: true,
             }))
             .await;
-        assert!(handled.reply.ok);
+        assert_eq!(performed.result, Ok(None));
 
         sleep(Duration::from_millis(500)).await;
         let calls = mock.calls_to("answerCallbackQuery");
@@ -962,12 +966,13 @@ mod tests {
         )
         .await;
         let (adapter, mut queue) = adapter(&mock).await;
-        let poller = tokio::spawn(poll_updates(adapter.clone(), bot(), PathBuf::from(".")));
+        let poller =
+            tokio::spawn(poller(&adapter, Path::new("."), InboundFilter::pass_all()).run());
         let fatal = timeout(Duration::from_secs(10), queue.recv())
             .await
             .expect("the poller reports in time")
             .expect("an outbound record");
-        let Outbound::Fatal(notice) = fatal else {
+        let Inbound::Fatal(notice) = fatal else {
             panic!("a rejected token must be fatal");
         };
         assert_eq!(notice.level, NoticeLevel::Error);
@@ -982,18 +987,18 @@ mod tests {
             .expect("poller task");
         assert_eq!(mock.calls_to("getUpdates").len(), 1, "no retries");
 
-        let (mut session, mut bridge) = session().await;
+        let (session, mut bridge) = session().await;
         adapter
             .outbound
-            .send(Outbound::Fatal(notice.clone()))
+            .send(Inbound::Fatal(notice.clone()))
             .await
             .expect("queue");
-        let error = serve_bridge(&mut session, &adapter, &mut queue)
+        let error = sdk::serve(session, Arc::new(adapter), queue, serve_options())
             .await
             .expect_err("the adapter exits with an error");
         assert!(error.to_string().contains("rejected the bot token"));
         match bridge.receive().await {
-            AdapterRecord::Notice(sent) => assert_eq!(sent, *notice),
+            AdapterRecord::Notice(sent) => assert_eq!(sent, notice),
             other => panic!("expected the error notice, got {other:?}"),
         }
     }
@@ -1006,28 +1011,21 @@ mod tests {
         )
         .await;
         mock.file("documents/file_1.pdf", b"%PDF");
-        let (adapter, _queue) = adapter(&mock).await;
-        let spool =
-            std::env::temp_dir().join(format!("vanora-telegram-spool-{}", std::process::id()));
-        fs::create_dir_all(&spool).expect("spool");
+        let (adapter, mut queue) = adapter(&mock).await;
+        let spool = temp_spool("spool");
 
+        let poller = poller(&adapter, &spool, InboundFilter::pass_all());
+        poller.dispatch(document_update(50, 77, 77));
+        poller.dispatch(document_update(51, 77, 77));
         let mut paths = Vec::new();
-        for update_id in [50, 51] {
-            let update: telegram::Update = serde_json::from_value(json!({
-                "update_id": update_id,
-                "message": {
-                    "message_id": update_id,
-                    "date": 1,
-                    "from": { "id": 77, "first_name": "Ada" },
-                    "chat": { "id": 77, "type": "private" },
-                    "document": { "file_id": "d", "file_name": "report.pdf", "file_size": 4 }
-                }
-            }))
-            .expect("document fixture");
-            let records = collect_records(&adapter, &bot(), &spool, update).await;
-            let [AdapterRecord::Message(event)] = records.as_slice() else {
-                panic!("expected one message, got {records:?}");
+        for event_id in ["50", "51"] {
+            let AdapterRecord::Message(event) = next_record(&mut queue).await else {
+                panic!("expected the message of update {event_id}");
             };
+            assert_eq!(
+                event.event_id, event_id,
+                "a chat's records keep their order"
+            );
             let attachment = &event.attachments[0];
             assert_eq!(attachment.name, "report.pdf");
             let path = attachment.path.clone().expect("local path");
@@ -1036,6 +1034,70 @@ mod tests {
             paths.push(path);
         }
         assert_ne!(paths[0], paths[1]);
+        let _ = fs::remove_dir_all(&spool);
+    }
+
+    #[tokio::test]
+    async fn a_slow_download_holds_up_only_its_own_chat() {
+        let mock = MockTelegram::start(
+            StatusCode::OK,
+            json!({ "ok": true, "result": { "file_path": "documents/file_1.pdf" } }),
+        )
+        .await;
+        mock.file("documents/file_1.pdf", b"%PDF");
+        mock.delay("getFile", Duration::from_millis(800));
+        let (adapter, mut queue) = adapter(&mock).await;
+        let spool = temp_spool("lanes");
+
+        let poller = poller(&adapter, &spool, InboundFilter::pass_all());
+        poller.dispatch(document_update(60, 77, 77));
+        poller.dispatch(text_update(61, 77, 77, "after the file"));
+        poller.dispatch(text_update(62, 88, 88, "another chat"));
+        let order: Vec<String> = [
+            next_record(&mut queue).await,
+            next_record(&mut queue).await,
+            next_record(&mut queue).await,
+        ]
+        .into_iter()
+        .map(|record| match record {
+            AdapterRecord::Message(event) => event.event_id,
+            other => panic!("expected a message, got {other:?}"),
+        })
+        .collect();
+        assert_eq!(order, ["62", "60", "61"]);
+        let _ = fs::remove_dir_all(&spool);
+    }
+
+    #[tokio::test]
+    async fn messages_the_bridge_ignores_are_dropped_before_any_download() {
+        let mock = MockTelegram::start(
+            StatusCode::OK,
+            json!({ "ok": true, "result": { "file_path": "documents/file_1.pdf" } }),
+        )
+        .await;
+        mock.file("documents/file_1.pdf", b"%PDF");
+        let (adapter, mut queue) = adapter(&mock).await;
+        let spool = temp_spool("filter");
+        let hello_ok = HelloOk {
+            protocol: PROTOCOL_VERSION,
+            bridge: "test".into(),
+            spool_dir: spool.clone(),
+            locale: "en".into(),
+            allowed_senders: Some(vec!["77".into()]),
+        };
+
+        let poller = poller(&adapter, &spool, InboundFilter::new("telegram", &hello_ok));
+        poller.dispatch(document_update(70, 99, 99));
+        poller.dispatch(text_update(71, 77, 77, "from the owner"));
+        let AdapterRecord::Message(event) = next_record(&mut queue).await else {
+            panic!("expected the owner's message");
+        };
+        assert_eq!(event.event_id, "71");
+        assert!(
+            mock.calls_to("getFile").is_empty(),
+            "the stranger's attachment was not fetched"
+        );
+        assert!(queue.try_recv().is_err());
         let _ = fs::remove_dir_all(&spool);
     }
 }

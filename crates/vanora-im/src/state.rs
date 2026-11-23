@@ -2,15 +2,20 @@
 
 use std::{
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError, mpsc as std_mpsc},
+    thread::JoinHandle,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
+use tokio::sync::oneshot;
+use vanora_channel::BridgeRecord;
 
 /// How long an inbound event ID is remembered for redelivery suppression.
 pub const SEEN_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Most outbox commands the writer applies in one transaction.
+const OUTBOX_BATCH: usize = 256;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS bindings (
@@ -44,8 +49,188 @@ pub struct OutboxEntry {
 }
 
 /// SQLite state shared by every binding actor.
+///
+/// Every outbound action writes the outbox twice, so the outbox has its own
+/// connection on a dedicated thread: encoding and SQLite writes never run on
+/// the async workers, and writes that queue up commit together.
 pub struct State {
     connection: Mutex<Connection>,
+    outbox: OutboxWriter,
+}
+
+/// The thread that owns the outbox writes, in the order they were queued.
+struct OutboxWriter {
+    /// `None` once the writer is shutting down.
+    commands: Option<std_mpsc::Sender<OutboxCommand>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+enum OutboxCommand {
+    Record {
+        action_id: String,
+        instance: String,
+        record: BridgeRecord,
+        done: oneshot::Sender<Result<()>>,
+    },
+    Complete {
+        action_id: String,
+    },
+    Pending {
+        instance: String,
+        reply: oneshot::Sender<Result<Vec<OutboxEntry>>>,
+    },
+}
+
+impl OutboxWriter {
+    fn start(connection: Connection) -> Result<Self> {
+        let (commands, received) = std_mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("vanora-im-outbox".to_owned())
+            .spawn(move || run_outbox(connection, received))
+            .context("start the IM outbox writer")?;
+        Ok(Self {
+            commands: Some(commands),
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, command: OutboxCommand) -> Result<()> {
+        self.commands
+            .as_ref()
+            .and_then(|commands| commands.send(command).ok())
+            .ok_or_else(|| anyhow!("the IM outbox writer stopped"))
+    }
+}
+
+impl Drop for OutboxWriter {
+    fn drop(&mut self) {
+        // Closing the queue lets the thread finish the writes already queued.
+        self.commands.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_outbox(mut connection: Connection, commands: std_mpsc::Receiver<OutboxCommand>) {
+    while let Ok(first) = commands.recv() {
+        let mut batch = vec![first];
+        while batch.len() < OUTBOX_BATCH {
+            match commands.try_recv() {
+                Ok(next) => batch.push(next),
+                Err(_) => break,
+            }
+        }
+        apply_outbox(&mut connection, batch);
+    }
+}
+
+/// Apply one batch of outbox commands in a single transaction.
+fn apply_outbox(connection: &mut Connection, batch: Vec<OutboxCommand>) {
+    let transaction = match connection.transaction() {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            fail_outbox(batch, &format!("begin an IM outbox transaction: {error}"));
+            return;
+        }
+    };
+    let mut recorded = Vec::new();
+    let mut reads = Vec::new();
+    for command in batch {
+        match command {
+            OutboxCommand::Record {
+                action_id,
+                instance,
+                record,
+                done,
+            } => {
+                let result = serde_json::to_string(&record)
+                    .context("encode IM outbound action")
+                    .and_then(|payload| {
+                        transaction
+                            .execute(
+                                "INSERT OR REPLACE INTO outbox \
+                                 (action_id, instance, payload, created_ms) \
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![action_id, instance, payload, now_ms()],
+                            )
+                            .context("record IM outbound action")
+                    });
+                recorded.push((done, result.map(|_| ())));
+            }
+            OutboxCommand::Complete { action_id } => {
+                if let Err(error) = transaction.execute(
+                    "DELETE FROM outbox WHERE action_id = ?1",
+                    params![action_id],
+                ) {
+                    eprintln!("vanora im: complete action {action_id}: {error}");
+                }
+            }
+            OutboxCommand::Pending { instance, reply } => {
+                reads.push((reply, read_pending(&transaction, &instance)));
+            }
+        }
+    }
+    let committed = transaction.commit().map_err(|error| error.to_string());
+    if let Err(error) = &committed {
+        eprintln!("vanora im: commit the IM outbox: {error}");
+    }
+    for (done, result) in recorded {
+        let result = match &committed {
+            Ok(()) => result,
+            Err(error) => Err(anyhow!("commit the IM outbox: {error}")),
+        };
+        let _ = done.send(result);
+    }
+    for (reply, entries) in reads {
+        let _ = reply.send(entries);
+    }
+}
+
+fn fail_outbox(batch: Vec<OutboxCommand>, error: &str) {
+    eprintln!("vanora im: {error}");
+    for command in batch {
+        match command {
+            OutboxCommand::Record { done, .. } => {
+                let _ = done.send(Err(anyhow!("{error}")));
+            }
+            OutboxCommand::Pending { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{error}")));
+            }
+            OutboxCommand::Complete { .. } => {}
+        }
+    }
+}
+
+fn read_pending(connection: &Connection, instance: &str) -> Result<Vec<OutboxEntry>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT action_id, payload, created_ms FROM outbox \
+             WHERE instance = ?1 ORDER BY created_ms, action_id",
+        )
+        .context("prepare IM outbox read")?;
+    let entries = statement
+        .query_map(params![instance], |row| {
+            Ok(OutboxEntry {
+                action_id: row.get(0)?,
+                payload: row.get(1)?,
+                created_ms: row.get(2)?,
+            })
+        })
+        .context("read IM outbox")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("collect IM outbox")?;
+    Ok(entries)
+}
+
+/// Settings every connection to the state database needs.
+fn configure(connection: &Connection) -> Result<()> {
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .context("configure IM state busy timeout")?;
+    connection
+        .pragma_update(None, "synchronous", "NORMAL")
+        .context("configure IM state sync mode")
 }
 
 impl State {
@@ -66,17 +251,12 @@ impl State {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("restrict permissions on {}", path.display()))?;
         }
-        connection
-            .busy_timeout(Duration::from_secs(5))
-            .context("configure IM state busy timeout")?;
-        // Every outbound action writes the outbox twice. Write-ahead logging
-        // with normal sync avoids an fsync per write on the async workers.
+        configure(&connection)?;
+        // Write-ahead logging with normal sync avoids an fsync per write and
+        // lets the outbox connection write while this one reads.
         let _mode: String = connection
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
             .context("enable IM state write-ahead logging")?;
-        connection
-            .pragma_update(None, "synchronous", "NORMAL")
-            .context("configure IM state sync mode")?;
         connection
             .execute_batch(SCHEMA)
             .context("create IM state schema")?;
@@ -86,8 +266,12 @@ impl State {
                 params![now_ms() - SEEN_RETENTION_MS],
             )
             .context("prune IM seen events")?;
+        let outbox_connection = Connection::open(path)
+            .with_context(|| format!("open IM state database {}", path.display()))?;
+        configure(&outbox_connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
+            outbox: OutboxWriter::start(outbox_connection)?,
         })
     }
 
@@ -144,51 +328,50 @@ impl State {
     }
 
     /// Persist one outbound action before the adapter sees it.
-    pub fn record_outbox(&self, action_id: &str, instance: &str, payload: &str) -> Result<()> {
-        let connection = self.connection();
-        connection
-            .execute(
-                "INSERT OR REPLACE INTO outbox (action_id, instance, payload, created_ms) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![action_id, instance, payload, now_ms()],
-            )
-            .context("record IM outbound action")?;
-        Ok(())
+    ///
+    /// The outbox thread encodes and writes the record; this resolves once
+    /// the row is committed.
+    pub async fn record_outbox(
+        &self,
+        action_id: &str,
+        instance: &str,
+        record: BridgeRecord,
+    ) -> Result<()> {
+        let (done, finished) = oneshot::channel();
+        self.outbox.send(OutboxCommand::Record {
+            action_id: action_id.to_owned(),
+            instance: instance.to_owned(),
+            record,
+            done,
+        })?;
+        finished
+            .await
+            .map_err(|_| anyhow!("the IM outbox writer stopped"))?
     }
 
-    /// Drop an outbound action that the adapter acknowledged or that cannot be delivered.
-    pub fn complete_outbox(&self, action_id: &str) -> Result<()> {
-        let connection = self.connection();
-        connection
-            .execute(
-                "DELETE FROM outbox WHERE action_id = ?1",
-                params![action_id],
-            )
-            .context("complete IM outbound action")?;
-        Ok(())
+    /// Drop an outbound action that the adapter acknowledged or that cannot
+    /// be delivered. The delete queues behind earlier outbox writes and never
+    /// waits; the outbox thread reports a failure.
+    pub fn complete_outbox(&self, action_id: &str) {
+        let queued = self.outbox.send(OutboxCommand::Complete {
+            action_id: action_id.to_owned(),
+        });
+        if let Err(error) = queued {
+            eprintln!("vanora im: complete action {action_id}: {error:#}");
+        }
     }
 
-    /// Outbound actions that were persisted but never acknowledged, oldest first.
-    pub fn pending_outbox(&self, instance: &str) -> Result<Vec<OutboxEntry>> {
-        let connection = self.connection();
-        let mut statement = connection
-            .prepare(
-                "SELECT action_id, payload, created_ms FROM outbox \
-                 WHERE instance = ?1 ORDER BY created_ms, action_id",
-            )
-            .context("prepare IM outbox read")?;
-        let entries = statement
-            .query_map(params![instance], |row| {
-                Ok(OutboxEntry {
-                    action_id: row.get(0)?,
-                    payload: row.get(1)?,
-                    created_ms: row.get(2)?,
-                })
-            })
-            .context("read IM outbox")?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("collect IM outbox")?;
-        Ok(entries)
+    /// Outbound actions that were persisted but never acknowledged, oldest
+    /// first. The read sees every outbox write queued before it.
+    pub async fn pending_outbox(&self, instance: &str) -> Result<Vec<OutboxEntry>> {
+        let (reply, entries) = oneshot::channel();
+        self.outbox.send(OutboxCommand::Pending {
+            instance: instance.to_owned(),
+            reply,
+        })?;
+        entries
+            .await
+            .map_err(|_| anyhow!("the IM outbox writer stopped"))?
     }
 
     fn connection(&self) -> MutexGuard<'_, Connection> {
@@ -263,19 +446,66 @@ mod tests {
         assert!(state.mark_seen("other", "event").expect("other instance"));
     }
 
-    #[test]
-    fn outbox_entries_are_persisted_and_removed() {
+    fn typing(id: &str) -> BridgeRecord {
+        BridgeRecord::Typing(vanora_channel::TypingAction {
+            id: id.to_owned(),
+            chat: vanora_channel::ChatRef {
+                id: "chat".to_owned(),
+                thread_id: None,
+                kind: vanora_channel::ChatKind::Dm,
+                title: None,
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn outbox_entries_are_persisted_and_removed() {
         let (_directory, state) = state();
         state
-            .record_outbox("a1", "echo", "{\"a\":1}")
+            .record_outbox("a1", "echo", typing("a1"))
+            .await
             .expect("record");
         state
-            .record_outbox("a2", "echo", "{\"a\":2}")
+            .record_outbox("a2", "echo", typing("a2"))
+            .await
             .expect("record");
-        let pending = state.pending_outbox("echo").expect("pending");
+        let pending = state.pending_outbox("echo").await.expect("pending");
         assert_eq!(pending.len(), 2);
-        state.complete_outbox("a1").expect("complete");
-        let pending = state.pending_outbox("echo").expect("pending");
+        let decoded: BridgeRecord =
+            serde_json::from_str(&pending[0].payload).expect("decode the payload");
+        assert_eq!(decoded.action_id(), Some("a1"));
+        state.complete_outbox("a1");
+        let pending = state.pending_outbox("echo").await.expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action_id, "a2");
+        assert!(
+            state
+                .pending_outbox("other")
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_outbox_writes_survive_closing_the_state() {
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("state.sqlite");
+        {
+            let state = State::open(&path).expect("open state");
+            state
+                .record_outbox("a1", "echo", typing("a1"))
+                .await
+                .expect("record");
+            state.complete_outbox("a1");
+            state
+                .record_outbox("a2", "echo", typing("a2"))
+                .await
+                .expect("record");
+            // Dropping the state waits for the queued writes.
+        }
+        let state = State::open(&path).expect("reopen state");
+        let pending = state.pending_outbox("echo").await.expect("pending");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].action_id, "a2");
     }

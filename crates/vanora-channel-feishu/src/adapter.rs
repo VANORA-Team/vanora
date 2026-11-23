@@ -12,8 +12,10 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use vanora_channel::{
     ActionError, ActionEvent, ActionReply, AdapterNotice, AdapterRecord, AttachmentKind,
-    BridgeRecord, ChatRef, EditAction, NoticeLevel, OutboundAttachment, PostAction, error_code,
+    BridgeRecord, ChatRef, EditAction, MessageEvent, NoticeLevel, OutboundAttachment, PostAction,
+    error_code,
     protocol::AnswerAction,
+    sdk::{InboundFilter, Performed},
 };
 
 use crate::{
@@ -39,6 +41,8 @@ pub struct FeishuAdapter {
     state: Mutex<AdapterState>,
     /// The bot's own open_id, which tells a mention of the bot from others.
     bot_open_id: RwLock<Option<String>>,
+    /// Which inbound messages the bridge acts on.
+    filter: InboundFilter,
 }
 
 #[derive(Default)]
@@ -64,17 +68,51 @@ impl ActionOutcome {
         records.extend(self.notices.into_iter().map(AdapterRecord::Notice));
         records
     }
+
+    /// The outcome as the SDK runner reports it.
+    pub fn into_performed(self) -> Performed {
+        let result = match self.reply {
+            ActionReply {
+                ok: true,
+                message_id,
+                ..
+            } => Ok(message_id),
+            ActionReply { error, .. } => Err(error.unwrap_or_else(|| ActionError {
+                code: error_code::TRANSIENT.into(),
+                message: "the Feishu action failed without an error".into(),
+                retry_after_ms: None,
+                permanent: false,
+            })),
+        };
+        Performed {
+            result,
+            notices: self.notices,
+        }
+    }
 }
 
 impl FeishuAdapter {
-    /// Build an adapter that spools downloaded images into `spool`.
+    /// Build an adapter that spools downloaded images into `spool` and
+    /// forwards every inbound message.
     pub fn new(api: FeishuApi, spool: PathBuf) -> Self {
         Self {
             api,
             spool,
             state: Mutex::new(AdapterState::default()),
             bot_open_id: RwLock::new(None),
+            filter: InboundFilter::pass_all(),
         }
+    }
+
+    /// Drop the inbound messages `filter` rejects.
+    pub fn with_filter(mut self, filter: InboundFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Whether the bridge acts on `message`, decided before any download.
+    pub fn admits(&self, message: &MessageEvent) -> bool {
+        self.filter.admits_message(message)
     }
 
     /// The bot's own open_id, once known.
@@ -167,8 +205,18 @@ impl FeishuAdapter {
 
     /// Execute one outbound action, finishing within [`ACTION_DEADLINE`].
     pub async fn execute(&self, record: BridgeRecord) -> Option<ActionOutcome> {
+        self.execute_until(record, Instant::now() + ACTION_DEADLINE)
+            .await
+    }
+
+    /// Execute one outbound action, failing every Feishu call still running
+    /// at `deadline`.
+    pub async fn execute_until(
+        &self,
+        record: BridgeRecord,
+        deadline: Instant,
+    ) -> Option<ActionOutcome> {
         let id = record.action_id()?.to_owned();
-        let deadline = Instant::now() + ACTION_DEADLINE;
         let mut notices = Vec::new();
         let result = match record {
             BridgeRecord::Post(action) => self.post(&action, deadline, &mut notices).await,
@@ -502,6 +550,7 @@ mod tests {
                     bridge: "test".into(),
                     spool_dir: PathBuf::from("/tmp"),
                     locale: "en".into(),
+                    allowed_senders: None,
                 }))
                 .await
                 .is_none()
@@ -610,8 +659,60 @@ mod tests {
                 chat: None,
             }],
         };
-        let records = outcome.into_records();
+        let records = outcome.clone().into_records();
         assert!(matches!(records[0], AdapterRecord::Reply(_)));
         assert!(matches!(records[1], AdapterRecord::Notice(_)));
+
+        let performed = outcome.into_performed();
+        assert_eq!(performed.result, Ok(Some("om_1".into())));
+        assert_eq!(performed.notices.len(), 1);
+    }
+
+    #[test]
+    fn failed_outcomes_keep_their_error() {
+        let error = ActionError {
+            code: error_code::UNSUPPORTED.into(),
+            message: "no".into(),
+            retry_after_ms: None,
+            permanent: true,
+        };
+        let outcome = ActionOutcome {
+            reply: error_reply("a1".into(), error.clone()),
+            notices: Vec::new(),
+        };
+        assert_eq!(outcome.into_performed().result, Err(error));
+    }
+
+    #[test]
+    fn the_filter_decides_which_messages_are_forwarded() {
+        let message = MessageEvent {
+            event_id: "ev_1".into(),
+            chat: chat(),
+            sender: Sender {
+                id: "ou_stranger".into(),
+                name: None,
+                is_bot: false,
+                dm_chat: None,
+            },
+            message_id: None,
+            text: "hi".into(),
+            attachments: Vec::new(),
+            reply_to: None,
+            mention: true,
+            timestamp_ms: 0,
+            chat_capabilities: None,
+        };
+        assert!(adapter().admits(&message), "no list forwards everything");
+        let filter = InboundFilter::new(
+            "feishu",
+            &vanora_channel::HelloOk {
+                protocol: vanora_channel::PROTOCOL_VERSION,
+                bridge: "test".into(),
+                spool_dir: PathBuf::from("/tmp"),
+                locale: "en".into(),
+                allowed_senders: Some(vec!["ou_owner".into()]),
+            },
+        );
+        assert!(!adapter().with_filter(filter).admits(&message));
     }
 }

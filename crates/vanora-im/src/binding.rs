@@ -31,7 +31,7 @@ use crate::{
     interactions::{self, InteractionCommand, PendingInteractions, TokenRegistry},
     pacing::{ChatPacer, PaceKind},
     render::{self, Renderer, chunk_document},
-    state::State,
+    state::{OutboxEntry, State},
     supervisor::{Channel, InboundRecord, OutcomeUnknown},
 };
 
@@ -135,6 +135,9 @@ pub enum ActorMessage {
         action_id: String,
         outcome: SendOutcome,
     },
+    /// An action persisted before a previous shutdown, to send again behind
+    /// the chat's pacing.
+    Recover(Box<BridgeRecord>),
 }
 
 /// What an outbound action is for, so its acknowledgement can be applied.
@@ -178,6 +181,9 @@ struct OutboundRequest {
     /// Why the record breaks the adapter's declared capabilities. A rejected
     /// record is reported as failed without reaching the adapter.
     rejected: Option<String>,
+    /// The record comes from the outbox of a previous run, so its persisted
+    /// copy must be dropped even when it is never sent.
+    recovered: bool,
 }
 
 /// Start a binding actor and its ordered outbound worker.
@@ -262,6 +268,11 @@ fn spawn_outbound(
                     error: reason,
                 }
             } else if is_superseded(&request.record, &queue) {
+                if request.recovered {
+                    // Otherwise the next restart would replay stale content
+                    // over the newer edit.
+                    state.complete_outbox(&request.action_id);
+                }
                 SendOutcome::Superseded
             } else {
                 sleep_until(channel.reserve_slot()).await;
@@ -289,33 +300,50 @@ fn is_superseded(record: &BridgeRecord, queue: &VecDeque<OutboundRequest>) -> bo
         return false;
     };
     queue.iter().any(|later| match &later.record {
-        BridgeRecord::Edit(next) => {
-            next.message_id == edit.message_id
-                && next.chat.id == edit.chat.id
-                && next.chat.thread_id == edit.chat.thread_id
-        }
+        BridgeRecord::Edit(next) => same_message(next, edit),
         _ => false,
     })
 }
 
-/// Re-send actions that were persisted before a previous shutdown.
-pub fn spawn_outbox_recovery(channel: Arc<Channel>, state: Arc<State>) {
-    tokio::spawn(async move {
-        let entries = match state.pending_outbox(&channel.instance) {
-            Ok(entries) => entries,
-            Err(error) => {
-                eprintln!("vanora im: read outbox for {}: {error:#}", channel.instance);
-                return;
+/// Whether two edits target the same message.
+fn same_message(first: &EditAction, second: &EditAction) -> bool {
+    first.message_id == second.message_id
+        && first.chat.id == second.chat.id
+        && first.chat.thread_id == second.chat.thread_id
+}
+
+/// Decode the outbox entries of a previous run for replay, oldest first.
+///
+/// An edit that a later entry edits again would only flash stale content, so
+/// only the latest edit of each message is replayed. Returns the records to
+/// replay and the IDs of the entries to drop, which includes entries that no
+/// longer decode.
+pub fn recovery_plan(entries: Vec<OutboxEntry>) -> (Vec<BridgeRecord>, Vec<String>) {
+    let mut dropped = Vec::new();
+    let mut decoded = Vec::new();
+    for entry in entries {
+        match serde_json::from_str::<BridgeRecord>(&entry.payload) {
+            Ok(record) if record.action_id() == Some(entry.action_id.as_str()) => {
+                decoded.push(record)
             }
-        };
-        for entry in entries {
-            let Ok(record) = serde_json::from_str::<BridgeRecord>(&entry.payload) else {
-                let _ = state.complete_outbox(&entry.action_id);
-                continue;
-            };
-            let _ = deliver(&channel, &state, record).await;
+            _ => dropped.push(entry.action_id),
         }
-    });
+    }
+    let mut replay = Vec::with_capacity(decoded.len());
+    for (index, record) in decoded.iter().enumerate() {
+        let superseded = match record {
+            BridgeRecord::Edit(edit) => decoded[index + 1..]
+                .iter()
+                .any(|later| matches!(later, BridgeRecord::Edit(next) if same_message(next, edit))),
+            _ => false,
+        };
+        if superseded {
+            dropped.extend(record.action_id().map(str::to_owned));
+        } else {
+            replay.push(record.clone());
+        }
+    }
+    (replay, dropped)
 }
 
 /// Persist one outbound action, deliver it, and retry non-permanent failures.
@@ -332,26 +360,32 @@ async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> Send
         record,
         BridgeRecord::Post(_) | BridgeRecord::Edit(_) | BridgeRecord::Delete(_)
     );
-    if durable {
-        match serde_json::to_string(&record) {
-            Ok(payload) => {
-                if let Err(error) = state.record_outbox(&action_id, &channel.instance, &payload) {
-                    eprintln!("vanora im: persist action {action_id}: {error:#}");
-                }
-            }
-            Err(error) => eprintln!("vanora im: encode action {action_id}: {error}"),
-        }
+    // The outbox thread encodes and writes the record, so neither runs on an
+    // async worker; the row is committed before the adapter sees the action.
+    if durable
+        && let Err(error) = state
+            .record_outbox(&action_id, &channel.instance, record.clone())
+            .await
+    {
+        eprintln!("vanora im: persist action {action_id}: {error:#}");
     }
+    let outcome = send_with_retries(channel, &record).await;
+    // Every outcome ends the action: it was delivered, failed for good, or
+    // may already have taken effect.
+    if durable {
+        state.complete_outbox(&action_id);
+    }
+    outcome
+}
 
+/// Send one action, retrying non-permanent failures.
+async fn send_with_retries(channel: &Channel, record: &BridgeRecord) -> SendOutcome {
     let mut backoff = OUTBOUND_INITIAL_BACKOFF;
     let mut last_error = String::from("adapter did not reply");
     let mut last_code = None;
     for attempt in 0..OUTBOUND_ATTEMPTS {
         match channel.send(record.clone()).await {
             Ok(reply) if reply.ok => {
-                if let Err(error) = state.complete_outbox(&action_id) {
-                    eprintln!("vanora im: acknowledge action {action_id}: {error:#}");
-                }
                 return SendOutcome::Sent {
                     message_id: reply.message_id,
                 };
@@ -362,7 +396,6 @@ async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> Send
                 ..
             }) => {
                 if error.permanent {
-                    let _ = state.complete_outbox(&action_id);
                     return SendOutcome::Failed {
                         code: Some(error.code),
                         error: error.message,
@@ -378,8 +411,7 @@ async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> Send
             Err(error) => {
                 // The adapter may already have posted. Sending the same post
                 // again would duplicate it; edits and deletes are idempotent.
-                if error.downcast_ref::<OutcomeUnknown>().is_some() && !is_idempotent(&record) {
-                    let _ = state.complete_outbox(&action_id);
+                if error.downcast_ref::<OutcomeUnknown>().is_some() && !is_idempotent(record) {
                     return SendOutcome::Failed {
                         code: Some(OUTCOME_UNKNOWN.to_owned()),
                         error: format!("{error:#}"),
@@ -393,7 +425,6 @@ async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> Send
             backoff = (backoff * 2).min(OUTBOUND_MAX_BACKOFF);
         }
     }
-    let _ = state.complete_outbox(&action_id);
     SendOutcome::Failed {
         code: last_code,
         error: last_error,
@@ -434,6 +465,8 @@ enum SessionPoll {
 /// The next item an idle actor loop can handle.
 enum Polled {
     Message(ActorMessage),
+    /// The edit interval that held back the run's last change has passed.
+    Flush,
     CoordinatorClosed,
     ReceiverClosed,
 }
@@ -452,6 +485,9 @@ struct RunState {
     inflight: HashSet<usize>,
     edit_interval: Duration,
     last_edit: Option<Instant>,
+    /// When a change held back by the edit interval is sent, even if no
+    /// further event arrives, for example while a tool runs.
+    next_flush_at: Option<Instant>,
     edit_broken: bool,
     settled: bool,
     finalized: bool,
@@ -480,6 +516,14 @@ impl RunState {
 
     fn sent_matches(&self, chunk: usize, markdown: &str) -> bool {
         self.sent.get(chunk).and_then(Option::as_deref) == Some(markdown)
+    }
+
+    /// Flush again once the edit interval allows it.
+    fn schedule_flush(&mut self) {
+        let at = self
+            .last_edit
+            .map_or_else(Instant::now, |last| last + self.edit_interval);
+        self.next_flush_at = Some(self.next_flush_at.map_or(at, |next| next.min(at)));
     }
 }
 
@@ -542,12 +586,21 @@ impl BindingActor {
 
     async fn run(mut self) -> Result<()> {
         loop {
+            let flush_at = self
+                .run
+                .as_ref()
+                .filter(|run| !run.finalized)
+                .and_then(|run| run.next_flush_at);
             let polled = {
                 let Self {
                     receiver,
                     coordinator,
                     ..
                 } = &mut self;
+                // Without this arm a change that arrived inside the edit
+                // interval, such as a tool starting, stays unsent until the
+                // next event.
+                let flush = sleep_until(flush_at.unwrap_or_else(Instant::now));
                 match coordinator.as_mut() {
                     Some(session) => tokio::select! {
                         message = receiver.recv() => match message {
@@ -558,10 +611,14 @@ impl BindingActor {
                             Some(update) => Polled::Message(ActorMessage::Update(Box::new(update))),
                             None => Polled::CoordinatorClosed,
                         },
+                        () = flush, if flush_at.is_some() => Polled::Flush,
                     },
-                    None => match receiver.recv().await {
-                        Some(message) => Polled::Message(message),
-                        None => Polled::ReceiverClosed,
+                    None => tokio::select! {
+                        message = receiver.recv() => match message {
+                            Some(message) => Polled::Message(message),
+                            None => Polled::ReceiverClosed,
+                        },
+                        () = flush, if flush_at.is_some() => Polled::Flush,
                     },
                 }
             };
@@ -570,6 +627,13 @@ impl BindingActor {
                 Polled::Message(ActorMessage::Update(update)) => self.apply_update(*update).await,
                 Polled::Message(ActorMessage::Sent { action_id, outcome }) => {
                     self.on_sent(&action_id, outcome).await
+                }
+                Polled::Message(ActorMessage::Recover(record)) => self.recover(*record),
+                Polled::Flush => {
+                    if let Some(run) = self.run.as_mut() {
+                        run.next_flush_at = None;
+                    }
+                    self.flush(false).await;
                 }
                 Polled::CoordinatorClosed => self.coordinator = None,
                 Polled::ReceiverClosed => break,
@@ -834,6 +898,10 @@ impl BindingActor {
             && let Some(last) = run.last_edit
             && last.elapsed() < run.edit_interval
         {
+            // The actor loop flushes again once the interval has passed.
+            if let Some(run) = self.run.as_mut() {
+                run.schedule_flush();
+            }
             return;
         }
         if final_pass && run.edit_broken && run.interim_body.as_deref() == Some(body.as_str()) {
@@ -874,6 +942,8 @@ impl BindingActor {
                 .collect()
         };
 
+        // A flush that sends nothing must not hold back the next change.
+        let sends = !edits.is_empty() || !posts.is_empty() || !stale.is_empty();
         let chat = self.chat.clone();
         for (chunk, message_id, document) in edits {
             if let Some(run) = self.run.as_mut() {
@@ -933,7 +1003,10 @@ impl BindingActor {
             );
         }
         if let Some(run) = self.run.as_mut() {
-            run.last_edit = Some(Instant::now());
+            if sends {
+                run.last_edit = Some(Instant::now());
+            }
+            run.next_flush_at = None;
             if final_pass {
                 run.finalized = true;
                 if run.edit_broken {
@@ -1108,6 +1181,19 @@ impl BindingActor {
                                 run.messages.push(None);
                             }
                             run.messages[chunk] = Some(message_id);
+                            // Text that arrived while the post was in flight
+                            // still needs an edit, even if no event follows.
+                            let current = run
+                                .renderer
+                                .documents()
+                                .into_iter()
+                                .nth(chunk)
+                                .map(|document| document.markdown);
+                            let outdated =
+                                current.is_some_and(|markdown| !run.sent_matches(chunk, &markdown));
+                            if !run.settled && outdated {
+                                run.schedule_flush();
+                            }
                         }
                         None => {
                             run.edit_broken = true;
@@ -1652,6 +1738,7 @@ impl BindingActor {
             inflight: HashSet::new(),
             edit_interval: render::edit_interval(&self.capabilities),
             last_edit: None,
+            next_flush_at: None,
             edit_broken,
             settled: false,
             finalized: false,
@@ -1740,6 +1827,7 @@ impl BindingActor {
             action_id: action_id.clone(),
             record,
             rejected,
+            recovered: false,
         };
         if self.outbound.send(request).is_err() {
             // No acknowledgement will arrive, so do not wait for one.
@@ -1754,6 +1842,26 @@ impl BindingActor {
                 run.inflight.remove(&chunk);
                 run.edit_broken = true;
             }
+        }
+    }
+
+    /// Queue an action persisted before a restart behind this chat's pacing.
+    /// Its acknowledgement changes nothing here, so it is not tracked.
+    fn recover(&self, record: BridgeRecord) {
+        let Some(action_id) = record.action_id().map(str::to_owned) else {
+            return;
+        };
+        let request = OutboundRequest {
+            action_id,
+            record,
+            rejected: None,
+            recovered: true,
+        };
+        if self.outbound.send(request).is_err() {
+            eprintln!(
+                "vanora im: the outbound worker for {} stopped",
+                self.key.chat_id
+            );
         }
     }
 
@@ -1987,6 +2095,7 @@ mod tests {
                 options: ActionOptions::default(),
             })),
             rejected: None,
+            recovered: false,
         }
     }
 
@@ -2061,5 +2170,213 @@ mod tests {
         let note = attachment_note(&attachment, attachment.path.as_ref());
         assert!(note.contains("report.pdf"));
         assert!(note.contains("/tmp/spool/report.pdf"));
+    }
+
+    fn entry(record: &BridgeRecord) -> OutboxEntry {
+        OutboxEntry {
+            action_id: record.action_id().expect("action id").to_owned(),
+            payload: serde_json::to_string(record).expect("encode"),
+            created_ms: 0,
+        }
+    }
+
+    #[test]
+    fn recovery_replays_only_the_latest_edit_of_each_message() {
+        let older = edit_request("a1", "m1", "partial").record;
+        let post = BridgeRecord::Post(Box::new(PostAction {
+            id: "a2".to_owned(),
+            chat: BindingKey::new(
+                "echo",
+                &ChatRef {
+                    id: "chat".to_owned(),
+                    thread_id: None,
+                    kind: ChatKind::Dm,
+                    title: None,
+                },
+            )
+            .chat(),
+            document: Document {
+                markdown: "text".to_owned(),
+                buttons: Vec::new(),
+                attachments: Vec::new(),
+            },
+            reply_to: None,
+            options: ActionOptions::default(),
+        }));
+        let other = edit_request("a3", "m2", "other message").record;
+        let newer = edit_request("a4", "m1", "complete").record;
+        let garbled = OutboxEntry {
+            action_id: "a5".to_owned(),
+            payload: "not json".to_owned(),
+            created_ms: 0,
+        };
+        let (replay, dropped) = recovery_plan(vec![
+            entry(&older),
+            entry(&post),
+            entry(&other),
+            entry(&newer),
+            garbled,
+        ]);
+        let replayed: Vec<&str> = replay.iter().filter_map(BridgeRecord::action_id).collect();
+        assert_eq!(replayed, ["a2", "a3", "a4"]);
+        assert_eq!(dropped, ["a5", "a1"]);
+    }
+
+    fn test_state() -> (tempfile::TempDir, Arc<State>) {
+        let directory = tempfile::tempdir().expect("state directory");
+        let state = State::open(&directory.path().join("state.sqlite")).expect("open state");
+        (directory, Arc::new(state))
+    }
+
+    fn editable_capabilities() -> Capabilities {
+        let mut capabilities = Capabilities::minimal(4096);
+        capabilities.edit = vanora_channel::EditCapability {
+            supported: true,
+            min_interval_ms: 0,
+            max_age_ms: None,
+            notifies: false,
+        };
+        capabilities
+    }
+
+    async fn wait_for(
+        records: &std::sync::Mutex<Vec<BridgeRecord>>,
+        what: &str,
+        check: impl Fn(&[BridgeRecord]) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let records = records.lock().expect("records");
+                if check(records.as_slice()) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}; saw {records:?}"
+                );
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_superseded_recovered_edit_leaves_the_outbox() {
+        let (directory, state) = test_state();
+        let (channel, records) =
+            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let stale = edit_request("old", "m1", "stale");
+        let fresh = edit_request("new", "m1", "fresh");
+        for request in [&stale, &fresh] {
+            state
+                .record_outbox(&request.action_id, "test", request.record.clone())
+                .await
+                .expect("persist");
+        }
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let outbound = spawn_outbound(Arc::new(channel), state.clone(), report);
+        // Both are queued before the worker runs, so the older one is skipped.
+        for mut request in [stale, fresh] {
+            request.recovered = true;
+            outbound.send(request).expect("queue");
+        }
+        let mut outcomes = HashMap::new();
+        for _ in 0..2 {
+            let Some(ActorMessage::Sent { action_id, outcome }) = reports.recv().await else {
+                panic!("expected an outcome");
+            };
+            outcomes.insert(action_id, outcome);
+        }
+        assert!(matches!(outcomes["old"], SendOutcome::Superseded));
+        assert!(matches!(outcomes["new"], SendOutcome::Sent { .. }));
+        assert!(
+            state
+                .pending_outbox("test")
+                .await
+                .expect("outbox")
+                .is_empty(),
+            "neither edit is replayed after another restart"
+        );
+        let sent = records.lock().expect("records").clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].action_id(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn a_change_inside_the_edit_interval_is_sent_once_it_passes() {
+        let (directory, state) = test_state();
+        let (channel, records) =
+            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let channel = Arc::new(channel);
+        let key = BindingKey::new(
+            "test",
+            &ChatRef {
+                id: "chat".to_owned(),
+                thread_id: None,
+                kind: ChatKind::Dm,
+                title: None,
+            },
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let outbound = spawn_outbound(channel.clone(), state.clone(), sender);
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key,
+                owners: Arc::new(Vec::new()),
+                state,
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel,
+            },
+            receiver,
+            outbound,
+        );
+        let event = |mut value: Value| {
+            value["promptId"] = Value::from("prompt-1");
+            value
+        };
+        actor.start_run("prompt-1");
+        actor
+            .on_event(&event(serde_json::json!({
+                "type": "message_start",
+                "message": { "role": "assistant" }
+            })))
+            .await;
+        actor
+            .on_event(&event(serde_json::json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "text_delta", "delta": "Hello" }
+            })))
+            .await;
+        // The first chunk is posted at once; apply its acknowledgement.
+        let Some(ActorMessage::Sent { action_id, outcome }) = actor.receiver.recv().await else {
+            panic!("expected the post's outcome");
+        };
+        actor.on_sent(&action_id, outcome).await;
+
+        // A tool starts right after the post, inside the edit interval.
+        actor
+            .on_event(&event(serde_json::json!({
+                "type": "tool_execution_start",
+                "toolCallId": "t1",
+                "toolName": "bash"
+            })))
+            .await;
+        assert!(
+            actor
+                .run
+                .as_ref()
+                .and_then(|run| run.next_flush_at)
+                .is_some(),
+            "the change waits for the edit interval"
+        );
+        tokio::spawn(actor.run());
+        wait_for(&records, "the tool line", |records| {
+            records.iter().any(|record| {
+                matches!(record, BridgeRecord::Edit(edit)
+                    if edit.document.markdown.contains("Hello")
+                        && edit.document.markdown.contains("bash"))
+            })
+        })
+        .await;
     }
 }

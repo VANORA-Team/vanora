@@ -24,4 +24,4 @@ pub use protocol::{
     ThreadKind, ThreadsCapability, TypingAction, error_code, measure_text, validate_hello,
     validate_record,
 };
-pub use sdk::AdapterSession;
+pub use sdk::{AdapterSession, InboundFilter};

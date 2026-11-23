@@ -400,6 +400,15 @@ pub struct HelloOk {
     /// Directory where the adapter may write downloaded attachments.
     pub spool_dir: PathBuf,
     pub locale: String,
+    /// Sender IDs on this adapter's instance whose messages the bridge acts
+    /// on.
+    ///
+    /// An adapter may drop messages from other senders before it downloads
+    /// their attachments; [`crate::sdk::InboundFilter`] does that. `None`
+    /// means the bridge did not say, as older bridges and the setup wizard
+    /// do, and the adapter forwards every message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_senders: Option<Vec<String>>,
 }
 
 /// Publish a new message.
@@ -862,6 +871,35 @@ mod tests {
         assert_eq!(value["type"], "hello");
         let decoded: AdapterRecord = serde_json::from_value(value).expect("deserialize");
         assert_eq!(decoded, AdapterRecord::Hello(hello));
+    }
+
+    #[test]
+    fn allowed_senders_are_optional_in_both_directions() {
+        // An older bridge sends no list: the adapter must not filter.
+        let old: HelloOk = serde_json::from_value(serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "bridge": "vanora/0.1.0",
+            "spool_dir": "/tmp/spool",
+            "locale": "en"
+        }))
+        .expect("decode an older hello_ok");
+        assert_eq!(old.allowed_senders, None);
+        let value = serde_json::to_value(BridgeRecord::HelloOk(old)).expect("serialize");
+        assert!(value.get("allowed_senders").is_none(), "{value}");
+
+        // An older adapter ignores the field it does not know.
+        let new = HelloOk {
+            protocol: PROTOCOL_VERSION,
+            bridge: "vanora/0.1.0".into(),
+            spool_dir: "/tmp/spool".into(),
+            locale: "en".into(),
+            allowed_senders: Some(vec!["42".into()]),
+        };
+        let record = BridgeRecord::HelloOk(new.clone());
+        let value = serde_json::to_value(record).expect("serialize");
+        assert_eq!(value["allowed_senders"], serde_json::json!(["42"]));
+        let decoded: BridgeRecord = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(decoded, BridgeRecord::HelloOk(new));
     }
 
     #[test]
