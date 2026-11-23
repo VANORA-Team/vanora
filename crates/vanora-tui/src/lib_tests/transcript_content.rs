@@ -3,6 +3,33 @@
 
 use super::*;
 
+#[test]
+fn text_end_after_tool_preparation_does_not_repeat_streamed_prose() {
+    let mut app = test_app();
+    let prose = "Assistant before the tool.";
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::TextStart { content_index: 0 },
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: prose.to_owned(),
+    });
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ToolCallStart {
+            content_index: 1,
+            id: "call-1".to_owned(),
+            name: "read".to_owned(),
+            arguments: String::new(),
+        },
+    });
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::TextEnd {
+            content_index: 0,
+            content: prose.to_owned(),
+        },
+    });
+    assert_eq!(app.transcript.text.matches(prose).count(), 1);
+}
+
 fn bash_detail(command: &str) -> ToolCallDetails {
     ToolCallDetails {
         name: "bash".to_owned(),

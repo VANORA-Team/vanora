@@ -478,7 +478,6 @@ impl App {
                 arguments,
             } => {
                 self.finish_streaming_thinking();
-                self.finish_assistant_markdown();
                 self.status = format!("Preparing tool: {}", sanitize_single_line(&name));
                 self.streaming_tool_calls.insert(
                     content_index,
