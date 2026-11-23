@@ -4450,6 +4450,7 @@ dependencies = [
  "uuid",
  "vanora-durable",
  "vanora-session",
+ "windows-sys 0.61.2",
  "yaml-rust2",
  "zstd",
 ]

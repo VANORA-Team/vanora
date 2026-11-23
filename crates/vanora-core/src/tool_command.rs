@@ -1,5 +1,8 @@
 //! Process execution boundary used by the built-in shell and process tools.
 
+#[cfg(windows)]
+mod windows_job;
+
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -9,7 +12,7 @@ use std::{
     process::{ExitStatus, Stdio},
     sync::{
         Arc, Mutex as StdMutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -24,6 +27,22 @@ use tokio::{
 };
 
 use crate::{tool_fs::ToolPath, tool_shell::tool_shell};
+
+#[cfg(windows)]
+use windows_job::CommandJob;
+
+/// What ends a command's processes on Windows; Unix uses the process group,
+/// so no value exists there.
+#[cfg(not(windows))]
+#[derive(Debug)]
+enum CommandJob {}
+
+#[cfg(not(windows))]
+impl CommandJob {
+    fn terminate(&self) -> bool {
+        match *self {}
+    }
+}
 
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_ACTIVE_SESSIONS: usize = 32;
@@ -325,7 +344,8 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
-                let mut child = command.spawn().context("start persistent command")?;
+                let (mut child, job) =
+                    spawn_shell(&mut command).context("start persistent command")?;
                 let process_id = child.id();
                 let stdin = child
                     .stdin
@@ -341,7 +361,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .context("capture persistent command standard error")?;
                 let (terminate, terminate_rx) = mpsc::unbounded_channel();
                 let session = Arc::new(LocalCommandSession::new(
-                    stdin, terminate, process_id, sequence,
+                    stdin, terminate, process_id, job, sequence,
                 ));
                 sessions.insert(id.clone(), Arc::clone(&session));
                 (id, session, stdout, stderr, child, terminate_rx)
@@ -478,6 +498,7 @@ impl LocalToolCommandExecutor {
                 .spawn_command(command)
                 .context("start pty command")?;
             let process_id = child.process_id();
+            let job = pty_job(process_id);
             let reader = pair
                 .master
                 .try_clone_reader()
@@ -489,6 +510,7 @@ impl LocalToolCommandExecutor {
                 pair.master,
                 terminate,
                 process_id,
+                job,
                 sequence,
             ));
             sessions.insert(id.clone(), Arc::clone(&session));
@@ -638,6 +660,11 @@ struct LocalCommandSession {
     notify: Notify,
     terminate: mpsc::UnboundedSender<()>,
     process_id: Option<u32>,
+    /// The Windows job holding the command's processes, when it has one.
+    job: Option<CommandJob>,
+    /// Set once the shell process has exited, before its handle is closed
+    /// and its process ID can name another process.
+    exited: AtomicBool,
     sequence: u64,
 }
 
@@ -670,6 +697,7 @@ impl LocalCommandSession {
         stdin: ChildStdin,
         terminate: mpsc::UnboundedSender<()>,
         process_id: Option<u32>,
+        job: Option<CommandJob>,
         sequence: u64,
     ) -> Self {
         Self {
@@ -692,6 +720,8 @@ impl LocalCommandSession {
             notify: Notify::new(),
             terminate,
             process_id,
+            job,
+            exited: AtomicBool::new(false),
             sequence,
         }
     }
@@ -701,6 +731,7 @@ impl LocalCommandSession {
         master: Box<dyn MasterPty + Send>,
         terminate: mpsc::UnboundedSender<()>,
         process_id: Option<u32>,
+        job: Option<CommandJob>,
         sequence: u64,
     ) -> Self {
         Self {
@@ -724,11 +755,23 @@ impl LocalCommandSession {
             notify: Notify::new(),
             terminate,
             process_id,
+            job,
+            exited: AtomicBool::new(false),
             sequence,
         }
     }
 
     fn terminate_process_tree(&self) {
+        if self.job.as_ref().is_some_and(CommandJob::terminate) {
+            return;
+        }
+        // Without a job, Windows reaches the command only through the shell's
+        // process ID. Once the shell has exited that ID may name an unrelated
+        // process, and `taskkill /T` could not find the command's remaining
+        // processes under it anyway.
+        if cfg!(windows) && self.exited.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(process_id) = self.process_id
             && terminate_process_tree(process_id)
         {
@@ -804,8 +847,12 @@ fn spawn_pty_child_waiter(
     session: Arc<LocalCommandSession>,
 ) {
     let (sender, receiver) = tokio::sync::oneshot::channel();
+    let waiter_session = Arc::clone(&session);
     tokio::task::spawn_blocking(move || {
-        let _ = sender.send(child.wait());
+        let status = child.wait();
+        // Before `child`, and with it the process handle, is dropped.
+        waiter_session.exited.store(true, Ordering::Release);
+        let _ = sender.send(status);
     });
     tokio::spawn(async move {
         let Ok(status) = receiver.await else {
@@ -842,6 +889,8 @@ fn spawn_child_waiter(
                 }
             }
         };
+        // Before `child`, and with it the process handle, is dropped.
+        session.exited.store(true, Ordering::Release);
         let mut state = session.state.lock().await;
         state.exit_code = Some(status.ok().and_then(exit_code_from_status));
         state.exit_observed_at = Some(Instant::now());
@@ -883,8 +932,8 @@ async fn execute_local_command_stream<'a>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn().context("start shell command")?;
-    let mut termination_guard = ChildTerminationGuard::new(child.id());
+    let (mut child, job) = spawn_shell(&mut command).context("start shell command")?;
+    let mut termination_guard = ChildTerminationGuard::new(child.id(), job);
     let output = if let Some(command_timeout) = request.timeout {
         timeout(
             command_timeout,
@@ -1014,15 +1063,20 @@ async fn wait_for_output_idle(deadline: Option<Instant>) {
     }
 }
 
+/// Ends a one-shot command's processes when it times out or is cancelled.
+/// It drops before the `Child`, so the shell is still running and its process
+/// ID still names it.
 struct ChildTerminationGuard {
     process_id: Option<u32>,
+    job: Option<CommandJob>,
     armed: bool,
 }
 
 impl ChildTerminationGuard {
-    fn new(process_id: Option<u32>) -> Self {
+    fn new(process_id: Option<u32>, job: Option<CommandJob>) -> Self {
         Self {
             process_id,
+            job,
             armed: true,
         }
     }
@@ -1034,9 +1088,10 @@ impl ChildTerminationGuard {
 
 impl Drop for ChildTerminationGuard {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(process_id) = self.process_id
-        {
+        if !self.armed || self.job.as_ref().is_some_and(CommandJob::terminate) {
+            return;
+        }
+        if let Some(process_id) = self.process_id {
             terminate_process_tree(process_id);
         }
     }
@@ -1072,13 +1127,14 @@ fn terminate_process_tree(process_id: u32) -> bool {
     rustix::process::kill_process_group(process_group_id, rustix::process::Signal::KILL).is_ok()
 }
 
+/// The fallback for a command without a job (see the `windows_job` module).
 #[cfg(windows)]
 fn terminate_process_tree(process_id: u32) -> bool {
     use std::os::windows::process::CommandExt;
 
-    // This is best effort after the shell leader exits: taskkill can only walk
-    // descendants that are still discoverable from the supplied PID. Avoid
-    // broad job or session termination that could reach unrelated processes.
+    // This is best effort: taskkill walks parent process IDs from the supplied
+    // PID, which miss a Git Bash command's programs whose bash parent exited
+    // after starting them, and finds nothing once the shell itself is gone.
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let executable = PathBuf::from(system_root)
         .join("System32")
@@ -1362,6 +1418,32 @@ fn shell_command(command: &str) -> Command {
     process
 }
 
+/// Spawns a shell command; on Windows, inside a job that holds every process
+/// it starts (see the `windows_job` module).
+fn spawn_shell(command: &mut Command) -> std::io::Result<(Child, Option<CommandJob>)> {
+    #[cfg(windows)]
+    {
+        windows_job::spawn_in_job(command)
+    }
+    #[cfg(not(windows))]
+    {
+        command.spawn().map(|child| (child, None))
+    }
+}
+
+/// A job for a command a pseudoterminal started, on Windows.
+fn pty_job(process_id: Option<u32>) -> Option<CommandJob> {
+    #[cfg(windows)]
+    {
+        process_id.and_then(windows_job::job_for_process)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = process_id;
+        None
+    }
+}
+
 #[cfg(unix)]
 fn configure_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -1498,6 +1580,124 @@ mod tests {
             })
             .await?;
         assert_eq!(String::from_utf8(output.stdout)?.trim(), "中文 €");
+        Ok(())
+    }
+
+    /// A Git Bash command that prints `started`, then writes `marker` from a
+    /// `bash -c` child two seconds later unless it is ended first. Behind a
+    /// pipe, bash starts that child from a fork that exits, so no living
+    /// process is its parent. `None` when the tool shell is not Git Bash.
+    #[cfg(windows)]
+    fn orphaned_writer(marker: &str) -> Option<String> {
+        (tool_shell().kind() == crate::tool_shell::ToolShellKind::WindowsBash).then(|| {
+            format!("echo started; bash -c 'sleep 2; echo late > {marker}' | cat; sleep 30")
+        })
+    }
+
+    /// Waits after the command was ended for longer than its writer takes.
+    #[cfg(windows)]
+    async fn assert_never_written(directory: &Path, marker: &str) {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            !directory.join(marker).exists(),
+            "{marker} was written after the command was ended"
+        );
+    }
+
+    /// A timed-out command ends with every process it started.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_timeout_ends_the_whole_command() -> Result<()> {
+        let Some(command) = orphaned_writer("timeout.txt") else {
+            return Ok(());
+        };
+        let directory = tempfile::tempdir()?;
+        let result = LocalToolCommandExecutor::default()
+            .execute(ToolCommandRequest {
+                command,
+                working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
+                timeout: Some(Duration::from_secs(1)),
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await;
+        assert!(result.is_err(), "the command finished within its timeout");
+        assert_never_written(directory.path(), "timeout.txt").await;
+        Ok(())
+    }
+
+    /// Terminating a session, with pipes or a PTY, ends every process its
+    /// command started.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_terminate_ends_the_whole_session() -> Result<()> {
+        for tty in [false, true] {
+            let marker = format!("session-tty-{tty}.txt");
+            let Some(command) = orphaned_writer(&marker) else {
+                return Ok(());
+            };
+            let directory = tempfile::tempdir()?;
+            let executor = LocalToolCommandExecutor::default();
+            let snapshot = executor
+                .start_session(ToolCommandSessionStart {
+                    command,
+                    working_directory: ToolPath::new(
+                        directory.path().to_string_lossy().into_owned(),
+                    ),
+                    initial_wait: Duration::ZERO,
+                    timeout: None,
+                    tty,
+                    sandbox_permissions: SandboxPermissions::UseDefault,
+                })
+                .await?;
+            if tty {
+                // ConPTY asks for the cursor position (`ESC[6n`) and starts
+                // the command only once it has an answer.
+                executor
+                    .write_session(&snapshot.id, b"\x1b[1;1R".to_vec())
+                    .await?;
+            }
+            let mut output = snapshot.combined_output_text.unwrap_or_default();
+            for _ in 0..40 {
+                if output.contains("started") {
+                    break;
+                }
+                let snapshot = executor
+                    .read_session(&snapshot.id, Duration::from_millis(250))
+                    .await?;
+                output.push_str(&snapshot.combined_output_text.unwrap_or_default());
+            }
+            assert!(output.contains("started"), "tty {tty}: {output:?}");
+            // Give bash time to start the writer behind the pipe.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            executor.terminate_session(&snapshot.id).await?;
+            assert_never_written(directory.path(), &marker).await;
+        }
+        Ok(())
+    }
+
+    /// A command that completes leaves the background processes it started
+    /// running, as a Unix process group does.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_completed_commands_keep_their_background_processes() -> Result<()> {
+        if tool_shell().kind() != crate::tool_shell::ToolShellKind::WindowsBash {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let output = LocalToolCommandExecutor::default()
+            .execute(ToolCommandRequest {
+                command: "(sleep 1; echo background > background.txt) >/dev/null 2>&1 &".to_owned(),
+                working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
+                timeout: Some(Duration::from_secs(60)),
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        assert_eq!(output.exit_code, Some(0));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("background.txt"))?.trim(),
+            "background"
+        );
         Ok(())
     }
 
