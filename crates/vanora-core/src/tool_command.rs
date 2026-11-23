@@ -1423,7 +1423,7 @@ fn shell_command(command: &str) -> Command {
 fn spawn_shell(command: &mut Command) -> std::io::Result<(Child, Option<CommandJob>)> {
     #[cfg(windows)]
     {
-        windows_job::spawn_in_job(command)
+        windows_job::spawn_in_job(command, tool_shell().creation_flags())
     }
     #[cfg(not(windows))]
     {

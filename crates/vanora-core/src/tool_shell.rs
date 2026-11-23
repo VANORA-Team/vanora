@@ -62,10 +62,22 @@ const WINDOWS_BASH_COMMAND_VARIABLE: &str = "VANORA_SHELL_COMMAND";
 /// line and keeps its line numbers.
 const WINDOWS_BASH_SCRIPT: &str = r#"eval "unset VANORA_SHELL_COMMAND; $VANORA_SHELL_COMMAND""#;
 
+/// What Windows PowerShell runs before each command. It writes text in its
+/// console's code page, such as GBK under a Chinese locale, which the
+/// executor would decode as UTF-8; this makes it UTF-8 without a byte order
+/// mark, for its own output and for text it pipes into programs. A process
+/// without a console cannot change its encoding and keeps the code page.
+const POWERSHELL_UTF8_PREFIX: &str = "$OutputEncoding=[Text.UTF8Encoding]::new($false);try{[Console]::OutputEncoding=$OutputEncoding}catch{};";
+
+/// `CREATE_NO_WINDOW`: the process gets a console of its own, without a
+/// window, instead of sharing Vanora's.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// The arguments and environment that hand a command to a shell.
-struct ShellInvocation<'a> {
-    args: Vec<&'a str>,
-    environment: Option<(&'static str, &'a str)>,
+struct ShellInvocation {
+    args: Vec<String>,
+    environment: Option<(&'static str, String)>,
 }
 
 /// `script` as one argument for an MSYS2 or Cygwin program, such as Git
@@ -159,10 +171,10 @@ impl ToolShell {
 
     /// The arguments that run `command`, and the environment variable that
     /// carries it when it is not one of them.
-    fn invocation<'a>(&self, command: &'a str) -> ShellInvocation<'a> {
+    fn invocation(&self, command: &str) -> ShellInvocation {
         match self.kind {
             ToolShellKind::UnixBash => ShellInvocation {
-                args: ["-lc", command].into(),
+                args: vec!["-lc".to_owned(), command.to_owned()],
                 environment: None,
             },
             // A login shell reads Git Bash's profile scripts, which takes
@@ -170,11 +182,15 @@ impl ToolShell {
             // PATH. See the module documentation for why the command travels
             // in the environment.
             ToolShellKind::WindowsBash => ShellInvocation {
-                args: ["-c", WINDOWS_BASH_SCRIPT].into(),
-                environment: Some((WINDOWS_BASH_COMMAND_VARIABLE, command)),
+                args: vec!["-c".to_owned(), WINDOWS_BASH_SCRIPT.to_owned()],
+                environment: Some((WINDOWS_BASH_COMMAND_VARIABLE, command.to_owned())),
             },
             ToolShellKind::WindowsPowerShell => ShellInvocation {
-                args: ["-NoProfile", "-Command", command].into(),
+                args: vec![
+                    "-NoProfile".to_owned(),
+                    "-Command".to_owned(),
+                    format!("{POWERSHELL_UTF8_PREFIX}{command}"),
+                ],
                 environment: None,
             },
         }
@@ -189,6 +205,18 @@ impl ToolShell {
             process.env(name, value);
         }
         process
+    }
+
+    /// The Windows process creation flags a command with pipes needs.
+    /// PowerShell gets a console of its own, so switching its encoding to
+    /// UTF-8 does not switch the code page of the terminal Vanora runs in,
+    /// which would outlast Vanora.
+    #[cfg(windows)]
+    pub(crate) fn creation_flags(&self) -> u32 {
+        match self.kind {
+            ToolShellKind::WindowsPowerShell => CREATE_NO_WINDOW,
+            _ => 0,
+        }
     }
 
     /// A PTY process that runs `command` in this shell.
@@ -466,7 +494,11 @@ mod tests {
         let powershell = shell(ToolShellKind::WindowsPowerShell, "powershell", "windows");
         assert_eq!(
             args(&powershell.command("Get-Location")),
-            ["-NoProfile", "-Command", "Get-Location"]
+            [
+                "-NoProfile".to_owned(),
+                "-Command".to_owned(),
+                format!("{POWERSHELL_UTF8_PREFIX}Get-Location")
+            ]
         );
         assert!(!powershell.sandbox_needs_bash());
         let summary = powershell.bash_tool_summary();
@@ -609,6 +641,18 @@ mod tests {
             );
             assert_eq!(shell.kind(), ToolShellKind::WindowsPowerShell);
             assert_eq!(shell.program(), Path::new("powershell"));
+        }
+
+        /// Windows PowerShell writes UTF-8, whatever the console's code page.
+        #[tokio::test]
+        async fn powershell_output_is_utf8() {
+            let powershell = shell(ToolShellKind::WindowsPowerShell, "powershell", "windows");
+            let mut command =
+                powershell.command("Write-Output 'é€中'; [Console]::Error.Write('错')");
+            command.creation_flags(powershell.creation_flags());
+            let output = command.output().await.unwrap();
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), "é€中\r\n");
+            assert_eq!(String::from_utf8(output.stderr).unwrap(), "错");
         }
 
         #[test]

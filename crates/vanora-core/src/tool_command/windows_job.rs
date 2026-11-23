@@ -76,9 +76,13 @@ impl CommandJob {
 /// once it is in the job, so nothing it starts can be created outside it.
 ///
 /// The job is `None` when Windows refuses one, which leaves the caller to
-/// end the command through its process ID as before.
-pub(super) fn spawn_in_job(command: &mut Command) -> io::Result<(Child, Option<CommandJob>)> {
-    command.creation_flags(CREATE_SUSPENDED);
+/// end the command through its process ID as before. `creation_flags` are
+/// the command's own flags, which this adds to.
+pub(super) fn spawn_in_job(
+    command: &mut Command,
+    creation_flags: u32,
+) -> io::Result<(Child, Option<CommandJob>)> {
+    command.creation_flags(creation_flags | CREATE_SUSPENDED);
     let mut child = command.spawn()?;
     let job = child.raw_handle().and_then(|process| {
         let job = CommandJob::new().ok()?;
