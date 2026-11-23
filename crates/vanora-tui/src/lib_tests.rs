@@ -16291,3 +16291,78 @@ fn a_frozen_window_stays_put_across_model_and_tool_output() {
 
     let _ = &mut app;
 }
+
+#[test]
+fn tree_picker_enter_navigates_instead_of_forking_a_session() {
+    let (tree, _root, _assistant, sibling) = sample_session_tree();
+    let mut app = test_app();
+    let items = flatten_session_tree(&tree);
+    let selected = items
+        .iter()
+        .position(|item| item.entry_id == Some(sibling))
+        .unwrap();
+    app.branch_picker = Some(BranchPicker {
+        session_id: SessionId::new(),
+        kind: BranchPickerKind::Tree,
+        items,
+        selected,
+        last_selected: None,
+        tree: Some(tree),
+    });
+
+    match handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    ) {
+        Action::NavigateTree {
+            target,
+            summarize,
+            custom_instructions,
+        } => {
+            assert_eq!(
+                target, sibling,
+                "the selected entry is the navigation target"
+            );
+            assert!(!summarize, "a plain Enter navigates without a summary");
+            assert!(custom_instructions.is_none());
+        }
+        _ => panic!("a tree entry navigates the session, not forks it"),
+    }
+    assert!(
+        app.pending_branch.is_none(),
+        "navigating the tree writes no branched session, so the resume list stays flat"
+    );
+}
+
+#[test]
+fn fork_picker_enter_still_opens_a_branched_tab() {
+    let (tree, root, _assistant, _sibling) = sample_session_tree();
+    let mut app = test_app();
+    let items = flatten_session_tree(&tree);
+    let selected = items
+        .iter()
+        .position(|item| item.entry_id == Some(root))
+        .unwrap();
+    app.branch_picker = Some(BranchPicker {
+        session_id: SessionId::new(),
+        kind: BranchPickerKind::Fork,
+        items,
+        selected,
+        last_selected: None,
+        tree: Some(tree),
+    });
+
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
+    assert!(
+        app.pending_branch.is_some(),
+        "the fork picker still copies the session into a new tab"
+    );
+}

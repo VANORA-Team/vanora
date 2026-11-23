@@ -3711,17 +3711,27 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         .is_some_and(|tree| tree.leaf == item.entry_id);
                 if is_current_leaf {
                     app.status =
-                        "Already at the current session leaf · choose another entry to branch"
+                        "Already at the current session leaf · choose another entry to navigate to"
                             .to_owned();
                     app.branch_picker = Some(picker);
                     return Action::None;
                 }
                 if is_tree && app.remote_access.is_some() {
                     app.status =
-                        "Remote session tree is read-only · branching and label edits are unavailable"
+                        "Remote session tree is read-only · navigation and label edits are unavailable"
                             .to_owned();
                     app.branch_picker = Some(picker);
                     return Action::None;
+                }
+                // The tree picker navigates inside the open session, the way pi's does: it moves
+                // the leaf and keeps the session file. Copying the session into a new tab is the
+                // fork picker's job, so a tree entry never writes a `parentSession` record.
+                if is_tree && let Some(target) = item.entry_id {
+                    return Action::NavigateTree {
+                        target,
+                        summarize: false,
+                        custom_instructions: None,
+                    };
                 }
                 app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
                 app.status = "Opening branch…".to_owned();
