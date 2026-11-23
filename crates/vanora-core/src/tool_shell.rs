@@ -221,11 +221,12 @@ fn os_display_name(os: &str) -> &str {
 /// `C:\Program Files\Git\bin\bash.exe`, a Scoop `...\apps\git\...` one or
 /// `...\PortableGit\usr\bin\bash.exe`.
 fn is_git_for_windows_path(path: &Path) -> bool {
-    path.parent().is_some_and(|directory| {
-        directory.components().any(|component| {
-            let component = component.as_os_str().to_string_lossy();
-            component.eq_ignore_ascii_case("git") || component.eq_ignore_ascii_case("PortableGit")
-        })
+    let path = path.to_string_lossy().replace('\\', "/");
+    let Some((directory, _)) = path.rsplit_once('/') else {
+        return false;
+    };
+    directory.split('/').any(|component| {
+        component.eq_ignore_ascii_case("git") || component.eq_ignore_ascii_case("PortableGit")
     })
 }
 
