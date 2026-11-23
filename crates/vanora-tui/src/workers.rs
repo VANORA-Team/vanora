@@ -243,15 +243,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 },
                             ));
                         }
-                        SessionSettingRequest::TeamMessage { .. } => {
-                            let _ = event_tx.send((
-                                tab_id,
-                                UiEvent::SubagentMessageResult(
-                                    "Connection was lost before the team message was sent."
-                                        .to_owned(),
-                                ),
-                            ));
-                        }
                         SessionSettingRequest::SubagentMessage { .. } => {
                             let _ = event_tx.send((
                                 tab_id,
