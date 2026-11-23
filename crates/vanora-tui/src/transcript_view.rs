@@ -1,0 +1,875 @@
+//! The painted transcript window: drawn rows, hit testing, selection, scrolling,
+//! and row painting.
+
+use super::*;
+
+/// What a painted frame reports: the screen rows its click targets landed on, and the image
+/// previews it left for the graphics protocol to draw.
+#[derive(Default)]
+pub(crate) struct DrawnRows {
+    /// Screen row of every visible tool block, with its detail id.
+    pub(crate) tool_details: Vec<(u64, u16)>,
+    /// Screen row of every visible thinking-run row, with its run index.
+    pub(crate) thinking_runs: Vec<(usize, u16)>,
+    /// Screen row of every visible summary-card row, with its entry id.
+    pub(crate) summary_cards: Vec<(EntryId, u16)>,
+    /// The screen rectangle and painted cells of every visible image preview.
+    pub(crate) images: Vec<ImagePlacement>,
+    pub(crate) tabs: Vec<TabHit>,
+    /// The selectable transcript rows and their geometry, empty when nothing was selectable.
+    pub(crate) transcript: TranscriptRows,
+    /// The clickable link labels the frame painted, in screen cells.
+    pub(crate) hyperlinks: Vec<HyperlinkHit>,
+    /// The docked picker rows the frame painted, empty when no picker is open.
+    pub(crate) picker: PickerMouseHits,
+    /// The prompt input rows the frame painted, so a click maps back to a prompt cell.
+    pub(crate) editor_input: Option<EditorInputHit>,
+    /// The jump-to-latest label the frame composited over the last transcript row.
+    pub(crate) jump_to_latest: Option<JumpToLatestHit>,
+    /// The navigation buttons the frame painted on the search box's bottom rule.
+    pub(crate) search_buttons: SearchButtonHits,
+    /// The transcript rows the frame had room for.
+    pub(crate) painted_rows: usize,
+    /// The document rows the painted transcript rows were cut from.
+    pub(crate) document_rows: usize,
+    /// The plain text of every transcript document row while an open search reads it; the text the
+    /// last frame reported stays current while no search is open.
+    pub(crate) transcript_text: Option<TranscriptText>,
+    /// The document row that starts each user prompt the frame drew from.
+    pub(crate) user_prompt_rows: Vec<usize>,
+    /// A selection that a frame had to drop because its window or overlay changed.
+    pub(crate) selection_expired: bool,
+}
+
+/// The cells of the jump-to-latest label the frame painted, so a press on it scrolls to the end
+/// instead of starting a text selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct JumpToLatestHit {
+    pub(crate) row: u16,
+    pub(crate) column: u16,
+    pub(crate) width: u16,
+}
+
+impl JumpToLatestHit {
+    /// Whether a press at `mouse` lands on the label.
+    pub(crate) fn contains(self, mouse: MouseEvent) -> bool {
+        mouse.row == self.row
+            && mouse.column >= self.column
+            && usize::from(mouse.column)
+                < usize::from(self.column).saturating_add(usize::from(self.width))
+    }
+}
+
+/// The cells of the search box's navigation buttons the frame painted, so a press on one steps the
+/// search the way the keys do instead of starting a text selection.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SearchButtonHits {
+    /// The screen row the buttons paint on, which is the box's bottom rule.
+    pub(crate) row: u16,
+    /// The screen columns the `↑` button covers, `None` when the box had no room for the buttons.
+    pub(crate) previous: Option<std::ops::Range<u16>>,
+    /// The screen columns the `↓` button covers, `None` when the box had no room for the buttons.
+    pub(crate) next: Option<std::ops::Range<u16>>,
+}
+
+impl SearchButtonHits {
+    /// The button a press at `mouse` lands on.
+    pub(crate) fn at(&self, mouse: MouseEvent) -> Option<SearchButton> {
+        if mouse.row != self.row {
+            return None;
+        }
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|span| span.contains(&mouse.column))
+        {
+            Some(SearchButton::Previous)
+        } else if self
+            .next
+            .as_ref()
+            .is_some_and(|span| span.contains(&mouse.column))
+        {
+            Some(SearchButton::Next)
+        } else {
+            None
+        }
+    }
+}
+
+/// The prompt input rows the frame painted, with the geometry that maps a click back to a
+/// grapheme of the prompt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EditorInputHit {
+    /// Screen row of the first visible input row.
+    pub(crate) first_row: u16,
+    /// Input rows the frame painted.
+    pub(crate) rows: usize,
+    /// Blank columns between the editor edge and the input text.
+    pub(crate) padding: usize,
+    /// Text width of an input row.
+    pub(crate) width: usize,
+    /// Prompt row painted on `first_row`.
+    pub(crate) scroll: usize,
+}
+
+impl EditorInputHit {
+    /// Whether a press at `mouse` lands on an input cell rather than a border, hint or dock row.
+    pub(crate) fn contains(self, mouse: MouseEvent) -> bool {
+        mouse.row >= self.first_row
+            && usize::from(mouse.row - self.first_row) < self.rows
+            && usize::from(mouse.column) >= self.padding
+            && usize::from(mouse.column) < self.padding + self.width
+    }
+}
+
+/// What one transcript paint reports: the click targets, the selectable rows a drag selection can
+/// cover, and the image previews it painted.
+#[derive(Default)]
+pub(crate) struct TranscriptHitRows {
+    pub(crate) tool_details: Vec<(u64, u16)>,
+    pub(crate) thinking_runs: Vec<(usize, u16)>,
+    pub(crate) summary_cards: Vec<(EntryId, u16)>,
+    /// Every visible image preview the frame left for the graphics protocol to draw.
+    pub(crate) images: Vec<ImagePlacement>,
+    /// The selectable transcript rows and their geometry, empty when nothing was selectable.
+    pub(crate) transcript: TranscriptRows,
+    /// The clickable link labels the paint covered, in screen cells.
+    pub(crate) hyperlinks: Vec<HyperlinkHit>,
+    /// The document rows the painted window was cut from.
+    pub(crate) document_rows: usize,
+    /// The plain text of every document row the paint covered, indexed by document row, reported
+    /// while an open search reads it.
+    pub(crate) transcript_text: Option<TranscriptText>,
+    /// The document row that starts each user prompt, in document order; one entry per run of
+    /// consecutive band rows.
+    pub(crate) user_prompts: Vec<usize>,
+    /// A selection that a frame had to drop because its window or overlay changed.
+    pub(crate) selection_expired: bool,
+}
+
+/// The transcript window one paint covers and the protocol its rows are drawn with.
+#[derive(Clone, Copy)]
+pub(crate) struct TranscriptWindow {
+    /// Screen row the first visible transcript line paints on.
+    pub(crate) start_row: usize,
+    /// The rows the window may paint.
+    pub(crate) rows: usize,
+    /// Blank columns the transcript leaves on each side of its rows.
+    pub(crate) left_pad: usize,
+    /// Whether an image preview keeps its thumbnail cells or is replaced by a placed image.
+    pub(crate) image_protocol: ImageProtocol,
+    /// Whether the painted rows are selectable transcript text.
+    pub(crate) selectable: bool,
+}
+
+/// One transcript cell in document coordinates: the transcript document row and the display
+/// column within that row's text area.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptCell {
+    pub(crate) document_row: usize,
+    pub(crate) column: u16,
+}
+
+/// A left press on the transcript that a following press counts as a multi-click: the cell it
+/// landed on, when it landed, and the clicks a row of presses on that cell has taken.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptClick {
+    pub(crate) cell: TranscriptCell,
+    pub(crate) at: Instant,
+    pub(crate) count: u8,
+}
+
+/// The longest gap between two left presses on one cell that still counts as one multi-click,
+/// pi's `DOUBLE_CLICK_INTERVAL_MS`.
+pub(crate) const TRANSCRIPT_MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The gap between the one-row scrolls of a drag held past the transcript edge, pi's selection
+/// auto-scroll interval.
+pub(crate) const TRANSCRIPT_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Characters that keep two word characters in one double-click selection, so paths, dotted
+/// names, identifiers and addresses select whole: pi's `TERMINAL_WORD_SELECTION_JOINERS` plus
+/// `'`, `:` and `@`.
+pub(crate) const TRANSCRIPT_WORD_JOINERS: &[char] =
+    &['/', '-', '+', '\\', '~', '_', '.', '\'', ':', '@'];
+
+/// One grapheme of a transcript row, as a double-click sees it: the display columns it covers and
+/// whether it belongs to a selectable word or a word joiner rather than separating them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptWordSegment {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) selectable: bool,
+}
+
+/// A drag selection over the transcript: the press cell and the latest pointer cell, both in
+/// document coordinates, so scrolling or streamed output never moves the selected text.
+///
+/// The selection is painted with the `selectedBg` token and is dropped only when the transcript
+/// stops being selectable (an overlay takes the rows away).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptSelection {
+    pub(crate) anchor: TranscriptCell,
+    pub(crate) cursor: TranscriptCell,
+    /// Set once the pointer moves to a different cell, or right away when a double or triple click
+    /// selects a word or row, so a click without movement keeps its tool/thinking toggle
+    /// behaviour.
+    pub(crate) dragged: bool,
+}
+
+impl TranscriptSelection {
+    /// The two ends ordered top-to-bottom, left-to-right.
+    pub(crate) fn ordered(&self) -> (TranscriptCell, TranscriptCell) {
+        if (self.anchor.document_row, self.anchor.column)
+            <= (self.cursor.document_row, self.cursor.column)
+        {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+}
+
+/// A screen selection over the prompt input: the grapheme boundaries the press landed on and the
+/// pointer dragged to, so the highlighted and copied text follows the editor's own text rather
+/// than screen cells.
+///
+/// The selection lives only while the editor offers it; a key, another press or a scroll drops it
+/// before it can address text that moved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PromptSelection {
+    pub(crate) anchor: usize,
+    pub(crate) cursor: usize,
+    /// Set once the pointer drags, so a press and release without motion stays a plain click that
+    /// places the cursor.
+    pub(crate) dragged: bool,
+}
+
+impl PromptSelection {
+    /// The two ends ordered low-to-high.
+    pub(crate) fn ordered(&self) -> (usize, usize) {
+        if self.anchor <= self.cursor {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+}
+
+/// A transcript drag held past the window edge: which way to scroll and the pointer column the
+/// selection edge follows while it does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptAutoScroll {
+    /// `-1` scrolls toward the start of the document, `1` toward its end.
+    pub(crate) direction: i8,
+    /// Pointer column, clamped to each edge row's text area before it becomes the selection end.
+    pub(crate) column: u16,
+    /// When the next one-row scroll is due.
+    pub(crate) at: Instant,
+}
+
+/// The visible transcript rows of the last painted frame, with the geometry that maps a screen
+/// cell back to the text a selection copies.
+#[derive(Default)]
+pub(crate) struct TranscriptRows {
+    /// Screen row of the first entry in `rows`.
+    pub(crate) first_row: u16,
+    /// Transcript document row that `first_row` shows.
+    pub(crate) first_line: usize,
+    /// Columns of left output padding before the first text column.
+    pub(crate) left_pad: u16,
+    /// Text width between the paddings.
+    pub(crate) width: u16,
+    /// Text of every painted row, escape sequences dropped, indexed from `first_row`.
+    pub(crate) rows: Vec<String>,
+    /// Document rows before the padded body, whose own margins already align them with it; every
+    /// other document row carries the window's left pad.
+    pub(crate) prefix_rows: usize,
+    /// The plain text of every document row, set while a selection needs to copy rows outside the
+    /// painted window.
+    pub(crate) document: Option<TranscriptText>,
+    /// The scrollbar the window drew beside its rows, when a press can drag it.
+    pub(crate) scrollbar: Option<TranscriptScrollbar>,
+}
+
+/// The scroll state a transcript window follows, so a dragged scrollbar moves the offset that
+/// painted it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TranscriptScroll {
+    Transcript,
+    Todos,
+    Goal,
+}
+
+impl TranscriptScroll {
+    pub(crate) fn offset(self, app: &App) -> usize {
+        match self {
+            Self::Transcript => app.scroll_from_bottom,
+            Self::Todos => app.todos_scroll_from_bottom,
+            Self::Goal => app.goal_scroll_from_bottom,
+        }
+    }
+
+    pub(crate) fn set_offset(self, app: &mut App, rows: usize) {
+        match self {
+            Self::Transcript => app.scroll_from_bottom = rows,
+            Self::Todos => app.todos_scroll_from_bottom = rows,
+            Self::Goal => app.goal_scroll_from_bottom = rows,
+        }
+    }
+}
+
+/// The transcript scrollbar the last painted frame drew: the track's screen cells, the document
+/// rows it scrolls through, and the scroll offset its window follows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptScrollbar {
+    /// Screen column of the track.
+    pub(crate) column: u16,
+    /// Screen row of the first track cell.
+    pub(crate) first_row: u16,
+    /// Track cells, one per row of the transcript window.
+    pub(crate) rows: u16,
+    /// First track row covered by the thumb, relative to `first_row`.
+    pub(crate) thumb_start: u16,
+    /// Track rows covered by the thumb.
+    pub(crate) thumb_rows: u16,
+    /// The furthest window start the track reaches: the document rows below the window.
+    pub(crate) max_offset: usize,
+    /// The scroll offset the painted window follows.
+    pub(crate) scroll: TranscriptScroll,
+}
+
+impl TranscriptScrollbar {
+    /// Whether a press on screen `row` lands on the track.
+    pub(crate) fn contains(&self, row: u16) -> bool {
+        row >= self.first_row && usize::from(row - self.first_row) < usize::from(self.rows)
+    }
+
+    /// Whether the pointer cell rests on the track, which keeps an `Auto` track on screen.
+    pub(crate) fn hovered(&self, column: u16, row: u16) -> bool {
+        column == self.column && self.contains(row)
+    }
+
+    /// Whether a press on screen `row` lands on the thumb rather than the bare track.
+    pub(crate) fn thumb_contains(&self, row: u16) -> bool {
+        if !self.contains(row) {
+            return false;
+        }
+        let local = usize::from(row - self.first_row);
+        let start = usize::from(self.thumb_start);
+        local >= start && local < start + usize::from(self.thumb_rows)
+    }
+
+    /// The thumb rows between the pointer and its top, so a drag keeps the grip it started with.
+    /// A press on bare track grabs the middle of the thumb, which centres it under the pointer.
+    pub(crate) fn grab_offset(&self, row: u16) -> usize {
+        if self.thumb_contains(row) {
+            usize::from(row - self.first_row - self.thumb_start)
+        } else {
+            usize::from(self.thumb_rows) / 2
+        }
+    }
+
+    /// The `scroll_from_bottom` a pointer on screen `row` reaches while holding `grab` thumb rows.
+    pub(crate) fn scroll_from_bottom_dragged(&self, row: u16, grab: usize) -> usize {
+        let track_rows = usize::from(self.rows);
+        let thumb_rows = usize::from(self.thumb_rows);
+        let travel = track_rows.saturating_sub(thumb_rows);
+        let local =
+            usize::from(row.saturating_sub(self.first_row)).min(track_rows.saturating_sub(1));
+        let thumb_top = local.saturating_sub(grab).min(travel);
+        if travel == 0 {
+            return self.max_offset;
+        }
+        let from_top = thumb_top
+            .saturating_mul(self.max_offset)
+            .saturating_add(travel / 2)
+            / travel;
+        self.max_offset
+            .saturating_sub(from_top.min(self.max_offset))
+    }
+}
+
+impl TranscriptRows {
+    /// The cell under a press, or `None` when the press lands outside the painted transcript rows.
+    pub(crate) fn cell(&self, row: u16, column: u16) -> Option<TranscriptCell> {
+        let index = self.window_index_at_row(row)?;
+        let document_row = self.first_line + index;
+        Some(TranscriptCell {
+            document_row,
+            column: self.column(document_row, column),
+        })
+    }
+
+    /// The cell under a drag, clamped to the painted rows and their text columns so a drag past
+    /// an edge keeps extending the selection to that edge.
+    pub(crate) fn clamped_cell(&self, row: u16, column: u16) -> Option<TranscriptCell> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let last_row = self
+            .first_row
+            .saturating_add(self.rows.len().saturating_sub(1) as u16);
+        let index = usize::from(row.clamp(self.first_row, last_row) - self.first_row);
+        let document_row = self.first_line + index;
+        Some(TranscriptCell {
+            document_row,
+            column: self.column(document_row, column),
+        })
+    }
+
+    /// The index into `rows` of the painted row that starts on screen row `row`.
+    fn window_index_at_row(&self, row: u16) -> Option<usize> {
+        let index = usize::from(row.checked_sub(self.first_row)?);
+        (index < self.rows.len()).then_some(index)
+    }
+
+    /// The last screen row the painted window covers.
+    pub(crate) fn last_screen_row(&self) -> Option<u16> {
+        (!self.rows.is_empty()).then(|| {
+            self.first_row
+                .saturating_add(self.rows.len().saturating_sub(1) as u16)
+        })
+    }
+
+    /// The index into `rows` of `document_row`, when the painted window covers it.
+    fn window_index(&self, document_row: usize) -> Option<usize> {
+        let index = document_row.checked_sub(self.first_line)?;
+        (index < self.rows.len()).then_some(index)
+    }
+
+    /// The screen row that paints `document_row`, when the painted window covers it.
+    pub(crate) fn screen_row(&self, document_row: usize) -> Option<u16> {
+        let index = self.window_index(document_row)?;
+        Some(self.first_row.saturating_add(u16::try_from(index).ok()?))
+    }
+
+    pub(crate) fn column(&self, document_row: usize, column: u16) -> u16 {
+        let pad = self.pad_for(document_row);
+        column.clamp(pad, pad.saturating_add(self.width.saturating_sub(1)))
+    }
+
+    /// The blank columns in front of `document_row`.
+    fn pad_for(&self, document_row: usize) -> u16 {
+        if document_row < self.prefix_rows {
+            0
+        } else {
+            self.left_pad
+        }
+    }
+
+    /// The selected text: each covered document row sliced to the selected columns, trailing
+    /// spaces stripped, and the rows joined with newlines.
+    ///
+    /// The full document text is reported while a selection exists, so a selection that reached
+    /// rows outside the painted window still copies from the document. The window rows stand in
+    /// for a press and release that both land before the first frame with that selection.
+    pub(crate) fn selected_text(&self, selection: &TranscriptSelection) -> Option<String> {
+        match &self.document {
+            Some(document) => self.selected_document_text(selection, document),
+            None => self.selected_window_text(selection),
+        }
+    }
+
+    fn selected_document_text(
+        &self,
+        selection: &TranscriptSelection,
+        document: &TranscriptText,
+    ) -> Option<String> {
+        let (first, last) = selection.ordered();
+        let mut selected = Vec::with_capacity(last.document_row - first.document_row + 1);
+        for document_row in first.document_row..=last.document_row {
+            let text = document.line(document_row)?;
+            let pad = usize::from(self.pad_for(document_row));
+            let start = if document_row == first.document_row {
+                usize::from(first.column)
+            } else {
+                pad
+            };
+            let end = if document_row == last.document_row {
+                usize::from(last.column)
+            } else {
+                pad + usize::from(self.width).saturating_sub(1)
+            };
+            let selected_row = if end < pad {
+                String::new()
+            } else {
+                slice_display_columns(text, start.saturating_sub(pad), end.saturating_sub(pad))
+            };
+            selected.push(selected_row.trim_end_matches(' ').to_owned());
+        }
+        Some(selected.join("\n"))
+    }
+
+    fn selected_window_text(&self, selection: &TranscriptSelection) -> Option<String> {
+        let (first, last) = selection.ordered();
+        let first_index = self.window_index(first.document_row)?;
+        let last_index = self.window_index(last.document_row)?;
+        let last_pad = usize::from(self.pad_for(last.document_row));
+        let last_column = last_pad + usize::from(self.width).saturating_sub(1);
+        let mut selected = Vec::with_capacity(last_index - first_index + 1);
+        for index in first_index..=last_index {
+            let start = if index == first_index {
+                usize::from(first.column)
+            } else {
+                usize::from(self.pad_for(self.first_line + index))
+            };
+            let end = if index == last_index {
+                usize::from(last.column)
+            } else {
+                last_column
+            };
+            selected.push(
+                slice_display_columns(&self.rows[index], start, end)
+                    .trim_end_matches(' ')
+                    .to_owned(),
+            );
+        }
+        Some(selected.join("\n"))
+    }
+
+    /// What a left drag at `mouse` does to the selection: the cell it reaches, or `None` when the
+    /// drag repeats the cell the selection already ends on and so paints the same selection.
+    pub(crate) fn drag_cell(
+        &self,
+        selection: &TranscriptSelection,
+        mouse: MouseEvent,
+    ) -> Option<TranscriptCell> {
+        let cell = self.clamped_cell(mouse.row, mouse.column)?;
+        (cell != selection.cursor).then_some(cell)
+    }
+
+    /// The columns a double click on `cell` selects: the word under the cell, extended through the
+    /// joiner characters that keep a path, identifier or address together. Both ends are inclusive
+    /// display columns of `cell.document_row`, and a cell past the row's text selects no word.
+    pub(crate) fn word_bounds(&self, cell: TranscriptCell) -> Option<(u16, u16)> {
+        let text = self.rows.get(self.window_index(cell.document_row)?)?;
+        let mut segments: Vec<TranscriptWordSegment> = Vec::new();
+        let mut column = 0usize;
+        for grapheme in text.graphemes(true) {
+            let width = grapheme_width(grapheme);
+            segments.push(TranscriptWordSegment {
+                start: column,
+                end: column + width,
+                selectable: is_transcript_word_joiner(grapheme)
+                    || prompt_segment_is_word_like(grapheme),
+            });
+            column += width;
+        }
+        let clicked = usize::from(cell.column);
+        let clicked = segments
+            .iter()
+            .position(|segment| clicked >= segment.start && clicked < segment.end)?;
+        let mut first = clicked;
+        while first > 0 && segments[first - 1].selectable && segments[first].selectable {
+            first -= 1;
+        }
+        let mut last = clicked;
+        while last + 1 < segments.len()
+            && segments[last].selectable
+            && segments[last + 1].selectable
+        {
+            last += 1;
+        }
+        let start = segments[first].start;
+        let end = segments[last].end;
+        if start >= end {
+            return None;
+        }
+        Some((u16::try_from(start).ok()?, u16::try_from(end - 1).ok()?))
+    }
+
+    /// The columns a triple click on `document_row` selects: everything from the row's left pad
+    /// to the last column the window can select, so the copy keeps the row's whole text. Both ends
+    /// are inclusive display columns.
+    pub(crate) fn line_bounds(&self, document_row: usize) -> Option<(u16, u16)> {
+        self.window_index(document_row)?;
+        let start = self.pad_for(document_row);
+        Some((start, start.saturating_add(self.width.saturating_sub(1))))
+    }
+}
+
+pub(crate) struct TranscriptLines<'a> {
+    pub(crate) prefix: Vec<Line<'static>>,
+    pub(crate) cached: Option<&'a RenderedTranscript<'a>>,
+    pub(crate) extra: Vec<Line<'static>>,
+}
+
+impl<'a> TranscriptLines<'a> {
+    pub(crate) fn from_text(prefix: Vec<Line<'static>>, lines: Vec<Line<'static>>) -> Self {
+        Self {
+            prefix,
+            cached: None,
+            extra: lines,
+        }
+    }
+
+    pub(crate) fn with_cached(
+        prefix: Vec<Line<'static>>,
+        cached: &'a RenderedTranscript<'a>,
+        extra: Vec<Line<'static>>,
+    ) -> Self {
+        Self {
+            prefix,
+            cached: Some(cached),
+            extra,
+        }
+    }
+
+    pub(crate) fn line_count(&self) -> usize {
+        self.prefix.len() + self.cached.map_or(0, RenderedTranscript::line_count) + self.extra.len()
+    }
+
+    /// The document row of a cached transcript line, which the rendered transcript reports in its
+    /// own line numbers.
+    pub(crate) fn document_line(&self, cached_line: usize) -> usize {
+        self.prefix.len().saturating_add(cached_line)
+    }
+
+    /// The blank columns in front of a document row: the output padding, except for the opening
+    /// rows, whose own margins already align them with the padded body.
+    pub(crate) fn row_pad(&self, index: usize, left_pad: usize) -> usize {
+        if index < self.prefix.len() {
+            0
+        } else {
+            left_pad
+        }
+    }
+
+    pub(crate) fn line(&self, index: usize) -> &Line<'static> {
+        if let Some(line) = self.prefix.get(index) {
+            return line;
+        }
+        let index = index.saturating_sub(self.prefix.len());
+        let cached_lines = self.cached.map_or(0, RenderedTranscript::line_count);
+        if let Some(cached) = self.cached
+            && index < cached_lines
+        {
+            return cached.line(index);
+        }
+        self.extra
+            .get(index.saturating_sub(cached_lines))
+            .unwrap_or(&widgets::text::EMPTY_LINE)
+    }
+}
+
+/// The plain text of every document row a frame painted, in document order.
+///
+/// Every row of the document reports its text when the frame is built, so a search reads the text
+/// the frame already has instead of walking the transcript again.
+#[derive(Clone, Default)]
+pub(crate) struct TranscriptText {
+    pub(crate) prefix: Vec<String>,
+    pub(crate) cached: Arc<Vec<String>>,
+    pub(crate) extra: Vec<String>,
+}
+
+impl TranscriptText {
+    pub(crate) fn from_lines(lines: &TranscriptLines<'_>) -> Self {
+        Self {
+            prefix: lines.prefix.iter().map(line_text).collect(),
+            cached: lines
+                .cached
+                .map_or_else(Arc::default, RenderedTranscript::plain_rows),
+            extra: lines.extra.iter().map(line_text).collect(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.prefix.is_empty() && self.cached.is_empty() && self.extra.is_empty()
+    }
+
+    /// Whether `other` holds the same rows, without comparing the whole document.
+    ///
+    /// The laid-out rows are shared between frames while the layout is unchanged and copied
+    /// before any change while another holder still has them, so a holder sharing them holds the
+    /// rows of the same layout; the rows around them are few and compared directly.
+    pub(crate) fn same_rows(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cached, &other.cached)
+            && self.prefix == other.prefix
+            && self.extra == other.extra
+    }
+
+    /// Builds the text of a document from its rows, for tests that do not paint a frame.
+    #[cfg(test)]
+    pub(crate) fn from_rows(rows: Vec<String>) -> Self {
+        Self {
+            prefix: Vec::new(),
+            cached: Arc::new(Vec::new()),
+            extra: rows,
+        }
+    }
+
+    /// The text of every row, for tests that compare the whole document.
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> Vec<&str> {
+        self.lines().collect()
+    }
+
+    /// The text of every row, in document order.
+    pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
+        self.prefix
+            .iter()
+            .chain(self.cached.iter())
+            .chain(self.extra.iter())
+            .map(String::as_str)
+    }
+
+    /// The text of one document row, or `None` when the document has no such row.
+    pub(crate) fn line(&self, index: usize) -> Option<&str> {
+        if index < self.prefix.len() {
+            return self.prefix.get(index).map(String::as_str);
+        }
+        let index = index - self.prefix.len();
+        if index < self.cached.len() {
+            return self.cached.get(index).map(String::as_str);
+        }
+        self.extra
+            .get(index - self.cached.len())
+            .map(String::as_str)
+    }
+}
+
+pub(crate) fn paint_transcript_row(
+    frame: &mut Frame,
+    lines: &TranscriptLines<'_>,
+    line: usize,
+    row: u16,
+    left_pad: usize,
+) {
+    let mut line = lines.line(line).clone();
+    if left_pad > 0 {
+        line.spans
+            .insert(0, text::span(Style::default(), " ".repeat(left_pad)));
+    }
+    paint_line(frame, usize::from(row), line);
+}
+
+/// The half-block cells one painted row of an image preview covers.
+pub(crate) struct PreviewRow {
+    /// Screen column of the first thumbnail cell in the row.
+    pub(crate) column: u16,
+    /// The cells the row paints, one per half-block.
+    pub(crate) cells: Vec<PreviewCell>,
+}
+
+/// Reads one row as thumbnail cells: optional blank padding, a run of half-block cells carrying
+/// their pixel colours, and optional blank padding after them.
+///
+/// The thumbnail is the only producer of rows built like this, so a row that has any other text
+/// in it reports nothing.
+pub(crate) fn preview_row_cells(line: &Line<'_>) -> Option<PreviewRow> {
+    let mut column = 0usize;
+    let mut start = None;
+    let mut cells = Vec::new();
+    let mut trailing = false;
+    for span in &line.spans {
+        let content = span.content.as_ref();
+        if content.is_empty() {
+            continue;
+        }
+        if !trailing && content.chars().all(|character| character == '▀') {
+            let cell = image_protocol::preview_cell(&span.style)?;
+            start.get_or_insert(column);
+            for _ in 0..content.chars().count() {
+                cells.push(cell);
+            }
+            column += content.chars().count();
+            continue;
+        }
+        if !content.chars().all(|character| character == ' ') {
+            return None;
+        }
+        if cells.is_empty() {
+            column += content.chars().count();
+        } else {
+            trailing = true;
+        }
+    }
+    Some(PreviewRow {
+        column: u16::try_from(start?).unwrap_or(u16::MAX),
+        cells,
+    })
+}
+
+/// One run of visible thumbnail rows and the cells they painted.
+pub(crate) struct PreviewRun {
+    pub(crate) column: u16,
+    pub(crate) columns: u16,
+    pub(crate) rows: usize,
+    pub(crate) cells: Vec<PreviewCell>,
+}
+
+/// The thumbnail run starting at visible row `first_row`, when the whole preview is inside the
+/// painted window.
+///
+/// A run that starts or ends against the window edge, with more thumbnail rows on the other side,
+/// is part of a preview the window cut: the cells of its missing rows are unknown, so placing it
+/// would draw the wrong pixels in a rectangle that is too small. Those rows keep their thumbnail.
+pub(crate) fn preview_run(
+    lines: &TranscriptLines<'_>,
+    start: usize,
+    first_row: usize,
+    visible: usize,
+) -> Option<PreviewRun> {
+    let first_line = start + first_row;
+    let first = preview_row_cells(lines.line(first_line))?;
+    let columns = u16::try_from(first.cells.len()).ok()?;
+    if columns == 0 {
+        return None;
+    }
+    if first_line > 0
+        && preview_row_cells(lines.line(first_line - 1))
+            .is_some_and(|row| row.cells.len() == usize::from(columns))
+    {
+        return None;
+    }
+    let mut run = PreviewRun {
+        column: first.column,
+        columns,
+        rows: 1,
+        cells: first.cells,
+    };
+    while run.rows < visible - first_row {
+        let Some(next) = preview_row_cells(lines.line(first_line + run.rows)) else {
+            break;
+        };
+        if next.column != run.column || next.cells.len() != usize::from(run.columns) {
+            break;
+        }
+        run.cells.extend(next.cells);
+        run.rows += 1;
+    }
+    let after = first_line + run.rows;
+    if after < lines.line_count()
+        && preview_row_cells(lines.line(after))
+            .is_some_and(|row| row.cells.len() == usize::from(run.columns))
+    {
+        return None;
+    }
+    Some(run)
+}
+
+/// The screen rectangle a preview run fills.
+pub(crate) fn preview_area(run: &PreviewRun, screen_row: usize, left_pad: usize) -> Rect {
+    Rect {
+        x: u16::try_from(left_pad + usize::from(run.column)).unwrap_or(u16::MAX),
+        y: u16::try_from(screen_row).unwrap_or(u16::MAX),
+        width: run.columns,
+        height: u16::try_from(run.rows).unwrap_or(u16::MAX),
+    }
+}
+
+/// Blanks one row of the cells the thumbnail painted, so the image is drawn over an empty
+/// rectangle instead of over the characters. The row and its columns stay where they were.
+pub(crate) fn blank_preview_cells(frame: &mut Frame, area: Rect, offset: u16) {
+    let area_frame = frame.area();
+    let row = area.y.saturating_add(offset);
+    if row >= area_frame.height {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for column in area.x..area.x.saturating_add(area.width).min(area_frame.width) {
+        buffer[(column, row)].reset();
+    }
+}

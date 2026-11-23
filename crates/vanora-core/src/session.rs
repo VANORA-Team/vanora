@@ -1,0 +1,1256 @@
+//! The `AgentSession` runtime: construction, settings, context usage,
+//! plan/goal state, and the system prompt and sandbox executor it runs with.
+
+use super::*;
+
+/// A headless conversation runtime. Frontends own presentation and send prompts
+/// through this object; conversation state remains in the shared core.
+pub struct AgentSession {
+    pub(crate) provider: provider::ProviderClient,
+    /// Credential kind resolved for the session's provider, such as `oauth` or
+    /// `api_key`. `None` when nothing records it, such as an explicit API key.
+    pub(crate) credential_type: Option<String>,
+    pub(crate) tool_dir: PathBuf,
+    pub(crate) system_prompt: String,
+    /// Whether construction was allowed to discover AGENTS.md/CLAUDE.md.
+    pub(crate) context_files_enabled: bool,
+    /// Directory whose parent supplies the global user instruction file.
+    pub(crate) context_agent_dir: PathBuf,
+    /// Explicit system prompt supplied at construction, before context files.
+    pub(crate) custom_system_prompt: Option<String>,
+    /// Extra system instructions supplied at construction, in order.
+    pub(crate) append_system_prompt: Vec<String>,
+    pub(crate) tool_workspace: ToolWorkspace,
+    pub(crate) command_executor: Arc<dyn ToolCommandExecutor>,
+    /// Sandbox mode the current command executor was built for, so plan-mode
+    /// transitions rebuild it only when the effective mode changes.
+    pub(crate) command_executor_sandbox_mode: SandboxMode,
+    pub(crate) messages: Vec<model::Message>,
+    /// The last context estimate, kept so repeated stat reads during a turn do
+    /// not rebuild the tool loadout and system prompt.
+    pub(crate) context_usage_cache: Mutex<Option<ContextUsageCache>>,
+    #[cfg(test)]
+    pub(crate) context_usage_computations: AtomicUsize,
+    pub(crate) read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+    pub(crate) compaction_active: Arc<AtomicBool>,
+    pub(crate) retry_excluded_messages: std::collections::HashSet<usize>,
+    pub(crate) persistence: Option<Persistence>,
+    pub(crate) permission_mode: PermissionMode,
+    pub(crate) permission: SessionPermissions,
+    pub(crate) tool_execution_mode: ToolExecutionMode,
+    pub(crate) interaction: Option<InteractionClient>,
+    pub(crate) goal: GoalState,
+    pub(crate) todos: TodoState,
+    pub(crate) codemode_store: codemode::CodeModeStore,
+    pub(crate) session_name: Arc<Mutex<SessionNameState>>,
+    pub(crate) session_allowed_tools: std::collections::HashSet<String>,
+    pub(crate) subagent_config: SubagentConfig,
+    /// Runtime overrides are scoped by provider and never persisted to sessions.
+    pub(crate) runtime_provider_overrides: HashMap<String, RuntimeProviderOverrides>,
+    pub(crate) background_subagents: BackgroundSubagentManager,
+    /// Prompt and tool loadout declared on the previous turn, used to emit
+    /// mid-conversation updates when either changes.
+    pub(crate) mid_convo_state: agent::MidConvoState,
+    pub(crate) request_options: ProviderRequestOptions,
+    pub(crate) configured_reasoning: Option<ThinkingLevel>,
+    pub(crate) thinking_selection: ThinkingSelection,
+    pub(crate) scoped_models: Vec<ScopedModel>,
+    pub(crate) auto_compaction_enabled: bool,
+    pub(crate) auto_retry_enabled: bool,
+    /// Runtime-toggleable model image resizing; shared so a setting update can
+    /// take effect without rebuilding the session.
+    pub(crate) auto_resize_images: Arc<AtomicBool>,
+    pub(crate) retry_policy: agent::RetryPolicy,
+    pub(crate) compaction_settings: agent::CompactionSettings,
+    pub(crate) retry_control: RetryControlHandle,
+    pub(crate) bash_control: BashControlHandle,
+    pub(crate) queue: AgentQueueHandle,
+    pub(crate) pending_switch: PendingSwitchHandle,
+    pub(crate) mcp: mcp::McpClientManager,
+    pub(crate) plugins: Arc<plugins::PluginManager>,
+    pub(crate) plugins_started: bool,
+    pub(crate) settings: Option<Arc<VanoraSettings>>,
+}
+
+/// Inputs that change the token estimate besides the conversation itself.
+/// Tools are keyed without the message count so a new message can reuse the
+/// loadout built for the previous estimate of the same model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ToolsRevision {
+    pub(crate) mcp_definitions: usize,
+    pub(crate) mcp_deferred: bool,
+    pub(crate) plugin_tools: usize,
+    pub(crate) allowed_tools: u64,
+    pub(crate) codemode_mode: CodeModeMode,
+    pub(crate) codemode_inline_budget: Option<usize>,
+}
+
+pub(crate) struct ContextUsageCache {
+    pub(crate) identity: (String, String, String),
+    pub(crate) context_window: u64,
+    pub(crate) tools_revision: ToolsRevision,
+    pub(crate) messages_len: usize,
+    pub(crate) excluded: Vec<usize>,
+    pub(crate) tool_specs: Vec<model::ToolSpec>,
+    pub(crate) value: Value,
+}
+
+pub(crate) fn excluded_matches(
+    cached: &[usize],
+    current: &std::collections::HashSet<usize>,
+) -> bool {
+    cached.len() == current.len() && cached.iter().all(|index| current.contains(index))
+}
+
+/// Result returned after a frontend (not model) goal mutation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalActionResult {
+    /// User-facing message produced by the goal state machine.
+    pub message: String,
+    /// Complete goal state after the mutation.
+    pub goal: GoalState,
+}
+
+pub(crate) fn plan_system_prompt(base: &str, active: bool) -> String {
+    if !active {
+        return base.to_owned();
+    }
+    format!(
+        "{base}\n\n<plan_mode>\nPlan mode is active. Investigate and produce a complete implementation plan. Do not edit files, run side-effecting commands, or change external state. When the plan is complete, call exit_plan_mode with the full plan so the user can approve, keep planning, or reject it.\n</plan_mode>"
+    )
+}
+
+/// Composes the prompt a turn actually sends: the session prompt, plan mode,
+/// and the permissions in force right now.
+///
+/// The permissions block is rebuilt every turn because `sandbox_active` can
+/// change between turns; a stale block would tell the model it is confined
+/// after the sandbox has gone away, which is worse than saying nothing.
+pub(crate) fn active_system_prompt(
+    base: &str,
+    permissions: &crate::permissions::SessionPermissions,
+) -> String {
+    let with_plan = plan_system_prompt(base, permissions.plan.is_active());
+    let boundary = session_boundary(permissions);
+    // The renderer keys confinement off `sandbox_active`, so a session whose
+    // sandbox exists but is bypassed must report it as inactive here rather
+    // than leaving two sources of truth to disagree.
+    let sandbox_active = boundary == crate::permissions::Boundary::InsideSandbox;
+    let context = permissions
+        .context(boundary)
+        .with_sandbox_active(sandbox_active);
+    format!(
+        "{with_plan}\n\n<permissions instructions>\n{}\n</permissions instructions>",
+        crate::permissions::render_permissions_instructions(&context).trim_end()
+    )
+}
+
+/// The boundary a foreground turn's shell commands will actually run under.
+///
+/// `build_command_executor` returns the local executor, with no sandbox, when
+/// the mode is full access or the sandbox never came up; plan mode narrows the
+/// preset to read-only first, so it keeps a sandbox.
+pub(crate) fn session_boundary(
+    permissions: &crate::permissions::SessionPermissions,
+) -> crate::permissions::Boundary {
+    use crate::permissions::{Boundary, SandboxMode};
+    let sandboxed = permissions.effective_sandbox_mode() != SandboxMode::DangerFullAccess;
+    if sandboxed && permissions.sandbox_active {
+        Boundary::InsideSandbox
+    } else {
+        Boundary::SandboxUnavailable
+    }
+}
+
+pub(crate) fn build_command_executor(
+    tool_dir: &Path,
+    sandbox_mode: SandboxMode,
+    sandbox_active: &mut bool,
+) -> Arc<dyn ToolCommandExecutor> {
+    if sandbox_mode == SandboxMode::DangerFullAccess {
+        return Arc::new(LocalToolCommandExecutor::default());
+    }
+    let Ok(mut config) = SandboxExecutorConfig::from_environment(tool_dir) else {
+        return Arc::new(LocalToolCommandExecutor::default());
+    };
+    if !config.settings.enabled {
+        return Arc::new(LocalToolCommandExecutor::default());
+    }
+    config.settings.mode = sandbox_mode;
+    match SandboxCommandExecutor::with_config(config) {
+        Ok(executor) => {
+            *sandbox_active = true;
+            Arc::new(executor)
+        }
+        Err(_) => Arc::new(LocalToolCommandExecutor::default()),
+    }
+}
+
+/// Replace a command executor so it matches the session's effective sandbox.
+///
+/// Existing processes are terminated before the executor is swapped, and the
+/// returned mode records what the new executor was built for.
+pub(crate) fn rebuild_command_executor_for_session(
+    tool_dir: &Path,
+    command_executor: &mut Arc<dyn ToolCommandExecutor>,
+    permission: &mut SessionPermissions,
+) -> SandboxMode {
+    let sandbox_mode = permission.effective_sandbox_mode();
+    // A permission change updates the executor's mode in place, so commands already
+    // running keep the confinement they started with instead of being killed.
+    if command_executor.set_sandbox_mode(sandbox_mode) {
+        return sandbox_mode;
+    }
+    let mut sandbox_active = false;
+    let executor = build_command_executor(tool_dir, sandbox_mode, &mut sandbox_active);
+    command_executor.reset_sessions();
+    *command_executor = executor;
+    permission.sandbox_active = sandbox_active;
+    sandbox_mode
+}
+
+impl AgentSession {
+    /// Construct a new in-memory conversation using explicit credentials and settings.
+    pub fn new(config: impl Into<SessionStartConfig>) -> Result<Self> {
+        let SessionStartConfig {
+            runtime: mut config,
+            defaults,
+        } = config.into();
+        let configured_reasoning = config.request_options.reasoning;
+        let thinking_selection = normalized_thinking_selection(
+            config.thinking_selection,
+            model_record_for_identity(config.provider.id(), &config.model)?.as_ref(),
+        );
+        apply_thinking_selection(
+            &mut config.request_options,
+            thinking_selection,
+            configured_reasoning,
+        );
+        let tool_dir = config.tool_dir.canonicalize().with_context(|| {
+            format!(
+                "tool directory does not exist: {}",
+                config.tool_dir.display()
+            )
+        })?;
+        let tool_workspace = ToolWorkspace::local(&tool_dir)?;
+        let permission_preset = match config.permission_preset {
+            Some(preset) => preset,
+            None => legacy_permission_preset(config.permission_mode),
+        };
+        let permission_rules = PermissionRules::load_project(&tool_dir)?;
+        let mut sandbox_active = false;
+        let command_executor = build_command_executor(
+            &tool_dir,
+            permission_preset.sandbox_mode(),
+            &mut sandbox_active,
+        );
+        let permission = SessionPermissions {
+            preset: permission_preset,
+            plan: PlanState::new(),
+            rules: permission_rules,
+            sandbox_active,
+        };
+        let access = permission.file_access();
+        tool_workspace.set_file_access(access.read_outside, access.write_outside);
+        let legacy_permission_mode = crate::tools::permission_mode_for(&permission);
+        config.permission_mode = legacy_permission_mode;
+        let context_files_enabled = !config.no_context_files;
+        let context_agent_dir = config
+            .agent_user_dir
+            .parent()
+            .unwrap_or(&config.agent_user_dir)
+            .to_path_buf();
+        let custom_system_prompt = config.system_prompt.clone();
+        let append_system_prompt = config.append_system_prompt.clone();
+        let context_files = if context_files_enabled {
+            context_files::load_project_context_files(&tool_dir, &context_agent_dir)
+        } else {
+            Vec::new()
+        };
+        let system_prompt = agent::build_system_prompt(
+            custom_system_prompt.as_deref(),
+            &append_system_prompt,
+            &context_files,
+        );
+        let mut subagent_config = SubagentConfig::from_run_config(&config);
+        subagent_config.system_prompt = system_prompt.clone();
+        subagent_config.codemode_mode = defaults.codemode_mode;
+        subagent_config.codemode_inline_budget = defaults.codemode_inline_budget;
+        let provider = subagent_config.provider_client(None)?;
+        let credential_type = session_credential_type(
+            config.provider.id(),
+            config.api_key_override.is_some(),
+            None,
+        )?;
+        let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(session_metadata(
+            &provider, defaults, None, &tool_dir,
+        ))));
+        let runtime_provider_overrides = HashMap::from([(
+            config.provider.id().to_owned(),
+            RuntimeProviderOverrides {
+                api_key: config.api_key_override.clone(),
+                base_url: config.base_url_override.clone(),
+                google_cloud_project: config.google_cloud_project.clone(),
+                google_cloud_location: config.google_cloud_location.clone(),
+            },
+        )]);
+        subagent_config.provider_overrides = runtime_provider_overrides.clone();
+        let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());
+        let background_task_store = tool_dir
+            .join(".vanora")
+            .join("subagents")
+            .join("tasks.json");
+        let plugins =
+            plugins::global_plugins().unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
+        let session = Self {
+            provider,
+            credential_type,
+            tool_dir,
+            system_prompt,
+            context_files_enabled,
+            context_agent_dir,
+            custom_system_prompt,
+            append_system_prompt,
+            tool_workspace,
+            command_executor,
+            command_executor_sandbox_mode: permission_preset.sandbox_mode(),
+            messages: Vec::new(),
+            context_usage_cache: Mutex::new(None),
+            #[cfg(test)]
+            context_usage_computations: AtomicUsize::new(0),
+            read_snapshot,
+            compaction_active: Arc::new(AtomicBool::new(false)),
+            retry_excluded_messages: std::collections::HashSet::new(),
+            persistence: None,
+            permission_mode: legacy_permission_mode,
+            permission,
+            tool_execution_mode: config.tool_execution_mode,
+            interaction: None,
+            goal: GoalState::default(),
+            todos: TodoState::default(),
+            codemode_store: codemode::CodeModeStore::default(),
+            session_name: Arc::new(Mutex::new(SessionNameState::default())),
+            session_allowed_tools: std::collections::HashSet::new(),
+            subagent_config,
+            runtime_provider_overrides,
+            background_subagents: BackgroundSubagentManager::with_persistence(
+                background_task_store,
+            ),
+            mid_convo_state: agent::MidConvoState::default(),
+            request_options: config.request_options,
+            configured_reasoning,
+            thinking_selection,
+            scoped_models: config.scoped_models,
+            auto_compaction_enabled: defaults.auto_compaction_enabled,
+            auto_retry_enabled: defaults.auto_retry_enabled,
+            auto_resize_images: Arc::new(AtomicBool::new(config.auto_resize_images)),
+            retry_policy: agent::RetryPolicy {
+                max_retries: defaults.retry_max_retries,
+                base_delay_ms: defaults.retry_base_delay_ms,
+                max_agent_delay_ms: defaults.retry_max_agent_delay_ms,
+            },
+            compaction_settings: agent::CompactionSettings {
+                reserve_tokens: defaults.compaction_reserve_tokens,
+                keep_recent_tokens: defaults.compaction_keep_recent_tokens,
+            },
+            retry_control: RetryControlHandle::default(),
+            bash_control: BashControlHandle::default(),
+            queue: AgentQueueHandle::new(defaults),
+            pending_switch: PendingSwitchHandle::default(),
+            mcp,
+            plugins: Arc::clone(&plugins),
+            plugins_started: false,
+            settings: None,
+        };
+        session.queue.set_plugins(plugins);
+        session.persist_current_thinking_selection()?;
+        Ok(session)
+    }
+
+    /// Process-wide plugin host shared by every session in this runtime.
+    pub fn plugins(&self) -> &plugins::PluginManager {
+        &self.plugins
+    }
+
+    /// Replace the process-wide plugin host (CLI/server inject a loaded manager).
+    pub fn set_plugins(&mut self, plugins: Arc<plugins::PluginManager>) {
+        self.queue.set_plugins(Arc::clone(&plugins));
+        self.plugins = plugins;
+        self.plugins_started = false;
+        self.invalidate_context_usage();
+    }
+
+    /// Install settings used by plugin `ctx.settings.get`.
+    pub fn set_settings(&mut self, settings: Arc<VanoraSettings>) {
+        self.settings = Some(settings);
+    }
+
+    pub(crate) fn plugin_actions(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Arc<plugins::PluginActions> {
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let name = self
+            .session_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .name
+            .clone();
+        let (provider, _api, model_id) = self.provider.history_identity();
+        let model = crate::model_catalog::find_model(provider, model_id)
+            .map(|record| {
+                serde_json::json!({
+                    "provider": record.provider,
+                    "id": record.id,
+                    "name": record.name,
+                    "contextWindow": record.context_window,
+                    "maxTokens": record.max_output_tokens,
+                    "reasoning": record.capabilities.reasoning,
+                })
+            })
+            .unwrap_or_else(|| serde_json::json!({ "provider": provider, "id": model_id }));
+        let thinking = match self.thinking_selection {
+            ThinkingSelection::Unspecified => None,
+            ThinkingSelection::Off => Some("off".to_owned()),
+            ThinkingSelection::Level(level) => Some(format!("{level:?}").to_lowercase()),
+        };
+        let image_resize = self.image_resize_options().cloned();
+        let messages = self
+            .messages
+            .iter()
+            .filter_map(|message| serde_json::to_value(message).ok())
+            .collect::<Vec<_>>();
+        Arc::new(plugins::PluginActions {
+            session_info: serde_json::json!({
+                "id": session_id,
+                "cwd": self.tool_dir.to_string_lossy(),
+                "name": name,
+                "model": model,
+                "thinkingLevel": thinking,
+                "mode": "tui",
+            }),
+            session_messages: Arc::new(Mutex::new(messages)),
+            session_entries: Arc::clone(&self.read_snapshot),
+            model_info: model,
+            settings: self.settings.clone(),
+            workspace: self.tool_workspace.clone(),
+            command_executor: Arc::clone(&self.command_executor),
+            interaction: self.interaction.clone(),
+            permissions: self.permission.clone(),
+            allowed_tools: Mutex::new(self.session_allowed_tools.clone()),
+            mcp: self.mcp.clone(),
+            cancellation: cancellation.clone(),
+            image_resize,
+        })
+    }
+
+    /// Refresh the provider routing ID used for cache keys, session affinity,
+    /// continuation state, and strict-tool session memory. Persisted sessions use
+    /// their durable ID; in-memory sessions keep the snapshot's generated ID.
+    pub(crate) fn refresh_request_session_id(&mut self) {
+        let session_id = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.id.to_string())
+            .unwrap_or_else(|| {
+                self.read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .id
+                    .to_string()
+            });
+        self.request_options.session_id = Some(session_id.clone());
+        self.subagent_config.request_options.session_id = Some(session_id);
+    }
+
+    pub(crate) fn apply_thinking_selection(&mut self, selection: ThinkingSelection) {
+        self.thinking_selection = selection;
+        apply_thinking_selection(
+            &mut self.request_options,
+            selection,
+            self.configured_reasoning,
+        );
+        self.subagent_config.request_options.reasoning = self.request_options.reasoning;
+    }
+
+    pub(crate) fn persist_current_thinking_selection(&self) -> Result<()> {
+        let Some(data) = thinking_selection_entry(self.thinking_selection) else {
+            return Ok(());
+        };
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "thinking_level_change",
+            data,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn persist_agent_settings(&self, settings: AgentSettings) -> Result<()> {
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "agent_settings_change",
+            agent_settings_value(settings),
+        )?;
+        Ok(())
+    }
+
+    /// Return the explicitly selected reasoning level for the active session.
+    /// `Unspecified` means the provider/model default is in effect.
+    pub fn thinking_selection(&self) -> ThinkingSelection {
+        self.thinking_selection
+    }
+
+    /// Whether automatic context compaction is enabled for this session.
+    pub fn auto_compaction_enabled(&self) -> bool {
+        self.auto_compaction_enabled
+    }
+
+    /// Whether automatic retries are enabled for this session.
+    pub fn auto_retry_enabled(&self) -> bool {
+        self.auto_retry_enabled
+    }
+
+    /// Whether images are resized to the active model's configured limits.
+    pub fn auto_resize_images(&self) -> bool {
+        self.auto_resize_images.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable model-specific image resizing for this session. The
+    /// switch is runtime-only; frontends persist their own preference.
+    pub fn set_auto_resize_images(&self, enabled: bool) {
+        self.auto_resize_images.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn image_resize_options(&self) -> Option<&crate::ModelImageResizeOptions> {
+        if self.auto_resize_images() {
+            self.provider.model_image_resize()
+        } else {
+            None
+        }
+    }
+
+    /// Enable or disable automatic context compaction for this session.
+    pub fn set_auto_compaction_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot set auto compaction while the session is running");
+        }
+        if self.auto_compaction_enabled == enabled {
+            return Ok(());
+        }
+        let settings = AgentSettings {
+            auto_compaction_enabled: enabled,
+            auto_retry_enabled: self.auto_retry_enabled,
+        };
+        self.persist_agent_settings(settings)?;
+        self.auto_compaction_enabled = enabled;
+        Ok(())
+    }
+
+    /// Enable or disable automatic retries for this session.
+    pub fn set_auto_retry_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot set auto retry while the session is running");
+        }
+        if self.auto_retry_enabled == enabled {
+            return Ok(());
+        }
+        let settings = AgentSettings {
+            auto_compaction_enabled: self.auto_compaction_enabled,
+            auto_retry_enabled: enabled,
+        };
+        self.persist_agent_settings(settings)?;
+        self.auto_retry_enabled = enabled;
+        Ok(())
+    }
+
+    /// Select the transport for subsequent provider requests.
+    ///
+    /// The choice applies to the next request; an active turn keeps the
+    /// transport it started with.
+    pub fn set_preferred_transport(&mut self, transport: PreferredTransport) {
+        self.request_options.transport = Some(transport);
+    }
+
+    /// Enable or disable Vanora's install-telemetry attribution for subsequent
+    /// provider requests.
+    ///
+    /// Enabling attributes a request identity without attribution; disabling
+    /// removes only Vanora's attribution, so a caller-supplied one stays. An
+    /// active turn keeps the identity it started with.
+    pub fn set_install_telemetry(&mut self, enabled: bool) {
+        crate::provider::request::apply_install_telemetry_attribution(
+            &mut self.request_options.identity,
+            enabled,
+        );
+    }
+
+    /// Set reasoning effort for subsequent provider requests.
+    ///
+    /// When the session is idle this persists and applies the selection
+    /// immediately. While a run is active the selection is validated and
+    /// stored on the shared pending-switch slot; the agent applies it at the
+    /// next turn boundary before building its provider request.
+    pub fn set_thinking_selection(&mut self, selection: ThinkingSelection) -> Result<()> {
+        if self.queue.snapshot().running {
+            self.pending_switch.request_thinking(selection);
+            return Ok(());
+        }
+
+        self.pending_switch.clear_thinking();
+        let selection =
+            normalized_thinking_selection(selection, self.current_model_record()?.as_ref());
+        if self.thinking_selection == selection {
+            return Ok(());
+        }
+        if let Some(data) = thinking_selection_entry(selection) {
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "thinking_level_change",
+                data,
+            )?;
+        }
+        self.apply_thinking_selection(selection);
+        Ok(())
+    }
+
+    /// Report Pi-shaped context usage for the next request.
+    ///
+    /// After a compaction the last assistant usage describes the context from
+    /// before the checkpoint, so `tokens` and `percent` stay `null` until a
+    /// later assistant response reports usage, matching Pi's `getContextUsage`.
+    pub fn context_usage(&self) -> Option<Value> {
+        let context_window = self.current_model_record().ok().flatten()?.context_window;
+        if context_window == 0 {
+            return None;
+        }
+        let identity = self.provider.history_identity();
+        if let Some(index) = agent::context_checkpoint_index(&self.messages, identity) {
+            let has_post_compaction_usage = self.messages[index.saturating_add(1)..]
+                .iter()
+                .any(|message| provider::estimate::assistant_context_tokens(message).is_some());
+            if !has_post_compaction_usage {
+                return Some(serde_json::json!({
+                    "tokens": Value::Null,
+                    "contextWindow": context_window,
+                    "percent": Value::Null,
+                }));
+            }
+        }
+        let tools_revision = self.tools_revision();
+        let mut cache = self
+            .context_usage_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.context_window == context_window
+            && cached.tools_revision == tools_revision
+            && cached.messages_len == self.messages.len()
+            && cached.identity.0 == identity.0
+            && cached.identity.1 == identity.1
+            && cached.identity.2 == identity.2
+            && excluded_matches(&cached.excluded, &self.retry_excluded_messages)
+        {
+            return Some(cached.value.clone());
+        }
+        #[cfg(test)]
+        self.context_usage_computations
+            .fetch_add(1, Ordering::Relaxed);
+        let context =
+            agent::context_projection(&self.messages, identity, &self.retry_excluded_messages);
+        let same_tools = cache.as_ref().is_some_and(|cached| {
+            cached.tools_revision == tools_revision
+                && cached.identity.0 == identity.0
+                && cached.identity.1 == identity.1
+                && cached.identity.2 == identity.2
+        });
+        let tool_specs = if same_tools {
+            cache
+                .as_ref()
+                .map(|cached| cached.tool_specs.clone())
+                .unwrap_or_default()
+        } else {
+            agent::current_model_tool_specs(
+                &context,
+                &self.mcp,
+                Some(self.plugins.as_ref()),
+                None,
+                self.subagent_config.codemode_mode,
+                self.subagent_config.codemode_inline_budget,
+            )
+            .ok()?
+        };
+        let tokens = provider::estimate::estimate_context_tokens(
+            &context,
+            &self.system_prompt_with_skills(),
+            &tool_specs,
+        );
+        let percent = tokens as f64 / context_window as f64 * 100.0;
+        let value = serde_json::json!({
+            "tokens": tokens,
+            "contextWindow": context_window,
+            "percent": percent,
+        });
+        let mut excluded = self
+            .retry_excluded_messages
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        excluded.sort_unstable();
+        *cache = Some(ContextUsageCache {
+            identity: (
+                identity.0.to_owned(),
+                identity.1.to_owned(),
+                identity.2.to_owned(),
+            ),
+            context_window,
+            tools_revision,
+            messages_len: self.messages.len(),
+            excluded,
+            tool_specs,
+            value: value.clone(),
+        });
+        Some(value)
+    }
+
+    pub(crate) fn tools_revision(&self) -> ToolsRevision {
+        let allowed_tools = self
+            .session_allowed_tools
+            .iter()
+            .fold(0_u64, |combined, name| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                name.hash(&mut hasher);
+                combined ^ hasher.finish()
+            });
+        ToolsRevision {
+            mcp_definitions: self.mcp.definitions().len(),
+            mcp_deferred: self.mcp.has_deferred_tools(),
+            plugin_tools: self.plugins.tools().count(),
+            allowed_tools,
+            codemode_mode: self.subagent_config.codemode_mode,
+            codemode_inline_budget: self.subagent_config.codemode_inline_budget,
+        }
+    }
+
+    pub(crate) fn invalidate_context_usage(&self) {
+        *self
+            .context_usage_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn context_usage_computation_count(&self) -> usize {
+        self.context_usage_computations.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persist_pending_for_test(&self) -> Result<()> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(());
+        };
+        if persistence.is_persisted() {
+            return Ok(());
+        }
+        let snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        persistence.store.create_snapshot(&snapshot)?;
+        persistence.persisted.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Session statistics with the current context estimate attached.
+    pub fn session_stats(&self) -> SessionStatsSnapshot {
+        let (snapshot, session_id) = match &self.persistence {
+            Some(persistence) => (
+                persistence
+                    .snapshot(&self.read_snapshot)
+                    .unwrap_or_else(|_| {
+                        self.read_snapshot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                    }),
+                Some(persistence.id),
+            ),
+            None => (
+                self.read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                None,
+            ),
+        };
+        let mut stats = compute_session_stats(&snapshot, session_id);
+        stats.context_usage = self.context_usage();
+        stats
+    }
+
+    /// Return this conversation's persistent ID, if it was created or resumed
+    /// with a session store.
+    pub fn session_id(&self) -> Option<SessionId> {
+        self.persistence.as_ref().map(|persistence| persistence.id)
+    }
+
+    /// Return this session's optional display name.
+    pub fn session_name(&self) -> Option<String> {
+        self.session_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .name
+            .clone()
+    }
+
+    /// Set this session's display name and persist it when this session has a
+    /// session store.
+    pub fn set_session_name(&self, name: &str) -> Result<()> {
+        self.session_name_control_handle().set(name)
+    }
+
+    /// Set or clear a Pi-compatible label on an entry in the active branch.
+    ///
+    /// The label change is appended as a `label` entry and persisted when this
+    /// session has a store. Passing `None` (or an empty label) clears the
+    /// resolved label, matching Pi's `appendLabelChange`.
+    pub fn set_entry_label(&mut self, target: EntryId, label: Option<String>) -> Result<()> {
+        let snapshot = match &self.persistence {
+            Some(persistence) => persistence.snapshot(&self.read_snapshot)?,
+            None => self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        };
+        if !snapshot
+            .active_branch()?
+            .iter()
+            .any(|entry| entry.id == target)
+        {
+            anyhow::bail!("session entry {target} is not on the active branch");
+        }
+
+        let mut data = serde_json::json!({ "targetId": target.to_string() });
+        if let Some(label) = label {
+            data["label"] = Value::String(label);
+        }
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "label",
+            data,
+        )?;
+        if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
+            *self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                persistence.store.load(persistence.id)?;
+        }
+        Ok(())
+    }
+
+    /// Return cloneable control for a frontend that may change the session
+    /// name while the agent is borrowed by an active operation.
+    pub fn session_name_control_handle(&self) -> SessionNameHandle {
+        SessionNameHandle {
+            state: Arc::clone(&self.session_name),
+            read_snapshot: Arc::clone(&self.read_snapshot),
+        }
+    }
+
+    pub(crate) fn sync_session_name_state(&self, name: Option<String>) {
+        let mut state = self
+            .session_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.name = name;
+        state.persistence = self
+            .persistence
+            .as_ref()
+            .map(|persistence| (persistence.store.clone(), persistence.id));
+    }
+
+    /// Return a reader for the latest session state. The returned handle
+    /// remains usable while the agent runs, including when history is in memory.
+    pub fn session_read_handle(&self) -> Option<SessionReadHandle> {
+        let source = self
+            .persistence
+            .as_ref()
+            .filter(|persistence| persistence.is_persisted())
+            .map(|persistence| SessionReadSource::Persistent {
+                store: persistence.store.clone(),
+                id: persistence.id,
+            })
+            .unwrap_or_else(|| SessionReadSource::Memory {
+                snapshot: Arc::clone(&self.read_snapshot),
+                id: self.persistence.as_ref().map(|persistence| persistence.id),
+            });
+        Some(SessionReadHandle {
+            source,
+            working_directory: self.tool_dir.clone(),
+            compaction_active: Arc::clone(&self.compaction_active),
+        })
+    }
+
+    /// Return cloneable control for cancelling a pending retry delay.
+    pub fn retry_control_handle(&self) -> RetryControlHandle {
+        self.retry_control.clone()
+    }
+
+    /// Attach a frontend that can answer `ask` and permission requests.
+    /// Without one, those requests fail closed and are returned to the model
+    /// as tool errors.
+    pub fn set_interaction_client(&mut self, client: InteractionClient) {
+        self.interaction = Some(client);
+    }
+
+    /// Detach the interaction frontend. Any subsequent user or permission
+    /// request fails closed.
+    pub fn clear_interaction_client(&mut self) {
+        self.interaction = None;
+    }
+
+    /// Replace the filesystem used by the built-in read, write, and edit tools.
+    ///
+    /// The configured tool directory is still used as the process working
+    /// directory for bash and as the parent scope for native subagents. The
+    /// supplied workspace must refer to the same logical working directory.
+    pub fn set_tool_workspace(&mut self, mut workspace: ToolWorkspace) {
+        workspace.set_skill_catalog(self.queue.prompt_resources().skills);
+        self.tool_workspace = workspace;
+    }
+
+    /// Replace the executor used by the built-in bash and process tools.
+    ///
+    /// The executor may run processes locally or through a headless runtime.
+    /// Pi's bash output formatting remains in the shared core.
+    pub fn set_tool_command_executor(&mut self, executor: Arc<dyn ToolCommandExecutor>) {
+        self.command_executor = executor;
+        self.command_executor_sandbox_mode = self.permission.effective_sandbox_mode();
+    }
+
+    /// Rebuild the command executor for the session's effective sandbox mode.
+    pub(crate) fn rebuild_command_executor(&mut self) {
+        self.command_executor_sandbox_mode = rebuild_command_executor_for_session(
+            &self.tool_dir,
+            &mut self.command_executor,
+            &mut self.permission,
+        );
+    }
+
+    /// Rebuild the executor only when the effective sandbox mode changed.
+    pub(crate) fn sync_command_executor(&mut self) {
+        if self.command_executor_sandbox_mode != self.permission.effective_sandbox_mode() {
+            self.rebuild_command_executor();
+        }
+        let access = self.permission.file_access();
+        self.tool_workspace
+            .set_file_access(access.read_outside, access.write_outside);
+    }
+
+    /// Return the current plan-mode state.
+    pub fn plan_state(&self) -> &PlanState {
+        &self.permission.plan
+    }
+
+    /// Return the current permission preset.
+    pub fn permission_preset(&self) -> PermissionPreset {
+        self.permission.preset
+    }
+
+    /// Apply a frontend-requested permission preset change.
+    pub fn set_permission_preset(&mut self, preset: PermissionPreset) {
+        self.permission.preset = preset;
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        self.sync_command_executor();
+    }
+
+    /// Apply a frontend-requested plan-mode mutation outside a model turn.
+    ///
+    /// `/plan` enters read-only planning; `/plan off` leaves it. The
+    /// `exit_plan_mode` tool is the only path that presents a plan for
+    /// approval, so this method never silently adopts a plan.
+    pub fn apply_plan_action(&mut self, input: &serde_json::Value) -> Result<PlanState> {
+        let action = input
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let plan_text = input
+            .get("plan")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|plan| !plan.is_empty())
+            .map(str::to_owned);
+        let previous_plan = self.permission.plan.clone();
+        let previous_preset = self.permission.preset;
+        let previous_mode = self.permission_mode;
+        let changed = match action {
+            "on" | "enter" | "start" => {
+                if !self.permission.plan.is_active() {
+                    self.permission.plan.activate(&mut self.permission.preset);
+                }
+                if let Some(plan) = plan_text {
+                    self.permission.plan.set_plan(plan);
+                }
+                true
+            }
+            "off" | "exit" | "stop" => {
+                if self.permission.plan.is_active() {
+                    self.permission.plan.deactivate(&mut self.permission.preset);
+                }
+                true
+            }
+            "set" | "update" => {
+                if !self.permission.plan.is_active() {
+                    bail!("plan mode is not active; run /plan on first");
+                }
+                let plan = plan_text.context("plan text must not be empty")?;
+                self.permission.plan.set_plan(plan);
+                true
+            }
+            "status" | "" => false,
+            other => bail!("unknown plan action {other:?}; expected on, off, set, or status"),
+        };
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        if changed
+            && let Err(error) = append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "plan_state",
+                serde_json::to_value(&self.permission.plan)?,
+            )
+        {
+            self.permission.plan = previous_plan;
+            self.permission.preset = previous_preset;
+            self.permission_mode = previous_mode;
+            self.sync_command_executor();
+            return Err(error.context("could not persist plan state"));
+        }
+        self.sync_command_executor();
+        Ok(self.permission.plan.clone())
+    }
+
+    /// Return the serializable current goal state.
+    pub fn goal_state(&self) -> &GoalState {
+        &self.goal
+    }
+
+    /// Apply a frontend-requested goal mutation outside a model turn.
+    ///
+    /// The frontend `/goal` command uses this instead of calling the `goal`
+    /// tool, so a user-driven change persists exactly like a tool-driven one.
+    /// Codex names the objective `objective`; that key is accepted as an alias
+    /// for Vanora's `title` so the command surface stays aligned.
+    ///
+    /// Like Codex's goal command, creating a goal refuses while an unfinished
+    /// goal exists: only a completed goal can be replaced. `edit` changes the
+    /// objective of the current goal and keeps its identity and status.
+    pub fn apply_goal_action(&mut self, input: &serde_json::Value) -> Result<GoalActionResult> {
+        if self.persistence.is_none() {
+            anyhow::bail!(
+                "goal actions require a persisted session; start without --no-session to set a goal"
+            );
+        }
+        self.goal.policy = GoalPolicy {
+            persisted: true,
+            token_budget_cap: self
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.max_goal_token_budget),
+        };
+        let token_budget_cap = self.goal.policy.token_budget_cap;
+        let mut input = input.clone();
+        let object = input
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("goal action must be a JSON object"))?;
+        if !object.contains_key("title")
+            && let Some(objective) = object.get("objective").cloned()
+        {
+            object.insert("title".to_owned(), objective);
+        }
+        object.remove("objective");
+        let action = input
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        let previous = self.goal.clone();
+        let message = match action.as_str() {
+            "set" => self.goal.execute(&input)?,
+            "edit" => {
+                let objective = input
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned);
+                if let Some(objective) = objective.as_deref() {
+                    crate::goal::validate_goal_title(objective)?;
+                }
+                let token_budget = match input.get("token_budget") {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(None),
+                    Some(value) => match value.as_u64().filter(|budget| *budget > 0) {
+                        Some(budget) => {
+                            if let Some(cap) = token_budget_cap
+                                && budget > cap
+                            {
+                                anyhow::bail!(
+                                    "goal token budget {budget} exceeds the configured maximum of {cap}"
+                                );
+                            }
+                            Some(Some(budget))
+                        }
+                        None => anyhow::bail!("goal token budget must be a positive integer"),
+                    },
+                };
+                let turn_limit = match input.get("automatic_turn_limit") {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(None),
+                    Some(value) => match value.as_u64().and_then(|limit| u32::try_from(limit).ok())
+                    {
+                        Some(limit) if limit > 0 => Some(Some(limit)),
+                        _ => anyhow::bail!("goal turn limit must be a positive integer"),
+                    },
+                };
+                if objective.is_none() && token_budget.is_none() && turn_limit.is_none() {
+                    anyhow::bail!(
+                        "goal edit requires an objective, a token budget, or an automatic turn limit"
+                    );
+                }
+                let goal = self
+                    .goal
+                    .goal
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("cannot edit: no current goal"))?;
+                let mut changes = Vec::new();
+                if let Some(objective) = objective {
+                    goal.title = objective.clone();
+                    changes.push(format!("objective updated: {objective}"));
+                }
+                if let Some(budget) = token_budget {
+                    goal.token_budget = budget;
+                    changes.push(match budget {
+                        Some(budget) => format!("token budget set to {budget}"),
+                        None => "token budget cleared".to_owned(),
+                    });
+                }
+                if let Some(limit) = turn_limit {
+                    goal.automatic_turn_limit = limit;
+                    changes.push(match limit {
+                        Some(limit) => format!("automatic turn limit set to {limit}"),
+                        None => "automatic turn limit cleared".to_owned(),
+                    });
+                }
+                format!("Goal #{} {}", goal.id, changes.join("; "))
+            }
+            _ => self.goal.execute(&input)?,
+        };
+        if self.goal != previous
+            && let Err(error) = append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "goal_state",
+                serde_json::to_value(&self.goal)?,
+            )
+        {
+            self.goal = previous;
+            return Err(error.context("could not persist goal state"));
+        }
+        if self.goal != previous {
+            self.goal.mark_persisted();
+        }
+        Ok(GoalActionResult {
+            message,
+            goal: self.goal.clone(),
+        })
+    }
+
+    /// Return this conversation's serializable TODO list.
+    pub fn todo_state(&self) -> &TodoState {
+        &self.todos
+    }
+
+    /// Return cloneable queue, cancellation, and idle controls for this
+    /// session. A frontend can retain this handle while another task owns the
+    /// mutable `AgentSession` and runs prompts.
+    pub fn queue_handle(&self) -> AgentQueueHandle {
+        self.queue.clone()
+    }
+
+    /// Return a cloneable slot for model/thinking switches requested while a
+    /// run owns the mutable session. The agent applies them at its next turn
+    /// boundary before building a provider request.
+    pub fn pending_switch_handle(&self) -> PendingSwitchHandle {
+        self.pending_switch.clone()
+    }
+
+    /// Configure resources for future user prompts and queued commands.
+    pub fn set_prompt_templates(&mut self, templates: Arc<PromptTemplates>) {
+        self.queue.set_prompt_templates(templates);
+    }
+
+    /// Configure the skill commands and catalog used by the headless agent.
+    pub fn set_skill_catalog(&mut self, skills: Arc<SkillCatalog>) {
+        self.tool_workspace.set_skill_catalog(Arc::clone(&skills));
+        self.queue.set_skill_catalog(skills);
+        self.invalidate_context_usage();
+    }
+
+    pub(crate) fn system_prompt_with_skills(&self) -> String {
+        let mut prompt = self.system_prompt.clone();
+        if self.tool_workspace.has_local_skill_reader() {
+            self.queue
+                .prompt_resources()
+                .skills
+                .append_to_system_prompt(&mut prompt);
+        }
+        prompt
+    }
+
+    /// Re-read AGENTS.md/CLAUDE.md context files and rebuild the base system
+    /// prompt with the same construction-time inputs.
+    ///
+    /// Provider settings, model selection, session history, and persistence are
+    /// left untouched. Returns whether the rebuilt prompt changed. Skill
+    /// commands remain appended by the next prompt through the normal prompt
+    /// composition path.
+    pub fn reload_context_files(&mut self) -> Result<bool> {
+        if !self.context_files_enabled {
+            return Ok(false);
+        }
+        let context_files =
+            context_files::load_project_context_files(&self.tool_dir, &self.context_agent_dir);
+        let system_prompt = agent::build_system_prompt(
+            self.custom_system_prompt.as_deref(),
+            &self.append_system_prompt,
+            &context_files,
+        );
+        if system_prompt == self.system_prompt {
+            return Ok(false);
+        }
+        self.system_prompt = system_prompt.clone();
+        self.subagent_config.system_prompt = system_prompt;
+        self.invalidate_context_usage();
+        Ok(true)
+    }
+
+    /// Number of normalized records retained in this in-memory conversation.
+    pub fn message_count(&self) -> usize {
+        self.messages.len()
+    }
+}

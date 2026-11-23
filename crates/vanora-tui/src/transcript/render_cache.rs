@@ -1,0 +1,774 @@
+//! The transcript render cache and its incremental refreshes.
+
+use super::*;
+
+impl Transcript {
+    /// Test-only mirror of `with_rendered` returning the concatenated rows, the focused tool's line
+    /// and every tool's line; it takes the `RenderKey` inputs one by one.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render(
+        &self,
+        expanded_details: &HashSet<u64>,
+        focused_detail: Option<u64>,
+        width: usize,
+        workspace_root: Option<&Path>,
+        hide_thinking: bool,
+        toggled_thinking: &HashSet<usize>,
+        tool_details_key: &str,
+    ) -> (String, Option<usize>, Vec<(u64, usize)>) {
+        let toggled_summary_cards = HashSet::new();
+        let request = TranscriptRenderRequest {
+            expanded: expanded_details,
+            all_tool_details_expanded: false,
+            focused: focused_detail,
+            width,
+            workspace_root,
+            hide_thinking,
+            toggled_thinking,
+            summary_cards_expanded: false,
+            toggled_summary_cards: &toggled_summary_cards,
+            tool_details_key,
+        };
+        let key = RenderKey::new(&request);
+        self.refresh_render_cache(&key);
+        let cache = self.layout.borrow();
+        let cache = cache.as_ref().expect("render cache was refreshed");
+        let mut line = 0usize;
+        let mut rendered = String::with_capacity(self.text.len());
+        let mut focused_detail_offset = None;
+        let mut tool_detail_offsets = Vec::new();
+        for block in &cache.blocks {
+            for tool in &block.tools {
+                let tool_line = line + tool.line_offset;
+                tool_detail_offsets.push((tool.id, tool_line));
+                if focused_detail == Some(tool.id) {
+                    focused_detail_offset = Some(tool_line);
+                }
+            }
+            rendered.push_str(&block_text(&block.content.rows));
+            line += block.content.rows.len().saturating_sub(1);
+        }
+        (rendered, focused_detail_offset, tool_detail_offsets)
+    }
+
+    /// Renders (or reuses) the block cache and hands the wrapped lines to `f`.
+    ///
+    /// `draw` keeps the transcript behind `&App`, so the cache lives behind a `RefCell`.
+    pub(crate) fn with_rendered<R>(
+        &self,
+        request: &TranscriptRenderRequest<'_>,
+        f: impl FnOnce(&RenderedTranscript<'_>) -> R,
+    ) -> R {
+        let key = RenderKey::new(request);
+        self.refresh_render_cache(&key);
+        let cache = self.layout.borrow();
+        let cache = cache.as_ref().expect("render cache was refreshed");
+        f(&RenderedTranscript {
+            blocks: &cache.blocks,
+            line_starts: &cache.line_starts,
+            plain: &cache.plain,
+            tool_detail_lines: &cache.tool_detail_lines,
+            user_prompt_lines: &cache.user_prompt_lines,
+            thinking_hit_lines: &cache.thinking_hit_lines,
+            summary_card_hit_lines: &cache.summary_card_hit_lines,
+            focused_line: cache.focused_line,
+        })
+    }
+
+    /// Keeps a layout laid out at another width instead of laying the transcript out again at the
+    /// width a frame asks for, while `hold` is set.
+    ///
+    /// A window being resized reports a new width for every frame, and each one would lay out
+    /// every block again; the frame loop holds the layout while the size keeps changing and lets
+    /// go once it settles, so the transcript is laid out at the size the resize ended on. Rows
+    /// wider than the screen are clipped by the painter meanwhile.
+    pub(crate) fn hold_layout_width(&self, hold: bool) {
+        self.hold_layout_width.set(hold);
+    }
+
+    /// Brings the layout up to date with the text, the tool details and `requested`.
+    ///
+    /// A key that only expands, collapses or moves the focus between tool cards renders the blocks
+    /// of those cards again, and one that only shows or collapses thinking runs or summary cards
+    /// parses their stretch of the text again; any other setting lays the whole transcript out
+    /// again. While [`Transcript::hold_layout_width`] is set, a layout at another width keeps its
+    /// width.
+    fn refresh_render_cache(&self, requested: &RenderKey) {
+        let held_key = if self.hold_layout_width.get() {
+            self.layout
+                .borrow()
+                .as_ref()
+                .filter(|cache| cache.key.width != requested.width)
+                .map(|cache| RenderKey {
+                    width: cache.key.width,
+                    ..requested.clone()
+                })
+        } else {
+            None
+        };
+        let key = held_key.as_ref().unwrap_or(requested);
+        let truncated_to = self.truncated_to.take();
+        let mut slot = self.layout.borrow_mut();
+        let cache = match slot.as_mut() {
+            Some(cache) if cache.key == *key || cache.key.differs_only_in_toggles(key) => cache,
+            _ => {
+                *slot = Some(self.build_render_cache(key));
+                return;
+            }
+        };
+        let mut dirty_from = None;
+        let mut reparse_tail = false;
+        if let Some(len) = truncated_to {
+            // The blocks the cut reached hold text that is gone; the tail refresh below parses
+            // the text again from the first of them.
+            cache.reopen_at(len);
+        }
+        if cache.key != *key {
+            let previous = std::mem::replace(&mut cache.key, key.clone());
+            dirty_from = self.refresh_render_cache_tool_cards(cache, &previous, key);
+            match self.refresh_render_cache_regions(cache, &previous, key) {
+                RegionRefresh::Spliced(None) => {}
+                RegionRefresh::Spliced(Some(index)) => {
+                    dirty_from =
+                        Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+                }
+                RegionRefresh::FromTail(index) => {
+                    dirty_from =
+                        Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+                    reparse_tail = true;
+                }
+                RegionRefresh::Rebuild => {
+                    *slot = Some(self.build_render_cache(key));
+                    return;
+                }
+            }
+        }
+        debug_assert!(cache.blocks.iter().all(|block| {
+            block.hide_thinking == cache.key.hide_thinking
+                && block.expanded
+                    == block
+                        .tools
+                        .iter()
+                        .any(|tool| cache.key.is_expanded(tool.id))
+                && block.focused
+                    == block
+                        .tools
+                        .iter()
+                        .any(|tool| cache.key.focused == Some(tool.id))
+                && match block.kind {
+                    TranscriptBlockKind::Tool(detail_id) => {
+                        block.tools.first().is_some_and(|tool| tool.id == detail_id)
+                    }
+                    TranscriptBlockKind::RawText
+                    | TranscriptBlockKind::Markdown
+                    | TranscriptBlockKind::Thinking
+                    | TranscriptBlockKind::Bash => true,
+                }
+        }));
+        if reparse_tail
+            || cache.text_revision != self.text_revision
+            || cache.text_len != self.text.len()
+        {
+            let index = self.refresh_render_cache_tail(cache, key);
+            dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+        }
+        if let Some(index) = self.refresh_render_cache_tool_details(cache, key) {
+            dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+        }
+        if let Some(from) = dirty_from {
+            cache.refresh_summaries_from(from);
+        }
+    }
+
+    pub(crate) fn build_render_cache(&self, key: &RenderKey) -> TranscriptLayout {
+        let mut state = TranscriptParseState::default();
+        let blocks = self.parse_transcript_blocks(
+            &self.text,
+            0,
+            self.text.len(),
+            &mut state,
+            key,
+            // A full build reads the whole text once; a later tail refresh splits the streamed
+            // segment it re-parses.
+            false,
+        );
+        let mut cache = TranscriptLayout {
+            key: key.clone(),
+            revision: 0,
+            consumed: self.text.len(),
+            markdown: MarkdownLayout::default(),
+            in_markdown: false,
+            in_user_message_band: false,
+            carried_style: CarriedStyle::default(),
+            thinking: ThinkingParsePoint::default(),
+            summary_card: None,
+            blocks,
+            text_len: self.text.len(),
+            text_revision: self.text_revision,
+            line_starts: Vec::new(),
+            tool_detail_lines: Vec::new(),
+            user_prompt_lines: Vec::new(),
+            thinking_hit_lines: Vec::new(),
+            summary_card_hit_lines: Vec::new(),
+            focused_line: None,
+            plain: RefCell::default(),
+        };
+        cache.adopt_tail_state();
+        cache.refresh_summaries();
+        cache
+    }
+
+    /// Re-parses the open tail block (and anything appended after it), returning the index of the
+    /// first block it rebuilt.
+    fn refresh_render_cache_tail(&self, cache: &mut TranscriptLayout, key: &RenderKey) -> usize {
+        let consumed = cache.consumed;
+        // Blocks are in text order, so the ones the tail starts at are a suffix: dropping them
+        // costs the tail, not a pass over every block on every streamed frame.
+        let kept = cache
+            .blocks
+            .partition_point(|block| block.text_start < consumed);
+        cache.blocks.truncate(kept);
+        let mut first_rebuilt = cache.blocks.len();
+        let mut state = TranscriptParseState {
+            markdown: cache.markdown.clone(),
+            in_markdown: cache.in_markdown,
+            in_user_message_band: cache.in_user_message_band,
+            carried_style: cache.carried_style,
+            thinking: cache.thinking,
+            summary_card: cache.summary_card,
+            accumulated_ends_with_newline: cache.blocks.last().is_some_and(|block| {
+                block
+                    .content
+                    .rows
+                    .last()
+                    .is_some_and(widgets::text::is_blank_row)
+            }),
+        };
+        let tail = self.parse_transcript_blocks(
+            &self.text,
+            consumed,
+            self.text.len(),
+            &mut state,
+            key,
+            true,
+        );
+        let tail_was_empty = tail.is_empty();
+        cache.blocks.extend(tail);
+        if tail_was_empty && let Some(last) = cache.blocks.last_mut() {
+            // Nothing follows the retained block now, so it owns the transcript's final line.
+            last.set_lines(key.width, true);
+            // The retained block is the rebuilt one, so the line summaries must resume there.
+            first_rebuilt = first_rebuilt.saturating_sub(1);
+        }
+        cache.text_len = self.text.len();
+        cache.text_revision = self.text_revision;
+        cache.adopt_tail_state();
+        first_rebuilt
+    }
+
+    /// Re-renders the blocks whose tool details changed since they were cached, returning the index
+    /// of the first block it rebuilt.
+    fn refresh_render_cache_tool_details(
+        &self,
+        cache: &mut TranscriptLayout,
+        key: &RenderKey,
+    ) -> Option<usize> {
+        let mut first_rebuilt = None;
+        for index in 0..cache.blocks.len() {
+            let stale = cache.blocks[index].tools.iter().any(|tool| {
+                self.detail_revisions.get(&tool.id).copied().unwrap_or(0) != tool.revision
+            });
+            if !stale {
+                continue;
+            }
+            self.rerender_cached_block(cache, index, key);
+            first_rebuilt.get_or_insert(index);
+        }
+        first_rebuilt
+    }
+
+    /// Renders again the blocks of the tool cards `key` expands, collapses, or focuses differently
+    /// from `previous`, the key the layout was built with. Returns the index of the first block it
+    /// rebuilt.
+    fn refresh_render_cache_tool_cards(
+        &self,
+        cache: &mut TranscriptLayout,
+        previous: &RenderKey,
+        key: &RenderKey,
+    ) -> Option<usize> {
+        debug_assert!(previous.differs_only_in_toggles(key));
+        if previous.expanded == key.expanded && previous.focused == key.focused {
+            return None;
+        }
+        let mut first_rebuilt = None;
+        for index in 0..cache.blocks.len() {
+            let changed = cache.blocks[index]
+                .tools
+                .iter()
+                .any(|tool| previous.tool_card_changes(key, tool.id));
+            if !changed {
+                continue;
+            }
+            self.rerender_cached_block(cache, index, key);
+            first_rebuilt.get_or_insert(index);
+        }
+        first_rebuilt
+    }
+
+    /// Parses again the stretches of text whose thinking runs or summary cards `key` shows or
+    /// collapses differently from `previous`, the key the layout was built with.
+    ///
+    /// A collapsed run or card renders as one label and consumes its whole text, so toggling one
+    /// changes which blocks its stretch becomes. A stretch runs from the block its start marker is
+    /// in to the first block after it that starts outside it; when parsing the stretch again
+    /// arrives at that block in the state the block started from, every block after it is
+    /// unchanged and only the stretch is replaced. A stretch that reaches the open tail, or a
+    /// parse that arrives in another state, leaves the rest of the text to the tail refresh.
+    fn refresh_render_cache_regions(
+        &self,
+        cache: &mut TranscriptLayout,
+        previous: &RenderKey,
+        key: &RenderKey,
+    ) -> RegionRefresh {
+        if previous.hide_thinking != key.hide_thinking {
+            for block in &mut cache.blocks {
+                block.hide_thinking = key.hide_thinking;
+            }
+        }
+        let blocks = &cache.blocks;
+        let count = blocks.len();
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+
+        if previous.hide_thinking != key.hide_thinking
+            || previous.toggled_thinking != key.toggled_thinking
+        {
+            // The runs whose own toggle changed; a run the last block may still start has no
+            // upper bound to scan up to.
+            let flipped_runs =
+                symmetric_difference(&previous.toggled_thinking, &key.toggled_thinking);
+            let mut index = 0;
+            while index < count {
+                let runs_before = blocks[index].thinking_before.runs;
+                let starts_changed_run = match blocks.get(index + 1) {
+                    Some(next) => (runs_before..next.thinking_before.runs)
+                        .any(|run| previous.thinking_run_changes(key, run)),
+                    None => {
+                        previous.hide_thinking != key.hide_thinking
+                            || flipped_runs.iter().any(|run| *run >= runs_before)
+                    }
+                };
+                if !starts_changed_run {
+                    index += 1;
+                    continue;
+                }
+                let mut end = index + 1;
+                while end < count
+                    && blocks[end]
+                        .thinking_before
+                        .current
+                        .is_some_and(|run| previous.thinking_run_changes(key, run))
+                {
+                    end += 1;
+                }
+                regions.push((index, end));
+                index = end;
+            }
+        }
+
+        // `summary_cards_expanded` is the same under both keys, so a card changes exactly when
+        // its own toggle does.
+        let changed_cards =
+            symmetric_difference(&previous.toggled_summary_cards, &key.toggled_summary_cards);
+        for card in changed_cards {
+            // The first block holding the card's rows is the one its start marker is in, unless
+            // the parse was already inside the card there.
+            let Some(first) = blocks
+                .iter()
+                .position(|block| block.summary_card == Some(card))
+                .filter(|first| blocks[*first].summary_card_before != Some(card))
+            else {
+                return RegionRefresh::Rebuild;
+            };
+            let mut end = first + 1;
+            while end < count && blocks[end].summary_card_before == Some(card) {
+                end += 1;
+            }
+            regions.push((first, end));
+        }
+
+        regions.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (first, end) in regions {
+            match merged.last_mut() {
+                Some(last) if first < last.1 => last.1 = last.1.max(end),
+                _ => merged.push((first, end)),
+            }
+        }
+        // From the last stretch back, so splicing one leaves the indexes of those before it
+        // alone; a stretch handed to the tail refresh drops every block after its start.
+        let mut first_rebuilt = None;
+        let mut tail_from = None;
+        for &(first, end) in merged.iter().rev() {
+            first_rebuilt = Some(first);
+            if !self.splice_reparsed_region(cache, first, end, key) {
+                cache.blocks.truncate(first + 1);
+                tail_from = Some(first);
+            }
+        }
+        match tail_from {
+            Some(first) => {
+                cache.adopt_tail_state();
+                // The stretches spliced after the fallback all sit before it.
+                RegionRefresh::FromTail(first_rebuilt.unwrap_or(first))
+            }
+            None => RegionRefresh::Spliced(first_rebuilt),
+        }
+    }
+
+    /// Parses blocks `first..end` again under `key`, and replaces them with the result once the
+    /// parse arrives at the start of a cached block in the state that block started from. Returns
+    /// whether it did.
+    ///
+    /// The new parse can close its blocks elsewhere than the old one did: a run that opens again
+    /// ends with an end marker that starts a block of its own. Then the parse goes on to the next
+    /// cached block, a few blocks at most, before it leaves the rest to the tail refresh.
+    fn splice_reparsed_region(
+        &self,
+        cache: &mut TranscriptLayout,
+        first: usize,
+        mut end: usize,
+        key: &RenderKey,
+    ) -> bool {
+        /// How many cached blocks past the stretch the parse may go to line up again.
+        const MAX_EXTRA_BLOCKS: usize = 8;
+        let ends_with_blank_row = |block: &CachedBlock| {
+            block
+                .content
+                .rows
+                .last()
+                .is_some_and(widgets::text::is_blank_row)
+        };
+        let state_before =
+            |block: &CachedBlock, accumulated_ends_with_newline: bool| TranscriptParseState {
+                markdown: block.markdown_before.clone(),
+                in_markdown: block.in_markdown_before,
+                in_user_message_band: block.in_user_message_band_before,
+                carried_style: block.carried_style_before,
+                thinking: block.thinking_before,
+                summary_card: block.summary_card_before,
+                accumulated_ends_with_newline,
+            };
+        let starts_closed = first
+            .checked_sub(1)
+            .and_then(|previous| cache.blocks.get(previous))
+            .is_some_and(ends_with_blank_row);
+        let mut start = cache.blocks[first].text_start;
+        let mut state = state_before(&cache.blocks[first], starts_closed);
+        let mut parsed: Vec<CachedBlock> = Vec::new();
+        for _ in 0..=MAX_EXTRA_BLOCKS {
+            let Some(next) = cache.blocks.get(end) else {
+                return false;
+            };
+            let limit = next.text_start;
+            // A block at the very end only holds the closer of a segment still open, which
+            // belongs to the tail; a cached block before `end` that is still open continues
+            // into it.
+            if limit >= self.text.len() || !ends_with_blank_row(&cache.blocks[end - 1]) {
+                return false;
+            }
+            let mut blocks =
+                self.parse_transcript_blocks(&self.text, start, limit, &mut state, key, true);
+            if blocks.last().is_some_and(ends_with_blank_row)
+                && let Some(last) = blocks.last_mut()
+            {
+                // The parse stopped at `limit`, so it wrapped its last block as the transcript's
+                // last; blocks follow it here.
+                last.set_lines(key.width, false);
+            }
+            parsed.extend(blocks);
+            let next = &cache.blocks[end];
+            let closed = parsed.last().is_some_and(ends_with_blank_row);
+            if closed
+                && state.markdown == next.markdown_before
+                && state.in_markdown == next.in_markdown_before
+                && state.in_user_message_band == next.in_user_message_band_before
+                && state.carried_style == next.carried_style_before
+                && state.thinking == next.thinking_before
+                && state.summary_card == next.summary_card_before
+            {
+                let after = cache.blocks.split_off(end);
+                cache.blocks.truncate(first);
+                cache.blocks.extend(parsed);
+                cache.blocks.extend(after);
+                return true;
+            }
+            if !closed && let Some(open) = parsed.pop() {
+                // The parse stopped inside a block, which is parsed again from its start
+                // together with the next cached block.
+                start = open.text_start;
+                let open_starts_closed = parsed.last().map_or(starts_closed, ends_with_blank_row);
+                state = state_before(&open, open_starts_closed);
+            } else {
+                start = limit;
+            }
+            end += 1;
+        }
+        false
+    }
+
+    /// Renders block `index` again from its own text range, with the parse state it started from.
+    fn rerender_cached_block(&self, cache: &mut TranscriptLayout, index: usize, key: &RenderKey) {
+        let accumulated_ends_with_newline = index
+            .checked_sub(1)
+            .and_then(|previous| cache.blocks.get(previous))
+            .is_some_and(|block| {
+                block
+                    .content
+                    .rows
+                    .last()
+                    .is_some_and(widgets::text::is_blank_row)
+            });
+        let (content, tools) =
+            self.render_cached_block(&cache.blocks[index], key, accumulated_ends_with_newline);
+        let is_last = index + 1 == cache.blocks.len();
+        let block = &mut cache.blocks[index];
+        block.expanded = tools.iter().any(|tool| key.is_expanded(tool.id));
+        block.focused = tools.iter().any(|tool| key.focused == Some(tool.id));
+        block.content = content;
+        block.tools = tools;
+        block.set_lines(key.width, is_last);
+    }
+
+    /// The card rows of one tool detail.
+    ///
+    /// A card renders again whenever its block is rebuilt, and a full layout (a new width, a theme
+    /// or preference change) rebuilds every block, so the rows are not kept between layouts. The
+    /// collapsed card reads only the output rows it shows, which keeps a full layout cheap.
+    pub(crate) fn tool_card_rows(
+        &self,
+        detail_id: u64,
+        detail: &ToolCallDetails,
+        key: &RenderKey,
+    ) -> Arc<Vec<Line<'static>>> {
+        let expanded = key.is_expanded(detail_id);
+        let focused = key.focused == Some(detail_id);
+        let output_pad = crate::preferences::current().output_pad.min(1);
+        Arc::new(widgets::tool_card::render_with_inset(
+            detail,
+            expanded,
+            focused,
+            key.width,
+            key.workspace_root.as_deref(),
+            &key.tool_details_key,
+            output_pad,
+        ))
+    }
+
+    /// Re-renders a single block by replaying the parse over its own text range.
+    fn render_cached_block(
+        &self,
+        block: &CachedBlock,
+        key: &RenderKey,
+        accumulated_ends_with_newline: bool,
+    ) -> (BlockRows, Vec<CachedToolDetail>) {
+        let mut state = TranscriptParseState {
+            markdown: block.markdown_before.clone(),
+            in_markdown: block.in_markdown_before,
+            in_user_message_band: block.in_user_message_band_before,
+            carried_style: block.carried_style_before,
+            thinking: block.thinking_before,
+            summary_card: block.summary_card_before,
+            accumulated_ends_with_newline,
+        };
+        let blocks = self.parse_transcript_blocks(
+            &self.text,
+            block.text_start,
+            block.text_end,
+            &mut state,
+            key,
+            false,
+        );
+        let mut content = BlockRows::default();
+        let mut tools = Vec::new();
+        for block in &blocks {
+            for tool in &block.tools {
+                tools.push(CachedToolDetail {
+                    line_offset: tool.line_offset + content.rows.len().saturating_sub(1),
+                    ..tool.clone()
+                });
+            }
+            content.append(block.content.rows.clone(), block.content.band.clone());
+        }
+        (content, tools)
+    }
+
+    /// Drop every preview already recorded, so a settings change that disables images also
+    /// clears the rows a resumed history brought in.
+    pub(crate) fn clear_image_previews(&mut self) {
+        if self.inline_previews.is_empty()
+            && self.image_preview_count == 0
+            && self
+                .tool_details
+                .values()
+                .all(|detail| detail.image_previews.is_empty())
+        {
+            return;
+        }
+        for index in 0..self.inline_previews.len() {
+            let marker = transcript_image_marker(index);
+            self.text = self.text.replace(&marker, "");
+        }
+        self.inline_previews.clear();
+        for detail in self.tool_details.values_mut() {
+            detail.image_previews.clear();
+        }
+        self.image_preview_count = 0;
+        self.note_text_change();
+        // A card can paint the previews of its own result, and no detail revision reports their
+        // removal, so the rendered rows are dropped instead of rebuilt from the cache.
+        self.drop_render_cache();
+    }
+
+    /// Drops every cache of rendered rows, so the next frame reads the transcript again.
+    pub(crate) fn drop_render_cache(&mut self) {
+        self.layout.borrow_mut().take();
+    }
+}
+
+/// What parsing again the stretches of text a thinking or summary card toggle changed did to the
+/// layout.
+pub(crate) enum RegionRefresh {
+    /// Every stretch was replaced in place; the first block rebuilt, if any was.
+    Spliced(Option<usize>),
+    /// A stretch could not be replaced on its own, so the blocks after its start were dropped for
+    /// the tail refresh to parse again; the first block rebuilt.
+    FromTail(usize),
+    /// A toggled summary card is not where the blocks say a card starts, so the whole transcript
+    /// is laid out again.
+    Rebuild,
+}
+
+/// The items in exactly one of `first` and `second`.
+fn symmetric_difference<T: Copy + PartialEq>(first: &[T], second: &[T]) -> Vec<T> {
+    first
+        .iter()
+        .filter(|item| !second.contains(item))
+        .chain(second.iter().filter(|item| !first.contains(item)))
+        .copied()
+        .collect()
+}
+
+/// Everything that changes how a block renders; a mismatch rebuilds the whole cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RenderKey {
+    pub(crate) width: usize,
+    pub(crate) hide_thinking: bool,
+    /// Thinking runs whose visibility is flipped from `hide_thinking`, sorted.
+    pub(crate) toggled_thinking: Vec<usize>,
+    /// Whether summary cards start expanded; their own toggles flip that default.
+    pub(crate) summary_cards_expanded: bool,
+    /// Summary cards whose expansion is flipped from `summary_cards_expanded`, sorted by id.
+    pub(crate) toggled_summary_cards: Vec<EntryId>,
+    pub(crate) tool_details_key: String,
+    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) expanded: Vec<u64>,
+    pub(crate) all_tool_details_expanded: bool,
+    pub(crate) focused: Option<u64>,
+    /// The palette the rows were painted in: cached spans hold resolved colours, so a theme
+    /// preview, save, or reload has to lay the transcript out again.
+    pub(crate) theme_generation: u64,
+    /// The preferences the rows were rendered with, such as the code-block indent, the mermaid
+    /// mode, and the output padding.
+    pub(crate) preferences_generation: u64,
+}
+
+impl RenderKey {
+    pub(crate) fn new(request: &TranscriptRenderRequest<'_>) -> Self {
+        let mut expanded = request.expanded.iter().copied().collect::<Vec<_>>();
+        expanded.sort_unstable();
+        let mut toggled = request.toggled_thinking.iter().copied().collect::<Vec<_>>();
+        toggled.sort_unstable();
+        // `EntryId` has no ordering of its own; the ids sort by their text so the key stays stable
+        // across the unordered set it was read from.
+        let mut toggled_summary_cards = request
+            .toggled_summary_cards
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        toggled_summary_cards.sort_by_key(EntryId::to_string);
+        Self {
+            width: request.width,
+            hide_thinking: request.hide_thinking,
+            toggled_thinking: toggled,
+            summary_cards_expanded: request.summary_cards_expanded,
+            toggled_summary_cards,
+            tool_details_key: request.tool_details_key.to_owned(),
+            workspace_root: request.workspace_root.map(Path::to_path_buf),
+            expanded,
+            all_tool_details_expanded: request.all_tool_details_expanded,
+            focused: request.focused,
+            theme_generation: theme::generation(),
+            preferences_generation: preferences::generation(),
+        }
+    }
+
+    pub(crate) fn is_expanded(&self, detail_id: u64) -> bool {
+        self.all_tool_details_expanded || self.expanded.binary_search(&detail_id).is_ok()
+    }
+
+    /// Whether laying the transcript out with `other` only changes which tool cards are expanded or
+    /// focused, and which thinking runs and summary cards show their content.
+    ///
+    /// Only a card's own rows read the first two, so the blocks of the cards that changed are the
+    /// only ones to render again; a run or card that is shown or collapsed changes the blocks of
+    /// its own stretch of the text, which can be found and parsed again on their own. Expanding
+    /// every tool detail also repaints the `!` command blocks, which carry no card, so it lays the
+    /// whole transcript out again.
+    fn differs_only_in_toggles(&self, other: &Self) -> bool {
+        // Destructured so a new field has to say whether it is a toggle.
+        let Self {
+            width,
+            hide_thinking: _,
+            toggled_thinking: _,
+            summary_cards_expanded,
+            toggled_summary_cards: _,
+            tool_details_key,
+            workspace_root,
+            expanded: _,
+            all_tool_details_expanded,
+            focused: _,
+            theme_generation,
+            preferences_generation,
+        } = self;
+        *width == other.width
+            && *summary_cards_expanded == other.summary_cards_expanded
+            && *tool_details_key == other.tool_details_key
+            && *workspace_root == other.workspace_root
+            && *all_tool_details_expanded == other.all_tool_details_expanded
+            && *theme_generation == other.theme_generation
+            && *preferences_generation == other.preferences_generation
+    }
+
+    /// Whether thinking run `run` shows its content under one of the keys and not the other.
+    fn thinking_run_changes(&self, other: &Self, run: usize) -> bool {
+        self.shows_thinking_content(run) != other.shows_thinking_content(run)
+    }
+
+    /// Whether the card of `detail_id` renders differently under `other`.
+    fn tool_card_changes(&self, other: &Self, detail_id: u64) -> bool {
+        self.is_expanded(detail_id) != other.is_expanded(detail_id)
+            || (self.focused == Some(detail_id)) != (other.focused == Some(detail_id))
+    }
+
+    /// Whether thinking run `run` renders its content, `hide_thinking` flipped by its own toggle.
+    pub(crate) fn shows_thinking_content(&self, run: usize) -> bool {
+        !self.hide_thinking != self.toggled_thinking.binary_search(&run).is_ok()
+    }
+
+    /// Whether summary card `card` renders its content, `summary_cards_expanded` flipped by its
+    /// own toggle.
+    pub(crate) fn shows_summary_card_content(&self, card: EntryId) -> bool {
+        self.summary_cards_expanded != self.toggled_summary_cards.contains(&card)
+    }
+}

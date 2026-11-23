@@ -1,0 +1,493 @@
+//! Tool call titles, summaries, bash blocks and tool output trimming.
+
+use super::*;
+
+pub(crate) struct ToolCallDetails {
+    pub(crate) name: String,
+    pub(crate) input: Value,
+    pub(crate) output: Option<String>,
+    /// The `\n` bytes in `output`, kept as the deltas arrive so the tail trim does not recount the
+    /// output on every one of them.
+    pub(crate) output_newlines: usize,
+    pub(crate) preview_details: Option<Value>,
+    pub(crate) result_details: Option<Value>,
+    pub(crate) finished: bool,
+    pub(crate) output_truncated: bool,
+    pub(crate) image_previews: Vec<Vec<Line<'static>>>,
+    pub(crate) is_error: bool,
+    pub(crate) duration_ms: Option<u64>,
+}
+
+/// One finished `!` command, painted as pi's bordered block.
+#[derive(Clone, Debug)]
+pub(crate) struct BashBlock {
+    pub(crate) command: String,
+    pub(crate) output: String,
+    pub(crate) is_error: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) full_output_path: Option<String>,
+    pub(crate) exclude_from_context: bool,
+    pub(crate) truncated: bool,
+}
+
+/// The rows of one finished `!` command: pi's `BashExecutionComponent` box with the command, the
+/// last 20 output rows, the hidden-line count, and the exit/cancel/truncation notice.
+pub(crate) fn bash_block_rows(
+    block: &BashBlock,
+    width: usize,
+    expanded: bool,
+    expand_key: &str,
+) -> Vec<Line<'static>> {
+    let color = if block.exclude_from_context {
+        "dim"
+    } else {
+        "bashMode"
+    };
+    let width = width.max(1);
+    let rule = || text::line(vec![text::span(theme::fg(color), "─".repeat(width))]);
+    let mut header = text::span(
+        theme::fg(color),
+        format!("$ {}", sanitize_single_line(&block.command)),
+    );
+    header.style = header.style.add_modifier(Modifier::BOLD);
+    let mut rows = vec![rule(), text::line(vec![header])];
+    let output = sanitize_terminal_text(&block.output);
+    let lines = output.lines().collect::<Vec<_>>();
+    let hidden = lines.len().saturating_sub(20);
+    let visible = if expanded {
+        lines.as_slice()
+    } else {
+        &lines[lines.len().saturating_sub(20)..]
+    };
+    if !visible.is_empty() {
+        rows.push(Line::default());
+        for line in visible {
+            rows.push(text::line(vec![text::span(
+                theme::fg("muted"),
+                (*line).to_owned(),
+            )]));
+        }
+    }
+    let mut status = Vec::new();
+    if hidden > 0 {
+        status.push(text::line(vec![text::span(
+            theme::fg("muted"),
+            if expanded {
+                format!("({expand_key} to collapse)")
+            } else {
+                format!("... {hidden} more lines ({expand_key} to expand)")
+            },
+        )]));
+    }
+    if block.cancelled {
+        status.push(text::line(vec![text::span(
+            theme::fg("warning"),
+            "(cancelled)",
+        )]));
+    } else if block.is_error
+        && let Some(code) = block.exit_code
+    {
+        status.push(text::line(vec![text::span(
+            theme::fg("error"),
+            format!("(exit {code})"),
+        )]));
+    }
+    if block.truncated
+        && let Some(path) = block.full_output_path.as_deref()
+    {
+        status.push(text::line(vec![text::span(
+            theme::fg("warning"),
+            format!("Output truncated. Full output: {path}"),
+        )]));
+    }
+    if !status.is_empty() {
+        rows.push(Line::default());
+        rows.extend(status);
+    }
+    rows.push(rule());
+    rows
+}
+
+fn compact_tool_summary(value: &str) -> String {
+    const MAX_GRAPHEMES: usize = 160;
+    let mut graphemes = value.graphemes(true);
+    let mut summary = String::new();
+    for grapheme in graphemes.by_ref().take(MAX_GRAPHEMES) {
+        summary.push_str(&sanitize_single_line(grapheme));
+    }
+    if graphemes.next().is_some() {
+        summary.push('…');
+    }
+    summary
+}
+
+fn tool_render_limit(input: &Value) -> Option<String> {
+    let value = input.get("limit").filter(|value| !value.is_null())?;
+    parse_render_number(value)
+        .and_then(|limit| limit.is_finite().then(|| format!("{}", limit as u64)))
+}
+
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+pub(crate) fn shorten_display_path(
+    path: &str,
+    workspace_root: Option<&Path>,
+    home: Option<&Path>,
+) -> String {
+    if path.is_empty() || path == "~" || path.starts_with("~/") {
+        return path.to_owned();
+    }
+    let path_buf = Path::new(path);
+    if !path_buf.is_absolute() {
+        return path.to_owned();
+    }
+    if let Some(root) = workspace_root {
+        if path_buf == root {
+            return ".".to_owned();
+        }
+        if let Ok(relative) = path_buf.strip_prefix(root)
+            && !relative.as_os_str().is_empty()
+        {
+            return relative.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(home) = home {
+        if path_buf == home {
+            return "~".to_owned();
+        }
+        if let Ok(relative) = path_buf.strip_prefix(home)
+            && !relative.as_os_str().is_empty()
+        {
+            return format!("~/{}", relative.to_string_lossy());
+        }
+    }
+    path.to_owned()
+}
+
+pub(crate) fn shorten_paths_in_text(
+    text: &str,
+    workspace_root: Option<&Path>,
+    home: Option<&Path>,
+) -> String {
+    let mut shortened = text.to_owned();
+    if let Some(root) = workspace_root {
+        let root = root.to_string_lossy();
+        let root = root.trim_end_matches(['/', '\\']);
+        if !root.is_empty() {
+            shortened = shortened.replace(&format!("{root}/"), "");
+            shortened = shortened.replace(&format!("{root}\\"), "");
+        }
+    }
+    if let Some(home) = home {
+        let home_text = home.to_string_lossy();
+        let home_text = home_text.trim_end_matches(['/', '\\']);
+        if !home_text.is_empty() {
+            shortened = shortened.replace(&format!("{home_text}/"), "~/");
+            shortened = shortened.replace(&format!("{home_text}\\"), "~\\");
+            if shortened == home_text {
+                shortened = "~".to_owned();
+            }
+        }
+    }
+    shortened
+}
+
+fn tool_render_path(input: &Value, workspace_root: Option<&Path>) -> String {
+    input
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            compact_tool_summary(&shorten_display_path(
+                path,
+                workspace_root,
+                home_dir().as_deref(),
+            ))
+        })
+        .unwrap_or_else(|| ".".to_owned())
+}
+
+/// One painted part of a tool card title.
+///
+/// pi's call renderers color the tool name, the path or search pattern and a read line range in
+/// separate tokens, so the title keeps its parts apart: the card paints them as spans and the
+/// plain summary joins the same text.
+pub(crate) struct ToolTitleSegment {
+    pub(crate) token: &'static str,
+    pub(crate) bold: bool,
+    pub(crate) text: String,
+}
+
+pub(crate) fn tool_title_segments(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+) -> Vec<ToolTitleSegment> {
+    let home = home_dir();
+    let shorten = |path: &str| {
+        compact_tool_summary(&shorten_display_path(path, workspace_root, home.as_deref()))
+    };
+    let name = |name: &str| ToolTitleSegment {
+        token: "toolTitle",
+        bold: true,
+        text: name.to_owned(),
+    };
+    let path = || ToolTitleSegment {
+        token: "accent",
+        bold: false,
+        text: format!(
+            " {}",
+            detail
+                .input
+                .get("path")
+                .and_then(Value::as_str)
+                .map(shorten)
+                .unwrap_or_else(|| "?".to_owned())
+        ),
+    };
+    let pattern = || {
+        detail
+            .input
+            .get("pattern")
+            .and_then(Value::as_str)
+            .map(compact_tool_summary)
+            .unwrap_or_else(|| "?".to_owned())
+    };
+    let limit = |prefix: &str, suffix: &str| {
+        tool_render_limit(&detail.input).map(|limit| ToolTitleSegment {
+            token: "toolOutput",
+            bold: false,
+            text: format!("{prefix}{limit}{suffix}"),
+        })
+    };
+    let plain = |text: String| {
+        vec![ToolTitleSegment {
+            token: "toolTitle",
+            bold: false,
+            text,
+        }]
+    };
+    match detail.name.as_str() {
+        "bash" => plain(bash_call_summary(detail, workspace_root)),
+        "read" => {
+            let mut segments = vec![name("read"), path()];
+            let range = read_line_range_suffix(&detail.input);
+            if !range.is_empty() {
+                segments.push(ToolTitleSegment {
+                    token: "warning",
+                    bold: false,
+                    text: range,
+                });
+            }
+            segments
+        }
+        "edit" | "write" => vec![name(&detail.name), path()],
+        "find" => {
+            let mut segments = vec![
+                name("find"),
+                ToolTitleSegment {
+                    token: "accent",
+                    bold: false,
+                    text: format!(" {}", pattern()),
+                },
+                ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" in {}", tool_render_path(&detail.input, workspace_root)),
+                },
+            ];
+            segments.extend(limit(" (limit ", ")"));
+            segments
+        }
+        "grep" => {
+            let mut segments = vec![
+                name("grep"),
+                ToolTitleSegment {
+                    token: "accent",
+                    bold: false,
+                    text: format!(" /{}/", pattern()),
+                },
+                ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" in {}", tool_render_path(&detail.input, workspace_root)),
+                },
+            ];
+            if let Some(glob) = detail
+                .input
+                .get("glob")
+                .and_then(Value::as_str)
+                .filter(|glob| !glob.is_empty())
+            {
+                segments.push(ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" ({})", compact_tool_summary(glob)),
+                });
+            }
+            segments.extend(limit(" limit ", ""));
+            segments
+        }
+        "ls" => {
+            let mut segments = vec![
+                name("ls"),
+                ToolTitleSegment {
+                    token: "accent",
+                    bold: false,
+                    text: format!(" {}", tool_render_path(&detail.input, workspace_root)),
+                },
+            ];
+            segments.extend(limit(" (limit ", ")"));
+            segments
+        }
+        _ => plain(sanitize_single_line(&detail.name)),
+    }
+}
+
+/// The tool card title line in pi's segmented call style: the tool name bold, paths and patterns
+/// in `accent`, and a read line range in `warning`.
+pub(crate) fn tool_call_title(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+) -> Line<'static> {
+    text::line(
+        tool_title_segments(detail, workspace_root)
+            .into_iter()
+            .map(|segment| {
+                let style = theme::fg(segment.token);
+                let style = if segment.bold {
+                    style.add_modifier(Modifier::BOLD)
+                } else {
+                    style
+                };
+                text::span(style, segment.text)
+            })
+            .collect(),
+    )
+}
+
+/// The title's text alone, for the places that only compare or search it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn tool_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> String {
+    tool_title_segments(detail, workspace_root)
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect()
+}
+
+fn bash_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> String {
+    let home = home_dir();
+    detail
+        .input
+        .get("command")
+        .and_then(Value::as_str)
+        .map(|command| {
+            format!(
+                "$ {}",
+                compact_tool_summary(&shorten_paths_in_text(
+                    command,
+                    workspace_root,
+                    home.as_deref()
+                ))
+            )
+        })
+        .unwrap_or_else(|| sanitize_single_line(&detail.name))
+}
+
+/// The `lines()` count of an output whose `\n` bytes are already counted.
+fn tool_output_line_count(output: &str, newlines: usize) -> usize {
+    if output.is_empty() {
+        0
+    } else if output.ends_with('\n') {
+        newlines
+    } else {
+        newlines.saturating_add(1)
+    }
+}
+
+/// How many `\n` bytes `output` holds; the one scan a fresh output needs.
+pub(crate) fn count_output_newlines(output: &str) -> usize {
+    output.bytes().filter(|byte| *byte == b'\n').count()
+}
+
+/// Trims the streamed tool output to the newest bytes and lines.
+///
+/// `newlines` is the number of `\n` bytes in `output`, tracked as the deltas arrive, so the check
+/// costs a comparison instead of a walk over up to `MAX_TOOL_OUTPUT_UPDATE_BYTES` on every delta.
+pub(crate) fn trim_tool_output_tail(output: &mut String, newlines: &mut usize) -> bool {
+    let mut removed_output = false;
+    if output.len() > MAX_TOOL_OUTPUT_UPDATE_BYTES {
+        let mut start = output.len() - MAX_TOOL_OUTPUT_UPDATE_BYTES;
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        if let Some(newline) = output[start..].find('\n') {
+            start += newline + 1;
+        }
+        *newlines = newlines.saturating_sub(count_output_newlines(&output[..start]));
+        output.drain(..start);
+        removed_output = true;
+    }
+
+    let excess_lines =
+        tool_output_line_count(output, *newlines).saturating_sub(MAX_TOOL_OUTPUT_UPDATE_LINES);
+    if excess_lines > 0 {
+        let mut start = 0;
+        let mut removed_newlines = 0usize;
+        for _ in 0..excess_lines {
+            let Some(newline) = output[start..].find('\n') else {
+                break;
+            };
+            start += newline + 1;
+            removed_newlines += 1;
+        }
+        if start > 0 {
+            *newlines = newlines.saturating_sub(removed_newlines);
+            output.drain(..start);
+            removed_output = true;
+        }
+    }
+    removed_output
+}
+
+pub(crate) fn read_line_range_suffix(input: &Value) -> String {
+    let offset_arg = input.get("offset").filter(|value| !value.is_null());
+    let limit_arg = input.get("limit").filter(|value| !value.is_null());
+    let offset = offset_arg.and_then(parse_render_number);
+    let limit = limit_arg.and_then(parse_render_number);
+    if offset_arg.is_some() && offset.is_none() || limit_arg.is_some() && limit.is_none() {
+        return String::new();
+    }
+    if offset_arg.is_none() && limit_arg.is_none() {
+        return String::new();
+    }
+    let start = offset.unwrap_or(1.0);
+    if !start.is_finite() {
+        return String::new();
+    }
+    let Some(limit) = limit else {
+        return format!(":{start}");
+    };
+    if !limit.is_finite() {
+        return String::new();
+    }
+    let end = start + limit - 1.0;
+    if end == 0.0 {
+        format!(":{start}")
+    } else {
+        format!(":{start}-{end}")
+    }
+}
+
+fn parse_render_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(value) if !value.trim().is_empty() => value.trim().parse().ok(),
+        _ => None,
+    }
+}

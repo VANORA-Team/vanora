@@ -1,0 +1,1646 @@
+//! Creating, resuming, forking, and navigating persisted `AgentSession`
+//! branches.
+
+use super::*;
+
+/// Where a new session branch should end relative to a selected entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionForkPosition {
+    Before,
+    At,
+}
+
+/// Result of forking a persisted session at a conversation entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionForkResult {
+    pub session_id: SessionId,
+    pub selected_text: Option<String>,
+    pub selected_images: Vec<ImageContent>,
+}
+
+/// Options for navigating within a session tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigateTreeOptions {
+    /// Summarize the abandoned path before switching leaves.
+    #[serde(default)]
+    pub summarize: bool,
+    /// Additional focus, or a replacement prompt when `replace_instructions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instructions: Option<String>,
+    /// Replace the built-in summary instructions instead of appending to them.
+    #[serde(default)]
+    pub replace_instructions: bool,
+    /// Label applied to the summary entry, or to the target without a summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Outcome of navigating within a session tree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavigateTreeResult {
+    /// Text that should be placed in the editor when the target is a user
+    /// message. Navigating to a user message installs its parent as the leaf.
+    pub editor_text: Option<String>,
+    /// The persisted branch summary, when one was generated.
+    pub summary_entry: Option<SessionEntry>,
+}
+
+/// Prepare a run configuration for resuming a persisted session branch.
+/// Model-change entries take precedence over the session header, and only the
+/// selected model identity is persisted; provider credentials are resolved
+/// again from the active runtime configuration.
+pub async fn restore_session_run_config(
+    base: &RunConfig,
+    snapshot: &vanora_session::SessionSnapshot,
+) -> Result<RunConfig> {
+    let Some(selection) = persisted_model_selection(snapshot)? else {
+        return Ok(base.clone());
+    };
+    let same_provider = base.provider.id() == selection.provider;
+    // The session header records the effective API. A startup model outside
+    // the catalog can infer that API from a provider with a single choice.
+    if !selection.from_model_change
+        && same_provider
+        && base.model == selection.model_id
+        && selection.api.as_deref().is_none_or(|api| match base.api {
+            Some(current) => current.as_str() == api,
+            None => matches!(base.provider.chat_apis().as_slice(), [only_api] if only_api.as_str() == api),
+        })
+    {
+        return Ok(base.clone());
+    }
+
+    let model_config = ModelConfig::load_default_shared()?;
+    let explicit_api_key = same_provider
+        .then(|| base.api_key_override.clone())
+        .flatten();
+    let base_url_override = same_provider
+        .then_some(base.base_url_override.as_deref())
+        .flatten();
+    let (provider, model, auth) = configured_model_for_selection(
+        &model_config,
+        &selection.provider,
+        &selection.model_id,
+        explicit_api_key,
+        base_url_override,
+    )
+    .await?;
+    let api = selection
+        .api
+        .as_deref()
+        .unwrap_or(&model.api)
+        .parse::<ProviderApi>()?;
+    if !provider.chat_apis().contains(&api) {
+        anyhow::bail!("provider {} does not use chat API {api}", provider.id());
+    }
+    let project_from_auth = auth
+        .request_options
+        .env
+        .as_ref()
+        .and_then(|values| {
+            values
+                .get("GOOGLE_CLOUD_PROJECT")
+                .or_else(|| values.get("GCLOUD_PROJECT"))
+        })
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let location_from_auth = auth
+        .request_options
+        .env
+        .as_ref()
+        .and_then(|values| values.get("GOOGLE_CLOUD_LOCATION"))
+        .filter(|value| !value.is_empty())
+        .cloned();
+
+    let mut config = base.clone();
+    config.provider = provider;
+    config.api = Some(api);
+    config.model = model.id;
+    config.api_key = auth.api_key;
+    config.api_key_override = if same_provider {
+        base.api_key_override.clone()
+    } else {
+        None
+    };
+    config.base_url_override = if same_provider {
+        base.base_url_override.clone()
+    } else {
+        None
+    };
+    config.base_url = config.base_url_override.clone().or(auth.base_url);
+    config.google_cloud_project = if same_provider {
+        base.google_cloud_project.clone().or(project_from_auth)
+    } else {
+        project_from_auth
+    }
+    .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+    .or_else(|| std::env::var("GCLOUD_PROJECT").ok());
+    config.google_cloud_location = if same_provider {
+        base.google_cloud_location.clone().or(location_from_auth)
+    } else {
+        location_from_auth
+    }
+    .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
+    let configured_reasoning = auth.request_options.reasoning;
+    config.request_options =
+        merge_provider_request_options(&base.request_options, auth.request_options);
+    apply_thinking_selection(
+        &mut config.request_options,
+        config.thinking_selection,
+        configured_reasoning,
+    );
+    Ok(config)
+}
+
+/// Prepare and validate a new fork at `fork_at` without writing the branch
+/// first. This lets callers catch model/auth, provider-client, tool-directory,
+/// and persisted-entry errors before creating a child session.
+pub async fn restore_fork_run_config(
+    base: &RunConfig,
+    source: &SessionSnapshot,
+    fork_at: Option<EntryId>,
+) -> Result<RunConfig> {
+    let (config, _) = validate_fork_preview(base, source, fork_at).await?;
+    Ok(config)
+}
+
+/// Prepare a fork and the optional thinking entry to commit with its history.
+/// This applies the same explicit thinking override as [`AgentSession::resume`].
+pub async fn prepare_session_fork(
+    base: &RunConfig,
+    source: &SessionSnapshot,
+    fork_at: Option<EntryId>,
+) -> Result<(RunConfig, Option<(String, Value)>)> {
+    let (config, preview) = validate_fork_preview(base, source, fork_at).await?;
+    let stored_selection = persisted_thinking_selection(&preview)?;
+    let extra_entry = if config.thinking_selection == stored_selection {
+        None
+    } else {
+        thinking_selection_entry(config.thinking_selection)
+            .map(|data| ("thinking_level_change".to_owned(), data))
+    };
+    Ok((config, extra_entry))
+}
+
+pub(crate) async fn validate_fork_preview(
+    base: &RunConfig,
+    source: &SessionSnapshot,
+    fork_at: Option<EntryId>,
+) -> Result<(RunConfig, SessionSnapshot)> {
+    let entries = match fork_at {
+        Some(entry_id) => source.branch_to(entry_id)?.into_iter().cloned().collect(),
+        None => Vec::new(),
+    };
+    let preview = SessionSnapshot {
+        id: source.id,
+        created_at_ms: source.created_at_ms,
+        metadata: source.metadata.clone(),
+        entries,
+        active_leaf: fork_at,
+    };
+    let mut config = restore_session_run_config(base, &preview).await?;
+    apply_session_working_directory(&mut config, &preview, preview.id, false);
+    decode_persisted_session(&preview)?;
+    let _probe = AgentSession::new(config.clone())?;
+    Ok((config, preview))
+}
+
+impl AgentSession {
+    /// Create a persistent conversation in the supplied Vanora session store.
+    /// Provider credentials are never included in session metadata.
+    pub fn create(config: impl Into<SessionStartConfig>, store: SessionStore) -> Result<Self> {
+        Self::create_with_parent(config, store, None)
+    }
+
+    /// Create a persistent conversation and optionally record its parent
+    /// session in the metadata.
+    pub fn create_with_parent(
+        config: impl Into<SessionStartConfig>,
+        store: SessionStore,
+        parent_session: Option<&str>,
+    ) -> Result<Self> {
+        Self::create_persisted(config.into(), store, parent_session, None)
+    }
+
+    /// Create a persistent conversation at a reserved ID. The initial
+    /// thinking selection is committed with the session's creation.
+    pub fn create_with_id(
+        config: impl Into<SessionStartConfig>,
+        store: SessionStore,
+        id: SessionId,
+    ) -> Result<Self> {
+        Self::create_persisted(config.into(), store, None, Some(id))
+    }
+
+    pub(crate) fn create_persisted(
+        config: SessionStartConfig,
+        store: SessionStore,
+        parent_session: Option<&str>,
+        reserved_id: Option<SessionId>,
+    ) -> Result<Self> {
+        let defaults = config.defaults;
+        let mut session = Self::new(config)?;
+        let metadata = session_metadata(
+            &session.provider,
+            defaults,
+            parent_session,
+            &session.tool_dir,
+        );
+        if let Some(id) = reserved_id {
+            // A caller that reserves an id (the server's create-session RPC)
+            // expects the file to be addressable immediately.
+            let initial_entry = thinking_selection_entry(session.thinking_selection)
+                .map(|data| ("thinking_level_change".to_owned(), data));
+            let snapshot = store.create_with_id(id, metadata, initial_entry)?;
+            *session
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+            session.persistence = Some(Persistence::existing(store, id));
+        } else {
+            let id = SessionId::new();
+            {
+                let mut snapshot = session
+                    .read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                snapshot.id = id;
+                snapshot.metadata = metadata;
+            }
+            session.persistence = Some(Persistence::pending(store, id));
+        }
+        session.sync_session_name_state(None);
+        Ok(session)
+    }
+
+    /// Resume the active branch of a persistent Vanora conversation.
+    ///
+    /// The session's recorded working directory replaces `config.tool_dir`
+    /// unless the caller uses [`AgentSession::resume_with_tool_dir`]. Sessions
+    /// written before working directories were recorded keep the current
+    /// directory and emit a warning.
+    pub fn resume(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
+        Self::resume_inner(config, store, id, false)
+    }
+
+    /// Resume a session while explicitly keeping the caller's tool directory.
+    pub fn resume_with_tool_dir(
+        config: RunConfig,
+        store: SessionStore,
+        id: SessionId,
+    ) -> Result<Self> {
+        Self::resume_inner(config, store, id, true)
+    }
+
+    pub(crate) fn resume_inner(
+        mut config: RunConfig,
+        store: SessionStore,
+        id: SessionId,
+        explicit_tool_dir: bool,
+    ) -> Result<Self> {
+        let snapshot = store.continue_active(id)?;
+        apply_session_working_directory(&mut config, &snapshot, id, explicit_tool_dir);
+        let session_name = snapshot.display_name().map(str::to_owned);
+        let persisted_selection = persisted_thinking_selection(&snapshot)?;
+        let requested_selection = config.thinking_selection;
+        config.thinking_selection = match requested_selection {
+            ThinkingSelection::Unspecified => persisted_selection,
+            explicit => explicit,
+        };
+        let (messages, retry_excluded_messages, goal, todos, plan, codemode_store, settings) =
+            decode_persisted_session(&snapshot)?;
+
+        let mut session = Self::new(config.with_session_defaults(settings))?;
+        let selection_changed = requested_selection != ThinkingSelection::Unspecified
+            && session.thinking_selection() != persisted_selection;
+        session.messages = messages;
+        session.retry_excluded_messages = retry_excluded_messages;
+        session.goal = goal;
+        session.todos = todos;
+        session.permission.plan = plan;
+        if session.permission.plan.is_active() {
+            session.permission.preset = PermissionPreset::ReadOnly;
+        }
+        session.permission_mode = crate::tools::permission_mode_for(&session.permission);
+        session.sync_command_executor();
+        session.codemode_store = codemode_store;
+        *session
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        session.persistence = Some(Persistence::existing(store, id));
+        session.sync_session_name_state(session_name);
+        if selection_changed {
+            session.persist_current_thinking_selection()?;
+        }
+        Ok(session)
+    }
+
+    /// Replace this conversation with a new empty session while preserving its
+    /// provider, tool, and permission configuration. Persisted sessions are
+    /// created in the same store and retain an optional parent reference.
+    pub fn new_session(&mut self, parent_session: Option<&str>) -> Result<Option<SessionId>> {
+        let queue = self.queue.snapshot();
+        if queue.running {
+            anyhow::bail!("cannot create a new session while its agent is running");
+        }
+        let active_background_tasks = self.background_subagents.active_count();
+        if active_background_tasks > 0 {
+            anyhow::bail!(
+                "cannot create a new session while {active_background_tasks} background subagent task(s) are active; cancel them and wait for a terminal status first"
+            );
+        }
+
+        let defaults = SessionDefaults {
+            steering_mode: queue.steering_mode,
+            follow_up_mode: queue.follow_up_mode,
+            auto_compaction_enabled: self.auto_compaction_enabled,
+            auto_retry_enabled: self.auto_retry_enabled,
+            codemode_mode: self.subagent_config.codemode_mode,
+            codemode_inline_budget: self.subagent_config.codemode_inline_budget,
+            retry_max_retries: self.retry_policy.max_retries,
+            retry_base_delay_ms: self.retry_policy.base_delay_ms,
+            retry_max_agent_delay_ms: self.retry_policy.max_agent_delay_ms,
+            compaction_reserve_tokens: self.compaction_settings.reserve_tokens,
+            compaction_keep_recent_tokens: self.compaction_settings.keep_recent_tokens,
+        };
+        let metadata = session_metadata(&self.provider, defaults, parent_session, &self.tool_dir);
+        let snapshot = empty_session_snapshot(metadata);
+        let new_persistence = self
+            .persistence
+            .as_ref()
+            .map(|persistence| Persistence::pending(persistence.store.clone(), snapshot.id));
+
+        self.background_subagents.cancel_all();
+        self.command_executor.reset_sessions();
+        self.queue.clear_queue();
+        self.messages.clear();
+        self.retry_excluded_messages.clear();
+        self.goal = GoalState::default();
+        self.todos = TodoState::default();
+        let mut preset = self.permission.preset;
+        self.permission.plan.deactivate(&mut preset);
+        self.permission.preset = preset;
+        self.permission.plan = PlanState::default();
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        self.sync_command_executor();
+        self.codemode_store.clear();
+        self.session_allowed_tools.clear();
+        self.invalidate_context_usage();
+        *self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        self.persistence = new_persistence;
+        self.sync_session_name_state(None);
+        self.persist_current_thinking_selection()?;
+        Ok(self.persistence.as_ref().map(|persistence| persistence.id))
+    }
+
+    /// Fork this session into an independent persisted branch. The source
+    /// session is unchanged and this agent continues from the new branch.
+    pub async fn fork_session(
+        &mut self,
+        entry_id: Option<EntryId>,
+        position: SessionForkPosition,
+    ) -> Result<SessionForkResult> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot fork a session while its agent is running");
+        }
+        let (store, source_id, persisted) = self
+            .persistence
+            .as_ref()
+            .map(|persistence| {
+                (
+                    persistence.store.clone(),
+                    persistence.id,
+                    persistence.is_persisted(),
+                )
+            })
+            .ok_or_else(|| anyhow::anyhow!("fork requires a persistent session"))?;
+        if !persisted {
+            anyhow::bail!("fork requires a session with a saved message");
+        }
+        let source = store.load(source_id)?;
+        let (fork_at, selected_text, selected_images) = match (entry_id, position) {
+            (Some(entry_id), SessionForkPosition::At) => {
+                if source.entry(entry_id).is_none() {
+                    anyhow::bail!("session entry {entry_id} was not found");
+                }
+                (Some(entry_id), None, Vec::new())
+            }
+            (Some(entry_id), SessionForkPosition::Before) => {
+                let entry = source
+                    .entry(entry_id)
+                    .ok_or_else(|| anyhow::anyhow!("session entry {entry_id} was not found"))?;
+                if entry.kind != "message" {
+                    anyhow::bail!("fork-before requires a user message entry");
+                }
+                let user = model::user_entry_content(&entry.data)
+                    .filter(|user| !user.rpc_bash)
+                    .ok_or_else(|| anyhow::anyhow!("fork-before requires a user message entry"))?;
+                let selected_images = user
+                    .images
+                    .iter()
+                    .cloned()
+                    .map(|image| {
+                        serde_json::from_value::<ImageContent>(image).map_err(anyhow::Error::from)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    entry.parent_id,
+                    user.text.map(str::to_owned),
+                    selected_images,
+                )
+            }
+            (None, SessionForkPosition::At) => (
+                Some(
+                    source
+                        .active_leaf
+                        .ok_or_else(|| anyhow::anyhow!("session has no active entry to clone"))?,
+                ),
+                None,
+                Vec::new(),
+            ),
+            (None, SessionForkPosition::Before) => {
+                anyhow::bail!("fork-before requires a user message entry")
+            }
+        };
+        let branch = store.create_branch(source_id, fork_at)?;
+        let branch_name = branch.display_name().map(str::to_owned);
+        let branch_model = persisted_model_selection(&branch)?;
+        let branch_thinking_selection = persisted_thinking_selection(&branch)?;
+        let (messages, retry_excluded_messages, goal, todos, plan, codemode_store, settings) =
+            decode_persisted_session(&branch)?;
+
+        let switch = match branch_model {
+            Some(selection) => {
+                let identity = self.provider.history_identity();
+                let same_identity = identity.0 == selection.provider
+                    && identity.2 == selection.model_id
+                    && selection.api.as_deref().is_none_or(|api| identity.1 == api);
+                if same_identity {
+                    None
+                } else {
+                    Some(
+                        prepare_model_switch(
+                            &selection.provider,
+                            &selection.model_id,
+                            &self.request_options,
+                            branch_thinking_selection,
+                            &self.runtime_provider_overrides,
+                            &self.subagent_config,
+                        )
+                        .await?,
+                    )
+                }
+            }
+            None => None,
+        };
+
+        self.messages = messages;
+        self.retry_excluded_messages = retry_excluded_messages;
+        self.goal = goal;
+        self.todos = todos;
+        self.permission.plan = plan;
+        if self.permission.plan.is_active() {
+            self.permission.preset = PermissionPreset::ReadOnly;
+        }
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        self.sync_command_executor();
+        self.codemode_store = codemode_store;
+        self.auto_compaction_enabled = settings.auto_compaction_enabled;
+        self.auto_retry_enabled = settings.auto_retry_enabled;
+        self.retry_policy = agent::RetryPolicy {
+            max_retries: settings.retry_max_retries,
+            base_delay_ms: settings.retry_base_delay_ms,
+            max_agent_delay_ms: settings.retry_max_agent_delay_ms,
+        };
+        self.compaction_settings = agent::CompactionSettings {
+            reserve_tokens: settings.compaction_reserve_tokens,
+            keep_recent_tokens: settings.compaction_keep_recent_tokens,
+        };
+        self.session_allowed_tools.clear();
+        self.pending_switch.take();
+        self.queue.clear_queue();
+        self.queue.restore_modes(settings);
+        self.mid_convo_state = agent::MidConvoState::default();
+        self.invalidate_context_usage();
+        let persistence = self
+            .persistence
+            .as_mut()
+            .expect("persistent session checked above");
+        persistence.id = branch.id;
+        *persistence
+            .appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let effective_selection = match switch {
+            Some(mut switch) => {
+                let effective =
+                    normalized_thinking_selection(branch_thinking_selection, Some(&switch.model));
+                apply_thinking_selection(
+                    &mut switch.request_options,
+                    effective,
+                    switch.configured_reasoning,
+                );
+                switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
+                self.provider = switch.provider_client;
+                self.subagent_config = switch.subagent_config;
+                self.configured_reasoning = switch.configured_reasoning;
+                self.request_options = switch.request_options;
+                effective
+            }
+            None => normalized_thinking_selection(
+                branch_thinking_selection,
+                self.current_model_record()?.as_ref(),
+            ),
+        };
+        self.apply_thinking_selection(effective_selection);
+        if effective_selection != branch_thinking_selection
+            && let Some(data) = thinking_selection_entry(effective_selection)
+        {
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "thinking_level_change",
+                data,
+            )?;
+        }
+        *self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = store.load(branch.id)?;
+        self.sync_session_name_state(branch_name);
+        Ok(SessionForkResult {
+            session_id: branch.id,
+            selected_text,
+            selected_images,
+        })
+    }
+
+    pub(crate) fn active_session_snapshot(&self) -> Result<vanora_session::SessionSnapshot> {
+        match &self.persistence {
+            Some(persistence) => persistence.snapshot(&self.read_snapshot),
+            None => Ok(self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()),
+        }
+    }
+
+    pub(crate) fn apply_session_navigation(
+        &mut self,
+        leaf: Option<EntryId>,
+        entries: Vec<(String, Value)>,
+    ) -> Result<Vec<SessionEntry>> {
+        if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
+            return Ok(persistence
+                .store
+                .apply_branch_navigation(persistence.id, leaf, entries)?);
+        }
+        let mut snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(snapshot.apply_branch_navigation(leaf, entries)?)
+    }
+
+    pub(crate) fn append_active_label(&mut self, target: EntryId, label: &str) -> Result<()> {
+        if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
+            persistence
+                .store
+                .append_label_change(persistence.id, target, Some(label))?;
+            return Ok(());
+        }
+        let mut snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.append_label_change(target, Some(label))?;
+        Ok(())
+    }
+
+    pub(crate) fn refresh_from_active_branch(&mut self) -> Result<()> {
+        let snapshot = self.active_session_snapshot()?;
+        let (messages, retry_excluded_messages, goal, todos, _plan, codemode_store, _settings) =
+            decode_persisted_session(&snapshot)?;
+        self.messages = messages;
+        self.retry_excluded_messages = retry_excluded_messages;
+        self.goal = goal;
+        self.todos = todos;
+        self.codemode_store = codemode_store;
+        self.invalidate_context_usage();
+        *self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        Ok(())
+    }
+
+    /// Navigate to another entry in the session tree, optionally summarizing
+    /// the abandoned branch.
+    ///
+    /// This mirrors Pi's `AgentSession.navigateTree`. The session must be idle.
+    /// Navigating to a user message installs its parent as the new leaf and
+    /// returns the message text for the editor. Other targets become the new
+    /// leaf. With `summarize`, a `branch_summary` entry is appended at the new
+    /// leaf and records the abandoned leaf in `fromId`.
+    pub async fn navigate_tree(
+        &mut self,
+        target: EntryId,
+        options: NavigateTreeOptions,
+    ) -> Result<NavigateTreeResult> {
+        if self.queue.snapshot().running {
+            anyhow::bail!(
+                "Wait for the current response to finish before navigating the session tree."
+            );
+        }
+        if self.compaction_active.load(Ordering::Acquire) {
+            anyhow::bail!(
+                "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+            );
+        }
+
+        let snapshot = self.active_session_snapshot()?;
+        let old_leaf = snapshot.active_leaf;
+        if old_leaf == Some(target) {
+            return Ok(NavigateTreeResult::default());
+        }
+        let target_entry = snapshot
+            .entry(target)
+            .ok_or_else(|| anyhow::anyhow!("Entry {target} not found"))?;
+        let target_user =
+            model::user_entry_content(&target_entry.data).filter(|user| !user.rpc_bash);
+        let (new_leaf, editor_text) = match target_user {
+            Some(user) => (
+                target_entry.parent_id,
+                Some(user.text.unwrap_or_default().to_owned()),
+            ),
+            None => (Some(target), None),
+        };
+
+        let (entries_to_summarize, _common_ancestor) =
+            agent::branch_summary::collect_entries_for_branch_summary(&snapshot, old_leaf, target)?;
+        let generated = if options.summarize && !entries_to_summarize.is_empty() {
+            let cancellation = CancellationToken::new();
+            Some(
+                agent::branch_summary::generate_branch_summary(
+                    &self.provider,
+                    &entries_to_summarize,
+                    options.custom_instructions.as_deref(),
+                    options.replace_instructions,
+                    &cancellation,
+                    &self.request_options,
+                    self.auto_retry_enabled,
+                    self.retry_policy,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let summary_entry = if let Some(generated) = generated {
+            let data = BranchSummaryData {
+                from_id: old_leaf.map_or_else(|| "root".to_owned(), |leaf| leaf.to_string()),
+                summary: generated.summary,
+                details: Some(generated.details),
+                usage: generated
+                    .usage
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()?,
+                from_hook: None,
+            };
+            let appended = self.apply_session_navigation(
+                new_leaf,
+                vec![(
+                    BRANCH_SUMMARY_ENTRY_KIND.to_owned(),
+                    serde_json::to_value(data)?,
+                )],
+            )?;
+            let summary_entry = appended
+                .into_iter()
+                .next()
+                .context("branch summary entry was not persisted")?;
+            if options
+                .label
+                .as_deref()
+                .is_some_and(|label| !label.is_empty())
+            {
+                self.append_active_label(
+                    summary_entry.id,
+                    options.label.as_deref().unwrap_or_default(),
+                )?;
+            }
+            Some(summary_entry)
+        } else {
+            self.apply_session_navigation(new_leaf, Vec::new())?;
+            if options
+                .label
+                .as_deref()
+                .is_some_and(|label| !label.is_empty())
+            {
+                self.append_active_label(target, options.label.as_deref().unwrap_or_default())?;
+            }
+            None
+        };
+        self.refresh_from_active_branch()?;
+        Ok(NavigateTreeResult {
+            editor_text,
+            summary_entry,
+        })
+    }
+}
+
+#[cfg(test)]
+mod session_tree_tests {
+    use super::*;
+    use crate::session_read::build_session_tree;
+    use serde_json::json;
+
+    #[test]
+    fn nested_tree_preserves_order_and_checks_the_encoded_depth() {
+        let entries = [
+            json!({"id": "root", "parent_id": null}),
+            json!({"id": "later", "parent_id": "root", "created_at_ms": 5}),
+            json!({"id": "earlier", "parent_id": "root", "created_at_ms": 2}),
+            json!({"id": "another-root", "parent_id": null}),
+        ];
+        let encode_id = |entry: &Value| entry["id"].clone();
+        let timestamp =
+            build_session_tree(&entries, SessionTreeOrder::Timestamp, 5, encode_id).unwrap();
+        assert_eq!(timestamp[0]["children"][0]["entry"], "earlier");
+        assert_eq!(timestamp[0]["children"][1]["entry"], "later");
+        assert_eq!(timestamp[1]["entry"], "another-root");
+
+        let appended =
+            build_session_tree(&entries, SessionTreeOrder::Append, 5, encode_id).unwrap();
+        assert_eq!(appended[0]["children"][0]["entry"], "later");
+
+        let too_deep = build_session_tree(
+            &entries,
+            SessionTreeOrder::Append,
+            5,
+            |entry| json!({"nested": {"id": entry["id"]}}),
+        );
+        assert!(too_deep.unwrap_err().to_string().contains("get_entries"));
+    }
+}
+
+#[cfg(test)]
+mod branch_navigation_tests {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Result;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        ProviderHttpRequest, ProviderHttpResponse, ProviderResponse, ProviderResponseBody,
+        ProviderTransport,
+    };
+
+    fn run_config(directory: &Path) -> RunConfig {
+        RunConfig {
+            provider: "openai".parse().unwrap(),
+            api: Some(ProviderApi::OpenAiResponses),
+            model: "gpt-4o-mini".into(),
+            api_key: "test-key".into(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            tool_dir: directory.to_path_buf(),
+            no_context_files: true,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
+            agent_user_dir: directory.join("user-agents"),
+            agent_project_dir: directory.join("project-agents"),
+            request_options: Default::default(),
+            thinking_selection: ThinkingSelection::Unspecified,
+            permission_mode: Default::default(),
+            permission_preset: None,
+            tool_execution_mode: Default::default(),
+            mcp: Default::default(),
+            scoped_models: Vec::new(),
+            auto_resize_images: true,
+        }
+    }
+
+    fn summary_sse(text: &str) -> String {
+        let events = [
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_summary", "model": "gpt-4o-mini"},
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "message", "id": "msg_summary"},
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": text,
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_summary",
+                    "status": "completed",
+                    "model": "gpt-4o-mini",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 20,
+                        "total_tokens": 120,
+                    },
+                },
+            }),
+        ];
+        let mut body = events
+            .iter()
+            .map(|event| format!("data: {}\n\n", serde_json::to_string(event).unwrap()))
+            .collect::<String>();
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    struct SummaryTransport {
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+        body: Vec<u8>,
+    }
+
+    impl SummaryTransport {
+        fn new(summary: &str) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                body: summary_sse(summary).into_bytes(),
+            }
+        }
+    }
+
+    impl ProviderTransport for SummaryTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request);
+            let body = self.body.clone();
+            Box::pin(async move {
+                let (sender, response_body) = ProviderResponseBody::channel(1);
+                sender
+                    .send(Ok(body))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("summary response receiver dropped"))?;
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: BTreeMap::new(),
+                    },
+                    body: response_body,
+                })
+            })
+        }
+    }
+
+    fn append_message(session: &mut AgentSession, message: model::Message) -> SessionEntry {
+        let entry = append_session_entry_with_trigger(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            "message",
+            serde_json::to_value(&message).unwrap(),
+            message.starts_conversation(),
+        )
+        .unwrap();
+        session.messages.push(message);
+        entry
+    }
+
+    fn user(text: &str, timestamp: u64) -> model::Message {
+        model::Message::UserAt {
+            text: text.to_owned(),
+            timestamp,
+        }
+    }
+
+    fn assistant(text: &str, _timestamp: u64) -> model::Message {
+        model::Message::Assistant {
+            text: text.to_owned(),
+            tool_calls: Vec::new(),
+            usage: None,
+            stop_reason: Some("stop".to_owned()),
+            response_id: None,
+            replay: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn navigate_to_user_message_with_summary_persists_from_id_usage_and_editor_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let transport = Arc::new(SummaryTransport::new("## Goal\nShip the branch summary"));
+        let mut config = run_config(directory.path());
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let session_id = session.session_id().unwrap();
+
+        let first = append_message(&mut session, user("first prompt", 1));
+        let mut assistant_one = assistant("working", 2);
+        if let model::Message::Assistant { tool_calls, .. } = &mut assistant_one {
+            tool_calls.push(model::ToolCall {
+                id: "call_read".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "src/lib.rs"}),
+                arguments_error: None,
+            });
+        }
+        append_message(&mut session, assistant_one);
+        append_message(&mut session, user("second prompt", 3));
+        let old_leaf = append_message(&mut session, assistant("abandoned", 4));
+
+        let result = session
+            .navigate_tree(
+                first.id,
+                NavigateTreeOptions {
+                    summarize: true,
+                    custom_instructions: Some("Focus on files".to_owned()),
+                    replace_instructions: false,
+                    label: Some("branch context".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.editor_text.as_deref(), Some("first prompt"));
+        let summary_entry = result.summary_entry.expect("summary entry");
+        let data = BranchSummaryData::from_entry(&summary_entry).expect("branch summary data");
+        assert_eq!(data.from_id, old_leaf.id.to_string());
+        assert_eq!(summary_entry.parent_id, None);
+        assert!(data.summary.starts_with(
+            "The user explored a different conversation branch before returning here."
+        ));
+        assert!(data.summary.contains("Ship the branch summary"));
+        let usage = data.usage.expect("summary usage");
+        assert_eq!(usage["input_tokens"], 100);
+        assert_eq!(usage["output_tokens"], 20);
+        assert_eq!(usage["total_tokens"], 120);
+        assert_eq!(
+            data.details.expect("summary details")["readFiles"],
+            json!(["src/lib.rs"])
+        );
+
+        let snapshot = store.load(session_id).unwrap();
+        assert_eq!(snapshot.labels()[&summary_entry.id].label, "branch context");
+        assert_eq!(
+            snapshot.active_leaf,
+            snapshot.entries.last().map(|entry| entry.id)
+        );
+        assert_eq!(
+            snapshot.entries.last().map(|entry| entry.kind.as_str()),
+            Some("label")
+        );
+
+        let requests = transport
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8(requests[0].body.clone().unwrap()).unwrap();
+        assert!(body.contains("Create a structured summary of this conversation branch"));
+        assert!(body.contains("Additional focus: Focus on files"));
+        // The target entry is the common ancestor, so Pi summarizes only the
+        // abandoned entries after it.
+        assert!(body.contains("second prompt"));
+        drop(requests);
+
+        assert_eq!(session.messages.len(), 1);
+        let model::Message::UserAt { text, .. } = &session.messages[0] else {
+            panic!("expected branch summary context message");
+        };
+        assert!(text.starts_with(
+            "The following is a summary of a branch that this conversation came back from:"
+        ));
+        assert!(text.contains("Ship the branch summary"));
+
+        let read = session.session_read_handle().unwrap().load_flat().unwrap();
+        assert_eq!(read.messages.len(), 1);
+        assert_eq!(read.messages[0]["type"], "branch_summary");
+        assert_eq!(read.messages[0]["payload"]["summary"], data.summary);
+
+        let resumed =
+            AgentSession::resume(run_config(directory.path()), store, session_id).unwrap();
+        assert_eq!(resumed.messages.len(), 1);
+        let model::Message::UserAt { text, .. } = &resumed.messages[0] else {
+            panic!("expected resumed branch summary context message");
+        };
+        assert!(text.contains("The following is a summary of a branch"));
+        assert!(text.contains("Ship the branch summary"));
+    }
+
+    #[tokio::test]
+    async fn navigate_without_summary_moves_to_target_and_labels_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session =
+            AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let session_id = session.session_id().unwrap();
+
+        let first = append_message(&mut session, user("first prompt", 1));
+        let answer = append_message(&mut session, assistant("answer", 2));
+        let entry_count = store.load(session_id).unwrap().entries.len();
+
+        let no_op = session
+            .navigate_tree(answer.id, NavigateTreeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(no_op, NavigateTreeResult::default());
+        assert_eq!(store.load(session_id).unwrap().entries.len(), entry_count);
+
+        let result = session
+            .navigate_tree(
+                first.id,
+                NavigateTreeOptions {
+                    label: Some("bookmark".to_owned()),
+                    ..NavigateTreeOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.editor_text.as_deref(), Some("first prompt"));
+        assert!(result.summary_entry.is_none());
+        assert!(session.messages.is_empty());
+
+        let snapshot = store.load(session_id).unwrap();
+        assert!(
+            !snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.kind == BRANCH_SUMMARY_ENTRY_KIND)
+        );
+        let label_entry = snapshot.entries.last().expect("label entry");
+        assert_eq!(label_entry.kind, "label");
+        assert_eq!(label_entry.data["targetId"], json!(first.id.to_string()));
+        assert_eq!(snapshot.labels()[&first.id].label, "bookmark");
+        assert_eq!(snapshot.active_leaf, Some(label_entry.id));
+    }
+
+    #[tokio::test]
+    async fn navigate_to_root_without_summary_resets_the_leaf() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let first = append_session_entry(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            "message",
+            serde_json::to_value(user("root prompt", 1)).unwrap(),
+        )
+        .unwrap();
+        let _answer = append_session_entry(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            "message",
+            serde_json::to_value(assistant("answer", 2)).unwrap(),
+        )
+        .unwrap();
+
+        let result = session
+            .navigate_tree(first.id, NavigateTreeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.editor_text.as_deref(), Some("root prompt"));
+        assert!(session.messages.is_empty());
+        assert_eq!(
+            session
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_leaf,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn navigate_refuses_while_running_or_compacting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let target = EntryId::new();
+
+        let run = session
+            .queue
+            .start(QueueRunState::Prompt, CancellationToken::new())
+            .unwrap();
+        let error = session
+            .navigate_tree(target, NavigateTreeOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Wait for the current response to finish"),
+            "{error:#}"
+        );
+        drop(run);
+
+        session.compaction_active.store(true, Ordering::Release);
+        let error = session
+            .navigate_tree(target, NavigateTreeOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Wait for the current compaction or tree navigation"),
+            "{error:#}"
+        );
+        session.compaction_active.store(false, Ordering::Release);
+    }
+    #[tokio::test]
+    async fn manual_compaction_persists_a_pi_compaction_entry_and_resumes_identically() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let transport = Arc::new(SummaryTransport::new("## Goal\nKeep the checkpoint"));
+        let mut config = run_config(directory.path());
+        config.request_options.http_transport = Some(transport);
+        let mut session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        let first = append_message(&mut session, user("first prompt", 1));
+        let second = append_message(&mut session, assistant("answer", 2));
+        // Retain only the final assistant message so the checkpoint exercises
+        // both the summarized prefix and the entry-ID boundary mapping.
+        session.compaction_settings.keep_recent_tokens = 1;
+
+        let result = session.compact(None).await.unwrap();
+
+        let snapshot = store.load(id).unwrap();
+        let branch = snapshot.active_branch().unwrap();
+        let compaction = branch
+            .iter()
+            .find(|entry| entry.kind == COMPACTION_ENTRY_KIND)
+            .expect("persisted compaction entry");
+        let expected_summary = result.summary.clone().expect("local summary");
+        assert_eq!(compaction.data["summary"], json!(expected_summary));
+        assert_eq!(compaction.data["tokensBefore"], json!(result.tokens_before));
+        assert_eq!(
+            compaction.data["firstKeptEntryId"],
+            json!(second.id.to_string())
+        );
+        assert_eq!(compaction.data["fromHook"], json!(false));
+        assert_eq!(
+            compaction.data["usage"],
+            serde_json::to_value(result.usage.clone().expect("summary usage")).unwrap()
+        );
+        assert_eq!(compaction.parent_id, Some(second.id));
+        assert!(!branch.iter().any(|entry| {
+            entry.kind == "message"
+                && entry
+                    .data
+                    .get("payload")
+                    .and_then(|payload| payload.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| reason.starts_with("vanora_"))
+        }));
+        assert_ne!(first.id, second.id);
+
+        let expected_messages = serde_json::to_value(&session.messages).unwrap();
+        let identity = session.provider.history_identity();
+        let expected_checkpoint = agent::context_checkpoint_index(&session.messages, identity);
+        let expected_context = serde_json::to_value(agent::context_projection(
+            &session.messages,
+            identity,
+            &session.retry_excluded_messages,
+        ))
+        .unwrap();
+        drop(session);
+
+        let resumed = AgentSession::resume(config, store.clone(), id).unwrap();
+        assert_eq!(resumed.messages.len(), 3);
+        assert_eq!(
+            serde_json::to_value(&resumed.messages).unwrap(),
+            expected_messages
+        );
+        let identity = resumed.provider.history_identity();
+        assert_eq!(
+            agent::context_checkpoint_index(&resumed.messages, identity),
+            expected_checkpoint
+        );
+        assert_eq!(
+            serde_json::to_value(agent::context_projection(
+                &resumed.messages,
+                identity,
+                &resumed.retry_excluded_messages,
+            ))
+            .unwrap(),
+            expected_context
+        );
+
+        let view = resumed.session_read_handle().unwrap().load_flat().unwrap();
+        assert_eq!(view.message_count, 3);
+        assert_eq!(view.messages.len(), 3);
+        assert_eq!(
+            view.messages[2]["payload"]["stop_reason"],
+            json!(crate::model::COMPACTION_CHECKPOINT_STOP_REASON)
+        );
+        assert_eq!(view.fork_messages.len(), 1);
+        assert_eq!(view.fork_messages[0]["text"], json!("first prompt"));
+    }
+
+    #[tokio::test]
+    async fn legacy_checkpoint_message_entries_still_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let config = run_config(directory.path());
+        let session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
+        let id = session.session_id().unwrap();
+        store
+            .append(
+                id,
+                "message",
+                json!({"type": "user", "payload": "earlier prompt"}),
+            )
+            .unwrap();
+        store
+            .append(
+                id,
+                "message",
+                json!({"type": "assistant", "payload": {"text": "earlier answer", "tool_calls": []}}),
+            )
+            .unwrap();
+        let checkpoint = json!({
+            "version": 1,
+            "summary": "Legacy checkpoint summary",
+            "tokensBefore": 12_345,
+            "retainedMessages": 1,
+            "retainedSourceStart": 1,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "total_tokens": 15
+            }
+        })
+        .to_string();
+        store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "",
+                        "tool_calls": [],
+                        "stop_reason": crate::model::COMPACTION_CHECKPOINT_STOP_REASON,
+                        "response_id": checkpoint
+                    }
+                }),
+            )
+            .unwrap();
+        drop(session);
+
+        let resumed = AgentSession::resume(config, store.clone(), id).unwrap();
+
+        assert_eq!(resumed.messages.len(), 3);
+        let identity = resumed.provider.history_identity();
+        assert_eq!(
+            agent::context_checkpoint_index(&resumed.messages, identity),
+            Some(2)
+        );
+        let context = agent::context_projection(
+            &resumed.messages,
+            identity,
+            &resumed.retry_excluded_messages,
+        );
+        let [
+            model::Message::User(summary),
+            model::Message::Assistant { text, .. },
+        ] = context.as_slice()
+        else {
+            panic!("expected compaction summary and retained assistant: {context:?}");
+        };
+        assert!(summary.contains("Legacy checkpoint summary"));
+        assert_eq!(text, "earlier answer");
+    }
+
+    fn goal_session(directory: &Path, transport: &Arc<SummaryTransport>) -> AgentSession {
+        let store = SessionStore::from_data_dir(directory.join("data"));
+        let mut config = run_config(directory);
+        config.request_options.http_transport = Some(transport.clone());
+        AgentSession::create(config, store).unwrap()
+    }
+
+    async fn prompt_session(session: &mut AgentSession) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        session
+            .prompt("start".to_owned(), &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .expect("prompt");
+        events
+    }
+
+    fn request_bodies(transport: &SummaryTransport) -> Vec<String> {
+        transport
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|request| request.body.clone())
+            .map(|body| String::from_utf8(body).expect("utf-8 request body"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn goal_continuation_uses_developer_turns_and_counts_the_user_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Finish the migration"}))
+            .unwrap();
+
+        let events = prompt_session(&mut session).await;
+
+        let goal = session.goal_state().current().expect("goal").clone();
+        assert_eq!(goal.status, GoalStatus::Blocked);
+        assert_eq!(goal.tokens_used, 360);
+        assert_eq!(goal.automatic_turns, 2);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::GoalTodoStateChanged { .. }))
+        );
+
+        // The empty user pass counts toward the three-turn audit, so two
+        // automatic continuation turns finish it.
+        let bodies = request_bodies(&transport);
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        for body in bodies.iter().skip(1) {
+            let request: Value = serde_json::from_str(body).expect("request json");
+            let input = request["input"].as_array().expect("input items");
+            // The continuation carries instruction authority: developer when the
+            // model supports that role, system otherwise. Never a user turn.
+            let continuation = input
+                .iter()
+                .rev()
+                .find(|item| {
+                    matches!(item["role"].as_str(), Some("developer" | "system"))
+                        && item
+                            .to_string()
+                            .contains("Continue working toward the active goal")
+                })
+                .unwrap_or_else(|| panic!("no continuation instruction in {body}"));
+            assert!(continuation.is_object());
+            assert_eq!(
+                input.iter().filter(|item| item["role"] == "user").count(),
+                1,
+                "{body}"
+            );
+        }
+
+        // Continuations stay out of the transcript: one user turn, two
+        // developer turns.
+        let user_turns = session
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    model::Message::UserAt { .. } | model::Message::UserWithImages { .. }
+                )
+            })
+            .count();
+        let developer_turns = session
+            .messages
+            .iter()
+            .filter(|message| matches!(message, model::Message::Developer { .. }))
+            .count();
+        assert_eq!(user_turns, 1);
+        assert_eq!(developer_turns, 2);
+    }
+
+    #[test]
+    fn goal_activity_requires_a_successful_tool_result() {
+        assert!(!turn_had_tool_activity(&[]));
+        assert!(!turn_had_tool_activity(&[json!({"isError": true})]));
+        assert!(!turn_had_tool_activity(&[
+            json!({"isError": true}),
+            json!({"content": "no result flag"})
+        ]));
+        assert!(turn_had_tool_activity(&[
+            json!({"isError": true}),
+            json!({"isError": false})
+        ]));
+    }
+
+    #[tokio::test]
+    async fn goal_persistence_only_writes_contract_changes_and_usage_steps() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Throttled writes"}))
+            .unwrap();
+        let set_entries = session
+            .read_snapshot
+            .lock()
+            .unwrap()
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == "goal_state")
+            .count();
+
+        prompt_session(&mut session).await;
+
+        let entries = session
+            .read_snapshot
+            .lock()
+            .unwrap()
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == "goal_state")
+            .count();
+        // The set wrote one entry. Intermediate passes stay below 1000 tokens
+        // and 30 seconds; only the final blocked status adds a checkpoint.
+        assert_eq!(entries, set_entries + 1, "goal_state entries");
+    }
+
+    #[tokio::test]
+    async fn goal_budget_stops_continuation_and_tells_the_model_to_wrap_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(
+                &json!({"action": "set", "objective": "Bounded work", "token_budget": 100}),
+            )
+            .unwrap();
+
+        prompt_session(&mut session).await;
+
+        let goal = session.goal_state().current().expect("goal").clone();
+        assert_eq!(goal.status, GoalStatus::BudgetLimited);
+        assert_eq!(goal.tokens_used, 120);
+        assert_eq!(request_bodies(&transport).len(), 1);
+        assert!(matches!(
+            session.messages.last(),
+            Some(model::Message::Developer { text, .. })
+                if text.contains("reached its token budget")
+        ));
+    }
+
+    #[tokio::test]
+    async fn paused_goal_does_not_continue() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Paused work"}))
+            .unwrap();
+        session
+            .apply_goal_action(&json!({"action": "pause"}))
+            .unwrap();
+
+        prompt_session(&mut session).await;
+
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
+        assert_eq!(request_bodies(&transport).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_suppresses_goal_continuation() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Plan first"}))
+            .unwrap();
+        session.apply_plan_action(&json!({"action": "on"})).unwrap();
+
+        prompt_session(&mut session).await;
+
+        assert_eq!(request_bodies(&transport).len(), 1);
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_goal_run_pauses_the_goal() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Interrupted work"}))
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let mut events = Vec::new();
+        session
+            .prompt_with_cancel("start".to_owned(), &cancellation, &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
+        assert_eq!(request_bodies(&transport).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn continue_goal_runs_until_a_stop_condition() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Start on set"}))
+            .unwrap();
+
+        let cancellation = CancellationToken::new();
+        let mut events = Vec::new();
+        let ran = session
+            .continue_goal(&cancellation, &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .expect("continue goal");
+
+        assert!(ran);
+        // The set-triggered turn plus two automatic turns; the third empty turn
+        // blocks the goal.
+        assert_eq!(request_bodies(&transport).len(), 3);
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .filter(|message| matches!(message, model::Message::Developer { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Blocked
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::GoalTodoStateChanged { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_context_reaches_the_system_prompt_while_active() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("idle"));
+        let mut session = goal_session(directory.path(), &transport);
+        session
+            .apply_goal_action(&json!({
+                "action": "set",
+                "objective": "Ship the retry policy",
+                "success_criteria": "adapter tests pass",
+                "token_budget": 100
+            }))
+            .unwrap();
+
+        prompt_session(&mut session).await;
+
+        let bodies = request_bodies(&transport);
+        let body = &bodies[0];
+        assert!(body.contains("Ship the retry policy"), "{body}");
+        assert!(body.contains("adapter tests pass"), "{body}");
+    }
+}

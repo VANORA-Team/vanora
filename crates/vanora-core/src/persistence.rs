@@ -1,0 +1,495 @@
+//! Session-file persistence: lazy session files, entry appends, and
+//! decoding a persisted branch back into runtime state.
+
+use super::*;
+
+pub(crate) struct Persistence {
+    pub(crate) store: SessionStore,
+    pub(crate) id: SessionId,
+    /// Whether the session file exists. New sessions keep their header and
+    /// setup entries in `read_snapshot` until the first user or assistant
+    /// message, matching Pi's lazy session files.
+    pub(crate) persisted: AtomicBool,
+    /// The session file this handle wrote with its last append. `read_snapshot`
+    /// is current only while the file still has exactly this state.
+    pub(crate) appended: Mutex<Option<AppendedSnapshotState>>,
+    #[cfg(test)]
+    pub(crate) loads: AtomicUsize,
+}
+
+/// File state produced by one append, used to reuse `read_snapshot` while it is
+/// still the newest write to the session file.
+#[derive(Clone, Copy)]
+pub(crate) struct AppendedSnapshotState {
+    pub(crate) len: u64,
+    pub(crate) modified: Option<SystemTime>,
+    pub(crate) entry_count: usize,
+    pub(crate) active_leaf: Option<EntryId>,
+}
+
+impl Persistence {
+    pub(crate) fn pending(store: SessionStore, id: SessionId) -> Self {
+        Self {
+            store,
+            id,
+            persisted: AtomicBool::new(false),
+            appended: Mutex::new(None),
+            #[cfg(test)]
+            loads: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn existing(store: SessionStore, id: SessionId) -> Self {
+        Self {
+            store,
+            id,
+            persisted: AtomicBool::new(true),
+            appended: Mutex::new(None),
+            #[cfg(test)]
+            loads: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn is_persisted(&self) -> bool {
+        self.persisted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    ) -> Result<vanora_session::SessionSnapshot> {
+        if self.is_persisted() {
+            if let Some(snapshot) = self.appended_snapshot(read_snapshot) {
+                return Ok(snapshot);
+            }
+            #[cfg(test)]
+            self.loads.fetch_add(1, Ordering::Relaxed);
+            return Ok(self.store.load(self.id)?);
+        }
+        Ok(read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone())
+    }
+
+    /// Return the in-memory copy while it still describes the file this handle
+    /// last appended to. A file length or timestamp this handle did not write
+    /// means another writer changed the session, so the caller must reload.
+    pub(crate) fn appended_snapshot(
+        &self,
+        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    ) -> Option<vanora_session::SessionSnapshot> {
+        let appended = self
+            .appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .copied()?;
+        let metadata = std::fs::metadata(self.store.session_path(self.id)).ok()?;
+        if metadata.len() != appended.len || metadata.modified().ok() != appended.modified {
+            return None;
+        }
+        let snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if snapshot.entries.len() != appended.entry_count
+            || snapshot.active_leaf != appended.active_leaf
+        {
+            return None;
+        }
+        Some(snapshot.clone())
+    }
+
+    pub(crate) fn remember_appended(
+        &self,
+        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    ) {
+        let Ok(metadata) = std::fs::metadata(self.store.session_path(self.id)) else {
+            return;
+        };
+        let snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self
+            .appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(AppendedSnapshotState {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            entry_count: snapshot.entries.len(),
+            active_leaf: snapshot.active_leaf,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_count(&self) -> usize {
+        self.loads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn append(
+        &self,
+        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+        kind: impl Into<String>,
+        data: Value,
+        persist_now: bool,
+    ) -> Result<vanora_session::SessionEntry> {
+        if self.is_persisted() {
+            let AppendedSessionEntry { entry, index } =
+                self.store.append_with_index(self.id, kind, data)?;
+            let mut local = read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The store just wrote at `index`, so a copy with exactly that many
+            // entries only needs the appended entry instead of a full reload.
+            let in_sync = local.entries.len() == index;
+            if in_sync {
+                local.entries.push(entry.clone());
+                local.active_leaf = Some(entry.id);
+            }
+            drop(local);
+            if in_sync {
+                self.remember_appended(read_snapshot);
+            } else {
+                *read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    self.store.load(self.id)?;
+                *self
+                    .appended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+            return Ok(entry);
+        }
+
+        let mut snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = push_session_entry(&mut snapshot, kind, data);
+        if persist_now {
+            if let Err(error) = self.store.create_snapshot(&snapshot) {
+                snapshot.entries.pop();
+                snapshot.active_leaf = entry.parent_id;
+                return Err(error.into());
+            }
+            self.persisted.store(true, Ordering::Release);
+            drop(snapshot);
+            self.remember_appended(read_snapshot);
+        }
+        Ok(entry)
+    }
+}
+
+pub(crate) fn session_metadata(
+    provider: &provider::ProviderClient,
+    defaults: SessionDefaults,
+    parent_session: Option<&str>,
+    working_directory: &Path,
+) -> SessionMetadata {
+    let (provider, api, model) = provider.history_identity();
+    let mut metadata = serde_json::json!({
+        "provider": provider,
+        "api": api,
+        "model": model,
+        "runtimeDefaults": defaults,
+        "cwd": working_directory.to_string_lossy(),
+    });
+    if let Some(parent_session) = parent_session {
+        metadata["parentSession"] = Value::String(parent_session.to_owned());
+    }
+    SessionMetadata::new(metadata)
+}
+
+/// Return the working directory stored in a session header, if present.
+pub fn session_working_directory(snapshot: &SessionSnapshot) -> Option<PathBuf> {
+    snapshot.cwd().map(Path::to_path_buf)
+}
+
+/// Apply the session's recorded working directory to a resumed run config.
+/// Missing metadata keeps the caller's directory and emits a warning.
+pub(crate) fn apply_session_working_directory(
+    config: &mut RunConfig,
+    snapshot: &SessionSnapshot,
+    session_id: SessionId,
+    explicit_override: bool,
+) {
+    if explicit_override {
+        return;
+    }
+    match session_working_directory(snapshot) {
+        Some(cwd) => {
+            config.agent_project_dir = cwd.join(".vanora/agents");
+            config.tool_dir = cwd;
+        }
+        None => eprintln!(
+            "vanora: warning: session {session_id} has no stored working directory; using {}",
+            config.tool_dir.display()
+        ),
+    }
+}
+
+pub(crate) fn empty_session_snapshot(metadata: SessionMetadata) -> vanora_session::SessionSnapshot {
+    vanora_session::SessionSnapshot {
+        id: SessionId::new(),
+        created_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        metadata,
+        entries: Vec::new(),
+        active_leaf: None,
+    }
+}
+
+/// Append a conversation message to the active branch. Compaction checkpoint
+/// envelopes become Pi-shaped `compaction` entries; everything else stays a
+/// `message` entry.
+pub(crate) fn append_conversation_message(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    message: &model::Message,
+    message_entry_ids: &[EntryId],
+) -> Result<vanora_session::SessionEntry> {
+    if let Some(data) = agent::compaction_entry_data(message, message_entry_ids) {
+        return append_session_entry(persistence, read_snapshot, COMPACTION_ENTRY_KIND, data);
+    }
+    append_session_entry_with_trigger(
+        persistence,
+        read_snapshot,
+        "message",
+        serde_json::to_value(message)?,
+        message.starts_conversation(),
+    )
+}
+
+pub(crate) fn append_session_entry(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    kind: impl Into<String>,
+    data: Value,
+) -> Result<vanora_session::SessionEntry> {
+    append_session_entry_with_trigger(persistence, read_snapshot, kind, data, false)
+}
+
+pub(crate) fn append_session_entry_with_trigger(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    kind: impl Into<String>,
+    data: Value,
+    persist_now: bool,
+) -> Result<vanora_session::SessionEntry> {
+    if let Some(persistence) = persistence {
+        return persistence.append(read_snapshot, kind, data, persist_now);
+    }
+
+    let mut snapshot = read_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(push_session_entry(&mut snapshot, kind, data))
+}
+
+pub(crate) fn push_session_entry(
+    snapshot: &mut vanora_session::SessionSnapshot,
+    kind: impl Into<String>,
+    data: Value,
+) -> vanora_session::SessionEntry {
+    let entry = vanora_session::SessionEntry {
+        id: EntryId::new(),
+        parent_id: snapshot.active_leaf,
+        created_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        kind: kind.into(),
+        data,
+    };
+    snapshot.active_leaf = Some(entry.id);
+    snapshot.entries.push(entry.clone());
+    entry
+}
+
+/// Entry IDs that decode to one runtime message, in conversation order.
+/// Checkpoints and non-empty branch summaries are part of the transcript that
+/// compaction indices address, so they keep the message-index mapping aligned.
+pub(crate) fn is_projected_message_entry(entry: &SessionEntry) -> bool {
+    match entry.kind.as_str() {
+        "message" | COMPACTION_ENTRY_KIND => true,
+        BRANCH_SUMMARY_ENTRY_KIND => BranchSummaryData::from_entry(entry)
+            .is_some_and(|summary| !summary.summary.trim().is_empty()),
+        _ => false,
+    }
+}
+
+pub(crate) fn active_message_entry_ids(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+) -> Result<Vec<EntryId>> {
+    let entry_ids = if let Some(persistence) = persistence {
+        let snapshot = persistence.snapshot(read_snapshot)?;
+        snapshot
+            .active_branch()?
+            .into_iter()
+            .filter(|entry| is_projected_message_entry(entry))
+            .map(|entry| entry.id)
+            .collect()
+    } else {
+        let snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot
+            .active_branch()?
+            .into_iter()
+            .filter(|entry| is_projected_message_entry(entry))
+            .map(|entry| entry.id)
+            .collect()
+    };
+    Ok(entry_ids)
+}
+
+pub(crate) type DecodedPersistedSession = (
+    Vec<model::Message>,
+    std::collections::HashSet<usize>,
+    GoalState,
+    TodoState,
+    PlanState,
+    codemode::CodeModeStore,
+    SessionDefaults,
+);
+
+pub(crate) fn decode_persisted_session(
+    snapshot: &vanora_session::SessionSnapshot,
+) -> Result<DecodedPersistedSession> {
+    let mut messages = Vec::new();
+    let mut message_entry_ids = Vec::new();
+    let mut excluded_entry_ids = std::collections::HashSet::new();
+    let mut goal = GoalState::default();
+    let mut todos = TodoState::default();
+    let mut plan = PlanState::default();
+    let mut codemode_store = codemode::CodeModeStore::default();
+    for entry in snapshot.active_branch()? {
+        match entry.kind.as_str() {
+            "message" => {
+                messages.push(serde_json::from_value(entry.data.clone()).with_context(|| {
+                    format!("decode persisted conversation entry {}", entry.id)
+                })?);
+                message_entry_ids.push(entry.id);
+            }
+            COMPACTION_ENTRY_KIND => {
+                messages.push(
+                    agent::compaction_entry_message(&entry.data).with_context(|| {
+                        format!("decode persisted compaction entry {}", entry.id)
+                    })?,
+                );
+                message_entry_ids.push(entry.id);
+            }
+            "context_edit" => {
+                if let Some(entry_ids) = entry.data.get("excludeEntryIds").and_then(Value::as_array)
+                {
+                    for value in entry_ids {
+                        let value = value.as_str().with_context(|| {
+                            format!("context edit entry {} has a non-string target ID", entry.id)
+                        })?;
+                        excluded_entry_ids.insert(value.parse::<EntryId>().with_context(|| {
+                            format!("context edit entry {} has an invalid target ID", entry.id)
+                        })?);
+                    }
+                }
+            }
+            "goal_state" => {
+                goal = serde_json::from_value(entry.data.clone())
+                    .with_context(|| format!("decode persisted goal state entry {}", entry.id))?;
+            }
+            "todo_state" => {
+                todos = serde_json::from_value(entry.data.clone())
+                    .with_context(|| format!("decode persisted TODO state entry {}", entry.id))?;
+            }
+            "plan_state" => {
+                plan = serde_json::from_value(entry.data.clone())
+                    .with_context(|| format!("decode persisted plan state entry {}", entry.id))?;
+            }
+            "codemode_store" => {
+                let writes: codemode::StoreWrites = serde_json::from_value(entry.data.clone())
+                    .with_context(|| {
+                        format!("decode persisted CodeMode store entry {}", entry.id)
+                    })?;
+                codemode::apply_store_writes(&mut codemode_store, &writes);
+            }
+            "branch_summary" => {
+                let summary = BranchSummaryData::from_entry(entry).with_context(|| {
+                    format!("decode persisted branch summary entry {}", entry.id)
+                })?;
+                if !summary.summary.trim().is_empty() {
+                    messages.push(model::Message::UserAt {
+                        text: agent::branch_summary::branch_summary_context_text(&summary.summary),
+                        timestamp: entry.created_at_ms,
+                    });
+                }
+            }
+            "thinking_level_change" | "model_change" | "agent_settings_change" | "label" => {}
+            // Pi ignores entry types it does not understand so a newer writer
+            // can add bookkeeping records without making the session
+            // unresumable. Structural validation happens in the session store.
+            _ => {}
+        }
+    }
+    let mut goal: GoalState = goal;
+    goal.mark_persisted();
+    let retry_excluded_messages = message_entry_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry_id)| excluded_entry_ids.contains(entry_id).then_some(index))
+        .collect();
+    Ok((
+        messages,
+        retry_excluded_messages,
+        goal,
+        todos,
+        plan,
+        codemode_store,
+        persisted_session_settings(snapshot)?,
+    ))
+}
+
+/// Format Unix milliseconds as JavaScript Date.toISOString() does, which is
+/// Pi's SessionEntry timestamp representation. Values outside the JavaScript
+/// Date range return `None`.
+pub fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
+    const DAY_MS: u64 = 86_400_000;
+    const MAX_DATE_MS: u64 = 8_640_000_000_000_000;
+    if timestamp_ms > MAX_DATE_MS {
+        return None;
+    }
+
+    let days = (timestamp_ms / DAY_MS) as i64;
+    let time_of_day = timestamp_ms % DAY_MS;
+    let hour = time_of_day / 3_600_000;
+    let minute = (time_of_day / 60_000) % 60;
+    let second = (time_of_day / 1_000) % 60;
+    let millisecond = time_of_day % 1_000;
+
+    // Convert days since 1970-01-01 to the proleptic Gregorian calendar.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    let year = match year {
+        0..=9_999 => format!("{year:04}"),
+        year if year > 9_999 => format!("+{year:06}"),
+        year => format!("-{:06}", 1 - year),
+    };
+    Some(format!(
+        "{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}Z"
+    ))
+}

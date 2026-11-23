@@ -1,0 +1,480 @@
+//! Session settings and modes, worker parameters, config directories, project trust,
+//! and the startup model selection.
+
+use super::*;
+
+#[derive(Clone)]
+pub(crate) struct SessionSettings {
+    pub(crate) provider: ProviderKind,
+    pub(crate) api: Option<ProviderApi>,
+    pub(crate) model: String,
+    pub(crate) api_key: String,
+    pub(crate) api_key_override: Option<String>,
+    pub(crate) base_url_override: Option<String>,
+    pub(crate) request_options: ProviderRequestOptions,
+    pub(crate) thinking_selection: ThinkingSelection,
+    pub(crate) base_url: Option<String>,
+    pub(crate) google_cloud_project: Option<String>,
+    pub(crate) google_cloud_location: Option<String>,
+    pub(crate) tool_dir: PathBuf,
+    pub(crate) agent_user_dir: PathBuf,
+    pub(crate) agent_project_dir: PathBuf,
+    /// Additional skill paths from settings.
+    pub(crate) settings_skill_paths: Vec<PathBuf>,
+    /// Additional prompt-template paths from settings.
+    pub(crate) settings_prompt_paths: Vec<PathBuf>,
+    pub(crate) store: vanora_core::SessionStore,
+    pub(crate) permission_mode: PermissionModeArg,
+    pub(crate) permission_preset: Option<vanora_core::permissions::PermissionPreset>,
+    pub(crate) mcp: vanora_core::McpConfig,
+    pub(crate) prompt_templates: Arc<PromptTemplates>,
+    pub(crate) skills: Arc<SkillCatalog>,
+    pub(crate) scoped_models: Vec<vanora_core::ScopedModel>,
+    pub(crate) session_defaults: SessionDefaults,
+    pub(crate) task_completion_notification_mode: TaskCompletionNotificationMode,
+    pub(crate) settings: Arc<VanoraSettings>,
+}
+
+impl SessionSettings {
+    pub(crate) fn run_config(&self) -> RunConfig {
+        RunConfig {
+            provider: self.provider.clone(),
+            api: self.api,
+            model: self.model.clone(),
+            api_key: self.api_key.clone(),
+            api_key_override: self.api_key_override.clone(),
+            base_url_override: self.base_url_override.clone(),
+            base_url: self.base_url.clone(),
+            google_cloud_project: self.google_cloud_project.clone(),
+            google_cloud_location: self.google_cloud_location.clone(),
+            tool_dir: self.tool_dir.clone(),
+            no_context_files: false,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
+            agent_user_dir: self.agent_user_dir.clone(),
+            agent_project_dir: self.agent_project_dir.clone(),
+            request_options: self.request_options.clone(),
+            thinking_selection: self.thinking_selection,
+            permission_mode: self.permission_mode.into(),
+            permission_preset: self.permission_preset,
+            tool_execution_mode: ToolExecutionMode::Parallel,
+            mcp: self.mcp.clone(),
+            scoped_models: self.scoped_models.clone(),
+            auto_resize_images: preferences::current().auto_resize_images,
+        }
+    }
+
+    pub(crate) fn create_session(&self) -> Result<AgentSession> {
+        let mut session = AgentSession::create(
+            self.run_config()
+                .with_session_defaults(self.session_defaults),
+            self.store.clone(),
+        )?;
+        session.set_settings(Arc::clone(&self.settings));
+        session.set_prompt_templates(Arc::clone(&self.prompt_templates));
+        session.set_skill_catalog(Arc::clone(&self.skills));
+        Ok(session)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum SessionMode {
+    Local(Box<LocalSessionMode>),
+    Remote(Box<RemoteSessionMode>),
+}
+
+#[derive(Clone)]
+pub(crate) struct LocalSessionMode {
+    pub(crate) settings: SessionSettings,
+    pub(crate) provider: ProviderKind,
+    pub(crate) api: Option<ProviderApi>,
+    pub(crate) model: String,
+    pub(crate) model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    pub(crate) thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
+    pub(crate) scoped_model_options: Vec<ScopedModelOption>,
+    pub(crate) keymap: keymap::KeymapCell,
+    /// Whether the TUI started with no signed-in provider, so `settings` holds the signed-out
+    /// placeholder model and every new tab starts signed out.
+    pub(crate) signed_out: bool,
+    /// The `provider/model` the first login in this TUI switched to; new signed-out tabs switch
+    /// to it instead of asking to sign in again.
+    pub(crate) login_model: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteSessionMode {
+    pub(crate) client: RemoteServerClient,
+    pub(crate) access: RemoteAccess,
+    pub(crate) model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    pub(crate) keymap: keymap::KeymapCell,
+}
+
+impl SessionMode {
+    pub(crate) async fn create_tab(
+        &self,
+        id: usize,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<Tab> {
+        match self {
+            Self::Local(local) => {
+                let mut tab = Tab::new(NewTabParams {
+                    id,
+                    session: local.settings.create_session()?,
+                    settings: local.settings.clone(),
+                    provider: local.provider.clone(),
+                    api: local.api,
+                    model: local.model.clone(),
+                    model_autocomplete_items: local.model_autocomplete_items.clone(),
+                    thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
+                    scoped_model_options: local.scoped_model_options.clone(),
+                    keymap: local.keymap.clone(),
+                    event_tx,
+                });
+                if local.signed_out {
+                    tab.app.enter_signed_out(local.login_model.clone());
+                }
+                Ok(tab)
+            }
+            Self::Remote(remote) => {
+                let session_id = match remote.access.session_id() {
+                    Some(session_id) => session_id.to_owned(),
+                    None => remote.client.create_session().await?,
+                };
+                let connection = remote.client.connect_session(&session_id).await?;
+                Ok(Tab::new_remote(
+                    id,
+                    connection,
+                    remote.client.clone(),
+                    remote.access.clone(),
+                    remote.model_autocomplete_items.clone(),
+                    remote.keymap.clone(),
+                    event_tx,
+                ))
+            }
+        }
+    }
+
+    /// Loads a stored session and its transcript. Both parse the whole session file, so callers
+    /// hand this to the blocking pool instead of running it on the event loop.
+    pub(crate) fn load_resumed_session(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(AgentSession, Transcript, Vec<String>)> {
+        match self {
+            Self::Local(local) => {
+                let (transcript, prompts) =
+                    transcript_and_prompts_from_session(&local.settings.store, session_id)?;
+                Ok((
+                    AgentSession::resume(
+                        local.settings.run_config(),
+                        local.settings.store.clone(),
+                        session_id,
+                    )?,
+                    transcript,
+                    prompts,
+                ))
+            }
+            Self::Remote(_) => bail!("resume is not available for remote tabs"),
+        }
+    }
+
+    /// Builds the tab around a session that was already loaded off the event loop.
+    pub(crate) fn create_tab_from_resumed(
+        &self,
+        id: usize,
+        session: AgentSession,
+        transcript: Transcript,
+        prompts: Vec<String>,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<Tab> {
+        match self {
+            Self::Local(local) => {
+                let mut tab = Tab::new(NewTabParams {
+                    id,
+                    session,
+                    settings: local.settings.clone(),
+                    provider: local.provider.clone(),
+                    api: local.api,
+                    model: local.model.clone(),
+                    model_autocomplete_items: local.model_autocomplete_items.clone(),
+                    thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
+                    scoped_model_options: local.scoped_model_options.clone(),
+                    keymap: local.keymap.clone(),
+                    event_tx,
+                });
+                tab.app.transcript.merge_history_after_header(transcript);
+                for prompt in prompts {
+                    tab.app.add_prompt_history(&prompt);
+                }
+                Ok(tab)
+            }
+            Self::Remote(_) => bail!("resume is not available for remote tabs"),
+        }
+    }
+
+    /// Creates the branch and loads it. The store parses and copies the session file, so
+    /// callers run this in the blocking pool and build the tab from the result.
+    pub(crate) fn create_branched_session(
+        &self,
+        source_id: SessionId,
+        point: BranchPoint,
+    ) -> Result<(AgentSession, Transcript, Vec<String>)> {
+        match self {
+            Self::Local(local) => {
+                let at = match point {
+                    BranchPoint::Current => local.settings.store.load(source_id)?.active_leaf,
+                    BranchPoint::At(entry) => entry,
+                };
+                let branch = local.settings.store.create_branch(source_id, at)?;
+                let session = AgentSession::resume(
+                    local.settings.run_config(),
+                    local.settings.store.clone(),
+                    branch.id,
+                )?;
+                let (transcript, prompts) =
+                    transcript_and_prompts_from_session(&local.settings.store, branch.id)?;
+                Ok((session, transcript, prompts))
+            }
+            Self::Remote(_) => bail!("branch selection is not available for remote tabs"),
+        }
+    }
+}
+
+/// Run the interactive terminal frontend with the process arguments.
+pub(crate) fn split_model_patterns(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What startup does about project plugin trust before any tab loads plugins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProjectTrustDecision {
+    Prompt,
+    Trust,
+    Skip,
+}
+
+/// Decide the startup trust action. The CLI flags and a non-interactive
+/// terminal take precedence over `defaultProjectTrust`.
+pub(crate) fn project_trust_decision(
+    mode: preferences::ProjectTrustMode,
+    interactive: bool,
+    trust_project: bool,
+    no_plugins: bool,
+) -> ProjectTrustDecision {
+    if no_plugins {
+        return ProjectTrustDecision::Skip;
+    }
+    if trust_project {
+        return ProjectTrustDecision::Trust;
+    }
+    if !interactive {
+        return ProjectTrustDecision::Skip;
+    }
+    match mode {
+        preferences::ProjectTrustMode::Ask => ProjectTrustDecision::Prompt,
+        preferences::ProjectTrustMode::Always => ProjectTrustDecision::Trust,
+        preferences::ProjectTrustMode::Never => ProjectTrustDecision::Skip,
+    }
+}
+
+pub(crate) fn user_config_dir() -> Result<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .map(|home| home.join(".vanora"))
+        .context("cannot locate the home directory for Vanora configuration")
+}
+
+pub(crate) fn user_agent_dir() -> Result<PathBuf> {
+    user_config_dir().map(|directory| directory.join("agents"))
+}
+
+pub(crate) struct RemoteSessionWorkerParams {
+    pub(crate) tab_id: usize,
+    pub(crate) session_id: String,
+    pub(crate) client: RemoteServerClient,
+    pub(crate) writer: RemoteSessionWriter,
+    pub(crate) reader: RemoteSessionReader,
+    pub(crate) prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
+    pub(crate) queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
+    pub(crate) dequeue_rx: mpsc::UnboundedReceiver<()>,
+    pub(crate) setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
+    pub(crate) interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
+    pub(crate) cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
+    pub(crate) event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+}
+
+pub(crate) struct RemoteConnectionParams<'a> {
+    pub(crate) tab_id: usize,
+    pub(crate) session_id: &'a str,
+    pub(crate) client: &'a RemoteServerClient,
+    pub(crate) writer: RemoteSessionWriter,
+    pub(crate) reader: RemoteSessionReader,
+    pub(crate) prompt_rx: &'a mut mpsc::UnboundedReceiver<TuiPrompt>,
+    pub(crate) setting_rx: &'a mut mpsc::UnboundedReceiver<SessionSettingRequest>,
+    pub(crate) interaction_rx: &'a mut mpsc::UnboundedReceiver<RemoteInteractionReply>,
+    pub(crate) cancel_rx: &'a mut tokio::sync::watch::Receiver<CancelCommand>,
+    pub(crate) event_tx: &'a mpsc::UnboundedSender<(usize, UiEvent)>,
+    pub(crate) active_prompt: &'a mut ActiveRemotePrompt,
+    pub(crate) next_command_id: &'a mut u64,
+    pub(crate) interactions_open: &'a mut bool,
+    pub(crate) history_loaded_once: &'a mut bool,
+    pub(crate) abort_pending: &'a mut bool,
+    pub(crate) pending_abort_id: &'a mut Option<String>,
+    pub(crate) clear_queue_pending: &'a mut bool,
+    pub(crate) pending_queue_clear_id: &'a mut Option<String>,
+    pub(crate) queue_clear_reason: &'a mut QueueRestoreReason,
+    pub(crate) queue_clear_uncertain: &'a mut bool,
+    pub(crate) cancel_event_reported: &'a mut bool,
+    pub(crate) ignored_prompt_settlements: &'a mut HashSet<String>,
+    pub(crate) pending_settlements: &'a mut HashMap<String, PendingRemoteSettlement>,
+    pub(crate) event_cursors: &'a mut HashMap<String, u64>,
+    pub(crate) pending_settings: &'a mut HashMap<String, SessionSettingRequest>,
+    pub(crate) tracked_queue_inputs: &'a mut Vec<QueuedInputRequest>,
+    pub(crate) pending_agent_settings_refreshes: &'a mut HashSet<u64>,
+    pub(crate) prompt_commands_refresh: &'a mut bool,
+    pub(crate) queue_rx: &'a mut mpsc::UnboundedReceiver<QueuedInputRequest>,
+    pub(crate) dequeue_rx: &'a mut mpsc::UnboundedReceiver<()>,
+    pub(crate) queue_channel_open: &'a mut bool,
+    pub(crate) dequeue_channel_open: &'a mut bool,
+    pub(crate) setting_channel_open: &'a mut bool,
+    pub(crate) prompt_id_namespace: &'a str,
+}
+
+pub(crate) struct SessionWorkerParams {
+    pub(crate) tab_id: usize,
+    pub(crate) session: AgentSession,
+    pub(crate) prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
+    pub(crate) queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
+    pub(crate) dequeue_rx: mpsc::UnboundedReceiver<()>,
+    pub(crate) setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
+    pub(crate) cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
+    pub(crate) event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+}
+
+/// Split a `defaultModel` setting into an optional provider filter and a model ID.
+///
+/// The setting accepts Pi's `provider/model` form (split at the first slash so model IDs may
+/// contain slashes) or a bare model ID, which keeps Pi's initial-provider choice.
+pub(crate) fn default_model_identity(value: &str) -> Option<(Option<&str>, &str)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.split_once('/') {
+        Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
+            Some((Some(provider), model))
+        }
+        Some(_) => None,
+        None => Some((None, value)),
+    }
+}
+
+/// The footer's model label while no provider is signed in, as Pi shows it.
+pub(crate) const SIGNED_OUT_MODEL_LABEL: &str = "no-model";
+
+/// What a signed-out tab says when it opens and when it holds a prompt back.
+pub(crate) const SIGNED_OUT_STATUS: &str =
+    "Not signed in · run /login to sign in to a provider, or set a provider API key and restart";
+
+/// The provider a signed-out session is created on. Its chat API accepts a client without a
+/// credential, so the session can exist before any login.
+const SIGNED_OUT_PROVIDER: &str = "anthropic";
+
+/// The model id a signed-out session is created with. It names no catalog model, so it never
+/// equals a model a login makes available: switching to any real model after `/login` replaces
+/// the session's credential-less provider client instead of keeping it as the same model.
+const SIGNED_OUT_MODEL: &str = "no-model";
+
+/// The provider and model a TUI with no signed-in provider starts its sessions on. Prompts are
+/// held back while a tab uses it, so no request ever reaches the provider with it.
+pub(crate) fn signed_out_placeholder_model() -> Result<(ProviderKind, String)> {
+    Ok((
+        SIGNED_OUT_PROVIDER.parse::<ProviderKind>()?,
+        SIGNED_OUT_MODEL.to_owned(),
+    ))
+}
+
+/// Prefer the configured `defaultModel` over Pi's initial-model pick when it names an
+/// authenticated model. A bare model ID keeps the provider Pi's resolver selected.
+pub(crate) fn select_configured_default_model<'a>(
+    providers: &'a [ConfiguredProviderModels],
+    default_model: Option<&str>,
+) -> Option<(&'a ConfiguredProviderModels, &'a ModelRecord)> {
+    let (provider_filter, model_id) = default_model_identity(default_model?)?;
+    match provider_filter {
+        Some(provider_id) => providers.iter().find_map(|provider| {
+            (provider.provider.id() == provider_id)
+                .then(|| {
+                    provider
+                        .models
+                        .iter()
+                        .find(|model| model.id == model_id)
+                        .map(|model| (provider, model))
+                })
+                .flatten()
+        }),
+        None => {
+            let (provider, _) = vanora_core::select_configured_chat_model(providers)?;
+            provider
+                .models
+                .iter()
+                .find(|model| model.id == model_id)
+                .map(|model| (provider, model))
+        }
+    }
+}
+
+pub(crate) fn restore_session_model_selection(
+    args: &mut Args,
+    snapshot: &vanora_core::SessionSnapshot,
+) -> Result<()> {
+    if args.provider.is_some()
+        || args.model.is_some()
+        || args.api.is_some()
+        || env::var_os("VANORA_PROVIDER").is_some()
+    {
+        return Ok(());
+    }
+
+    let Some(selection) = vanora_core::persisted_model_selection(snapshot)? else {
+        return Ok(());
+    };
+    args.provider = Some(selection.provider);
+    args.model = Some(selection.model_id);
+    args.api = selection
+        .api
+        .as_deref()
+        .map(|api| api.parse::<ProviderApi>())
+        .transpose()?;
+    Ok(())
+}
+
+pub(crate) fn validate_provider_api(
+    provider: &ProviderKind,
+    api: Option<ProviderApi>,
+) -> Result<()> {
+    let apis = provider.chat_apis();
+    if apis.is_empty() {
+        bail!("provider {} does not expose a chat API", provider.id());
+    }
+    if let Some(api) = api
+        && !apis.contains(&api)
+    {
+        bail!(
+            "provider {} does not use {api}; choose from {}",
+            provider.id(),
+            apis.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
+}

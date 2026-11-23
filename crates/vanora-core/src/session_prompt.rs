@@ -1,0 +1,1196 @@
+//! Prompt entry points, the agent run they drive, and manual compaction.
+
+use super::*;
+
+/// Whether a completed turn produced at least one successful tool result.
+///
+/// Activity comes from Pi's camelCase `isError` field on each tool result, not
+/// from the tool-call count: a turn whose calls were all rejected or failed
+/// made no observable progress.
+pub(crate) fn turn_had_tool_activity(tool_results: &[Value]) -> bool {
+    tool_results
+        .iter()
+        .any(|result| result.get("isError").and_then(Value::as_bool) == Some(false))
+}
+
+pub(crate) fn terminal_failure_assistant_message(
+    provider: &provider::ProviderClient,
+    error_message: &str,
+    aborted: bool,
+    partial_text: &str,
+) -> Result<(model::Message, Value)> {
+    let (provider_id, api, model_id) = provider.history_identity();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let stop_reason = if aborted { "aborted" } else { "error" };
+    let usage = ProviderUsage::default();
+    let completion = model::Completion {
+        text: partial_text.to_owned(),
+        usage: Some(usage.clone()),
+        stop_reason: Some(stop_reason.to_owned()),
+        error_message: Some(error_message.to_owned()),
+        content: vec![model::PiAssistantContent::Text(model::PiTextContent {
+            text: partial_text.to_owned(),
+            text_signature: None,
+        })],
+        ..model::Completion::default()
+    };
+    let replay =
+        completion.to_pi_assistant_message(provider_id, api, model_id, None, "", timestamp, None);
+    let message = model::Message::Assistant {
+        text: partial_text.to_owned(),
+        tool_calls: Vec::new(),
+        usage: Some(usage),
+        stop_reason: Some(stop_reason.to_owned()),
+        response_id: None,
+        replay: Some(replay),
+    };
+    let event = message.pi_event_value(timestamp)?;
+    Ok((message, event))
+}
+
+impl AgentSession {
+    /// Submit one prompt while retaining prior turns in this conversation.
+    pub async fn prompt<F>(&mut self, prompt: String, sink: &mut F) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        self.prompt_with_images(prompt, Vec::new(), sink).await
+    }
+
+    /// Submit a text-and-image prompt while retaining prior turns.
+    pub async fn prompt_with_images<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<ImageContent>,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        let cancellation = CancellationToken::new();
+        self.prompt_with_images_with_cancel(prompt, images, &cancellation, sink)
+            .await
+    }
+
+    /// Submit a text-and-raw-image prompt. Attachments are resized for the
+    /// currently selected model before they are persisted in the transcript.
+    pub async fn prompt_with_raw_images<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<RawImageContent>,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        let cancellation = CancellationToken::new();
+        self.prompt_with_raw_images_with_cancel(prompt, images, &cancellation, sink)
+            .await
+    }
+
+    /// Submit one prompt and report that it started immediately. Concurrent
+    /// submissions should use the session's [`AgentQueueHandle`] and specify a
+    /// steering or follow-up behavior.
+    pub async fn prompt_with_disposition<F>(
+        &mut self,
+        prompt: String,
+        sink: &mut F,
+    ) -> Result<PromptDisposition>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        self.prompt(prompt, sink).await?;
+        Ok(PromptDisposition::Started)
+    }
+
+    /// Start one automatic goal turn when an active goal exists.
+    ///
+    /// The turn input is a hidden developer message, matching the continuation
+    /// the runtime starts at an idle boundary, so it never becomes a user turn.
+    /// Returns whether a turn ran.
+    pub async fn continue_goal<F>(
+        &mut self,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        if self.permission.plan.is_active() {
+            return Ok(false);
+        }
+        let Some(text) = self.goal.active().map(crate::goal::continuation_prompt) else {
+            return Ok(false);
+        };
+        let _run = self
+            .queue
+            .start(QueueRunState::Prompt, cancellation.clone())?;
+        self.run_prepared_prompt(
+            text,
+            Vec::new(),
+            model::UserInputKind::Developer,
+            cancellation,
+            sink,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Submit one prompt that can be cancelled through a shared token.
+    /// User cancellation records the interrupted assistant turn and returns
+    /// `Ok(())`. An available partial completion emits `TurnEnd`; cancellation
+    /// before any completion emits `AgentCancelled`.
+    pub async fn prompt_with_cancel<F>(
+        &mut self,
+        prompt: String,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        self.prompt_with_images_with_cancel(prompt, Vec::new(), cancellation, sink)
+            .await
+    }
+
+    pub(crate) async fn apply_input_hook(&self, text: String) -> Result<Option<String>> {
+        if self.plugins.is_empty() {
+            return Ok(Some(text));
+        }
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let mut payload = serde_json::json!({
+            "text": text,
+            "source": "interactive",
+        });
+        let actions = self.plugin_actions(&CancellationToken::new());
+        self.plugins
+            .bus_with_actions(Some(actions))
+            .input(&mut payload, &self.tool_dir, &session_id)
+            .await?;
+        if payload.get("action").and_then(Value::as_str) == Some("handled") {
+            return Ok(None);
+        }
+        Ok(Some(
+            payload
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ))
+    }
+
+    pub(crate) async fn apply_before_agent_start(
+        &self,
+        prompt: &str,
+        system_prompt: String,
+    ) -> Result<String> {
+        if self.plugins.is_empty() {
+            return Ok(system_prompt);
+        }
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let actions = self.plugin_actions(&CancellationToken::new());
+        let appended = self
+            .plugins
+            .bus_with_actions(Some(actions))
+            .before_agent_start(prompt, &system_prompt, &self.tool_dir, &session_id)
+            .await?;
+        if appended.is_empty() {
+            Ok(system_prompt)
+        } else {
+            Ok(format!("{system_prompt}\n\n{appended}"))
+        }
+    }
+
+    pub(crate) async fn try_plugin_command(&self, prompt: String) -> Result<Option<String>> {
+        let trimmed = prompt.trim_start();
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return Ok(Some(prompt));
+        };
+        let mut parts = rest.splitn(2, |character: char| character.is_whitespace());
+        let name = parts.next().unwrap_or_default().trim();
+        let args = parts.next().unwrap_or_default().trim();
+        if name.is_empty() || !self.plugins.commands().any(|command| command.name == name) {
+            return Ok(Some(prompt));
+        }
+
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let actions = self.plugin_actions(&CancellationToken::new());
+        match self
+            .plugins
+            .execute_command_with_actions(name, args, &self.tool_dir, &session_id, Some(actions))
+            .await
+        {
+            Ok(outcome) => Ok(outcome.prompt),
+            Err(error) => {
+                eprintln!("vanora: plugin command {name} failed: {error}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Notify plugins that this session is closing. The process-wide manager
+    /// stays alive for other sessions.
+    pub async fn shutdown_plugins(&mut self) {
+        if !self.plugins_started || self.plugins.is_empty() {
+            return;
+        }
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let actions = self.plugin_actions(&CancellationToken::new());
+        self.plugins
+            .bus_with_actions(Some(actions))
+            .session_event(
+                plugins::PluginEventName::SessionShutdown,
+                serde_json::json!({ "reason": "quit" }),
+                &self.tool_dir,
+                &session_id,
+            )
+            .await;
+        self.plugins_started = false;
+    }
+
+    /// Submit a text-and-image prompt that can be cancelled through a shared
+    /// token. Cancellation records the interrupted turn before returning.
+    pub async fn prompt_with_images_with_cancel<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<ImageContent>,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        let Some(prompt) = self.try_plugin_command(prompt).await? else {
+            return Ok(());
+        };
+        let Some(prompt) = self.apply_input_hook(prompt).await? else {
+            return Ok(());
+        };
+        let _run = self
+            .queue
+            .start(QueueRunState::Prompt, cancellation.clone())?;
+        let prompt = self.queue.expand_prompt(prompt)?;
+        self.run_prepared_prompt(
+            prompt,
+            images,
+            model::UserInputKind::User,
+            cancellation,
+            sink,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_prepared_prompt<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<ImageContent>,
+        kind: model::UserInputKind,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        // The agent loop takes its sink as a `Send` trait object so it compiles
+        // once and its future stays `Send` for spawned sessions.
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        // Model goal actions may create state the session cannot persist (an
+        // ephemeral --no-session run) or exceed a configured budget cap.
+        self.goal.policy = GoalPolicy {
+            persisted: self.persistence.is_some(),
+            token_budget_cap: self
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.max_goal_token_budget),
+        };
+        self.refresh_request_session_id();
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        self.subagent_config.request_options = self.request_options.clone();
+        self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
+        let queue = self.queue.clone();
+        let plugin_actions = self.plugin_actions(cancellation);
+        self.queue.set_plugin_context(
+            Arc::clone(&self.plugins),
+            self.tool_dir.clone(),
+            session_id.clone(),
+            Some(Arc::clone(&plugin_actions)),
+        );
+        if !self.plugins_started && !self.plugins.is_empty() {
+            self.plugins
+                .bus_with_actions(Some(Arc::clone(&plugin_actions)))
+                .session_event(
+                    plugins::PluginEventName::SessionStart,
+                    serde_json::json!({
+                        "reason": "startup",
+                        "sessionId": session_id,
+                        "cwd": self.tool_dir.to_string_lossy(),
+                    }),
+                    &self.tool_dir,
+                    &session_id,
+                )
+                .await;
+            self.plugins_started = true;
+        }
+        let system_prompt = self.system_prompt_with_skills();
+        let system_prompt = self
+            .apply_before_agent_start(&prompt, system_prompt)
+            .await?;
+        self.subagent_config.system_prompt = system_prompt.clone();
+        let retry_control = self.retry_control.clone();
+        let retry_policy = self.retry_policy;
+        let compaction_settings = self.compaction_settings;
+        let auto_resize_images = Arc::clone(&self.auto_resize_images);
+        let sink_failed = AtomicBool::new(false);
+        let pass_turns = AtomicUsize::new(0);
+        let pass_trailing_empty = AtomicUsize::new(0);
+        let pass_open = AtomicBool::new(false);
+        let turn_finished = AtomicBool::new(false);
+        let assistant_message_open = AtomicBool::new(false);
+        let assistant_text = Mutex::new(String::new());
+        let current_turn = AtomicUsize::new(1);
+        let notification_plugins = Arc::clone(&self.plugins);
+        let notification_actions = Arc::clone(&plugin_actions);
+        let notification_cwd = self.tool_dir.clone();
+        let notification_session_id = session_id.clone();
+        let mut tracked_sink = |event| {
+            if let Some((name, payload)) =
+                subscribed_plugin_notification(notification_plugins.as_ref(), &event)
+            {
+                let plugins = Arc::clone(&notification_plugins);
+                let actions = Arc::clone(&notification_actions);
+                let cwd = notification_cwd.clone();
+                let session_id = notification_session_id.clone();
+                tokio::spawn(async move {
+                    plugins
+                        .bus_with_actions(Some(actions))
+                        .session_event(name, payload, &cwd, &session_id)
+                        .await;
+                });
+            }
+            match &event {
+                AgentEvent::AgentStart => {
+                    if !pass_open.load(Ordering::Relaxed) {
+                        current_turn.store(1, Ordering::Relaxed);
+                    }
+                    pass_open.store(true, Ordering::Relaxed);
+                }
+                AgentEvent::TurnStart { turn } => {
+                    current_turn.store(*turn, Ordering::Relaxed);
+                    turn_finished.store(false, Ordering::Relaxed);
+                }
+                AgentEvent::TurnEnd {
+                    turn, tool_results, ..
+                } => {
+                    current_turn.store((*turn).saturating_add(1), Ordering::Relaxed);
+                    turn_finished.store(true, Ordering::Relaxed);
+                    pass_turns.fetch_add(1, Ordering::Relaxed);
+                    // A turn counts as activity only when a tool result
+                    // succeeded; denied, failed, or absent tool calls leave the
+                    // goal audit empty.
+                    if turn_had_tool_activity(tool_results) {
+                        pass_trailing_empty.store(0, Ordering::Relaxed);
+                    } else {
+                        pass_trailing_empty.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                AgentEvent::MessageStart { message }
+                    if message.get("role").and_then(Value::as_str) == Some("assistant") =>
+                {
+                    assistant_message_open.store(true, Ordering::Relaxed);
+                    assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                }
+                AgentEvent::MessageEnd { message }
+                    if message.get("role").and_then(Value::as_str) == Some("assistant") =>
+                {
+                    assistant_message_open.store(false, Ordering::Relaxed);
+                    assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                }
+                AgentEvent::TextDelta { text }
+                    if assistant_message_open.load(Ordering::Relaxed) =>
+                {
+                    assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_str(text);
+                }
+                AgentEvent::AgentEnd => pass_open.store(false, Ordering::Relaxed),
+                _ => {}
+            }
+            let result = sink(event);
+            if result.is_err() {
+                sink_failed.store(true, Ordering::Relaxed);
+            }
+            result
+        };
+        let result = async {
+            let Self {
+                provider,
+                credential_type,
+                tool_dir,
+                tool_workspace,
+                command_executor,
+                command_executor_sandbox_mode,
+                messages,
+                read_snapshot,
+                compaction_active,
+                retry_excluded_messages,
+                persistence,
+                permission_mode,
+                permission,
+                tool_execution_mode,
+                interaction,
+                goal,
+                todos,
+                codemode_store,
+                session_allowed_tools,
+                mcp,
+                subagent_config,
+                background_subagents,
+                request_options,
+                configured_reasoning,
+                thinking_selection,
+                runtime_provider_overrides,
+                scoped_models,
+                auto_compaction_enabled,
+                auto_retry_enabled,
+                pending_switch,
+                bash_control,
+                ..
+            } = self;
+            tracked_sink(AgentEvent::AgentStart)?;
+            // MCP startup can spend up to the configured timeout per server.
+            // Keep abort responsive during that setup, then let the normal
+            // cancelled prompt path persist the user input and close events.
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {},
+                result = mcp.connect(*permission_mode, interaction.as_ref()) => result?,
+            }
+            for message in mcp.take_diagnostics() {
+                tracked_sink(AgentEvent::Warning { message })?;
+            }
+            let persistence = persistence.as_ref();
+            let read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>> = read_snapshot;
+            let initial_message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
+            let session_message_entry_ids = Mutex::new(initial_message_entry_ids);
+            let mut persist = |message: &model::Message| -> Result<()> {
+                let mut entry_ids = session_message_entry_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = append_conversation_message(
+                    persistence,
+                    read_snapshot,
+                    message,
+                    &entry_ids,
+                )?;
+                entry_ids.push(entry.id);
+                Ok(())
+            };
+            let mut persist_retry_exclusion =
+                |message_index: usize, reason: &str| -> Result<()> {
+                    let entry_id = session_message_entry_ids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(message_index)
+                        .copied()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "context exclusion has no session message entry ID for index {message_index}"
+                            )
+                        })?;
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "context_edit",
+                    serde_json::json!({
+                        "excludeEntryIds": [entry_id.to_string()],
+                        "reason": reason,
+                    }),
+                )?;
+                Ok(())
+            };
+            let mut persist_goal = |goal: &GoalState| -> Result<()> {
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "goal_state",
+                    serde_json::to_value(goal)?,
+                )?;
+                Ok(())
+            };
+            let mut persist_todos = |todos: &TodoState| -> Result<()> {
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "todo_state",
+                    serde_json::to_value(todos)?,
+                )?;
+                Ok(())
+            };
+            let mut persist_plan = |plan: &PlanState| -> Result<()> {
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "plan_state",
+                    serde_json::to_value(plan)?,
+                )?;
+                Ok(())
+            };
+            let mut persist_codemode_store = |writes: &codemode::StoreWrites| -> Result<()> {
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "codemode_store",
+                    serde_json::to_value(writes)?,
+                )?;
+                Ok(())
+            };
+
+            let mut next_prompt = Some(model::UserInput {
+                text: prompt,
+                images,
+                kind,
+            });
+            let mut start_turn = 1;
+            let mut start_with_follow_up = false;
+            // The empty-turn guard counts only runtime-started turns.
+            let mut automatic_pass = false;
+            loop {
+                pass_turns.store(0, Ordering::Relaxed);
+                pass_trailing_empty.store(0, Ordering::Relaxed);
+                if pending_switch.has_pending() {
+                    apply_pending_switches(
+                        provider,
+                        subagent_config,
+                        request_options,
+                        thinking_selection,
+                        configured_reasoning,
+                        credential_type,
+                        runtime_provider_overrides,
+                        persistence,
+                        read_snapshot,
+                        scoped_models,
+                        auto_compaction_enabled,
+                        auto_retry_enabled,
+                        pending_switch,
+                        &mut tracked_sink,
+                    )
+                    .await?;
+                }
+                let mut active_system_prompt = active_system_prompt(&system_prompt, permission);
+                if let Some(current) = goal.active() {
+                    active_system_prompt.push_str("\n\n");
+                    active_system_prompt.push_str(&crate::goal::goal_context(current));
+                }
+                // Borrow the provider only for this foreground turn. A model or
+                // thinking switch can replace `provider` and `request_options`
+                // before the next turn, so the reviewer is rebuilt each pass.
+                let reviewer = crate::auto_review::ProviderAutoReviewer::new(
+                    provider,
+                    request_options,
+                );
+                let outcome = agent::run_prompt_with_queue(
+                    agent::PromptRunContext {
+                        provider,
+                        messages,
+                        tool_dir,
+                        tool_workspace,
+                        command_executor,
+                        permissions: permission,
+                        reviewer: Some(&reviewer),
+                        tool_execution_mode: *tool_execution_mode,
+                        interaction: interaction.as_ref(),
+                        session_allowed_tools,
+                        mcp,
+                        plugins: Some(self.plugins.as_ref()),
+                        session_id: &session_id,
+                        plugin_actions: Some(&plugin_actions),
+                        goal,
+                        todos,
+                        subagent_config,
+                        background_subagents: Some(&*background_subagents),
+                        mid_convo_state: &mut self.mid_convo_state,
+                        prompt: next_prompt.take(),
+                        cancellation,
+                        system_prompt: &active_system_prompt,
+                        allowed_tools: None,
+                        codemode_store,
+                        queue: Some(&queue),
+                        request_options,
+                        auto_resize_images: Some(auto_resize_images.as_ref()),
+                        auto_compaction_enabled: *auto_compaction_enabled,
+                        compaction_settings,
+                        compaction_active: compaction_active.as_ref(),
+                        auto_retry_enabled: *auto_retry_enabled,
+                        retry_policy,
+                        retry_control: &retry_control,
+                        retry_excluded_messages,
+                        message_entry_ids: Some(&session_message_entry_ids),
+                        start_turn,
+                        start_with_follow_up,
+                        pending_switch: Some(pending_switch),
+                    },
+                    agent::PromptRunCallbacks {
+                        persist: &mut persist,
+                        persist_goal: &mut persist_goal,
+                        persist_todos: &mut persist_todos,
+                        persist_plan: &mut persist_plan,
+                        persist_codemode_store: &mut persist_codemode_store,
+                        persist_retry_exclusion: &mut persist_retry_exclusion,
+                        sink: &mut tracked_sink,
+                    },
+                )
+                .await?;
+                if *command_executor_sandbox_mode != permission.effective_sandbox_mode() {
+                    *command_executor_sandbox_mode = rebuild_command_executor_for_session(
+                        tool_dir.as_path(),
+                        command_executor,
+                        permission,
+                    );
+                }
+                let cancelled = match outcome {
+                    agent::RunPromptOutcome::Completed(cancelled) => cancelled,
+                    agent::RunPromptOutcome::PendingSwitch {
+                        next_turn,
+                        allow_follow_up,
+                    } => {
+                        start_turn = next_turn;
+                        start_with_follow_up = allow_follow_up;
+                        continue;
+                    }
+                };
+                start_turn = 1;
+                start_with_follow_up = false;
+                if cancelled {
+                    // An interrupted goal stops where it is; the user resumes it
+                    // explicitly instead of the runtime continuing silently.
+                    if goal.active().is_some() && goal.pause().is_ok() {
+                        persist_goal(goal)?;
+                        goal.mark_persisted();
+                        tracked_sink(AgentEvent::GoalTodoStateChanged {
+                            goal: goal.clone(),
+                            todos: todos.clone(),
+                        })?;
+                    }
+                    // Pi emits `agent_end` after an aborted run as well. Keep
+                    // that completion marker before releasing idle waiters so
+                    // headless consumers can settle the prompt consistently.
+                    // A cancelled retry already closed its failed pass.
+                    if pass_open.load(Ordering::Relaxed) {
+                        tracked_sink(AgentEvent::AgentEnd)?;
+                    }
+                    persist_completed_rpc_bash_results(
+                        bash_control,
+                        messages,
+                        retry_excluded_messages,
+                        persistence,
+                        read_snapshot,
+                        &mut tracked_sink,
+                    )?;
+                    return Ok(true);
+                }
+
+                if pass_open.load(Ordering::Relaxed) {
+                    tracked_sink(AgentEvent::AgentEnd)?;
+                }
+                persist_completed_rpc_bash_results(
+                    bash_control,
+                    messages,
+                    retry_excluded_messages,
+                    persistence,
+                    read_snapshot,
+                    &mut tracked_sink,
+                )?;
+                if goal.active().is_some()
+                    && !sink_failed.load(Ordering::Relaxed)
+                    && !permission.plan.is_active()
+                {
+                    let turns = pass_turns.swap(0, Ordering::Relaxed) as u32;
+                    let trailing_empty =
+                        pass_trailing_empty.swap(0, Ordering::Relaxed) as u32;
+                    // Usage is already current from per-response tokens and
+                    // per-tool seconds; this pass only advances the audits.
+                    let blocked = turns > 0
+                        && goal.note_goal_pass(
+                            if automatic_pass { turns } else { 0 },
+                            turns,
+                            trailing_empty,
+                        );
+                    if goal.persistence_due() {
+                        persist_goal(goal)?;
+                        goal.mark_persisted();
+                    }
+                    tracked_sink(AgentEvent::GoalTodoStateChanged {
+                        goal: goal.clone(),
+                        todos: todos.clone(),
+                    })?;
+                    // A queued user prompt always wins over automatic work.
+                    if !blocked
+                        && !queue.has_pending()
+                        && let Some(current) = goal.active()
+                    {
+                        let text = crate::goal::continuation_prompt(current);
+                        next_prompt = Some(model::UserInput::developer(text));
+                        automatic_pass = true;
+                        tracked_sink(AgentEvent::AgentStart)?;
+                        continue;
+                    }
+                }
+                if queue.settle_if_empty() {
+                    return Ok(false);
+                }
+
+                if !queue.has_pending() && queue.settle_if_empty() {
+                    return Ok(false);
+                }
+
+                // Input queued by an `agent_end` observer starts one more pass
+                // against the same transcript before the session settles.
+                automatic_pass = false;
+                tracked_sink(AgentEvent::AgentStart)?;
+            }
+        }
+        .await;
+
+        // Cancellation and errors retain queued input for the next prompt.
+        // Deliver the terminal event before publishing idle so waiters cannot
+        // observe a settled queue while its final lifecycle event is pending.
+        match result {
+            Ok(aborted) => {
+                self.flush_rpc_bash_results(&mut tracked_sink)?;
+                tracked_sink(AgentEvent::AgentSettled { aborted })
+            }
+
+            Err(error) => {
+                let message = format!("{error:#}");
+                // A cancelled pass pauses the goal even when the failure text
+                // also resembles a provider usage limit.
+                let usage_limited = !cancellation.is_cancelled()
+                    && crate::agent::is_permanent_provider_limit_error(&message);
+                if self
+                    .goal
+                    .note_failed_pass(cancellation.is_cancelled(), usage_limited)
+                {
+                    let persisted = serde_json::to_value(&self.goal).is_ok_and(|data| {
+                        append_session_entry(
+                            self.persistence.as_ref(),
+                            &self.read_snapshot,
+                            "goal_state",
+                            data,
+                        )
+                        .is_ok()
+                    });
+                    if persisted {
+                        self.goal.mark_persisted();
+                    }
+                    if persisted && !sink_failed.load(Ordering::Relaxed) {
+                        let _ = tracked_sink(AgentEvent::GoalTodoStateChanged {
+                            goal: self.goal.clone(),
+                            todos: self.todos.clone(),
+                        });
+                    }
+                }
+                let partial_text = if assistant_message_open.load(Ordering::Relaxed) {
+                    assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                } else {
+                    String::new()
+                };
+                if !sink_failed.load(Ordering::Relaxed)
+                    && pass_open.load(Ordering::Relaxed)
+                    && !turn_finished.load(Ordering::Relaxed)
+                    && let Ok((failure_message, event_value)) = terminal_failure_assistant_message(
+                        &self.provider,
+                        &message,
+                        cancellation.is_cancelled(),
+                        &partial_text,
+                    )
+                {
+                    // Only expose the terminal failure in the active context
+                    // after its session entry is durable. A failed append must
+                    // not leave assistant content the next run can project.
+                    let persisted = serde_json::to_value(&failure_message).is_ok_and(|data| {
+                        append_session_entry(
+                            self.persistence.as_ref(),
+                            &self.read_snapshot,
+                            "message",
+                            data,
+                        )
+                        .is_ok()
+                    });
+                    if persisted {
+                        self.messages.push(failure_message.clone());
+                    }
+                    if !assistant_message_open.load(Ordering::Relaxed) {
+                        let _ = tracked_sink(AgentEvent::MessageStart {
+                            message: event_value.clone(),
+                        });
+                    }
+                    if !sink_failed.load(Ordering::Relaxed) {
+                        let _ = tracked_sink(AgentEvent::MessageEnd {
+                            message: event_value.clone(),
+                        });
+                    }
+                    if !sink_failed.load(Ordering::Relaxed) {
+                        let aborted = cancellation.is_cancelled();
+                        let stop_reason = if aborted { "aborted" } else { "error" };
+                        let _ = tracked_sink(AgentEvent::TurnEnd {
+                            turn: current_turn.load(Ordering::Relaxed),
+                            tool_calls: 0,
+                            usage: Some(ProviderUsage::default()),
+                            stop_reason: Some(stop_reason.to_owned()),
+                            response_id: None,
+                            error_message: Some(message.clone()),
+                            message: Some(event_value),
+                            tool_results: Vec::new(),
+                        });
+                    }
+                }
+                if !sink_failed.load(Ordering::Relaxed) {
+                    let _ = tracked_sink(AgentEvent::AgentError {
+                        message: message.clone(),
+                    });
+                }
+                if !sink_failed.load(Ordering::Relaxed) && pass_open.load(Ordering::Relaxed) {
+                    let _ = tracked_sink(AgentEvent::AgentEnd);
+                }
+                let _ = self.flush_rpc_bash_results(&mut tracked_sink);
+                if !sink_failed.load(Ordering::Relaxed) {
+                    let _ = tracked_sink(AgentEvent::AgentSettled {
+                        aborted: cancellation.is_cancelled(),
+                    });
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Submit raw image attachments with cancellation support. Image
+    /// normalization runs off the async executor and completes before the
+    /// session starts persisting the prompt.
+    pub async fn prompt_with_raw_images_with_cancel<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<RawImageContent>,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        let Some(prompt) = self.try_plugin_command(prompt).await? else {
+            return Ok(());
+        };
+        let Some(prompt) = self.apply_input_hook(prompt).await? else {
+            return Ok(());
+        };
+        let _run = self
+            .queue
+            .start(QueueRunState::PreparingPrompt, cancellation.clone())?;
+        let prompt = self.queue.expand_prompt(prompt)?;
+        let image_resize = self.image_resize_options().cloned();
+        let images = normalize_raw_images_for_model(images, image_resize).await?;
+        self.queue.start_prepared_prompt();
+        self.run_prepared_prompt(
+            prompt,
+            images,
+            model::UserInputKind::User,
+            cancellation,
+            sink,
+        )
+        .await
+    }
+
+    /// Manually compact the current conversation regardless of the automatic
+    /// context threshold. The checkpoint is appended to the active session so
+    /// resume and fork replay use the same projection as automatic compaction.
+    ///
+    /// Like Pi's `AgentSession.compact()`, an active run is aborted first and
+    /// allowed to settle before compaction begins. Manual compaction never
+    /// retries or continues the interrupted turn. The queue is marked busy for
+    /// the complete provider request and checkpoint write, so concurrent RPC
+    /// callers can reject another compaction deterministically.
+    pub async fn compact(
+        &mut self,
+        custom_instructions: Option<&str>,
+    ) -> Result<ManualCompactionResult> {
+        self.compact_with_events(custom_instructions, &mut |_| Ok(()))
+            .await
+    }
+
+    /// Compact the current conversation and report its lifecycle through the sink.
+    pub async fn compact_with_events<F>(
+        &mut self,
+        custom_instructions: Option<&str>,
+        sink: &mut F,
+    ) -> Result<ManualCompactionResult>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
+        if self.queue.snapshot().running {
+            // Manual compaction outranks an active prompt. Abort and wait for
+            // its lifecycle to settle so the checkpoint sees a stable
+            // transcript and the queue guard is free for this compaction.
+            self.queue.abort();
+            self.queue.wait_for_idle().await;
+        }
+        let cancellation = CancellationToken::new();
+        let _run = self
+            .queue
+            .start(QueueRunState::Compaction, cancellation.clone())?;
+        let compaction_active = Arc::clone(&self.compaction_active);
+        let system_prompt = self.system_prompt_with_skills();
+        self.refresh_request_session_id();
+
+        sink(AgentEvent::CompactionStart {
+            reason: CompactionReason::Manual,
+        })?;
+
+        let result = async {
+            tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                let _ = self.mcp.take_diagnostics();
+                anyhow::bail!("Compaction cancelled");
+            }
+            result = self
+                .mcp
+                .connect(self.permission_mode, self.interaction.as_ref()) => result?,
+            }
+            let _ = self.mcp.take_diagnostics();
+            let persistence = self.persistence.as_ref();
+            let read_snapshot = &self.read_snapshot;
+            let message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
+            let mut persist = |message: &model::Message| -> Result<()> {
+                append_conversation_message(
+                    persistence,
+                    read_snapshot,
+                    message,
+                    &message_entry_ids,
+                )?;
+                Ok(())
+            };
+            agent::compact_manually(
+                &self.provider,
+                &mut self.messages,
+                &self.mcp,
+                &system_prompt,
+                &cancellation,
+                &self.request_options,
+                self.auto_retry_enabled,
+                self.retry_policy,
+                self.compaction_settings,
+                compaction_active.as_ref(),
+                &self.retry_excluded_messages,
+                custom_instructions,
+                &message_entry_ids,
+                &mut persist,
+            )
+            .await
+        }
+        .await;
+
+        match &result {
+            Ok(compaction) => sink(AgentEvent::CompactionEnd {
+                reason: CompactionReason::Manual,
+                result: Some(compaction.clone()),
+                aborted: false,
+                will_retry: false,
+                error_message: None,
+            })?,
+            Err(error) => {
+                let aborted = cancellation.is_cancelled();
+                sink(AgentEvent::CompactionEnd {
+                    reason: CompactionReason::Manual,
+                    result: None,
+                    aborted,
+                    will_retry: false,
+                    error_message: (!aborted).then(|| format!("Compaction failed: {error:#}")),
+                })?;
+            }
+        }
+        result
+    }
+}
+
+/// Runs one prompt through the shared headless conversation runtime.
+pub async fn run<F>(config: RunConfig, prompt: String, sink: &mut F) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()> + Send,
+{
+    AgentSession::new(config)?.prompt(prompt, sink).await
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn queued_plugin_command_executes_at_turn_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.registerCommand("greet", {
+    description: "Greet",
+    handler(args) { return { prompt: "Handled " + args }; }
+  });
+};
+"#,
+        )
+        .unwrap();
+        let manifest: plugins::PluginManifest = serde_json::from_value(serde_json::json!({
+            "apiVersion": 1,
+            "name": "queue-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+        }))
+        .unwrap();
+        let mut manager = plugins::PluginManager::empty();
+        manager
+            .load_plugin(manifest, directory.path().to_path_buf())
+            .await
+            .unwrap();
+        let plugins = Arc::new(manager);
+
+        let queue = AgentQueueHandle::new(SessionDefaults::default());
+        queue.set_plugins(Arc::clone(&plugins));
+        let cancellation = CancellationToken::new();
+        let _run = queue
+            .start(QueueRunState::Prompt, cancellation.clone())
+            .unwrap();
+        queue.set_plugin_context(
+            plugins,
+            directory.path().to_path_buf(),
+            "s1".to_owned(),
+            None,
+        );
+        queue
+            .prompt("/greet Ada", Some(PromptBehavior::Steer))
+            .unwrap();
+        let ready = queue
+            .take_inputs_for_turn(true, None, &cancellation)
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].text, "Handled Ada");
+    }
+
+    #[test]
+    fn closing_an_empty_run_keeps_it_active_through_settlement() {
+        let queue = AgentQueueHandle::new(SessionDefaults::default());
+        let run = queue
+            .start(QueueRunState::Prompt, CancellationToken::new())
+            .unwrap();
+        assert!(queue.settle_if_empty());
+        assert!(queue.snapshot().running);
+        assert!(queue.snapshot().streaming);
+        assert!(
+            queue
+                .prompt("Too late", Some(PromptBehavior::FollowUp))
+                .is_err()
+        );
+
+        drop(run);
+        assert!(!queue.snapshot().running);
+        assert!(!queue.snapshot().streaming);
+    }
+
+    #[test]
+    fn attachment_preparation_obeys_clear_and_abort() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (started, blocking_started) = tokio::sync::oneshot::channel();
+                let (release, blocked) = tokio::sync::oneshot::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = blocked.blocking_recv();
+                });
+                blocking_started.await.unwrap();
+
+                let queue = AgentQueueHandle::new(SessionDefaults::default());
+                let cancellation = CancellationToken::new();
+                let _run = queue
+                    .start(QueueRunState::Prompt, cancellation.clone())
+                    .unwrap();
+                let image = RawImageContent::from_image_bytes(b"\xff\xd8\xff\xe0").unwrap();
+
+                queue
+                    .follow_up_with_raw_images("Clear this", vec![image.clone()])
+                    .await
+                    .unwrap();
+                let prepare = queue.take_inputs_for_turn(true, None, &cancellation);
+                tokio::pin!(prepare);
+                assert!(futures_util::poll!(prepare.as_mut()).is_pending());
+                assert_eq!(queue.clear_queue().follow_up, ["Clear this"]);
+                queue.follow_up("Replacement");
+                let ready = tokio::time::timeout(Duration::from_secs(2), prepare)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(ready.len(), 1);
+                assert_eq!(ready[0].text, "Replacement");
+                assert!(queue.snapshot().follow_up.is_empty());
+
+                queue
+                    .follow_up_with_raw_images("Keep this", vec![image])
+                    .await
+                    .unwrap();
+                let prepare = queue.take_inputs_for_turn(true, None, &cancellation);
+                tokio::pin!(prepare);
+                assert!(futures_util::poll!(prepare.as_mut()).is_pending());
+                cancellation.cancel();
+                let ready = tokio::time::timeout(Duration::from_secs(2), prepare)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(ready.is_empty());
+                assert_eq!(queue.snapshot().follow_up, ["Keep this"]);
+
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+            });
+    }
+}

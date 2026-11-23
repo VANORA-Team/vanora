@@ -1,0 +1,688 @@
+//! Messages between the event loop, the tab workers and the key dispatcher: worker
+//! events, interaction requests, session-setting requests and dispatch actions.
+
+use super::*;
+
+pub(crate) type ModelCatalogRefreshResult =
+    std::result::Result<Vec<PromptAutocompleteItem>, String>;
+
+/// A stored session loaded off the event loop, or why it could not be. Boxed in [`UiEvent`] because
+/// the session and its transcript are far larger than the other payloads.
+pub(crate) type ResumedSessionResult =
+    std::result::Result<(AgentSession, Transcript, Vec<String>), String>;
+
+pub(crate) enum UiEvent {
+    PromptAutocompleteResults {
+        request_id: u64,
+        key: PromptAutocompleteKey,
+        items: Vec<PromptAutocompleteItem>,
+        explicit_tab: bool,
+    },
+    PromptCommandsLoaded {
+        items: Vec<PromptAutocompleteItem>,
+        reload: bool,
+    },
+    /// A stored session loaded off the event loop, ready to become a tab.
+    TabResumed {
+        result: Box<ResumedSessionResult>,
+    },
+    /// A branch created and loaded off the event loop, ready to become a tab.
+    BranchedTabReady {
+        result: Box<ResumedSessionResult>,
+        prompt: Option<String>,
+    },
+    /// The `/resume` picker rows listed off the event loop.
+    SessionsLoaded {
+        request_id: u64,
+        current_dir: Option<PathBuf>,
+        current_session: Option<SessionId>,
+        result: std::result::Result<Vec<SessionPickerItem>, String>,
+    },
+    QueueModesInfo {
+        steering: Option<QueueMode>,
+        follow_up: Option<QueueMode>,
+        error: Option<String>,
+        announce: bool,
+    },
+    CommandRefreshFailed(String),
+    ModelCatalogRefreshed {
+        request_id: u64,
+        provider: String,
+        result: ModelCatalogRefreshResult,
+    },
+    Agent(AgentEvent),
+    AgentState {
+        goal: GoalState,
+        todos: TodoState,
+        plan_active: bool,
+        permission_preset: Option<PermissionPreset>,
+    },
+    /// A `/goal` mutation applied by the session worker.
+    GoalChanged {
+        goal: GoalState,
+        message: String,
+    },
+    /// A `/goal` mutation the session worker rejected.
+    GoalChangeFailed {
+        message: String,
+    },
+    /// A `/plan` mutation applied by the session worker.
+    PlanChanged {
+        active: bool,
+        message: String,
+    },
+    /// A `/plan` mutation the session worker rejected.
+    PlanChangeFailed {
+        message: String,
+    },
+    /// A `/permissions` preset applied by the session worker.
+    PermissionPresetChanged {
+        preset: PermissionPreset,
+        message: String,
+    },
+    /// A `/permissions` preset the session worker rejected.
+    PermissionPresetChangeFailed {
+        message: String,
+    },
+    SessionNameInfo(Option<String>),
+    /// A step of a running `/sandbox` subcommand, for the status line.
+    SandboxCommandProgress(String),
+    /// A `/sandbox` subcommand finished: Markdown for the transcript, if
+    /// any, and a status line.
+    SandboxCommandFinished {
+        markdown: Option<String>,
+        status: String,
+    },
+    SessionInfoFinished {
+        session_name: Option<String>,
+        session_file: Option<PathBuf>,
+        stats: Option<vanora_core::SessionStatsSnapshot>,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    /// The `/export` writer finished off the event loop.
+    ExportFinished {
+        result: std::result::Result<PathBuf, String>,
+    },
+    SessionNameFinished {
+        command: String,
+        name: Option<String>,
+        error: Option<String>,
+        uncertain: bool,
+        changed: bool,
+    },
+    EntryLabelFinished {
+        target: EntryId,
+        label: Option<String>,
+        label_timestamp: Option<String>,
+        error: Option<String>,
+    },
+    TreeNavigationFinished {
+        editor_text: Option<String>,
+        error: Option<String>,
+    },
+    /// The stored session the `/tree` reader loaded off the event loop.
+    LocalTreeLoaded {
+        session_id: SessionId,
+        snapshot: std::result::Result<vanora_core::SessionReadSnapshot, String>,
+    },
+    /// The stored session the `/fork` reader loaded off the event loop.
+    ForkTargetsLoaded {
+        session_id: SessionId,
+        snapshot: std::result::Result<vanora_core::SessionSnapshot, String>,
+    },
+    /// The history a tree navigation re-read off the event loop. Replies from a
+    /// superseded read are dropped.
+    TranscriptRefreshed {
+        id: u64,
+        result: std::result::Result<Transcript, String>,
+    },
+    RemoteTreeLoaded {
+        tree: Vec<Value>,
+        leaf_id: Option<String>,
+        error: Option<String>,
+    },
+    ContextReloadFinished {
+        changed: bool,
+        error: Option<String>,
+    },
+    ModelInfo(serde_json::Value),
+    ModelSwitchFinished {
+        command: String,
+        model_info: Option<serde_json::Value>,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    ThinkingInfo(ThinkingSelection),
+    ThinkingLevelFinished {
+        command: String,
+        selection: Option<ThinkingSelection>,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    ModelCycleFinished {
+        model_info: Option<serde_json::Value>,
+        thinking_level: Option<String>,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    ThinkingCycleFinished {
+        level: Option<String>,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    BashStarted {
+        command: String,
+        exclude_from_context: bool,
+    },
+    BashOutput {
+        chunk: String,
+    },
+    BashFinished {
+        command: String,
+        result: Option<BashExecutionResult>,
+        error: Option<String>,
+    },
+    AgentSettingsInfo {
+        auto_compaction_enabled: bool,
+        auto_retry_enabled: bool,
+        refresh_sync_id: Option<u64>,
+    },
+    AgentSettingsRefreshFailed {
+        sync_id: u64,
+    },
+    AgentSettingFinished {
+        command: String,
+        sync_id: u64,
+        setting: AutoAgentSetting,
+        enabled: Option<bool>,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    ImageAutoResizeFinished {
+        enabled: Option<bool>,
+        error: Option<String>,
+    },
+    /// The local session selected a new transport for subsequent requests.
+    TransportFinished {
+        transport: PreferredTransport,
+    },
+    /// The local session applied the install-telemetry setting.
+    InstallTelemetryFinished {
+        enabled: bool,
+    },
+    ManualCompactionFinished {
+        command: String,
+        result: Option<CompactResult>,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    QueueInputFinished {
+        request: QueuedInputRequest,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    QueueDraftRestored(QueueDraftRestore),
+    QueueClearUncertain,
+    /// Queued steering and follow-up texts reported by a remote session snapshot.
+    RemoteQueueTexts {
+        steering: Vec<String>,
+        follow_up: Vec<String>,
+    },
+    SessionStats(Option<vanora_core::SessionStatsSnapshot>),
+    Interaction(UiInteractionRequest),
+    InteractionWithdrawn(u64),
+    Interrupted,
+    PromptFinished {
+        error: Option<String>,
+    },
+    RemoteInteractionResolved(u64),
+    RemoteHistoryLoaded(Transcript),
+    LastAssistantText(String),
+    ClipboardPasteFinished {
+        target: ClipboardPasteTarget,
+        payload: ClipboardPayload,
+    },
+    ClipboardCopyFinished {
+        text: String,
+        truncated: bool,
+        system_error: Option<String>,
+        source: ClipboardCopySource,
+    },
+    /// The `/copy` reader found no message to copy.
+    AssistantCopyUnavailable {
+        error: Option<String>,
+    },
+    RemoteHistoryFailed(String),
+    RemotePassEnded,
+    RemoteObservedSettlement {
+        success: bool,
+    },
+    RemotePromptSucceeded,
+    RemotePromptRecovered,
+    RemoteTurnInterrupted,
+    RemotePromptFailed(String),
+    RemoteProtocolError(String),
+    RemoteProtocolMismatch(String),
+    RemoteReconnecting(String),
+    RemoteReconnected {
+        status: String,
+        active_prompt: bool,
+    },
+    RemoteEventsResyncing {
+        active_prompt: bool,
+    },
+    RemoteHistoryReloaded(Transcript),
+    RemoteAuthorizationFailed(String),
+    DurableTasksLoaded {
+        result: std::result::Result<Vec<RemoteDurableTask>, String>,
+    },
+    DurableTaskDetailLoaded {
+        task_id: i64,
+        result: std::result::Result<(RemoteDurableTask, RemoteDurableEntriesPage), String>,
+    },
+    DurableEntriesPageLoaded {
+        task_id: i64,
+        result: std::result::Result<RemoteDurableEntriesPage, String>,
+    },
+}
+
+pub(crate) enum UiInteractionRequest {
+    Local(InteractionRequest),
+    Remote { id: u64, kind: InteractionKind },
+}
+
+pub(crate) struct RemoteInteractionReply {
+    pub(crate) id: u64,
+    pub(crate) response: RpcInteractionResponse,
+}
+
+#[derive(Default)]
+pub(crate) struct ActiveRemotePrompt {
+    pub(crate) id: Option<String>,
+    pub(crate) run_id: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) acknowledged: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) agent_started: bool,
+    pub(crate) failure_reported: bool,
+}
+
+impl ActiveRemotePrompt {
+    pub(crate) fn begin(&mut self, id: String) {
+        self.id = Some(id);
+        self.run_id = None;
+        self.error = None;
+        self.acknowledged = false;
+        self.cancelled = false;
+        self.agent_started = false;
+        self.failure_reported = false;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+pub(crate) struct PendingRemoteSettlement {
+    pub(crate) success: bool,
+    pub(crate) error: Option<String>,
+}
+
+impl UiInteractionRequest {
+    pub(crate) fn kind(&self) -> &InteractionKind {
+        match self {
+            Self::Local(request) => request.kind(),
+            Self::Remote { kind, .. } => kind,
+        }
+    }
+
+    pub(crate) fn remote_id(&self) -> Option<u64> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote { id, .. } => Some(*id),
+        }
+    }
+
+    pub(crate) fn local_id(&self) -> Option<u64> {
+        match self {
+            Self::Local(request) => Some(request.id()),
+            Self::Remote { .. } => None,
+        }
+    }
+
+    pub(crate) fn respond(
+        self,
+        response: InteractionResponse,
+    ) -> Result<Option<RemoteInteractionReply>> {
+        match self {
+            Self::Local(request) => {
+                request.respond(response)?;
+                Ok(None)
+            }
+            Self::Remote { id, .. } => Ok(Some(RemoteInteractionReply {
+                id,
+                response: match response {
+                    InteractionResponse::Answer(answer) => RpcInteractionResponse::Answer(answer),
+                    InteractionResponse::Permission(decision) => {
+                        RpcInteractionResponse::Permission(match decision {
+                            PermissionDecision::AllowOnce => RpcPermissionDecision::AllowOnce,
+                            PermissionDecision::AllowSession => RpcPermissionDecision::AllowSession,
+                            PermissionDecision::Deny => RpcPermissionDecision::Deny,
+                        })
+                    }
+                    InteractionResponse::Plan(decision) => {
+                        RpcInteractionResponse::Plan(match decision {
+                            PlanDecision::Execute => RpcPlanDecision::Execute,
+                            PlanDecision::KeepPlanning => RpcPlanDecision::KeepPlanning,
+                            PlanDecision::Deny => RpcPlanDecision::Deny,
+                        })
+                    }
+                },
+            })),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelCommand {
+    Idle,
+    User,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum QueueInputMode {
+    Steer,
+    FollowUp,
+}
+
+impl QueueInputMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Steer => "Steering",
+            Self::FollowUp => "Follow-up",
+        }
+    }
+
+    pub(crate) fn command(self) -> &'static str {
+        match self {
+            Self::Steer => "/steer",
+            Self::FollowUp => "/follow-up",
+        }
+    }
+}
+
+pub(crate) fn queue_mode_label(mode: QueueMode) -> &'static str {
+    match mode {
+        QueueMode::All => "all",
+        QueueMode::OneAtATime => "one-at-a-time",
+    }
+}
+
+pub(crate) fn next_queue_mode(mode: QueueMode) -> QueueMode {
+    match mode {
+        QueueMode::All => QueueMode::OneAtATime,
+        QueueMode::OneAtATime => QueueMode::All,
+    }
+}
+
+pub(crate) fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
+    match mode {
+        QueueMode::All => RpcQueueMode::All,
+        QueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+    }
+}
+
+pub(crate) fn queue_mode_from_rpc(mode: RpcQueueMode) -> QueueMode {
+    match mode {
+        RpcQueueMode::All => QueueMode::All,
+        RpcQueueMode::OneAtATime => QueueMode::OneAtATime,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct QueuedInputRequest {
+    pub(crate) mode: QueueInputMode,
+    pub(crate) command: String,
+    pub(crate) message: String,
+    pub(crate) images: Vec<RawImageContent>,
+    pub(crate) image_source_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueRestoreReason {
+    Interrupted,
+    Dequeue,
+}
+
+pub(crate) struct QueueDraftRestore {
+    pub(crate) messages: Vec<String>,
+    pub(crate) matched_requests: Vec<QueuedInputRequest>,
+    pub(crate) images: Vec<RawImageContent>,
+    pub(crate) image_source_bytes: usize,
+    pub(crate) unmatched_messages: usize,
+    pub(crate) reason: QueueRestoreReason,
+}
+
+#[derive(Clone)]
+pub(crate) struct ModelSwitchRequest {
+    pub(crate) command: String,
+    pub(crate) provider: String,
+    pub(crate) model_id: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct ThinkingLevelRequest {
+    pub(crate) command: String,
+    pub(crate) selection: ThinkingSelection,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) enum AutoAgentSetting {
+    Compaction,
+    Retry,
+}
+
+impl AutoAgentSetting {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Compaction => "automatic compaction",
+            Self::Retry => "automatic retry",
+        }
+    }
+}
+
+pub(crate) struct AgentSettingCompletion {
+    pub(crate) sync_id: u64,
+    pub(crate) setting: AutoAgentSetting,
+    pub(crate) enabled: Option<bool>,
+    pub(crate) error: Option<String>,
+    pub(crate) uncertain: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct AgentSettingRequest {
+    pub(crate) command: String,
+    pub(crate) sync_id: u64,
+    pub(crate) setting: AutoAgentSetting,
+    pub(crate) enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SharedAgentSettingPending {
+    pub(crate) sync_id: u64,
+    pub(crate) setting: AutoAgentSetting,
+    pub(crate) owner_tab_id: usize,
+    pub(crate) uncertain: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct ManualCompactionRequest {
+    pub(crate) command: String,
+    pub(crate) custom_instructions: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionNameRequest {
+    pub(crate) command: String,
+    pub(crate) name: Option<String>,
+    pub(crate) normalized: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionInfoRequest {
+    pub(crate) session_name: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum SessionSettingRequest {
+    Model(ModelSwitchRequest),
+    CycleModel(ModelCycleDirection),
+    PromptCommands,
+    Bash {
+        command: String,
+        exclude_from_context: bool,
+    },
+    Name(SessionNameRequest),
+    EntryLabel {
+        target: EntryId,
+        label: Option<String>,
+    },
+    NavigateTree {
+        target: EntryId,
+        summarize: bool,
+        custom_instructions: Option<String>,
+    },
+    LoadTree,
+    ReloadContext,
+    SessionInfo(SessionInfoRequest),
+    Thinking(ThinkingLevelRequest),
+    CycleThinkingLevel,
+    Agent(AgentSettingRequest),
+    RefreshAgentSettings {
+        sync_id: u64,
+    },
+    Compact(ManualCompactionRequest),
+    QueueInput(QueuedInputRequest),
+    QueueMode {
+        mode: QueueInputMode,
+        value: QueueMode,
+    },
+    ReloadResources {
+        templates: Arc<PromptTemplates>,
+        skills: Arc<SkillCatalog>,
+    },
+    PromptCommandsRefresh,
+    ScopedModels(Vec<ScopedModel>),
+    /// Toggle model-specific image resizing in the owning session.
+    ImageAutoResize(bool),
+    /// Select the transport for subsequent local-session provider requests.
+    Transport(PreferredTransport),
+    /// Add or remove Vanora's install-telemetry attribution on the owning
+    /// session's provider requests.
+    InstallTelemetry(bool),
+    /// Apply a user-requested goal action through the owning session.
+    Goal(serde_json::Value),
+    /// Apply a user-requested plan-mode action through the owning session.
+    Plan(serde_json::Value),
+    /// Apply a user-requested permission preset through the owning session.
+    PermissionPreset(PermissionPreset),
+}
+
+pub(crate) struct PendingRemotePrompt {
+    pub(crate) text: String,
+    pub(crate) image_count: usize,
+}
+
+pub(crate) enum PromptOutcome {
+    Finished(Result<()>),
+    Interrupted,
+}
+
+pub(crate) enum Action {
+    None,
+    Submit(String),
+    SubmitBash {
+        command: String,
+        exclude_from_context: bool,
+    },
+    Cancel,
+    Respond(InteractionResponse),
+    NewTab,
+    ResumeTab(SessionId),
+    OpenTree,
+    OpenFork,
+    OpenResume,
+    RenameSession {
+        session_id: SessionId,
+        name: String,
+    },
+    DeleteSession(SessionId),
+    CopyLastMessage,
+    CopyTranscriptSelection,
+    CopyPromptSelection,
+    CopyPromptInput,
+    SetTreeLabel {
+        target: EntryId,
+        label: Option<String>,
+    },
+    NavigateTree {
+        target: EntryId,
+        summarize: bool,
+        custom_instructions: Option<String>,
+    },
+    Suspend,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    CycleModel(ModelCycleDirection),
+    CycleThinkingLevel,
+    OpenModelPicker,
+    Settings(SettingsRow),
+    SelectModel(String),
+    PasteClipboard,
+    ToggleProgressDetails,
+    ToggleToolDetails,
+    ToggleThinkingBlocks,
+    SetThinking(ThinkingSelection),
+    SaveThinkingLevel,
+    QueueSteer,
+    QueueFollowUp,
+    Dequeue,
+    ExternalEditor,
+    FocusToolDetails,
+    ExitToolDetailFocus,
+    MoveToolDetailFocus(isize),
+    ToggleFocusedToolDetail,
+    ExpandFocusedToolDetail,
+    CollapseFocusedToolDetail,
+    ToggleAccess,
+    Access(AccessAction),
+    ApplyScopedModels(Vec<ScopedModel>),
+    SaveScopedModels(ScopedModelsSave),
+    Durable(DurableAction),
+    Quit,
+}
+
+pub(crate) enum DurableAction {
+    Refresh,
+    OpenDetail(i64),
+    LoadNextPage {
+        task_id: i64,
+        conversation_id: i64,
+        after: i64,
+    },
+}
+
+pub(crate) enum AccessAction {
+    Close,
+    Refresh,
+    Create(RemoteGrantPermission),
+    MoveUp,
+    MoveDown,
+    BeginRevoke,
+    ConfirmRevoke,
+    CancelRevoke,
+    AcknowledgeToken,
+}

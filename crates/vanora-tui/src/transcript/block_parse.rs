@@ -1,0 +1,748 @@
+//! Parsing transcript text into cached blocks.
+
+use super::*;
+
+impl Transcript {
+    /// Parses the transcript text between `from` and `limit` into cached blocks.
+    ///
+    /// `split_blank_lines` ends a block at every markdown cut, a blank line outside a fence or a
+    /// line inside one, which is what makes a streamed segment re-parse one block per frame
+    /// instead of whole: the settled blocks are retained and only the block after the last cut is
+    /// parsed again.
+    pub(crate) fn parse_transcript_blocks(
+        &self,
+        text: &str,
+        from: usize,
+        limit: usize,
+        state: &mut TranscriptParseState,
+        key: &RenderKey,
+        split_blank_lines: bool,
+    ) -> Vec<CachedBlock> {
+        let limit = limit.min(text.len());
+        if from > limit {
+            return Vec::new();
+        }
+        let width = key.width;
+        let mut blocks = Vec::new();
+        let mut open: Option<OpenBlock> = None;
+        let mut offset = from;
+        while offset < limit {
+            let rest = &text[offset..limit];
+            let marker = next_transcript_marker(rest);
+            let segment_end = marker.map_or(limit, |(position, _)| offset + position);
+            if segment_end > offset {
+                let mut chunk_start = offset;
+                // A markdown segment is split into lines and scanned once, however many chunks
+                // it is rendered in.
+                let normalized = state
+                    .in_markdown
+                    .then(|| widgets::markdown::normalize(&text[offset..segment_end]));
+                let mut source: Option<widgets::markdown::MarkdownSource<'_>> = None;
+                let mut source_line = 0;
+                // A chunk ends at a cut, so it is the whole of a markdown block and its rows do
+                // not depend on the text after it.
+                while chunk_start < segment_end {
+                    let start = transcript_block_start(&open, state);
+                    let kind = if state.in_markdown {
+                        TranscriptBlockKind::Markdown
+                    } else {
+                        TranscriptBlockKind::RawText
+                    };
+                    let mut atom = TranscriptAtom::new(chunk_start, segment_end, kind);
+                    atom.thinking_run = state.thinking.current;
+                    atom.summary_card = state.summary_card;
+                    let thinking = state.thinking.current.is_some();
+                    let chunk_end = match normalized.as_deref() {
+                        Some(normalized) => {
+                            // Preparing the segment adds its reference definitions to the layout,
+                            // so it waits until the first chunk's block captured the layout it
+                            // started from.
+                            let source = source.get_or_insert_with(|| {
+                                widgets::markdown::MarkdownSource::new(
+                                    normalized,
+                                    &mut state.markdown,
+                                )
+                            });
+                            let (chunk_end, used_lines) = append_markdown_chunk(
+                                &mut atom,
+                                text,
+                                chunk_start,
+                                segment_end,
+                                source,
+                                source_line,
+                                &mut state.markdown,
+                                width,
+                                thinking,
+                                split_blank_lines,
+                            );
+                            source_line += used_lines;
+                            chunk_end
+                        }
+                        None => append_transcript_piece(
+                            &mut atom,
+                            text,
+                            chunk_start,
+                            segment_end,
+                            false,
+                            &mut state.markdown,
+                            width,
+                            thinking,
+                            split_blank_lines,
+                        ),
+                    };
+                    atom.text_end = chunk_end;
+                    push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                    chunk_start = chunk_end;
+                }
+                offset = segment_end;
+            }
+
+            let Some((_, marker_kind)) = marker else {
+                break;
+            };
+            let marker_start = offset;
+            let marker_rest = &text[marker_start..limit];
+            let start = transcript_block_start(&open, state);
+            let kind = if state.in_markdown {
+                TranscriptBlockKind::Markdown
+            } else {
+                TranscriptBlockKind::RawText
+            };
+            let mut atom = TranscriptAtom::new(marker_start, marker_start, kind);
+            atom.thinking_run = state.thinking.current;
+            atom.summary_card = state.summary_card;
+            match marker_kind {
+                TranscriptMarkerKind::MarkdownStart => {
+                    append_markdown_closer(
+                        &mut atom,
+                        &state.markdown,
+                        state.accumulated_ends_with_newline,
+                    );
+                    state.markdown = MarkdownLayout::default();
+                    state.in_markdown = true;
+                    atom.kind = TranscriptBlockKind::Markdown;
+                    atom.text_end = marker_start + MARKDOWN_START_MARKER.len();
+                }
+                TranscriptMarkerKind::MarkdownEnd => {
+                    append_markdown_closer(
+                        &mut atom,
+                        &state.markdown,
+                        state.accumulated_ends_with_newline,
+                    );
+                    state.markdown = MarkdownLayout::default();
+                    state.in_markdown = false;
+                    atom.kind = TranscriptBlockKind::Markdown;
+                    atom.text_end = marker_start + MARKDOWN_END_MARKER.len();
+                }
+                TranscriptMarkerKind::Tool => {
+                    let marker_body = &marker_rest[TOOL_DETAIL_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        // Unterminated marker: the rest of the text renders literally.
+                        append_transcript_piece(
+                            &mut atom,
+                            marker_rest,
+                            0,
+                            marker_rest.len(),
+                            state.in_markdown,
+                            &mut state.markdown,
+                            width,
+                            state.thinking.current.is_some(),
+                            false,
+                        );
+                        atom.text_end = limit;
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = limit;
+                        continue;
+                    };
+                    let marker_id = &marker_body[..marker_end];
+                    atom.text_end = marker_start
+                        + TOOL_DETAIL_MARKER_PREFIX.len()
+                        + marker_end
+                        + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+                    if let Ok(detail_id) = marker_id.parse::<u64>() {
+                        if let Some(detail) = self.tool_details.get(&detail_id) {
+                            atom.kind = TranscriptBlockKind::Tool(detail_id);
+                            atom.tools.push(CachedToolDetail {
+                                id: detail_id,
+                                revision: self
+                                    .detail_revisions
+                                    .get(&detail_id)
+                                    .copied()
+                                    .unwrap_or(0),
+                                line_offset: 0,
+                            });
+                            atom.append(&self.tool_card_rows(detail_id, detail, key));
+                        } else {
+                            atom.append(&widgets::text::raw_rows("[tool details unavailable]"));
+                        }
+                    } else {
+                        atom.append(&widgets::text::raw_rows("[invalid tool details marker]"));
+                    }
+                }
+                TranscriptMarkerKind::Bash => {
+                    let marker_body = &marker_rest[BASH_BLOCK_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        append_transcript_piece(
+                            &mut atom,
+                            marker_rest,
+                            0,
+                            marker_rest.len(),
+                            state.in_markdown,
+                            &mut state.markdown,
+                            width,
+                            state.thinking.current.is_some(),
+                            false,
+                        );
+                        atom.text_end = limit;
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = limit;
+                        continue;
+                    };
+                    let marker_id = &marker_body[..marker_end];
+                    atom.text_end = marker_start
+                        + BASH_BLOCK_MARKER_PREFIX.len()
+                        + marker_end
+                        + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+                    match marker_id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| self.bash_blocks.get(&id))
+                    {
+                        Some(block) => {
+                            atom.kind = TranscriptBlockKind::Bash;
+                            atom.append(&bash_block_rows(
+                                block,
+                                width,
+                                key.all_tool_details_expanded,
+                                &key.tool_details_key,
+                            ));
+                        }
+                        None => atom.append(&widgets::text::raw_rows("[bash block unavailable]")),
+                    }
+                }
+                TranscriptMarkerKind::Image => {
+                    let marker_body = &marker_rest[TRANSCRIPT_IMAGE_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        // Unterminated marker: the rest of the text renders literally.
+                        append_transcript_piece(
+                            &mut atom,
+                            marker_rest,
+                            0,
+                            marker_rest.len(),
+                            state.in_markdown,
+                            &mut state.markdown,
+                            width,
+                            state.thinking.current.is_some(),
+                            false,
+                        );
+                        atom.text_end = limit;
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = limit;
+                        continue;
+                    };
+                    atom.text_end = marker_start
+                        + TRANSCRIPT_IMAGE_MARKER_PREFIX.len()
+                        + marker_end
+                        + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+                    match marker_body[..marker_end]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| self.inline_previews.get(index))
+                    {
+                        Some(preview) => atom.append(preview),
+                        None => {
+                            atom.append(&widgets::text::raw_rows("[image preview unavailable]"))
+                        }
+                    }
+                }
+                TranscriptMarkerKind::ThinkingStart => {
+                    atom.kind = TranscriptBlockKind::Thinking;
+                    let run = state.thinking.runs;
+                    state.thinking.runs += 1;
+                    atom.thinking_run = Some(run);
+                    if key.shows_thinking_content(run) {
+                        state.thinking.current = Some(run);
+                        atom.text_end = marker_start + THINKING_START_MARKER.len();
+                    } else {
+                        // A collapsed run renders as one row, so the whole run is consumed here.
+                        atom.rows = vec![
+                            widgets::text::thinking_label(),
+                            widgets::text::line(Vec::new()),
+                        ];
+                        let after_start = &marker_rest[THINKING_START_MARKER.len()..];
+                        atom.text_end = match after_start.find(THINKING_END_MARKER) {
+                            Some(end) => {
+                                marker_start
+                                    + THINKING_START_MARKER.len()
+                                    + end
+                                    + THINKING_END_MARKER.len()
+                            }
+                            // Still streaming: the row stands in for the run received so far.
+                            None => limit,
+                        };
+                    }
+                }
+                TranscriptMarkerKind::ThinkingEnd => {
+                    atom.kind = TranscriptBlockKind::Thinking;
+                    state.thinking.current = None;
+                    atom.thinking_run = None;
+                    atom.text_end = marker_start + THINKING_END_MARKER.len();
+                }
+                TranscriptMarkerKind::SummaryCardStart => {
+                    let marker_body = &marker_rest[SUMMARY_CARD_START_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        // Unterminated marker: the rest of the text renders literally.
+                        append_transcript_piece(
+                            &mut atom,
+                            marker_rest,
+                            0,
+                            marker_rest.len(),
+                            state.in_markdown,
+                            &mut state.markdown,
+                            width,
+                            state.thinking.current.is_some(),
+                            false,
+                        );
+                        atom.text_end = limit;
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = limit;
+                        continue;
+                    };
+                    atom.text_end = marker_start
+                        + SUMMARY_CARD_START_MARKER_PREFIX.len()
+                        + marker_end
+                        + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+                    match summary_card_from_marker(&marker_body[..marker_end]) {
+                        Some(card) if key.shows_summary_card_content(card.id) => {
+                            atom.summary_card = Some(card.id);
+                            state.summary_card = Some(card.id);
+                            atom.append(&summary_card_expanded_header_rows(&card));
+                        }
+                        Some(card) => {
+                            // A collapsed card renders as its label and one summary row, so the
+                            // whole card is consumed here.
+                            atom.summary_card = Some(card.id);
+                            atom.append(&summary_card_collapsed_rows(&card, &key.tool_details_key));
+                            let after_marker = &text[atom.text_end..limit];
+                            atom.text_end = match after_marker.find(SUMMARY_CARD_END_MARKER) {
+                                Some(end) => atom.text_end + end + SUMMARY_CARD_END_MARKER.len(),
+                                None => limit,
+                            };
+                        }
+                        None => {
+                            atom.append(&widgets::text::raw_rows("[invalid summary card marker]"))
+                        }
+                    }
+                }
+                TranscriptMarkerKind::SummaryCardEnd => {
+                    state.summary_card = None;
+                    atom.summary_card = None;
+                    atom.text_end = marker_start + SUMMARY_CARD_END_MARKER.len();
+                }
+                TranscriptMarkerKind::ThemeStyle => {
+                    if marker_rest.starts_with(TRANSCRIPT_THEME_STYLE_END_MARKER) {
+                        state.in_user_message_band = false;
+                        state.carried_style = CarriedStyle::default();
+                        atom.text_end = marker_start + TRANSCRIPT_THEME_STYLE_END_MARKER.len();
+                    } else {
+                        let marker_body =
+                            &marker_rest[TRANSCRIPT_THEME_STYLE_MARKER_PREFIX.len()..];
+                        let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                            append_transcript_piece(
+                                &mut atom,
+                                marker_rest,
+                                0,
+                                marker_rest.len(),
+                                state.in_markdown,
+                                &mut state.markdown,
+                                width,
+                                state.thinking.current.is_some(),
+                                false,
+                            );
+                            atom.text_end = limit;
+                            push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                            offset = limit;
+                            continue;
+                        };
+                        atom.text_end = marker_start
+                            + TRANSCRIPT_THEME_STYLE_MARKER_PREFIX.len()
+                            + marker_end
+                            + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+                        if let Some(styles) = marker_body[..marker_end].strip_prefix("start:")
+                            && let Some((foreground, background)) = styles.split_once(':')
+                        {
+                            state.in_user_message_band =
+                                background == USER_MESSAGE_BACKGROUND_TOKEN;
+                            state.carried_style = CarriedStyle::of(
+                                foreground,
+                                (!background.is_empty()).then_some(background),
+                            );
+                        }
+                    }
+                }
+            }
+            let atom_end = atom.text_end;
+            push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+            offset = atom_end;
+        }
+
+        if state.in_markdown && limit == text.len() {
+            let start = transcript_block_start(&open, state);
+            let mut atom = TranscriptAtom::new(limit, limit, TranscriptBlockKind::Markdown);
+            atom.thinking_run = state.thinking.current;
+            atom.summary_card = state.summary_card;
+            append_markdown_closer(
+                &mut atom,
+                &state.markdown,
+                state.accumulated_ends_with_newline,
+            );
+            if !atom.rows.is_empty() {
+                push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+            }
+        }
+
+        match open.take() {
+            Some(block) => blocks.push(block.finish(key, true)),
+            None => {
+                if let Some(last) = blocks.last_mut() {
+                    last.set_lines(key.width, true);
+                }
+            }
+        }
+        blocks
+    }
+}
+
+fn transcript_block_start(
+    open: &Option<OpenBlock>,
+    state: &TranscriptParseState,
+) -> Option<TranscriptBlockStart> {
+    open.is_none().then(|| TranscriptBlockStart {
+        markdown: state.markdown.clone(),
+        in_markdown: state.in_markdown,
+        in_user_message_band: state.in_user_message_band,
+        carried_style: state.carried_style,
+        thinking: state.thinking,
+        summary_card: state.summary_card,
+    })
+}
+
+fn push_transcript_atom(
+    blocks: &mut Vec<CachedBlock>,
+    open: &mut Option<OpenBlock>,
+    start: Option<TranscriptBlockStart>,
+    mut atom: TranscriptAtom,
+    state: &mut TranscriptParseState,
+    key: &RenderKey,
+) {
+    if !atom.rows.is_empty() {
+        state.accumulated_ends_with_newline = atom.ends_with_newline();
+    }
+    let carried_style = state.carried_style;
+    fold_carried_style(&mut atom.rows, carried_style);
+    // The band paints each row the marker covered; the blank row a trailing newline opens sits
+    // past the band, the way the band's byte range ended on that newline.
+    let mut band = vec![state.in_user_message_band; atom.rows.len()];
+    if state.in_user_message_band
+        && atom.ends_with_newline()
+        && let Some(last) = band.last_mut()
+    {
+        *last = false;
+    }
+    let rows = atom.rows;
+    match open {
+        None => {
+            let start = start.expect("block start state is captured for a new block");
+            let mut content = BlockRows::default();
+            content.append(rows, band);
+            *open = Some(OpenBlock {
+                text_start: atom.text_start,
+                text_end: atom.text_end,
+                kind: atom.kind,
+                content,
+                tools: atom.tools,
+                markdown_before: start.markdown,
+                in_markdown_before: start.in_markdown,
+                in_user_message_band_before: start.in_user_message_band,
+                carried_style_before: start.carried_style,
+                thinking_before: start.thinking,
+                thinking_run: atom.thinking_run,
+                summary_card_before: start.summary_card,
+                summary_card: atom.summary_card,
+            });
+        }
+        Some(block) => {
+            let line_offset = block.content.rows.len().saturating_sub(1);
+            block
+                .tools
+                .extend(atom.tools.into_iter().map(|tool| CachedToolDetail {
+                    line_offset: tool.line_offset.saturating_add(line_offset),
+                    ..tool
+                }));
+            block.content.append(rows, band);
+            block.text_end = atom.text_end;
+            block.thinking_run = block.thinking_run.or(atom.thinking_run);
+            block.summary_card = block.summary_card.or(atom.summary_card);
+        }
+    }
+    if open.as_ref().is_some_and(|block| {
+        block
+            .content
+            .rows
+            .last()
+            .is_some_and(widgets::text::is_blank_row)
+    }) {
+        let block = open.take().expect("open transcript block is present");
+        blocks.push(block.finish(key, false));
+    }
+}
+
+/// Applies the carried style under the styles `rows` already carry.
+///
+/// A span overrides the carried colour only with the colour its own sequence carried, which the
+/// line producers wrote as `Indexed`/`Rgb`: a `Reset` colour emitted no sequence at all and so kept
+/// the carried colour.
+fn fold_carried_style(rows: &mut [Line<'static>], carried: CarriedStyle) {
+    if carried.is_empty() {
+        return;
+    }
+    for row in rows {
+        let line_style = row.style;
+        for span in &mut row.spans {
+            let style = line_style.patch(span.style);
+            span.style = Style {
+                fg: match style.fg {
+                    Some(Color::Indexed(_) | Color::Rgb(..)) => style.fg,
+                    _ => carried.foreground.or(style.fg),
+                },
+                bg: match style.bg {
+                    Some(Color::Indexed(_) | Color::Rgb(..)) => style.bg,
+                    _ => carried.background.or(style.bg),
+                },
+                ..style
+            };
+        }
+        row.style = Style::new();
+    }
+}
+
+/// The characters of `rows`, one row per newline, without their styles.
+#[cfg(test)] // The frozen cache oracle compares the rendered text.
+pub(crate) fn block_text(rows: &[Line<'static>]) -> String {
+    rows.iter()
+        .map(|row| {
+            row.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Wraps one block's logical rows to `width`, painting the rows of the user message band.
+///
+/// The rows are wrapped once, when the block is built or rebuilt; a steady-state frame only reads
+/// the cached lines. The blank row a trailing newline opens belongs to the block only when it is
+/// the last one, so every block ends where the next one starts.
+pub(crate) fn wrap_transcript_block_lines(
+    content: &BlockRows,
+    width: usize,
+    is_last: bool,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let band_width = u16::try_from(width).unwrap_or(u16::MAX);
+    if content.rows.is_empty() {
+        // An empty block still occupies the row its empty text painted.
+        return vec![Line::default()];
+    }
+    let mut lines = Vec::new();
+    for (index, row) in content.rows.iter().enumerate() {
+        if !is_last && index + 1 == content.rows.len() && widgets::text::is_blank_row(row) {
+            break;
+        }
+        let rows = widgets::text::wrap_lines(std::slice::from_ref(row), width);
+        if content.band.get(index).copied().unwrap_or(false) {
+            lines.extend(
+                rows.into_iter()
+                    .map(|row| widgets::text::user_message_band_row(row, band_width)),
+            );
+        } else {
+            lines.extend(rows);
+        }
+    }
+    lines
+}
+
+/// Finds the next transcript marker in a single forward pass.
+fn next_transcript_marker(text: &str) -> Option<(usize, TranscriptMarkerKind)> {
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find(TRANSCRIPT_MARKER_LEAD) {
+        let position = cursor + offset;
+        let rest = &text[position..];
+        let kind = if rest.starts_with(TOOL_DETAIL_MARKER_PREFIX) {
+            TranscriptMarkerKind::Tool
+        } else if rest.starts_with(BASH_BLOCK_MARKER_PREFIX) {
+            TranscriptMarkerKind::Bash
+        } else if rest.starts_with(TRANSCRIPT_IMAGE_MARKER_PREFIX) {
+            TranscriptMarkerKind::Image
+        } else if rest.starts_with(MARKDOWN_START_MARKER) {
+            TranscriptMarkerKind::MarkdownStart
+        } else if rest.starts_with(MARKDOWN_END_MARKER) {
+            TranscriptMarkerKind::MarkdownEnd
+        } else if rest.starts_with(TRANSCRIPT_THEME_STYLE_MARKER_PREFIX) {
+            TranscriptMarkerKind::ThemeStyle
+        } else if rest.starts_with(THINKING_START_MARKER) {
+            TranscriptMarkerKind::ThinkingStart
+        } else if rest.starts_with(THINKING_END_MARKER) {
+            TranscriptMarkerKind::ThinkingEnd
+        } else if rest.starts_with(SUMMARY_CARD_END_MARKER) {
+            // The end marker shares the start prefix, so it is matched first.
+            TranscriptMarkerKind::SummaryCardEnd
+        } else if rest.starts_with(SUMMARY_CARD_START_MARKER_PREFIX) {
+            TranscriptMarkerKind::SummaryCardStart
+        } else {
+            cursor = position + TRANSCRIPT_MARKER_LEAD.len_utf8();
+            continue;
+        };
+        return Some((position, kind));
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TranscriptMarkerKind {
+    Tool,
+    Bash,
+    Image,
+    MarkdownStart,
+    MarkdownEnd,
+    ThemeStyle,
+    ThinkingStart,
+    ThinkingEnd,
+    SummaryCardStart,
+    SummaryCardEnd,
+}
+
+/// Appends one piece of a transcript segment to the atom being parsed and returns the offset just
+/// past what it consumed.
+///
+/// A markdown segment renders its rows here; the surrounding theme-style markers carry the colours
+/// the block adds to them. With `stop_at_cut` the piece ends at the markdown renderer's first cut
+/// (see [`append_markdown_chunk`]): the rows it rendered do not depend on the text after it, so
+/// the next piece continues the segment from the layout this one leaves behind and renders what
+/// rendering the whole segment would. A raw piece splits at its first blank line, which its
+/// line-per-row rendering also keeps identical. The block parser renders a whole markdown segment
+/// through [`append_markdown_chunk`] instead, preparing the segment once for all of its chunks.
+#[allow(clippy::too_many_arguments)] // Mirrors the parse state the piece reads.
+fn append_transcript_piece(
+    atom: &mut TranscriptAtom,
+    text: &str,
+    start: usize,
+    limit: usize,
+    markdown_enabled: bool,
+    layout: &mut MarkdownLayout,
+    width: usize,
+    thinking: bool,
+    stop_at_cut: bool,
+) -> usize {
+    let piece = &text[start..limit];
+    if markdown_enabled {
+        let normalized = widgets::markdown::normalize(piece);
+        let source = widgets::markdown::MarkdownSource::new(&normalized, layout);
+        return append_markdown_chunk(
+            atom,
+            text,
+            start,
+            limit,
+            &source,
+            0,
+            layout,
+            width,
+            thinking,
+            stop_at_cut,
+        )
+        .0;
+    }
+    let (content, cut) = if stop_at_cut {
+        let cut = piece.find("\n\n").map(|blank| start + blank + 2);
+        (
+            widgets::text::raw_rows(&text[start..cut.unwrap_or(limit)]),
+            cut,
+        )
+    } else {
+        (widgets::text::raw_rows(piece), None)
+    };
+    append_piece_rows(atom, content, thinking);
+    cut.unwrap_or(limit)
+}
+
+/// Appends the rows of the markdown segment `source` holds, from its line `first_line` on, to
+/// the atom being parsed. That line starts at byte `start` of `text`, and the segment ends at
+/// `limit`.
+///
+/// Returns the offset just past what it consumed and how many lines that was: with `stop_at_cut`
+/// the rows end at the renderer's first cut, after which the rows do not depend on the text that
+/// follows, so the next chunk continues from the layout this one leaves behind.
+#[allow(clippy::too_many_arguments)] // Mirrors the parse state the chunk reads.
+fn append_markdown_chunk(
+    atom: &mut TranscriptAtom,
+    text: &str,
+    start: usize,
+    limit: usize,
+    source: &widgets::markdown::MarkdownSource<'_>,
+    first_line: usize,
+    layout: &mut MarkdownLayout,
+    width: usize,
+    thinking: bool,
+    stop_at_cut: bool,
+) -> (usize, usize) {
+    let rows =
+        widgets::markdown::markdown_source_rows(source, first_line, layout, width, stop_at_cut);
+    let mut content = rows.lines;
+    if rows.ends_with_newline {
+        if content.is_empty() {
+            content.push(Line::default());
+        }
+        content.push(Line::default());
+    }
+    let consumed = match rows.used_lines {
+        Some(lines) => {
+            // Newlines are what the renderer counts lines by, and they are the bytes the text and
+            // its tab-expanded copy share, so the line count maps straight back to an offset.
+            let end = start
+                + text[start..limit]
+                    .split_inclusive('\n')
+                    .take(lines)
+                    .map(str::len)
+                    .sum::<usize>();
+            (end, lines)
+        }
+        None => (limit, 0),
+    };
+    append_piece_rows(atom, content, thinking);
+    consumed
+}
+
+/// Appends a piece's rows to the atom, in italics inside a thinking run.
+fn append_piece_rows(atom: &mut TranscriptAtom, mut content: Vec<Line<'static>>, thinking: bool) {
+    if thinking {
+        for row in &mut content {
+            for span in &mut row.spans {
+                span.style = span.style.add_modifier(Modifier::ITALIC);
+            }
+        }
+    }
+    atom.append(&content);
+}
+
+/// Appends the closer of a fence the markdown segment left open to the atom being parsed.
+pub(crate) fn append_markdown_closer(
+    atom: &mut TranscriptAtom,
+    layout: &MarkdownLayout,
+    accumulated_ends_with_newline: bool,
+) {
+    let mut lines = Vec::new();
+    widgets::markdown::close_layout(&mut lines, layout, accumulated_ends_with_newline);
+    atom.append(&lines);
+}

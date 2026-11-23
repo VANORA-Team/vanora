@@ -1,0 +1,567 @@
+//! Run status: retries, dropped reasoning, program status, terminal events, fullscreen exit,
+//! and startup checks.
+
+use super::*;
+
+#[test]
+fn retry_status_counts_down_and_clears_at_the_deadline() {
+    let mut app = test_app();
+    app.start_retry_status(2, 3, 2_500);
+    let retry = app.retry_status.expect("the retry countdown is tracked");
+    assert_eq!(app.status, "Retrying (2/3) in 3s… · Esc cancel");
+
+    assert!(app.refresh_retry_status(retry.deadline - Duration::from_millis(2_000)));
+    assert_eq!(app.status, "Retrying (2/3) in 2s… · Esc cancel");
+    assert!(
+        !app.refresh_retry_status(retry.deadline - Duration::from_millis(1_900)),
+        "the status row is only repainted when the remaining second changes"
+    );
+
+    assert!(app.refresh_retry_status(retry.deadline));
+    assert!(
+        app.retry_status.is_none(),
+        "the countdown is dropped at zero"
+    );
+    assert_eq!(app.status, "Retrying (2/3)…");
+
+    app.start_retry_status(1, 3, 1_000);
+    app.clear_retry_status();
+    assert!(app.retry_status.is_none());
+}
+
+#[test]
+fn terminal_progress_tracks_the_active_run_and_compaction() {
+    let mut app = test_app();
+    assert!(!app.terminal_progress_active());
+
+    app.state = RunState::Running;
+    assert!(app.terminal_progress_active());
+
+    app.state = RunState::Editing;
+    app.manual_compaction_pending = true;
+    assert!(app.terminal_progress_active());
+}
+
+#[test]
+fn dropped_reasoning_notice_names_the_provider_count_and_reasons() {
+    let openai = json!({
+        "role": "assistant",
+        "diagnostics": [{
+            "type": "openai_input_transformations",
+            "details": {"transformations": [
+                {"type": "reasoning", "reason": "prefix_mismatch"},
+                {"type": "reasoning", "reason": "prefix_mismatch"},
+                {"type": "reasoning", "reason": "turn_boundary"}
+            ]}
+        }]
+    });
+    let dropped = dropped_reasoning_from_message(&openai).expect("OpenAI drops");
+    assert_eq!(dropped.count, 3);
+    assert_eq!(dropped.reasons, ["prefix_mismatch", "turn_boundary"]);
+    assert_eq!(
+        dropped_reasoning_notice(&dropped),
+        "OpenAI dropped 3 reasoning items: prefix_mismatch, turn_boundary (details in session)"
+    );
+
+    let anthropic = json!({
+        "role": "assistant",
+        "diagnostics": [{
+            "type": "anthropic_input_transformations",
+            "details": {"transformations": [{"type": "thinking_dropped"}]}
+        }]
+    });
+    let dropped = dropped_reasoning_from_message(&anthropic).expect("Anthropic drops");
+    assert_eq!(
+        dropped_reasoning_notice(&dropped),
+        "Anthropic dropped 1 thinking block (details in session)"
+    );
+}
+
+#[test]
+fn message_end_shows_only_new_dropped_reasoning_losses_when_enabled() {
+    let message = |count: usize| {
+        json!({
+            "role": "assistant",
+            "content": [],
+            "diagnostics": [{
+                "type": "openai_input_transformations",
+                "details": {"transformations": (0..count)
+                    .map(|_| json!({"type": "reasoning", "reason": "prefix_mismatch"}))
+                    .collect::<Vec<_>>()}
+            }]
+        })
+    };
+
+    let mut app = test_app();
+    app.show_cache_miss_notices = false;
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: message(2),
+    });
+    assert!(!app.transcript.text.contains("OpenAI dropped"));
+
+    app.show_cache_miss_notices = true;
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: message(2),
+    });
+    assert_eq!(app.transcript.text.matches("OpenAI dropped").count(), 0);
+
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: message(3),
+    });
+    assert_eq!(app.transcript.text.matches("OpenAI dropped").count(), 1);
+    assert!(
+        app.transcript
+            .text
+            .contains("OpenAI dropped 3 reasoning items: prefix_mismatch (details in session)")
+    );
+
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: message(3),
+    });
+    assert_eq!(app.transcript.text.matches("OpenAI dropped").count(), 1);
+}
+
+#[test]
+fn fullscreen_exit_output_chooses_the_transcript_or_resume_hint() {
+    use preferences::FullscreenExitOutput::{ResumeHint, Transcript};
+
+    assert_eq!(
+        fullscreen_exit_output_text(Transcript, Some("alpha\nbeta"), Some("session-1")),
+        "alpha\nbeta"
+    );
+    assert_eq!(
+        fullscreen_exit_output_text(ResumeHint, Some("ignored"), Some("session-1")),
+        "To resume this session: vanora --resume session-1"
+    );
+    assert_eq!(
+        fullscreen_exit_output_text(ResumeHint, None, None),
+        "To resume a session: vanora --resume <session-id>"
+    );
+    assert_eq!(
+        exit_resume_hint(Some("session-1")).as_deref(),
+        Some("To resume this session: vanora --resume session-1")
+    );
+    assert_eq!(exit_resume_hint(None), None);
+}
+
+#[test]
+fn fullscreen_exit_transcript_prints_the_tail_and_a_notice_when_it_clips() {
+    init_test_theme();
+    let mut app = test_app();
+    app.transcript.push_str("header line\n\n");
+    for line in 0..20 {
+        app.transcript.push_str(&format!("history line {line}\n"));
+    }
+    let short = fullscreen_transcript_ansi(&app, 80);
+    assert!(
+        short
+            .iter()
+            .all(|row| !row.contains("earlier rows omitted")),
+        "a transcript that fits prints no notice: {short:?}"
+    );
+    assert!(
+        short
+            .last()
+            .is_some_and(|row| row.contains("history line 19"))
+    );
+
+    for line in 20..399 {
+        app.transcript.push_str(&format!("history line {line}\n"));
+    }
+    // The last row carries no trailing newline, so no trailing blank row is trimmed and the
+    // dump keeps exactly the last `FULLSCREEN_EXIT_MAX_ROWS` document rows.
+    app.transcript.push_str("history line 399");
+    let clipped = fullscreen_transcript_ansi(&app, 80);
+    assert_eq!(
+        clipped.len(),
+        FULLSCREEN_EXIT_MAX_ROWS + 1,
+        "the clipped transcript prints the notice plus the last rows"
+    );
+    assert!(
+        clipped[0].starts_with('[') && clipped[0].contains("earlier rows omitted"),
+        "the notice leads the dump: {:?}",
+        clipped[0]
+    );
+    assert!(
+        clipped[1..]
+            .iter()
+            .all(|row| !row.contains("history line 0 ")),
+        "the dropped rows are the oldest ones"
+    );
+    assert!(
+        clipped
+            .last()
+            .is_some_and(|row| row.contains("history line 399"))
+    );
+}
+
+#[test]
+fn project_trust_decision_lets_flags_and_non_tty_win() {
+    use preferences::ProjectTrustMode::{Always, Ask, Never};
+
+    assert_eq!(
+        project_trust_decision(Ask, true, false, false),
+        ProjectTrustDecision::Prompt
+    );
+    assert_eq!(
+        project_trust_decision(Always, true, false, false),
+        ProjectTrustDecision::Trust
+    );
+    assert_eq!(
+        project_trust_decision(Never, true, false, false),
+        ProjectTrustDecision::Skip
+    );
+    assert_eq!(
+        project_trust_decision(Ask, false, false, false),
+        ProjectTrustDecision::Skip
+    );
+    assert_eq!(
+        project_trust_decision(Always, false, false, false),
+        ProjectTrustDecision::Skip
+    );
+    assert_eq!(
+        project_trust_decision(Never, true, true, false),
+        ProjectTrustDecision::Trust
+    );
+    assert_eq!(
+        project_trust_decision(Always, true, false, true),
+        ProjectTrustDecision::Skip
+    );
+}
+
+#[test]
+fn tui_referenced_theme_tokens_are_a_subset_of_pi_tokens() {
+    const TUI_THEME_TOKENS: &[&str] = &[
+        "accent",
+        "border",
+        "borderMuted",
+        "success",
+        "error",
+        "warning",
+        "muted",
+        "dim",
+        "text",
+        "thinkingText",
+        "selectedBg",
+        "userMessageBg",
+        "userMessageText",
+        "toolPendingBg",
+        "toolSuccessBg",
+        "toolErrorBg",
+        "toolTitle",
+        "toolOutput",
+        "mdHeading",
+        "mdLink",
+        "mdLinkUrl",
+        "mdCode",
+        "mdCodeBlock",
+        "mdCodeBlockBorder",
+        "mdQuote",
+        "mdQuoteBorder",
+        "mdHr",
+        "mdListBullet",
+        "toolDiffAdded",
+        "toolDiffRemoved",
+        "toolDiffContext",
+        "syntaxComment",
+        "syntaxKeyword",
+        "syntaxFunction",
+        "syntaxVariable",
+        "syntaxString",
+        "syntaxNumber",
+        "syntaxType",
+        "syntaxOperator",
+        "syntaxPunctuation",
+        "thinkingOff",
+        "thinkingMinimal",
+        "thinkingLow",
+        "thinkingMedium",
+        "thinkingHigh",
+        "thinkingXhigh",
+        "thinkingMax",
+    ];
+    let pi_tokens = theme::color_tokens().collect::<HashSet<_>>();
+    for token in TUI_THEME_TOKENS {
+        assert!(
+            pi_tokens.contains(token),
+            "TUI theme token {token:?} is not in Pi's schema"
+        );
+    }
+}
+
+#[test]
+fn tmux_hyperlink_probe_is_injectable_and_fails_closed() {
+    assert!(tmux_termfeatures_list_hyperlinks("truecolor,hyperlinks"));
+    assert!(tmux_termfeatures_list_hyperlinks(" hyperlinks , rgb"));
+    assert!(!tmux_termfeatures_list_hyperlinks("truecolor"));
+    assert!(!tmux_termfeatures_list_hyperlinks(""));
+
+    assert!(hyperlink_capability(
+        None,
+        "xterm",
+        "",
+        "tmux-256color",
+        true,
+        || true
+    ));
+    assert!(!hyperlink_capability(
+        None,
+        "xterm",
+        "",
+        "tmux-256color",
+        true,
+        || false
+    ));
+    assert!(!hyperlink_capability(
+        None,
+        "screen",
+        "",
+        "screen-256color",
+        false,
+        || panic!("screen must not probe tmux")
+    ));
+    let probed = std::cell::Cell::new(false);
+    let _ = hyperlink_capability(None, "xterm", "", "xterm", false, || {
+        probed.set(true);
+        false
+    });
+    assert!(!probed.get(), "non-tmux terminals must not probe tmux");
+}
+
+#[test]
+fn worker_events_are_applied_in_bounded_batches() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    for id in 0..crate::run::WORKER_EVENT_BATCH + 5 {
+        assert!(
+            event_tx
+                .send((id, UiEvent::CommandRefreshFailed(format!("event {id}"))))
+                .is_ok()
+        );
+    }
+    let mut deferred = VecDeque::new();
+    let mut applied = Vec::new();
+    let more = crate::run::drain_worker_events(&mut deferred, &mut event_rx, |id, _| {
+        applied.push(id);
+    });
+    assert_eq!(applied.len(), crate::run::WORKER_EVENT_BATCH);
+    assert!(more, "the backlog is reported instead of sleeping on it");
+
+    let more = crate::run::drain_worker_events(&mut deferred, &mut event_rx, |id, _| {
+        applied.push(id);
+    });
+    assert_eq!(applied.len(), crate::run::WORKER_EVENT_BATCH + 5);
+    assert!(!more);
+    assert_eq!(
+        applied,
+        (0..crate::run::WORKER_EVENT_BATCH + 5).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn deferred_worker_events_are_applied_before_new_ones() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    event_tx
+        .send((2, UiEvent::CommandRefreshFailed("new".to_owned())))
+        .unwrap();
+    let mut deferred = VecDeque::from([(1, UiEvent::CommandRefreshFailed("deferred".to_owned()))]);
+    let mut applied = Vec::new();
+    crate::run::drain_worker_events(&mut deferred, &mut event_rx, |id, _| applied.push(id));
+    assert_eq!(applied, vec![1, 2]);
+}
+
+/// A key press the input handlers apply, for the terminal-event batch tests.
+fn key_press(character: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+}
+
+#[test]
+fn terminal_events_apply_a_key_burst_in_one_batch() {
+    let mut pending_input = VecDeque::new();
+    let mut deferred: VecDeque<Event> = ['a', 'b', 'c'].into_iter().map(key_press).collect();
+    let mouse = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 3,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    });
+    deferred.push_back(mouse.clone());
+    let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+        .expect("a queued event needs no terminal");
+    assert_eq!(
+        batch,
+        [key_press('a'), key_press('b'), key_press('c'), mouse],
+        "the keys and the non-key event that ends the burst reach one iteration"
+    );
+    assert!(deferred.is_empty(), "the whole burst is drained in order");
+}
+
+#[test]
+fn terminal_events_apply_a_long_key_burst_up_to_the_batch_bound() {
+    let mut pending_input = VecDeque::new();
+    let mut deferred: VecDeque<Event> = (0..100)
+        .map(|index| key_press(char::from(b'a' + (index % 26) as u8)))
+        .collect();
+    let (_terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+        .expect("a queued event needs no terminal");
+    assert_eq!(batch.len(), MAX_DRAINED_KEY_EVENTS);
+    assert_eq!(deferred.len(), 100 - MAX_DRAINED_KEY_EVENTS);
+    assert_eq!(
+        deferred.front(),
+        Some(&key_press(char::from(
+            b'a' + (MAX_DRAINED_KEY_EVENTS % 26) as u8
+        ))),
+        "the keys past the bound stay queued in order"
+    );
+}
+
+#[test]
+fn terminal_events_read_a_key_burst_from_the_terminal_channel() {
+    let mut pending_input = VecDeque::new();
+    let mut deferred = VecDeque::new();
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    for character in ['x', 'y', 'z'] {
+        terminal_tx.send(key_press(character)).unwrap();
+    }
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+        .expect("a queued event needs no terminal");
+    assert_eq!(batch, [key_press('x'), key_press('y'), key_press('z')]);
+}
+
+#[test]
+fn terminal_events_fold_a_run_of_resizes_into_the_last_size() {
+    let mut pending_input = VecDeque::new();
+    let mut deferred = VecDeque::new();
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let pointer_move = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 7,
+        row: 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    for event in [
+        key_press('a'),
+        Event::Resize(80, 24),
+        Event::Resize(100, 30),
+        Event::Resize(120, 40),
+        pointer_move.clone(),
+    ] {
+        terminal_tx.send(event).unwrap();
+    }
+    let batch = drain_terminal_events(&mut deferred, &mut pending_input, &terminal_rx)
+        .expect("a queued event needs no terminal");
+    assert_eq!(
+        batch,
+        [key_press('a'), Event::Resize(120, 40)],
+        "the keys before the run still batch, and the run applies only the size it ends on"
+    );
+    assert_eq!(
+        deferred,
+        [pointer_move],
+        "the event that ended the run waits for the next iteration"
+    );
+}
+
+#[test]
+fn program_status_reports_a_run_with_the_session_name() {
+    let mut app = test_app();
+    app.session_name = Some("Fix login".to_owned());
+    assert_eq!(app.program_status(), ProgramStatus::idle());
+
+    for state in [RunState::Running, RunState::Cancelling, RunState::Uncertain] {
+        app.state = state;
+        assert_eq!(
+            app.program_status(),
+            ProgramStatus::working(Some("Fix login"))
+        );
+    }
+}
+
+#[test]
+fn program_status_reports_a_waiting_dialog_and_returns_to_the_run() {
+    let mut app = test_app();
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions.push_back(question_interaction());
+    assert_eq!(
+        app.program_status(),
+        ProgramStatus::blocked(BlockedKind::Question, Some("Continue?"))
+    );
+
+    app.pending_interactions.clear();
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions
+        .push_back(UiInteractionRequest::Remote {
+            id: 3,
+            kind: InteractionKind::Permission {
+                tool_name: "bash".to_owned(),
+                input: json!({ "command": "ls" }),
+            },
+        });
+    assert_eq!(
+        app.program_status(),
+        ProgramStatus::blocked(BlockedKind::Permission, Some("Permission required: bash"))
+    );
+
+    app.pending_interactions.clear();
+    app.state = RunState::Running;
+    assert_eq!(app.program_status(), ProgramStatus::working(None));
+}
+
+#[test]
+fn program_status_reports_a_manual_compaction_and_its_result() {
+    let mut app = test_app();
+    app.manual_compaction_pending = true;
+    assert_eq!(
+        app.program_status(),
+        ProgramStatus::working(Some("Compacting context"))
+    );
+
+    app.handle_worker_event(UiEvent::ManualCompactionFinished {
+        command: "/compact".to_owned(),
+        result: None,
+        error: Some("No model configured\n{stack}".to_owned()),
+        uncertain: false,
+    });
+    assert_eq!(
+        app.program_status(),
+        ProgramStatus::error(Some("No model configured"))
+    );
+}
+
+#[test]
+fn a_finished_prompt_reports_its_outcome_until_the_next_run() {
+    let mut app = test_app();
+    app.session_name = Some("Session".to_owned());
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    assert_eq!(app.program_status(), ProgramStatus::done(Some("Session")));
+
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::PromptFinished {
+        error: Some("provider overloaded\n{stack}".to_owned()),
+    });
+    assert_eq!(
+        app.program_status(),
+        ProgramStatus::error(Some("provider overloaded"))
+    );
+
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::Interrupted);
+    assert_eq!(app.program_status(), ProgramStatus::idle());
+}
+
+#[test]
+fn debug_log_lists_rendered_rows_with_widths_and_the_session_state() {
+    let mut app = test_app();
+    app.last_transcript_text =
+        TranscriptText::from_rows(vec!["hello".to_owned(), "世界".to_owned()]);
+    app.current_model_value = Some("openai/gpt-5".to_owned());
+    let log = commands::debug_log_contents(&app, 80, 24);
+
+    assert!(log.contains("Terminal: 80x24"), "{log}");
+    assert!(log.contains("Total lines: 2"), "{log}");
+    assert!(log.contains("[0] (w=5) \"hello\""), "{log}");
+    assert!(log.contains("[1] (w=4) \"世界\""), "{log}");
+    assert!(log.contains("Model: openai/gpt-5"), "{log}");
+}

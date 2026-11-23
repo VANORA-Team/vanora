@@ -1,0 +1,1415 @@
+//! Applying session worker events to the app.
+
+use super::*;
+
+impl App {
+    pub(crate) fn handle_worker_event(&mut self, event: UiEvent) {
+        match event {
+            // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
+            UiEvent::TabResumed { .. } => {}
+            UiEvent::BranchedTabReady { .. } => {}
+            UiEvent::PromptAutocompleteResults {
+                request_id,
+                key,
+                items,
+                explicit_tab,
+            } => {
+                if self.prompt_autocomplete_request_id == request_id
+                    && self.prompt_autocomplete_request.as_ref() == Some(&key)
+                {
+                    self.prompt_autocomplete_task = None;
+                    if explicit_tab && items.len() == 1 {
+                        if let Some(item) = items.first() {
+                            apply_prompt_autocomplete(self, &key, item);
+                        }
+                        self.cancel_prompt_autocomplete();
+                    } else {
+                        self.prompt_autocomplete_menu = (!items.is_empty())
+                            .then_some(PromptAutocompleteMenu { items, selected: 0 });
+                    }
+                }
+            }
+            UiEvent::PromptCommandsLoaded { items, reload } => {
+                let count = items.len();
+                self.prompt_resource_items = items;
+                if reload {
+                    self.status = format!("Remote slash commands refreshed · {count} command(s)");
+                }
+            }
+            UiEvent::SessionsLoaded {
+                request_id,
+                current_dir,
+                current_session,
+                result,
+            } => {
+                if request_id != self.session_picker_request_id || self.session_picker.is_some() {
+                    return;
+                }
+                match result {
+                    Ok(items) => open_session_picker(self, items, current_dir, current_session),
+                    Err(error) => self.status = format!("Could not list sessions: {error}"),
+                }
+            }
+            UiEvent::CommandRefreshFailed(message) => {
+                self.status = sanitize_terminal_text(&message);
+            }
+            UiEvent::ModelCatalogRefreshed {
+                request_id,
+                provider,
+                result,
+            } => {
+                self.apply_model_catalog_refresh(request_id, &provider, result);
+            }
+            UiEvent::QueueModesInfo {
+                steering,
+                follow_up,
+                error,
+                announce,
+            } => {
+                if let Some(steering) = steering {
+                    self.steering_mode = steering;
+                }
+                if let Some(follow_up) = follow_up {
+                    self.follow_up_mode = follow_up;
+                }
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Queue mode change failed: {}",
+                        sanitize_terminal_text(&error)
+                    );
+                } else if announce && self.queue_modes_initialized {
+                    self.status = format!(
+                        "Queue modes · steering {} · follow-up {}",
+                        queue_mode_label(self.steering_mode),
+                        queue_mode_label(self.follow_up_mode)
+                    );
+                }
+                self.queue_modes_initialized = true;
+            }
+            UiEvent::Agent(event) => self.handle_agent_event(event),
+            UiEvent::AgentState {
+                goal,
+                todos,
+                plan_active,
+                permission_preset,
+            } => {
+                self.goal_state = goal;
+                self.todo_state = todos;
+                self.plan_active = plan_active;
+                if permission_preset.is_some() {
+                    self.permission_preset = permission_preset;
+                }
+            }
+            UiEvent::GoalChanged { goal, message } => {
+                let resume_hint = goal.current().is_some_and(|goal| goal.status.resumable());
+                self.goal_state = goal;
+                let mut status = sanitize_single_line(&message);
+                if resume_hint {
+                    status.push_str(" · /goal resume");
+                }
+                self.status = status;
+            }
+            UiEvent::GoalChangeFailed { message } => {
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::PlanChanged { active, message } => {
+                self.plan_active = active;
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::PlanChangeFailed { message } => {
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::PermissionPresetChanged { preset, message } => {
+                self.permission_preset = Some(preset);
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::PermissionPresetChangeFailed { message } => {
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::SessionNameInfo(name) => {
+                self.session_name = name;
+            }
+            UiEvent::SandboxCommandProgress(message) => {
+                if self.sandbox_command_pending {
+                    self.status = sanitize_single_line(&message);
+                }
+            }
+            UiEvent::SandboxCommandFinished { markdown, status } => {
+                self.sandbox_command_pending = false;
+                if let Some(markdown) = markdown {
+                    self.finish_assistant_markdown();
+                    self.transcript.push('\n');
+                    self.transcript.begin_markdown();
+                    // Provisioner output on Windows ends its lines with CRLF.
+                    self.transcript
+                        .push_str(&sanitize_terminal_text(&markdown.replace('\r', "")));
+                    self.transcript.end_markdown();
+                    self.transcript.push('\n');
+                    self.follow_stream_output();
+                }
+                self.status = sanitize_single_line(&status);
+            }
+            UiEvent::SessionInfoFinished {
+                session_name,
+                session_file,
+                stats,
+                error,
+                uncertain,
+            } => {
+                self.session_info_pending = false;
+                if let Some(error) = error {
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Session information result is uncertain"
+                        } else {
+                            "Could not read session information"
+                        },
+                        sanitize_terminal_text(&error)
+                    );
+                } else if let Some(stats) = stats {
+                    self.apply_context_usage(&stats);
+                    self.session_usage = Some(session_usage_totals(&stats));
+                    append_session_info(
+                        &mut self.transcript,
+                        session_name.as_deref(),
+                        session_file.as_deref(),
+                        &stats,
+                    );
+                    self.status = "Session information".to_owned();
+                    self.follow_stream_output();
+                } else {
+                    self.status =
+                        "Could not read session information: server returned no statistics"
+                            .to_owned();
+                }
+            }
+            UiEvent::ExportFinished { result } => {
+                match result {
+                    Ok(path) => {
+                        self.status = format!("Exported session to {}", path.display());
+                        self.transcript
+                            .push_str(&format!("\n[session exported: {}]\n", path.display()));
+                    }
+                    Err(error) => {
+                        self.status = format!(
+                            "Could not export session: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
+                self.follow_stream_output();
+            }
+            UiEvent::SessionNameFinished {
+                command,
+                name,
+                error,
+                uncertain,
+                changed,
+            } => {
+                self.session_name_pending = false;
+                if let Some(name) = name {
+                    self.session_name = Some(name.clone());
+                    let safe_name = sanitize_terminal_text(&name);
+                    let mut status = if changed {
+                        format!("Session name set: {safe_name}")
+                    } else {
+                        format!("Session name: {safe_name}")
+                    };
+                    if changed
+                        && parse_tui_session_name_command(&command)
+                            .is_some_and(|request| request.normalized)
+                    {
+                        status.push_str(" · embedded newlines replaced with spaces");
+                    }
+                    self.status = status;
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else if error.is_none() {
+                    self.session_name = None;
+                    self.status = "Usage: /name <name>".to_owned();
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Session name result is uncertain"
+                        } else if changed {
+                            "Session name change failed"
+                        } else {
+                            "Could not read session name"
+                        },
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown session name error")
+                        )
+                    );
+                }
+            }
+            UiEvent::EntryLabelFinished {
+                target,
+                label,
+                label_timestamp,
+                error,
+            } => {
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Could not save tree label: {}",
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    if let Some(picker) = self.branch_picker.as_mut()
+                        && let Some(tree) = picker.tree.as_mut()
+                        && let Some(node) = tree.nodes.get_mut(&target)
+                    {
+                        node.label = label.clone();
+                        node.label_timestamp = label_timestamp;
+                        refresh_branch_picker_tree(picker);
+                    }
+                    self.status = if let Some(label) = label {
+                        format!("Tree label set: {}", sanitize_single_line(&label))
+                    } else {
+                        "Tree label cleared".to_owned()
+                    };
+                }
+            }
+            UiEvent::TreeNavigationFinished { editor_text, error } => {
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Could not navigate the session tree: {}",
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    let mut status = "Navigated to selected point".to_owned();
+                    if let Some(editor_text) = editor_text {
+                        if self.prompt.trim().is_empty() {
+                            self.set_prompt(editor_text);
+                            status.push_str(" · message loaded into the editor");
+                        } else {
+                            status.push_str(" · editor already has content");
+                        }
+                    }
+                    self.status = status;
+                    self.follow_stream_output();
+                }
+            }
+            UiEvent::LocalTreeLoaded {
+                session_id,
+                snapshot,
+            } => install_branch_tree(self, session_id, snapshot),
+            UiEvent::ForkTargetsLoaded {
+                session_id,
+                snapshot,
+            } => install_fork_targets(self, session_id, snapshot),
+            UiEvent::TranscriptRefreshed { id, result } => {
+                if id != self.transcript_refresh_id {
+                    return;
+                }
+                match result {
+                    Ok(history) => self.transcript.replace_history_after_header(history),
+                    Err(error) => {
+                        self.status = format!(
+                            "Navigated to selected point · transcript refresh failed: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
+            }
+            UiEvent::RemoteTreeLoaded {
+                tree,
+                leaf_id,
+                error,
+            } => {
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Could not load remote session tree: {}",
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    match session_tree_state_from_values(&tree, leaf_id.as_deref()) {
+                        Ok(tree) => {
+                            let items = flatten_session_tree(&tree);
+                            if items.is_empty() {
+                                self.status = "No session entries to show".to_owned();
+                            } else {
+                                let selected = crate::commands::tree_nearest_visible_index(
+                                    &tree, &items, tree.leaf,
+                                )
+                                .unwrap_or(items.len().saturating_sub(1));
+                                let last_selected =
+                                    items.get(selected).and_then(|item| item.entry_id);
+                                self.branch_picker = Some(BranchPicker {
+                                    session_id: SessionId::new(),
+                                    kind: BranchPickerKind::Tree,
+                                    items,
+                                    selected,
+                                    last_selected,
+                                    tree: Some(tree),
+                                });
+                                self.status = "Session tree (remote, read-only)".to_owned();
+                            }
+                        }
+                        Err(error) => {
+                            self.status = format!(
+                                "Could not read remote session tree: {}",
+                                sanitize_terminal_text(&error)
+                            );
+                        }
+                    }
+                }
+            }
+            UiEvent::ContextReloadFinished { changed, error } => {
+                let prefix = self.reload_status_pending.take().unwrap_or_default();
+                let context = match error {
+                    Some(error) => format!(
+                        "context/instruction files were not reloaded: {}",
+                        sanitize_terminal_text(&error)
+                    ),
+                    None if changed => {
+                        "context/instruction files reloaded (next turn uses the new prompt)"
+                            .to_owned()
+                    }
+                    None => "context/instruction files unchanged".to_owned(),
+                };
+                self.status = if prefix.is_empty() {
+                    context
+                } else {
+                    format!("{prefix} · {context}")
+                };
+            }
+            UiEvent::ModelInfo(model_info) => {
+                self.update_model_info(&model_info);
+                if self.model_switch_uncertain {
+                    self.model_switch_uncertain = false;
+                    self.status =
+                        format!("Connection restored · current model: {}", self.model_label);
+                }
+            }
+            UiEvent::ModelSwitchFinished {
+                command,
+                model_info,
+                error,
+                uncertain,
+            } => {
+                self.model_switch_pending = false;
+                if let Some(model_info) = model_info {
+                    self.model_switch_uncertain = false;
+                    // The session only accepts a switch to a model it found a credential for.
+                    let was_signed_out = std::mem::take(&mut self.needs_login);
+                    self.update_model_info(&model_info);
+                    let model = model_info
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("selected model");
+                    self.status = if self.remote_access.is_some() {
+                        format!(
+                            "Selected {} · other tabs on this remote session share the model",
+                            sanitize_terminal_text(model)
+                        )
+                    } else if was_signed_out {
+                        format!(
+                            "Signed in · selected {} · ready for your prompt",
+                            sanitize_terminal_text(model)
+                        )
+                    } else {
+                        format!("Selected {}", sanitize_terminal_text(model))
+                    };
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    self.model_switch_uncertain = uncertain;
+                    let message = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Model switch result is uncertain"
+                        } else {
+                            "Model switch failed"
+                        },
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown model selection error")
+                        )
+                    );
+                    self.status = message;
+                }
+            }
+            UiEvent::ThinkingInfo(selection) => {
+                let was_uncertain = self.thinking_switch_uncertain;
+                self.update_thinking_selection(selection);
+                if was_uncertain {
+                    self.status = format!(
+                        "Connection restored · thinking level: {}",
+                        thinking_selection_label(selection)
+                    );
+                }
+            }
+            UiEvent::ThinkingLevelFinished {
+                command,
+                selection,
+                error,
+                uncertain,
+            } => {
+                self.thinking_switch_pending = false;
+                if let Some(selection) = selection {
+                    self.update_thinking_selection(selection);
+                    self.status = if self.remote_access.is_some() {
+                        format!(
+                            "Thinking level set to {} · other tabs on this remote session share it",
+                            thinking_selection_label(selection)
+                        )
+                    } else {
+                        format!(
+                            "Thinking level set to {}",
+                            thinking_selection_label(selection)
+                        )
+                    };
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    self.thinking_switch_uncertain = uncertain;
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Thinking level change is uncertain"
+                        } else {
+                            "Thinking level change failed"
+                        },
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown thinking level error")
+                        )
+                    );
+                }
+            }
+            UiEvent::ModelCycleFinished {
+                model_info,
+                thinking_level,
+                error,
+                uncertain,
+            } => {
+                self.model_switch_pending = false;
+                if let Some(model_info) = model_info {
+                    self.model_switch_uncertain = false;
+                    // Cycling only visits authenticated models.
+                    self.needs_login = false;
+                    self.update_model_info(&model_info);
+                    if let Some(selection) = thinking_level
+                        .as_deref()
+                        .and_then(parse_thinking_level_name)
+                    {
+                        self.update_thinking_selection(selection);
+                    }
+                    let model = model_info
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| model_info.get("id").and_then(serde_json::Value::as_str))
+                        .unwrap_or("selected model");
+                    let reasoning = model_info
+                        .get("reasoning")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let thinking = thinking_level
+                        .as_deref()
+                        .filter(|level| reasoning && *level != "off")
+                        .map(|level| format!(" (thinking: {level})"))
+                        .unwrap_or_default();
+                    self.status =
+                        format!("Switched to {}{thinking}", sanitize_terminal_text(model));
+                } else if let Some(error) = error {
+                    self.model_switch_uncertain = uncertain;
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Model cycle result is uncertain"
+                        } else {
+                            "Model cycle failed"
+                        },
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    self.status = "Only one model available".to_owned();
+                }
+            }
+            UiEvent::ThinkingCycleFinished {
+                level,
+                error,
+                uncertain,
+            } => {
+                self.thinking_switch_pending = false;
+                if let Some(level) = level {
+                    self.thinking_switch_uncertain = false;
+                    if let Some(selection) = parse_thinking_level_name(&level) {
+                        self.update_thinking_selection(selection);
+                    }
+                    self.status = format!("Thinking level: {}", sanitize_terminal_text(&level));
+                } else if let Some(error) = error {
+                    self.thinking_switch_uncertain = uncertain;
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Thinking level cycle result is uncertain"
+                        } else {
+                            "Thinking level cycle failed"
+                        },
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    self.status = "Current model does not support thinking".to_owned();
+                }
+            }
+            UiEvent::BashStarted {
+                command,
+                exclude_from_context,
+            } => {
+                self.live_bash = Some(LiveBash {
+                    command,
+                    output: String::new(),
+                    exclude_from_context,
+                });
+                self.follow_stream_output();
+            }
+            UiEvent::BashOutput { chunk } => {
+                if let Some(bash) = self.live_bash.as_mut() {
+                    bash.output.push_str(&chunk);
+                    while bash.output.len() > MAX_LIVE_BASH_BYTES {
+                        let drain = bash.output.len() - MAX_LIVE_BASH_BYTES;
+                        let boundary = bash
+                            .output
+                            .char_indices()
+                            .map(|(index, _)| index)
+                            .find(|index| *index >= drain)
+                            .unwrap_or(bash.output.len());
+                        bash.output.drain(..boundary);
+                    }
+                    let newlines = bash.output.bytes().filter(|byte| *byte == b'\n').count();
+                    if newlines > MAX_LIVE_BASH_LINES {
+                        let skip = newlines - MAX_LIVE_BASH_LINES;
+                        let mut seen = 0;
+                        let mut start = 0;
+                        for (index, character) in bash.output.char_indices() {
+                            if character == '\n' {
+                                seen += 1;
+                                if seen == skip {
+                                    start = index + 1;
+                                    break;
+                                }
+                            }
+                        }
+                        bash.output.drain(..start);
+                    }
+                }
+                self.follow_stream_output();
+            }
+            UiEvent::BashFinished {
+                command,
+                result,
+                error,
+            } => {
+                self.bash_running = false;
+                let exclude_from_context = self
+                    .live_bash
+                    .take()
+                    .is_some_and(|bash| bash.exclude_from_context);
+                if let Some(result) = result {
+                    self.finish_assistant_markdown();
+                    self.transcript.record_bash_block(BashBlock {
+                        command: command.clone(),
+                        output: result.output,
+                        is_error: result.exit_code.is_some_and(|code| code != 0)
+                            && !result.cancelled,
+                        cancelled: result.cancelled,
+                        exit_code: result.exit_code,
+                        full_output_path: result.full_output_path,
+                        exclude_from_context,
+                        truncated: result.truncated,
+                    });
+                    self.status = if result.cancelled {
+                        "Command aborted".to_owned()
+                    } else if let Some(code) = result.exit_code.filter(|code| *code != 0) {
+                        format!("Command failed (exit code {code})")
+                    } else {
+                        "Command finished".to_owned()
+                    };
+                } else {
+                    self.status = format!(
+                        "Command failed: {}",
+                        sanitize_terminal_text(error.as_deref().unwrap_or("unknown error"))
+                    );
+                }
+                self.follow_stream_output();
+            }
+            UiEvent::AgentSettingsInfo {
+                auto_compaction_enabled,
+                auto_retry_enabled,
+                refresh_sync_id,
+            } => {
+                self.apply_agent_settings_info(
+                    auto_compaction_enabled,
+                    auto_retry_enabled,
+                    refresh_sync_id,
+                );
+            }
+            UiEvent::AgentSettingsRefreshFailed { sync_id } => {
+                self.mark_agent_settings_refresh_failed(sync_id);
+            }
+            UiEvent::AgentSettingFinished {
+                command,
+                sync_id,
+                setting,
+                enabled,
+                error,
+                uncertain,
+            } => {
+                if self.agent_setting_sync_id == Some(sync_id) {
+                    if uncertain {
+                        self.agent_setting_pending = Some(setting);
+                        self.agent_setting_uncertain.insert(setting);
+                    } else {
+                        self.agent_setting_pending = None;
+                        self.agent_setting_sync_id = None;
+                        self.agent_setting_sync_owner = None;
+                        if let Some(enabled) = enabled {
+                            self.update_agent_setting(setting, enabled);
+                        } else {
+                            self.agent_setting_uncertain.remove(&setting);
+                        }
+                    }
+                    if let Some(enabled) = enabled {
+                        self.status = format!(
+                            "{} set to {}",
+                            setting.label(),
+                            if enabled { "on" } else { "off" }
+                        );
+                        if self.remote_access.is_some() {
+                            self.status
+                                .push_str(" · shared with other tabs on this remote session");
+                        }
+                        if self.prompt_matches(&command) {
+                            self.clear_prompt_text();
+                            self.cursor = 0;
+                            self.exit_prompt_history_browsing();
+                            self.reset_prompt_undo_after_submit();
+                        }
+                    } else {
+                        self.status = format!(
+                            "{}: {}",
+                            if uncertain {
+                                "Setting result is uncertain"
+                            } else {
+                                "Setting failed"
+                            },
+                            sanitize_terminal_text(
+                                error.as_deref().unwrap_or("unknown session setting error")
+                            )
+                        );
+                    }
+                }
+            }
+            UiEvent::ImageAutoResizeFinished { enabled, error } => {
+                if let Some(enabled) = enabled {
+                    self.auto_resize_images = enabled;
+                    self.status = format!("Auto-resize images: {}", bool_value(enabled));
+                } else {
+                    self.status = format!(
+                        "Auto-resize images: {}",
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown session setting error")
+                        )
+                    );
+                }
+            }
+            UiEvent::TransportFinished { transport } => {
+                self.preferred_transport = transport;
+                self.status = format!("Transport: {}", transport.as_str());
+            }
+            UiEvent::InstallTelemetryFinished { enabled } => {
+                self.install_telemetry = enabled;
+                self.status = format!("Install telemetry: {}", bool_value(enabled));
+            }
+            UiEvent::ManualCompactionFinished {
+                command,
+                result,
+                error,
+                uncertain,
+            } => {
+                self.manual_compaction_pending = false;
+                self.manual_compaction_uncertain = uncertain;
+                self.program_outcome = if uncertain {
+                    // An aborted or unconfirmed compaction has no outcome to report.
+                    ProgramOutcome::Idle
+                } else {
+                    match &error {
+                        Some(message) => ProgramOutcome::error(message),
+                        None => ProgramOutcome::Done,
+                    }
+                };
+                if let Some(result) = result {
+                    self.state = RunState::Editing;
+                    self.manual_compaction_uncertain = false;
+                    self.status = format!(
+                        "Context compacted · ~{} → ~{} tokens estimated · {} messages retained",
+                        format_token_count(result.tokens_before),
+                        format_token_count(result.estimated_tokens_after),
+                        result.retained_messages
+                    );
+                    if let Some(summary) = result.summary.filter(|summary| !summary.is_empty()) {
+                        self.finish_assistant_markdown();
+                        self.transcript.push_str("\n[manual compaction summary]\n");
+                        self.transcript.begin_markdown();
+                        self.transcript.push_str(&summary);
+                        self.transcript.end_markdown();
+                        self.transcript.push('\n');
+                        self.follow_stream_output();
+                    }
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    self.state = if uncertain {
+                        RunState::Uncertain
+                    } else {
+                        RunState::Editing
+                    };
+                    let label = if uncertain {
+                        "Compaction result is uncertain"
+                    } else {
+                        "Manual compaction failed"
+                    };
+                    let message = sanitize_terminal_text(
+                        error.as_deref().unwrap_or("unknown compaction error"),
+                    );
+                    self.status = format!("{label} · {message}");
+                    let transcript_label = if uncertain {
+                        "manual compaction result uncertain"
+                    } else {
+                        "manual compaction failed"
+                    };
+                    self.transcript
+                        .push_str(&format!("\n[{transcript_label}] {message}\n"));
+                    self.follow_stream_output();
+                }
+            }
+            UiEvent::QueueInputFinished {
+                request,
+                error,
+                uncertain,
+            } => {
+                self.pending_queue_input = None;
+                if uncertain {
+                    self.queue_input_uncertain = true;
+                }
+                if let Some(error) = error {
+                    let prompt_restored = self.prompt.is_empty()
+                        && (!uncertain || self.state != RunState::Cancelling);
+                    if prompt_restored {
+                        self.prompt = request.command.clone();
+                        self.cursor = self.prompt.graphemes(true).count();
+                        if self.pending_images.is_empty() {
+                            self.pending_images = request.images.clone();
+                            self.pending_image_source_bytes = request.image_source_bytes;
+                        }
+                        if uncertain {
+                            self.uncertain_queue_drafts.push(request.clone());
+                        }
+                    }
+                    self.status = format!(
+                        "{}: {} · {}",
+                        if uncertain {
+                            "Queued input result is uncertain"
+                        } else {
+                            "Queue request failed"
+                        },
+                        sanitize_terminal_text(&error),
+                        if prompt_restored {
+                            "review before resending"
+                        } else {
+                            "draft kept; original command remains in prompt history"
+                        }
+                    );
+                    self.status = self.with_uncertain_session_status(self.status.clone());
+                } else {
+                    let status = match request.mode {
+                        QueueInputMode::Steer => {
+                            "Steering queued · delivered before the next model request".to_owned()
+                        }
+                        QueueInputMode::FollowUp => {
+                            "Follow-up queued · runs after current work and steering".to_owned()
+                        }
+                    };
+                    self.status = self.with_uncertain_session_status(status);
+                }
+            }
+            UiEvent::QueueDraftRestored(restore) => {
+                let queued_text = restore.messages.join("\n\n");
+                let mut current_text = std::mem::take(&mut self.prompt);
+                for request in &restore.matched_requests {
+                    let Some(index) = self.uncertain_queue_drafts.iter().position(|uncertain| {
+                        uncertain.mode == request.mode
+                            && uncertain.message == request.message
+                            && uncertain.images == request.images
+                    }) else {
+                        continue;
+                    };
+                    let uncertain = self.uncertain_queue_drafts.remove(index);
+                    if current_text == uncertain.command {
+                        current_text.clear();
+                    } else if let Some(rest) = current_text
+                        .strip_prefix(&uncertain.command)
+                        .and_then(|rest| rest.strip_prefix("\n\n"))
+                    {
+                        current_text = rest.to_owned();
+                    }
+                    if self.pending_images.starts_with(&uncertain.images) {
+                        self.pending_images.drain(..uncertain.images.len());
+                        self.pending_image_source_bytes = self
+                            .pending_image_source_bytes
+                            .saturating_sub(uncertain.image_source_bytes);
+                    }
+                }
+                self.prompt = [queued_text, current_text]
+                    .into_iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                self.cursor = self.prompt.graphemes(true).count();
+                let mut images = restore.images;
+                images.append(&mut self.pending_images);
+                self.pending_images = images;
+                self.pending_image_source_bytes = self
+                    .pending_image_source_bytes
+                    .saturating_add(restore.image_source_bytes);
+                self.pending_queue_input = None;
+                let queued_count = restore.messages.len();
+                self.status = match (restore.reason, restore.unmatched_messages, queued_count) {
+                    (QueueRestoreReason::Dequeue, _, 0) => {
+                        "No queued messages to restore".to_owned()
+                    }
+                    (QueueRestoreReason::Dequeue, 0, count) => {
+                        format!(
+                            "Restored {count} queued message{} to prompt",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    }
+                    (QueueRestoreReason::Dequeue, unmatched, _) => format!(
+                        "Restored queued text to prompt; attachments for {unmatched} unmatched item(s) may be unavailable"
+                    ),
+                    (QueueRestoreReason::Interrupted, 0, _) => {
+                        "Interrupted · queued input restored to prompt".to_owned()
+                    }
+                    (QueueRestoreReason::Interrupted, unmatched, _) => format!(
+                        "Interrupted · queued text restored; attachments for {unmatched} unmatched item(s) may be unavailable"
+                    ),
+                };
+                self.reset_prompt_undo_after_submit();
+            }
+            UiEvent::RemoteQueueTexts {
+                steering,
+                follow_up,
+            } => {
+                self.remote_queue_steering = steering;
+                self.remote_queue_follow_up = follow_up;
+            }
+            UiEvent::QueueClearUncertain => {
+                self.status = "Interrupted · queue clear is unconfirmed; check the remote queue before resubmitting".to_owned();
+            }
+            UiEvent::SessionStats(stats) => {
+                if let Some(stats) = stats.as_ref() {
+                    self.apply_context_usage(stats);
+                }
+                self.session_usage = stats.as_ref().map(session_usage_totals);
+            }
+            UiEvent::Interaction(request) => {
+                if self.is_view_only() && request.remote_id().is_some() {
+                    self.status =
+                        "View-only guest · answer this interaction from an owner/full-access client"
+                            .to_owned();
+                    return;
+                }
+                if request.remote_id().is_some_and(|id| {
+                    self.pending_interactions
+                        .iter()
+                        .any(|pending| pending.remote_id() == Some(id))
+                }) {
+                    return;
+                }
+                if matches!(
+                    self.state,
+                    RunState::Running | RunState::AwaitingInteraction
+                ) || (request.remote_id().is_some() && self.state != RunState::Unavailable)
+                {
+                    let was_empty = self.pending_interactions.is_empty();
+                    self.tool_detail_focus = None;
+                    self.reveal_focused_tool_detail = false;
+                    self.pending_interactions.push_back(request);
+                    if was_empty {
+                        self.reset_interaction_input();
+                        self.update_interaction_status();
+                    }
+                } else {
+                    deny_or_drop_interaction(request);
+                }
+            }
+            UiEvent::PromptFinished { error } => {
+                self.abandon_interactions();
+                self.clear_prompt_text();
+                self.cursor = 0;
+                self.state = RunState::Editing;
+                self.program_outcome = match &error {
+                    Some(message) => ProgramOutcome::error(message),
+                    None => ProgramOutcome::Done,
+                };
+                if error.is_some() {
+                    let turn_failure_already_rendered =
+                        self.status.starts_with("Turn ") && self.status.ends_with(" failed");
+                    if !turn_failure_already_rendered && let Some(message) = &error {
+                        self.transcript.push_str(&format!(
+                            "\n[request failed] {}\n",
+                            sanitize_terminal_text(message)
+                        ));
+                    }
+                }
+                self.status = match error {
+                    Some(_) => "Request failed · enter another prompt".to_owned(),
+                    None => Self::completed_status(),
+                };
+            }
+            UiEvent::Interrupted => {
+                self.abandon_interactions();
+                self.state = RunState::Editing;
+                // An interrupted run has no outcome worth reporting.
+                self.program_outcome = ProgramOutcome::Idle;
+                if !self.status.starts_with("Interrupted · queued") && !self.queue_input_uncertain
+                {
+                    self.status = "Interrupted · enter another prompt".to_owned();
+                }
+            }
+            UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
+            UiEvent::InteractionWithdrawn(id) => self.resolve_local_interaction(id),
+            UiEvent::LastAssistantText(text) => {
+                self.last_assistant_text = Some(text);
+                self.notification_assistant_text = self.last_assistant_text.clone();
+            }
+            UiEvent::ClipboardPasteFinished { target, payload } => {
+                apply_clipboard_paste(self, target, payload);
+            }
+            UiEvent::AssistantCopyUnavailable { error } => {
+                self.status = match error {
+                    Some(error) => format!(
+                        "Could not read the last message: {}",
+                        sanitize_terminal_text(&error)
+                    ),
+                    None => "No assistant message to copy".to_owned(),
+                };
+            }
+            UiEvent::ClipboardCopyFinished {
+                text,
+                truncated,
+                system_error,
+                source,
+            } => {
+                let subject = match source {
+                    ClipboardCopySource::AssistantMessage => "last assistant message",
+                    ClipboardCopySource::PromptInput => "whole prompt input",
+                    ClipboardCopySource::TranscriptSelection => "transcript selection",
+                    ClipboardCopySource::ImSetup(label) => label,
+                };
+                let truncation = |clipped: bool| {
+                    if truncated || clipped {
+                        " (truncated to 100 KB)"
+                    } else {
+                        ""
+                    }
+                };
+                let (status, copied) = match system_error {
+                    None => (
+                        format!(
+                            "Copied {subject} to the system clipboard{}",
+                            truncation(false)
+                        ),
+                        true,
+                    ),
+                    Some(system_error) => match write_osc52_clipboard(&text) {
+                        Ok(osc_truncated) => (
+                            format!(
+                                "Copied {subject} to the terminal clipboard (OSC 52){}",
+                                truncation(osc_truncated)
+                            ),
+                            true,
+                        ),
+                        Err(osc_error) => (
+                            format!(
+                                "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}"
+                            ),
+                            false,
+                        ),
+                    },
+                };
+                self.report_clipboard_copy(status, copied);
+            }
+            UiEvent::RemoteHistoryLoaded(history) => {
+                self.transcript.merge_history_after_header(history);
+                if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
+                    self.state = RunState::Editing;
+                    self.status = String::new();
+                }
+                self.follow_stream_output();
+            }
+            UiEvent::RemoteHistoryReloaded(history) => {
+                let session_header = self
+                    .transcript
+                    .find("\n\n")
+                    .map(|index| self.transcript[..index + 2].to_owned())
+                    .unwrap_or_default();
+                self.transcript.replace_history(session_header, history);
+                self.expanded_tool_details.clear();
+                self.toggled_thinking_runs.clear();
+                self.toggled_summary_cards.clear();
+                self.tool_detail_focus = None;
+                self.reveal_focused_tool_detail = false;
+                if let Some(prompt) = self.pending_remote_prompt.as_ref() {
+                    let prompt_text = sanitize_terminal_text(&prompt.text);
+                    let image_marker = if prompt.image_count == 0 {
+                        String::new()
+                    } else {
+                        format!(" [{} image(s) attached]", prompt.image_count)
+                    };
+                    let persisted_prompt_line = if prompt.image_count == 0 {
+                        format!(" {prompt_text}\n\n")
+                    } else {
+                        format!(" {prompt_text} [image]\n\n")
+                    };
+                    if !self.transcript.contains(&persisted_prompt_line) {
+                        if self.remote_turn_uncertain {
+                            self.transcript.push_str(
+                                "[prompt delivery was uncertain; it was not found in persisted history]\n",
+                            );
+                        }
+                        append_user_transcript_message(
+                            &mut self.transcript,
+                            &prompt_text,
+                            &image_marker,
+                            self.output_pad.min(1),
+                        );
+                    }
+                }
+                if matches!(
+                    self.state,
+                    RunState::Running
+                        | RunState::AwaitingInteraction
+                        | RunState::Cancelling
+                        | RunState::Uncertain
+                ) {
+                    self.status = if self.manual_compaction_uncertain {
+                        "Compaction result uncertain · Ctrl+C to abort/reconcile the session"
+                            .to_owned()
+                    } else if self.remote_turn_uncertain {
+                        "Turn state uncertain · Ctrl+C to abort/recover · transient output may be missing"
+                            .to_owned()
+                    } else {
+                        "History refreshed · output produced during disconnection may be missing"
+                            .to_owned()
+                    };
+                } else if self.status.starts_with("Interrupted") {
+                    self.status = "Interrupted · session history refreshed".to_owned();
+                } else {
+                    self.status = "Session history refreshed".to_owned();
+                }
+                self.follow_stream_output();
+            }
+            UiEvent::RemoteHistoryFailed(message) => {
+                self.transcript.push_str(&format!(
+                    "\n[remote history unavailable] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
+                    self.state = RunState::Editing;
+                    self.status = "Remote history unavailable · enter a new prompt".to_owned();
+                }
+                self.follow_stream_output();
+            }
+            UiEvent::RemotePassEnded => {
+                // `agent_end` closes one pass, but queued work may start another.
+                self.state = if self.remote_turn_uncertain {
+                    RunState::Uncertain
+                } else {
+                    RunState::Running
+                };
+                self.status = if self.remote_turn_uncertain {
+                    "Turn state uncertain · Ctrl+C to abort/recover".to_owned()
+                } else {
+                    "Pass ended · awaiting session settlement".to_owned()
+                };
+            }
+            UiEvent::RemoteObservedSettlement { success } => {
+                if self.pending_remote_prompt.is_none() {
+                    self.remote_turn_uncertain = false;
+                    if self.pending_interactions.is_empty() {
+                        self.state = RunState::Editing;
+                        let status = if success {
+                            "Shared session idle · another client completed a prompt".to_owned()
+                        } else {
+                            "Shared session idle · another client prompt failed".to_owned()
+                        };
+                        self.status = self.with_uncertain_session_status(status);
+                    } else {
+                        self.update_interaction_status();
+                    }
+                }
+            }
+            UiEvent::RemotePromptSucceeded => {
+                self.abandon_interactions();
+                self.pending_remote_prompt = None;
+                self.remote_turn_uncertain = false;
+                self.clear_prompt_text();
+                self.cursor = 0;
+                self.state = RunState::Editing;
+                self.program_outcome = ProgramOutcome::Done;
+                self.status = self.with_uncertain_session_status(Self::completed_status());
+            }
+            UiEvent::RemotePromptRecovered => {
+                self.pending_remote_prompt = None;
+                self.remote_turn_uncertain = false;
+                self.manual_compaction_uncertain = false;
+                if self.pending_interactions.is_empty() {
+                    self.state = RunState::Editing;
+                    self.status =
+                        "Connection restored · previous turn outcome is unknown; inspect history before retrying"
+                            .to_owned();
+                } else {
+                    self.update_interaction_status();
+                }
+            }
+            UiEvent::RemoteTurnInterrupted => {
+                self.abandon_interactions();
+                self.pending_remote_prompt = None;
+                self.remote_turn_uncertain = false;
+                self.manual_compaction_uncertain = false;
+                self.state = RunState::Editing;
+                self.program_outcome = ProgramOutcome::Idle;
+                if !self.status.starts_with("Interrupted · queued") && !self.queue_input_uncertain
+                {
+                    self.status = "Interrupted · enter another prompt".to_owned();
+                }
+            }
+            UiEvent::RemotePromptFailed(message) => {
+                self.abandon_interactions();
+                self.pending_remote_prompt = None;
+                self.remote_turn_uncertain = false;
+                self.program_outcome = ProgramOutcome::error(&message);
+                let turn_failure_already_rendered =
+                    self.status.starts_with("Turn ") && self.status.ends_with(" failed");
+                if !turn_failure_already_rendered {
+                    self.transcript.push_str(&format!(
+                        "\n[remote command failed] {}\n",
+                        sanitize_terminal_text(&message)
+                    ));
+                    self.follow_stream_output();
+                }
+                self.state = RunState::Editing;
+                self.status = "Remote request failed · enter another prompt".to_owned();
+            }
+            UiEvent::RemoteProtocolError(message) => {
+                self.transcript.push_str(&format!(
+                    "\n[unsupported remote protocol item] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                self.follow_stream_output();
+                self.status = "Unsupported remote protocol item".to_owned();
+            }
+            UiEvent::RemoteReconnecting(message) => {
+                let status = if self.remote_turn_uncertain && self.is_view_only() {
+                    "Turn state uncertain · view-only access cannot abort · close and reattach or ask an owner to check the session"
+                        .to_owned()
+                } else if self.remote_turn_uncertain {
+                    format!("{message} · Ctrl+C to abort/recover")
+                } else {
+                    message
+                };
+                self.status = self.with_uncertain_session_status(status);
+            }
+            UiEvent::RemoteReconnected {
+                status,
+                active_prompt,
+            } => {
+                self.pending_interactions.clear();
+                self.reset_interaction_input();
+                self.remote_turn_uncertain = active_prompt;
+                if active_prompt {
+                    self.state = RunState::Uncertain;
+                } else if self.state == RunState::AwaitingInteraction {
+                    self.state = RunState::Running;
+                }
+                let status = if active_prompt && self.is_view_only() {
+                    "Turn state uncertain · view-only access cannot abort · close and reattach or ask an owner to check the session"
+                        .to_owned()
+                } else {
+                    status
+                };
+                self.status = self.with_uncertain_session_status(status);
+            }
+            UiEvent::RemoteEventsResyncing { active_prompt } => {
+                self.pending_interactions.clear();
+                self.reset_interaction_input();
+                self.remote_turn_uncertain = active_prompt;
+                if active_prompt {
+                    self.state = RunState::Uncertain;
+                }
+                let status = if active_prompt && self.is_view_only() {
+                    "Server event gap · refreshing state; view-only access cannot abort · ask an owner to check the session"
+                        .to_owned()
+                } else if active_prompt {
+                    "Server event gap · refreshing transcript and run state · Ctrl+C to abort/recover"
+                        .to_owned()
+                } else {
+                    "Server event gap · refreshing transcript and run state…".to_owned()
+                };
+                self.status = self.with_uncertain_session_status(status);
+            }
+            UiEvent::RemoteAuthorizationFailed(message) => {
+                self.model_switch_pending = false;
+                self.thinking_switch_pending = false;
+                self.agent_setting_pending = None;
+                self.manual_compaction_pending = false;
+                self.state = RunState::Unavailable;
+                self.status = self.with_uncertain_session_status(format!(
+                    "Remote access rejected · refresh the grant/token, then close this tab · {}",
+                    sanitize_terminal_text(&message)
+                ));
+            }
+            UiEvent::RemoteProtocolMismatch(message) => {
+                self.model_switch_pending = false;
+                self.thinking_switch_pending = false;
+                self.agent_setting_pending = None;
+                self.manual_compaction_pending = false;
+                self.state = RunState::Unavailable;
+                self.status = self.with_uncertain_session_status(format!(
+                    "Incompatible server protocol · update the Vanora client or server · {}",
+                    sanitize_terminal_text(&message)
+                ));
+            }
+            UiEvent::DurableTasksLoaded { result } => {
+                let Some(panel) = self.durable_panel.as_mut() else {
+                    return;
+                };
+                panel.loading = false;
+                match result {
+                    Ok(tasks) => {
+                        panel.tasks = tasks;
+                        panel.selected = panel.selected.min(panel.tasks.len().saturating_sub(1));
+                        if panel.detail.is_none() {
+                            self.status = format!("Durable tasks · {} task(s)", panel.tasks.len());
+                        }
+                    }
+                    Err(error) => {
+                        self.status = format!(
+                            "Could not load Durable tasks: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
+            }
+            UiEvent::DurableTaskDetailLoaded { task_id, result } => {
+                let Some(panel) = self.durable_panel.as_mut() else {
+                    return;
+                };
+                if panel.detail.as_ref().map(|detail| detail.task.id) != Some(task_id) {
+                    return;
+                }
+                match result {
+                    Ok((task, page)) => {
+                        if let Some(detail) = panel.detail.as_mut() {
+                            detail.task = task;
+                            detail.entries.clear();
+                            detail.next_after = page.next_after;
+                            detail.loading = false;
+                            for entry in page.entries {
+                                if !detail
+                                    .entries
+                                    .iter()
+                                    .any(|existing| existing.id == entry.id)
+                                {
+                                    detail.entries.push(entry);
+                                }
+                            }
+                            self.scroll_from_bottom = 0;
+                            self.transcript_frozen_scroll = None;
+                            self.status = if detail.next_after.is_some() {
+                                format!(
+                                    "Durable task #{} · {} · {} transcript entr(y/ies)",
+                                    detail.task.id,
+                                    durable_task_status(&detail.task),
+                                    detail.entries.len()
+                                )
+                            } else {
+                                format!(
+                                    "Durable task #{} · {} · {} transcript entr(y/ies) · end of transcript",
+                                    detail.task.id,
+                                    durable_task_status(&detail.task),
+                                    detail.entries.len()
+                                )
+                            };
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(detail) = panel.detail.as_mut() {
+                            detail.loading = false;
+                        }
+                        self.status = format!(
+                            "Could not load Durable task #{task_id}: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
+            }
+            UiEvent::DurableEntriesPageLoaded { task_id, result } => {
+                let Some(panel) = self.durable_panel.as_mut() else {
+                    return;
+                };
+                if panel.detail.as_ref().map(|detail| detail.task.id) != Some(task_id) {
+                    return;
+                }
+                let Some(detail) = panel.detail.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(page) => {
+                        let more = page.next_after.is_some();
+                        durable_detail_append_page(detail, page);
+                        self.status = if more {
+                            format!("Durable transcript · {} entr(y/ies)", detail.entries.len())
+                        } else {
+                            format!(
+                                "Durable transcript · {} entr(y/ies) · end of transcript",
+                                detail.entries.len()
+                            )
+                        };
+                    }
+                    Err(error) => {
+                        detail.loading = false;
+                        self.status = format!(
+                            "Could not load the next Durable transcript page: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

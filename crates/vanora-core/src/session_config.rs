@@ -1,0 +1,382 @@
+//! Session start configuration, runtime defaults, and the queue,
+//! CodeMode, permission, and tool-scheduling policy types.
+
+use super::*;
+
+/// Whether a prompt submitted during an active run should interrupt at the
+/// next steering boundary or wait until the current work is complete.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptBehavior {
+    Steer,
+    FollowUp,
+}
+
+/// Result of dispatching a prompt through an agent session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDisposition {
+    Started,
+    Queued,
+    Handled,
+}
+
+/// Result of adding input to a running session's queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedInputDisposition {
+    Queued,
+    Handled,
+}
+
+/// Number of queued messages drained at each steering or follow-up boundary.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueMode {
+    All,
+    #[default]
+    OneAtATime,
+}
+
+/// How CodeMode presents callable tools to the model.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeModeMode {
+    /// Keep direct declarations and list only tools without direct exposure.
+    #[default]
+    On,
+    /// Hide direct declarations and list every callable tool in the CodeMode description.
+    Only,
+}
+
+/// Pi's default maximum automatic retry attempts after a failed request.
+pub(crate) const DEFAULT_RETRY_MAX_RETRIES: u32 = 3;
+
+/// Pi's default exponential backoff base delay for automatic retries.
+pub(crate) const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 2_000;
+
+/// Pi's default cap for automatic retry delays.
+pub(crate) const DEFAULT_RETRY_MAX_AGENT_DELAY_MS: u64 = 60_000;
+
+/// Pi's default tokens reserved below the model context window.
+pub(crate) const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16_384;
+
+/// Pi's default approximate recent-token tail retained after compaction.
+pub(crate) const DEFAULT_COMPACTION_KEEP_RECENT_TOKENS: u64 = 20_000;
+
+/// Runtime defaults recorded when a conversation starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDefaults {
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
+    pub auto_compaction_enabled: bool,
+    pub auto_retry_enabled: bool,
+    #[serde(default)]
+    pub codemode_mode: CodeModeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_inline_budget: Option<usize>,
+    /// Maximum automatic retries after a failed request. Pi's schema accepts
+    /// arbitrary numbers; Vanora accepts non-negative safe integers.
+    #[serde(default = "default_retry_max_retries")]
+    pub retry_max_retries: u32,
+    /// Exponential backoff base delay for automatic retries.
+    #[serde(default = "default_retry_base_delay_ms")]
+    pub retry_base_delay_ms: u64,
+    /// Cap for each automatic retry delay.
+    #[serde(default = "default_retry_max_agent_delay_ms")]
+    pub retry_max_agent_delay_ms: u64,
+    /// Tokens reserved below the model context window before auto-compaction.
+    /// Used directly, without Vanora's former half-window clamp.
+    #[serde(default = "default_compaction_reserve_tokens")]
+    pub compaction_reserve_tokens: u64,
+    /// Approximate recent-token tail retained after compaction. Used directly,
+    /// without Vanora's former half-window clamp.
+    #[serde(default = "default_compaction_keep_recent_tokens")]
+    pub compaction_keep_recent_tokens: u64,
+}
+
+pub(crate) const fn default_retry_max_retries() -> u32 {
+    DEFAULT_RETRY_MAX_RETRIES
+}
+
+pub(crate) const fn default_retry_base_delay_ms() -> u64 {
+    DEFAULT_RETRY_BASE_DELAY_MS
+}
+
+pub(crate) const fn default_retry_max_agent_delay_ms() -> u64 {
+    DEFAULT_RETRY_MAX_AGENT_DELAY_MS
+}
+
+pub(crate) const fn default_compaction_reserve_tokens() -> u64 {
+    DEFAULT_COMPACTION_RESERVE_TOKENS
+}
+
+pub(crate) const fn default_compaction_keep_recent_tokens() -> u64 {
+    DEFAULT_COMPACTION_KEEP_RECENT_TOKENS
+}
+
+impl Default for SessionDefaults {
+    fn default() -> Self {
+        Self {
+            steering_mode: QueueMode::OneAtATime,
+            follow_up_mode: QueueMode::OneAtATime,
+            auto_compaction_enabled: true,
+            auto_retry_enabled: true,
+            codemode_mode: CodeModeMode::On,
+            codemode_inline_budget: None,
+            retry_max_retries: DEFAULT_RETRY_MAX_RETRIES,
+            retry_base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+            retry_max_agent_delay_ms: DEFAULT_RETRY_MAX_AGENT_DELAY_MS,
+            compaction_reserve_tokens: DEFAULT_COMPACTION_RESERVE_TOKENS,
+            compaction_keep_recent_tokens: DEFAULT_COMPACTION_KEEP_RECENT_TOKENS,
+        }
+    }
+}
+
+/// Current queue contents and lifecycle state for an agent session.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct AgentQueueSnapshot {
+    /// Whether the session owns an active prompt or manual compaction.
+    pub running: bool,
+    /// Whether a prepared prompt is in its agent lifecycle through settlement.
+    #[serde(default)]
+    pub streaming: bool,
+    pub steering: Vec<String>,
+    pub follow_up: Vec<String>,
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
+}
+
+/// Current queue counts, modes, and running state for an agent session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AgentQueueStatus {
+    /// Whether the session owns an active prompt or manual compaction.
+    pub running: bool,
+    pub steering_count: usize,
+    pub follow_up_count: usize,
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
+}
+
+/// Messages removed from both pending queues.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ClearedQueue {
+    pub steering: Vec<String>,
+    pub follow_up: Vec<String>,
+}
+
+/// Policy used to decide whether tools that can change external state may run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Run tools without prompting.
+    #[default]
+    Allow,
+    /// Prompt before each side-effecting tool, unless allowed for this session.
+    Ask,
+    /// Allow inspection tools and reject tools that can change external state.
+    ReadOnly,
+}
+
+/// Scheduling policy for tool calls returned by one assistant response.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionMode {
+    /// Prepare calls in assistant order and run eligible tools concurrently.
+    #[default]
+    Parallel,
+    /// Prepare, execute, and finalize each call before starting the next one.
+    Sequential,
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::ReadOnly => "read-only",
+        })
+    }
+}
+
+impl FromStr for PermissionMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "allow" => Ok(Self::Allow),
+            "ask" => Ok(Self::Ask),
+            "read-only" | "readonly" | "read_only" => Ok(Self::ReadOnly),
+            _ => Err(format!(
+                "unknown permission mode {value:?}; expected allow, ask, or read-only"
+            )),
+        }
+    }
+}
+
+/// Runtime inputs used to start a headless agent session.
+#[derive(Clone)]
+pub struct RunConfig {
+    pub provider: ProviderKind,
+    /// Selects the provider-native chat protocol where a provider exposes more than one.
+    pub api: Option<ProviderApi>,
+    pub model: String,
+    pub api_key: String,
+    /// Explicit API key supplied by the caller, retained in memory so a model
+    /// switch within this provider can keep using it. Never persisted.
+    pub api_key_override: Option<String>,
+    /// Explicit provider base URL supplied by the caller. Never persisted.
+    pub base_url_override: Option<String>,
+    pub base_url: Option<String>,
+    /// Google Cloud project used by Google Vertex when using ADC.
+    pub google_cloud_project: Option<String>,
+    /// Google Cloud location used by Google Vertex when using ADC.
+    pub google_cloud_location: Option<String>,
+    pub tool_dir: PathBuf,
+    /// Skip automatic AGENTS.md/CLAUDE.md instruction discovery.
+    pub no_context_files: bool,
+    /// Replace the default system prompt when present.
+    pub system_prompt: Option<String>,
+    /// Append additional system instructions in order.
+    pub append_system_prompt: Vec<String>,
+    /// User-wide Markdown subagent definitions (typically `~/.vanora/agents`).
+    pub agent_user_dir: PathBuf,
+    /// Project Markdown subagent definitions (typically `<tool_dir>/.vanora/agents`).
+    pub agent_project_dir: PathBuf,
+    /// Provider request options used for each headless model turn.
+    pub request_options: ProviderRequestOptions,
+    /// Explicit thinking override, kept separate from provider defaults so an
+    /// explicit `off` can be persisted and restored without changing the
+    /// meaning of an unspecified selection.
+    pub thinking_selection: ThinkingSelection,
+    /// Policy for tools that may produce side effects.
+    pub permission_mode: PermissionMode,
+    /// Permission preset. When set, it selects the sandbox and approval
+    /// behavior. `None` keeps `permission_mode`.
+    pub permission_preset: Option<crate::permissions::PermissionPreset>,
+    /// Scheduling policy for calls in one assistant response. Parallel is the Pi default.
+    pub tool_execution_mode: ToolExecutionMode,
+    /// User-configured MCP stdio servers connected for this session.
+    pub mcp: McpConfig,
+    /// Models available to model cycling. Empty keeps every authenticated
+    /// model in the cycle.
+    pub scoped_models: Vec<ScopedModel>,
+    /// Resize images to the active model's configured limits before sending
+    /// them. `false` leaves model-specific resize options unset.
+    pub auto_resize_images: bool,
+}
+
+/// Run configuration and runtime defaults for starting a new conversation.
+#[derive(Clone)]
+pub struct SessionStartConfig {
+    pub(crate) runtime: RunConfig,
+    pub(crate) defaults: SessionDefaults,
+}
+
+impl RunConfig {
+    /// Configure the queue policies and automatic behaviors of a new session.
+    pub fn with_session_defaults(self, defaults: SessionDefaults) -> SessionStartConfig {
+        SessionStartConfig {
+            runtime: self,
+            defaults,
+        }
+    }
+}
+
+impl From<RunConfig> for SessionStartConfig {
+    fn from(runtime: RunConfig) -> Self {
+        runtime.with_session_defaults(SessionDefaults::default())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RuntimeProviderOverrides {
+    pub(crate) api_key: Option<String>,
+    pub(crate) base_url: Option<String>,
+    pub(crate) google_cloud_project: Option<String>,
+    pub(crate) google_cloud_location: Option<String>,
+}
+
+/// Provider and discovery settings inherited by native child agents.
+#[derive(Clone)]
+pub(crate) struct SubagentConfig {
+    pub provider: ProviderKind,
+    pub api: Option<ProviderApi>,
+    pub model: String,
+    pub api_key: String,
+    pub api_key_override: Option<String>,
+    pub base_url_override: Option<String>,
+    pub base_url: Option<String>,
+    pub google_cloud_project: Option<String>,
+    pub google_cloud_location: Option<String>,
+    pub agent_user_dir: PathBuf,
+    pub agent_project_dir: PathBuf,
+    pub request_options: ProviderRequestOptions,
+    pub provider_overrides: HashMap<String, RuntimeProviderOverrides>,
+    pub codemode_mode: CodeModeMode,
+    pub codemode_inline_budget: Option<usize>,
+    pub tool_execution_mode: ToolExecutionMode,
+    pub system_prompt: String,
+}
+
+impl SubagentConfig {
+    pub(crate) fn from_run_config(config: &RunConfig) -> Self {
+        Self {
+            provider: config.provider.clone(),
+            api: config.api,
+            model: config.model.clone(),
+            api_key: config.api_key.clone(),
+            api_key_override: config.api_key_override.clone(),
+            base_url_override: config.base_url_override.clone(),
+            base_url: config.base_url.clone(),
+            google_cloud_project: config.google_cloud_project.clone(),
+            google_cloud_location: config.google_cloud_location.clone(),
+            agent_user_dir: config.agent_user_dir.clone(),
+            agent_project_dir: config.agent_project_dir.clone(),
+            request_options: config.request_options.clone(),
+            provider_overrides: HashMap::new(),
+            codemode_mode: CodeModeMode::On,
+            codemode_inline_budget: None,
+            tool_execution_mode: config.tool_execution_mode,
+            system_prompt: agent::default_system_prompt().to_owned(),
+        }
+    }
+
+    pub(crate) fn provider_overrides_map(
+        &self,
+    ) -> HashMap<String, (Option<String>, Option<String>)> {
+        self.provider_overrides
+            .iter()
+            .map(|(provider, overrides)| {
+                (
+                    provider.clone(),
+                    (overrides.api_key.clone(), overrides.base_url.clone()),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn provider_client(
+        &self,
+        model_override: Option<&str>,
+    ) -> Result<provider::ProviderClient> {
+        provider::ProviderClient::new(
+            self.provider.clone(),
+            self.api,
+            model_override.unwrap_or(&self.model),
+            self.api_key.clone(),
+            self.base_url.clone(),
+            self.google_cloud_project.clone(),
+            self.google_cloud_location.clone(),
+        )
+    }
+}
+
+pub(crate) fn legacy_permission_preset(mode: PermissionMode) -> PermissionPreset {
+    match mode {
+        PermissionMode::Allow => PermissionPreset::FullAccess,
+        PermissionMode::Ask => PermissionPreset::AskForApproval,
+        PermissionMode::ReadOnly => PermissionPreset::ReadOnly,
+    }
+}

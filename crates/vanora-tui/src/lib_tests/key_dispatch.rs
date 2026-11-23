@@ -1,0 +1,1296 @@
+//! Key dispatch: keymap overrides, prompt editing keys, queue keys, paste routing and
+//! double-key timers.
+
+use super::*;
+
+#[test]
+fn remapped_shortcuts_dispatch_through_the_keymap() {
+    let mut app = test_app();
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('o'), KeyModifiers::CONTROL), 80),
+        Action::ToggleToolDetails
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('t'), KeyModifiers::CONTROL), 80),
+        Action::ToggleThinkingBlocks
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('x'), KeyModifiers::CONTROL), 80),
+        Action::CopyLastMessage
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('s'), KeyModifiers::CONTROL), 80),
+        Action::SaveThinkingLevel
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('g'), KeyModifiers::CONTROL), 80),
+        Action::ExternalEditor
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            key(
+                KeyCode::Char('A'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            80
+        ),
+        Action::ToggleAccess
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('o'), KeyModifiers::ALT), 80),
+        Action::ToggleProgressDetails
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            key(
+                KeyCode::Char('N'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            80
+        ),
+        Action::NewTab
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::CONTROL), 80),
+        Action::NextTab
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            key(
+                KeyCode::BackTab,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            80
+        ),
+        Action::PreviousTab
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            key(
+                KeyCode::Char('W'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            80
+        ),
+        Action::CloseTab
+    ));
+}
+
+#[test]
+fn ctrl_page_keys_page_the_prompt_and_ctrl_shift_page_switches_tabs() {
+    let mut app = test_app();
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::PageUp, KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert_eq!(
+        app.scroll_from_bottom, 5,
+        "Ctrl+PageUp pages the prompt instead of switching tabs"
+    );
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::PageDown, KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert_eq!(app.scroll_from_bottom, 0);
+
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            key(
+                KeyCode::PageDown,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            80
+        ),
+        Action::NextTab
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            key(KeyCode::PageUp, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            80
+        ),
+        Action::PreviousTab
+    ));
+}
+
+#[test]
+fn shift_backspace_and_shift_delete_remove_a_prompt_character() {
+    let mut app = test_app();
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    app.set_prompt("ab".to_owned());
+
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::SHIFT), 80),
+        Action::None
+    ));
+    assert_eq!(app.prompt, "a", "Shift+Backspace deletes backward");
+
+    handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::SHIFT), 80),
+        Action::None
+    ));
+    assert_eq!(app.prompt, "", "Shift+Delete deletes forward");
+}
+
+#[test]
+fn ctrl_x_copies_the_transcript_selection_when_copy_on_select_is_off() {
+    let mut app = test_app();
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    app.copy_on_select = true;
+
+    assert!(matches!(
+        handle_key(&mut app, ctrl_x, 80),
+        Action::CopyLastMessage
+    ));
+    app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+    assert!(
+        matches!(handle_key(&mut app, ctrl_x, 80), Action::CopyLastMessage),
+        "copy-on-select still copies the last message"
+    );
+
+    app.copy_on_select = false;
+    assert!(matches!(
+        handle_key(&mut app, ctrl_x, 80),
+        Action::CopyTranscriptSelection
+    ));
+    app.transcript_selection = None;
+    assert!(
+        matches!(handle_key(&mut app, ctrl_x, 80), Action::CopyLastMessage),
+        "without a selection the key copies the last assistant message"
+    );
+}
+
+#[test]
+fn alt_screen_scroll_actions_step_by_the_painted_transcript_rows() {
+    let mut app = test_app();
+    app.transcript_rows = 12;
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::PageUp, KeyModifiers::NONE), 80),
+        Action::None
+    ));
+    assert_eq!(
+        app.scroll_from_bottom, 8,
+        "a page step scrolls a screenful but keeps four rows of overlap"
+    );
+    handle_key(&mut app, key(KeyCode::PageDown, KeyModifiers::NONE), 80);
+    assert_eq!(app.scroll_from_bottom, 0);
+    handle_key(&mut app, key(KeyCode::PageDown, KeyModifiers::NONE), 80);
+    assert_eq!(
+        app.scroll_from_bottom, 0,
+        "scrolling below the latest row stays at the bottom"
+    );
+
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert_eq!(app.scroll_from_bottom, usize::MAX);
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::End, KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert_eq!(app.scroll_from_bottom, 0);
+}
+
+#[test]
+fn alt_screen_prompt_jumps_centre_the_previous_and_next_prompt() {
+    let mut app = test_app();
+    app.transcript_rows = 10;
+    app.document_rows = 40;
+    app.last_transcript_text =
+        TranscriptText::from_rows((0..40).map(|row| format!("row {row}")).collect());
+    app.last_user_prompt_rows = vec![2, 15, 28];
+    let up = || KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
+    let down = || KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+
+    assert!(matches!(handle_key(&mut app, up(), 80), Action::None));
+    assert_eq!(
+        app.scroll_from_bottom, 6,
+        "the prompt above the window middle (row 34) is row 28, centred"
+    );
+    assert!(matches!(handle_key(&mut app, down(), 80), Action::None));
+    assert_eq!(
+        app.scroll_from_bottom, 6,
+        "the last prompt has no successor, so the offset stays"
+    );
+    handle_key(&mut app, up(), 80);
+    assert_eq!(app.scroll_from_bottom, 19, "row 15 is the prompt above");
+    handle_key(&mut app, down(), 80);
+    assert_eq!(app.scroll_from_bottom, 6, "row 28 is the prompt below");
+    handle_key(&mut app, up(), 80);
+    handle_key(&mut app, up(), 80);
+    assert_eq!(
+        app.scroll_from_bottom, 32,
+        "row 2 cannot be centred, so the window stops at the document start"
+    );
+    handle_key(&mut app, up(), 80);
+    assert_eq!(
+        app.scroll_from_bottom, 32,
+        "the first prompt has no predecessor, so the offset stays"
+    );
+    handle_key(&mut app, down(), 80);
+    assert_eq!(app.scroll_from_bottom, 19, "the walk turns around");
+}
+
+#[test]
+fn an_open_interaction_keeps_prompt_jump_keys_off_the_transcript() {
+    let mut app = test_app();
+    app.transcript_rows = 10;
+    app.document_rows = 40;
+    app.last_transcript_text =
+        TranscriptText::from_rows((0..40).map(|row| format!("row {row}")).collect());
+    app.last_user_prompt_rows = vec![2, 15, 28];
+    app.scroll_from_bottom = 4;
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions.push_back(question_interaction());
+
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
+            80
+        ),
+        Action::None
+    ));
+    assert_eq!(
+        app.scroll_from_bottom, 4,
+        "the interaction owns Ctrl+Up, not the transcript"
+    );
+}
+
+#[test]
+fn alt_screen_line_and_half_page_steps_follow_user_bindings() {
+    let path = std::env::temp_dir().join(format!(
+        "vanora-tui-alt-screen-scroll-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(
+        &path,
+        r#"{"tui.altScreen.lineUp":"alt+k","tui.altScreen.halfPageDown":"alt+j"}"#,
+    )
+    .unwrap();
+    let mut app = test_app();
+    app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+    app.transcript_rows = 9;
+    app.scroll_from_bottom = 5;
+
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(app.scroll_from_bottom, 6, "a line step moves one row");
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(
+        app.scroll_from_bottom, 2,
+        "a half page step moves half the painted rows"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn open_panels_and_interactions_keep_page_keys_off_the_transcript() {
+    let page_up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
+
+    let mut todos = test_app();
+    todos.transcript_rows = 12;
+    todos.show_todos = true;
+    handle_key(&mut todos, page_up, 80);
+    assert_eq!(todos.scroll_from_bottom, 0, "the TODO panel owns PageUp");
+    assert_eq!(todos.todos_scroll_from_bottom, 5);
+
+    let mut interaction = test_app();
+    interaction.transcript_rows = 12;
+    interaction.state = RunState::AwaitingInteraction;
+    handle_key(&mut interaction, page_up, 80);
+    assert_eq!(
+        interaction.scroll_from_bottom, 0,
+        "an open interaction owns PageUp"
+    );
+}
+
+#[test]
+fn plain_enter_steers_while_running() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.prompt = "hello".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::QueueSteer
+    ));
+
+    app.prompt = "/model".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80),
+        Action::Submit(prompt) if prompt == "/model"
+    ));
+}
+
+#[test]
+fn alt_enter_and_alt_up_use_queue_actions_while_running() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            80
+        ),
+        Action::QueueFollowUp
+    ));
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
+        Action::Dequeue
+    ));
+}
+
+#[test]
+fn alt_enter_submits_and_alt_up_dequeues_without_a_run() {
+    let mut app = test_app();
+    app.prompt = "hello".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            80
+        ),
+        Action::Submit(prompt) if prompt == "hello"
+    ));
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
+        Action::Dequeue
+    ));
+}
+
+#[test]
+fn plain_enter_queues_steering_during_compaction() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.manual_compaction_pending = true;
+    app.prompt = "steer now".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::QueueSteer
+    ));
+}
+
+#[test]
+fn alt_enter_queues_and_alt_up_dequeues_during_compaction() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.manual_compaction_pending = true;
+    app.prompt = "follow up".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            80
+        ),
+        Action::QueueFollowUp
+    ));
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
+        Action::Dequeue
+    ));
+}
+
+#[test]
+fn alt_enter_and_alt_up_stay_out_of_pickers_and_interactions() {
+    let mut picker_app = test_app();
+    picker_app.model_picker =
+        Some(picker_app.model_picker_with(Vec::new(), LineEditor::default(), 0));
+    assert!(!matches!(
+        handle_key(
+            &mut picker_app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            80
+        ),
+        Action::QueueFollowUp
+    ));
+    assert!(!matches!(
+        handle_key(
+            &mut picker_app,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::ALT),
+            80
+        ),
+        Action::Dequeue
+    ));
+
+    let mut compaction = test_app();
+    compaction.state = RunState::Running;
+    compaction.manual_compaction_pending = true;
+    compaction.model_picker =
+        Some(compaction.model_picker_with(Vec::new(), LineEditor::default(), 0));
+    assert!(matches!(
+        handle_key(
+            &mut compaction,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            80
+        ),
+        Action::None
+    ));
+
+    let mut interaction = test_app();
+    interaction.state = RunState::AwaitingInteraction;
+    assert!(matches!(
+        handle_key(
+            &mut interaction,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            80
+        ),
+        Action::None
+    ));
+}
+
+#[test]
+fn alt_word_moves_cross_prompt_lines_in_one_step() {
+    let mut app = test_app();
+    app.prompt = "alpha beta\ngamma delta".to_owned();
+    app.cursor = "alpha beta\n".graphemes(true).count();
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(
+        app.cursor, 6,
+        "alt+left skips the newline and stops at the start of the previous word"
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(app.cursor, 10, "alt+right stops at the end of beta");
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(
+        app.cursor, 16,
+        "alt+right skips the newline and stops at the end of gamma"
+    );
+}
+
+#[test]
+fn word_deletes_take_the_newline_in_one_step() {
+    let mut app = test_app();
+    app.prompt = "alpha beta\ngamma delta".to_owned();
+    app.cursor = "alpha beta\n".graphemes(true).count();
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        80,
+    );
+    assert_eq!(
+        app.prompt, "alpha gamma delta",
+        "ctrl+w takes the previous word and the newline behind the line start"
+    );
+    assert_eq!(app.cursor, 6);
+
+    let mut app = test_app();
+    app.prompt = "alpha beta\ngamma delta".to_owned();
+    app.cursor = "alpha beta".graphemes(true).count();
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(
+        app.prompt, "alpha beta delta",
+        "alt+d takes the newline ahead of the line end and the next word"
+    );
+    assert_eq!(app.cursor, 10);
+}
+
+#[test]
+fn word_edits_stop_at_the_prompt_edges() {
+    let mut app = test_app();
+    app.prompt = "alpha\nbeta".to_owned();
+    let end = app.prompt.graphemes(true).count();
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(app.cursor, 0, "alt+left at the start stays put");
+    app.cursor = end;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(app.cursor, end, "alt+right at the end stays put");
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        80,
+    );
+    assert_eq!(app.prompt, "alpha\n");
+    app.cursor = 0;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        80,
+    );
+    assert_eq!(
+        app.prompt, "alpha\n",
+        "ctrl+w at the start keeps the prompt"
+    );
+    app.cursor = app.prompt.graphemes(true).count();
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(app.prompt, "alpha\n", "alt+d at the end keeps the prompt");
+}
+
+#[test]
+fn user_keybinding_override_changes_dispatch() {
+    let path = std::env::temp_dir().join(format!(
+        "vanora-tui-keymap-dispatch-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&path, r#"{"app.tools.expand":"ctrl+n"}"#).unwrap();
+    let mut app = test_app();
+    app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::ToggleToolDetails
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::None
+    ));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn model_cycle_shortcuts_are_dispatched_through_the_keymap() {
+    let mut app = test_app();
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::CycleModel(ModelCycleDirection::Forward)
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(
+                KeyCode::Char('P'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            80
+        ),
+        Action::CycleModel(ModelCycleDirection::Backward)
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('P'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::CycleModel(ModelCycleDirection::Backward)
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+            80
+        ),
+        Action::None
+    ));
+    assert_eq!(
+        parse_tui_model_command("/model").and_then(std::result::Result::ok),
+        Some(ModelCommand::Open)
+    );
+}
+
+fn access_panel_for_test() -> AccessPanel {
+    AccessPanel {
+        identity: RemoteAccess::Grant {
+            grant_id: "grant".to_owned(),
+            session_id: "session".to_owned(),
+            permission: RemoteGrantPermission::View,
+            expires_at_ms: None,
+        },
+        session_id: "session".to_owned(),
+        grants: Vec::new(),
+        selected: 0,
+        created_token: None,
+        revoke_confirmation: None,
+        status: "access".to_owned(),
+    }
+}
+
+#[test]
+fn global_and_tab_shortcuts_do_not_leak_into_interactions_or_panels() {
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+    let mut app = test_app();
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions.push_back(question_interaction());
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('o'), KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+
+    let mut app = test_app();
+    app.tool_detail_focus = Some(0);
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+
+    let mut app = test_app();
+    app.access_panel = Some(access_panel_for_test());
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            key(
+                KeyCode::Char('A'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            80
+        ),
+        Action::Access(AccessAction::Close)
+    ));
+
+    let mut app = test_app();
+    app.model_picker = Some(app.model_picker_with(Vec::new(), LineEditor::default(), 0));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
+        Action::None
+    ));
+}
+
+#[test]
+fn ctrl_w_deletes_a_word_and_shift_ctrl_w_closes_the_tab() {
+    let mut app = test_app();
+    app.prompt = "alpha beta".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::None
+    ));
+    assert_eq!(app.prompt, "alpha ");
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(
+                KeyCode::Char('W'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            80
+        ),
+        Action::CloseTab
+    ));
+}
+
+#[test]
+fn bracketed_paste_routes_to_the_model_filter_and_ignores_panels() {
+    let mut app = test_app();
+    assert!(route_bracketed_paste(&mut app, "hello\nworld"));
+    assert_eq!(app.prompt, "hello\nworld");
+
+    let mut app = test_app();
+    app.model_picker = Some(app.model_picker_with(Vec::new(), LineEditor::default(), 0));
+    assert!(!route_bracketed_paste(&mut app, "gpt\r\n4"));
+    assert_eq!(
+        app.model_picker
+            .as_ref()
+            .map(|picker| picker.query.as_str()),
+        Some("gpt 4")
+    );
+    assert!(app.prompt.is_empty());
+
+    let mut app = test_app();
+    app.access_panel = Some(access_panel_for_test());
+    assert!(!route_bracketed_paste(&mut app, "hidden"));
+    assert!(app.prompt.is_empty());
+    assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+    let mut app = test_app();
+    app.theme_picker = Some(ThemePicker {
+        items: Vec::new(),
+        selected: 0,
+    });
+    assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+    let mut app = test_app();
+    app.session_picker = Some(SessionPicker::new(Vec::new(), None, None));
+    assert_eq!(
+        bracketed_paste_target(&app),
+        BracketedPasteTarget::SessionPicker
+    );
+    assert!(!route_bracketed_paste(&mut app, "beta\r\ngamma"));
+    assert_eq!(
+        app.session_picker.as_ref().unwrap().query,
+        "beta gamma",
+        "the session query takes the paste's line break as a space"
+    );
+
+    let mut app = test_app();
+    app.settings_picker = Some(SettingsPicker {
+        items: Vec::new(),
+        selected: 0,
+    });
+    assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+    let mut app = test_app();
+    app.branch_picker = Some(BranchPicker {
+        session_id: SessionId::new(),
+        kind: BranchPickerKind::Fork,
+        items: Vec::new(),
+        selected: 0,
+        last_selected: None,
+        tree: None,
+    });
+    assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+    let mut app = test_app();
+    app.scoped_models_editor = Some(ScopedModelsEditor {
+        items: Vec::new(),
+        selected: 0,
+        enabled_ids: None,
+        dirty: false,
+    });
+    assert_eq!(
+        bracketed_paste_target(&app),
+        BracketedPasteTarget::ScopedModels
+    );
+    assert!(!route_bracketed_paste(&mut app, "gpt\r\n4"));
+    assert_eq!(
+        app.scoped_models_query.as_str(),
+        "gpt 4",
+        "the scope search row takes the paste's line break as a space"
+    );
+
+    let mut app = test_app();
+    app.durable_panel = Some(DurablePanel {
+        tasks: Vec::new(),
+        selected: 0,
+        loading: false,
+        detail: None,
+    });
+    assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+    let mut app = test_app();
+    app.show_todos = true;
+    assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+    let mut app = test_app();
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions.push_back(question_interaction());
+    assert_eq!(
+        bracketed_paste_target(&app),
+        BracketedPasteTarget::Interaction
+    );
+    assert!(!route_bracketed_paste(&mut app, "yes"));
+    assert_eq!(app.interaction_input, "yes");
+}
+
+#[test]
+fn clipboard_paste_prefers_images_and_handles_failures() {
+    assert!(matches!(
+        choose_clipboard_payload(Some(vec![1, 2, 3]), Some("text".to_owned())),
+        ClipboardPayload::Image(image) if image == vec![1, 2, 3]
+    ));
+    assert!(
+        matches!(choose_clipboard_payload(None, Some("text".to_owned())), ClipboardPayload::Text(text) if text == "text")
+    );
+    assert!(matches!(
+        choose_clipboard_payload(None, None),
+        ClipboardPayload::Empty
+    ));
+
+    let mut app = test_app();
+    assert!(apply_clipboard_paste(
+        &mut app,
+        ClipboardPasteTarget::Prompt,
+        ClipboardPayload::Text("pasted".to_owned())
+    ));
+    assert_eq!(app.prompt, "pasted");
+
+    let mut app = test_app();
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions.push_back(question_interaction());
+    assert!(!apply_clipboard_paste(
+        &mut app,
+        ClipboardPasteTarget::Interaction,
+        ClipboardPayload::Image(vec![1])
+    ));
+    assert!(app.status.contains("only be attached to a prompt"));
+    assert!(app.pending_images.is_empty());
+
+    let mut app = test_app();
+    app.block_images = true;
+    assert!(!apply_clipboard_paste(
+        &mut app,
+        ClipboardPasteTarget::Prompt,
+        ClipboardPayload::Image(vec![1])
+    ));
+    assert!(app.status.contains("blockImages"));
+    assert!(app.pending_images.is_empty());
+
+    let mut app = test_app();
+    assert!(!apply_clipboard_paste(
+        &mut app,
+        ClipboardPasteTarget::Prompt,
+        ClipboardPayload::Error("clipboard exploded".to_owned())
+    ));
+    assert!(app.status.contains("clipboard exploded"));
+    assert!(app.prompt.is_empty());
+}
+
+#[test]
+fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection() {
+    let selection = TranscriptSelection {
+        anchor: TranscriptCell {
+            document_row: 2,
+            column: 4,
+        },
+        cursor: TranscriptCell {
+            document_row: 3,
+            column: 1,
+        },
+        dragged: true,
+    };
+    let mut app = test_app();
+    app.transcript_selection = Some(selection);
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    // The clipboard read is a task, so the test only needs the runtime context that lets the
+    // request spawn it; nothing drives the task, and no real clipboard is read.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let _entered = runtime.enter();
+
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::PasteClipboard
+    ));
+    request_clipboard_paste(&mut app, 7, &event_tx);
+
+    assert_eq!(app.status, "Reading clipboard…");
+    assert_eq!(
+        app.transcript_selection,
+        Some(selection),
+        "a right click keeps the transcript selection a left press drops"
+    );
+    assert!(
+        event_rx.try_recv().is_err(),
+        "the paste reports its status without waiting for the clipboard"
+    );
+
+    let mut blocked = test_app();
+    blocked.show_todos = true;
+    request_clipboard_paste(&mut blocked, 7, &event_tx);
+    assert_eq!(
+        blocked.status,
+        "Clipboard paste is available while editing or answering a question"
+    );
+}
+
+#[test]
+fn ctrl_c_clears_the_prompt_with_the_autocomplete_menu_open() {
+    let mut app = test_app();
+    app.set_prompt("@".to_owned());
+    app.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
+        items: vec![PromptAutocompleteItem {
+            value: "@src/".to_owned(),
+            label: "src/".to_owned(),
+            description: "directory".to_owned(),
+            is_directory: true,
+        }],
+        selected: 0,
+    });
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
+    assert!(
+        app.prompt.is_empty(),
+        "the first press clears the draft instead of closing the list"
+    );
+    assert!(app.last_ctrl_c.is_some());
+    assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::Quit));
+}
+
+#[test]
+fn ctrl_c_clears_the_draft_while_a_command_runs_without_cancelling() {
+    let ctrl_c = |app: &mut App| {
+        handle_key(
+            app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            80,
+        )
+    };
+
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.bash_running = true;
+    app.set_prompt("draft".to_owned());
+    assert!(matches!(ctrl_c(&mut app), Action::None));
+    assert!(
+        app.prompt.is_empty(),
+        "the first press only clears the draft"
+    );
+    assert!(
+        app.status.is_empty(),
+        "the clear press writes no status: {:?}",
+        app.status
+    );
+    assert!(
+        app.last_ctrl_c.is_some(),
+        "the clear press arms the double-press quit"
+    );
+    assert!(matches!(ctrl_c(&mut app), Action::Quit));
+    assert!(app.last_ctrl_c.is_none());
+
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.last_ctrl_c = Some(Instant::now() - Duration::from_millis(600));
+    assert!(matches!(ctrl_c(&mut app), Action::None));
+    assert!(
+        app.last_ctrl_c
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(500)),
+        "a press outside the window re-arms instead of quitting"
+    );
+}
+
+#[test]
+fn ctrl_c_clears_the_draft_during_an_interaction_without_cancelling() {
+    let mut app = test_app();
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions.push_back(question_interaction());
+    app.set_prompt("half-written answer".to_owned());
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
+    assert!(
+        app.prompt.is_empty(),
+        "the first press only clears the draft"
+    );
+    assert_eq!(app.state, RunState::AwaitingInteraction);
+    assert_eq!(
+        app.pending_interactions.len(),
+        1,
+        "the open question keeps waiting for an answer"
+    );
+    assert!(
+        app.status.is_empty(),
+        "the clear press writes no status: {:?}",
+        app.status
+    );
+    assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::Quit));
+}
+
+#[test]
+fn reset_double_key_timers_clears_pending_quit_and_tree_actions() {
+    let mut app = test_app();
+    app.last_ctrl_c = Some(Instant::now());
+    app.last_escape = Some(Instant::now());
+    reset_double_key_timers(&mut app);
+    assert!(app.last_ctrl_c.is_none());
+    assert!(app.last_escape.is_none());
+}
+
+#[test]
+fn double_escape_runs_the_configured_action() {
+    let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let double_escape = |action| {
+        let mut app = test_app();
+        app.double_escape_action = action;
+        handle_key(&mut app, escape(), 80);
+        handle_key(&mut app, escape(), 80)
+    };
+    assert!(matches!(
+        double_escape(preferences::DoubleEscapeAction::Disabled),
+        Action::None
+    ));
+    assert!(matches!(
+        double_escape(preferences::DoubleEscapeAction::Tree),
+        Action::OpenTree
+    ));
+    assert!(matches!(
+        double_escape(preferences::DoubleEscapeAction::Fork),
+        Action::OpenFork
+    ));
+}
+
+#[test]
+fn prompt_up_moves_between_lines_of_a_multiline_draft() {
+    let mut app = test_app();
+    app.prompt_history.push_front("older".to_owned());
+    app.prompt = "first\nsecond".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+
+    handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+    assert_eq!(
+        app.prompt, "first\nsecond",
+        "a multi-line draft keeps its text when Up moves the cursor"
+    );
+    assert_eq!(app.cursor, "first".graphemes(true).count());
+}
+
+#[test]
+fn prompt_input_copy_status_names_the_whole_prompt() {
+    let mut app = test_app();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    handle_prompt_input_copy(&mut app, 1, &event_tx);
+    assert!(app.status.contains("Prompt input is empty"));
+
+    app.handle_worker_event(UiEvent::ClipboardCopyFinished {
+        text: "prompt".to_owned(),
+        truncated: false,
+        system_error: None,
+        source: ClipboardCopySource::PromptInput,
+    });
+    assert!(app.status.contains("whole prompt input"));
+}
+
+#[test]
+fn transcript_selection_copy_status_names_the_selection() {
+    let mut app = test_app();
+
+    app.handle_worker_event(UiEvent::ClipboardCopyFinished {
+        text: "one\ntwo".to_owned(),
+        truncated: false,
+        system_error: None,
+        source: ClipboardCopySource::TranscriptSelection,
+    });
+
+    assert!(app.status.contains("transcript selection"));
+}
+
+#[test]
+fn pi_select_actions_route_picker_navigation_and_confirmation() {
+    let path = std::env::temp_dir().join(format!(
+        "vanora-tui-pi-select-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(
+        &path,
+        r#"{
+                "tui.select.down": "f2",
+                "tui.select.pageDown": "f3",
+                "tui.select.confirm": "f4",
+                "tui.select.cancel": "f5"
+            }"#,
+    )
+    .unwrap();
+    let mut app = test_app();
+    app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+    app.model_picker = Some(app.model_picker_with(
+        vec![
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+        ],
+        LineEditor::default(),
+        0,
+    ));
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    handle_key(&mut app, key(KeyCode::F(2)), 80);
+    assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
+    handle_key(&mut app, key(KeyCode::Down), 80);
+    assert_eq!(
+        app.model_picker.as_ref().unwrap().selected,
+        1,
+        "the remapped-away Down key must not still move the selection"
+    );
+    handle_key(&mut app, key(KeyCode::F(3)), 80);
+    assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::F(4)), 80),
+        Action::SelectModel(value) if value == "openai/gpt-5"
+    ));
+
+    app.model_picker = Some(app.model_picker_with(
+        vec![prompt_model_autocomplete_item("openai", "gpt-5", None)],
+        LineEditor::default(),
+        0,
+    ));
+    handle_key(&mut app, key(KeyCode::F(5)), 80);
+    assert!(app.model_picker.is_none());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn pi_editor_actions_dispatch_through_keymap_overrides() {
+    let path = std::env::temp_dir().join(format!(
+        "vanora-tui-pi-actions-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(
+        &path,
+        r#"{
+                "app.clear": "f2",
+                "app.exit": "f3",
+                "app.interrupt": "f7",
+                "tui.input.submit": "f5",
+                "tui.editor.deleteWordBackward": "f6",
+                "tui.editor.undo": "f8",
+                "tui.editor.redo": "f9"
+            }"#,
+    )
+    .unwrap();
+    let mut app = test_app();
+    app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+    app.prompt = "draft".to_owned();
+    app.cursor = 5;
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::F(2), KeyModifiers::NONE), 80),
+        Action::None
+    ));
+    assert!(app.prompt.is_empty());
+
+    app.prompt = "alpha beta".to_owned();
+    app.cursor = app.prompt.graphemes(true).count();
+    handle_key(&mut app, key(KeyCode::F(6), KeyModifiers::NONE), 80);
+    assert_eq!(app.prompt, "alpha ");
+
+    handle_key(&mut app, key(KeyCode::Char('x'), KeyModifiers::NONE), 80);
+    assert_eq!(app.prompt, "alpha x");
+    handle_key(&mut app, key(KeyCode::F(8), KeyModifiers::NONE), 80);
+    assert_eq!(app.prompt, "alpha ");
+    handle_key(&mut app, key(KeyCode::F(9), KeyModifiers::NONE), 80);
+    assert_eq!(app.prompt, "alpha x");
+
+    app.prompt.clear();
+    app.cursor = 0;
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::F(3), KeyModifiers::NONE), 80),
+        Action::Quit
+    ));
+
+    app.state = RunState::Running;
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::F(7), KeyModifiers::NONE), 80),
+        Action::Cancel
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Esc, KeyModifiers::NONE), 80),
+        Action::None
+    ));
+
+    app.state = RunState::Editing;
+    app.prompt = "hello".to_owned();
+    app.cursor = 5;
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::F(5), KeyModifiers::NONE), 80),
+        Action::Submit(prompt) if prompt == "hello"
+    ));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn windows_keys_dispatch_through_the_keymap() {
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    let windows_app = || {
+        let mut app = test_app();
+        app.keymap = keymap::KeymapCell::on_platform(keymap::KeybindingPlatform::Windows, None);
+        app
+    };
+
+    let mut app = windows_app();
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::CONTROL), 80),
+        Action::CycleModel(ModelCycleDirection::Forward)
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('p'), KeyModifiers::ALT), 80),
+        Action::CycleModel(ModelCycleDirection::Backward)
+    ));
+
+    // Ctrl+F also moves the cursor right, but in the editor it opens the search, and the
+    // search closes on it again.
+    app.set_prompt("draft".to_owned());
+    handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80);
+    assert!(app.search.is_some(), "ctrl+f opens the search");
+    handle_key(&mut app, key(KeyCode::Char('f'), KeyModifiers::CONTROL), 80);
+    assert!(app.search.is_none(), "ctrl+f closes the search");
+    assert_eq!(app.prompt, "draft");
+
+    let mut app = windows_app();
+    app.state = RunState::Running;
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('q'), KeyModifiers::CONTROL), 80),
+        Action::QueueFollowUp
+    ));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('q'), KeyModifiers::ALT), 80),
+        Action::Dequeue
+    ));
+}

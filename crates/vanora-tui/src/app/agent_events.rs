@@ -1,0 +1,773 @@
+//! Applying agent events and assistant stream events to the app.
+
+use super::*;
+
+pub(crate) struct StreamingToolCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+}
+
+pub(crate) struct StreamingTextContent {
+    pub(crate) content_index: Option<usize>,
+    pub(crate) start_offset: usize,
+    pub(crate) streamed: String,
+}
+
+/// The delay before the next automatic retry attempt, as the status row counts it down.
+#[derive(Clone, Copy)]
+pub(crate) struct RetryStatus {
+    pub(crate) attempt: u32,
+    pub(crate) max_attempts: u32,
+    pub(crate) deadline: Instant,
+    pub(crate) remaining_secs: u64,
+}
+
+fn retry_status_text(attempt: u32, max_attempts: u32, remaining_secs: u64) -> String {
+    format!("Retrying ({attempt}/{max_attempts}) in {remaining_secs}s… · Esc cancel")
+}
+
+/// Reasoning or thinking blocks a provider reported as withheld from one reply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DroppedReasoning {
+    pub(crate) diagnostic: &'static str,
+    pub(crate) provider: &'static str,
+    pub(crate) singular: &'static str,
+    pub(crate) plural: &'static str,
+    pub(crate) count: usize,
+    pub(crate) reasons: Vec<String>,
+}
+
+pub(crate) fn dropped_reasoning_from_message(message: &Value) -> Option<DroppedReasoning> {
+    let diagnostics = message.get("diagnostics")?.as_array()?;
+    for diagnostic in diagnostics {
+        let (diagnostic_type, provider, dropped_type, singular, plural) =
+            match diagnostic.get("type").and_then(Value::as_str) {
+                Some("anthropic_input_transformations") => (
+                    "anthropic_input_transformations",
+                    "Anthropic",
+                    "thinking_dropped",
+                    "thinking block",
+                    "thinking blocks",
+                ),
+                Some("openai_input_transformations") => (
+                    "openai_input_transformations",
+                    "OpenAI",
+                    "reasoning",
+                    "reasoning item",
+                    "reasoning items",
+                ),
+                _ => continue,
+            };
+        let transformations = diagnostic
+            .get("details")
+            .and_then(|details| details.get("transformations"))
+            .and_then(Value::as_array)?;
+        let mut count = 0;
+        let mut reasons = Vec::new();
+        for transformation in transformations {
+            if transformation.get("type").and_then(Value::as_str) != Some(dropped_type) {
+                continue;
+            }
+            count += 1;
+            if let Some(reason) = transformation.get("reason").and_then(Value::as_str)
+                && !reasons.iter().any(|existing| existing == reason)
+            {
+                reasons.push(reason.to_owned());
+            }
+        }
+        if count == 0 {
+            continue;
+        }
+        return Some(DroppedReasoning {
+            diagnostic: diagnostic_type,
+            provider,
+            singular,
+            plural,
+            count,
+            reasons,
+        });
+    }
+    None
+}
+
+pub(crate) fn dropped_reasoning_notice(dropped: &DroppedReasoning) -> String {
+    let noun = if dropped.count == 1 {
+        dropped.singular
+    } else {
+        dropped.plural
+    };
+    let reasons = if dropped.reasons.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", dropped.reasons.join(", "))
+    };
+    format!(
+        "{} dropped {} {}{} (details in session)",
+        dropped.provider, dropped.count, noun, reasons
+    )
+}
+
+impl App {
+    pub(crate) fn completed_status() -> String {
+        "Completed · enter another prompt".to_owned()
+    }
+
+    pub(crate) fn start_retry_status(&mut self, attempt: u32, max_attempts: u32, delay_ms: u64) {
+        let remaining_secs = delay_ms.div_ceil(1000);
+        self.retry_status = Some(RetryStatus {
+            attempt,
+            max_attempts,
+            deadline: Instant::now() + Duration::from_millis(delay_ms),
+            remaining_secs,
+        });
+        self.status = retry_status_text(attempt, max_attempts, remaining_secs);
+    }
+
+    /// Refreshes the retry countdown once the remaining whole seconds change.
+    ///
+    /// Returns whether the status row changed, so the event loop can paint it. A
+    /// countdown that reached zero is dropped here; the next agent event owns the
+    /// status row from then on.
+    pub(crate) fn refresh_retry_status(&mut self, now: Instant) -> bool {
+        let Some(retry) = self.retry_status else {
+            return false;
+        };
+        let remaining = retry.deadline.saturating_duration_since(now);
+        let remaining_secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+        if remaining_secs == 0 {
+            self.retry_status = None;
+            self.status = format!("Retrying ({}/{})…", retry.attempt, retry.max_attempts);
+            return true;
+        }
+        if remaining_secs == retry.remaining_secs {
+            return false;
+        }
+        self.retry_status = Some(RetryStatus {
+            remaining_secs,
+            ..retry
+        });
+        self.status = retry_status_text(retry.attempt, retry.max_attempts, remaining_secs);
+        true
+    }
+
+    pub(crate) fn clear_retry_status(&mut self) {
+        self.retry_status = None;
+    }
+
+    /// Shows Pi's withheld-reasoning notice when this reply lost more than the previous one.
+    fn update_dropped_reasoning(&mut self, message: &Value) {
+        let dropped = dropped_reasoning_from_message(message);
+        let is_new_loss = dropped.as_ref().is_some_and(|dropped| {
+            self.last_dropped_reasoning.as_ref().is_none_or(|previous| {
+                previous.diagnostic != dropped.diagnostic || dropped.count > previous.count
+            })
+        });
+        if is_new_loss
+            && self.show_cache_miss_notices
+            && let Some(dropped) = dropped.as_ref()
+        {
+            self.finish_assistant_markdown();
+            self.transcript.push_str("\n");
+            self.transcript
+                .push_theme_style("warning", None, &dropped_reasoning_notice(dropped));
+            self.transcript.push_str("\n");
+            self.follow_stream_output();
+        }
+        self.last_dropped_reasoning = dropped;
+    }
+
+    #[allow(unreachable_patterns)]
+    pub(crate) fn handle_agent_event(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::AgentStart => {
+                self.clear_retry_status();
+                self.streaming_tool_calls.clear();
+                self.retry_stream_start_offset = None;
+                self.notification_assistant_text = None;
+                self.notification_stop_reason = None;
+                self.notification_error = None;
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+                self.state = if self.remote_turn_uncertain {
+                    RunState::Uncertain
+                } else {
+                    RunState::Running
+                };
+                self.status = if self.remote_turn_uncertain {
+                    "Turn state uncertain · Ctrl+C to abort/recover".to_owned()
+                } else {
+                    "Starting agent…".to_owned()
+                };
+            }
+            AgentEvent::MessageStart { message } => {
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    self.retry_stream_start_offset = Some(self.transcript.text.len());
+                }
+            }
+            AgentEvent::MessageEnd { message } => {
+                let is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
+                if is_assistant {
+                    let text = message
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .map(|content| {
+                            content
+                                .iter()
+                                .filter(|block| {
+                                    block.get("type").and_then(Value::as_str) == Some("text")
+                                })
+                                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    if !text.trim().is_empty() {
+                        self.last_assistant_text = Some(text);
+                        self.notification_assistant_text = self.last_assistant_text.clone();
+                    }
+                    let selected_model = message.get("model").and_then(Value::as_str);
+                    self.last_routed_model = message
+                        .get("responseModel")
+                        .and_then(Value::as_str)
+                        .filter(|routed| !routed.is_empty() && selected_model != Some(*routed))
+                        .map(sanitize_single_line);
+                    if message
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|content| {
+                            content.iter().any(|block| {
+                                block.get("type").and_then(Value::as_str) == Some("image")
+                            })
+                        })
+                    {
+                        self.finish_assistant_markdown();
+                    }
+                }
+                self.transcript.record_message_images(&message);
+                self.transcript.record_tool_result_message_images(&message);
+                if is_assistant {
+                    self.update_dropped_reasoning(&message);
+                }
+            }
+            AgentEvent::Warning { message } => {
+                self.transcript.push_str(&format!(
+                    "\n[warning] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                self.follow_stream_output();
+            }
+            AgentEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                ..
+            } => {
+                if let Some(start_offset) = self.retry_stream_start_offset.take() {
+                    self.transcript.truncate_text(start_offset);
+                    self.streaming_text_content = None;
+                    self.streaming_thinking.clear();
+                    self.streaming_tool_calls.clear();
+                    self.assistant_markdown_open = false;
+                }
+                self.start_retry_status(attempt, max_attempts, delay_ms);
+                self.follow_stream_output();
+            }
+            AgentEvent::AutoRetryEnd {
+                success,
+                final_error,
+                ..
+            } => {
+                self.clear_retry_status();
+                self.retry_stream_start_offset = None;
+                self.status = if success {
+                    "Provider request recovered".to_owned()
+                } else {
+                    final_error
+                        .map(|error| format!("Retry failed: {}", sanitize_terminal_text(&error)))
+                        .unwrap_or_else(|| "Retry failed".to_owned())
+                };
+            }
+            AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
+            AgentEvent::TextDelta { text } => {
+                self.finish_streaming_thinking();
+                self.append_streaming_text(&text);
+                self.follow_stream_output();
+            }
+            AgentEvent::AssistantStream { event } => {
+                self.handle_assistant_stream_event(event);
+            }
+            AgentEvent::ToolCallStart {
+                id, name, input, ..
+            } => {
+                self.streaming_tool_calls
+                    .retain(|_, pending| pending.id != id);
+                self.finish_assistant_markdown();
+                self.transcript.record_tool_start(id, name.clone(), input);
+                self.status = format!("Running tool: {}", sanitize_terminal_text(&name));
+                self.follow_stream_output();
+            }
+            AgentEvent::ToolCallOutput {
+                id,
+                delta,
+                truncated,
+            } => {
+                if self.transcript.record_tool_output(&id, &delta, truncated) {
+                    self.follow_stream_output();
+                }
+            }
+            AgentEvent::ToolCallPreview { id, details } => {
+                if self.transcript.record_tool_preview(&id, details) {
+                    self.follow_stream_output();
+                }
+            }
+            AgentEvent::ToolCallEnd {
+                id,
+                name,
+                content,
+                is_error,
+                duration_ms,
+                details,
+                ..
+            } => {
+                self.streaming_tool_calls
+                    .retain(|_, pending| pending.id != id);
+                if !self.transcript.record_tool_end(
+                    &id,
+                    content.clone(),
+                    is_error,
+                    duration_ms,
+                    details,
+                ) {
+                    let label = if is_error {
+                        "tool error"
+                    } else {
+                        "tool result"
+                    };
+                    let duration = duration_ms
+                        .map(|duration| format!(" · {duration} ms"))
+                        .unwrap_or_default();
+                    self.transcript.push_str(&format!(
+                        "\n[{label}: {}{duration}]\n{}\n",
+                        sanitize_terminal_text(&name),
+                        sanitize_terminal_text(&content)
+                    ));
+                }
+                self.status = if is_error {
+                    format!("Tool failed: {}", sanitize_terminal_text(&name))
+                } else {
+                    format!("Tool completed: {}", sanitize_terminal_text(&name))
+                };
+                self.follow_stream_output();
+            }
+            AgentEvent::GoalTodoStateChanged { goal, todos } => {
+                self.goal_state = goal;
+                self.todo_state = todos;
+            }
+            AgentEvent::TurnEnd {
+                turn,
+                tool_calls,
+                usage,
+                stop_reason,
+                error_message,
+                ..
+            } => {
+                self.notification_stop_reason = stop_reason.clone();
+                self.notification_error = error_message.clone();
+                self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+                self.last_cache_hit_rate = usage.as_ref().and_then(|usage| {
+                    let prompt_tokens =
+                        usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+                    (prompt_tokens > 0)
+                        .then(|| usage.cache_read_tokens as f64 / prompt_tokens as f64 * 100.0)
+                });
+                if let Some(message) = error_message {
+                    let label = if stop_reason.as_deref() == Some("aborted") {
+                        "request aborted"
+                    } else {
+                        "provider error"
+                    };
+                    self.transcript.push_str(&format!(
+                        "\n[{label}] {}\n",
+                        sanitize_terminal_text(&message)
+                    ));
+                    self.status = format!("Turn {turn} failed");
+                    self.follow_stream_output();
+                } else {
+                    let status = if tool_calls == 0 {
+                        format!("Turn {turn} complete")
+                    } else {
+                        format!("Turn {turn} complete · {tool_calls} tool call(s)")
+                    };
+                    self.status = status;
+                }
+            }
+            AgentEvent::AgentError { message } => {
+                self.notification_error = Some(message);
+                self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+            }
+            AgentEvent::AgentEnd => {
+                self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+                if !self.transcript.ends_with('\n') {
+                    self.transcript.push('\n');
+                }
+                if !self.status.starts_with("Turn ") || !self.status.ends_with(" failed") {
+                    self.status = "Agent pass ended".to_owned();
+                }
+            }
+            AgentEvent::AgentCancelled => {
+                self.clear_retry_status();
+                self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+                self.transcript.push_str("\n[interrupted]\n");
+                self.status = "Interrupted · finishing current turn…".to_owned();
+                self.follow_stream_output();
+            }
+            // Keep this frontend source-compatible as the headless core adds
+            // richer structured lifecycle, usage, and reasoning events.
+            _ => {}
+        }
+    }
+
+    fn handle_assistant_stream_event(&mut self, event: AssistantStreamEvent) {
+        match event {
+            AssistantStreamEvent::Start => {
+                self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+            }
+            AssistantStreamEvent::ThinkingStart { content_index } => {
+                self.finish_assistant_markdown();
+                self.start_streaming_thinking(content_index);
+            }
+            AssistantStreamEvent::ThinkingDelta {
+                content_index,
+                delta,
+            } => {
+                self.append_streaming_thinking(content_index, &delta);
+            }
+            AssistantStreamEvent::ThinkingEnd {
+                content_index,
+                content,
+            } => {
+                self.end_streaming_thinking(content_index, Some(&content));
+            }
+            AssistantStreamEvent::TextStart { content_index } => {
+                self.finish_streaming_thinking();
+                self.start_streaming_text_content(content_index);
+            }
+            AssistantStreamEvent::TextEnd {
+                content_index,
+                content,
+            } => self.finish_streaming_text_content(content_index, &content),
+            AssistantStreamEvent::ToolCallStart {
+                content_index,
+                id,
+                name,
+                arguments,
+            } => {
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+                self.status = format!("Preparing tool: {}", sanitize_single_line(&name));
+                self.streaming_tool_calls.insert(
+                    content_index,
+                    StreamingToolCall {
+                        id,
+                        name,
+                        arguments,
+                    },
+                );
+            }
+            AssistantStreamEvent::ToolCallDelta {
+                content_index,
+                delta,
+            } => {
+                if let Some(call) = self.streaming_tool_calls.get_mut(&content_index) {
+                    call.arguments.push_str(&delta);
+                }
+            }
+            AssistantStreamEvent::ToolCallEnd {
+                content_index,
+                id,
+                name,
+                arguments,
+                ..
+            } => {
+                if let Some(call) = self.streaming_tool_calls.get_mut(&content_index) {
+                    call.id = id;
+                    call.name = name;
+                    call.arguments =
+                        serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
+                }
+            }
+            AssistantStreamEvent::Error { .. } => {
+                self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+            }
+            _ => {}
+        }
+        self.follow_stream_output();
+    }
+
+    fn start_streaming_thinking(&mut self, content_index: usize) {
+        self.streaming_thinking.entry(content_index).or_default();
+    }
+
+    fn start_assistant_markdown(&mut self) {
+        if !self.assistant_markdown_open {
+            self.transcript.begin_markdown();
+            self.assistant_markdown_open = true;
+        }
+    }
+
+    pub(crate) fn finish_assistant_markdown(&mut self) {
+        self.streaming_text_content = None;
+        if self.assistant_markdown_open {
+            self.transcript.end_markdown();
+            self.assistant_markdown_open = false;
+        }
+    }
+
+    fn start_streaming_text_content(&mut self, content_index: usize) {
+        if let Some(streaming) = self.streaming_text_content.as_mut() {
+            if streaming.content_index.is_none() {
+                streaming.content_index = Some(content_index);
+                return;
+            }
+            if streaming.content_index == Some(content_index) {
+                return;
+            }
+        }
+        self.finish_assistant_markdown();
+        self.start_assistant_markdown();
+        self.streaming_text_content = Some(StreamingTextContent {
+            content_index: Some(content_index),
+            start_offset: self.transcript.text.len(),
+            streamed: String::new(),
+        });
+    }
+
+    fn append_streaming_text(&mut self, text: &str) {
+        self.start_assistant_markdown();
+        if self.streaming_text_content.is_none() {
+            self.streaming_text_content = Some(StreamingTextContent {
+                content_index: None,
+                start_offset: self.transcript.text.len(),
+                streamed: String::new(),
+            });
+        }
+        let sanitized = sanitize_terminal_text(text);
+        let escaped = Transcript::escape_reserved_markers(&sanitized);
+        if let Some(streaming) = self.streaming_text_content.as_mut() {
+            streaming.streamed.push_str(&escaped);
+        }
+        self.transcript.push_escaped_str(&escaped);
+    }
+
+    fn finish_streaming_text_content(&mut self, content_index: usize, final_content: &str) {
+        let matches_current = self
+            .streaming_text_content
+            .as_ref()
+            .is_some_and(|streaming| {
+                streaming
+                    .content_index
+                    .is_none_or(|current| current == content_index)
+            });
+        if !matches_current {
+            self.finish_assistant_markdown();
+            if !final_content.is_empty() {
+                self.start_assistant_markdown();
+                self.transcript
+                    .push_str(&sanitize_terminal_text(final_content));
+            }
+            self.finish_assistant_markdown();
+            return;
+        }
+
+        let streaming = self
+            .streaming_text_content
+            .take()
+            .expect("matching streamed text block exists");
+        let final_content = sanitize_terminal_text(final_content);
+        if !final_content.is_empty() {
+            let escaped_final = Transcript::escape_reserved_markers(&final_content);
+            if escaped_final.starts_with(&streaming.streamed) {
+                self.transcript
+                    .push_escaped_str(&escaped_final[streaming.streamed.len()..]);
+            } else if escaped_final != streaming.streamed {
+                self.transcript.truncate_text(streaming.start_offset);
+                self.transcript.push_escaped_str(&escaped_final);
+            }
+        }
+        self.finish_assistant_markdown();
+    }
+
+    fn open_streaming_thinking(&mut self) {
+        self.finish_assistant_markdown();
+        if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
+            self.transcript.push('\n');
+        }
+        self.transcript.begin_theme_style("thinkingText", None);
+        self.transcript.begin_thinking();
+    }
+
+    fn append_streaming_thinking(&mut self, content_index: usize, delta: &str) {
+        self.start_streaming_thinking(content_index);
+        if delta.is_empty() {
+            return;
+        }
+        if self
+            .streaming_thinking
+            .get(&content_index)
+            .is_some_and(String::is_empty)
+        {
+            self.open_streaming_thinking();
+        }
+        if let Some(content) = self.streaming_thinking.get_mut(&content_index) {
+            content.push_str(delta);
+        }
+        self.transcript.push_str(&sanitize_terminal_text(delta));
+    }
+
+    fn end_streaming_thinking(&mut self, content_index: usize, content: Option<&str>) {
+        let streamed = self.streaming_thinking.remove(&content_index);
+        let streamed = match streamed {
+            Some(streamed) if !streamed.is_empty() => streamed,
+            Some(_) | None => {
+                let Some(content) = content.filter(|content| !content.is_empty()) else {
+                    return;
+                };
+                self.open_streaming_thinking();
+                self.transcript.push_str(&sanitize_terminal_text(content));
+                String::new()
+            }
+        };
+        if !streamed.is_empty()
+            && let Some(content) = content
+            && let Some(suffix) = content.strip_prefix(&streamed)
+        {
+            self.transcript.push_str(&sanitize_terminal_text(suffix));
+        }
+        if !self.transcript.ends_with('\n') {
+            self.transcript.push('\n');
+        }
+        self.transcript.push('\n');
+        self.transcript.end_thinking();
+        self.transcript.end_theme_style();
+        self.finish_assistant_markdown();
+    }
+
+    fn finish_streaming_thinking(&mut self) {
+        let open_blocks = self.streaming_thinking.keys().copied().collect::<Vec<_>>();
+        for content_index in open_blocks {
+            self.end_streaming_thinking(content_index, None);
+        }
+    }
+
+    /// Claims the next post-navigation transcript re-read, dropping older replies.
+    pub(crate) fn begin_transcript_refresh(&mut self) -> u64 {
+        self.transcript_refresh_id = self.transcript_refresh_id.wrapping_add(1).max(1);
+        self.transcript_refresh_id
+    }
+}
+
+/// The string value of one field in a JSON object whose text is still streaming, once its closing
+/// quote has arrived. Anything after an incomplete string is left out.
+fn partial_json_string_field(arguments: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = arguments.find(&needle)? + needle.len();
+    let mut rest = arguments[start..].trim_start();
+    rest = rest.strip_prefix(':')?.trim_start();
+    rest = rest.strip_prefix('"')?;
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' => return Some(value),
+            '\\' => {
+                let escaped = chars.next()?;
+                value.push(match escaped {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    '"' => '"',
+                    '\\' => '\\',
+                    '/' => '/',
+                    other => other,
+                });
+            }
+            character => value.push(character),
+        }
+    }
+    None
+}
+
+fn partial_json_number_field(arguments: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\"");
+    let start = arguments.find(&needle)? + needle.len();
+    let rest = arguments[start..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let digits = rest
+        .chars()
+        .take_while(|character| {
+            character.is_ascii_digit() || matches!(character, '-' | '.' | 'e' | 'E' | '+')
+        })
+        .collect::<String>();
+    digits.parse().ok()
+}
+
+/// The arguments a streaming tool call has completed so far. The full JSON is used once it
+/// parses; before that, every closed scalar field lets the card paint the call instead of waiting
+/// for the whole assistant message.
+pub(crate) fn partial_tool_input(arguments: &str) -> Value {
+    if let Ok(value) = serde_json::from_str::<Value>(arguments) {
+        return value;
+    }
+    let mut input = serde_json::Map::new();
+    for key in [
+        "command",
+        "path",
+        "file_path",
+        "pattern",
+        "action",
+        "sessionId",
+        "content",
+        "description",
+    ] {
+        if let Some(value) = partial_json_string_field(arguments, key) {
+            input.insert(key.to_owned(), Value::String(value));
+        }
+    }
+    for key in ["offset", "limit", "timeout", "yieldMs"] {
+        if let Some(value) = partial_json_number_field(arguments, key) {
+            input.insert(key.to_owned(), json!(value));
+        }
+    }
+    Value::Object(input)
+}
+
+pub(crate) fn streaming_arguments_preview(arguments: &str) -> String {
+    const MAX_PREVIEW_GRAPHEMES: usize = 2_000;
+    let mut graphemes = arguments.graphemes(true);
+    let preview = graphemes
+        .by_ref()
+        .take(MAX_PREVIEW_GRAPHEMES)
+        .collect::<String>();
+    if graphemes.next().is_some() {
+        format!("{preview}… [preview truncated]")
+    } else {
+        preview
+    }
+}

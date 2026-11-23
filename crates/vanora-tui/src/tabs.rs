@@ -1,0 +1,900 @@
+//! Session tabs: construction, worker event dispatch, titles and shutdown.
+
+use super::*;
+
+pub(crate) struct Tab {
+    pub(crate) id: usize,
+    pub(crate) title: String,
+    pub(crate) app: App,
+    pub(crate) autocomplete_root: Option<PathBuf>,
+    pub(crate) git_branch: Option<String>,
+    pub(crate) session_reader: Option<SessionReadHandle>,
+    pub(crate) session_store: Option<SessionStore>,
+    pub(crate) session_id: Option<SessionId>,
+    pub(crate) bash_control: BashControlHandle,
+    pub(crate) queue_control: Option<AgentQueueHandle>,
+    pub(crate) remote_session_id: Option<String>,
+    pub(crate) prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
+    pub(crate) queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
+    pub(crate) dequeue_tx: mpsc::UnboundedSender<()>,
+    pub(crate) setting_tx: mpsc::UnboundedSender<SessionSettingRequest>,
+    pub(crate) remote_interaction_tx: Option<mpsc::UnboundedSender<RemoteInteractionReply>>,
+    pub(crate) cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
+    pub(crate) worker: Option<JoinHandle<Result<()>>>,
+    pub(crate) interaction_worker: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct NewTabParams {
+    pub(crate) id: usize,
+    pub(crate) session: AgentSession,
+    pub(crate) settings: SessionSettings,
+    pub(crate) provider: ProviderKind,
+    pub(crate) api: Option<ProviderApi>,
+    pub(crate) model: String,
+    pub(crate) model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    pub(crate) thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
+    pub(crate) scoped_model_options: Vec<ScopedModelOption>,
+    pub(crate) keymap: keymap::KeymapCell,
+    pub(crate) event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+}
+
+impl Tab {
+    pub(crate) fn new(params: NewTabParams) -> Self {
+        let NewTabParams {
+            id,
+            mut session,
+            settings,
+            provider,
+            api,
+            model,
+            model_autocomplete_items,
+            thinking_autocomplete_items,
+            scoped_model_options,
+            keymap,
+            event_tx,
+        } = params;
+        let autocomplete_root = settings.tool_dir.canonicalize().ok();
+        let git_branch = read_git_branch(&settings.tool_dir);
+        let session_store = Some(settings.store.clone());
+        session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
+        session.set_skill_catalog(Arc::clone(&settings.skills));
+        let mut prompt_resource_items = prompt_resource_autocomplete_items(
+            settings.prompt_templates.commands(),
+            settings.skills.iter(),
+            preferences::current().enable_skill_commands,
+        );
+        prompt_resource_items.extend(global_plugin_prompt_autocomplete_items());
+        let session_reader = session.session_read_handle();
+        let bash_control = session.bash_control_handle();
+        let queue_control = Some(session.queue_handle());
+        let session_id_value = session.session_id();
+        let session_id = session_id_value.map(|id| id.to_string());
+        let (interaction_client, interaction_receiver) = InteractionClient::channel();
+        session.set_interaction_client(interaction_client.clone());
+        let session_name = session.session_name();
+        let mut app = App::new(
+            provider.name(),
+            api.map(|api| api.to_string()),
+            &model,
+            String::new(),
+            session_id,
+        );
+        app.startup_resources = startup_resources(
+            &settings.tool_dir,
+            &settings.prompt_templates,
+            &settings.skills,
+        );
+        app.keymap = keymap;
+        if !app.keymap.current().diagnostics().is_empty() {
+            app.status = format!(
+                "{} · Keybindings: {}",
+                app.status,
+                app.keymap.current().diagnostics().join(" · ")
+            );
+        }
+        app.model_autocomplete_items = model_autocomplete_items;
+        app.model_catalog_refresh_sink = Some(ModelCatalogRefreshSink {
+            tab_id: id,
+            event_tx: event_tx.clone(),
+        });
+        app.task_completion_notification_mode = settings.task_completion_notification_mode;
+        app.http_idle_timeout_ms = settings.settings.http_idle_timeout_ms;
+        app.preferred_transport = settings.settings.preferred_transport;
+        app.install_telemetry = settings.settings.enable_install_telemetry;
+        app.anthropic_extra_usage_warning = settings.settings.anthropic_extra_usage_warning;
+        app.thinking_autocomplete_items = thinking_autocomplete_items;
+        app.model_thinking_levels = settings.settings.model_thinking_levels.clone();
+        app.scoped_model_options = scoped_model_options;
+        app.scoped_models = session.scoped_models().to_vec();
+        app.prompt_resource_items = prompt_resource_items;
+        app.current_model_value = Some(format!("{}/{}", provider.id(), model));
+        app.session_name = session_name.clone();
+        app.workspace_root = settings
+            .tool_dir
+            .canonicalize()
+            .ok()
+            .or_else(|| Some(settings.tool_dir.clone()));
+        let queue_status = session.queue_handle().status();
+        app.steering_mode = queue_status.steering_mode;
+        app.follow_up_mode = queue_status.follow_up_mode;
+        app.update_thinking_selection(session.thinking_selection());
+        app.update_agent_settings(
+            session.auto_compaction_enabled(),
+            session.auto_retry_enabled(),
+        );
+        app.permission_preset = Some(session.permission_preset());
+        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
+        let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
+        let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();
+        let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+        let interaction_worker = tokio::spawn(forward_interactions(
+            id,
+            interaction_receiver,
+            event_tx.clone(),
+        ));
+        let worker = tokio::spawn(run_session_worker(SessionWorkerParams {
+            tab_id: id,
+            session,
+            prompt_rx,
+            queue_rx,
+            dequeue_rx,
+            setting_rx,
+            cancel_rx,
+            event_tx,
+        }));
+        Self {
+            id,
+            title: session_name
+                .as_deref()
+                .map(|name| tab_title(name, id))
+                .unwrap_or_else(|| format!("Session {id}")),
+            app,
+            autocomplete_root,
+            git_branch,
+            session_reader,
+            session_store,
+            session_id: session_id_value,
+            bash_control,
+            queue_control,
+            remote_session_id: None,
+            prompt_tx,
+            queue_tx,
+            dequeue_tx,
+            setting_tx,
+            remote_interaction_tx: None,
+            cancel_tx,
+            worker: Some(worker),
+            interaction_worker: Some(interaction_worker),
+        }
+    }
+
+    pub(crate) fn new_remote(
+        id: usize,
+        connection: RemoteSessionConnection,
+        client: RemoteServerClient,
+        access: RemoteAccess,
+        model_autocomplete_items: Vec<PromptAutocompleteItem>,
+        keymap: keymap::KeymapCell,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Self {
+        let session_id = connection.session_id().to_owned();
+        let mut app = App::new(
+            "Remote server",
+            None,
+            "server-configured model",
+            String::new(),
+            Some(session_id.clone()),
+        );
+        app.keymap = keymap;
+        app.model_autocomplete_items = model_autocomplete_items;
+        app.remote_access = Some(access);
+        app.state = RunState::Connecting;
+        app.status = "Loading remote session history…".to_owned();
+        if !app.keymap.current().diagnostics().is_empty() {
+            app.status = format!(
+                "{} · Keybindings: {}",
+                app.status,
+                app.keymap.current().diagnostics().join(" · ")
+            );
+        }
+        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
+        let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
+        let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();
+        let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
+        let _ = setting_tx.send(SessionSettingRequest::PromptCommands);
+        let (remote_interaction_tx, remote_interaction_rx) =
+            mpsc::unbounded_channel::<RemoteInteractionReply>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+        let (writer, reader) = connection.into_parts();
+        let worker = tokio::spawn(run_remote_session_worker(RemoteSessionWorkerParams {
+            tab_id: id,
+            session_id: session_id.clone(),
+            client,
+            writer,
+            reader,
+            prompt_rx,
+            queue_rx,
+            dequeue_rx,
+            setting_rx,
+            interaction_rx: remote_interaction_rx,
+            cancel_rx,
+            event_tx,
+        }));
+        Self {
+            id,
+            title: format!("Session {id}"),
+            app,
+            autocomplete_root: None,
+            git_branch: None,
+            session_reader: None,
+            session_store: None,
+            session_id: None,
+            bash_control: BashControlHandle::default(),
+            queue_control: None,
+            remote_session_id: Some(session_id),
+            prompt_tx,
+            queue_tx,
+            dequeue_tx,
+            setting_tx,
+            remote_interaction_tx: Some(remote_interaction_tx),
+            cancel_tx,
+            worker: Some(worker),
+            interaction_worker: None,
+        }
+    }
+}
+
+pub(crate) fn send_image_auto_resize_request(
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    enabled: bool,
+) -> bool {
+    setting_tx
+        .send(SessionSettingRequest::ImageAutoResize(enabled))
+        .is_ok()
+}
+
+fn dispatch_worker_event(
+    tabs: &mut [Tab],
+    tab_id: usize,
+    event: UiEvent,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let remote_session_id = tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .and_then(|tab| tab.remote_session_id.clone());
+    let session_name_update = match &event {
+        UiEvent::SessionNameInfo(name) => Some(name.clone()),
+        UiEvent::SessionNameFinished {
+            name, error: None, ..
+        } => Some(name.clone()),
+        _ => None,
+    };
+    let model_info = match &event {
+        UiEvent::ModelInfo(model_info) => Some(model_info.clone()),
+        UiEvent::ModelSwitchFinished {
+            model_info: Some(model_info),
+            ..
+        } => Some(model_info.clone()),
+        _ => None,
+    };
+    let thinking_selection = match &event {
+        UiEvent::ThinkingInfo(selection) => Some(*selection),
+        UiEvent::ThinkingLevelFinished {
+            selection: Some(selection),
+            ..
+        } => Some(*selection),
+        _ => None,
+    };
+    let agent_setting_completion = match &event {
+        UiEvent::AgentSettingFinished {
+            sync_id,
+            setting,
+            enabled,
+            error,
+            uncertain,
+            ..
+        } => Some(AgentSettingCompletion {
+            sync_id: *sync_id,
+            setting: *setting,
+            enabled: *enabled,
+            error: error.clone(),
+            uncertain: *uncertain,
+        }),
+        _ => None,
+    };
+    let agent_settings_info = match &event {
+        UiEvent::AgentSettingsInfo {
+            auto_compaction_enabled,
+            auto_retry_enabled,
+            refresh_sync_id,
+        } => Some((
+            *auto_compaction_enabled,
+            *auto_retry_enabled,
+            *refresh_sync_id,
+        )),
+        _ => None,
+    };
+    let failed_agent_settings_refresh = match &event {
+        UiEvent::AgentSettingsRefreshFailed { sync_id } => Some(*sync_id),
+        _ => None,
+    };
+
+    let tree_navigation_finished =
+        matches!(&event, UiEvent::TreeNavigationFinished { error: None, .. });
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.app.handle_worker_event(event);
+    }
+    if tree_navigation_finished
+        && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id)
+        && let (Some(store), Some(session_id)) = (tab.session_store.clone(), tab.session_id)
+    {
+        // The store parses the whole session file, so the re-read runs off the event
+        // loop; the reply replaces the history the navigation invalidated.
+        let id = tab.app.begin_transcript_refresh();
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                transcript_from_session(&store, session_id).map_err(|error| format!("{error:#}"))
+            })
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => Err(format!("transcript refresh task failed: {error}")),
+            };
+            let _ = event_tx.send((tab_id, UiEvent::TranscriptRefreshed { id, result }));
+        });
+    }
+
+    if let Some(name) = session_name_update {
+        for tab in tabs.iter_mut().filter(|tab| {
+            tab.id == tab_id
+                || remote_session_id
+                    .as_deref()
+                    .is_some_and(|session_id| tab.remote_session_id.as_deref() == Some(session_id))
+        }) {
+            tab.app.session_name = name.clone();
+            if let Some(name) = name.as_deref() {
+                tab.title = tab_title(name, tab.id);
+            }
+        }
+    }
+
+    if let (Some(session_id), Some(model_info)) = (remote_session_id.as_deref(), model_info) {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            tab.app.update_model_info(&model_info);
+        }
+    }
+    if let (Some(session_id), Some(selection)) = (remote_session_id.as_deref(), thinking_selection)
+    {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            tab.app.update_thinking_selection(selection);
+        }
+    }
+    if let (
+        Some(session_id),
+        Some((auto_compaction_enabled, auto_retry_enabled, Some(refresh_sync_id))),
+    ) = (remote_session_id.as_deref(), agent_settings_info)
+    {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            tab.app.apply_agent_settings_info(
+                auto_compaction_enabled,
+                auto_retry_enabled,
+                Some(refresh_sync_id),
+            );
+        }
+    }
+    if let (Some(session_id), Some(sync_id)) =
+        (remote_session_id.as_deref(), failed_agent_settings_refresh)
+    {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            tab.app.mark_agent_settings_refresh_failed(sync_id);
+        }
+    }
+    if let (Some(session_id), Some(completion)) = (
+        remote_session_id.as_deref(),
+        agent_setting_completion.as_ref(),
+    ) {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            let Some(mut pending) = tab.app.shared_agent_setting_pending else {
+                continue;
+            };
+            if pending.sync_id != completion.sync_id {
+                continue;
+            }
+            if completion.uncertain {
+                pending.uncertain = true;
+                tab.app.shared_agent_setting_pending = Some(pending);
+                tab.app.status = format!(
+                    "{} result uncertain · waiting for remote state refresh",
+                    completion.setting.label()
+                );
+                let _ = tab
+                    .setting_tx
+                    .send(SessionSettingRequest::RefreshAgentSettings {
+                        sync_id: completion.sync_id,
+                    });
+                continue;
+            }
+            tab.app.shared_agent_setting_pending = None;
+            if let Some(enabled) = completion.enabled {
+                tab.app.update_agent_setting(completion.setting, enabled);
+                tab.app.status = format!(
+                    "{} set to {} in shared remote session",
+                    completion.setting.label(),
+                    if enabled { "on" } else { "off" }
+                );
+            } else {
+                tab.app.agent_setting_uncertain.remove(&completion.setting);
+                tab.app.status = format!(
+                    "{} change failed in shared remote session: {}",
+                    completion.setting.label(),
+                    sanitize_terminal_text(
+                        completion
+                            .error
+                            .as_deref()
+                            .unwrap_or("unknown session setting error")
+                    )
+                );
+            }
+        }
+    }
+    if let (Some(session_id), Some(completion)) = (
+        remote_session_id.as_deref(),
+        agent_setting_completion.as_ref(),
+    ) && completion.uncertain
+        && let Some(tab) = tabs
+            .iter()
+            .find(|tab| tab.id == tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+    {
+        let _ = tab
+            .setting_tx
+            .send(SessionSettingRequest::RefreshAgentSettings {
+                sync_id: completion.sync_id,
+            });
+    }
+}
+
+pub(crate) fn dispatch_worker_event_with_notification(
+    tabs: &mut [Tab],
+    tab_id: usize,
+    event: UiEvent,
+    background: bool,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let notification_outcome = match &event {
+        UiEvent::PromptFinished { error, .. } => Some(if error.is_some() {
+            TaskCompletionOutcome::Failed
+        } else {
+            TaskCompletionOutcome::Completed
+        }),
+        UiEvent::Interrupted => Some(TaskCompletionOutcome::Aborted),
+        UiEvent::RemotePromptSucceeded => Some(TaskCompletionOutcome::Completed),
+        UiEvent::RemotePromptFailed(_) => Some(TaskCompletionOutcome::Failed),
+        UiEvent::RemoteTurnInterrupted => Some(TaskCompletionOutcome::Aborted),
+        _ => None,
+    };
+    dispatch_worker_event(tabs, tab_id, event, event_tx);
+    let Some(outcome) = notification_outcome else {
+        return;
+    };
+    let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+        return;
+    };
+    let Some(prompt) = tab.app.notification_prompt.as_deref() else {
+        return;
+    };
+    let outcome = if matches!(outcome, TaskCompletionOutcome::Completed)
+        && tab.app.notification_stop_reason.as_deref() == Some("aborted")
+    {
+        TaskCompletionOutcome::Aborted
+    } else if matches!(outcome, TaskCompletionOutcome::Completed)
+        && tab.app.notification_stop_reason.as_deref() == Some("length")
+    {
+        TaskCompletionOutcome::Incomplete
+    } else if matches!(outcome, TaskCompletionOutcome::Completed)
+        && (tab.app.notification_stop_reason.as_deref() == Some("error")
+            || tab.app.notification_error.is_some())
+    {
+        TaskCompletionOutcome::Failed
+    } else {
+        outcome
+    };
+    let error = tab
+        .app
+        .notification_error
+        .as_deref()
+        .or_else(|| tab.app.program_outcome.error_message());
+    vanora_core::notify_task_completion(
+        tab.app.task_completion_notification_mode,
+        background,
+        Some(prompt),
+        tab.app.notification_assistant_text.as_deref(),
+        error,
+        outcome,
+        true,
+    );
+}
+
+/// The requester's status while its stored session loads off the event loop.
+pub(crate) const RESUME_LOADING_STATUS: &str = "Resuming session…";
+
+/// Builds the tab a [`UiEvent::TabResumed`] loaded, or the message for the tab that asked.
+pub(crate) fn resumed_tab(
+    mode: &SessionMode,
+    id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    loaded: ResumedSessionResult,
+) -> std::result::Result<Tab, String> {
+    loaded.and_then(|(session, transcript, prompts)| {
+        mode.create_tab_from_resumed(id, session, transcript, prompts, event_tx.clone())
+            .map_err(|error| format!("{error:#}"))
+    })
+}
+
+/// Builds the tab a branch created off the event loop, or reports why it could not open.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place_branched_tab(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    next_tab_id: &mut usize,
+    mode: &SessionMode,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    requester: usize,
+    result: ResumedSessionResult,
+    prompt: Option<String>,
+) {
+    match result {
+        Ok((session, transcript, prompts)) => {
+            match mode.create_tab_from_resumed(
+                *next_tab_id,
+                session,
+                transcript,
+                prompts,
+                event_tx.clone(),
+            ) {
+                Ok(mut tab) => {
+                    if let Some(prompt) = prompt {
+                        tab.app.set_prompt(prompt);
+                    }
+                    tabs.push(tab);
+                    *active_tab = tabs.len() - 1;
+                    *next_tab_id += 1;
+                }
+                Err(error) => {
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                        tab.app.status = format!("Could not open branch: {error:#}");
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                tab.app.status = format!("Could not open branch: {error}");
+            }
+        }
+    }
+}
+
+/// Makes the one tab a resume built the active tab, or reports the failure on the tab that asked
+/// for the resume and leaves the tab list alone.
+pub(crate) fn place_resumed_tab(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    next_tab_id: &mut usize,
+    requester: usize,
+    placed: std::result::Result<Tab, String>,
+) {
+    match placed {
+        Ok(tab) => {
+            if let Some(requesting_tab) = tabs
+                .iter_mut()
+                .find(|tab| tab.id == requester)
+                .filter(|tab| tab.app.status == RESUME_LOADING_STATUS)
+            {
+                requesting_tab.app.status.clear();
+            }
+            tabs.push(tab);
+            *active_tab = tabs.len() - 1;
+            *next_tab_id += 1;
+        }
+        // Events name the tab by id, which is not its position once another tab has closed.
+        Err(error) => {
+            if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                requesting_tab.app.status = format!("Could not resume session: {error}");
+            }
+        }
+    }
+}
+
+pub(crate) fn reset_double_key_timers(app: &mut App) {
+    app.last_ctrl_c = None;
+    app.last_escape = None;
+}
+
+fn read_git_branch(dir: &Path) -> Option<String> {
+    let git = dir.join(".git");
+    let head = if git.is_dir() {
+        git.join("HEAD")
+    } else {
+        let contents = std::fs::read_to_string(&git).ok()?;
+        let gitdir = contents.strip_prefix("gitdir:")?.trim();
+        let gitdir = Path::new(gitdir);
+        let gitdir = if gitdir.is_absolute() {
+            gitdir.to_path_buf()
+        } else {
+            dir.join(gitdir)
+        };
+        gitdir.join("HEAD")
+    };
+    let head = std::fs::read_to_string(head).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::to_owned)
+}
+
+pub(crate) fn tab_title(prompt: &str, id: usize) -> String {
+    let prompt = sanitize_single_line(prompt);
+    let title = prompt.chars().take(18).collect::<String>();
+    if title.is_empty() {
+        format!("Session {id}")
+    } else if prompt.graphemes(true).count() > 18 {
+        format!("{title}…")
+    } else {
+        title
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabActivity {
+    Running,
+    Waiting,
+    Error,
+    Idle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabHit {
+    pub(crate) index: usize,
+    pub(crate) start: u16,
+    pub(crate) end: u16,
+    pub(crate) close_start: u16,
+    pub(crate) close_end: u16,
+}
+
+/// How long a closing tab waits for its workers before detaching them.
+const SHUTDOWN_WORKER_GRACE: Duration = Duration::from_millis(300);
+
+/// The closed tab's id and the worker handles its caller may still choose to wait for.
+pub(crate) type TabWorkers = (
+    usize,
+    Option<JoinHandle<Result<()>>>,
+    Option<JoinHandle<()>>,
+);
+
+/// Tells the tab's session to shut down and takes its worker handles, so the caller decides
+/// whether to wait for them.
+fn begin_tab_shutdown(tab: Tab) -> TabWorkers {
+    let Tab {
+        id,
+        mut app,
+        prompt_tx,
+        queue_tx,
+        setting_tx,
+        cancel_tx,
+        worker,
+        interaction_worker,
+        ..
+    } = tab;
+    app.abandon_interactions();
+    cancel_tx.send_replace(CancelCommand::Shutdown);
+    drop(prompt_tx);
+    drop(queue_tx);
+    drop(setting_tx);
+    drop(cancel_tx);
+    (id, worker, interaction_worker)
+}
+
+/// Hands a closed tab's workers to a task that waits for them with a grace window. The event
+/// loop does not wait: a worker parked in a long tool call must not hold a frame back.
+pub(crate) fn detach_tab(
+    tab: Tab,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    deferred_events: &mut VecDeque<(usize, UiEvent)>,
+) {
+    let (tab_id, worker, interaction_worker) = begin_tab_shutdown(tab);
+    tokio::spawn(async move {
+        if let Some(worker) = worker {
+            let _ = time::timeout(SHUTDOWN_WORKER_GRACE, worker).await;
+        }
+        if let Some(interaction_worker) = interaction_worker {
+            let _ = time::timeout(SHUTDOWN_WORKER_GRACE, interaction_worker).await;
+        }
+    });
+    drain_tab_events(tab_id, event_rx, deferred_events);
+}
+
+pub(crate) async fn shutdown_tab(
+    tab: Tab,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    deferred_events: &mut VecDeque<(usize, UiEvent)>,
+) {
+    let (tab_id, worker, interaction_worker) = begin_tab_shutdown(tab);
+    // Exit must never wait on a worker that is parked in a long tool call.
+    if let Some(worker) = worker {
+        let _ = time::timeout(SHUTDOWN_WORKER_GRACE, worker).await;
+    }
+    if let Some(interaction_worker) = interaction_worker {
+        let _ = time::timeout(SHUTDOWN_WORKER_GRACE, interaction_worker).await;
+    }
+    drain_tab_events(tab_id, event_rx, deferred_events);
+}
+
+/// Drops the queued events that name a tab that no longer exists.
+fn drain_tab_events(
+    tab_id: usize,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    deferred_events: &mut VecDeque<(usize, UiEvent)>,
+) {
+    let mut deferred = VecDeque::new();
+    while let Some((event_tab_id, event)) = deferred_events.pop_front() {
+        if event_tab_id == tab_id {
+            reject_shutdown_event(event);
+        } else {
+            deferred.push_back((event_tab_id, event));
+        }
+    }
+    *deferred_events = deferred;
+
+    while let Ok((event_tab_id, event)) = event_rx.try_recv() {
+        if event_tab_id == tab_id {
+            reject_shutdown_event(event);
+        } else {
+            deferred_events.push_back((event_tab_id, event));
+        }
+    }
+}
+
+fn reject_shutdown_event(event: UiEvent) {
+    if let UiEvent::Interaction(request) = event {
+        deny_or_drop_interaction(request);
+    }
+}
+
+pub(crate) fn deny_or_drop_interaction(request: UiInteractionRequest) {
+    // Remote interactions are left unresolved when this tab detaches.
+    let UiInteractionRequest::Local(request) = request else {
+        return;
+    };
+    let denial = match request.kind() {
+        InteractionKind::Permission { .. } => {
+            Some(InteractionResponse::Permission(PermissionDecision::Deny))
+        }
+        InteractionKind::PlanApproval { .. } => Some(InteractionResponse::Plan(PlanDecision::Deny)),
+        InteractionKind::Question { .. } => None,
+    };
+    if let Some(denial) = denial {
+        let _ = request.respond(denial);
+    }
+}
+
+async fn forward_interactions(
+    tab_id: usize,
+    mut receiver: InteractionReceiver,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    while let Some(event) = receiver.recv().await {
+        let event = match event {
+            InteractionEvent::Request(request) => {
+                UiEvent::Interaction(UiInteractionRequest::Local(request))
+            }
+            InteractionEvent::Withdrawn(id) => UiEvent::InteractionWithdrawn(id),
+        };
+        if event_tx.send((tab_id, event)).is_err() {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn close_tab_at(
+    index: usize,
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    mode: &SessionMode,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    deferred_events: &mut VecDeque<(usize, UiEvent)>,
+    next_tab_id: &mut usize,
+) -> Result<bool> {
+    if tabs.is_empty() {
+        return Ok(false);
+    }
+    *active_tab = index.min(tabs.len() - 1);
+
+    if tabs.len() == 1 {
+        if matches!(&mode, SessionMode::Remote(_)) {
+            let tab = tabs.remove(*active_tab);
+            detach_tab(tab, event_rx, deferred_events);
+            return Ok(true);
+        }
+        match mode.create_tab(*next_tab_id, event_tx.clone()).await {
+            Ok(replacement) => {
+                let old_tab = tabs.remove(*active_tab);
+                detach_tab(old_tab, event_rx, deferred_events);
+                tabs.push(replacement);
+                *next_tab_id += 1;
+                *active_tab = 0;
+            }
+            Err(error) => {
+                let message = format!("Cannot open replacement session: {error:#}");
+                tabs[*active_tab].app.transcript.push_str(&format!(
+                    "\n[tab not closed] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                tabs[*active_tab].app.status = "Could not open a replacement session".to_owned();
+            }
+        }
+    } else {
+        let tab = tabs.remove(*active_tab);
+        let remote_session_id = tab.remote_session_id.clone();
+        let pending_setting = tab
+            .app
+            .pending_remote_agent_setting()
+            .filter(|pending| pending.owner_tab_id == tab.id);
+        detach_tab(tab, event_rx, deferred_events);
+        if let (Some(session_id), Some(pending)) = (remote_session_id.as_deref(), pending_setting) {
+            for sibling in tabs
+                .iter_mut()
+                .filter(|sibling| sibling.remote_session_id.as_deref() == Some(session_id))
+            {
+                let refresh_setting =
+                    sibling
+                        .app
+                        .shared_agent_setting_pending
+                        .as_mut()
+                        .and_then(|shared| {
+                            if shared.sync_id == pending.sync_id {
+                                shared.uncertain = true;
+                                Some(shared.setting)
+                            } else {
+                                None
+                            }
+                        });
+                if let Some(setting) = refresh_setting {
+                    sibling.app.status = format!(
+                        "{} result uncertain · waiting for remote state refresh",
+                        setting.label()
+                    );
+                    let _ = sibling
+                        .setting_tx
+                        .send(SessionSettingRequest::RefreshAgentSettings {
+                            sync_id: pending.sync_id,
+                        });
+                }
+            }
+        }
+        *active_tab = (*active_tab).min(tabs.len() - 1);
+    }
+    if let Some(tab) = tabs.get_mut(*active_tab) {
+        reset_double_key_timers(&mut tab.app);
+    }
+
+    Ok(false)
+}
