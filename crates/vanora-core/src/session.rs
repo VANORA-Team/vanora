@@ -1283,6 +1283,11 @@ impl AgentSession {
 
     /// Send a message to another registered team session.
     pub fn send_team_message(&self, target: &str, message: &str, mode: &str) -> Result<()> {
+        if !self.permission.file_access().write_outside {
+            anyhow::bail!(
+                "team messaging writes outside the workspace; the current permission profile denies outside writes"
+            );
+        }
         let root = self
             .subagent_config
             .agent_user_dir
