@@ -2712,3 +2712,52 @@ fn only_the_acknowledged_request_leaves_the_pending_list() {
     assert_eq!(app.pending_queue_inputs.len(), 1);
     assert_eq!(app.pending_queue_inputs[0].message, "second");
 }
+
+#[test]
+fn a_local_prompt_takes_the_settings_channel_and_a_remote_prompt_does_not() {
+    let mut tab = test_tab(3);
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    tab.setting_tx = setting_tx;
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel();
+    tab.prompt_tx = Some(prompt_tx);
+
+    assert!(crate::run::send_prompt(
+        &tab,
+        false,
+        TuiPrompt {
+            text: "local".to_owned(),
+            images: Vec::new(),
+        },
+    ));
+    let submitted = setting_rx
+        .try_recv()
+        .expect("a local prompt arrives on the ordered submission channel");
+    assert!(matches!(
+        submitted,
+        SessionSettingRequest::Prompt(TuiPrompt { ref text, .. }) if text == "local"
+    ));
+    assert!(
+        prompt_rx.try_recv().is_err(),
+        "the local tab has no prompt channel"
+    );
+
+    assert!(crate::run::send_prompt(
+        &tab,
+        true,
+        TuiPrompt {
+            text: "remote".to_owned(),
+            images: Vec::new(),
+        },
+    ));
+    assert_eq!(
+        prompt_rx
+            .try_recv()
+            .expect("the remote prompt is sent")
+            .text,
+        "remote"
+    );
+    assert!(
+        setting_rx.try_recv().is_err(),
+        "a remote prompt does not use the settings channel"
+    );
+}

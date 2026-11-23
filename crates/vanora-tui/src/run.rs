@@ -25,6 +25,21 @@ pub(crate) fn drain_worker_events(
     !deferred.is_empty() || !event_rx.is_empty()
 }
 
+/// Hands a prompt to the session. A local session takes it on the same ordered channel as
+/// the settings, so a setting submitted earlier is applied before the prompt starts a turn;
+/// a remote tab sends it on its own channel, which is already ordered by request id.
+pub(crate) fn send_prompt(tab: &Tab, remote: bool, prompt: TuiPrompt) -> bool {
+    if remote {
+        return tab
+            .prompt_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(prompt).is_ok());
+    }
+    tab.setting_tx
+        .send(SessionSettingRequest::Prompt(prompt))
+        .is_ok()
+}
+
 /// Appends the prompt a user submitted to the transcript.
 ///
 /// A `/skill:<name>` command becomes a collapsible skill card showing the name and its arguments;
@@ -1443,16 +1458,8 @@ pub async fn run() -> Result<()> {
                                     text: prompt.clone(),
                                     images: pending_images.clone(),
                                 };
-                                let sent = match &mode {
-                                    SessionMode::Local(_) => tabs[active_tab]
-                                        .setting_tx
-                                        .send(SessionSettingRequest::Prompt(prompt_request))
-                                        .is_ok(),
-                                    SessionMode::Remote(_) => tabs[active_tab]
-                                        .prompt_tx
-                                        .as_ref()
-                                        .is_some_and(|tx| tx.send(prompt_request).is_ok()),
-                                };
+                                let remote = matches!(&mode, SessionMode::Remote(_));
+                                let sent = send_prompt(&tabs[active_tab], remote, prompt_request);
                                 if sent {
                                     tabs[active_tab].app.notification_prompt = Some(prompt.clone());
                                     tabs[active_tab].app.notification_assistant_text = None;
