@@ -4,6 +4,13 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+default = ["bedrock", "vertex"]
+# Amazon Bedrock (AWS SDK) and Google Vertex AI (google-cloud-auth) are the heaviest dependencies
+# in the tree. Without them the providers still exist but report that this build left them out.
+bedrock = ["dep:aws-config", "dep:aws-sdk-bedrockruntime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
+vertex = ["dep:google-cloud-auth"]
+
 [dependencies]
 agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox" }
 base64.workspace = true
@@ -13,25 +20,27 @@ anyhow.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 rquickjs.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 indexmap.workspace = true
 sha2.workspace = true
-tempfile = "=3.27.0"
+tempfile.workspace = true
 tokio.workspace = true
-tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 vanora-durable = { path = "../vanora-durable" }
 vanora-session = { path = "../vanora-session" }
-aws-config.workspace = true
-aws-sdk-bedrockruntime.workspace = true
-aws-smithy-runtime-api.workspace = true
-google-cloud-auth.workspace = true
-aws-smithy-types.workspace = true
+aws-config = { workspace = true, optional = true }
+aws-sdk-bedrockruntime = { workspace = true, optional = true }
+aws-smithy-http-client = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
+google-cloud-auth = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true }
 globset.workspace = true
 ignore.workspace = true
 regex.workspace = true
 zstd.workspace = true
-unicode-normalization = "0.1.25"
+unicode-normalization = "=0.1.26"
 portable-pty.workspace = true
 unicode-segmentation.workspace = true
 uuid.workspace = true

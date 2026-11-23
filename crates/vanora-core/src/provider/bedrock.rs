@@ -722,6 +722,16 @@ impl BedrockProvider {
     }
 }
 
+/// The AWS SDK's default HTTPS client is built on aws-lc, a second rustls backend with a C build.
+/// vanora links ring as its only provider, so Bedrock and the credential chain (SSO, STS, IMDS)
+/// use a ring-based client instead.
+fn ring_https_client() -> aws_smithy_runtime_api::client::http::SharedHttpClient {
+    use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+    aws_smithy_http_client::Builder::new()
+        .tls_provider(Provider::Rustls(CryptoMode::Ring))
+        .build_https()
+}
+
 async fn build_client(
     provider: &BedrockProvider,
     options: &ProviderRequestOptions,
@@ -737,7 +747,9 @@ async fn build_client(
     let has_ambient_profile = provider_env_value(options, "AWS_PROFILE").is_some();
     let (endpoint, region) = resolve_endpoint_and_region(provider, has_ambient_profile, options);
 
-    let mut config_loader = aws_config::defaults(BehaviorVersion::latest());
+    let http_client = ring_https_client();
+    let mut config_loader =
+        aws_config::defaults(BehaviorVersion::latest()).http_client(http_client.clone());
     if let Some(profile) = configured_profile.as_deref() {
         config_loader = config_loader.profile_name(profile);
     }
@@ -764,7 +776,13 @@ async fn build_client(
         // AWS SDK's default Rust chain checks environment credentials before
         // the profile provider. Pi's explicit profile selection takes priority
         // over ambient AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY values.
+        // A standalone provider gets no HTTP client from the shared config, and SSO or
+        // assume-role profiles need one.
         let credentials = aws_config::profile::ProfileFileCredentialsProvider::builder()
+            .configure(
+                &aws_config::provider_config::ProviderConfig::without_region()
+                    .with_http_client(http_client.clone()),
+            )
             .profile_name(profile)
             .build();
         config = config.credentials_provider(SharedCredentialsProvider::new(credentials));

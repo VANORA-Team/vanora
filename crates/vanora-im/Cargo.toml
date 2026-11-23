@@ -26,6 +26,6 @@ vanora-protocol = { path = "../vanora-protocol" }
 [dev-dependencies]
 axum.workspace = true
 futures-util.workspace = true
-tempfile = "=3.27.0"
-vanora-core = { path = "../vanora-core" }
+tempfile.workspace = true
+vanora-core = { path = "../vanora-core", default-features = false }
 vanora-server = { path = "../vanora-server" }

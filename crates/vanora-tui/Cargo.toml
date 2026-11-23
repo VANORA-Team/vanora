@@ -8,14 +8,14 @@ version.workspace = true
 anyhow.workspace = true
 arboard = "=3.6.1"
 base64.workspace = true
-clap = { version = "=4.6.7", features = ["derive"] }
+clap.workspace = true
 crossterm = "=0.29.0"
 image.workspace = true
 ratatui.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
-tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
-vanora-core = { path = "../vanora-core" }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+vanora-core = { path = "../vanora-core", default-features = false }
 vanora-channel = { path = "../vanora-channel" }
 vanora-client = { path = "../vanora-client" }
 vanora-im = { path = "../vanora-im" }
@@ -29,4 +29,4 @@ regex.workspace = true
 palette = { version = "=0.7.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-tempfile = "=3.27.0"
+tempfile.workspace = true

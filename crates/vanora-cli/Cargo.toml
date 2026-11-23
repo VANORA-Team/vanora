@@ -32,18 +32,25 @@ name = "sandbox-provisioner"
 path = "src/bin/sandbox-provisioner.rs"
 required-features = ["agent-sandbox/windows-programs"]
 
+[features]
+default = ["bedrock", "vertex"]
+# Optional model providers. `cargo build -p vanora-cli --no-default-features` leaves out the AWS
+# and Google SDKs for a much faster dev build.
+bedrock = ["vanora-core/bedrock"]
+vertex = ["vanora-core/vertex"]
+
 [dependencies]
 agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox" }
 anyhow.workspace = true
-clap = { version = "=4.6.7", features = ["derive"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+clap.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vanora-channel-discord = { path = "../vanora-channel-discord" }
 vanora-channel-feishu = { path = "../vanora-channel-feishu" }
 vanora-channel-telegram = { path = "../vanora-channel-telegram" }
 vanora-channel-wecom = { path = "../vanora-channel-wecom" }
-vanora-core = { path = "../vanora-core" }
+vanora-core = { path = "../vanora-core", default-features = false }
 vanora-im = { path = "../vanora-im" }
 vanora-protocol = { path = "../vanora-protocol" }
 vanora-server = { path = "../vanora-server" }

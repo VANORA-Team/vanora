@@ -801,6 +801,10 @@ fn google_vertex_stream_error_completion(
 }
 
 fn build_vertex_adc(path: Option<&str>) -> Result<AccessTokenCredentials> {
+    // google-cloud-auth is built without its aws-lc default provider, so it signs service-account
+    // tokens and makes TLS calls with the process-wide rustls provider. `vanora` installs ring at
+    // startup; this covers embedders and tests that never ran `main`.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let Some(path) = path else {
         return AdcBuilder::default()
             .build_access_token_credentials()
