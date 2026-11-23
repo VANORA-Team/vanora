@@ -521,8 +521,6 @@ pub(crate) fn elevated_provisioner_script(
     .collect::<Vec<_>>()
     .join(",");
     let mut lines = vec![
-        "$ErrorActionPreference='Stop'".to_owned(),
-        "$ProgressPreference='SilentlyContinue'".to_owned(),
         format!(
             "$child=Start-Process -Verb RunAs -Wait -PassThru -WindowStyle Hidden -FilePath {} -ArgumentList @({elevated_args})",
             quote_powershell(&path_arg(powershell))
@@ -530,7 +528,22 @@ pub(crate) fn elevated_provisioner_script(
         "if($child.ExitCode -ne 0){exit $child.ExitCode}".to_owned(),
     ];
     lines.extend(follow_up.iter().cloned());
-    lines.join(";")
+    script_reporting_errors_as_text(&lines)
+}
+
+/// `lines` as one script that stops at the first error and writes only its
+/// message to standard error, in UTF-8, with exit code 1.
+///
+/// PowerShell started with `-EncodedCommand` and redirected output writes an
+/// error that ends the script as CLIXML (`#< CLIXML <Objs ...>`), so a
+/// declined UAC prompt reached the user as XML. The script runs on a console
+/// of its own ([`hide_window`]), so switching that console to UTF-8 keeps a
+/// localized message readable and changes no one else's console.
+pub(crate) fn script_reporting_errors_as_text(lines: &[String]) -> String {
+    format!(
+        "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';try{{[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}}catch{{}};try{{{}}}catch{{[Console]::Error.WriteLine($_.Exception.Message);exit 1}}",
+        lines.join(";")
+    )
 }
 
 /// The outcome of an elevated provisioner run.
@@ -938,6 +951,27 @@ mod tests {
             } else {
                 vec![r"C:/work/repo".to_owned(), r"C:/work/repo/*".to_owned()]
             }
+        );
+    }
+
+    /// An encoded script's error reaches standard error as its message, not
+    /// as CLIXML, and stays readable when it is not ASCII.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn script_errors_reach_standard_error_as_text() {
+        let script =
+            script_reporting_errors_as_text(&["throw 'install declined 已取消'".to_owned()]);
+        let mut command = tokio::process::Command::new(powershell_program());
+        command
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+            .arg(encode_powershell(&script))
+            .stdin(Stdio::null());
+        hide_window(&mut command);
+        let output = command.output().await.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim(),
+            "install declined 已取消"
         );
     }
 
