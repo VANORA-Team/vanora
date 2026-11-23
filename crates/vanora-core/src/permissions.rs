@@ -900,9 +900,7 @@ fn sandbox_mode_sentence(mode: SandboxMode) -> &'static str {
         SandboxMode::WorkspaceWrite => {
             "The sandbox permits reading files and writing inside the workspace; writes elsewhere are denied inside it."
         }
-        SandboxMode::DangerFullAccess => {
-            "The sandbox does not restrict filesystem access."
-        }
+        SandboxMode::DangerFullAccess => "The sandbox does not restrict filesystem access.",
     }
 }
 
@@ -1048,8 +1046,8 @@ mod tests {
 
     fn render_for(preset: PermissionPreset, sandbox_active: bool, boundary: Boundary) -> String {
         let rules = PermissionRules::empty();
-        let context = PermissionContext::new(preset, boundary, &rules)
-            .with_sandbox_active(sandbox_active);
+        let context =
+            PermissionContext::new(preset, boundary, &rules).with_sandbox_active(sandbox_active);
         render_permissions_instructions(&context)
     }
 
@@ -1060,10 +1058,16 @@ mod tests {
             false,
             Boundary::OutsideSandbox,
         );
-        assert!(text.contains("<permission_profile type=\"disabled\">"), "{text}");
+        assert!(
+            text.contains("<permission_profile type=\"disabled\">"),
+            "{text}"
+        );
         assert!(text.contains("No sandbox confines this session"), "{text}");
         assert!(!text.contains("type=\"managed\""), "{text}");
-        assert!(text.contains("There is no sandbox to escalate out of"), "{text}");
+        assert!(
+            text.contains("There is no sandbox to escalate out of"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1073,9 +1077,15 @@ mod tests {
             true,
             Boundary::InsideSandbox,
         );
-        assert!(text.contains("<permission_profile type=\"managed\">"), "{text}");
+        assert!(
+            text.contains("<permission_profile type=\"managed\">"),
+            "{text}"
+        );
         assert!(text.contains("sandbox_mode is `workspace-write`"), "{text}");
-        assert!(text.contains("run inside this sandbox without an approval prompt"), "{text}");
+        assert!(
+            text.contains("run inside this sandbox without an approval prompt"),
+            "{text}"
+        );
         assert!(text.contains("require_escalated"), "{text}");
         assert!(!text.contains("disabled"), "{text}");
     }
@@ -1087,7 +1097,10 @@ mod tests {
             false,
             Boundary::SandboxUnavailable,
         );
-        assert!(text.contains("<permission_profile type=\"disabled\">"), "{text}");
+        assert!(
+            text.contains("<permission_profile type=\"disabled\">"),
+            "{text}"
+        );
         assert!(text.contains("No sandbox confines this session"), "{text}");
         assert!(
             !text.contains("run inside this sandbox without an approval prompt"),
@@ -1098,11 +1111,7 @@ mod tests {
 
     #[test]
     fn permissions_instructions_report_read_only_mode() {
-        let text = render_for(
-            PermissionPreset::ReadOnly,
-            true,
-            Boundary::InsideSandbox,
-        );
+        let text = render_for(PermissionPreset::ReadOnly, true, Boundary::InsideSandbox);
         assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
         assert!(text.contains("only permits reading files"), "{text}");
     }
@@ -1110,11 +1119,8 @@ mod tests {
     #[test]
     fn permissions_instructions_track_plan_mode_as_read_only() {
         let rules = PermissionRules::empty();
-        let mut permissions = SessionPermissions::new(
-            PermissionPreset::FullAccess,
-            PermissionRules::empty(),
-            true,
-        );
+        let mut permissions =
+            SessionPermissions::new(PermissionPreset::FullAccess, PermissionRules::empty(), true);
         permissions.plan.activate(&mut permissions.preset);
         let context = permissions.context(Boundary::InsideSandbox);
         let text = render_permissions_instructions(&context);
@@ -1129,11 +1135,7 @@ mod tests {
         // confinement.
         let text = crate::active_system_prompt(
             "base",
-            &SessionPermissions::new(
-                PermissionPreset::FullAccess,
-                PermissionRules::empty(),
-                true,
-            ),
+            &SessionPermissions::new(PermissionPreset::FullAccess, PermissionRules::empty(), true),
         );
         assert!(text.contains("No sandbox confines this session"), "{text}");
         assert!(!text.contains("run inside this sandbox"), "{text}");
@@ -1143,11 +1145,8 @@ mod tests {
     fn plan_mode_under_full_access_still_reports_an_active_sandbox() {
         // Plan mode narrows the preset to read-only, and the executor branch
         // for full access is therefore not taken.
-        let mut permissions = SessionPermissions::new(
-            PermissionPreset::FullAccess,
-            PermissionRules::empty(),
-            true,
-        );
+        let mut permissions =
+            SessionPermissions::new(PermissionPreset::FullAccess, PermissionRules::empty(), true);
         permissions.plan.activate(&mut permissions.preset);
         let text = crate::active_system_prompt("base", &permissions);
         assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
