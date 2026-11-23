@@ -968,7 +968,11 @@ impl SessionManager {
     /// Create a new persistent session and start its worker.
     pub fn create_session(&self) -> Result<SessionHandle> {
         self.supervisor.ensure_rpc_request_store()?;
-        let agent = AgentSession::create(self.start_config(), self.store.clone())?;
+        let agent = AgentSession::create_with_id(
+            self.start_config(),
+            self.store.clone(),
+            SessionId::new(),
+        )?;
         self.register(agent)
     }
 
@@ -978,10 +982,11 @@ impl SessionManager {
         parent_session: Option<&str>,
     ) -> Result<SessionHandle> {
         self.supervisor.ensure_rpc_request_store()?;
-        let agent = AgentSession::create_with_parent(
+        let agent = AgentSession::create_with_parent_and_id(
             self.start_config(),
             self.store.clone(),
             parent_session,
+            SessionId::new(),
         )?;
         self.register(agent)
     }

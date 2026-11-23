@@ -234,6 +234,18 @@ impl AgentSession {
         Self::create_persisted(config.into(), store, None, Some(id))
     }
 
+    /// Create a persistent conversation at a reserved ID and record its parent
+    /// session. A reserved ID is written immediately, so another process can
+    /// resume the session before it has any messages.
+    pub fn create_with_parent_and_id(
+        config: impl Into<SessionStartConfig>,
+        store: SessionStore,
+        parent_session: Option<&str>,
+        id: SessionId,
+    ) -> Result<Self> {
+        Self::create_persisted(config.into(), store, parent_session, Some(id))
+    }
+
     pub(crate) fn create_persisted(
         config: SessionStartConfig,
         store: SessionStore,
