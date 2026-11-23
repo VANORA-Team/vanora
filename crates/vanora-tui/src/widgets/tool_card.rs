@@ -171,10 +171,10 @@ fn collapsed(
         )
     };
 
-    let mut title = vec![text::span(
-        card.row("toolTitle"),
-        if focused { "› " } else { "  " },
-    )];
+    let mut title = Vec::new();
+    if focused {
+        title.push(text::span(card.row("toolTitle"), "› "));
+    }
     title.extend(
         link_title_path(
             tool_call_title(detail, workspace_root),
@@ -193,6 +193,9 @@ fn collapsed(
         ));
     }
     let mut lines = vec![text::line(title)];
+    if detail.name == "bash" && !preview_lines.is_empty() {
+        lines.push(text::line(Vec::new()));
+    }
     if detail.name == "edit" && !detail.finished && detail.preview_details.is_none() {
         lines.extend(collapsed_edit_preview(&detail.input, tool_details_key));
     }
@@ -247,17 +250,24 @@ fn expanded(
     width: usize,
     inset: usize,
 ) -> Vec<Line<'static>> {
-    let title = format!(
-        "{}{}",
-        if focused { "› " } else { "  " },
-        sanitize_single_line(&detail.name)
-    );
     let mut rows = Rows::new();
-    rows.push_styled(card.row("toolTitle"), &title);
+    rows.newline();
+    if focused {
+        rows.push_styled(card.row("toolTitle"), "› ");
+    }
+    rows.push_styled(card.row("toolTitle"), &sanitize_single_line(&detail.name));
     rows.push_styled(card.row("muted"), " · − Hide details");
     rows.newline();
     let result_only = shows_result_only(&detail.name);
     if result_only {
+        if detail.name == "bash"
+            && detail
+                .output
+                .as_deref()
+                .is_some_and(|output| !output.is_empty())
+        {
+            rows.newline();
+        }
         push_expanded_result(detail, card, &mut rows);
     } else {
         let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
@@ -387,7 +397,7 @@ fn styled_row(style: Style, text: impl Into<std::borrow::Cow<'static, str>>) -> 
 /// `Box` uses `outputPad` (0 or 1) for the same columns.
 const CARD_INSET: usize = 1;
 
-/// One card row laid out the way pi's `Box(inset, inset, bg)` paints it: the card background behind
+/// One card row laid out the way pi's `Box(inset, 1, bg)` paints it: the card background behind
 /// every cell of the row, `inset` columns in front of the text and the gap to `width` behind it. A
 /// span keeps the foreground it sets and only takes the card background when it has none of its
 /// own, so the card's plain notices sit on the same band as the rest of it. A row without text is a
@@ -401,7 +411,7 @@ fn card_row(
     let band = theme::bg(background);
     let used = text::line_width(&line);
     if used == 0 {
-        return styled_row(band, " ".repeat(width));
+        return styled_row(band, " ".repeat(width)).style(band);
     }
     for span in &mut line.spans {
         if span.style.bg.is_none_or(|color| color == Color::Reset) {
@@ -415,7 +425,7 @@ fn card_row(
     if inset > 0 {
         line.spans.insert(0, text::span(band, " ".repeat(inset)));
     }
-    line
+    line.style(band)
 }
 
 /// The tools whose call line links its path, the way pi's `linkPath` does for read/edit/write.
@@ -1238,7 +1248,7 @@ mod tests {
         render(detail, false, false, 120, None, "Ctrl+O")[1]
             .spans
             .iter()
-            .skip(2)
+            .skip(1)
             .filter(|span| !span.content.chars().all(|character| character == ' '))
             .map(|span| (span.content.to_string(), span.style))
             .collect()
@@ -1399,7 +1409,7 @@ mod tests {
         );
         assert_eq!(
             card_texts(&render(&read, false, false, 80, None, "Ctrl+O")),
-            ["", "   read src/lib.rs", ""]
+            ["", " read src/lib.rs", ""]
         );
 
         let failed_read = failed(with_output(
@@ -1408,7 +1418,7 @@ mod tests {
         ));
         assert_eq!(
             card_texts(&render(&failed_read, false, false, 80, None, "Ctrl+O")),
-            ["", "   read src/lib.rs", " ENOENT: no such file", ""]
+            ["", " read src/lib.rs", " ENOENT: no such file", ""]
         );
     }
 
@@ -1702,7 +1712,7 @@ mod tests {
 
         assert_eq!(
             card_texts(&lines),
-            ["", "   edit src/lib.rs", " -old", " +new", ""]
+            ["", " edit src/lib.rs", " -old", " +new", ""]
         );
     }
 
@@ -1755,7 +1765,8 @@ mod tests {
             card_texts(&hidden),
             [
                 "",
-                "   $ cargo test",
+                " $ cargo test",
+                "",
                 " ... (3 earlier lines, Ctrl+O to expand)",
                 " 4",
                 " 5",
@@ -1767,16 +1778,16 @@ mod tests {
         );
 
         assert_eq!(
-            display_width(&texts(&hidden)[2]),
+            display_width(&texts(&hidden)[3]),
             80,
             "the notice row is filled with the card background"
         );
-        assert_eq!(hidden[2].spans[1].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(hidden[3].spans[1].style.bg, theme::bg("toolSuccessBg").bg);
 
         let complete = render(&bash("1\n2\n3"), false, false, 80, None, "Ctrl+O");
         assert_eq!(
             card_texts(&complete),
-            ["", "   $ cargo test", " 1", " 2", " 3", ""]
+            ["", " $ cargo test", "", " 1", " 2", " 3", ""]
         );
     }
 
@@ -1795,20 +1806,20 @@ mod tests {
         let finished = render(&finished, false, false, 80, None, "Ctrl+O");
         assert_eq!(
             card_texts(&finished),
-            ["", "   $ cargo test", " ok", " Took 1.2s", ""]
+            ["", " $ cargo test", "", " ok", " Took 1.2s", ""]
         );
         assert_eq!(
             texts(&finished)
                 .iter()
                 .map(|row| display_width(row))
                 .collect::<Vec<_>>(),
-            [80, 80, 80, 80, 80],
+            [80, 80, 80, 80, 80, 80],
             "the blank rows and the content rows all fill the width"
         );
         assert_eq!(finished[0].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
-        assert_eq!(finished[4].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(finished[5].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
         assert_eq!(finished[1].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
-        assert_eq!(finished[3].spans[1].style.fg, theme::fg("muted").fg);
+        assert_eq!(finished[4].spans[1].style.fg, theme::fg("muted").fg);
 
         let running_card = render(
             &running(bash("compiling")),
@@ -1849,28 +1860,28 @@ mod tests {
         let lines = render(&expandable, true, false, 60, None, "Ctrl+O");
 
         let rows = card_texts(&lines);
-        assert_eq!(rows[0], "   bash · − Hide details");
+        assert_eq!(rows[1], " bash · − Hide details");
         assert_eq!(display_width(&texts(&lines)[0]), 60);
-        assert_eq!(rows[1], " ok", "the expanded bash card prints its output");
-        assert_eq!(rows[2], " [Earlier live output omitted from this preview.]");
+        assert_eq!(rows[3], " ok", "the expanded bash card prints its output");
+        assert_eq!(rows[4], " [Earlier live output omitted from this preview.]");
         assert_eq!(
-            display_width(&texts(&lines)[2]),
+            display_width(&texts(&lines)[4]),
             60,
             "a row without a background of its own is still filled with the card's"
         );
-        assert_eq!(lines[2].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(lines[4].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
         assert_eq!(
-            lines[2].spans[1].style.fg,
+            lines[4].spans[1].style.fg,
             theme::fg("muted").fg,
             "the notice keeps its muted foreground"
         );
         assert_eq!(
-            lines[2].spans[1].style.bg,
+            lines[4].spans[1].style.bg,
             theme::bg("toolSuccessBg").bg,
             "the notice text sits on the card background"
         );
         assert_eq!(
-            display_width(&texts(&lines)[3]),
+            display_width(&texts(&lines)[5]),
             60,
             "the blank row that closes the card is a band too"
         );
@@ -1885,12 +1896,12 @@ mod tests {
 
         assert_eq!(
             card_texts(&padded),
-            ["", "   $ cargo test", " ok", ""],
+            ["", " $ cargo test", "", " ok", ""],
             "the padded card keeps pi's one inset column"
         );
         assert_eq!(
             card_texts(&flush),
-            ["", "  $ cargo test", "ok", ""],
+            ["", "$ cargo test", "", "ok", ""],
             "output padding off drops the card's inset column"
         );
         assert_eq!(
@@ -1898,7 +1909,7 @@ mod tests {
             "the inset column leads a padded row"
         );
         assert_eq!(
-            flush[1].spans[0].content, "  ",
+            flush[1].spans[0].content, "$ cargo test",
             "without the inset the title prefix leads the row"
         );
         for lines in [&padded, &flush] {
@@ -1912,8 +1923,8 @@ mod tests {
         }
 
         let expanded = render_with_inset(&detail, true, false, 40, None, "Ctrl+O", 0);
-        assert_eq!(card_texts(&expanded)[0], "  bash · − Hide details");
-        assert_eq!(card_texts(&expanded)[1], "ok");
+        assert_eq!(card_texts(&expanded)[1], "bash · − Hide details");
+        assert_eq!(card_texts(&expanded)[3], "ok");
         for (index, line) in expanded.iter().enumerate() {
             assert_eq!(
                 display_width(&text_of(line)),
@@ -2209,7 +2220,7 @@ mod tests {
 
         assert!(rows.iter().any(|row| row == " 30"), "{rows:?}");
         assert!(!rows.iter().any(|row| row.contains("more lines")));
-        assert_eq!(lines[1].spans[1].style.fg, theme::fg("error").fg);
+        assert_eq!(lines[2].spans[1].style.fg, theme::fg("error").fg);
     }
 
     #[test]
@@ -2288,9 +2299,9 @@ mod tests {
         let lines = render(&detail, true, false, 80, None, "Ctrl+O");
         let rows = card_texts(&lines);
 
-        assert_eq!(rows[1], " permission denied");
-        assert_eq!(rows[2], " second row");
-        assert_eq!(lines[1].spans[1].style.fg, theme::fg("error").fg);
+        assert_eq!(rows[2], " permission denied");
+        assert_eq!(rows[3], " second row");
+        assert_eq!(lines[2].spans[1].style.fg, theme::fg("error").fg);
         assert!(
             !rows.iter().any(|row| row == " body"),
             "a failed write paints no file body: {rows:?}"
@@ -2338,11 +2349,11 @@ mod tests {
         detail.duration_ms = Some(4200);
         let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
 
-        assert_eq!(rows[0], "   bash · − Hide details");
-        assert_eq!(rows[1], " 1");
-        assert_eq!(rows[12], " 12");
-        assert_eq!(rows[13], " Took 4.2s");
-        assert_eq!(rows[14], "");
+        assert_eq!(rows[1], " bash · − Hide details");
+        assert_eq!(rows[3], " 1");
+        assert_eq!(rows[14], " 12");
+        assert_eq!(rows[15], " Took 4.2s");
+        assert_eq!(rows[16], "");
         assert!(
             !rows
                 .iter()
@@ -2359,7 +2370,7 @@ mod tests {
         );
         let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
 
-        assert_eq!(rows[1], " Input:");
+        assert_eq!(rows[2], " Input:");
         assert!(
             rows.iter().any(|row| row.contains("\"query\": \"hello\"")),
             "{rows:?}"
@@ -2400,7 +2411,7 @@ mod tests {
         took.duration_ms = Some(4200);
         assert_eq!(
             card_texts(&render(&took, false, false, 80, None, "Ctrl+O")),
-            ["", "   $ cargo test", " ok", " Took 4.2s", ""]
+            ["", " $ cargo test", "", " ok", " Took 4.2s", ""]
         );
         let expanded = card_texts(&render(&took, true, false, 80, None, "Ctrl+O"));
         assert_eq!(expanded.last().map(String::as_str), Some(""));
@@ -2411,7 +2422,7 @@ mod tests {
         elapsed.duration_ms = Some(90_000);
         assert_eq!(
             card_texts(&render(&elapsed, false, false, 80, None, "Ctrl+O")),
-            ["", "   $ cargo test", " ok", " Elapsed 1m 30s", ""]
+            ["", " $ cargo test", "", " ok", " Elapsed 1m 30s", ""]
         );
 
         let mut read = with_output(tool_detail("read", json!({"path": "src/lib.rs"})), "text");
@@ -3158,6 +3169,9 @@ mod tests {
                 width,
                 inset,
             ));
+            if detail.name == "bash" && !preview_lines.is_empty() {
+                rows.push(legacy_blank_row(background, width));
+            }
             if detail.name == "edit" && !detail.finished && detail.preview_details.is_none() {
                 rows.extend(
                     legacy_collapsed_edit_preview(&detail.input, tool_details_key, background)
@@ -3262,11 +3276,12 @@ mod tests {
 
         let title = format!(
             "{}{}",
-            if focused { "› " } else { "  " },
+            if focused { "› " } else { "" },
             sanitize_single_line(&detail.name)
         );
         let mut expanded = format!(
-            "{}\n",
+            "{}\n{}\n",
+            legacy_blank_row(background, width),
             legacy_band_row(
                 &format!(
                     "{}{}",
@@ -3280,6 +3295,15 @@ mod tests {
         );
         let result_only = shows_result_only(&detail.name);
         if result_only {
+            if detail.name == "bash"
+                && detail
+                    .output
+                    .as_deref()
+                    .is_some_and(|output| !output.is_empty())
+            {
+                expanded.push_str(&legacy_blank_row(background, width));
+                expanded.push('\n');
+            }
             for row in legacy_expanded_result(detail, background, width, inset) {
                 expanded.push_str(&row);
                 expanded.push('\n');
@@ -3417,7 +3441,11 @@ mod tests {
                 styled
             }
         };
-        let mut title = segment("toolTitle", false, if focused { "› " } else { "  " });
+        let mut title = if focused {
+            segment("toolTitle", false, "› ")
+        } else {
+            String::new()
+        };
         let url = path_link_url(
             detail,
             workspace_root,

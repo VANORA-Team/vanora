@@ -750,12 +750,10 @@ pub(crate) fn paint_transcript_row(
     line: usize,
     row: u16,
     left_pad: usize,
+    band_width: usize,
 ) {
     let mut line = lines.line(line).clone();
-    if left_pad > 0 {
-        line.spans
-            .insert(0, text::span(Style::default(), " ".repeat(left_pad)));
-    }
+    text::pad_output_row(&mut line, left_pad, band_width);
     paint_line(frame, usize::from(row), line);
 }
 

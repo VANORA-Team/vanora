@@ -189,6 +189,7 @@ impl App {
                 self.notification_error = None;
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
+                self.assistant_needs_spacer = true;
                 self.state = if self.remote_turn_uncertain {
                     RunState::Uncertain
                 } else {
@@ -203,6 +204,7 @@ impl App {
             AgentEvent::MessageStart { message } => {
                 if message.get("role").and_then(Value::as_str) == Some("assistant") {
                     self.retry_stream_start_offset = Some(self.transcript.text.len());
+                    self.assistant_needs_spacer = true;
                 }
             }
             AgentEvent::MessageEnd { message } => {
@@ -269,6 +271,7 @@ impl App {
                     self.streaming_thinking.clear();
                     self.streaming_tool_calls.clear();
                     self.assistant_markdown_open = false;
+                    self.assistant_needs_spacer = true;
                 }
                 self.start_retry_status(attempt, max_attempts, delay_ms);
                 self.follow_stream_output();
@@ -304,10 +307,9 @@ impl App {
                     .retain(|_, pending| pending.id != id);
                 // pi puts a Spacer above every tool execution. An assistant text block has
                 // paddingY=0, so the spacer is the only blank row between its text and the card.
-                if self.finish_assistant_markdown() {
-                    self.transcript.push('\n');
-                }
+                self.finish_assistant_markdown();
                 self.transcript.record_tool_start(id, name.clone(), input);
+                self.assistant_needs_spacer = true;
                 self.status = format!("Running tool: {}", sanitize_terminal_text(&name));
                 self.follow_stream_output();
             }
@@ -446,6 +448,7 @@ impl App {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
+                self.assistant_needs_spacer = true;
             }
             AssistantStreamEvent::ThinkingStart { content_index } => {
                 self.finish_assistant_markdown();
@@ -526,18 +529,27 @@ impl App {
 
     fn start_assistant_markdown(&mut self) {
         if !self.assistant_markdown_open {
+            self.start_visible_assistant_block();
             self.transcript.begin_markdown();
             self.assistant_markdown_open = true;
             self.assistant_markdown_start = Some(self.transcript.text.len());
         }
     }
 
+    fn start_visible_assistant_block(&mut self) {
+        if std::mem::take(&mut self.assistant_needs_spacer) {
+            self.transcript.separate_message();
+        } else if self.transcript.ends_with(MARKDOWN_END_MARKER) {
+            self.transcript.push('\n');
+        }
+    }
+
     /// Closes the open assistant text block, trimming the trailing whitespace pi's
-    /// `AssistantMessageComponent` drops with `trim()`. Returns whether a block was open.
-    pub(crate) fn finish_assistant_markdown(&mut self) -> bool {
+    /// `AssistantMessageComponent` drops with `trim()`.
+    pub(crate) fn finish_assistant_markdown(&mut self) {
         self.streaming_text_content = None;
         if !self.assistant_markdown_open {
-            return false;
+            return;
         }
         if let Some(start) = self.assistant_markdown_start.take() {
             let end = self.transcript.text.len();
@@ -551,7 +563,6 @@ impl App {
         }
         self.transcript.end_markdown();
         self.assistant_markdown_open = false;
-        true
     }
 
     fn start_streaming_text_content(&mut self, content_index: usize) {
@@ -565,7 +576,6 @@ impl App {
             }
         }
         self.finish_assistant_markdown();
-        self.start_assistant_markdown();
         self.streaming_text_content = Some(StreamingTextContent {
             content_index: Some(content_index),
             start_offset: self.transcript.text.len(),
@@ -574,6 +584,16 @@ impl App {
     }
 
     pub(crate) fn append_streaming_text(&mut self, text: &str) {
+        let sanitized = sanitize_terminal_text(text);
+        let opening = !self.assistant_markdown_open;
+        let sanitized = if opening {
+            sanitized.trim_start()
+        } else {
+            &sanitized
+        };
+        if sanitized.is_empty() {
+            return;
+        }
         self.start_assistant_markdown();
         if self.streaming_text_content.is_none() {
             self.streaming_text_content = Some(StreamingTextContent {
@@ -582,9 +602,11 @@ impl App {
                 streamed: String::new(),
             });
         }
-        let sanitized = sanitize_terminal_text(text);
-        let escaped = Transcript::escape_reserved_markers(&sanitized);
+        let escaped = Transcript::escape_reserved_markers(sanitized);
         if let Some(streaming) = self.streaming_text_content.as_mut() {
+            if opening {
+                streaming.start_offset = self.transcript.text.len();
+            }
             streaming.streamed.push_str(&escaped);
         }
         self.transcript.push_escaped_str(&escaped);
@@ -601,11 +623,7 @@ impl App {
             });
         if !matches_current {
             self.finish_assistant_markdown();
-            if !final_content.is_empty() {
-                self.start_assistant_markdown();
-                self.transcript
-                    .push_str(&sanitize_terminal_text(final_content));
-            }
+            self.append_streaming_text(final_content);
             self.finish_assistant_markdown();
             return;
         }
@@ -615,8 +633,11 @@ impl App {
             .take()
             .expect("matching streamed text block exists");
         let final_content = sanitize_terminal_text(final_content);
-        if !final_content.is_empty() {
-            let escaped_final = Transcript::escape_reserved_markers(&final_content);
+        let final_content = final_content.trim();
+        if !self.assistant_markdown_open {
+            self.append_streaming_text(final_content);
+        } else if !final_content.is_empty() {
+            let escaped_final = Transcript::escape_reserved_markers(final_content);
             if escaped_final.starts_with(&streaming.streamed) {
                 self.transcript
                     .push_escaped_str(&escaped_final[streaming.streamed.len()..]);
@@ -630,9 +651,7 @@ impl App {
 
     fn open_streaming_thinking(&mut self) {
         self.finish_assistant_markdown();
-        if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
-            self.transcript.push('\n');
-        }
+        self.start_visible_assistant_block();
         self.transcript.begin_theme_style("thinkingText", None);
         self.transcript.begin_thinking();
     }
@@ -677,9 +696,9 @@ impl App {
         if !self.transcript.ends_with('\n') {
             self.transcript.push('\n');
         }
-        self.transcript.push('\n');
         self.transcript.end_thinking();
         self.transcript.end_theme_style();
+        self.assistant_needs_spacer = true;
         self.finish_assistant_markdown();
     }
 

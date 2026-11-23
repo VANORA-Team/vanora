@@ -2505,12 +2505,7 @@ pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) ->
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
-                    append_user_transcript_message(
-                        &mut transcript,
-                        &text,
-                        image_marker,
-                        preferences::current().output_pad.min(1),
-                    );
+                    append_user_transcript_message(&mut transcript, &text, image_marker);
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }
@@ -2544,9 +2539,9 @@ pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) ->
                     .and_then(serde_json::Value::as_str)
                     == Some("aborted")
                 {
+                    transcript.separate_message();
                     transcript.push_str("[interrupted]\n");
                 }
-                transcript.push('\n');
             }
             "tool_result" => {
                 let Some(payload) = payload else {

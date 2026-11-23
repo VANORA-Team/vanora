@@ -85,7 +85,6 @@ fn append_turn(app: &mut App, turn: usize, tools: usize, output_lines: usize) {
         &mut app.transcript,
         &format!("Please look at task number {turn} and fix the failing tests in the module"),
         "",
-        1,
     );
     app.handle_agent_event(AgentEvent::AgentStart);
     app.handle_agent_event(AgentEvent::TextDelta {

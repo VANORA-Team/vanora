@@ -494,6 +494,20 @@ pub(crate) fn pad(line: Line<'static>, width: u16) -> Line<'static> {
     }
 }
 
+/// Adds the output margins to a transcript row. A message or tool background extends through
+/// both margins, while a normal row leaves them at the terminal background.
+pub(crate) fn pad_output_row(line: &mut Line<'static>, padding: usize, width: usize) {
+    if padding > 0 {
+        line.spans.insert(0, Span::raw(" ".repeat(padding)));
+    }
+    if line.style.bg.is_some() {
+        let fill = width.saturating_sub(line_width(line));
+        if fill > 0 {
+            line.spans.push(Span::raw(" ".repeat(fill)));
+        }
+    }
+}
+
 /// Extends one row of a user message into the full-width `userMessageBg` band.
 ///
 /// The band is the message's background, so it fills the cells a span leaves to the terminal
@@ -518,7 +532,7 @@ pub(crate) fn user_message_band_row(line: Line<'static>, width: u16) -> Line<'st
         spans.push(Span::styled(" ".repeat(width - used), band));
     }
     Line {
-        style,
+        style: style.patch(band),
         spans,
         alignment,
     }

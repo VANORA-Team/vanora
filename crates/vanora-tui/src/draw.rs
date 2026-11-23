@@ -235,6 +235,10 @@ pub(crate) fn draw_transcript_lines(
     let left_pad = window.left_pad;
     let transcript_start = window.start_row;
     let selectable = window.selectable;
+    let column_width = usize::from(main_column_width(app, frame.area().width));
+    let band_width = column_width.saturating_sub(usize::from(
+        app.scrollbar_mode == preferences::ScrollbarMode::Always && column_width > 1,
+    ));
     let scroll = if app.durable_panel.is_some() {
         TranscriptScroll::Transcript
     } else if app.show_team {
@@ -360,6 +364,7 @@ pub(crate) fn draw_transcript_lines(
                     start + row + offset,
                     area.y.saturating_add(offset as u16),
                     left_pad,
+                    band_width,
                 );
                 blank_preview_cells(frame, area, offset as u16);
             }
@@ -391,10 +396,7 @@ pub(crate) fn draw_transcript_lines(
                 line = highlight_search_match_columns(line, row_highlights);
             }
         }
-        if pad > 0 {
-            line.spans
-                .insert(0, text::span(Style::default(), " ".repeat(pad)));
-        }
+        text::pad_output_row(&mut line, pad, band_width);
         let screen_row = transcript_start + row;
         if let Some(selection) = selection
             && let Some((start_column, end_column)) = selection_columns(
@@ -505,6 +507,15 @@ pub(crate) fn transcript_output_width(
         .max(1)
 }
 
+pub(crate) fn main_column_width(app: &App, width: u16) -> u16 {
+    let sidebar_width = if crate::subagent_sidebar_visible(app, width) {
+        34u16.min(width / 3)
+    } else {
+        0
+    };
+    width.saturating_sub(sidebar_width)
+}
+
 /// Paints the visible transcript window and reports the screen row of every visible tool block and
 /// every visible row of a thinking run.
 ///
@@ -522,13 +533,9 @@ pub(crate) fn draw(
 ) -> DrawnRows {
     let area = frame.area();
     let (width, height) = (area.width, area.height);
-    let sidebar_visible = crate::subagent_sidebar_visible(app, width);
-    let sidebar_width = if sidebar_visible {
-        34u16.min(width / 3)
-    } else {
-        0
-    };
-    let content_width = width.saturating_sub(sidebar_width);
+    let content_width = main_column_width(app, width);
+    let sidebar_width = width.saturating_sub(content_width);
+    let sidebar_visible = sidebar_width > 0;
     let safe_width = usize::from(content_width.max(1));
     let safe_height = height.max(1);
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
@@ -546,11 +553,11 @@ pub(crate) fn draw(
         && !app.show_goal
         && !app.is_view_only()
         && !app.has_pending_session_operation();
-    let editor_padding = app.editor_padding_x.min(3);
+    let (editor_padding, prompt_input_width) =
+        widgets::composer::editor_columns(safe_width, app.editor_padding_x);
     let output_padding = app.output_pad.min(1);
     let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
     let overlay_width = output_width.min(usize::from(u16::MAX)) as u16;
-    let prompt_input_width = safe_width.saturating_sub(editor_padding * 2).max(1);
     let interaction_label_width = display_width("? ");
     let interaction_input_width = safe_width
         .saturating_sub(interaction_label_width + editor_padding * 2)
@@ -614,7 +621,7 @@ pub(crate) fn draw(
     let max_editor_content = usize::from(safe_height)
         .saturating_sub(1 + 2 + footer_rows + pending_rows + 1)
         .max(1);
-    let max_input_rows = (usize::from(safe_height) / 3).max(5);
+    let max_input_rows = (usize::from(safe_height) * 3 / 10).max(5);
     let requested_input_rows = prompt_layout
         .as_ref()
         .or(interaction_layout.as_ref())
@@ -693,15 +700,18 @@ pub(crate) fn draw(
     } else {
         (Vec::new(), widgets::overlays::DockPickerRows::default())
     };
+    // Pi's widget area above the prompt reserves a blank row. Give that row to a docked picker
+    // or to the minimum one-row transcript on a short terminal.
+    let composer_spacer =
+        usize::from(dock_overlay.is_empty() && pending_start_row > transcript_start + 1);
+    let dock_end_row = pending_start_row.saturating_sub(composer_spacer);
     let dock_overlay_rows = dock_overlay
         .len()
-        .min(pending_start_row.saturating_sub(transcript_start + 1));
-    let dock_overlay_start_row = pending_start_row.saturating_sub(dock_overlay_rows);
+        .min(dock_end_row.saturating_sub(transcript_start + 1));
+    let dock_overlay_start_row = dock_end_row.saturating_sub(dock_overlay_rows);
     // The picker rows are the rows this frame paints, so a press only hits a row that is on
     // screen and a closed picker leaves no hits behind.
     let picker_hits = dock_picker_rows.screen_hits(dock_overlay_start_row, dock_overlay_rows);
-    // No row is reserved for a status line or a rule: the transcript runs down to the row above the
-    // docked panel or the queued messages, and the editor's top border follows them directly.
     let chat_bottom_row = dock_overlay_start_row.saturating_sub(1);
     let keymap = app.keymap.current();
     let (tab_strip, tab_hits) =
@@ -716,8 +726,7 @@ pub(crate) fn draw(
             document_prefix.push(rule_row(safe_width));
         }
     }
-    // The transcript owns every row between the tab strip and the dock, the row the removed bottom
-    // rule used to hold included.
+    // The transcript owns the rows between the tab strip and the dock.
     let output_rows = chat_bottom_row
         .saturating_add(1)
         .saturating_sub(transcript_start)

@@ -92,6 +92,18 @@ impl Transcript {
         self.note_text_change();
     }
 
+    /// Adds the plain row that separates adjacent message or tool components.
+    pub(crate) fn separate_message(&mut self) {
+        if self
+            .text
+            .strip_suffix(MARKDOWN_END_MARKER)
+            .is_some_and(|markdown| !markdown.ends_with('\n'))
+        {
+            self.text.push('\n');
+        }
+        self.push('\n');
+    }
+
     pub(crate) fn begin_theme_style(&mut self, foreground: &str, background: Option<&str>) {
         self.text.push_str(&format!(
             "{TRANSCRIPT_THEME_STYLE_MARKER_PREFIX}start:{foreground}:{}\u{e001}",
@@ -170,7 +182,7 @@ impl Transcript {
                     self.call_detail_ids.insert(call_id.clone(), detail_id);
                 }
                 self.tool_order.push(detail_id);
-                self.text.push('\n');
+                self.separate_message();
                 self.text.push_str(&tool_detail_marker(detail_id));
                 self.text.push('\n');
                 self.note_text_change();
@@ -521,22 +533,17 @@ pub(crate) fn append_user_transcript_message(
     transcript: &mut Transcript,
     text: &str,
     image_marker: &str,
-    output_pad: usize,
 ) {
+    if !transcript.is_empty() {
+        transcript.separate_message();
+    }
     transcript.begin_theme_style("userMessageText", Some("userMessageBg"));
     transcript.begin_markdown();
     // pi's Markdown paddingY=1: the blank rows above and below the text belong to the message, so
     // they carry `userMessageBg` like the text does. The trailing blank row the block ends on sits
     // past the band, which is what separates the message from the output that follows it.
-    let indent = " ".repeat(output_pad.min(1));
     let mut content = String::from("\n");
-    for (index, line) in text.split('\n').enumerate() {
-        if index > 0 {
-            content.push('\n');
-        }
-        content.push_str(&indent);
-        content.push_str(line);
-    }
+    content.push_str(text);
     content.push_str(image_marker);
     // The message ends on a blank band row of its own; the row past the band separates it from
     // the output below, the way pi's Markdown padding sits inside the message.

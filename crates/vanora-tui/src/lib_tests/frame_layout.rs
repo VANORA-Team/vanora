@@ -150,7 +150,7 @@ fn the_jump_to_latest_label_is_centered_on_the_last_transcript_row() {
 
     assert_eq!(
         usize::from(hit.row),
-        18,
+        drawn.painted_rows,
         "the label sits on the transcript's last row"
     );
     assert_eq!(usize::from(hit.width), label_width);
@@ -477,7 +477,7 @@ fn the_open_search_floats_in_the_top_right_without_moving_the_dock() {
 }
 
 #[test]
-fn the_transcript_owns_the_row_the_bottom_rule_used_to_hold() {
+fn the_composer_has_one_fixed_blank_row_above_it() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
         1,
@@ -490,10 +490,11 @@ fn the_transcript_owns_the_row_the_bottom_rule_used_to_hold() {
     let (editor_top, _) = editor_box_rows(&rows);
 
     assert_eq!(
-        drawn.painted_rows + 1,
+        drawn.painted_rows + 2,
         editor_top,
-        "the transcript runs down to the row above the editor's top border"
+        "one dock row sits between the transcript and the editor's top border"
     );
+    assert!(rows[editor_top - 1].trim().is_empty());
     assert!(
         !rows[1..editor_top]
             .iter()
@@ -513,7 +514,7 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
         "{label}: the docked panel keeps the transcript unselectable"
     );
     let (rows, drawn) = draw_rows(&app, tabs, 80, 24);
-    let dock_rows = closed.painted_rows - drawn.painted_rows;
+    let dock_rows = closed.painted_rows + 1 - drawn.painted_rows;
     let dock_start = drawn.painted_rows + 1;
     assert!(
         dock_rows > 1,
@@ -1187,7 +1188,7 @@ fn the_footer_keeps_two_rows_until_the_terminal_has_room_for_one() {
 }
 
 #[test]
-fn the_input_keeps_five_rows_and_grows_to_a_third_of_the_terminal() {
+fn the_input_keeps_five_rows_and_grows_to_thirty_percent_of_the_terminal() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
         1,
@@ -1202,7 +1203,7 @@ fn the_input_keeps_five_rows_and_grows_to_a_third_of_the_terminal() {
         .join("\n");
     app.cursor = app.prompt.len();
 
-    for (height, expected) in [(24u16, 8usize), (12, 5)] {
+    for (height, expected) in [(24u16, 7usize), (12, 5)] {
         let (rows, _) = draw_rows(&app, &tabs, 80, height);
         let visible = rows.iter().filter(|row| row.contains("line ")).count();
         assert_eq!(
@@ -1254,9 +1255,9 @@ fn the_autocomplete_menu_paints_below_the_editor_box() {
         "the box moves up by the rows the menu reserves"
     );
     assert_eq!(
-        drawn.painted_rows + 1,
+        drawn.painted_rows + 2,
         top,
-        "the transcript still ends on the row above the box"
+        "the blank dock row stays above the box"
     );
     // Shrinking the list must not move the box: that resize is what made the dock flicker.
     app.prompt_autocomplete_menu

@@ -21,6 +21,15 @@ use crate::{
 /// The spinner glyphs the working-status border cycles through.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// The editor's horizontal inset and wrap width. Without an inset, Pi leaves the last column
+/// available to its cursor at the end of a full line.
+pub(crate) fn editor_columns(width: usize, padding: usize) -> (usize, usize) {
+    let padding = padding.min(width.saturating_sub(1) / 2);
+    let reserved = usize::from(padding == 0);
+    let layout_width = width.saturating_sub(padding * 2 + reserved).max(1);
+    (padding, layout_width)
+}
+
 /// The editor's top border: the working-status spinner, else the hidden-lines-above marker.
 pub(crate) fn editor_top_border(app: &App, width: usize, hidden_above: usize) -> Line<'static> {
     let border = border_style(app);
@@ -428,6 +437,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
     use crate::{
         AccessPanel, BranchPicker, BranchPickerKind, DurablePanel, DurableTaskDetail,
         InteractionKind, LineEditor, RemoteAccess, RemoteCreatedGrant, RemoteDurableTask,

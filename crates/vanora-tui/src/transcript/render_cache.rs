@@ -553,7 +553,6 @@ impl Transcript {
     ) -> Arc<Vec<Line<'static>>> {
         let expanded = key.is_expanded(detail_id);
         let focused = key.focused == Some(detail_id);
-        let output_pad = crate::preferences::current().output_pad.min(1);
         Arc::new(widgets::tool_card::render_with_inset(
             detail,
             expanded,
@@ -561,7 +560,7 @@ impl Transcript {
             key.width,
             key.workspace_root.as_deref(),
             &key.tool_details_key,
-            output_pad,
+            0,
         ))
     }
 

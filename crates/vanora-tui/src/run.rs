@@ -44,21 +44,11 @@ pub(crate) fn send_prompt(tab: &Tab, remote: bool, prompt: TuiPrompt) -> bool {
 ///
 /// A `/skill:<name>` command becomes a collapsible skill card showing the name and its arguments;
 /// every other prompt stays a normal user message. The session still receives `prompt` unchanged.
-pub(crate) fn append_submitted_prompt(
-    transcript: &mut Transcript,
-    prompt: &str,
-    attached: &str,
-    output_pad: usize,
-) {
+pub(crate) fn append_submitted_prompt(transcript: &mut Transcript, prompt: &str, attached: &str) {
     if let Some((name, arguments)) = skill_command_parts(prompt) {
         append_skill_card(transcript, EntryId::new(), name, arguments);
     } else {
-        append_user_transcript_message(
-            transcript,
-            &sanitize_terminal_text(prompt),
-            attached,
-            output_pad,
-        );
+        append_user_transcript_message(transcript, &sanitize_terminal_text(prompt), attached);
     }
 }
 
@@ -1171,10 +1161,10 @@ pub async fn run() -> Result<()> {
                         tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.transcript_autoscroll = None;
                     }
-                    let editor_padding = tabs[active_tab].app.editor_padding_x.min(3);
-                    let input_width = usize::from(width.max(1))
-                        .saturating_sub(editor_padding * 2)
-                        .max(1);
+                    let app = &tabs[active_tab].app;
+                    let editor_width = usize::from(draw::main_column_width(app, width));
+                    let (_, input_width) =
+                        widgets::composer::editor_columns(editor_width, app.editor_padding_x);
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
                     let login_handled = login::handle_key(&mut tabs[active_tab].app, key);
@@ -1517,12 +1507,10 @@ pub async fn run() -> Result<()> {
                                     } else {
                                         format!(" [{} image(s) attached]", pending_images.len())
                                     };
-                                    let output_pad = tabs[active_tab].app.output_pad.min(1);
                                     append_submitted_prompt(
                                         &mut tabs[active_tab].app.transcript,
                                         &prompt,
                                         &attached,
-                                        output_pad,
                                     );
                                     tabs[active_tab].app.pending_images.clear();
                                     tabs[active_tab].app.pending_image_source_bytes = 0;

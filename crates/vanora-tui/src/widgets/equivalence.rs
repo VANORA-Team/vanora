@@ -381,9 +381,9 @@ mod tests {
         init_test_theme();
         let mut app = test_app();
         app.transcript = crate::Transcript::default();
-        crate::append_user_transcript_message(&mut app.transcript, "first question", "", 1);
+        crate::append_user_transcript_message(&mut app.transcript, "first question", "");
         app.transcript.push_str("assistant answer\n");
-        crate::append_user_transcript_message(&mut app.transcript, "one liner", "", 1);
+        crate::append_user_transcript_message(&mut app.transcript, "one liner", "");
         let tabs = vec![idle_tab(1)];
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).expect("test terminal");
         terminal

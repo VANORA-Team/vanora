@@ -388,10 +388,7 @@ pub(crate) fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
                         let document_line = offset + row;
                         let pad = lines.row_pad(document_line, output_padding);
                         let mut line = lines.line(document_line).clone();
-                        if pad > 0 {
-                            line.spans
-                                .insert(0, text::span(Style::default(), " ".repeat(pad)));
-                        }
+                        text::pad_output_row(&mut line, pad, usize::from(width));
                         paint_line(frame, row, line);
                     }
                 })

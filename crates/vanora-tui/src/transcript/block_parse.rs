@@ -568,7 +568,10 @@ pub(crate) fn wrap_transcript_block_lines(
                     .map(|row| widgets::text::user_message_band_row(row, band_width)),
             );
         } else {
-            lines.extend(rows);
+            lines.extend(rows.into_iter().map(|mut wrapped| {
+                wrapped.style.bg = row.style.bg;
+                wrapped
+            }));
         }
     }
     lines

@@ -100,12 +100,7 @@ pub(crate) fn transcript_from_snapshot(
                         append_skill_card(&mut transcript, entry.id, name, &content);
                     } else {
                         let image_marker = if has_images { " [image]" } else { "" };
-                        append_user_transcript_message(
-                            &mut transcript,
-                            &text,
-                            image_marker,
-                            preferences::current().output_pad.min(1),
-                        );
+                        append_user_transcript_message(&mut transcript, &text, image_marker);
                     }
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
@@ -140,9 +135,9 @@ pub(crate) fn transcript_from_snapshot(
                     .and_then(serde_json::Value::as_str)
                     == Some("aborted")
                 {
+                    transcript.separate_message();
                     transcript.push_str("[interrupted]\n");
                 }
-                transcript.push('\n');
             }
             "tool_result" => {
                 let Some(payload) = payload else {
@@ -404,7 +399,7 @@ pub(crate) fn append_compaction_summary(
 }
 
 pub(crate) fn append_assistant_content(transcript: &mut Transcript, payload: &serde_json::Value) {
-    transcript.begin_markdown();
+    let mut needs_spacer = true;
     let replay_content = payload
         .get("replay")
         .and_then(|replay| replay.get("content"))
@@ -414,59 +409,58 @@ pub(crate) fn append_assistant_content(transcript: &mut Transcript, payload: &se
         for block in blocks {
             match block.get("type").and_then(serde_json::Value::as_str) {
                 Some("text") => {
-                    if let Some(text) = block
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|text| !text.is_empty())
-                    {
-                        transcript.push_str(&sanitize_terminal_text(text));
+                    if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
+                        append_assistant_text(transcript, text, &mut needs_spacer);
                     }
                 }
                 Some("thinking") => {
                     if let Some(thinking) =
                         block.get("thinking").and_then(serde_json::Value::as_str)
+                        && !thinking.trim().is_empty()
                     {
+                        if needs_spacer {
+                            transcript.separate_message();
+                        } else {
+                            transcript.push('\n');
+                        }
                         append_thinking_block(transcript, thinking);
+                        needs_spacer = true;
                     }
                 }
                 Some("image") => {
-                    transcript.end_markdown();
                     transcript.record_inline_image_blocks(std::iter::once(block));
-                    transcript.begin_markdown();
+                    needs_spacer = true;
                 }
                 _ => {}
             }
         }
-    } else if let Some(text) = payload
-        .get("text")
-        .and_then(serde_json::Value::as_str)
-        .filter(|text| !text.is_empty())
-    {
-        transcript.push_str(&sanitize_terminal_text(text));
+    } else if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str) {
+        append_assistant_text(transcript, text, &mut needs_spacer);
     }
-    transcript.end_markdown();
-    if !transcript.ends_with('\n') {
+}
+
+fn append_assistant_text(transcript: &mut Transcript, text: &str, needs_spacer: &mut bool) {
+    let text = sanitize_terminal_text(text);
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if std::mem::take(needs_spacer) {
+        transcript.separate_message();
+    } else {
         transcript.push('\n');
     }
+    transcript.begin_markdown();
+    transcript.push_str(text);
+    transcript.end_markdown();
 }
 
 pub(crate) fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {
     let thinking = sanitize_terminal_text(thinking);
-    if thinking.trim().is_empty() {
-        return;
-    }
-    transcript.end_markdown();
-    if !transcript.is_empty() && !transcript.ends_with('\n') {
-        transcript.push('\n');
-    }
     transcript.begin_theme_style("thinkingText", None);
     transcript.begin_thinking();
-    transcript.push_str(&thinking);
-    if !transcript.ends_with('\n') {
-        transcript.push('\n');
-    }
+    transcript.push_str(thinking.trim());
     transcript.push('\n');
     transcript.end_thinking();
     transcript.end_theme_style();
-    transcript.begin_markdown();
 }

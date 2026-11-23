@@ -12,12 +12,11 @@ fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
         &mut transcript,
         "first prompt long enough to wrap across several transcript rows",
         "",
-        1,
     );
     transcript.begin_markdown();
     transcript.push_str("first reply\n");
     transcript.end_markdown();
-    append_user_transcript_message(&mut transcript, "second prompt", "", 1);
+    append_user_transcript_message(&mut transcript, "second prompt", "");
     transcript.begin_markdown();
     transcript.push_str("second reply\n");
     transcript.end_markdown();
@@ -98,7 +97,7 @@ fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
 fn cached_user_prompt_lines_open_each_band_run() {
     init_test_theme();
     let mut transcript = Transcript::default();
-    append_user_transcript_message(&mut transcript, "first prompt", "", 1);
+    append_user_transcript_message(&mut transcript, "first prompt", "");
     transcript.begin_markdown();
     transcript.push_str("first reply\n");
     transcript.end_markdown();
@@ -107,7 +106,7 @@ fn cached_user_prompt_lines_open_each_band_run() {
         "bash".to_owned(),
         json!({ "command": "make" }),
     );
-    append_user_transcript_message(&mut transcript, "second prompt", "", 1);
+    append_user_transcript_message(&mut transcript, "second prompt", "");
     transcript.begin_markdown();
     transcript.push_str("second reply\n");
     transcript.end_markdown();
@@ -608,7 +607,7 @@ fn legacy_render_transcript(
                                 width,
                                 workspace_root,
                                 tool_details_key,
-                                crate::preferences::current().output_pad.min(1),
+                                0,
                             ),
                         ));
                     } else {
@@ -763,7 +762,7 @@ fn user_message_rows_paint_a_full_width_band() {
         ),
     ] {
         let mut transcript = Transcript::default();
-        append_user_transcript_message(&mut transcript, text, image_marker, 1);
+        append_user_transcript_message(&mut transcript, text, image_marker);
         transcript.begin_markdown();
         transcript.push_str("assistant reply\n");
         transcript.end_markdown();
@@ -981,8 +980,8 @@ fn render_cache_fixtures() -> Vec<(&'static str, Transcript)> {
     fixtures.push(("thinking", thinking));
 
     let mut styled = Transcript::default();
-    append_user_transcript_message(&mut styled, "first user message", "", 1);
-    append_user_transcript_message(&mut styled, "second user message", " [image]", 1);
+    append_user_transcript_message(&mut styled, "first user message", "");
+    append_user_transcript_message(&mut styled, "second user message", " [image]");
     styled.push_str("trailing partial line without a newline");
     fixtures.push(("theme styles", styled));
 
@@ -1948,7 +1947,7 @@ fn tool_card_cache_reuses_the_cards_a_rebuild_does_not_change() {
     );
     let streamed = card(&transcript, &collapsed, None);
     assert!(
-        streamed[2].trim_end().ends_with("first output"),
+        streamed[3].trim_end().ends_with("first output"),
         "the card previews the output it just got: {streamed:?}"
     );
 

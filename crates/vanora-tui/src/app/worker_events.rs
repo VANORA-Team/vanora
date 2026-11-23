@@ -1147,9 +1147,9 @@ impl App {
                         format!(" [{} image(s) attached]", prompt.image_count)
                     };
                     let persisted_prompt_line = if prompt.image_count == 0 {
-                        format!(" {prompt_text}\n\n")
+                        format!("{prompt_text}\n\n")
                     } else {
-                        format!(" {prompt_text} [image]\n\n")
+                        format!("{prompt_text} [image]\n\n")
                     };
                     if !self.transcript.contains(&persisted_prompt_line) {
                         if self.remote_turn_uncertain {
@@ -1161,7 +1161,6 @@ impl App {
                             &mut self.transcript,
                             &prompt_text,
                             &image_marker,
-                            self.output_pad.min(1),
                         );
                     }
                 }

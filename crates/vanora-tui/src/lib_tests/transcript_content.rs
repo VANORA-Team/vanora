@@ -820,7 +820,7 @@ fn summary_card_hint_names_the_configured_expand_key_in_lowercase() {
 fn submitted_skill_commands_render_as_collapsed_skill_cards() {
     init_test_theme();
     let mut app = test_app();
-    run::append_submitted_prompt(&mut app.transcript, "/skill:review check the diff", "", 0);
+    run::append_submitted_prompt(&mut app.transcript, "/skill:review check the diff", "");
 
     let (rows, _, hits) = render_summary_cards(&app);
     let collapsed = rows.join("\n");
@@ -927,7 +927,7 @@ fn resumed_skill_blocks_render_as_skill_cards_without_their_xml_tags() {
 fn prompts_that_are_not_skill_invocations_stay_user_messages() {
     init_test_theme();
     let mut app = test_app();
-    run::append_submitted_prompt(&mut app.transcript, "a plain prompt", "", 0);
+    run::append_submitted_prompt(&mut app.transcript, "a plain prompt", "");
     let (rows, _, _) = render_summary_cards(&app);
     let text = rows.join("\n");
     assert!(text.contains("a plain prompt"), "{text}");
@@ -1139,8 +1139,8 @@ fn a_tool_card_preview_paints_thumbnail_cells_the_placement_can_read() {
     assert!(!rows.is_empty(), "the expanded card paints the preview");
     assert!(
         rows.iter()
-            .all(|row| row.column == 1 && row.cells.len() == 27),
-        "every thumbnail row paints 27 half-block cells from the card's inset column"
+            .all(|row| row.column == 0 && row.cells.len() == 27),
+        "cached thumbnails start before the shared output margin is applied"
     );
 }
 
@@ -1407,4 +1407,62 @@ fn assistant_text_trims_trailing_blank_rows_before_a_tool_card() {
             .iter()
             .all(|row| row.trim().is_empty())
     );
+}
+
+#[test]
+fn replay_keeps_one_margin_and_one_spacer_between_message_and_tool_blocks() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.output_pad = 1;
+    app.scrollbar_mode = preferences::ScrollbarMode::Hidden;
+    let transcript = &mut app.transcript;
+    append_user_transcript_message(transcript, "User prompt", "");
+    append_assistant_content(transcript, &json!({ "text": "\nBefore tools.\n\n\n" }));
+    for id in ["first", "second"] {
+        transcript.record_tool_start(id.to_owned(), "read".to_owned(), json!({ "path": id }));
+        transcript.record_tool_end(id, "data".to_owned(), false, None, None);
+    }
+    append_assistant_content(transcript, &json!({ "text": "After tools.\n\n" }));
+
+    let width = 60;
+    let height = 24;
+    let buffer = draw_frame_buffer(&app, &tabs, width, height);
+    let rows = frame_rows(&buffer, width, height);
+    let row = |needle| {
+        rows.iter()
+            .position(|text| text.contains(needle))
+            .expect("fixture text is visible")
+    };
+    let user = row("User prompt");
+    let before = row("Before tools.");
+    let first_tool = row("read first");
+    let second_tool = row("read second");
+    let after = row("After tools.");
+    assert_eq!(
+        [before, first_tool, second_tool, after],
+        [user + 3, user + 6, user + 10, user + 13],
+        "{rows:?}"
+    );
+    for (row, text) in [
+        (user, "User prompt"),
+        (before, "Before tools."),
+        (first_tool, "read first"),
+        (second_tool, "read second"),
+        (after, "After tools."),
+    ] {
+        assert_eq!(strip_ansi(&rows[row]).trim_end(), format!(" {text}"));
+    }
+    for (row, token) in [(user, "userMessageBg"), (first_tool, "toolSuccessBg")] {
+        for column in [0, width - 1] {
+            assert_eq!(
+                buffer[(column, row as u16)].bg,
+                theme::color(token).expect("fixture background")
+            );
+        }
+    }
 }
