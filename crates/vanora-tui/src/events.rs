@@ -26,6 +26,10 @@ pub(crate) enum UiEvent {
     TabResumed {
         result: Box<ResumedSessionResult>,
     },
+    /// A server-backed session connected off the event loop, ready to become a tab.
+    RemoteTabResumed {
+        result: Box<std::result::Result<Tab, String>>,
+    },
     /// A branch created and loaded off the event loop, ready to become a tab.
     BranchedTabReady {
         result: Box<ResumedSessionResult>,

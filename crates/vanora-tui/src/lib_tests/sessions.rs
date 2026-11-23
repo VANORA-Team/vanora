@@ -1398,7 +1398,7 @@ fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
         assert!(handle_tui_resume_command(
             &mut app,
             3,
-            Some(&store),
+            ResumeListSource::Local(&store),
             Some(directory.path().to_path_buf()),
             Some(created[0]),
             &event_tx,

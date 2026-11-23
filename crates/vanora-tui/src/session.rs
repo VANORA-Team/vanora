@@ -184,6 +184,34 @@ impl SessionMode {
         }
     }
 
+    /// Connects a server-backed tab to an existing session. The server resumes
+    /// its worker on attach and streams the session's history to the tab.
+    pub(crate) async fn create_remote_tab(
+        &self,
+        id: usize,
+        session_id: SessionId,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<Tab> {
+        match self {
+            Self::Local(_) => bail!("local tabs resume through load_resumed_session"),
+            Self::Remote(remote) => {
+                let connection = remote
+                    .client
+                    .connect_session(&session_id.to_string())
+                    .await?;
+                Ok(Tab::new_remote(
+                    id,
+                    connection,
+                    remote.client.clone(),
+                    remote.access.clone(),
+                    remote.model_autocomplete_items.clone(),
+                    remote.keymap.clone(),
+                    event_tx,
+                ))
+            }
+        }
+    }
+
     /// Builds the tab around a session that was already loaded off the event loop.
     pub(crate) fn create_tab_from_resumed(
         &self,

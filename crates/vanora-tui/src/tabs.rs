@@ -624,6 +624,34 @@ pub(crate) fn place_resumed_tab(
     }
 }
 
+/// Places a remote tab that already reserved its tab id, or reports the failure on the tab
+/// that asked for the resume.
+pub(crate) fn place_remote_resumed_tab(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    requester: usize,
+    placed: std::result::Result<Tab, String>,
+) {
+    match placed {
+        Ok(tab) => {
+            if let Some(requesting_tab) = tabs
+                .iter_mut()
+                .find(|tab| tab.id == requester)
+                .filter(|tab| tab.app.status == RESUME_LOADING_STATUS)
+            {
+                requesting_tab.app.status.clear();
+            }
+            tabs.push(tab);
+            *active_tab = tabs.len() - 1;
+        }
+        Err(error) => {
+            if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                requesting_tab.app.status = format!("Could not resume session: {error}");
+            }
+        }
+    }
+}
+
 pub(crate) fn reset_double_key_timers(app: &mut App) {
     app.last_ctrl_c = None;
     app.last_escape = None;

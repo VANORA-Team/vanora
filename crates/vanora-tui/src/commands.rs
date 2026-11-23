@@ -816,10 +816,16 @@ fn request_session_picker(
     });
 }
 
+/// Where `/resume` lists sessions from: this machine's store or a server.
+pub(crate) enum ResumeListSource<'a> {
+    Local(&'a SessionStore),
+    Remote(&'a RemoteServerClient),
+}
+
 pub(crate) fn handle_tui_resume_command(
     app: &mut App,
     tab_id: usize,
-    store: Option<&SessionStore>,
+    source: ResumeListSource<'_>,
     current_dir: Option<PathBuf>,
     current_session: Option<SessionId>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -846,23 +852,77 @@ pub(crate) fn handle_tui_resume_command(
         clear_submitted_command(app, prompt);
         return true;
     }
-    let Some(store) = store else {
-        app.status = "Resume is available for local tabs".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    };
     app.session_picker_request_id = app.session_picker_request_id.wrapping_add(1).max(1);
     app.status = SESSION_PICKER_LOADING_STATUS.to_owned();
-    request_session_picker(
-        tab_id,
-        store.clone(),
-        app.session_picker_request_id,
-        current_dir,
-        current_session,
-        event_tx,
-    );
+    match source {
+        ResumeListSource::Local(store) => request_session_picker(
+            tab_id,
+            store.clone(),
+            app.session_picker_request_id,
+            current_dir,
+            current_session,
+            event_tx,
+        ),
+        ResumeListSource::Remote(client) => request_remote_session_picker(
+            tab_id,
+            client.clone(),
+            app.session_picker_request_id,
+            current_session,
+            event_tx,
+        ),
+    }
     clear_submitted_command(app, prompt);
     true
+}
+
+/// Lists the server's sessions for the `/resume` picker off the event loop.
+fn request_remote_session_picker(
+    tab_id: usize,
+    client: RemoteServerClient,
+    request_id: u64,
+    current_session: Option<SessionId>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let listed = client
+            .list_session_summaries()
+            .await
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter(|item| item.archived_at_ms.is_none())
+                    .filter_map(|item| {
+                        item.session_id
+                            .parse::<SessionId>()
+                            .ok()
+                            .map(|id| SessionPickerItem {
+                                id,
+                                name: item
+                                    .session_name
+                                    .clone()
+                                    .unwrap_or_else(|| "(unnamed)".to_owned()),
+                                display_name: item.session_name,
+                                entries: item.entry_count,
+                                cwd: None,
+                                last_message_at_ms: Some(item.created_at_ms),
+                                path: None,
+                                parent_session: None,
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| format!("{error:#}"));
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::SessionsLoaded {
+                request_id,
+                current_dir: None,
+                current_session,
+                result: listed,
+            },
+        ));
+    });
 }
 
 pub(crate) fn handle_tui_clone_command(
