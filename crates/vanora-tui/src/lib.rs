@@ -372,9 +372,10 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
             app.team_tasks.len()
         )),
     ])];
-    lines.push(text::line(vec![
-        text::span(theme::fg("accent"), "Sessions"),
-    ]));
+    lines.push(text::line(vec![text::span(
+        theme::fg("accent"),
+        "Sessions",
+    )]));
     if app.team_sessions.is_empty() {
         lines.push(text::line(vec![
             text::plain("  "),
@@ -387,9 +388,7 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
             text::plain(session.id.clone()),
         ]));
     }
-    lines.push(text::line(vec![
-        text::span(theme::fg("accent"), "Tasks"),
-    ]));
+    lines.push(text::line(vec![text::span(theme::fg("accent"), "Tasks")]));
     if app.team_tasks.is_empty() {
         lines.push(text::line(vec![
             text::plain("  "),
@@ -410,7 +409,10 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
         if !task.depends_on.is_empty() {
             lines.push(text::line(vec![
                 text::plain("    "),
-                text::span(theme::fg("dim"), format!("depends: {}", task.depends_on.join(", "))),
+                text::span(
+                    theme::fg("dim"),
+                    format!("depends: {}", task.depends_on.join(", ")),
+                ),
             ]));
         }
     }
@@ -436,18 +438,6 @@ pub(crate) fn render_sidebar_preview(app: &App) -> Vec<Line<'static>> {
     }
     lines
 }
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[cfg(test)]
 mod perf_bench;

@@ -89,7 +89,6 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use codemode::WorkflowCellSnapshot;
 pub use classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierBoolCriteria, ClassifierChoiceQuestion,
     ClassifierCompat, ClassifierContext, ClassifierCost, ClassifierCostTier, ClassifierFuture,
@@ -99,6 +98,7 @@ pub use classifier::{
     ClassifierResult, ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage,
     ClassifierUsageCost,
 };
+pub use codemode::WorkflowCellSnapshot;
 pub use control::*;
 pub use events::*;
 pub use export_html::{export_saved_session_html, write_session_html};
@@ -187,17 +187,16 @@ pub use subagent_request::{
 };
 pub use subagent_runtime::{
     BackgroundSubagentKind, BackgroundSubagentMessageOutcome, BackgroundSubagentSnapshot,
-    BackgroundSubagentStatus,
-    MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS, MAX_PARALLEL_SUBAGENTS,
-    MAX_SUBAGENT_TASKS, SubagentExecutionResult, SubagentStepSnapshot, SubagentStepStatus,
-    execute_subagent_invocation,
+    BackgroundSubagentStatus, MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS,
+    MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_TASKS, SubagentExecutionResult, SubagentStepSnapshot,
+    SubagentStepStatus, execute_subagent_invocation,
 };
-pub use team::{TeamSession, TeamTask};
 pub use subagents::{
     AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation, SubagentModelSource,
     SubagentModels, SubagentRoleModel, available_subagents_prompt, discover_agents,
     strip_subagent_catalog, validate_definition_isolation,
 };
+pub use team::{TeamSession, TeamTask};
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
     LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
