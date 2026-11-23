@@ -539,17 +539,12 @@ mod tests {
         let mut app = test_app();
         app.todo_state
             .execute(&serde_json::json!({
-                "action": "add",
-                "title": "Wire the footer",
-                "details": "Two rows"
+                "todos": [
+                    {"title": "Wire the footer", "details": "Two rows", "status": "completed"},
+                    {"title": "Render the status row", "status": "pending"}
+                ]
             }))
-            .expect("first TODO");
-        app.todo_state
-            .execute(&serde_json::json!({ "action": "add", "title": "Render the status row" }))
-            .expect("second TODO");
-        app.todo_state
-            .execute(&serde_json::json!({ "action": "update", "id": 1, "status": "completed" }))
-            .expect("completed TODO");
+            .expect("TODO list");
         app
     }
 
@@ -612,29 +607,29 @@ mod tests {
 
     fn progress_panel_fixtures() -> Vec<(String, App)> {
         let mut plan = goal_app();
-        for index in 1..=8u64 {
-            let details = if index == 1 { "first detail" } else { "" };
-            plan.todo_state
-                .execute(&serde_json::json!({
-                    "action": "add",
+        let todos = (1..=8u64)
+            .map(|index| {
+                // One step at a time may be in progress.
+                let status = if index == 1 {
+                    "in_progress"
+                } else if index % 3 == 0 {
+                    "completed"
+                } else if index % 3 == 2 {
+                    "blocked"
+                } else {
+                    "pending"
+                };
+                let details = (index == 1).then_some("first detail");
+                serde_json::json!({
                     "title": format!("Step {index}"),
-                    "details": details
-                }))
-                .expect("TODO");
-            let status = match index % 3 {
-                0 => "completed",
-                1 => "in_progress",
-                2 => "blocked",
-                _ => "pending",
-            };
-            plan.todo_state
-                .execute(&serde_json::json!({
-                    "action": "update",
-                    "id": index,
+                    "details": details,
                     "status": status,
-                }))
-                .expect("TODO status");
-        }
+                })
+            })
+            .collect::<Vec<_>>();
+        plan.todo_state
+            .execute(&serde_json::json!({ "todos": todos }))
+            .expect("TODO list");
         vec![
             ("no goal".to_owned(), test_app()),
             ("goal".to_owned(), goal_app()),

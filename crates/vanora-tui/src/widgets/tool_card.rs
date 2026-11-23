@@ -115,10 +115,9 @@ fn collapsed(
             .map(|line| styled_row(output_style, sanitize_terminal_text(line)))
             .collect::<Vec<_>>()
     };
-    let is_todo_list =
-        detail.name == "todo" && detail.input.get("action").and_then(Value::as_str) == Some("list");
+    let is_todo_list = detail.name == "todo";
     let (preview_start_notice, preview_lines, more_notice) = if is_todo_list {
-        collapsed_todo_list_preview(output_preview, output_style).map_or_else(
+        collapsed_todo_list_preview(&detail.input, output_style).map_or_else(
             || {
                 (
                     None,
@@ -758,38 +757,53 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Render the checklist a `todo` call submitted. The list is the tool's input, so the
+/// preview never depends on the wording of the tool result.
 pub(crate) fn collapsed_todo_list_preview(
-    output: &str,
+    input: &Value,
     style: Style,
 ) -> Option<(Vec<Line<'static>>, usize)> {
     const MAX_VISIBLE_ITEMS: usize = 5;
 
-    let mut output_lines = output.lines();
-    let heading = output_lines.next()?;
-    if heading == "No TODO items." {
-        return Some((vec![styled_row(style, sanitize_terminal_text(heading))], 0));
+    let todos = input.get("todos")?.as_array()?;
+    if todos.is_empty() {
+        return Some((vec![styled_row(style, "No TODO items.".to_owned())], 0));
     }
-    if !heading.starts_with("TODOs (") || !heading.ends_with(" completed):") {
-        return None;
-    }
-
-    let mut preview = vec![styled_row(style, sanitize_terminal_text(heading))];
-    let mut visible_items = 0;
+    let completed = todos
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("completed"))
+        .count();
+    let heading = format!("TODOs ({completed}/{} completed):", todos.len());
+    let mut preview = vec![styled_row(style, heading)];
     let mut omitted_items = 0;
-    let mut include_details = false;
-    for line in output_lines {
-        if line.starts_with("- [") {
-            if visible_items < MAX_VISIBLE_ITEMS {
-                visible_items += 1;
-                preview.push(styled_row(style, sanitize_terminal_text(line)));
-                include_details = true;
-            } else {
-                omitted_items += 1;
-                include_details = false;
-            }
-        } else if include_details {
-            preview.push(styled_row(style, sanitize_terminal_text(line)));
+    for item in todos.iter().take(MAX_VISIBLE_ITEMS) {
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let marker = match item.get("status").and_then(Value::as_str) {
+            Some("completed") => "x",
+            Some("in_progress") => "~",
+            Some("blocked") => "!",
+            _ => " ",
+        };
+        let shown = match item.get("activeForm").and_then(Value::as_str) {
+            Some(active) if marker == "~" => active,
+            _ => title,
+        };
+        preview.push(styled_row(
+            style,
+            sanitize_terminal_text(&format!("- [{marker}] {shown}")),
+        ));
+        if let Some(details) = item.get("details").and_then(Value::as_str) {
+            preview.push(styled_row(
+                style,
+                sanitize_terminal_text(&format!("  {details}")),
+            ));
         }
+    }
+    if todos.len() > MAX_VISIBLE_ITEMS {
+        omitted_items = todos.len() - MAX_VISIBLE_ITEMS;
     }
     Some((preview, omitted_items))
 }
@@ -2519,6 +2533,40 @@ mod tests {
         detail
     }
 
+    fn row_text(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn the_todo_preview_shows_the_active_form_while_a_step_runs() {
+        let input = json!({"todos": [
+            {"title": "Run the tests", "activeForm": "Running the tests", "status": "in_progress"},
+            {"title": "Write the note", "status": "pending"}
+        ]});
+        let (lines, omitted) =
+            collapsed_todo_list_preview(&input, Style::default()).expect("the checklist renders");
+        let rows = lines.iter().map(row_text).collect::<Vec<_>>();
+        assert_eq!(rows[0], "TODOs (0/2 completed):");
+        assert_eq!(rows[1], "- [~] Running the tests");
+        assert_eq!(rows[2], "- [ ] Write the note");
+        assert_eq!(omitted, 0);
+    }
+
+    #[test]
+    fn the_todo_preview_keeps_five_steps_and_counts_the_rest() {
+        let todos = (1..=7)
+            .map(|index| json!({"title": format!("Step {index}"), "status": "pending"}))
+            .collect::<Vec<_>>();
+        let (lines, omitted) =
+            collapsed_todo_list_preview(&json!({"todos": todos}), Style::default())
+                .expect("the checklist renders");
+        assert_eq!(lines.len(), 6, "a heading and five steps");
+        assert_eq!(omitted, 2);
+    }
+
     fn fixtures() -> Vec<(&'static str, ToolCallDetails)> {
         let numbered = |count: usize| {
             (1..=count)
@@ -2538,13 +2586,25 @@ mod tests {
         let mut truncated = with_output(truncated, "tail one\ntail two");
         truncated.preview_details =
             Some(json!({"truncation": {"truncated": true, "omittedBytes": 4096}}));
-        let mut todo = tool_detail("todo", json!({"action": "list"}));
-        todo.output = Some(
-            "TODOs (2/7 completed):\n- [x] 1. Done item\n  details for one\n- [ ] 2. Second item\n- [ ] 3. Third item\n- [ ] 4. Fourth item\n- [ ] 5. Fifth item\n- [ ] 6. Sixth item\n- [ ] 7. Seventh item"
-                .to_owned(),
+        let todo_titles = [
+            ("Done item", "completed"),
+            ("Second item", "pending"),
+            ("Third item", "pending"),
+            ("Fourth item", "pending"),
+            ("Fifth item", "pending"),
+            ("Sixth item", "pending"),
+            ("Seventh item", "completed"),
+        ];
+        let mut todo = tool_detail(
+            "todo",
+            json!({"todos": todo_titles
+                .iter()
+                .map(|(title, status)| json!({"title": title, "status": status}))
+                .collect::<Vec<_>>()}),
         );
-        let mut todo_empty = tool_detail("todo", json!({"action": "list"}));
-        todo_empty.output = Some("No TODO items.".to_owned());
+        todo.output = Some("Plan updated · 7 steps (2 completed, 5 pending)".to_owned());
+        let mut todo_empty = tool_detail("todo", json!({"todos": []}));
+        todo_empty.output = Some("Plan updated · no steps".to_owned());
         let edit_diff = json!({
             "editDiff": {
                 "path": "src/lib.rs",
@@ -2728,35 +2788,41 @@ mod tests {
     }
 
     /// The ANSI collapsed previews these rows replaced, frozen as the oracle reference.
-    fn legacy_collapsed_todo_list_preview(output: &str) -> Option<(Vec<&str>, usize)> {
+    fn legacy_collapsed_todo_list_preview(input: &Value) -> Option<(Vec<String>, usize)> {
         const MAX_VISIBLE_ITEMS: usize = 5;
 
-        let mut output_lines = output.lines();
-        let heading = output_lines.next()?;
-        if heading == "No TODO items." {
-            return Some((vec![heading], 0));
+        let todos = input.get("todos")?.as_array()?;
+        if todos.is_empty() {
+            return Some((vec!["No TODO items.".to_owned()], 0));
         }
-        if !heading.starts_with("TODOs (") || !heading.ends_with(" completed):") {
-            return None;
-        }
-
-        let mut preview = vec![heading];
-        let mut visible_items = 0;
+        let completed = todos
+            .iter()
+            .filter(|item| item.get("status").and_then(Value::as_str) == Some("completed"))
+            .count();
+        let mut preview = vec![format!("TODOs ({completed}/{} completed):", todos.len())];
         let mut omitted_items = 0;
-        let mut include_details = false;
-        for line in output_lines {
-            if line.starts_with("- [") {
-                if visible_items < MAX_VISIBLE_ITEMS {
-                    visible_items += 1;
-                    preview.push(line);
-                    include_details = true;
-                } else {
-                    omitted_items += 1;
-                    include_details = false;
-                }
-            } else if include_details {
-                preview.push(line);
+        for item in todos.iter().take(MAX_VISIBLE_ITEMS) {
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let marker = match item.get("status").and_then(Value::as_str) {
+                Some("completed") => "x",
+                Some("in_progress") => "~",
+                Some("blocked") => "!",
+                _ => " ",
+            };
+            let shown = match item.get("activeForm").and_then(Value::as_str) {
+                Some(active) if marker == "~" => active,
+                _ => title,
+            };
+            preview.push(format!("- [{marker}] {shown}"));
+            if let Some(details) = item.get("details").and_then(Value::as_str) {
+                preview.push(format!("  {details}"));
             }
+        }
+        if todos.len() > MAX_VISIBLE_ITEMS {
+            omitted_items = todos.len() - MAX_VISIBLE_ITEMS;
         }
         Some((preview, omitted_items))
     }
@@ -3035,19 +3101,14 @@ mod tests {
                 .take(3)
                 .map(|line| (*line).to_owned())
                 .collect::<Vec<_>>();
-            let is_todo_list = detail.name == "todo"
-                && detail.input.get("action").and_then(Value::as_str) == Some("list");
+            let is_todo_list = detail.name == "todo";
             let (preview_start_notice, preview_lines, more_notice) = if is_todo_list {
                 if let Some((preview, omitted_items)) =
-                    legacy_collapsed_todo_list_preview(output_preview)
+                    legacy_collapsed_todo_list_preview(&detail.input)
                 {
                     let more_notice =
                         (omitted_items > 0).then(|| format!("… {omitted_items} more TODO item(s)"));
-                    (
-                        None,
-                        preview.into_iter().map(str::to_owned).collect(),
-                        more_notice,
-                    )
+                    (None, preview, more_notice)
                 } else {
                     let more_notice = (remaining_lines > 0)
                         .then(|| legacy_more_lines_hint(remaining_lines, tool_details_key));

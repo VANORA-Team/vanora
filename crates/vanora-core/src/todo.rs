@@ -25,15 +25,6 @@ impl TodoStatus {
             _ => bail!("TODO status must be pending, in_progress, completed, or blocked"),
         }
     }
-
-    fn marker(self) -> &'static str {
-        match self {
-            Self::Pending => " ",
-            Self::InProgress => "~",
-            Self::Completed => "x",
-            Self::Blocked => "!",
-        }
-    }
 }
 
 /// One stable, session-scoped TODO record.
@@ -42,6 +33,9 @@ impl TodoStatus {
 pub struct TodoItem {
     pub id: u64,
     pub title: String,
+    /// Present-tense label shown while the item is in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
     #[serde(default)]
@@ -62,95 +56,77 @@ impl TodoState {
         &self.items
     }
 
-    /// Apply one strict JSON action and return a user-visible summary.
+    /// Replace the list with the caller's steps and return a one-line summary.
     ///
-    /// Actions are `add`, `list`, `update`, `remove`, and `clear`. Updates can
-    /// change the title, details, or status without replacing the item ID.
+    /// The caller always sends the complete list, so no step has an addressable ID: the
+    /// stored IDs are only there to keep the rendered list stable between calls.
     pub fn execute(&mut self, input: &Value) -> Result<String> {
         let object = input
             .as_object()
-            .ok_or_else(|| anyhow::anyhow!("TODO action must be a JSON object"))?;
-        let action = required_string(object, "action")?;
+            .ok_or_else(|| anyhow::anyhow!("TODO call must be a JSON object"))?;
+        allow_fields(object, &["todos"])?;
+        let entries = object
+            .get("todos")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("TODO call must provide a `todos` array"))?;
 
-        match action {
-            "add" => {
-                allow_fields(object, &["action", "title", "details"])?;
-                let title = nonempty_string(object, "title")?.to_owned();
-                let details = optional_string(object, "details")?;
-                let id = self.allocate_id()?;
-                self.items.push(TodoItem {
-                    id,
-                    title: title.clone(),
-                    details,
-                    status: TodoStatus::Pending,
-                });
-                Ok(format!("Added TODO #{id}: {title}"))
+        let mut parsed = Vec::with_capacity(entries.len());
+        let mut in_progress = 0;
+        for (index, entry) in entries.iter().enumerate() {
+            let entry = entry.as_object().ok_or_else(|| {
+                anyhow::anyhow!("TODO item {index} must be an object with a title and a status")
+            })?;
+            allow_fields(entry, &["title", "activeForm", "details", "status"])?;
+            let title = nonempty_string(entry, "title")?.to_owned();
+            let status = TodoStatus::parse(required_string(entry, "status")?)?;
+            if status == TodoStatus::InProgress {
+                in_progress += 1;
             }
-            "list" => {
-                allow_fields(object, &["action"])?;
-                Ok(self.format_list())
-            }
-            "update" => {
-                allow_fields(object, &["action", "id", "title", "details", "status"])?;
-                let id = required_id(object)?;
-                let title = object
-                    .get("title")
-                    .map(|_| nonempty_string(object, "title").map(str::to_owned))
-                    .transpose()?;
-                let details = object
-                    .get("details")
-                    .map(|_| optional_string(object, "details"))
-                    .transpose()?;
-                let status = object
-                    .get("status")
-                    .map(|_| required_string(object, "status").and_then(TodoStatus::parse))
-                    .transpose()?;
-                if title.is_none() && details.is_none() && status.is_none() {
-                    bail!("TODO update must provide title, details, or status");
-                }
-                let item = self
-                    .items
-                    .iter_mut()
-                    .find(|item| item.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("TODO item #{id} does not exist"))?;
-                if let Some(title) = title {
-                    item.title = title;
-                }
-                if let Some(details) = details {
-                    item.details = details;
-                }
-                if let Some(status) = status {
-                    item.status = status;
-                }
-                Ok(format!("Updated TODO #{id}: {}", item.title))
-            }
-            "remove" => {
-                allow_fields(object, &["action", "id"])?;
-                let id = required_id(object)?;
-                let index = self
-                    .items
-                    .iter()
-                    .position(|item| item.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("TODO item #{id} does not exist"))?;
-                let item = self.items.remove(index);
-                Ok(format!("Removed TODO #{id}: {}", item.title))
-            }
-            "clear" => {
-                allow_fields(object, &["action"])?;
-                let count = self.items.len();
-                self.items.clear();
-                Ok(format!("Cleared {count} TODO item(s)."))
-            }
-            unknown => bail!(
-                "unknown TODO action {unknown:?}; expected add, list, update, remove, or clear"
-            ),
+            parsed.push((
+                title,
+                optional_string(entry, "activeForm")?,
+                optional_string(entry, "details")?,
+                status,
+            ));
         }
+        if in_progress > 1 {
+            bail!("at most one TODO item may be in progress; {in_progress} were given");
+        }
+
+        self.replace(parsed)?;
+        Ok(self.summary())
+    }
+
+    /// Rebuild the list, keeping the ID of an item whose title did not change.
+    fn replace(
+        &mut self,
+        entries: Vec<(String, Option<String>, Option<String>, TodoStatus)>,
+    ) -> Result<()> {
+        let previous = std::mem::take(&mut self.items);
+        for (title, active_form, details, status) in entries {
+            let kept = previous
+                .iter()
+                .position(|item| item.title == title)
+                .map(|index| previous[index].id);
+            let id = match kept {
+                Some(id) => id,
+                None => self.allocate_id()?,
+            };
+            self.items.push(TodoItem {
+                id,
+                title,
+                active_form,
+                details,
+                status,
+            });
+        }
+        Ok(())
     }
 
     fn allocate_id(&mut self) -> Result<u64> {
-        // `next_id` is persisted, but also treat the records as authoritative
-        // when loading an older or hand-edited session that omitted it or set
-        // it behind an existing item. Otherwise an add could reuse a live ID.
+        // `next_id` is persisted, but also treat the records as authoritative when loading
+        // an older or hand-edited session that omitted it or set it behind an existing
+        // item. Otherwise a new step could reuse a live ID.
         let after_existing = self
             .items
             .iter()
@@ -166,29 +142,34 @@ impl TodoState {
         Ok(id)
     }
 
-    fn format_list(&self) -> String {
+    fn summary(&self) -> String {
         if self.items.is_empty() {
-            return "No TODO items.".to_owned();
+            return "Plan updated · no steps".to_owned();
         }
-        let completed = self
-            .items
-            .iter()
-            .filter(|item| item.status == TodoStatus::Completed)
-            .count();
-        let mut output = format!("TODOs ({completed}/{} completed):", self.items.len());
-        for item in &self.items {
-            output.push_str(&format!(
-                "\n- [{}] #{} {}",
-                item.status.marker(),
-                item.id,
-                item.title
-            ));
-            if let Some(details) = &item.details {
-                output.push_str("\n  ");
-                output.push_str(details);
+        let count = |status: TodoStatus| {
+            self.items
+                .iter()
+                .filter(|item| item.status == status)
+                .count()
+        };
+        let mut parts = Vec::new();
+        for (status, label) in [
+            (TodoStatus::InProgress, "in progress"),
+            (TodoStatus::Completed, "completed"),
+            (TodoStatus::Blocked, "blocked"),
+            (TodoStatus::Pending, "pending"),
+        ] {
+            let count = count(status);
+            if count > 0 {
+                parts.push(format!("{count} {label}"));
             }
         }
-        output
+        format!(
+            "Plan updated · {} step{} ({})",
+            self.items.len(),
+            if self.items.len() == 1 { "" } else { "s" },
+            parts.join(", ")
+        )
     }
 }
 
@@ -219,15 +200,6 @@ fn optional_string(object: &Map<String, Value>, field: &str) -> Result<Option<St
     }
 }
 
-fn required_id(object: &Map<String, Value>) -> Result<u64> {
-    object
-        .get("id")
-        .ok_or_else(|| anyhow::anyhow!("TODO action is missing required field \"id\""))?
-        .as_u64()
-        .filter(|id| *id > 0)
-        .ok_or_else(|| anyhow::anyhow!("TODO action field \"id\" must be a positive integer"))
-}
-
 fn allow_fields(object: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
     if let Some(field) = object
         .keys()
@@ -236,4 +208,119 @@ fn allow_fields(object: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
         bail!("unexpected TODO action field {field:?}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn replace(state: &mut TodoState, todos: Value) -> Result<String> {
+        state.execute(&json!({ "todos": todos }))
+    }
+
+    #[test]
+    fn a_call_replaces_the_whole_list_and_keeps_the_steps_that_did_not_change() {
+        let mut state = TodoState::default();
+        replace(
+            &mut state,
+            json!([
+                {"title": "Read", "status": "completed"},
+                {"title": "Write", "status": "in_progress"},
+            ]),
+        )
+        .unwrap();
+        let ids = state.items().iter().map(|item| item.id).collect::<Vec<_>>();
+        assert_eq!(ids, vec![1, 2]);
+
+        replace(
+            &mut state,
+            json!([
+                {"title": "Write", "status": "completed"},
+                {"title": "Test", "status": "pending"},
+            ]),
+        )
+        .unwrap();
+        let items = state.items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Write");
+        assert_eq!(items[0].id, 2, "an unchanged title keeps its id");
+        assert_eq!(items[1].id, 3, "a new step takes the next id");
+    }
+
+    #[test]
+    fn an_empty_list_clears_the_checklist() {
+        let mut state = TodoState::default();
+        replace(&mut state, json!([{"title": "One", "status": "pending"}])).unwrap();
+        let summary = replace(&mut state, json!([])).unwrap();
+        assert!(state.items().is_empty());
+        assert_eq!(summary, "Plan updated · no steps");
+    }
+
+    #[test]
+    fn two_steps_cannot_be_in_progress_at_once() {
+        let mut state = TodoState::default();
+        let error = replace(
+            &mut state,
+            json!([
+                {"title": "One", "status": "in_progress"},
+                {"title": "Two", "status": "in_progress"},
+            ]),
+        )
+        .expect_err("two in-progress steps are rejected");
+        assert!(error.to_string().contains("at most one"), "{error:#}");
+        assert!(state.items().is_empty(), "a rejected list changes nothing");
+    }
+
+    #[test]
+    fn a_step_needs_a_title_a_status_and_no_unknown_fields() {
+        let mut state = TodoState::default();
+        let missing_title = replace(&mut state, json!([{"status": "pending"}]))
+            .expect_err("a step without a title is rejected");
+        assert!(
+            missing_title.to_string().contains("title"),
+            "{missing_title:#}"
+        );
+
+        let missing_status = replace(&mut state, json!([{"title": "One"}]))
+            .expect_err("a step without a status is rejected");
+        assert!(
+            missing_status.to_string().contains("status"),
+            "{missing_status:#}"
+        );
+
+        let unknown = replace(
+            &mut state,
+            json!([{"title": "One", "status": "pending", "owner": "me"}]),
+        )
+        .expect_err("an unknown field is rejected");
+        assert!(unknown.to_string().contains("owner"), "{unknown:#}");
+
+        let bad_status = replace(&mut state, json!([{"title": "One", "status": "doing"}]))
+            .expect_err("an unknown status is rejected");
+        assert!(bad_status.to_string().contains("status"), "{bad_status:#}");
+    }
+
+    #[test]
+    fn the_summary_counts_the_states_and_the_active_form_is_kept() {
+        let mut state = TodoState::default();
+        let summary = replace(
+            &mut state,
+            json!([
+                {"title": "Run the tests", "activeForm": "Running the tests", "status": "in_progress"},
+                {"title": "Write the note", "status": "completed"},
+                {"title": "Ship it", "status": "blocked"},
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            summary,
+            "Plan updated · 3 steps (1 in progress, 1 completed, 1 blocked)"
+        );
+        assert_eq!(
+            state.items()[0].active_form.as_deref(),
+            Some("Running the tests")
+        );
+        assert_eq!(state.items()[1].active_form, None);
+    }
 }

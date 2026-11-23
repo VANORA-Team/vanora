@@ -589,27 +589,32 @@ fn goal_panel_fixtures() -> Vec<(&'static str, App)> {
 }
 
 fn app_with_todos(count: usize) -> App {
-    let statuses = ["pending", "in_progress", "completed", "blocked"];
     let mut app = test_app();
-    for index in 0..count {
-        app.todo_state
-            .execute(&json!({"action": "add", "title": format!("plan step {index}")}))
-            .expect("add a plan step");
-        app.todo_state
-            .execute(&json!({
-                "action": "update",
-                "id": index + 1,
-                "status": statuses[index % statuses.len()],
-            }))
-            .expect("set the plan step status");
+    if count == 0 {
+        return app;
     }
-    if count > 1 {
-        app.todo_state
-            .execute(&json!({"action": "update", "id": 2, "details": "needs a review"}))
-            .expect("add plan step details");
-    }
+    // Only one step may be in progress; the rest cycle through the other states.
+    let todos = (0..count)
+        .map(|index| {
+            let status = if index == 1 {
+                "in_progress"
+            } else if index > 0 && index % 4 == 0 {
+                "completed"
+            } else if index > 0 && index % 5 == 0 {
+                "blocked"
+            } else {
+                "pending"
+            };
+            let details = (index == 1).then_some("needs a review");
+            json!({"title": format!("plan step {index}"), "status": status, "details": details})
+        })
+        .collect::<Vec<_>>();
+    app.todo_state
+        .execute(&json!({ "todos": todos }))
+        .expect("replace the plan steps");
     app
 }
+
 
 fn todos_panel_fixtures() -> Vec<(&'static str, App)> {
     let mut scrolled = app_with_todos(12);
