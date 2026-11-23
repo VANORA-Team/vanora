@@ -108,7 +108,7 @@ pub(crate) fn jump_to_latest_press(
     if !hit.is_some_and(|hit| hit.contains(mouse)) {
         return false;
     }
-    app.scroll_from_bottom = 0;
+    app.follow_output();
     true
 }
 

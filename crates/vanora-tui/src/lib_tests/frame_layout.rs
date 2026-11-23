@@ -226,28 +226,40 @@ fn the_jump_to_latest_label_stops_short_of_the_scrollbar_column() {
 
 #[test]
 fn a_left_press_on_the_jump_to_latest_label_scrolls_to_the_end() {
-    let hit = Some(JumpToLatestHit {
-        row: 18,
-        column: 10,
-        width: 9,
-    });
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Running,
+    )];
     let mut app = scrollable_app();
-    app.scroll_from_bottom = 5;
+    app.state = RunState::Running;
+    let (latest, drawn) = draw_rows(&app, &tabs, 80, 24);
+    app.document_rows = drawn.document_rows;
+    app.transcript_rows = drawn.painted_rows;
+    app.set_transcript_scroll(5);
+    assert!(app.transcript_frozen_row.is_some());
 
-    let on_label = mouse_event(MouseEventKind::Down(MouseButton::Left), 18, 12);
-    assert!(jump_to_latest_press(&mut app, hit, on_label));
-    assert_eq!(
-        app.scroll_from_bottom, 0,
-        "the press follows the newest output"
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let hit = drawn
+        .jump_to_latest
+        .expect("scrolled transcript has a label");
+    let beside = mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.row,
+        hit.column + hit.width,
     );
-
-    app.scroll_from_bottom = 5;
-    let beside = mouse_event(MouseEventKind::Down(MouseButton::Left), 18, 20);
-    assert!(
-        !jump_to_latest_press(&mut app, hit, beside),
-        "a press beside the label falls through to the transcript"
-    );
+    assert!(!jump_to_latest_press(&mut app, Some(hit), beside));
     assert_eq!(app.scroll_from_bottom, 5);
+
+    let on_label = mouse_event(MouseEventKind::Down(MouseButton::Left), hit.row, hit.column);
+    assert!(jump_to_latest_press(&mut app, Some(hit), on_label));
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.transcript_frozen_row, None);
+
+    let (jumped, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(jumped, latest);
+    assert!(drawn.jump_to_latest.is_none());
     assert!(!jump_to_latest_press(&mut app, None, on_label));
 }
 
