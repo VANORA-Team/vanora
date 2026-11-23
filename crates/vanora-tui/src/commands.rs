@@ -5456,10 +5456,6 @@ pub(crate) fn handle_tui_queue_input_command(
     if app.state != RunState::Running {
         return false;
     }
-    if app.pending_queue_input.is_some() {
-        app.status = "Wait for the current queue request to be acknowledged".to_owned();
-        return true;
-    }
     let command = prompt.trim().to_owned();
     let (mode, message) = match parse_tui_queue_input_command(&command) {
         Some(Ok(parsed)) => parsed,
@@ -5519,7 +5515,7 @@ fn send_tui_queued_input(
     };
     match queue_tx.send(request.clone()) {
         Ok(()) => {
-            app.pending_queue_input = Some(request);
+            app.pending_queue_inputs.push(request);
             app.add_prompt_history(&command);
             app.clear_prompt_text();
             app.cursor = 0;
@@ -5543,10 +5539,6 @@ pub(crate) fn queue_follow_up_prompt(
 ) -> bool {
     if app.state != RunState::Running {
         return false;
-    }
-    if app.pending_queue_input.is_some() {
-        app.status = "Wait for the current queue request to be acknowledged".to_owned();
-        return true;
     }
     let message = app.expanded_prompt().trim().to_owned();
     if message.is_empty() {
@@ -5572,10 +5564,6 @@ pub(crate) fn queue_steer_prompt(
 ) -> bool {
     if app.state != RunState::Running {
         return false;
-    }
-    if app.pending_queue_input.is_some() {
-        app.status = "Wait for the current queue request to be acknowledged".to_owned();
-        return true;
     }
     let message = app.expanded_prompt().trim().to_owned();
     if message.is_empty() {

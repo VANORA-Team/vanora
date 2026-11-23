@@ -441,7 +441,7 @@ pub(crate) fn queue_mode_from_rpc(mode: RpcQueueMode) -> QueueMode {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct QueuedInputRequest {
     pub(crate) mode: QueueInputMode,
     pub(crate) command: String,

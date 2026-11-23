@@ -1347,10 +1347,6 @@ pub async fn run() -> Result<()> {
                                 tabs[active_tab].app.status =
                                     "Wait for the current session operation to finish before submitting"
                                         .to_owned();
-                            } else if tabs[active_tab].app.pending_queue_input.is_some() {
-                                tabs[active_tab].app.status =
-                                    "Wait for the queued input to be acknowledged before submitting"
-                                        .to_owned();
                             } else if handle_tui_session_name_command(
                                 &mut tabs[active_tab].app,
                                 &setting_tx,

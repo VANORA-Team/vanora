@@ -811,7 +811,13 @@ impl App {
                 error,
                 uncertain,
             } => {
-                self.pending_queue_input = None;
+                if let Some(index) = self
+                    .pending_queue_inputs
+                    .iter()
+                    .position(|pending| *pending == request)
+                {
+                    self.pending_queue_inputs.remove(index);
+                }
                 if uncertain {
                     self.queue_input_uncertain = true;
                 }
@@ -895,7 +901,7 @@ impl App {
                 self.pending_image_source_bytes = self
                     .pending_image_source_bytes
                     .saturating_add(restore.image_source_bytes);
-                self.pending_queue_input = None;
+                self.pending_queue_inputs.clear();
                 let queued_count = restore.messages.len();
                 self.status = match (restore.reason, restore.unmatched_messages, queued_count) {
                     (QueueRestoreReason::Dequeue, _, 0) => {

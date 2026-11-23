@@ -2672,3 +2672,43 @@ fn fork_picker_enter_still_opens_a_branched_tab() {
         "the fork picker still copies the session into a new tab"
     );
 }
+
+#[test]
+fn two_steering_submissions_are_accepted_before_the_first_is_acknowledged() {
+    let (queue_tx, mut queue_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.set_prompt("first".to_owned());
+    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    app.set_prompt("second".to_owned());
+    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+
+    assert_eq!(app.pending_queue_inputs.len(), 2);
+    assert_eq!(app.status, "Queueing Steering input…");
+    assert!(app.prompt.is_empty(), "both submissions leave the editor");
+    let first = queue_rx.try_recv().expect("the first request is sent");
+    let second = queue_rx.try_recv().expect("the second request is sent");
+    assert_eq!(first.message, "first");
+    assert_eq!(second.message, "second");
+}
+
+#[test]
+fn only_the_acknowledged_request_leaves_the_pending_list() {
+    let (queue_tx, _queue_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.set_prompt("first".to_owned());
+    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    app.set_prompt("second".to_owned());
+    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    let acknowledged = app.pending_queue_inputs[0].clone();
+
+    app.handle_worker_event(UiEvent::QueueInputFinished {
+        request: acknowledged,
+        error: None,
+        uncertain: false,
+    });
+
+    assert_eq!(app.pending_queue_inputs.len(), 1);
+    assert_eq!(app.pending_queue_inputs[0].message, "second");
+}

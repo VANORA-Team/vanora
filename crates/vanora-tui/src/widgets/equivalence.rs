@@ -592,13 +592,13 @@ mod tests {
         );
 
         let mut queued = plan_app();
-        queued.pending_queue_input = Some(crate::QueuedInputRequest {
+        queued.pending_queue_inputs = vec![crate::QueuedInputRequest {
             mode: crate::QueueInputMode::Steer,
             command: "proceed".to_owned(),
             message: "proceed".to_owned(),
             images: Vec::new(),
             image_source_bytes: 0,
-        });
+        }];
 
         vec![
             ("idle".to_owned(), idle),

@@ -121,7 +121,9 @@ pub(crate) struct App {
     pub(crate) notification_assistant_text: Option<String>,
     pub(crate) notification_stop_reason: Option<String>,
     pub(crate) notification_error: Option<String>,
-    pub(crate) pending_queue_input: Option<QueuedInputRequest>,
+    /// Queue requests sent to the session that have not been acknowledged yet. Every
+    /// submission is accepted, so more than one can be in flight.
+    pub(crate) pending_queue_inputs: Vec<QueuedInputRequest>,
     pub(crate) uncertain_queue_drafts: Vec<QueuedInputRequest>,
     pub(crate) queue_input_uncertain: bool,
     pub(crate) prompt: String,
@@ -417,7 +419,7 @@ impl App {
             notification_assistant_text: None,
             notification_stop_reason: None,
             notification_error: None,
-            pending_queue_input: None,
+            pending_queue_inputs: Vec::new(),
             uncertain_queue_drafts: Vec::new(),
             queue_input_uncertain: false,
             keymap,
