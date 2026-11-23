@@ -337,8 +337,11 @@ fn is_git_for_windows_path(path: &Path) -> bool {
 }
 
 /// Windows `bash.exe` candidates in lookup order: Git for Windows under
-/// `%ProgramFiles%` and `%ProgramFiles(x86)%`, then each absolute `PATH`
-/// directory. Relative `PATH` entries are skipped so a `bash.exe` in the
+/// `%ProgramFiles%` and `%ProgramFiles(x86)%`, then a Git for Windows
+/// installed for the current user only, under `%LOCALAPPDATA%\Programs`, then
+/// each absolute `PATH` directory, then the Git installation of each `PATH`
+/// directory named `cmd`, which is the folder Git for Windows puts on `PATH`
+/// by default. Relative `PATH` entries are skipped so a `bash.exe` in the
 /// current directory is never run.
 #[cfg(windows)]
 pub(crate) fn windows_bash_candidates(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
@@ -348,10 +351,22 @@ pub(crate) fn windows_bash_candidates(var: impl Fn(&str) -> Option<OsString>) ->
             candidates.push(PathBuf::from(directory).join("Git\\bin\\bash.exe"));
         }
     }
+    if let Some(directory) = var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(directory).join("Programs\\Git\\bin\\bash.exe"));
+    }
+    let path = std::env::split_paths(&var("PATH").unwrap_or_default())
+        .filter(|directory| directory.is_absolute())
+        .collect::<Vec<_>>();
+    candidates.extend(path.iter().map(|directory| directory.join("bash.exe")));
     candidates.extend(
-        std::env::split_paths(&var("PATH").unwrap_or_default())
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join("bash.exe")),
+        path.iter()
+            .filter(|directory| {
+                directory
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("cmd"))
+            })
+            .filter_map(|directory| directory.parent())
+            .map(|git| git.join("bin\\bash.exe")),
     );
     candidates
 }
@@ -641,6 +656,34 @@ mod tests {
             );
             assert_eq!(shell.kind(), ToolShellKind::WindowsPowerShell);
             assert_eq!(shell.program(), Path::new("powershell"));
+        }
+
+        #[test]
+        fn git_installed_for_the_current_user_is_found() {
+            // Under %LOCALAPPDATA%\Programs, before any PATH entry.
+            let shell = resolve(
+                &[
+                    ("ProgramFiles", r"C:\Program Files"),
+                    ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+                    ("PATH", r"C:\msys64\usr\bin"),
+                ],
+                &[
+                    r"C:\Users\me\AppData\Local\Programs\Git\bin\bash.exe",
+                    r"C:\msys64\usr\bin\bash.exe",
+                ],
+            );
+            assert_eq!(
+                shell.program(),
+                Path::new(r"C:\Users\me\AppData\Local\Programs\Git\bin\bash.exe")
+            );
+            assert!(shell.is_git_bash());
+
+            // Through the `cmd` folder Git for Windows puts on PATH.
+            let shell = resolve(
+                &[("PATH", r"C:\Windows\System32;D:\Tools\Git\cmd")],
+                &[r"D:\Tools\Git\bin\bash.exe"],
+            );
+            assert_eq!(shell.program(), Path::new(r"D:\Tools\Git\bin\bash.exe"));
         }
 
         /// Windows PowerShell writes UTF-8, whatever the console's code page.
