@@ -444,9 +444,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let session = tokio::task::spawn_blocking(move || -> Result<SandboxSession> {
                 let sandbox = build_sandbox(&config, mode)?;
                 let command = sandbox_command(&config, &command, &working_directory, tty, timeout);
-                let handle = sandbox
-                    .run(&command)
-                    .map_err(|error| host_error("cannot start the sandboxed command", error))?;
+                let handle = sandbox.run(&command).map_err(start_error)?;
                 let worker = spawn_session_worker(handle, worker_shared, input_rx)?;
                 Ok(SandboxSession {
                     _sandbox: sandbox,
@@ -576,7 +574,7 @@ fn sandbox_command(
     tty: bool,
     timeout: Option<Duration>,
 ) -> Command {
-    let mut command = Command::shell(command)
+    let mut command = sandbox_shell_command(command)
         .cwd(sandbox_path(Path::new(working_directory.as_str())))
         .tty(tty)
         .network(if config.settings.network_access {
@@ -602,6 +600,36 @@ fn sandbox_command(
         command = command.timeout(timeout);
     }
     command
+}
+
+/// The shell tool the sandbox registers for Git Bash on Windows.
+const SANDBOX_BASH: &str = "bash";
+
+/// `script` in the shell that the tool descriptions and the system prompt
+/// name ([`crate::tool_shell`]), so the model's syntax matches the shell that
+/// runs it whether or not the command is sandboxed.
+///
+/// The sandbox's default shell is bash on Unix but PowerShell on Windows, so
+/// a Git Bash session asks the sandbox for its registered bash, with the
+/// script in the form the MSYS2 runtime reads back unchanged.
+fn sandbox_shell_command(script: &str) -> Command {
+    if crate::tool_shell::tool_shell().sandbox_needs_bash() {
+        Command::shell_with(SANDBOX_BASH, crate::tool_shell::msys_argument(script))
+    } else {
+        Command::shell(script)
+    }
+}
+
+/// Why a sandboxed command did not start.
+fn start_error(error: HostError) -> anyhow::Error {
+    if error.stage == HostErrorStage::ToolNotFound
+        && crate::tool_shell::tool_shell().sandbox_needs_bash()
+    {
+        return anyhow!(
+            "cannot start the sandboxed command: shell commands here run in Git Bash, which the installed sandbox has not registered; run `vanora sandbox reinstall` to register it ({error})"
+        );
+    }
+    host_error("cannot start the sandboxed command", error)
 }
 
 /// The Windows broker pipe to connect to instead of the default
@@ -755,9 +783,7 @@ fn run_one_shot(
         false,
         request.timeout,
     );
-    let mut workload = sandbox
-        .run(&command)
-        .map_err(|error| host_error("cannot start the sandboxed command", error))?;
+    let mut workload = sandbox.run(&command).map_err(start_error)?;
     let mut sink = OneShotSink::new(&capture);
     let mut exit_code = None;
     let mut stopped = false;
@@ -1354,6 +1380,22 @@ mod tests {
         assert!(plain.is_absolute());
         assert_eq!(plain.canonicalize()?, canonical);
         Ok(())
+    }
+
+    /// The tool descriptions name the tool shell, so sandboxed commands run
+    /// in it too. On Windows the sandbox's default shell is PowerShell, so a
+    /// Git Bash session names bash.
+    #[test]
+    fn sandboxed_commands_run_in_the_described_shell() {
+        use crate::tool_shell::{ToolShellKind, msys_argument, tool_shell};
+
+        let script = r"printf '%s\n' 'a\\b'";
+        let expected = if cfg!(windows) && tool_shell().kind() == ToolShellKind::WindowsBash {
+            Command::shell_with(SANDBOX_BASH, msys_argument(script))
+        } else {
+            Command::shell(script)
+        };
+        assert_eq!(sandbox_shell_command(script), expected);
     }
 
     #[test]

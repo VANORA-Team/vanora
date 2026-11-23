@@ -79,6 +79,16 @@ copies when Vanora is updated, until the next `upgrade`. Nothing is
 downloaded. `VANORA_SANDBOX_BIN_DIR` names another folder that holds the three
 programs, for example a development build of them.
 
+## The shell on Windows
+
+Sandboxed commands run in the same shell as unsandboxed ones, the one the
+`bash` tool's description names: Git Bash when Vanora finds it, Windows
+PowerShell otherwise. The sandbox runs only the shells it registered when it
+was provisioned, so after installing Git for Windows on a machine whose
+sandbox was provisioned without it, run `vanora sandbox reinstall`; until then
+sandboxed commands fail with a message that says so. `upgrade` keeps the
+registered shells.
+
 ## Tool roots on Windows
 
 Sandboxed commands run as an account that cannot read your profile, so tools
