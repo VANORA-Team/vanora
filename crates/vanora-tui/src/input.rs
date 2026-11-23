@@ -2350,8 +2350,17 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return Action::None;
     }
     if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        if !app.subagent_runs.is_empty() {
-            app.sidebar_focused = !app.sidebar_focused;
+        if app
+            .subagent_runs
+            .iter()
+            .any(|run| !crate::subagent_run_terminal(run.status))
+        {
+            if app.sidebar_focused {
+                app.sidebar_focused = false;
+            } else {
+                app.sidebar_dismissed = false;
+                app.sidebar_focused = true;
+            }
             app.sidebar_preview = None;
             app.sidebar_preview_scroll_from_bottom = 0;
         }

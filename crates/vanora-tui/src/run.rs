@@ -1260,6 +1260,7 @@ pub async fn run() -> Result<()> {
                                     Some(&setting_tx),
                                     &prompt,
                                 )
+                                || handle_tui_sidebar_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_plan_command(
                                     &mut tabs[active_tab].app,
                                     Some(&setting_tx),
