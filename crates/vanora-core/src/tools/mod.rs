@@ -5591,24 +5591,6 @@ mod flat_tool_tests {
     }
 
     #[test]
-    fn child_agents_can_message_but_not_spawn() {
-        let messaging = ["send_message", "task_list", "task_get", "list_agents"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<HashSet<_>>();
-        assert!(super::definitions_for(Some(&messaging)).is_ok());
-        let spawning = HashSet::from(["agent".to_owned()]);
-        assert!(super::definitions_for(Some(&spawning)).is_err());
-    }
-
-    #[test]
-    fn uses_the_turn_limit_as_an_exclusive_bound() {
-        assert!(!super::turn_limit_exceeded(1, Some(1)));
-        assert!(super::turn_limit_exceeded(2, Some(1)));
-        assert!(!super::turn_limit_exceeded(100, None));
-    }
-
-    #[test]
     fn maps_definition_permission_and_effort() {
         let mut definition = crate::subagents::SubagentDefinition {
             id: "test".to_owned(),

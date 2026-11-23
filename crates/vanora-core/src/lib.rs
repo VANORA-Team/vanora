@@ -49,7 +49,6 @@ mod skills;
 pub mod subagent_request;
 pub mod subagent_runtime;
 mod subagent_workspace;
-mod team;
 pub mod subagents;
 mod team;
 pub mod todo;
@@ -111,7 +110,6 @@ pub use interaction::{
 pub use mcp::{McpAuthConfig, McpConfig, McpServerConfig, McpToolExposure};
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
-pub use codemode::WorkflowCellSnapshot;
 pub use model::{ImageContent, RawImageContent};
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
@@ -200,7 +198,6 @@ pub use subagents::{
     SubagentModels, SubagentRoleModel, available_subagents_prompt, discover_agents,
     strip_subagent_catalog, validate_definition_isolation,
 };
-pub use team::{TeamSession, TeamTask};
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
     LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
