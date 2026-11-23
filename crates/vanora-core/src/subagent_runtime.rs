@@ -786,10 +786,26 @@ impl BackgroundSubagentManager {
     }
 
     pub(crate) fn runs(&self) -> Vec<BackgroundSubagentSnapshot> {
-        lock(&self.tasks)
+        let mut runs = lock(&self.tasks)
             .values()
             .map(|task| task.state.borrow().clone())
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(persistence) = &self.persistence {
+            for (task_id, record) in lock(&persistence.records).iter() {
+                if !runs.iter().any(|run| run.task_id == *task_id) {
+                    runs.push(record.snapshot());
+                }
+            }
+        }
+        runs
+    }
+
+    fn persisted_snapshot(&self, task_id: &str) -> Option<BackgroundSubagentSnapshot> {
+        self.persistence.as_ref().and_then(|persistence| {
+            lock(&persistence.records)
+                .get(task_id)
+                .map(PersistedBackgroundSubagentTask::snapshot)
+        })
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Vec<BackgroundSubagentSnapshot>> {
@@ -990,6 +1006,9 @@ impl BackgroundSubagentManager {
     }
 
     pub(crate) fn snapshot(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
+        if let Some(snapshot) = self.persisted_snapshot(task_id) {
+            return Ok(snapshot);
+        }
         let tasks = lock(&self.tasks);
         let task = tasks
             .get(task_id)
@@ -1349,6 +1368,38 @@ mod background_persistence_tests {
 
     fn read_store(path: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persisted_task_remains_visible_without_a_live_record() {
+        let directory = tempdir().unwrap();
+        let path = store_path(directory.path());
+        let manager = BackgroundSubagentManager::with_persistence(path);
+        let task_id = manager
+            .start(
+                test_start(BackgroundSubagentKind::Single, None),
+                move |_| async move {
+                    Ok(BackgroundSubagentResult {
+                        output: "done".to_owned(),
+                        is_error: false,
+                    })
+                },
+            )
+            .unwrap();
+        manager
+            .wait(
+                &task_id,
+                &CancellationToken::new(),
+                Some(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        lock(&manager.tasks).clear();
+        assert_eq!(
+            manager.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Completed
+        );
+        assert!(manager.runs().iter().any(|run| run.task_id == task_id));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
