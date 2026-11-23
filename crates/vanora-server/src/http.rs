@@ -410,7 +410,28 @@ fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
     })
 }
 
-#[cfg(not(unix))]
+/// Ctrl+C or Ctrl+Break in the server's console, the console closing, or a
+/// stop request from `vanora daemon stop`, which has no console in common
+/// with a daemon.
+#[cfg(windows)]
+fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+    let mut ctrl_break = tokio::signal::windows::ctrl_break()
+        .context("register Vanora server Ctrl+Break handler")?;
+    let mut ctrl_close =
+        tokio::signal::windows::ctrl_close().context("register Vanora server close handler")?;
+    let stop =
+        vanora_core::daemon::stop_requested().context("listen for Vanora daemon stop requests")?;
+    Ok(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = ctrl_break.recv() => {},
+            _ = ctrl_close.recv() => {},
+            () = stop => {},
+        }
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
     Ok(async {
         let _ = tokio::signal::ctrl_c().await;

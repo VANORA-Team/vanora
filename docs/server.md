@@ -171,8 +171,9 @@ a coordinator for the returned ID. Use a stable request ID when the App needs
 to retry the operation after losing its response. Each coordinator tracks a
 single session.
 
-On Unix, send `SIGINT` or `SIGTERM` to stop the server. On other platforms,
-`Ctrl+C` stops it. The server stops accepting new connections and gives active
+On Unix, send `SIGINT` or `SIGTERM` to stop the server. On Windows, `Ctrl+C`,
+`Ctrl+Break`, closing its console or `vanora daemon stop` stops it; on other
+platforms, `Ctrl+C`. The server stops accepting new connections and gives active
 HTTP/WebSocket connections up to 30 seconds to close before forcing shutdown.
 It then cancels active session runs and direct Bash commands, rejects buffered
 RPC commands, clears queued steering/follow-up input, and waits up to 30 seconds
@@ -228,7 +229,7 @@ keeps producing turns while no frontend is attached.
 ```sh
 vanora daemon start    # start a detached server on an ephemeral loopback port
 vanora daemon status   # print its URL and PID; exit 1 when it is not running
-vanora daemon stop     # send SIGTERM and wait for it to exit
+vanora daemon stop     # ask it to shut down and wait for it to exit
 vanora --daemon        # attach the TUI, starting the daemon when needed
 ```
 
@@ -241,14 +242,18 @@ port, and removes it when it exits gracefully. A second `vanora serve` started
 with `--daemon-file <path>` publishes the same file, so a daemon can also be
 supervised by another process manager.
 
-`vanora daemon start` runs `vanora serve --listen 127.0.0.1:0` in a new session,
-writes its output to `daemon.log` next to the discovery file, and waits up to 15
-seconds for a live endpoint. It exits non-zero and names that log when the
-server does not publish. A published `pid` that no longer exists is stale:
-`start` replaces the file and `status` reports that nothing is running.
-`daemon stop` sends `SIGTERM`, which the server already handles as a graceful
-shutdown, and waits up to 10 seconds before clearing the file. Only the URL and
-PID are printed; the token stays in the discovery file so the TUI can reuse it.
+`vanora daemon start` runs `vanora serve --listen 127.0.0.1:0` in a new session
+(on Windows, on a console of its own without a window, outside the terminal's
+Job object when that job allows it), writes its output to `daemon.log` next to
+the discovery file, and waits up to 15 seconds for a live endpoint. It exits
+non-zero and names that log when the server does not publish. A published `pid`
+that no longer exists is stale: `start` replaces the file and `status` reports
+that nothing is running. Windows reuses process IDs quickly, so there a `pid`
+whose process runs another program is stale too. `daemon stop` sends `SIGTERM`
+on Unix and sets an event the server waits on on Windows; the server handles
+both as a graceful shutdown. It waits up to 10 seconds before clearing the
+file. Only the URL and PID are printed; the token stays in the discovery file
+so the TUI can reuse it.
 
 `vanora --daemon` reads the discovery file, starts the daemon when it is missing
 or stale, and then connects exactly as `--server <url> --server-token <token>`

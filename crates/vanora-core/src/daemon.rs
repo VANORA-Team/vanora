@@ -125,8 +125,12 @@ pub fn remove_daemon_endpoint(path: &Path) -> Result<()> {
 
 /// Whether `pid` still identifies a running process.
 ///
-/// Unix checks without signaling. Other platforms report `true`, so a stale
-/// file is only replaced by a daemon that fails to start.
+/// Unix checks without signaling. Windows also requires the process to run
+/// a program of this one's name, because it hands an exited process's ID to
+/// the next process soon after, so a discovery file left by a daemon that
+/// died, or by the session before a reboot, would otherwise name some other
+/// program. Other platforms report `true`, so a stale file is only replaced
+/// by a daemon that fails to start.
 pub fn endpoint_is_live(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -143,34 +147,66 @@ pub fn endpoint_is_live(pid: u32) -> bool {
             Err(_) => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::runs_this_program(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
     }
 }
 
-/// Detaches a spawned daemon from the terminal's session so it outlives the
-/// TUI and ignores the terminal's hangup.
-#[cfg(unix)]
-pub fn detach_from_terminal(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
+/// Starts `command` detached from the terminal, so the daemon outlives the
+/// TUI and the terminal that started it.
+///
+/// Unix starts it in a session of its own, which ignores the terminal's
+/// hangup. Windows gives it a console of its own without a window, so
+/// closing the terminal or pressing Ctrl+C there does not reach it and the
+/// programs it runs share its hidden console instead of each opening a
+/// window. It also leaves the terminal's Job object, which some terminals
+/// end when they close, when that job allows it.
+pub fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
 
-    // SAFETY: the closure runs in the child between `fork` and `exec`, where it
-    // may only call async-signal-safe functions. `setsid` is one, and the
-    // closure allocates nothing and touches no shared state.
-    unsafe {
-        command.pre_exec(|| {
-            rustix::process::setsid().map_err(std::io::Error::from)?;
-            Ok(())
-        });
+        // SAFETY: the closure runs in the child between `fork` and `exec`,
+        // where it may only call async-signal-safe functions. `setsid` is
+        // one, and the closure allocates nothing and touches no shared state.
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid().map_err(std::io::Error::from)?;
+                Ok(())
+            });
+        }
+        command.spawn()
     }
-}
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
 
-/// Detaches a spawned daemon from the terminal; a no-op outside Unix.
-#[cfg(not(unix))]
-pub fn detach_from_terminal(command: &mut std::process::Command) {
-    let _ = command;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+
+        let flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+        command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+        match command.spawn() {
+            // The terminal's job does not let processes leave it.
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                command.creation_flags(flags);
+                command.spawn()
+            }
+            result => result,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        command.spawn()
+    }
 }
 
 /// Asks the process at `pid` to shut down gracefully, as `vanora daemon stop`
@@ -184,10 +220,151 @@ pub fn terminate_process(pid: u32) -> Result<()> {
         .with_context(|| format!("send SIGTERM to the Vanora daemon (pid {raw})"))
 }
 
+/// Asks the server at `pid` to shut down gracefully, through the event it
+/// waits on ([`stop_requested`]). Windows has no signal that reaches a
+/// process on another console.
+#[cfg(windows)]
+pub fn terminate_process(pid: u32) -> Result<()> {
+    windows::request_stop(pid)
+}
+
 /// Stopping a daemon by PID needs platform signal support.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn terminate_process(pid: u32) -> Result<()> {
     anyhow::bail!("stopping the Vanora daemon is not supported on this platform (pid {pid})")
+}
+
+/// Completes when `vanora daemon stop` asks this process to shut down
+/// ([`terminate_process`]). The server waits on it next to Ctrl+C.
+#[cfg(windows)]
+pub fn stop_requested() -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    windows::stop_requested()
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::{
+        io,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        path::Path,
+        ptr,
+    };
+
+    use anyhow::{Context, Result, bail};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{
+            CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenProcess,
+            PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+        },
+    };
+
+    /// The event that asks the server with `pid` to stop, as a NUL-terminated
+    /// wide string. `Local\` keeps it in the user's logon session.
+    fn stop_event_name(pid: u32) -> Vec<u16> {
+        format!("Local\\VanoraServerStop-{pid}")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn runs_this_program(pid: u32) -> bool {
+        // SAFETY: plain call; a null result is checked below.
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            // A process of another user exists but cannot be opened.
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        // SAFETY: `process` is a new handle that nothing else owns.
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        // SAFETY: the handle is open and has PROCESS_SYNCHRONIZE.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+            // It has exited; something still holds its handle.
+            return false;
+        }
+        let (Some(image), Ok(current)) = (image_path(&process), std::env::current_exe()) else {
+            return true;
+        };
+        match (Path::new(&image).file_name(), current.file_name()) {
+            (Some(image), Some(current)) => image.eq_ignore_ascii_case(current),
+            _ => true,
+        }
+    }
+
+    /// The path of the program `process` runs.
+    fn image_path(process: &OwnedHandle) -> Option<std::ffi::OsString> {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut buffer = vec![0_u16; 32 * 1024];
+        let mut length = buffer.len() as u32;
+        // SAFETY: `buffer` holds `length` wide characters, and the handle is
+        // open with PROCESS_QUERY_LIMITED_INFORMATION.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                process.as_raw_handle(),
+                PROCESS_NAME_WIN32,
+                buffer.as_mut_ptr(),
+                &mut length,
+            )
+        };
+        (ok != 0).then(|| std::ffi::OsString::from_wide(&buffer[..length as usize]))
+    }
+
+    pub(super) fn request_stop(pid: u32) -> Result<()> {
+        let name = stop_event_name(pid);
+        // SAFETY: `name` is NUL-terminated; a null result is checked below.
+        let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if event.is_null() {
+            bail!(
+                "the Vanora daemon (pid {pid}) does not accept stop requests ({}); it may be older than this Vanora, so stop it with: taskkill /PID {pid}",
+                io::Error::last_os_error()
+            );
+        }
+        // SAFETY: `event` is a new handle that nothing else owns.
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        // SAFETY: the handle is open with EVENT_MODIFY_STATE.
+        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("ask the Vanora daemon (pid {pid}) to stop"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop_requested()
+    -> io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+        let name = stop_event_name(std::process::id());
+        // SAFETY: `name` is NUL-terminated; a manual-reset event that starts
+        // unset. A null result is checked below.
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `event` is a new handle that nothing else owns.
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("vanora-stop-request".to_owned())
+            .spawn(move || {
+                // SAFETY: the handle is open with SYNCHRONIZE.
+                if unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0
+                {
+                    let _ = sender.send(());
+                }
+            })?;
+        Ok(async move {
+            if receiver.await.is_err() {
+                // The wait failed, so no request can arrive.
+                std::future::pending::<()>().await;
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +460,42 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!endpoint_is_live(pid), "pid {pid} was reaped");
+    }
+
+    /// Windows reuses process IDs, so a running process of another program
+    /// does not count as the daemon.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_of_another_program_is_not_the_daemon() {
+        let mut child = std::process::Command::new(r"C:\Windows\System32\ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let live = endpoint_is_live(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!live, "ping.exe counted as the daemon");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stop_request_reaches_the_server() {
+        let stop = stop_requested().unwrap();
+        terminate_process(std::process::id()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), stop)
+            .await
+            .expect("the stop request did not arrive");
+        // A process that does not wait for requests is reported, not hung.
+        let mut child = std::process::Command::new(r"C:\Windows\System32\ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let error = terminate_process(child.id()).unwrap_err();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(format!("{error:#}").contains("taskkill"), "{error:#}");
     }
 
     #[cfg(unix)]

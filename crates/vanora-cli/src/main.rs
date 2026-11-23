@@ -1216,7 +1216,7 @@ fn unix_timestamp_ms() -> u64 {
 }
 
 /// How long `vanora daemon start` waits for the new server to publish its
-/// endpoint, and `stop` waits for it to exit after SIGTERM.
+/// endpoint, and `stop` waits for it to exit after the stop request.
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -1260,9 +1260,7 @@ async fn start_daemon(path: &Path) -> Result<ExitCode> {
             format!("duplicate the Vanora daemon log {}", log_path.display())
         })?))
         .stderr(Stdio::from(log));
-    vanora_core::daemon::detach_from_terminal(&mut command);
-    let mut child = command
-        .spawn()
+    let mut child = vanora_core::daemon::spawn_detached(&mut command)
         .with_context(|| format!("start the Vanora daemon; its log is {}", log_path.display()))?;
 
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
@@ -1305,7 +1303,7 @@ async fn stop_daemon(path: &Path) -> Result<ExitCode> {
     while vanora_core::daemon::endpoint_is_live(endpoint.pid) {
         if Instant::now() >= deadline {
             bail!(
-                "the Vanora daemon (pid {}) did not exit within {}s of SIGTERM",
+                "the Vanora daemon (pid {}) did not exit within {}s of the stop request",
                 endpoint.pid,
                 DAEMON_STOP_TIMEOUT.as_secs()
             );
