@@ -29,7 +29,10 @@ use crate::{
     model_catalog::find_model,
 };
 
+use super::callbacks::{StreamEventCallback, TextCallback};
 use super::request::apply_on_payload_hook;
+use super::retry;
+use super::sse::{self, SseFramer, SseFraming, join_data_lines};
 use super::{GoogleThinkingLevel, ThinkingBudgets, ThinkingLevel, ToolChoice};
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -46,19 +49,15 @@ pub(crate) struct GoogleGenAiProvider {
 }
 
 impl GoogleGenAiProvider {
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         let api_key = options
             .api_key
             .as_ref()
@@ -476,19 +475,20 @@ impl GoogleGenAiProvider {
     }
 }
 
-struct GoogleGenaiStreamErrorCompletionParams {
-    text: String,
-    tool_calls: Vec<ToolCall>,
-    usage: Option<ProviderUsage>,
-    response_id: Option<String>,
-    content: Vec<PiAssistantContent>,
-    response_model: Option<String>,
-    raw_stop_reason: Option<String>,
-    error: anyhow::Error,
-    aborted: bool,
+/// Partial stream state reported when a Google GenAI or Vertex AI stream fails.
+pub(super) struct GoogleGenaiStreamErrorCompletionParams {
+    pub(super) text: String,
+    pub(super) tool_calls: Vec<ToolCall>,
+    pub(super) usage: Option<ProviderUsage>,
+    pub(super) response_id: Option<String>,
+    pub(super) content: Vec<PiAssistantContent>,
+    pub(super) response_model: Option<String>,
+    pub(super) raw_stop_reason: Option<String>,
+    pub(super) error: anyhow::Error,
+    pub(super) aborted: bool,
 }
 
-fn google_genai_stream_error_completion(
+pub(super) fn google_genai_stream_error_completion(
     params: GoogleGenaiStreamErrorCompletionParams,
 ) -> Completion {
     let GoogleGenaiStreamErrorCompletionParams {
@@ -520,7 +520,10 @@ fn google_genai_stream_error_completion(
 
 /// Index of the text or thinking block that a streamed fragment extends, or
 /// `None` when the fragment opens a new block at `content.len()`.
-fn google_open_stream_block(content: &[PiAssistantContent], is_thought: bool) -> Option<usize> {
+pub(super) fn google_open_stream_block(
+    content: &[PiAssistantContent],
+    is_thought: bool,
+) -> Option<usize> {
     match (content.last(), is_thought) {
         (Some(PiAssistantContent::Thinking(_)), true)
         | (Some(PiAssistantContent::Text(_)), false) => Some(content.len() - 1),
@@ -530,13 +533,10 @@ fn google_open_stream_block(content: &[PiAssistantContent], is_thought: bool) ->
 
 /// Close the text or thinking block a stream ended on, so its end event carries
 /// the final content. Tool blocks are complete when they are pushed.
-fn emit_google_stream_block_end<E>(
+pub(super) fn emit_google_stream_block_end(
     content: &[PiAssistantContent],
-    on_stream_event: &mut E,
-) -> Result<()>
-where
-    E: FnMut(AssistantStreamEvent) -> Result<()>,
-{
+    on_stream_event: &mut StreamEventCallback<'_>,
+) -> Result<()> {
     let Some(content_index) = content.len().checked_sub(1) else {
         return Ok(());
     };
@@ -701,6 +701,9 @@ fn google_js_string(value: &Value) -> String {
 #[derive(Clone, Copy)]
 pub(super) enum GoogleRequestAuth<'a> {
     ApiKey(&'a str),
+    // Only the Vertex AI adapter, which the `vertex` feature can leave out,
+    // authenticates with a bearer token.
+    #[cfg_attr(not(feature = "vertex"), allow(dead_code))]
     BearerWithHeaders {
         token: &'a str,
         headers: &'a HeaderMap,
@@ -941,7 +944,7 @@ pub(super) async fn send_google_request(
                 // adds `headers: undefined`, so x-should-retry and Retry-After
                 // are unavailable to the shared retry policy.
                 let delay = if provider_label == "Google Generative AI" {
-                    default_retry_delay(retries)
+                    retry::backoff_delay(retries)
                 } else {
                     retry_delay(&response, retries, options.max_retry_delay_ms)?
                 };
@@ -1107,7 +1110,7 @@ fn retry_delay(
         return Duration::try_from_secs_f64(delay_ms.max(0.0) / 1_000.0)
             .context("Google provider requested an unrepresentable retry delay");
     }
-    Ok(default_retry_delay(retry_index))
+    Ok(retry::backoff_delay(retry_index))
 }
 
 fn parse_float_prefix(value: &str) -> Option<f64> {
@@ -1276,31 +1279,17 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-fn default_retry_delay(retry_index: u32) -> Duration {
-    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
-    let clock_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
-    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
-}
-
-async fn sleep_before_retry(
+pub(super) async fn sleep_before_retry(
     delay: Duration,
     signal: Option<&crate::CancellationToken>,
     provider_label: &str,
 ) -> Result<()> {
-    if let Some(signal) = signal {
-        tokio::select! {
-            biased;
-            _ = signal.cancelled() => bail!("{provider_label} request was aborted"),
-            _ = tokio::time::sleep(delay) => Ok(()),
-        }
-    } else {
-        tokio::time::sleep(delay).await;
-        Ok(())
-    }
+    retry::sleep_unless_aborted(
+        delay,
+        signal,
+        &format!("{provider_label} request was aborted"),
+    )
+    .await
 }
 
 pub(super) fn google_identity_headers(
@@ -1412,16 +1401,14 @@ pub(super) async fn check_google_response(
 
 pub(super) struct GoogleSseReader {
     response: GoogleResponse,
-    buffer: Vec<u8>,
-    finished: bool,
+    framer: SseFramer,
 }
 
 impl GoogleSseReader {
     pub(super) fn new(response: GoogleResponse) -> Self {
         Self {
             response,
-            buffer: Vec::new(),
-            finished: false,
+            framer: SseFramer::new(SseFraming::AnyLineEnding),
         }
     }
 
@@ -1429,14 +1416,12 @@ impl GoogleSseReader {
         &mut self,
         signal: Option<&crate::CancellationToken>,
     ) -> Result<Option<String>> {
-        if self.finished {
+        if self.framer.is_finished() {
             return Ok(None);
         }
         loop {
-            if let Some((end, delimiter_len)) = google_frame_end(&self.buffer) {
-                let frame = self.buffer.drain(..end).collect::<Vec<_>>();
-                self.buffer.drain(..delimiter_len);
-                if let Some(data) = google_frame_data(&String::from_utf8_lossy(&frame)) {
+            if let Some(frame) = self.framer.next_frame() {
+                if let Some(data) = google_frame_data(&frame) {
                     return Ok(Some(data));
                 }
                 continue;
@@ -1451,10 +1436,10 @@ impl GoogleSseReader {
                 self.response.next_chunk().await?
             };
             let Some(chunk) = chunk else {
-                self.finished = true;
+                self.framer.finish();
                 // @google/genai 2.32.0 rejects a non-whitespace tail instead
                 // of silently accepting a stream that ended mid-event.
-                let tail = String::from_utf8_lossy(&self.buffer);
+                let tail = String::from_utf8_lossy(self.framer.pending());
                 if !tail
                     .trim_matches(|character: char| {
                         matches!(
@@ -1488,49 +1473,21 @@ impl GoogleSseReader {
             if let Ok(payload) = serde_json::from_slice::<Value>(&chunk) {
                 check_google_stream_error(&payload)?;
             }
-            self.buffer.extend_from_slice(&chunk);
+            // @google/genai splits events at any pair of CRLF, CR, or LF line
+            // endings, which is the eager-CR framing.
+            self.framer.push(&chunk);
         }
     }
-}
-
-const GOOGLE_SSE_DELIMITERS: &[&[u8]] = &[
-    b"\r\n\r\n",
-    b"\r\n\r",
-    b"\r\n\n",
-    b"\r\r\n",
-    b"\n\r\n",
-    b"\r\r",
-    b"\n\r",
-    b"\n\n",
-];
-
-fn google_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
-    (0..buffer.len()).find_map(|index| {
-        GOOGLE_SSE_DELIMITERS.iter().find_map(|delimiter| {
-            (buffer.get(index..index + delimiter.len()) == Some(*delimiter))
-                .then_some((index, delimiter.len()))
-        })
-    })
 }
 
 fn google_frame_data(frame: &str) -> Option<String> {
     // @google/genai decodes each event with TextDecoder, which removes a UTF-8
     // BOM at the beginning of the event.
     let frame = frame.strip_prefix('\u{feff}').unwrap_or(frame);
-    let data = frame
-        .split(['\r', '\n'])
-        .filter_map(|line| {
-            if line.is_empty() || line.starts_with(':') {
-                return None;
-            }
-            let (field, value) = match line.split_once(':') {
-                Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-                None => (line, ""),
-            };
-            (field == "data").then_some(value)
-        })
-        .collect::<Vec<_>>();
-    (!data.is_empty()).then(|| data.join("\n"))
+    join_data_lines(frame.split(['\r', '\n']).filter_map(|line| {
+        let (name, value) = sse::field(line)?;
+        (name == "data").then_some(value)
+    }))
 }
 
 /// Map Pi's provider-neutral tool selection to Gemini's function-calling mode.
@@ -1694,7 +1651,7 @@ fn disabled_google_thinking_config(
     }
 }
 
-fn google_explicit_thinking_level(level: GoogleThinkingLevel) -> &'static str {
+pub(super) fn google_explicit_thinking_level(level: GoogleThinkingLevel) -> &'static str {
     match level {
         GoogleThinkingLevel::ThinkingLevelUnspecified => "THINKING_LEVEL_UNSPECIFIED",
         GoogleThinkingLevel::Minimal => "MINIMAL",
@@ -1707,7 +1664,7 @@ fn google_explicit_thinking_level(level: GoogleThinkingLevel) -> &'static str {
 const GOOGLE_THINKING_LEVELS: [&str; 7] =
     ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-fn thinking_level_name(level: ThinkingLevel) -> &'static str {
+pub(super) fn thinking_level_name(level: ThinkingLevel) -> &'static str {
     match level {
         ThinkingLevel::Minimal => "minimal",
         ThinkingLevel::Low => "low",
@@ -2355,7 +2312,7 @@ pub(super) fn append_google_function_response_part(
     }
 }
 
-fn requires_tool_call_id(model: &str) -> bool {
+pub(super) fn requires_tool_call_id(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     if model.starts_with("claude-") || model.starts_with("gpt-oss-") {
         return true;
@@ -2405,7 +2362,7 @@ fn fresh_tool_call_id(name: &str) -> String {
     )
 }
 
-fn google_genai_usage(value: &Value) -> Option<ProviderUsage> {
+pub(super) fn google_genai_usage(value: &Value) -> Option<ProviderUsage> {
     let value = value.as_object()?;
     let prompt_tokens = value
         .get("promptTokenCount")

@@ -12,10 +12,17 @@ use reqwest::{
 };
 use serde_json::{Map, Value, json};
 
+use super::callbacks::{StreamEventCallback, TextCallback};
+use super::responses_common::{
+    PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
+    merge_partial_tool_call, partial_tool_identity, prepare_responses_messages, response_tool_call,
+    set_final_text,
+};
+use super::retry;
+use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
 use crate::tool_sampling::{
-    GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
-    get_grammar_tool_input, resolve_grammar_constrained_sampling,
-    resolve_grammar_tool_input_properties,
+    append_grammar_tool_input_json_delta, close_grammar_tool_input_json, get_grammar_tool_input,
+    resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::{
     AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderHttpMethod,
@@ -25,9 +32,12 @@ use crate::{
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiInputContent,
         PiTextContent, PiThinkingContent, PiToolCall, PiToolResultMessage, ToolCall, ToolSpec,
-        normalize_tool_call_arguments, parse_tool_call_arguments,
     },
 };
+
+/// Label the shared Responses item helpers put in this adapter's errors.
+const RESPONSES_LABEL: &str = "OpenAI Responses";
+const RESPONSES_ABORTED: &str = "OpenAI Responses request was aborted";
 
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 const CHATGPT_WORKSPACE_LIMIT_HINT: &str = "You've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.";
@@ -88,37 +98,29 @@ impl OpenAiProvider {
         )
     }
 
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         self.complete_request(messages, system, tools, options, on_text, on_stream_event)
             .await
             .map_err(|error| add_chatgpt_usage_hint(&self.provider, error))
     }
 
-    async fn complete_request<F, E>(
+    async fn complete_request(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         let api_key = options
             .api_key
             .as_ref()
@@ -155,7 +157,7 @@ impl OpenAiProvider {
         });
         let grammar_call_ids = grammar_call_ids(
             &self.provider,
-            &replay_messages,
+            replay_messages.iter().map(|message| &**message),
             &grammar_tool_input_properties,
         );
         let instruction_role = if self.supports_reasoning
@@ -176,6 +178,7 @@ impl OpenAiProvider {
         }
         let mut message_index = 0;
         for message in &replay_messages {
+            let message: &Message = message;
             match message {
                 Message::Developer { text, .. } => {
                     input.push(json!({
@@ -476,9 +479,14 @@ impl OpenAiProvider {
                             item.get("type").and_then(Value::as_str),
                             Some("function_call" | "custom_tool_call")
                         ) {
-                            let index = event_index(&payload)?;
+                            let index = event_index(&payload, RESPONSES_LABEL)?;
                             let partial = partial_calls.entry(index).or_default();
-                            merge_partial_tool_call(partial, item, &grammar_tool_input_properties)?;
+                            merge_partial_tool_call(
+                                partial,
+                                item,
+                                &grammar_tool_input_properties,
+                                RESPONSES_LABEL,
+                            )?;
                             if let Some((id, name)) = partial_tool_identity(partial)
                                 && started_tool_indexes.insert(index)
                             {
@@ -490,7 +498,7 @@ impl OpenAiProvider {
                                 })?;
                             }
                         } else if item.get("type").and_then(Value::as_str) == Some("message") {
-                            let index = event_index(&payload)?;
+                            let index = event_index(&payload, RESPONSES_LABEL)?;
                             active_text_indexes.insert(index);
                             on_stream_event(AssistantStreamEvent::TextStart {
                                 content_index: index,
@@ -502,7 +510,7 @@ impl OpenAiProvider {
                                 })
                             });
                         } else if item.get("type").and_then(Value::as_str) == Some("reasoning") {
-                            let index = event_index(&payload)?;
+                            let index = event_index(&payload, RESPONSES_LABEL)?;
                             on_stream_event(AssistantStreamEvent::ThinkingStart {
                                 content_index: index,
                             })?;
@@ -517,7 +525,7 @@ impl OpenAiProvider {
                     }
                     Some("response.reasoning_summary_text.delta")
                     | Some("response.reasoning_text.delta") => {
-                        let index = event_index(&payload)?;
+                        let index = event_index(&payload, RESPONSES_LABEL)?;
                         if let (Some(delta), Some(PiAssistantContent::Thinking(block))) = (
                             payload.get("delta").and_then(Value::as_str),
                             content_by_index.get_mut(&index),
@@ -534,7 +542,7 @@ impl OpenAiProvider {
                         }
                     }
                     Some("response.reasoning_summary_part.done") => {
-                        let index = event_index(&payload)?;
+                        let index = event_index(&payload, RESPONSES_LABEL)?;
                         if let Some(PiAssistantContent::Thinking(block)) =
                             content_by_index.get_mut(&index)
                         {
@@ -546,7 +554,7 @@ impl OpenAiProvider {
                         }
                     }
                     Some("response.output_text.delta") | Some("response.refusal.delta") => {
-                        let index = event_index(&payload)?;
+                        let index = event_index(&payload, RESPONSES_LABEL)?;
                         if active_text_indexes.contains(&index)
                             && let Some(delta) = payload.get("delta").and_then(Value::as_str)
                             && !delta.is_empty()
@@ -566,7 +574,7 @@ impl OpenAiProvider {
                         }
                     }
                     Some("response.function_call_arguments.delta") => {
-                        let index = event_index(&payload)?;
+                        let index = event_index(&payload, RESPONSES_LABEL)?;
                         let delta = payload
                             .get("delta")
                             .and_then(Value::as_str)
@@ -588,7 +596,7 @@ impl OpenAiProvider {
                         }
                     }
                     Some("response.function_call_arguments.done") => {
-                        let index = event_index(&payload)?;
+                        let index = event_index(&payload, RESPONSES_LABEL)?;
                         let arguments = payload
                             .get("arguments")
                             .and_then(Value::as_str)
@@ -610,7 +618,7 @@ impl OpenAiProvider {
                         }
                     }
                     Some("response.custom_tool_call_input.delta") => {
-                        let index = event_index(&payload)?;
+                        let index = event_index(&payload, RESPONSES_LABEL)?;
                         if let Some(partial) = partial_calls
                             .get_mut(&index)
                             .filter(|partial| partial.is_custom && !partial.name.is_empty())
@@ -641,7 +649,7 @@ impl OpenAiProvider {
                         }
                     }
                     Some("response.custom_tool_call_input.done") => {
-                        let index = event_index(&payload)?;
+                        let index = event_index(&payload, RESPONSES_LABEL)?;
                         if let Some(partial) = partial_calls
                             .get_mut(&index)
                             .filter(|partial| partial.is_custom && !partial.name.is_empty())
@@ -670,7 +678,7 @@ impl OpenAiProvider {
                         }
                     }
                     Some("response.output_item.done") => {
-                        let index = event_index(&payload)?;
+                        let index = event_index(&payload, RESPONSES_LABEL)?;
                         if let Some(item) = payload.get("item") {
                             match item.get("type").and_then(Value::as_str) {
                                 Some("function_call" | "custom_tool_call") => {
@@ -679,6 +687,7 @@ impl OpenAiProvider {
                                         item,
                                         partial.as_ref(),
                                         &grammar_tool_input_properties,
+                                        RESPONSES_LABEL,
                                     ) {
                                         Ok(call) => call,
                                         Err(error) => {
@@ -915,6 +924,7 @@ impl OpenAiProvider {
                 &mut calls,
                 &mut content_by_index,
                 &grammar_tool_input_properties,
+                RESPONSES_LABEL,
             );
         }
 
@@ -1233,15 +1243,17 @@ async fn send_responses_request(
                         }
                     };
                     retry_index += 1;
-                    sleep_responses_retry(delay, options.signal.as_ref()).await?;
+                    retry::sleep_unless_aborted(delay, options.signal.as_ref(), RESPONSES_ABORTED)
+                        .await?;
                     continue;
                 }
                 return Ok(response);
             }
             Err(error) if retryable_send_error && retry_index < max_retries => {
-                let delay = responses_backoff_delay(retry_index);
+                let delay = retry::backoff_delay(retry_index);
                 retry_index += 1;
-                sleep_responses_retry(delay, options.signal.as_ref()).await?;
+                retry::sleep_unless_aborted(delay, options.signal.as_ref(), RESPONSES_ABORTED)
+                    .await?;
                 let _ = error;
             }
             Err(error) => return Err(error),
@@ -1277,7 +1289,7 @@ fn responses_retry_delay(
                 parse_responses_float_prefix(&value)
                     .filter(|seconds| seconds.is_finite())
                     .map(|seconds| seconds * 1000.0)
-                    .or_else(|| parse_responses_retry_date_ms(&value))
+                    .or_else(|| retry::http_date_delay_ms(value.trim()))
             })
         });
     if let Some(requested_ms) = requested_ms {
@@ -1294,7 +1306,7 @@ fn responses_retry_delay(
             requested_ms.max(0.0).ceil() as u64
         ));
     }
-    ResponsesRetryDelay::Wait(responses_backoff_delay(retry_index))
+    ResponsesRetryDelay::Wait(retry::backoff_delay(retry_index))
 }
 
 fn parse_responses_float_prefix(value: &str) -> Option<f64> {
@@ -1307,150 +1319,16 @@ fn parse_responses_float_prefix(value: &str) -> Option<f64> {
         .find_map(|end| value[..end].parse::<f64>().ok())
 }
 
-fn responses_backoff_delay(retry_index: u32) -> Duration {
-    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
-    let clock_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
-    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
-}
-
-fn parse_responses_retry_date_ms(value: &str) -> Option<f64> {
-    let value = value.trim();
-    let (day, month, time, year) = if let Some((_, date_and_time)) = value.split_once(", ") {
-        let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
-        if fields.first().is_some_and(|date| date.contains('-')) {
-            // Obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT.
-            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
-                return None;
-            }
-            let mut date = fields[0].split('-');
-            let day = date.next()?.parse::<i64>().ok()?;
-            let month = parse_responses_retry_month(date.next()?)?;
-            let short_year = date.next()?.parse::<i64>().ok()?;
-            if date.next().is_some() || !(0..=99).contains(&short_year) {
-                return None;
-            }
-            let year = if short_year < 50 {
-                2_000 + short_year
-            } else {
-                1_900 + short_year
-            };
-            (day, month, fields[1], year)
-        } else {
-            // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT.
-            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
-                return None;
-            }
-            (
-                fields[0].parse::<i64>().ok()?,
-                parse_responses_retry_month(fields[1])?,
-                fields[3],
-                fields[2].parse::<i64>().ok()?,
-            )
-        }
-    } else {
-        // ANSI C asctime: Sun Nov  6 08:49:37 1994.
-        let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
-        if fields.len() != 5 {
-            return None;
-        }
-        (
-            fields[2].parse::<i64>().ok()?,
-            parse_responses_retry_month(fields[1])?,
-            fields[3],
-            fields[4].parse::<i64>().ok()?,
-        )
-    };
-    let mut time_parts = time.split(':');
-    let hour = time_parts.next()?.parse::<i64>().ok()?;
-    let minute = time_parts.next()?.parse::<i64>().ok()?;
-    let second = time_parts.next()?.parse::<i64>().ok()?;
-    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = match month {
-        2 if leap_year => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if time_parts.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || !(1..=days_in_month).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-
-    let year_adjusted = year - i64::from(month <= 2);
-    let era = (if year_adjusted >= 0 {
-        year_adjusted
-    } else {
-        year_adjusted - 399
-    }) / 400;
-    let year_of_era = year_adjusted - era * 400;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
-    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
-    let now_seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs_f64();
-    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
-}
-
-fn parse_responses_retry_month(value: &str) -> Option<i64> {
-    Some(match value {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    })
-}
-
-async fn sleep_responses_retry(
-    duration: Duration,
-    signal: Option<&crate::CancellationToken>,
-) -> Result<()> {
-    match signal {
-        Some(signal) => tokio::select! {
-            biased;
-            _ = signal.cancelled() => bail!("OpenAI Responses request was aborted"),
-            _ = tokio::time::sleep(duration) => Ok(()),
-        },
-        None => {
-            tokio::time::sleep(duration).await;
-            Ok(())
-        }
-    }
-}
-
 struct OpenAiResponsesSseReader {
     response: OpenAiResponsesResponse,
-    buffer: Vec<u8>,
-    finished: bool,
+    framer: SseFramer,
 }
 
 impl OpenAiResponsesSseReader {
     fn new(response: OpenAiResponsesResponse) -> Self {
         Self {
             response,
-            buffer: Vec::new(),
-            finished: false,
+            framer: SseFramer::new(SseFraming::AnyLineEnding),
         }
     }
 
@@ -1459,412 +1337,32 @@ impl OpenAiResponsesSseReader {
         signal: Option<&crate::CancellationToken>,
     ) -> Result<Option<String>> {
         loop {
-            if let Some((frame_end, delimiter_len)) = find_responses_sse_frame_end(&self.buffer) {
-                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
-                self.buffer.drain(..delimiter_len);
-                if let Some(data) = responses_sse_frame_data(&String::from_utf8_lossy(&frame)) {
+            if let Some(frame) = self.framer.next_frame() {
+                if let Some(data) = responses_sse_frame_data(&frame) {
                     return Ok(Some(data));
                 }
                 continue;
             }
-            if self.finished {
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let frame = String::from_utf8_lossy(&self.buffer).into_owned();
-                self.buffer.clear();
-                return Ok(responses_sse_frame_data(&frame));
+            if self.framer.is_finished() {
+                // A final event may arrive without its closing blank line.
+                return Ok(self
+                    .framer
+                    .take_remaining()
+                    .and_then(|frame| responses_sse_frame_data(&frame)));
             }
             match self.response.next_chunk(signal).await? {
-                Some(chunk) => self.buffer.extend_from_slice(&chunk),
-                None => self.finished = true,
+                Some(chunk) => self.framer.push(&chunk),
+                None => self.framer.finish(),
             }
         }
-    }
-}
-
-fn find_responses_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
-    for index in 0..buffer.len() {
-        let Some(first_end) = responses_sse_line_ending_len(buffer, index) else {
-            continue;
-        };
-        let second_start = index + first_end;
-        if let Some(second_end) = responses_sse_line_ending_len(buffer, second_start) {
-            return Some((index, first_end + second_end));
-        }
-    }
-    None
-}
-
-fn responses_sse_line_ending_len(buffer: &[u8], index: usize) -> Option<usize> {
-    match buffer.get(index) {
-        Some(b'\n') => Some(1),
-        Some(b'\r') if buffer.get(index + 1) == Some(&b'\n') => Some(2),
-        Some(b'\r') => Some(1),
-        _ => None,
     }
 }
 
 fn responses_sse_frame_data(frame: &str) -> Option<String> {
-    let data = frame
-        .trim_start_matches('\u{feff}')
-        .split(['\r', '\n'])
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
-        .collect::<Vec<_>>();
-    (!data.is_empty()).then(|| data.join("\n"))
-}
-
-/// Apply Pi's transcript repair rules that fit the current message contract.
-/// The richer Pi transform also carries provider identity, multimodal tool output,
-/// and per-message system updates; those need fields that `Message` does not have.
-fn prepare_responses_messages(messages: &[Message]) -> Vec<Message> {
-    fn close_pending_tool_calls(
-        result: &mut Vec<Message>,
-        pending_tool_calls: &mut Vec<ToolCall>,
-        existing_tool_result_ids: &mut BTreeSet<String>,
-    ) {
-        if !pending_tool_calls.is_empty() {
-            for call in pending_tool_calls.iter() {
-                if !existing_tool_result_ids.contains(&call.id) {
-                    result.push(Message::ToolResult {
-                        id: call.id.clone(),
-                        content: "No result provided".to_owned(),
-                        is_error: true,
-                        replay: None,
-                    });
-                }
-            }
-            pending_tool_calls.clear();
-            existing_tool_result_ids.clear();
-        }
-    }
-
-    let mut result = Vec::with_capacity(messages.len());
-    let mut pending_tool_calls = Vec::<ToolCall>::new();
-    let mut existing_tool_result_ids = BTreeSet::<String>::new();
-
-    for message in messages {
-        match message {
-            Message::Assistant {
-                tool_calls,
-                stop_reason,
-                ..
-            } => {
-                close_pending_tool_calls(
-                    &mut result,
-                    &mut pending_tool_calls,
-                    &mut existing_tool_result_ids,
-                );
-                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
-                    continue;
-                }
-                if !tool_calls.is_empty() {
-                    pending_tool_calls.clone_from(tool_calls);
-                    existing_tool_result_ids.clear();
-                }
-                result.push(message.clone());
-            }
-            Message::UserWithImages { text, images, .. }
-                if text.is_empty() && images.is_empty() =>
-            {
-                // Pi's Responses converter drops a user block list with no content.
-                close_pending_tool_calls(
-                    &mut result,
-                    &mut pending_tool_calls,
-                    &mut existing_tool_result_ids,
-                );
-                continue;
-            }
-            Message::User(_)
-            | Message::UserAt { .. }
-            | Message::UserWithImages { .. }
-            | Message::Developer { .. } => {
-                close_pending_tool_calls(
-                    &mut result,
-                    &mut pending_tool_calls,
-                    &mut existing_tool_result_ids,
-                );
-                result.push(message.clone());
-            }
-            Message::ToolResult { id, .. } => {
-                existing_tool_result_ids.insert(id.clone());
-                result.push(message.clone());
-            }
-        }
-    }
-
-    close_pending_tool_calls(
-        &mut result,
-        &mut pending_tool_calls,
-        &mut existing_tool_result_ids,
-    );
-    result
-}
-
-#[derive(Default)]
-struct PartialToolCall {
-    call_id: String,
-    item_id: String,
-    name: String,
-    arguments: String,
-    is_custom: bool,
-    grammar_input: Option<GrammarToolInputBuffer>,
-}
-
-fn partial_tool_identity(partial: &PartialToolCall) -> Option<(String, String)> {
-    if partial.call_id.is_empty() || partial.name.is_empty() {
-        return None;
-    }
-    let id = if partial.item_id.is_empty() {
-        partial.call_id.clone()
-    } else {
-        format!("{}|{}", partial.call_id, partial.item_id)
-    };
-    Some((id, partial.name.clone()))
-}
-
-fn emit_tool_call_start<E>(
-    content_index: usize,
-    partial: &PartialToolCall,
-    started_indexes: &mut BTreeSet<usize>,
-    on_stream_event: &mut E,
-) -> Result<()>
-where
-    E: FnMut(AssistantStreamEvent) -> Result<()>,
-{
-    if let Some((id, name)) = partial_tool_identity(partial)
-        && started_indexes.insert(content_index)
-    {
-        on_stream_event(AssistantStreamEvent::ToolCallStart {
-            content_index,
-            id,
-            name,
-            arguments: partial.arguments.clone(),
-        })?;
-    }
-    Ok(())
-}
-
-fn event_index(payload: &Value) -> Result<usize> {
-    payload
-        .get("output_index")
-        .and_then(Value::as_u64)
-        .and_then(|index| usize::try_from(index).ok())
-        .context("OpenAI Responses event is missing a valid output_index")
-}
-
-fn merge_partial_tool_call(
-    partial: &mut PartialToolCall,
-    item: &Value,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-) -> Result<()> {
-    if let Some(value) = item.get("call_id").and_then(Value::as_str) {
-        partial.call_id = value.to_owned();
-    }
-    if let Some(value) = item.get("id").and_then(Value::as_str) {
-        partial.item_id = value.to_owned();
-    }
-    if let Some(value) = item.get("name").and_then(Value::as_str) {
-        partial.name = value.to_owned();
-    }
-    match item.get("type").and_then(Value::as_str) {
-        Some("custom_tool_call") => {
-            partial.is_custom = true;
-            if partial.grammar_input.is_none() {
-                let input_property = grammar_tool_input_properties
-                    .get(&partial.name)
-                    .map(String::as_str)
-                    .unwrap_or("input");
-                let initial_input = match item.get("input") {
-                    Some(Value::String(input)) => input.as_str(),
-                    Some(Value::Null) | None => "",
-                    Some(other) => {
-                        bail!("OpenAI Responses custom tool input must be a string, got {other}")
-                    }
-                };
-                let mut buffer = GrammarToolInputBuffer::default();
-                if let Some(json_delta) = append_grammar_tool_input_json_delta(
-                    &mut buffer,
-                    input_property,
-                    initial_input,
-                )? {
-                    partial.arguments.push_str(&json_delta);
-                }
-                partial.grammar_input = Some(buffer);
-            }
-        }
-        Some("function_call") => {
-            if let Some(value) = item.get("arguments").and_then(Value::as_str)
-                && !value.is_empty()
-            {
-                partial.arguments = value.to_owned();
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn response_tool_call(
-    item: &Value,
-    partial: Option<&PartialToolCall>,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-) -> Result<ToolCall> {
-    let is_custom = item.get("type").and_then(Value::as_str) == Some("custom_tool_call")
-        || partial.is_some_and(|partial| partial.is_custom);
-    let call_id = item
-        .get("call_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .or_else(|| {
-            partial
-                .map(|call| call.call_id.as_str())
-                .filter(|id| !id.is_empty())
-        })
-        .with_context(|| {
-            if is_custom {
-                "OpenAI Responses custom tool call is missing call_id"
-            } else {
-                "OpenAI Responses function call is missing call_id"
-            }
-        })?;
-    let name = item
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .or_else(|| {
-            partial
-                .map(|call| call.name.as_str())
-                .filter(|name| !name.is_empty())
-        })
-        .with_context(|| {
-            if is_custom {
-                "OpenAI Responses custom tool call is missing name"
-            } else {
-                "OpenAI Responses function call is missing name"
-            }
-        })?;
-    if is_custom {
-        let input_property = grammar_tool_input_properties
-            .get(name)
-            .map(String::as_str)
-            .unwrap_or("input");
-        let final_input = match item.get("input") {
-            Some(Value::String(input)) => Some(input.as_str()),
-            Some(Value::Null) | None => None,
-            Some(other) => {
-                bail!("OpenAI Responses custom tool input must be a string, got {other}")
-            }
-        };
-        let mut buffer = partial
-            .and_then(|partial| partial.grammar_input.clone())
-            .unwrap_or_default();
-        let mut serialized_arguments = partial
-            .map(|partial| partial.arguments.clone())
-            .unwrap_or_default();
-        if let Some(json_delta) =
-            close_grammar_tool_input_json(&mut buffer, input_property, final_input)?
-        {
-            serialized_arguments.push_str(&json_delta);
-        }
-        let (input, arguments_error) = if serialized_arguments.is_empty() {
-            (json!({(input_property): buffer.input()}), None)
-        } else {
-            parse_tool_call_arguments(&serialized_arguments)
-        };
-        let item_id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .or_else(|| {
-                partial
-                    .map(|partial| partial.item_id.as_str())
-                    .filter(|id| !id.is_empty())
-            });
-        let id = item_id.map_or_else(
-            || call_id.to_owned(),
-            |item_id| format!("{call_id}|{item_id}"),
-        );
-        return Ok(ToolCall {
-            id,
-            name: name.to_owned(),
-            input,
-            arguments_error,
-        });
-    }
-    let arguments = item
-        .get("arguments")
-        .filter(|arguments| !arguments.is_null());
-    let (input, arguments_error) = match arguments {
-        Some(Value::String(arguments)) if !arguments.trim().is_empty() => {
-            parse_tool_call_arguments(arguments)
-        }
-        Some(Value::Object(_) | Value::Array(_))
-        | Some(Value::Bool(_))
-        | Some(Value::Number(_)) => {
-            normalize_tool_call_arguments(arguments.expect("matched Some").clone())
-        }
-        Some(Value::String(_)) | Some(Value::Null) | None => {
-            if let Some(arguments) = partial.map(|call| call.arguments.as_str())
-                && !arguments.trim().is_empty()
-            {
-                parse_tool_call_arguments(arguments)
-            } else {
-                (json!({}), None)
-            }
-        }
-    };
-    let item_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .or_else(|| {
-            partial
-                .map(|call| call.item_id.as_str())
-                .filter(|id| !id.is_empty())
-        });
-    let id = item_id.map_or_else(
-        || call_id.to_owned(),
-        |item_id| format!("{call_id}|{item_id}"),
-    );
-    Ok(ToolCall {
-        id,
-        name: name.to_owned(),
-        input,
-        arguments_error,
-    })
-}
-
-fn finish_partial_response_tool_calls(
-    partial_calls: &mut BTreeMap<usize, PartialToolCall>,
-    calls: &mut BTreeMap<usize, ToolCall>,
-    content: &mut BTreeMap<usize, PiAssistantContent>,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-) {
-    for (index, partial) in std::mem::take(partial_calls) {
-        if partial.call_id.is_empty() || partial.name.is_empty() {
-            continue;
-        }
-        let item_type = if partial.is_custom {
-            "custom_tool_call"
-        } else {
-            "function_call"
-        };
-        let item = json!({
-            "type": item_type,
-            "id": partial.item_id.as_str(),
-            "call_id": partial.call_id.as_str(),
-            "name": partial.name.as_str(),
-            "arguments": ""
-        });
-        let Ok(call) = response_tool_call(&item, Some(&partial), grammar_tool_input_properties)
-        else {
-            continue;
-        };
-        content.insert(index, response_tool_content(&call, &item));
-        calls.insert(index, call);
-    }
+    join_data_lines(
+        data_line_values(frame.trim_start_matches('\u{feff}'))
+            .map(|line| line.strip_prefix(' ').unwrap_or(line)),
+    )
 }
 
 pub(super) fn response_message_text(item: &Value) -> String {
@@ -2590,28 +2088,6 @@ pub(super) fn raw_responses_stop_reason(
     }
 }
 
-fn set_final_text<F>(
-    index: usize,
-    final_text: String,
-    text_by_index: &mut BTreeMap<usize, String>,
-    text_delta_indexes: &BTreeSet<usize>,
-    finalized_text_indexes: &mut BTreeSet<usize>,
-    on_text: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&str) -> Result<()>,
-{
-    if !text_delta_indexes.contains(&index)
-        && !finalized_text_indexes.contains(&index)
-        && !final_text.is_empty()
-    {
-        on_text(&final_text)?;
-    }
-    text_by_index.insert(index, final_text);
-    finalized_text_indexes.insert(index);
-    Ok(())
-}
-
 fn responses_tool_choice(choice: &ToolChoice) -> Value {
     match choice {
         ToolChoice::Auto => json!("auto"),
@@ -3230,13 +2706,13 @@ fn split_responses_tool_call_id<'a>(provider: &str, id: &'a str) -> (&'a str, Op
     }
 }
 
-fn grammar_call_ids(
+fn grammar_call_ids<'a>(
     provider: &str,
-    messages: &[Message],
+    messages: impl IntoIterator<Item = &'a Message>,
     grammar_tool_input_properties: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
     messages
-        .iter()
+        .into_iter()
         .filter_map(|message| match message {
             Message::Assistant { tool_calls, .. } => Some(tool_calls),
             _ => None,

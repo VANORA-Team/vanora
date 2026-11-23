@@ -322,7 +322,9 @@ pub async fn generate_images(
     let client = if let Some(client) = &options.http_client {
         client.clone()
     } else {
-        match Client::builder().build() {
+        // Share the runtime's default client so repeated image requests reuse
+        // warm connections instead of paying a TLS handshake each time.
+        match crate::provider::http_client::shared_default_client() {
             Ok(client) => client,
             Err(error) => {
                 fail_or_abort(

@@ -34,6 +34,8 @@ use tokio_tungstenite::{
     tungstenite::{Message as WebSocketMessage, client::IntoClientRequest},
 };
 
+use super::callbacks::{StreamEventCallback, TextCallback};
+use super::sse::{SseFramer, SseFraming, join_data_lines};
 use crate::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
     resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
@@ -231,19 +233,15 @@ impl OpenAiCodexResponsesProvider {
         )
     }
 
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         if options
             .signal
             .as_ref()
@@ -467,17 +465,14 @@ impl OpenAiCodexResponsesProvider {
     /// Codex's V2 flow uses a request-only `compaction_trigger` item rather
     /// than the public `/responses/compact` endpoint. The server returns an
     /// opaque `compaction` item that callers must preserve for later replay.
-    pub(crate) async fn compact_context<F>(
+    pub(crate) async fn compact_context(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_event_text: &mut F,
-    ) -> Result<CodexServerCompaction>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
+        on_event_text: &mut TextCallback<'_>,
+    ) -> Result<CodexServerCompaction> {
         if codex_request_cancelled(options) {
             bail!("OpenAI Codex request was aborted");
         }
@@ -685,15 +680,12 @@ impl OpenAiCodexResponsesProvider {
         })
     }
 
-    async fn complete_websocket_or_sse<F>(
+    async fn complete_websocket_or_sse(
         &self,
         params: CompleteWebsocketOrSseParams<'_>,
-        on_text: &mut F,
-        on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         let CompleteWebsocketOrSseParams {
             endpoint,
             request_body,
@@ -825,15 +817,12 @@ impl OpenAiCodexResponsesProvider {
         }
     }
 
-    async fn complete_websocket<F>(
+    async fn complete_websocket(
         &self,
         params: CompleteWebsocketParams<'_>,
-        on_text: &mut F,
-        on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
-    ) -> std::result::Result<Completion, WebSocketFailure>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> std::result::Result<Completion, WebSocketFailure> {
         let CompleteWebsocketParams {
             endpoint,
             full_body,
@@ -1188,15 +1177,12 @@ impl OpenAiCodexResponsesProvider {
         Ok(completion)
     }
 
-    async fn complete_sse<F>(
+    async fn complete_sse(
         &self,
         params: CompleteSseParams<'_>,
-        on_text: &mut F,
-        on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         let CompleteSseParams {
             endpoint,
             request_body,
@@ -1227,15 +1213,12 @@ impl OpenAiCodexResponsesProvider {
         .map(|stream| stream.completion)
     }
 
-    async fn request_sse<F>(
+    async fn request_sse(
         &self,
         params: RequestSseParams<'_>,
-        on_text: &mut F,
-        on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
-    ) -> Result<CodexSseResult>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<CodexSseResult> {
         let RequestSseParams {
             endpoint,
             request_body,
@@ -1520,18 +1503,14 @@ impl CodexHttpResponse {
 
 struct CodexSseReader {
     response: CodexHttpResponse,
-    buffer: Vec<u8>,
-    finished: bool,
-    first_frame: bool,
+    framer: SseFramer,
 }
 
 impl CodexSseReader {
     fn new(response: CodexHttpResponse) -> Self {
         Self {
             response,
-            buffer: Vec::new(),
-            finished: false,
-            first_frame: true,
+            framer: SseFramer::new(SseFraming::BlankLine).strip_first_bom(),
         }
     }
 
@@ -1539,15 +1518,11 @@ impl CodexSseReader {
         &mut self,
         signal: Option<&crate::CancellationToken>,
     ) -> Result<Option<String>> {
-        if self.finished {
+        if self.framer.is_finished() {
             return Ok(None);
         }
         loop {
-            if let Some((frame_end, delimiter_len)) = find_codex_frame_end(&self.buffer) {
-                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
-                self.buffer.drain(..delimiter_len);
-                let frame = String::from_utf8_lossy(&frame);
-                let frame = self.codex_frame(&frame);
+            if let Some(frame) = self.framer.next_frame() {
                 if let Some(event) = codex_frame_data(&frame) {
                     return Ok(Some(event));
                 }
@@ -1555,25 +1530,15 @@ impl CodexSseReader {
             }
             let chunk = next_codex_chunk(&mut self.response, signal).await?;
             let Some(chunk) = chunk else {
-                self.finished = true;
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let frame = std::mem::take(&mut self.buffer);
-                let frame = String::from_utf8_lossy(&frame);
-                let frame = self.codex_frame(&frame);
-                return Ok(codex_frame_data(&frame));
+                self.framer.finish();
+                // A final event may arrive without its closing blank line.
+                return Ok(self
+                    .framer
+                    .take_remaining()
+                    .and_then(|frame| codex_frame_data(&frame)));
             };
-            self.buffer.extend_from_slice(&chunk);
+            self.framer.push(&chunk);
         }
-    }
-
-    fn codex_frame<'a>(&mut self, frame: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.first_frame {
-            self.first_frame = false;
-            return std::borrow::Cow::Borrowed(frame.strip_prefix('\u{feff}').unwrap_or(frame));
-        }
-        std::borrow::Cow::Borrowed(frame)
     }
 }
 
@@ -1592,27 +1557,21 @@ async fn next_codex_chunk(
     }
 }
 
-fn find_codex_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
-    for index in 0..buffer.len() {
-        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
-            return Some((index, 4));
-        }
-        if buffer.get(index..index + 2) == Some(b"\n\n") {
-            return Some((index, 2));
-        }
-    }
-    None
-}
-
 fn codex_frame_data(frame: &str) -> Option<String> {
-    let data = frame
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line).trim())
-        .collect::<Vec<_>>();
-    let data = data.join("\n");
-    let data = data.trim();
-    (!data.is_empty()).then(|| data.to_owned())
+    let data = join_data_lines(
+        frame
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|line| line.strip_prefix(' ').unwrap_or(line).trim()),
+    )?;
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == data.len() {
+        Some(data)
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 async fn send_codex_request(
@@ -2414,15 +2373,12 @@ struct CodexPartialToolCall {
     grammar_input: Option<GrammarToolInputBuffer>,
 }
 
-fn emit_codex_tool_call_start<E>(
+fn emit_codex_tool_call_start(
     content_index: usize,
     partial: &CodexPartialToolCall,
     started_indexes: &mut BTreeSet<usize>,
-    on_stream_event: &mut E,
-) -> Result<()>
-where
-    E: FnMut(AssistantStreamEvent) -> Result<()>,
-{
+    on_stream_event: &mut StreamEventCallback<'_>,
+) -> Result<()> {
     if partial.call_id.is_empty()
         || partial.name.is_empty()
         || !started_indexes.insert(content_index)
@@ -2462,16 +2418,12 @@ impl CodexStreamAccumulator {
         self.saw_terminal_response = true;
     }
 
-    fn consume<F, E>(
+    fn consume(
         &mut self,
         payload: Value,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<()>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<()> {
         if payload.get("type").and_then(Value::as_str).is_some() && !self.stream_started {
             on_stream_event(AssistantStreamEvent::Start)?;
             self.stream_started = true;

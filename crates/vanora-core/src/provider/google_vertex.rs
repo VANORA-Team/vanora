@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -25,8 +25,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::{
-    AssistantStreamEvent, GoogleThinkingLevel, ProviderCallContext, ProviderRequestOptions,
-    ThinkingLevel, ToolChoice,
+    AssistantStreamEvent, ProviderCallContext, ProviderRequestOptions, ThinkingLevel, ToolChoice,
     model::{
         Completion, Message, PiAssistantContent, PiToolCall, ToolCall, ToolSpec,
         normalize_tool_call_arguments,
@@ -34,13 +33,17 @@ use crate::{
     model_catalog::{ModelRecord, find_model},
 };
 
+use super::callbacks::{StreamEventCallback, TextCallback};
 use super::google_genai::{
-    GoogleAssistantPartsParams, GoogleRequestAuth, GoogleResponse, GoogleSseReader,
-    SendGoogleRequestParams, append_google_function_response_part, append_google_text_content,
-    check_google_response, check_google_stream_error, google_assistant_parts,
-    google_params_to_rest_body, google_tool_result_content, google_tool_schema, response_metadata,
-    send_google_request, supports_google_strict_tool_sampling,
-    supports_multimodal_function_response,
+    GoogleAssistantPartsParams, GoogleGenaiStreamErrorCompletionParams, GoogleRequestAuth,
+    GoogleResponse, GoogleSseReader, SendGoogleRequestParams, append_google_function_response_part,
+    append_google_text_content, check_google_response, check_google_stream_error,
+    emit_google_stream_block_end, google_assistant_parts, google_explicit_thinking_level,
+    google_genai_stream_error_completion, google_genai_usage, google_open_stream_block,
+    google_params_to_rest_body, google_tool_result_content, google_tool_schema,
+    requires_tool_call_id, response_metadata, send_google_request, sleep_before_retry,
+    supports_google_strict_tool_sampling, supports_multimodal_function_response,
+    thinking_level_name,
 };
 use super::request::apply_on_payload_hook;
 
@@ -117,19 +120,15 @@ impl GoogleVertexProvider {
         })
     }
 
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         if options
             .signal
             .as_ref()
@@ -338,8 +337,7 @@ impl GoogleVertexProvider {
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
                     hook(&payload, &call_context).await?;
                 }
-                if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_vertex_usage)
-                {
+                if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_genai_usage) {
                     usage = Some(raw_usage);
                 }
                 if response_id.is_none() {
@@ -378,7 +376,7 @@ impl GoogleVertexProvider {
                             .filter(|signature| !signature.is_empty())
                             .map(str::to_owned);
                         if let Some(fragment) = part.get("text").and_then(Value::as_str) {
-                            let open_index = vertex_open_stream_block(&content, is_thought);
+                            let open_index = google_open_stream_block(&content, is_thought);
                             // Text and thought fragments share the adapter's own
                             // assistant content block list, so the content index is
                             // the index of the block the fragment belongs to.
@@ -422,7 +420,7 @@ impl GoogleVertexProvider {
                         {
                             // Pi closes the open text or thinking block before it
                             // appends the function call block.
-                            emit_vertex_stream_block_end(&content, on_stream_event)?;
+                            emit_google_stream_block_end(&content, on_stream_event)?;
                             let name = function_call
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -500,8 +498,8 @@ impl GoogleVertexProvider {
                 .signal
                 .as_ref()
                 .is_some_and(|signal| signal.is_cancelled());
-            return Ok(google_vertex_stream_error_completion(
-                GoogleVertexStreamErrorCompletionParams {
+            return Ok(google_genai_stream_error_completion(
+                GoogleGenaiStreamErrorCompletionParams {
                     text,
                     tool_calls: calls,
                     usage,
@@ -516,7 +514,7 @@ impl GoogleVertexProvider {
         }
 
         // Pi reports the final text or thinking block once the stream ends.
-        emit_vertex_stream_block_end(&content, on_stream_event)?;
+        emit_google_stream_block_end(&content, on_stream_event)?;
 
         // The reader can already be marked finished after a terminal event or
         // EOF, in which case its next call returns without polling the signal.
@@ -527,8 +525,8 @@ impl GoogleVertexProvider {
             .as_ref()
             .is_some_and(|signal| signal.is_cancelled())
         {
-            return Ok(google_vertex_stream_error_completion(
-                GoogleVertexStreamErrorCompletionParams {
+            return Ok(google_genai_stream_error_completion(
+                GoogleGenaiStreamErrorCompletionParams {
                     text,
                     tool_calls: calls,
                     usage,
@@ -543,8 +541,8 @@ impl GoogleVertexProvider {
         }
 
         let Some(reason) = finish_reason.as_deref() else {
-            return Ok(google_vertex_stream_error_completion(
-                GoogleVertexStreamErrorCompletionParams {
+            return Ok(google_genai_stream_error_completion(
+                GoogleGenaiStreamErrorCompletionParams {
                     text,
                     tool_calls: calls,
                     usage,
@@ -581,8 +579,8 @@ impl GoogleVertexProvider {
             | "TOO_MANY_TOOL_CALLS"
             | "NO_IMAGE" => ("error", Some(format!("Provider stopped with: {reason}"))),
             other => {
-                return Ok(google_vertex_stream_error_completion(
-                    GoogleVertexStreamErrorCompletionParams {
+                return Ok(google_genai_stream_error_completion(
+                    GoogleGenaiStreamErrorCompletionParams {
                         text,
                         tool_calls: calls,
                         usage,
@@ -717,86 +715,6 @@ impl GoogleVertexProvider {
         let credentials = build_vertex_adc(explicit_path.as_deref())?;
         let mut cache = self.adc.lock().await;
         Ok(cache.entry(explicit_path).or_insert(credentials).clone())
-    }
-}
-
-/// Return the index of the assistant content block an incoming text or thought
-/// fragment belongs to when the stream's last block can still absorb it.
-///
-/// Vertex shares the Gemini block rules, but the Google GenAI adapter keeps this
-/// helper private to its own module.
-fn vertex_open_stream_block(content: &[PiAssistantContent], is_thought: bool) -> Option<usize> {
-    match (content.last(), is_thought) {
-        (Some(PiAssistantContent::Thinking(_)), true)
-        | (Some(PiAssistantContent::Text(_)), false) => Some(content.len() - 1),
-        _ => None,
-    }
-}
-
-/// Close the text or thinking block a stream ended on, so its end event carries
-/// the final content. Tool blocks are complete when they are pushed.
-fn emit_vertex_stream_block_end<E>(
-    content: &[PiAssistantContent],
-    on_stream_event: &mut E,
-) -> Result<()>
-where
-    E: FnMut(AssistantStreamEvent) -> Result<()>,
-{
-    let Some(content_index) = content.len().checked_sub(1) else {
-        return Ok(());
-    };
-    match &content[content_index] {
-        PiAssistantContent::Text(block) => on_stream_event(AssistantStreamEvent::TextEnd {
-            content_index,
-            content: block.text.clone(),
-        }),
-        PiAssistantContent::Thinking(block) => on_stream_event(AssistantStreamEvent::ThinkingEnd {
-            content_index,
-            content: block.thinking.clone(),
-        }),
-        _ => Ok(()),
-    }
-}
-
-struct GoogleVertexStreamErrorCompletionParams {
-    text: String,
-    tool_calls: Vec<ToolCall>,
-    usage: Option<crate::ProviderUsage>,
-    response_id: Option<String>,
-    content: Vec<PiAssistantContent>,
-    response_model: Option<String>,
-    raw_stop_reason: Option<String>,
-    error: anyhow::Error,
-    aborted: bool,
-}
-
-fn google_vertex_stream_error_completion(
-    params: GoogleVertexStreamErrorCompletionParams,
-) -> Completion {
-    let GoogleVertexStreamErrorCompletionParams {
-        text,
-        tool_calls,
-        usage,
-        response_id,
-        content,
-        response_model,
-        raw_stop_reason,
-        error,
-        aborted,
-    } = params;
-    Completion {
-        text,
-        tool_calls,
-        usage,
-        cost_multiplier: None,
-        stop_reason: Some(if aborted { "aborted" } else { "error" }.to_owned()),
-        response_id,
-        content,
-        response_model,
-        raw_stop_reason,
-        error_message: Some(error.to_string()),
-        end_turn: None,
-        ..Completion::default()
     }
 }
 
@@ -946,16 +864,6 @@ fn google_thinking_config(
     })))
 }
 
-fn google_explicit_thinking_level(level: GoogleThinkingLevel) -> &'static str {
-    match level {
-        GoogleThinkingLevel::ThinkingLevelUnspecified => "THINKING_LEVEL_UNSPECIFIED",
-        GoogleThinkingLevel::Minimal => "MINIMAL",
-        GoogleThinkingLevel::Low => "LOW",
-        GoogleThinkingLevel::Medium => "MEDIUM",
-        GoogleThinkingLevel::High => "HIGH",
-    }
-}
-
 fn disabled_google_thinking_config(model_id: &str, model: &ModelRecord) -> Result<Value> {
     if !uses_google_thinking_level(model_id)
         || model
@@ -1016,7 +924,7 @@ fn clamp_google_thinking_level(
 }
 
 fn google_level_is_supported(model: &ModelRecord, level: ThinkingLevel) -> bool {
-    let key = thinking_level_key(level);
+    let key = thinking_level_name(level);
     match model
         .thinking_level_map
         .as_ref()
@@ -1036,9 +944,9 @@ fn resolve_google_thinking_level(
     let mapped = model
         .thinking_level_map
         .as_ref()
-        .and_then(|mapping| mapping.get(thinking_level_key(level)))
+        .and_then(|mapping| mapping.get(thinking_level_name(level)))
         .and_then(Option::as_deref)
-        .unwrap_or(thinking_level_key(level));
+        .unwrap_or(thinking_level_name(level));
     let normalized = mapped.to_ascii_lowercase();
     if matches!(normalized.as_str(), "minimal" | "low" | "medium" | "high") {
         return Ok(normalized);
@@ -1046,17 +954,6 @@ fn resolve_google_thinking_level(
     bail!(
         "unsupported Google thinking level mapping for google-vertex/{model_id}: {level:?} -> {mapped}"
     )
-}
-
-fn thinking_level_key(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::Xhigh => "xhigh",
-        ThinkingLevel::Max => "max",
-    }
 }
 
 fn google_thinking_budget(
@@ -1177,72 +1074,11 @@ async fn send_vertex_request(
         // headers to retryGoogleRequest. Vertex therefore uses the same
         // exponential backoff as Google GenAI and ignores Retry-After and
         // x-should-retry headers here.
-        let delay = vertex_default_retry_delay(retries);
+        let delay = super::retry::backoff_delay(retries);
         retries += 1;
         drop(response);
-        sleep_vertex_retry(delay, options.signal.as_ref()).await?;
+        sleep_before_retry(delay, options.signal.as_ref(), "Google Vertex AI").await?;
     }
-}
-
-fn vertex_default_retry_delay(retry_index: u32) -> Duration {
-    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
-    let clock_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
-    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
-}
-
-async fn sleep_vertex_retry(
-    delay: Duration,
-    signal: Option<&crate::CancellationToken>,
-) -> Result<()> {
-    if let Some(signal) = signal {
-        tokio::select! {
-            biased;
-            _ = signal.cancelled() => bail!("Google Vertex AI request was aborted"),
-            _ = tokio::time::sleep(delay) => Ok(()),
-        }
-    } else {
-        tokio::time::sleep(delay).await;
-        Ok(())
-    }
-}
-
-fn google_vertex_usage(value: &Value) -> Option<crate::ProviderUsage> {
-    // Pi materializes a usage record whenever usageMetadata is present and
-    // defaults each absent counter, including totalTokenCount, to zero.
-    let object = value.as_object()?;
-    let reported_input_tokens = object
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let cache_read_tokens = object
-        .get("cachedContentTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let candidates_tokens = object
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let thought_tokens = value
-        .get("thoughtsTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    Some(crate::ProviderUsage {
-        input_tokens: reported_input_tokens.saturating_sub(cache_read_tokens),
-        output_tokens: candidates_tokens.saturating_add(thought_tokens),
-        cache_read_tokens,
-        cache_write_tokens: 0,
-        cost: None,
-        cache_write_1h_tokens: None,
-        reasoning_tokens: Some(thought_tokens),
-        total_tokens: object
-            .get("totalTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or_default(),
-    })
 }
 
 fn resolve_api_key(explicit: &str) -> Option<String> {
@@ -1537,25 +1373,6 @@ fn append_vertex_function_response(
         response["id"] = json!(wire_id);
     }
     append_google_function_response_part(contents, json!({"functionResponse": response}));
-}
-
-fn requires_tool_call_id(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    if model.starts_with("claude-") || model.starts_with("gpt-oss-") {
-        return true;
-    }
-    model
-        .strip_prefix("gemini-live-")
-        .or_else(|| model.strip_prefix("gemini-"))
-        .and_then(|rest| {
-            let digits: String = rest
-                .chars()
-                .take_while(|character| character.is_ascii_digit())
-                .collect();
-            (!digits.is_empty()).then_some(digits)
-        })
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= 3)
 }
 
 fn fresh_tool_call_id(name: &str) -> String {

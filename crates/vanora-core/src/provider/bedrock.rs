@@ -48,6 +48,7 @@ use crate::{
     model_catalog::{ModelRecord, find_model},
 };
 
+use super::callbacks::{StreamEventCallback, TextCallback};
 use super::estimate;
 use super::strict_tool_limits::{
     has_exceeded as has_exceeded_strict_tool_limits,
@@ -100,19 +101,15 @@ impl BedrockProvider {
         }
     }
 
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         if options
             .signal
             .as_ref()

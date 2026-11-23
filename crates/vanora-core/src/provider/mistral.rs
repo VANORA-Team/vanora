@@ -26,8 +26,10 @@ use crate::{
 };
 
 use super::ToolChoice;
+use super::callbacks::{StreamEventCallback, TextCallback};
 use super::estimate;
 use super::request::apply_on_payload_hook;
+use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
 
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
 const MAX_MISTRAL_ERROR_BODY_CHARS: usize = 4000;
@@ -48,19 +50,15 @@ pub(crate) struct MistralProvider {
 }
 
 impl MistralProvider {
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         let api_key = options
             .api_key
             .as_ref()
@@ -639,29 +637,14 @@ impl MistralResponse {
 
 struct MistralSseReader {
     response: MistralResponse,
-    buffer: Vec<u8>,
-    finished: bool,
-    first_frame: bool,
+    framer: SseFramer,
 }
 
 impl MistralSseReader {
     fn new(response: MistralResponse) -> Self {
         Self {
             response,
-            buffer: Vec::new(),
-            finished: false,
-            first_frame: true,
-        }
-    }
-
-    fn frame_data(&mut self, frame: &[u8]) -> Option<String> {
-        let frame = String::from_utf8_lossy(frame);
-        let initial = self.first_frame;
-        self.first_frame = false;
-        if initial {
-            mistral_frame_data(frame.strip_prefix('\u{feff}').unwrap_or(&frame))
-        } else {
-            mistral_frame_data(&frame)
+            framer: SseFramer::new(SseFraming::AnyLineEnding).strip_first_bom(),
         }
     }
 
@@ -669,17 +652,15 @@ impl MistralSseReader {
         &mut self,
         signal: Option<&crate::CancellationToken>,
     ) -> Result<Option<String>> {
-        if self.finished {
+        if self.framer.is_finished() {
             return Ok(None);
         }
         loop {
             if signal.is_some_and(|signal| signal.is_cancelled()) {
                 bail!("Mistral request was aborted");
             }
-            if let Some((frame_end, delimiter_len)) = find_mistral_frame_end(&self.buffer) {
-                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
-                self.buffer.drain(..delimiter_len);
-                if let Some(data) = self.frame_data(&frame) {
+            if let Some(frame) = self.framer.next_frame() {
+                if let Some(data) = mistral_frame_data(&frame) {
                     return Ok(Some(data));
                 }
                 continue;
@@ -695,14 +676,14 @@ impl MistralSseReader {
                 self.response.next_chunk().await?
             };
             let Some(chunk) = chunk else {
-                self.finished = true;
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let frame = std::mem::take(&mut self.buffer);
-                return Ok(self.frame_data(&frame));
+                self.framer.finish();
+                // A final event may arrive without its closing blank line.
+                return Ok(self
+                    .framer
+                    .take_remaining()
+                    .and_then(|frame| mistral_frame_data(&frame)));
             };
-            self.buffer.extend_from_slice(&chunk);
+            self.framer.push(&chunk);
         }
     }
 }
@@ -1085,35 +1066,18 @@ fn mistral_user_agent(identity: Option<&ClientIdentity>) -> String {
     }
 }
 
-fn find_mistral_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
-    let mut index = 0;
-    while index < buffer.len() {
-        if !matches!(buffer[index], b'\r' | b'\n') {
-            index += 1;
-            continue;
-        }
-        let first_len =
-            usize::from(buffer[index] == b'\r' && buffer.get(index + 1) == Some(&b'\n')) + 1;
-        let next = index + first_len;
-        if next < buffer.len() && matches!(buffer[next], b'\r' | b'\n') {
-            let second_len =
-                usize::from(buffer[next] == b'\r' && buffer.get(next + 1) == Some(&b'\n')) + 1;
-            return Some((index, first_len + second_len));
-        }
-        index = next;
-    }
-    None
-}
-
 fn mistral_frame_data(frame: &str) -> Option<String> {
-    let data = frame
-        .split(['\r', '\n'])
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(|line| line.trim_start_matches(is_ecmascript_whitespace))
-        .collect::<Vec<_>>();
-    let data = data.join("\n");
-    (!data.trim_matches(is_ecmascript_whitespace).is_empty())
-        .then(|| data.trim_matches(is_ecmascript_whitespace).to_owned())
+    let data = join_data_lines(
+        data_line_values(frame).map(|line| line.trim_start_matches(is_ecmascript_whitespace)),
+    )?;
+    let trimmed = data.trim_matches(is_ecmascript_whitespace);
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == data.len() {
+        Some(data)
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 /// Pi uses JavaScript `String.trim`/`trimStart` when converting Mistral input.
@@ -1457,10 +1421,7 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     }
 }
 
-fn push_text<F>(fragment: &str, text: &mut String, on_text: &mut F) -> Result<()>
-where
-    F: FnMut(&str) -> Result<()>,
-{
+fn push_text(fragment: &str, text: &mut String, on_text: &mut TextCallback<'_>) -> Result<()> {
     if fragment.is_empty() {
         return Ok(());
     }
@@ -1475,10 +1436,10 @@ enum MistralContentBlock {
 }
 
 /// Closes the trailing text or thinking block, mirroring Pi's `finishCurrentBlock`.
-fn finish_mistral_block<E>(content: &[MistralContentBlock], on_stream_event: &mut E) -> Result<()>
-where
-    E: FnMut(AssistantStreamEvent) -> Result<()>,
-{
+fn finish_mistral_block(
+    content: &[MistralContentBlock],
+    on_stream_event: &mut StreamEventCallback<'_>,
+) -> Result<()> {
     let Some(block) = content.last() else {
         return Ok(());
     };
@@ -1501,17 +1462,13 @@ where
     Ok(())
 }
 
-fn append_mistral_text<F, E>(
+fn append_mistral_text(
     fragment: &str,
     text: &mut String,
     content: &mut Vec<MistralContentBlock>,
-    on_text: &mut F,
-    on_stream_event: &mut E,
-) -> Result<()>
-where
-    F: FnMut(&str) -> Result<()>,
-    E: FnMut(AssistantStreamEvent) -> Result<()>,
-{
+    on_text: &mut TextCallback<'_>,
+    on_stream_event: &mut StreamEventCallback<'_>,
+) -> Result<()> {
     if fragment.is_empty() {
         return Ok(());
     }
@@ -1534,14 +1491,11 @@ where
     })
 }
 
-fn append_mistral_thinking<E>(
+fn append_mistral_thinking(
     fragment: &str,
     content: &mut Vec<MistralContentBlock>,
-    on_stream_event: &mut E,
-) -> Result<()>
-where
-    E: FnMut(AssistantStreamEvent) -> Result<()>,
-{
+    on_stream_event: &mut StreamEventCallback<'_>,
+) -> Result<()> {
     if fragment.is_empty() {
         return Ok(());
     }

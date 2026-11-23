@@ -7,7 +7,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
-use reqwest::{Client, StatusCode, Url, header::HeaderMap};
+use reqwest::{StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::classifier::{
@@ -109,8 +109,9 @@ async fn classify_request(
         .await
         .map_err(|error| error.message)?;
     let headers = request_headers(model, options, &api_key)?;
-    let client = Client::builder()
-        .build()
+    // Share the runtime's default client so repeated classifications reuse
+    // warm connections instead of paying a TLS handshake each time.
+    let client = crate::provider::http_client::shared_default_client()
         .map_err(|error| format!("build {LABEL} HTTP client: {error}"))?;
 
     let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);

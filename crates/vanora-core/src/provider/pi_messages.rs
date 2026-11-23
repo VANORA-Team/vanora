@@ -12,6 +12,8 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 
+use super::callbacks::{StreamEventCallback, TextCallback};
+use super::sse::{SseFramer, SseFraming};
 use crate::{
     AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext,
     ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
@@ -35,19 +37,15 @@ pub(crate) struct PiMessagesProvider {
 }
 
 impl PiMessagesProvider {
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         request_options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         let api_key = request_options
             .api_key
             .as_ref()
@@ -788,81 +786,43 @@ impl PiMessagesResponse {
 
 struct PiMessagesSseReader {
     response: PiMessagesResponse,
-    buffer: Vec<u8>,
-    finished: bool,
-    first_frame: bool,
+    framer: SseFramer,
 }
 
 impl PiMessagesSseReader {
     fn new(response: PiMessagesResponse) -> Self {
         Self {
             response,
-            buffer: Vec::new(),
-            finished: false,
-            first_frame: true,
+            framer: SseFramer::new(SseFraming::LfOrCrlf).strip_first_bom(),
         }
-    }
-
-    fn parse_frame(&mut self, frame: &str) -> Option<String> {
-        let frame = if self.first_frame {
-            self.first_frame = false;
-            frame.strip_prefix('\u{feff}').unwrap_or(frame)
-        } else {
-            frame
-        };
-        sse_frame_data(frame)
     }
 
     async fn next_event(
         &mut self,
         signal: Option<&crate::CancellationToken>,
     ) -> Result<Option<String>> {
-        if self.finished {
+        if self.framer.is_finished() {
             return Ok(None);
         }
         loop {
-            if let Some((frame_end, delimiter_len)) = find_sse_frame_end(&self.buffer) {
-                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
-                self.buffer.drain(..delimiter_len);
-                if let Some(data) = self.parse_frame(&String::from_utf8_lossy(&frame)) {
+            if let Some(frame) = self.framer.next_frame() {
+                if let Some(data) = sse_frame_data(&frame) {
                     return Ok(Some(data));
                 }
                 continue;
             }
             match self.response.next_chunk(signal).await? {
-                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                Some(chunk) => self.framer.push(&chunk),
                 None => {
-                    self.finished = true;
-                    if self.buffer.is_empty() {
-                        return Ok(None);
-                    }
-                    let frame = String::from_utf8_lossy(&self.buffer).into_owned();
-                    self.buffer.clear();
-                    return Ok(self.parse_frame(&frame));
+                    self.framer.finish();
+                    // A final event may arrive without its closing blank line.
+                    return Ok(self
+                        .framer
+                        .take_remaining()
+                        .and_then(|frame| sse_frame_data(&frame)));
                 }
             }
         }
-    }
-}
-
-fn find_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
-    for index in 0..buffer.len() {
-        let Some(first_line_ending_len) = sse_line_ending_len(buffer, index) else {
-            continue;
-        };
-        let next_line_ending = index + first_line_ending_len;
-        if let Some(second_line_ending_len) = sse_line_ending_len(buffer, next_line_ending) {
-            return Some((index, first_line_ending_len + second_line_ending_len));
-        }
-    }
-    None
-}
-
-fn sse_line_ending_len(buffer: &[u8], index: usize) -> Option<usize> {
-    match buffer.get(index..) {
-        Some([b'\n', ..]) => Some(1),
-        Some([b'\r', b'\n', ..]) => Some(2),
-        _ => None,
     }
 }
 

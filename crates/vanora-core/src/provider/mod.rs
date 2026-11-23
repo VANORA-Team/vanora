@@ -2,14 +2,26 @@
 
 mod anthropic;
 mod azure_responses;
+// Builds without a provider's cargo feature swap in a stand-in with the same
+// items, so the registry and dispatch below stay identical in every build.
+#[cfg(feature = "bedrock")]
 mod bedrock;
+#[cfg(not(feature = "bedrock"))]
+#[path = "bedrock_disabled.rs"]
+mod bedrock;
+mod callbacks;
 mod catalog;
 mod completions;
 mod credentials;
 mod default_model;
 pub(crate) mod estimate;
 mod google_genai;
+#[cfg(feature = "vertex")]
 mod google_vertex;
+#[cfg(not(feature = "vertex"))]
+#[path = "google_vertex_disabled.rs"]
+mod google_vertex;
+pub(crate) mod http_client;
 pub mod login;
 mod mistral;
 mod openai;
@@ -17,6 +29,9 @@ mod openai_codex;
 mod pi_messages;
 mod radius_config;
 pub mod request;
+mod responses_common;
+mod retry;
+mod sse;
 mod strict_tool_limits;
 
 use std::{
@@ -44,6 +59,7 @@ use crate::{
             resolve_azure_base_url,
         },
         bedrock::BedrockProvider,
+        callbacks::{StreamEventCallback, TextCallback},
         catalog::{ChatApi, get_provider},
         completions::OpenAiCompletionsProvider,
         google_genai::GoogleGenAiProvider,
@@ -316,10 +332,10 @@ impl ProviderClient {
                 model_headers.insert(name, value);
             }
         }
-        let client = http_client_builder()
-            .default_headers(model_headers.clone())
-            .build()
-            .context("create HTTP client")?;
+        // Every adapter shares the runtime's provider client so subagents and
+        // later requests reuse warm connections. Model headers therefore travel
+        // with each request instead of as client default headers.
+        let client = http_client::shared_provider_client().context("create HTTP client")?;
         let model_base_url = model_record
             .as_ref()
             .and_then(|record| record.base_url.clone());
@@ -388,9 +404,6 @@ impl ProviderClient {
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
                 let base_url = base_url.expect("OpenAI Responses has a registered endpoint");
-                let client = http_client_builder()
-                    .build()
-                    .context("create OpenAI Responses client")?;
                 ProviderAdapter::OpenAiResponses(OpenAiProvider {
                     client,
                     provider: kind.id().to_owned(),
@@ -414,9 +427,6 @@ impl ProviderClient {
             ChatApi::OpenAiCompletions => {
                 // This adapter applies model and per-request headers explicitly so caller
                 // `None` entries can remove defaults before the request is sent.
-                let client = http_client_builder()
-                    .build()
-                    .context("create OpenAI Chat Completions client")?;
                 ProviderAdapter::OpenAiCompletions(OpenAiCompletionsProvider {
                     client,
                     provider: kind.id().to_owned(),
@@ -449,6 +459,7 @@ impl ProviderClient {
             ChatApi::AzureOpenAiResponses => {
                 ProviderAdapter::AzureResponses(AzureOpenAiResponsesProvider {
                     client,
+                    model_headers: model_headers.clone(),
                     model: model.to_owned(),
                     deployment_name: azure_deployment_name(model),
                     base_url: base_url.expect("Azure Responses requires an endpoint"),
@@ -483,9 +494,6 @@ impl ProviderClient {
             ChatApi::AnthropicMessages => {
                 // Anthropic merges request headers after model headers, including
                 // nullable removals, so keep the model defaults in the adapter.
-                let client = http_client_builder()
-                    .build()
-                    .context("create Anthropic client")?;
                 ProviderAdapter::Anthropic(AnthropicProvider {
                     client,
                     provider: kind.id().to_owned(),
@@ -507,9 +515,6 @@ impl ProviderClient {
                 // Per-request headers can remove model defaults, so Google
                 // adapters merge model headers explicitly instead of relying on
                 // reqwest's immutable client defaults.
-                let client = http_client_builder()
-                    .build()
-                    .context("create Google Generative AI client")?;
                 ProviderAdapter::GoogleGenAi(GoogleGenAiProvider {
                     client,
                     provider: kind.id().to_owned(),
@@ -519,29 +524,21 @@ impl ProviderClient {
                     model_headers: model_headers.clone(),
                 })
             }
-            ChatApi::GoogleVertex => {
-                let client = http_client_builder()
-                    .build()
-                    .context("create Google Vertex client")?;
-                ProviderAdapter::GoogleVertex(GoogleVertexProvider::new(
-                    GoogleVertexProviderParams {
-                        client,
-                        model_headers: model_headers.clone(),
-                        provider: kind.id().to_owned(),
-                        model: model.to_owned(),
-                        api_key,
-                        base_url,
-                        project: google_cloud_project,
-                        location: google_cloud_location,
-                    },
-                )?)
-            }
+            ChatApi::GoogleVertex => ProviderAdapter::GoogleVertex(GoogleVertexProvider::new(
+                GoogleVertexProviderParams {
+                    client,
+                    model_headers: model_headers.clone(),
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    api_key,
+                    base_url,
+                    project: google_cloud_project,
+                    location: google_cloud_location,
+                },
+            )?),
             ChatApi::MistralConversations => {
                 // The Mistral adapter merges model and request headers itself so a
                 // caller can explicitly remove a default header with `None`.
-                let client = http_client_builder()
-                    .build()
-                    .context("create Mistral Conversations client")?;
                 ProviderAdapter::Mistral(MistralProvider {
                     client,
                     model: model.to_owned(),
@@ -555,9 +552,6 @@ impl ProviderClient {
             ChatApi::PiMessages => {
                 // Pi Messages merges caller header removals after model defaults, so
                 // keep model headers out of reqwest's immutable client defaults.
-                let client = http_client_builder()
-                    .build()
-                    .context("create Pi Messages client")?;
                 ProviderAdapter::PiMessages(PiMessagesProvider {
                     client,
                     provider: kind.id().to_owned(),
@@ -969,7 +963,7 @@ impl ProviderClient {
         on_text: &mut F,
     ) -> Result<Completion>
     where
-        F: FnMut(&str) -> Result<()>,
+        F: FnMut(&str) -> Result<()> + Send,
     {
         self.complete_with_stream_events(model, system, tools, options, on_text, &mut |_| Ok(()))
             .await
@@ -985,9 +979,24 @@ impl ProviderClient {
         on_stream_event: &mut E,
     ) -> Result<Completion>
     where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
+        F: FnMut(&str) -> Result<()> + Send,
+        E: FnMut(AssistantStreamEvent) -> Result<()> + Send,
     {
+        // Erase the caller's closure types here so the adapters are compiled
+        // once instead of once per caller.
+        self.complete_erased(model, system, tools, options, on_text, on_stream_event)
+            .await
+    }
+
+    async fn complete_erased(
+        &self,
+        model: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         let stream_started = AtomicBool::new(false);
         let stream_terminal = AtomicBool::new(false);
         let stream_callback_error = Mutex::new(None::<anyhow::Error>);

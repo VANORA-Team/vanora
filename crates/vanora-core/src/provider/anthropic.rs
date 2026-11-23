@@ -12,9 +12,18 @@ use reqwest::{
     Client, Response,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeMap, SerializeSeq},
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::callbacks::{StreamEventCallback, TextCallback};
+use super::retry;
+use super::sse::{self, SseFramer, SseFraming};
+
+const ANTHROPIC_ABORTED: &str = "Anthropic request was aborted";
 use super::{AnthropicThinkingDisplay, estimate};
 
 use crate::{
@@ -107,12 +116,68 @@ enum AnthropicThreadState {
     Off,
 }
 
+/// A message-thread request prepared for one session.
+///
+/// The full payload is the caller's request body; it is not copied here.
 struct PreparedAnthropicThread {
     session_id: String,
-    body: Value,
-    /// Full payload after `on_payload`; `body` may contain only a suffix for `continue`.
-    full_body: Value,
+    /// Suffix payload for a `continue` request. `None` creates a thread by
+    /// sending the full request body with `"thread": {"type": "create"}`.
+    continuation: Option<Value>,
     beta_features: Vec<String>,
+}
+
+/// The payload a request sends.
+#[derive(Clone, Copy)]
+enum AnthropicRequestBody<'a> {
+    /// A body sent unchanged: a request without a thread, or a continuation.
+    AsIs(&'a Value),
+    /// The full request body plus `"thread": {"type": "create"}`, serialized
+    /// without copying the body.
+    CreateThread(&'a Value),
+}
+
+fn anthropic_request_body<'a>(
+    request_body: &'a Value,
+    thread: Option<&'a PreparedAnthropicThread>,
+) -> AnthropicRequestBody<'a> {
+    match thread {
+        None => AnthropicRequestBody::AsIs(request_body),
+        Some(PreparedAnthropicThread {
+            continuation: Some(continuation),
+            ..
+        }) => AnthropicRequestBody::AsIs(continuation),
+        Some(_) => AnthropicRequestBody::CreateThread(request_body),
+    }
+}
+
+impl Serialize for AnthropicRequestBody<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let body = match *self {
+            Self::AsIs(body) => return body.serialize(serializer),
+            Self::CreateThread(body) => body,
+        };
+        // A thread is only prepared for an object payload.
+        let Value::Object(fields) = body else {
+            return body.serialize(serializer);
+        };
+        // Matches `body["thread"] = …` on a copy: an existing `thread` key is
+        // replaced in place, otherwise the key is appended.
+        let thread = json!({"type": "create"});
+        let has_thread = fields.contains_key("thread");
+        let mut map = serializer.serialize_map(Some(fields.len() + usize::from(!has_thread)))?;
+        for (key, value) in fields {
+            if key == "thread" {
+                map.serialize_entry(key, &thread)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        if !has_thread {
+            map.serialize_entry("thread", &thread)?;
+        }
+        map.end()
+    }
 }
 
 enum AnthropicThreadFallback {
@@ -155,82 +220,291 @@ fn prepare_anthropic_thread_request(
         .get("messages")
         .and_then(Value::as_array)
         .context("Anthropic request messages must be an array")?;
-    let mut states = anthropic_thread_state()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    match states.get(session_id).cloned() {
-        Some(AnthropicThreadState::Off) => Ok(None),
-        Some(AnthropicThreadState::Entry(entry))
-            if messages.len() > entry.prefix_count
-                && hash_anthropic_thread_prefix(
-                    provider,
-                    endpoint,
-                    full_body,
-                    beta_features,
-                    &messages[..entry.prefix_count],
-                )? == entry.prefix_hash =>
-        {
-            // Anthropic consumes a continuation exactly once. Remove it before sending so
-            // simultaneous requests cannot both continue the same server-side reply.
-            states.shift_remove(session_id);
-            let mut body = full_body.clone();
-            let object = body
-                .as_object_mut()
-                .context("Anthropic request payload must be an object")?;
-            object.remove("system");
-            object.remove("tools");
-            object.insert(
-                "messages".to_owned(),
-                Value::Array(messages[entry.prefix_count..].to_vec()),
-            );
-            object.insert(
-                "thread".to_owned(),
-                json!({"type":"continue", "previous_message_id":entry.reply_id}),
-            );
-            Ok(Some(PreparedAnthropicThread {
-                session_id: session_id.to_owned(),
-                body,
-                full_body: full_body.clone(),
-                beta_features: beta_features.to_vec(),
-            }))
+    // Hashing a long transcript takes a while, so the process-wide state lock
+    // is only held to read the session's state and to claim a continuation.
+    loop {
+        let state = anthropic_thread_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        let entry = match state {
+            Some(AnthropicThreadState::Off) => return Ok(None),
+            Some(AnthropicThreadState::Entry(entry)) if messages.len() > entry.prefix_count => {
+                entry
+            }
+            _ => break,
+        };
+        let prefix_hash = hash_anthropic_thread_prefix(
+            provider,
+            endpoint,
+            full_body,
+            beta_features,
+            &messages[..entry.prefix_count],
+            None,
+        )?;
+        if prefix_hash != entry.prefix_hash {
+            break;
         }
-        _ => {
-            let mut body = full_body.clone();
-            body["thread"] = json!({"type":"create"});
-            Ok(Some(PreparedAnthropicThread {
-                session_id: session_id.to_owned(),
-                body,
-                full_body: full_body.clone(),
-                beta_features: beta_features.to_vec(),
-            }))
+        let mut states = anthropic_thread_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unchanged = matches!(
+            states.get(session_id),
+            Some(AnthropicThreadState::Entry(current))
+                if current.reply_id == entry.reply_id
+                    && current.prefix_count == entry.prefix_count
+                    && current.prefix_hash == entry.prefix_hash
+        );
+        if !unchanged {
+            // Another request changed the session while the prefix was hashed;
+            // decide again from the state it left behind.
+            continue;
         }
+        // Anthropic consumes a continuation exactly once. Remove it before sending so
+        // simultaneous requests cannot both continue the same server-side reply.
+        states.shift_remove(session_id);
+        drop(states);
+        return Ok(Some(PreparedAnthropicThread {
+            session_id: session_id.to_owned(),
+            continuation: Some(anthropic_continuation_body(
+                full_body,
+                &messages[entry.prefix_count..],
+                &entry.reply_id,
+            )?),
+            beta_features: beta_features.to_vec(),
+        }));
     }
+    Ok(Some(PreparedAnthropicThread {
+        session_id: session_id.to_owned(),
+        continuation: None,
+        beta_features: beta_features.to_vec(),
+    }))
 }
 
+/// Build a `continue` payload from the full body without copying the
+/// transcript prefix, system prompt, or tools the server already holds.
+///
+/// The key order matches the previous construction: clone the body, remove
+/// `system` and `tools` (a swap removal under serde_json's `preserve_order`),
+/// then insert `messages` and `thread`, which keep an existing key's position.
+fn anthropic_continuation_body(
+    full_body: &Value,
+    suffix: &[Value],
+    reply_id: &str,
+) -> Result<Value> {
+    let fields = full_body
+        .as_object()
+        .context("Anthropic request payload must be an object")?;
+    let mut entries = fields.iter().collect::<Vec<_>>();
+    for removed in ["system", "tools"] {
+        if let Some(position) = entries.iter().position(|(key, _)| key.as_str() == removed) {
+            entries.swap_remove(position);
+        }
+    }
+    let thread = json!({"type":"continue", "previous_message_id":reply_id});
+    let mut body = Map::with_capacity(entries.len() + 1);
+    for (key, value) in entries {
+        let value = match key.as_str() {
+            "messages" => Value::Array(suffix.to_vec()),
+            "thread" => thread.clone(),
+            _ => value.clone(),
+        };
+        body.insert(key.clone(), value);
+    }
+    if !body.contains_key("messages") {
+        body.insert("messages".to_owned(), Value::Array(suffix.to_vec()));
+    }
+    if !body.contains_key("thread") {
+        body.insert("thread".to_owned(), thread);
+    }
+    Ok(Value::Object(body))
+}
+
+/// Fingerprint the settings and transcript prefix a thread continues from.
+///
+/// The value is the SHA-256 of the compact JSON encoding of
+/// `[provider, endpoint, settings, messages]` after normalization (see
+/// [`NormalizedThreadValue`]). It is serialized straight into the hasher, so
+/// neither a normalized copy nor the encoded bytes are materialized. `reply`
+/// appends one message after `messages` when a finished turn is recorded.
 fn hash_anthropic_thread_prefix(
     provider: &str,
     endpoint: &str,
     full_body: &Value,
     beta_features: &[String],
     messages: &[Value],
+    reply: Option<&Value>,
 ) -> Result<String> {
-    let field = |name| full_body.get(name).cloned().unwrap_or(Value::Null);
-    let settings = json!([
-        field("model"),
-        field("system"),
-        field("tools"),
-        field("thinking"),
-        field("output_config"),
-        field("tool_choice"),
-        beta_features,
-        field("fallbacks")
-    ]);
-    let payload =
-        normalize_anthropic_thread_value(&json!([provider, endpoint, settings, messages]), None);
-    let encoded = serde_json::to_vec(&payload).context("encode Anthropic thread prefix")?;
-    let digest = Sha256::digest(encoded);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(
+        Sha256Writer(&mut hasher),
+        &AnthropicThreadPrefix {
+            provider,
+            endpoint,
+            full_body,
+            beta_features,
+            messages,
+            reply,
+        },
+    )
+    .context("encode Anthropic thread prefix")?;
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Feeds serialized bytes straight into a SHA-256 hasher.
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl std::io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Request fields whose values, in this order, make up the thread settings.
+const ANTHROPIC_THREAD_SETTING_FIELDS: [&str; 6] = [
+    "model",
+    "system",
+    "tools",
+    "thinking",
+    "output_config",
+    "tool_choice",
+];
+
+static JSON_NULL: Value = Value::Null;
+
+/// `[provider, endpoint, settings, messages]`, the thread fingerprint input.
+struct AnthropicThreadPrefix<'a> {
+    provider: &'a str,
+    endpoint: &'a str,
+    full_body: &'a Value,
+    beta_features: &'a [String],
+    messages: &'a [Value],
+    reply: Option<&'a Value>,
+}
+
+impl Serialize for AnthropicThreadPrefix<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut prefix = serializer.serialize_seq(Some(4))?;
+        prefix.serialize_element(self.provider)?;
+        prefix.serialize_element(self.endpoint)?;
+        prefix.serialize_element(&AnthropicThreadSettings {
+            full_body: self.full_body,
+            beta_features: self.beta_features,
+        })?;
+        prefix.serialize_element(&AnthropicThreadMessages {
+            messages: self.messages,
+            reply: self.reply,
+        })?;
+        prefix.end()
+    }
+}
+
+/// The request settings a continuation must not change, followed by the beta
+/// features and fallback models.
+struct AnthropicThreadSettings<'a> {
+    full_body: &'a Value,
+    beta_features: &'a [String],
+}
+
+impl Serialize for AnthropicThreadSettings<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let field = |name: &str| NormalizedThreadValue {
+            value: self.full_body.get(name).unwrap_or(&JSON_NULL),
+            key: None,
+        };
+        let mut settings =
+            serializer.serialize_seq(Some(ANTHROPIC_THREAD_SETTING_FIELDS.len() + 2))?;
+        for name in ANTHROPIC_THREAD_SETTING_FIELDS {
+            settings.serialize_element(&field(name))?;
+        }
+        settings.serialize_element(self.beta_features)?;
+        settings.serialize_element(&field("fallbacks"))?;
+        settings.end()
+    }
+}
+
+struct AnthropicThreadMessages<'a> {
+    messages: &'a [Value],
+    reply: Option<&'a Value>,
+}
+
+impl Serialize for AnthropicThreadMessages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.messages
+                .iter()
+                .chain(self.reply)
+                .map(|value| NormalizedThreadValue { value, key: None }),
+        )
+    }
+}
+
+/// Serializes a value the way the thread fingerprint normalizes it:
+/// `cache_control` keys are dropped and a string `content` field becomes a
+/// single text block, so moving cache breakpoints or using the content
+/// shorthand does not change the fingerprint.
+struct NormalizedThreadValue<'a> {
+    value: &'a Value,
+    /// The object key this value is stored under, if any.
+    key: Option<&'a str>,
+}
+
+impl Serialize for NormalizedThreadValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.key == Some("content")
+            && let Value::String(text) = self.value
+        {
+            let mut blocks = serializer.serialize_seq(Some(1))?;
+            blocks.serialize_element(&ThreadTextBlock { text })?;
+            return blocks.end();
+        }
+        match self.value {
+            Value::Array(values) => serializer.collect_seq(
+                values
+                    .iter()
+                    .map(|value| NormalizedThreadValue { value, key: None }),
+            ),
+            Value::Object(values) => serializer.collect_map(
+                values
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "cache_control")
+                    .map(|(key, value)| {
+                        (
+                            key,
+                            NormalizedThreadValue {
+                                value,
+                                key: Some(key.as_str()),
+                            },
+                        )
+                    }),
+            ),
+            value => value.serialize(serializer),
+        }
+    }
+}
+
+/// `{"type": "text", "text": text}` without building a JSON value.
+struct ThreadTextBlock<'a> {
+    text: &'a str,
+}
+
+impl Serialize for ThreadTextBlock<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut block = serializer.serialize_map(Some(2))?;
+        block.serialize_entry("type", "text")?;
+        block.serialize_entry("text", self.text)?;
+        block.end()
+    }
 }
 
 fn anthropic_beta_features(headers: &HeaderMap) -> Result<Vec<String>> {
@@ -249,35 +523,6 @@ fn anthropic_beta_features(headers: &HeaderMap) -> Result<Vec<String>> {
         }
     }
     Ok(features)
-}
-
-fn normalize_anthropic_thread_value(value: &Value, key: Option<&str>) -> Value {
-    if key == Some("content")
-        && let Value::String(text) = value
-    {
-        return json!([{"type":"text", "text":text}]);
-    }
-    match value {
-        Value::Array(values) => Value::Array(
-            values
-                .iter()
-                .map(|value| normalize_anthropic_thread_value(value, None))
-                .collect(),
-        ),
-        Value::Object(values) => Value::Object(
-            values
-                .iter()
-                .filter(|(key, _)| key.as_str() != "cache_control")
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        normalize_anthropic_thread_value(value, Some(key)),
-                    )
-                })
-                .collect(),
-        ),
-        _ => value.clone(),
-    }
 }
 
 fn anthropic_thread_fallback(status: u16, body: &str) -> Option<AnthropicThreadFallback> {
@@ -389,7 +634,9 @@ struct RecordAnthropicThreadReplyParams<'a> {
     provider: &'a str,
     model: &'a str,
     endpoint: &'a str,
-    prepared: &'a PreparedAnthropicThread,
+    /// The full request payload the thread was created or continued from.
+    request_body: &'a Value,
+    beta_features: &'a [String],
     completion: &'a Completion,
     is_oauth_token: bool,
     allow_empty_signature: bool,
@@ -401,7 +648,8 @@ fn record_anthropic_thread_reply(params: RecordAnthropicThreadReplyParams<'_>) -
         provider,
         model,
         endpoint,
-        prepared,
+        request_body,
+        beta_features,
         completion,
         is_oauth_token,
         allow_empty_signature,
@@ -409,12 +657,10 @@ fn record_anthropic_thread_reply(params: RecordAnthropicThreadReplyParams<'_>) -
     let Some(reply_id) = completion.response_id.as_deref() else {
         return Ok(());
     };
-    let mut messages = prepared
-        .full_body
+    let messages = request_body
         .get("messages")
         .and_then(Value::as_array)
-        .context("Anthropic request messages must be an array")?
-        .clone();
+        .context("Anthropic request messages must be an array")?;
     let Some(reply_message) = anthropic_reply_message(
         completion,
         provider,
@@ -424,18 +670,20 @@ fn record_anthropic_thread_reply(params: RecordAnthropicThreadReplyParams<'_>) -
     ) else {
         return Ok(());
     };
-    messages.push(reply_message);
+    // The next prefix is the request's messages followed by this reply; hash
+    // them in place instead of copying the transcript to append the reply.
     let prefix_hash = hash_anthropic_thread_prefix(
         provider,
         endpoint,
-        &prepared.full_body,
-        &prepared.beta_features,
-        &messages,
+        request_body,
+        beta_features,
+        messages,
+        Some(&reply_message),
     )?;
     set_anthropic_thread_state(
         session_id,
         AnthropicThreadState::Entry(AnthropicThreadEntry {
-            prefix_count: messages.len(),
+            prefix_count: messages.len() + 1,
             prefix_hash,
             reply_id: reply_id.to_owned(),
         }),
@@ -448,11 +696,11 @@ async fn send_anthropic_body(
     endpoint: &str,
     request_headers: &HeaderMap,
     timeout_ms: u64,
-    request_body: &Value,
+    request_body: AnthropicRequestBody<'_>,
     options: &ProviderRequestOptions,
     federation: Option<&AnthropicFederationConfig>,
 ) -> Result<AnthropicResponse> {
-    let body = serde_json::to_vec(request_body).context("encode Anthropic request")?;
+    let body = serde_json::to_vec(&request_body).context("encode Anthropic request")?;
     let timeout = Duration::from_millis(timeout_ms);
     let max_retries = options.max_retries.unwrap_or_default();
     let mut retry_index = 0;
@@ -559,13 +807,15 @@ async fn send_anthropic_body(
                 let delay =
                     anthropic_retry_delay(&response, retry_index, options, &provider_error)?;
                 retry_index += 1;
-                sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
+                retry::sleep_unless_aborted(delay, options.signal.as_ref(), ANTHROPIC_ABORTED)
+                    .await?;
             }
             Ok(response) => return Ok(response),
             Err((error, retryable)) if retryable && retry_index < max_retries => {
-                let delay = anthropic_backoff_delay(retry_index);
+                let delay = retry::backoff_delay(retry_index);
                 retry_index += 1;
-                sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
+                retry::sleep_unless_aborted(delay, options.signal.as_ref(), ANTHROPIC_ABORTED)
+                    .await?;
                 let _ = error;
             }
             Err((error, _)) => return Err(error),
@@ -599,36 +849,28 @@ impl AnthropicProvider {
             .and_then(|cost| serde_json::from_value(cost.clone()).ok())
     }
 
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         self.complete_request(messages, system, tools, options, on_text, on_stream_event)
             .await
     }
 
-    async fn complete_request<F, E>(
+    async fn complete_request(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         let api_key = options
             .api_key
             .as_ref()
@@ -905,7 +1147,10 @@ impl AnthropicProvider {
         {
             request_body["metadata"] = json!({"user_id": user_id});
         }
-        let request_body_before_payload_hook = request_body.clone();
+        // Only a request offering a preferred strict tool can retry with the
+        // non-strict fallback, so only then keep a copy of the pre-hook body.
+        let request_body_before_payload_hook =
+            has_preferred_strict_tools.then(|| request_body.clone());
 
         let call_context = ProviderCallContext {
             provider: self.provider.clone(),
@@ -1127,9 +1372,7 @@ impl AnthropicProvider {
             &endpoint,
             &request_headers,
             timeout_ms,
-            prepared_thread
-                .as_ref()
-                .map_or(&request_body, |thread| &thread.body),
+            anthropic_request_body(&request_body, prepared_thread.as_ref()),
             options,
             federation.as_ref(),
         )
@@ -1156,8 +1399,10 @@ impl AnthropicProvider {
             if !strict_fallback_used
                 && has_preferred_strict_tools
                 && anthropic_strict_tool_limit_error(status, &error_body)
+                && let Some(request_body_before_payload_hook) =
+                    request_body_before_payload_hook.as_ref()
                 && let Some(fallback_full_body) = anthropic_preferred_tool_fallback_body(
-                    &request_body_before_payload_hook,
+                    request_body_before_payload_hook,
                     &preferred_fallback_schemas,
                 )?
             {
@@ -1172,24 +1417,16 @@ impl AnthropicProvider {
                 .await?;
                 // Pi rebuilds the downgraded request and invokes onPayload again before retrying.
                 request_body["stream"] = json!(true);
-                if let Some(prepared) = prepared_thread.as_ref() {
-                    let mut body = request_body.clone();
-                    body["thread"] = json!({"type":"create"});
-                    prepared_thread = Some(PreparedAnthropicThread {
-                        session_id: prepared.session_id.clone(),
-                        body,
-                        full_body: request_body.clone(),
-                        beta_features: prepared.beta_features.clone(),
-                    });
+                // The downgraded body cannot continue the old thread; start a new one.
+                if let Some(prepared) = prepared_thread.as_mut() {
+                    prepared.continuation = None;
                 }
                 response = send_anthropic_body(
                     &self.client,
                     &endpoint,
                     &request_headers,
                     timeout_ms,
-                    prepared_thread
-                        .as_ref()
-                        .map_or(&request_body, |thread| &thread.body),
+                    anthropic_request_body(&request_body, prepared_thread.as_ref()),
                     options,
                     federation.as_ref(),
                 )
@@ -1207,27 +1444,18 @@ impl AnthropicProvider {
             match fallback {
                 Some(AnthropicThreadFallback::StartNew) => {
                     thread_fallback_used = true;
+                    // `request_body` is still the full payload, so a new thread
+                    // only needs to stop sending the continuation suffix.
                     let prepared = prepared_thread
-                        .as_ref()
+                        .as_mut()
                         .context("Anthropic thread fallback lost its request")?;
-                    request_body = prepared.full_body.clone();
-                    let mut body = request_body.clone();
-                    body["thread"] = json!({"type":"create"});
-                    prepared_thread = Some(PreparedAnthropicThread {
-                        session_id: prepared.session_id.clone(),
-                        body,
-                        full_body: request_body.clone(),
-                        beta_features: prepared.beta_features.clone(),
-                    });
+                    prepared.continuation = None;
                     response = send_anthropic_body(
                         &self.client,
                         &endpoint,
                         &request_headers,
                         timeout_ms,
-                        &prepared_thread
-                            .as_ref()
-                            .context("Anthropic thread fallback lost its request")?
-                            .body,
+                        anthropic_request_body(&request_body, prepared_thread.as_ref()),
                         options,
                         federation.as_ref(),
                     )
@@ -1239,13 +1467,12 @@ impl AnthropicProvider {
                         .as_ref()
                         .context("Anthropic thread fallback lost its request")?;
                     let session_id = prepared.session_id.clone();
-                    request_body = prepared.full_body.clone();
                     response = send_anthropic_body(
                         &self.client,
                         &endpoint,
                         &request_headers,
                         timeout_ms,
-                        &request_body,
+                        AnthropicRequestBody::AsIs(&request_body),
                         options,
                         federation.as_ref(),
                     )
@@ -1699,7 +1926,8 @@ impl AnthropicProvider {
                 provider: &self.provider,
                 model: &self.model,
                 endpoint: &endpoint,
-                prepared,
+                request_body: &request_body,
+                beta_features: &prepared.beta_features,
                 completion: &completion,
                 is_oauth_token,
                 allow_empty_signature,
@@ -2980,7 +3208,7 @@ fn anthropic_retry_delay(
         }
         return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
     }
-    Ok(anthropic_backoff_delay(retry_index))
+    Ok(retry::backoff_delay(retry_index))
 }
 
 /// Match JavaScript `Number.parseFloat` for the numeric prefix accepted by Pi's retry helper.
@@ -3078,16 +3306,6 @@ fn is_ecmascript_whitespace(character: char) -> bool {
 
 fn anthropic_js_trim(value: &str) -> &str {
     value.trim_matches(is_ecmascript_whitespace)
-}
-
-fn anthropic_backoff_delay(retry_index: u32) -> Duration {
-    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
-    let clock_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
-    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
 }
 
 fn parse_anthropic_retry_date_ms(value: &str) -> Option<f64> {
@@ -3202,23 +3420,6 @@ fn anthropic_days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let day_of_year = (153 * month + 2) / 5 + i64::from(day) - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
-}
-
-async fn sleep_anthropic_retry(
-    duration: Duration,
-    signal: Option<&crate::CancellationToken>,
-) -> Result<()> {
-    match signal {
-        Some(signal) => tokio::select! {
-            biased;
-            _ = signal.cancelled() => bail!("Anthropic request was aborted"),
-            _ = tokio::time::sleep(duration) => Ok(()),
-        },
-        None => {
-            tokio::time::sleep(duration).await;
-            Ok(())
-        }
-    }
 }
 
 fn normalize_tool_call_id(id: &str) -> String {
@@ -3354,126 +3555,34 @@ async fn stream_anthropic_sse<F>(
 where
     F: FnMut(&str, &str, &Value) -> Result<()>,
 {
-    let mut buffer = Vec::new();
-    let mut event_name = None;
-    let mut data_lines = Vec::new();
-    let mut raw_lines = Vec::new();
-    let mut first_line = true;
+    // Events end at a blank line, where CRLF, LF, and CR all end a line and a
+    // CR at the end of a chunk waits for a possible LF. A final event may end
+    // with the stream instead of a blank line.
+    let mut framer = SseFramer::new(SseFraming::AnyLineEndingDeferredCr).strip_first_bom();
     loop {
-        let chunk = response.next_chunk(signal).await?;
-        let Some(chunk) = chunk else { break };
-        buffer.extend_from_slice(&chunk);
-        while let Some(line) = take_sse_line(&mut buffer, false) {
-            let mut line = String::from_utf8_lossy(&line).into_owned();
-            if first_line {
-                first_line = false;
-                line = line.strip_prefix('\u{feff}').unwrap_or(&line).to_owned();
-            }
-            process_sse_line(
-                &line,
-                &mut event_name,
-                &mut data_lines,
-                &mut raw_lines,
-                options,
-                call_context,
-                &mut on_event,
-            )
-            .await?;
+        while let Some(frame) = framer.next_frame() {
+            dispatch_sse_frame(&frame, options, call_context, &mut on_event).await?;
+        }
+        if framer.is_finished() {
+            break;
+        }
+        match response.next_chunk(signal).await? {
+            Some(chunk) => framer.push(&chunk),
+            None => framer.finish(),
         }
     }
-    while let Some(line) = take_sse_line(&mut buffer, true) {
-        let mut line = String::from_utf8_lossy(&line).into_owned();
-        if first_line {
-            first_line = false;
-            line = line.strip_prefix('\u{feff}').unwrap_or(&line).to_owned();
-        }
-        process_sse_line(
-            &line,
-            &mut event_name,
-            &mut data_lines,
-            &mut raw_lines,
-            options,
-            call_context,
-            &mut on_event,
-        )
-        .await?;
-    }
-    dispatch_sse_event(
-        &mut event_name,
-        &mut data_lines,
-        &mut raw_lines,
-        options,
-        call_context,
-        &mut on_event,
-    )
-    .await
-}
-
-fn take_sse_line(buffer: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {
-    for index in 0..buffer.len() {
-        let byte = buffer[index];
-        if byte == b'\n' {
-            let line = buffer.drain(..index).collect();
-            buffer.drain(..1);
-            return Some(line);
-        }
-        if byte == b'\r' {
-            if index + 1 == buffer.len() && !eof {
-                return None;
-            }
-            let delimiter_len = usize::from(buffer.get(index + 1) == Some(&b'\n')) + 1;
-            let line = buffer.drain(..index).collect();
-            buffer.drain(..delimiter_len);
-            return Some(line);
-        }
-    }
-    if eof && !buffer.is_empty() {
-        return Some(std::mem::take(buffer));
-    }
-    None
-}
-
-async fn process_sse_line<F>(
-    line: &str,
-    event_name: &mut Option<String>,
-    data_lines: &mut Vec<String>,
-    raw_lines: &mut Vec<String>,
-    options: &ProviderRequestOptions,
-    call_context: &ProviderCallContext,
-    on_event: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&str, &str, &Value) -> Result<()>,
-{
-    if line.is_empty() {
-        return dispatch_sse_event(
-            event_name,
-            data_lines,
-            raw_lines,
-            options,
-            call_context,
-            on_event,
-        )
-        .await;
-    }
-    raw_lines.push(line.to_owned());
-    if line.starts_with(':') {
-        return Ok(());
-    }
-    let (field, value) = line.split_once(':').unwrap_or((line, ""));
-    let value = value.strip_prefix(' ').unwrap_or(value);
-    match field {
-        "event" => *event_name = Some(value.to_owned()),
-        "data" => data_lines.push(value.to_owned()),
-        _ => {}
+    if let Some(frame) = framer.take_remaining() {
+        dispatch_sse_frame(&frame, options, call_context, &mut on_event).await?;
     }
     Ok(())
 }
 
-async fn dispatch_sse_event<F>(
-    event_name: &mut Option<String>,
-    data_lines: &mut Vec<String>,
-    raw_lines: &mut Vec<String>,
+/// Parse one event's lines and hand the event to `on_event`.
+///
+/// A frame holds no blank lines except leading ones left by a run of line
+/// endings, which precede every field and so cannot end an event early.
+async fn dispatch_sse_frame<F>(
+    frame: &str,
     options: &ProviderRequestOptions,
     call_context: &ProviderCallContext,
     on_event: &mut F,
@@ -3481,29 +3590,45 @@ async fn dispatch_sse_event<F>(
 where
     F: FnMut(&str, &str, &Value) -> Result<()>,
 {
-    if event_name.as_deref().is_some_and(|name| !name.is_empty()) || !data_lines.is_empty() {
-        let data = data_lines.join("\n");
-        let event_name = event_name.as_deref().unwrap_or("");
-        if event_name == "error" {
-            // Pi throws before parsing or notifying the provider-event hook.
-            on_event(event_name, &data, &Value::Null)?;
-        } else if ANTHROPIC_MESSAGE_EVENTS.contains(&event_name) {
-            let payload = parse_anthropic_json_with_repair(&data)
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "Could not parse Anthropic SSE event {event_name}: {error}; data={data}; raw={}",
-                        raw_lines.join("\\n")
-                    )
-                })?;
-            if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                hook(&payload, call_context).await?;
-            }
-            on_event(event_name, &data, &payload)?;
+    let mut event_name = None;
+    let mut data = None::<String>;
+    for line in sse::frame_lines(frame) {
+        match sse::field(line) {
+            Some(("event", value)) => event_name = Some(value),
+            Some(("data", value)) => match data.as_mut() {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => data = Some(value.to_owned()),
+            },
+            _ => {}
         }
     }
-    *event_name = None;
-    data_lines.clear();
-    raw_lines.clear();
+    if !event_name.is_some_and(|name: &str| !name.is_empty()) && data.is_none() {
+        return Ok(());
+    }
+    let data = data.unwrap_or_default();
+    let event_name = event_name.unwrap_or("");
+    if event_name == "error" {
+        // Pi throws before parsing or notifying the provider-event hook.
+        on_event(event_name, &data, &Value::Null)?;
+    } else if ANTHROPIC_MESSAGE_EVENTS.contains(&event_name) {
+        let payload = parse_anthropic_json_with_repair(&data).map_err(|error| {
+            // Every non-blank line of the event, comments included.
+            let raw = sse::frame_lines(frame)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\\n");
+            anyhow::anyhow!(
+                "Could not parse Anthropic SSE event {event_name}: {error}; data={data}; raw={raw}"
+            )
+        })?;
+        if let Some(hook) = options.on_provider_stream_event.as_ref() {
+            hook(&payload, call_context).await?;
+        }
+        on_event(event_name, &data, &payload)?;
+    }
     Ok(())
 }
 
@@ -3658,6 +3783,167 @@ mod tests {
         ProviderHttpRequest, ProviderHttpResponse, ProviderResponse, ProviderResponseBody,
         ProviderTransport,
     };
+
+    /// The value-building fingerprint that the streaming hash replaced. The
+    /// fingerprints must stay identical for the same request.
+    fn reference_thread_prefix_hash(
+        provider: &str,
+        endpoint: &str,
+        full_body: &Value,
+        beta_features: &[String],
+        messages: &[Value],
+    ) -> String {
+        fn normalize(value: &Value, key: Option<&str>) -> Value {
+            if key == Some("content")
+                && let Value::String(text) = value
+            {
+                return json!([{"type":"text", "text":text}]);
+            }
+            match value {
+                Value::Array(values) => {
+                    Value::Array(values.iter().map(|value| normalize(value, None)).collect())
+                }
+                Value::Object(values) => Value::Object(
+                    values
+                        .iter()
+                        .filter(|(key, _)| key.as_str() != "cache_control")
+                        .map(|(key, value)| (key.clone(), normalize(value, Some(key))))
+                        .collect(),
+                ),
+                _ => value.clone(),
+            }
+        }
+        let field = |name| full_body.get(name).cloned().unwrap_or(Value::Null);
+        let settings = json!([
+            field("model"),
+            field("system"),
+            field("tools"),
+            field("thinking"),
+            field("output_config"),
+            field("tool_choice"),
+            beta_features,
+            field("fallbacks")
+        ]);
+        let payload = normalize(&json!([provider, endpoint, settings, messages]), None);
+        let digest = Sha256::digest(serde_json::to_vec(&payload).expect("encode prefix"));
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn thread_request_body() -> Value {
+        json!({
+            "model": "claude-test",
+            "max_tokens": 1024,
+            "system": [{"type": "text", "text": "system", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{
+                "name": "read",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            }],
+            "thinking": {"type": "enabled", "budget_tokens": 2048, "ratio": 1.5},
+            "messages": [
+                {"role": "user", "content": "hello \"quoted\" \u{1F600} \n line"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "nested string"}
+                ]}
+            ],
+            "fallbacks": [{"model": "claude-fallback"}],
+            "stream": true
+        })
+    }
+
+    #[test]
+    fn thread_prefix_hash_matches_the_normalized_json_encoding() {
+        let body = thread_request_body();
+        let messages = body["messages"].as_array().expect("messages");
+        let betas = vec!["beta-a".to_owned(), "beta-b".to_owned()];
+        let endpoint = "https://api.anthropic.com/v1/messages";
+        for count in 0..=messages.len() {
+            assert_eq!(
+                hash_anthropic_thread_prefix(
+                    "anthropic",
+                    endpoint,
+                    &body,
+                    &betas,
+                    &messages[..count],
+                    None
+                )
+                .expect("hash prefix"),
+                reference_thread_prefix_hash(
+                    "anthropic",
+                    endpoint,
+                    &body,
+                    &betas,
+                    &messages[..count]
+                ),
+                "prefix of {count} messages"
+            );
+        }
+
+        let reply = json!({"role": "assistant", "content": [{"type": "text", "text": "done"}]});
+        let mut with_reply = messages.clone();
+        with_reply.push(reply.clone());
+        assert_eq!(
+            hash_anthropic_thread_prefix(
+                "anthropic",
+                endpoint,
+                &body,
+                &betas,
+                messages,
+                Some(&reply)
+            )
+            .expect("hash prefix with reply"),
+            reference_thread_prefix_hash("anthropic", endpoint, &body, &betas, &with_reply)
+        );
+        assert_eq!(
+            hash_anthropic_thread_prefix("anthropic", endpoint, &json!({}), &[], &[], None)
+                .expect("hash empty prefix"),
+            reference_thread_prefix_hash("anthropic", endpoint, &json!({}), &[], &[])
+        );
+    }
+
+    #[test]
+    fn continuation_body_matches_editing_a_copy_of_the_full_body() {
+        let body = thread_request_body();
+        let messages = body["messages"].as_array().expect("messages");
+        let mut expected = body.clone();
+        let object = expected.as_object_mut().expect("object body");
+        object.remove("system");
+        object.remove("tools");
+        object.insert("messages".to_owned(), Value::Array(messages[2..].to_vec()));
+        object.insert(
+            "thread".to_owned(),
+            json!({"type":"continue", "previous_message_id":"msg_1"}),
+        );
+        let continuation =
+            anthropic_continuation_body(&body, &messages[2..], "msg_1").expect("continuation");
+        assert_eq!(
+            serde_json::to_string(&continuation).expect("encode continuation"),
+            serde_json::to_string(&expected).expect("encode expected")
+        );
+    }
+
+    #[test]
+    fn create_thread_body_serializes_like_setting_the_thread_field() {
+        for body in [
+            thread_request_body(),
+            json!({"model": "claude-test", "thread": {"type": "stale"}, "messages": []}),
+        ] {
+            let mut expected = body.clone();
+            expected["thread"] = json!({"type":"create"});
+            assert_eq!(
+                serde_json::to_string(&AnthropicRequestBody::CreateThread(&body))
+                    .expect("encode create body"),
+                serde_json::to_string(&expected).expect("encode expected")
+            );
+            assert_eq!(
+                serde_json::to_string(&AnthropicRequestBody::AsIs(&body)).expect("encode body"),
+                serde_json::to_string(&body).expect("encode expected")
+            );
+        }
+    }
 
     struct SseTransport {
         body: String,

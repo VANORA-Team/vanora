@@ -120,8 +120,9 @@ async fn classify_request(
         return Ok(IndexMap::new());
     }
 
-    let client = Client::builder()
-        .build()
+    // Share the runtime's default client so repeated classifications reuse
+    // warm connections instead of paying a TLS handshake each time.
+    let client = crate::provider::http_client::shared_default_client()
         .map_err(|error| format!("build {LABEL} HTTP client: {error}"))?;
     let request = RequestContext {
         model,

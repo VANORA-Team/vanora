@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -12,6 +12,11 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 
+use super::callbacks::{StreamEventCallback, TextCallback};
+use super::retry;
+use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
+
+const COMPLETIONS_ABORTED: &str = "OpenAI Chat Completions request was aborted";
 use crate::{
     AssistantStreamEvent, CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
@@ -38,19 +43,15 @@ pub(crate) struct OpenAiCompletionsProvider {
 }
 
 impl OpenAiCompletionsProvider {
-    pub(crate) async fn complete_with_stream_events<F, E>(
+    pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-        on_text: &mut F,
-        on_stream_event: &mut E,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-        E: FnMut(AssistantStreamEvent) -> Result<()>,
-    {
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
         // Pi validates credentials before resolving compatibility, building
         // request parameters, or invoking the payload hook.
         let api_key = options
@@ -1363,15 +1364,21 @@ async fn send_completions_request(
                         }
                     }
                     retry_index += 1;
-                    sleep_completions_retry(retry_delay.delay, options.signal.as_ref()).await?;
+                    retry::sleep_unless_aborted(
+                        retry_delay.delay,
+                        options.signal.as_ref(),
+                        COMPLETIONS_ABORTED,
+                    )
+                    .await?;
                     continue;
                 }
                 return Ok(response);
             }
             Err(error) if retryable_send_error && retry_index < max_retries => {
-                let delay = completions_backoff_delay(retry_index);
+                let delay = retry::backoff_delay(retry_index);
                 retry_index += 1;
-                sleep_completions_retry(delay, options.signal.as_ref()).await?;
+                retry::sleep_unless_aborted(delay, options.signal.as_ref(), COMPLETIONS_ABORTED)
+                    .await?;
                 let _ = error;
             }
             Err(error) => return Err(error),
@@ -1405,7 +1412,7 @@ fn completions_retry_delay(
                 let seconds = parse_float_prefix(&value);
                 let delay_ms = match seconds {
                     Some(seconds) => seconds * 1000.0,
-                    None => parse_http_retry_date_ms(&value)?,
+                    None => retry::http_date_delay_ms(value.trim())?,
                 };
                 delay_ms.is_finite().then_some(delay_ms)
             })
@@ -1417,121 +1424,10 @@ fn completions_retry_delay(
         }
     } else {
         CompletionsRetryDelay {
-            delay: completions_backoff_delay(retry_index),
+            delay: retry::backoff_delay(retry_index),
             requested_ms: None,
         }
     }
-}
-
-fn completions_backoff_delay(retry_index: u32) -> Duration {
-    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
-    let clock_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
-    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
-}
-
-fn parse_http_retry_date_ms(value: &str) -> Option<f64> {
-    let value = value.trim();
-    let (day, month, time, year) = if let Some((_, date_and_time)) = value.split_once(", ") {
-        let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
-        if fields.first().is_some_and(|date| date.contains('-')) {
-            // Obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT.
-            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
-                return None;
-            }
-            let mut date = fields[0].split('-');
-            let day = date.next()?.parse::<i64>().ok()?;
-            let month = parse_http_retry_month(date.next()?)?;
-            let short_year = date.next()?.parse::<i64>().ok()?;
-            if date.next().is_some() || !(0..=99).contains(&short_year) {
-                return None;
-            }
-            let year = if short_year < 50 {
-                2_000 + short_year
-            } else {
-                1_900 + short_year
-            };
-            (day, month, fields[1], year)
-        } else {
-            // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT.
-            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
-                return None;
-            }
-            (
-                fields[0].parse::<i64>().ok()?,
-                parse_http_retry_month(fields[1])?,
-                fields[3],
-                fields[2].parse::<i64>().ok()?,
-            )
-        }
-    } else {
-        // ANSI C asctime: Sun Nov  6 08:49:37 1994.
-        let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
-        if fields.len() != 5 {
-            return None;
-        }
-        (
-            fields[2].parse::<i64>().ok()?,
-            parse_http_retry_month(fields[1])?,
-            fields[3],
-            fields[4].parse::<i64>().ok()?,
-        )
-    };
-    let mut time_parts = time.split(':');
-    let hour = time_parts.next()?.parse::<i64>().ok()?;
-    let minute = time_parts.next()?.parse::<i64>().ok()?;
-    let second = time_parts.next()?.parse::<i64>().ok()?;
-    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = match month {
-        2 if leap_year => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if time_parts.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || !(1..=days_in_month).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-
-    let year_adjusted = year - i64::from(month <= 2);
-    let era = year_adjusted.div_euclid(400);
-    let year_of_era = year_adjusted - era * 400;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
-    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
-    let now_seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs_f64();
-    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
-}
-
-fn parse_http_retry_month(value: &str) -> Option<i64> {
-    Some(match value {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    })
 }
 
 /// Match JavaScript `Number.parseFloat` prefix parsing from Pi's retry helper.
@@ -1587,35 +1483,16 @@ fn parse_float_prefix(value: &str) -> Option<f64> {
     value[..end].parse().ok()
 }
 
-async fn sleep_completions_retry(
-    duration: Duration,
-    signal: Option<&crate::CancellationToken>,
-) -> Result<()> {
-    match signal {
-        Some(signal) => tokio::select! {
-            biased;
-            _ = signal.cancelled() => bail!("OpenAI Chat Completions request was aborted"),
-            _ = tokio::time::sleep(duration) => Ok(()),
-        },
-        None => {
-            tokio::time::sleep(duration).await;
-            Ok(())
-        }
-    }
-}
-
 struct CompletionsSseReader {
     response: CompletionsResponse,
-    buffer: Vec<u8>,
-    finished: bool,
+    framer: SseFramer,
 }
 
 impl CompletionsSseReader {
     fn new(response: CompletionsResponse) -> Self {
         Self {
             response,
-            buffer: Vec::new(),
-            finished: false,
+            framer: SseFramer::new(SseFraming::AnyLineEndingDeferredCr),
         }
     }
 
@@ -1624,64 +1501,32 @@ impl CompletionsSseReader {
         signal: Option<&crate::CancellationToken>,
     ) -> Result<Option<String>> {
         loop {
-            if let Some((frame_end, delimiter_len)) =
-                find_sse_frame_end(&self.buffer, self.finished)
-            {
-                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
-                self.buffer.drain(..delimiter_len);
-                if let Some(data) = completions_sse_frame_data(&String::from_utf8_lossy(&frame)) {
+            if let Some(frame) = self.framer.next_frame() {
+                if let Some(data) = completions_sse_frame_data(&frame) {
                     return Ok(Some(data));
                 }
                 continue;
             }
-            if self.finished {
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let frame = String::from_utf8_lossy(&self.buffer).into_owned();
-                self.buffer.clear();
-                return Ok(completions_sse_frame_data(&frame));
+            if self.framer.is_finished() {
+                // A final event may arrive without its closing blank line.
+                return Ok(self
+                    .framer
+                    .take_remaining()
+                    .and_then(|frame| completions_sse_frame_data(&frame)));
             }
             match self.response.next_chunk(signal).await? {
-                Some(chunk) => self.buffer.extend_from_slice(&chunk),
-                None => self.finished = true,
+                Some(chunk) => self.framer.push(&chunk),
+                None => self.framer.finish(),
             }
         }
-    }
-}
-
-fn find_sse_frame_end(buffer: &[u8], finished: bool) -> Option<(usize, usize)> {
-    for index in 0..buffer.len() {
-        let Some(first_ending_len) = sse_line_ending_len(buffer, index, finished) else {
-            continue;
-        };
-        let second_ending_index = index + first_ending_len;
-        if let Some(second_ending_len) = sse_line_ending_len(buffer, second_ending_index, finished)
-        {
-            return Some((index, first_ending_len + second_ending_len));
-        }
-    }
-    None
-}
-
-fn sse_line_ending_len(buffer: &[u8], index: usize, finished: bool) -> Option<usize> {
-    match buffer.get(index) {
-        Some(b'\n') => Some(1),
-        Some(b'\r') if buffer.get(index + 1) == Some(&b'\n') => Some(2),
-        Some(b'\r') if index + 1 < buffer.len() || finished => Some(1),
-        _ => None,
     }
 }
 
 fn completions_sse_frame_data(frame: &str) -> Option<String> {
-    let data = frame
-        .strip_prefix('\u{feff}')
-        .unwrap_or(frame)
-        .split(['\r', '\n'])
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
-        .collect::<Vec<_>>();
-    (!data.is_empty()).then(|| data.join("\n"))
+    join_data_lines(
+        data_line_values(frame.strip_prefix('\u{feff}').unwrap_or(frame))
+            .map(|line| line.strip_prefix(' ').unwrap_or(line)),
+    )
 }
 
 fn has_nonempty_auth_header(options: &ProviderRequestOptions) -> bool {
