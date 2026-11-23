@@ -104,6 +104,9 @@ pub struct VanoraSettings {
     /// Whether `warnings.anthropicExtraUsage` warns when an Anthropic subscription
     /// credential may draw from paid extra usage.
     pub anthropic_extra_usage_warning: bool,
+    /// `branchSummary.skipPrompt`: jump in the session tree without asking whether to
+    /// summarize the abandoned branch.
+    pub branch_summary_skip_prompt: bool,
     /// Upper bound for a goal's `token_budget`, from `maxGoalTokenBudget`.
     pub max_goal_token_budget: Option<u64>,
 }
@@ -130,6 +133,7 @@ impl Default for VanoraSettings {
             preferred_transport: PreferredTransport::Auto,
             enable_install_telemetry: true,
             anthropic_extra_usage_warning: true,
+            branch_summary_skip_prompt: false,
             max_goal_token_budget: None,
         }
     }
@@ -420,6 +424,17 @@ impl VanoraSettings {
             )
         {
             self.anthropic_extra_usage_warning = enabled;
+        }
+        if let Some(branch_summary) = fields.get("branchSummary").and_then(Value::as_object)
+            && let Some(skip_prompt) = read_setting(
+                path,
+                "branchSummary.skipPrompt",
+                branch_summary.get("skipPrompt"),
+                "a boolean",
+                Value::as_bool,
+            )
+        {
+            self.branch_summary_skip_prompt = skip_prompt;
         }
         if let Some(trusted) = fields.get("trustedPlugins") {
             match trusted.as_object() {
@@ -3408,6 +3423,25 @@ mod tests {
                 settings.anthropic_extra_usage_warning, expected,
                 "raw: {raw}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn branch_summary_skip_prompt_defaults_false_and_parses_booleans() -> Result<()> {
+        let _guard = lock_http_idle_timeout();
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        assert!(!VanoraSettings::default().branch_summary_skip_prompt);
+        assert!(!VanoraSettings::load(directory.path(), &user).branch_summary_skip_prompt);
+
+        for (raw, expected) in [("true", true), ("false", false)] {
+            write_settings(
+                user.join("settings.json"),
+                &format!(r#"{{"branchSummary":{{"skipPrompt":{raw}}}}}"#),
+            )?;
+            let settings = VanoraSettings::load(directory.path(), &user);
+            assert_eq!(settings.branch_summary_skip_prompt, expected, "raw: {raw}");
         }
         Ok(())
     }

@@ -302,7 +302,11 @@ impl App {
             } => {
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
-                self.finish_assistant_markdown();
+                // pi puts a Spacer above every tool execution. An assistant text block has
+                // paddingY=0, so the spacer is the only blank row between its text and the card.
+                if self.finish_assistant_markdown() {
+                    self.transcript.push('\n');
+                }
                 self.transcript.record_tool_start(id, name.clone(), input);
                 self.status = format!("Running tool: {}", sanitize_terminal_text(&name));
                 self.follow_stream_output();
@@ -525,15 +529,30 @@ impl App {
         if !self.assistant_markdown_open {
             self.transcript.begin_markdown();
             self.assistant_markdown_open = true;
+            self.assistant_markdown_start = Some(self.transcript.text.len());
         }
     }
 
-    pub(crate) fn finish_assistant_markdown(&mut self) {
+    /// Closes the open assistant text block, trimming the trailing whitespace pi's
+    /// `AssistantMessageComponent` drops with `trim()`. Returns whether a block was open.
+    pub(crate) fn finish_assistant_markdown(&mut self) -> bool {
         self.streaming_text_content = None;
-        if self.assistant_markdown_open {
-            self.transcript.end_markdown();
-            self.assistant_markdown_open = false;
+        if !self.assistant_markdown_open {
+            return false;
         }
+        if let Some(start) = self.assistant_markdown_start.take() {
+            let end = self.transcript.text.len();
+            if start <= end {
+                let content = &self.transcript.text[start..end];
+                let trimmed_end = start + content.trim_end().len();
+                if trimmed_end < end {
+                    self.transcript.truncate_text(trimmed_end);
+                }
+            }
+        }
+        self.transcript.end_markdown();
+        self.assistant_markdown_open = false;
+        true
     }
 
     fn start_streaming_text_content(&mut self, content_index: usize) {

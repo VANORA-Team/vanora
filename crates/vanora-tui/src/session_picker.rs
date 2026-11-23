@@ -515,6 +515,25 @@ pub(crate) struct TreeLabelEditor {
     pub(crate) cursor: usize,
 }
 
+/// The three answers pi's `Summarize branch?` selector offers before a tree jump.
+pub(crate) struct BranchSummaryPicker {
+    pub(crate) target: EntryId,
+    pub(crate) selected: usize,
+}
+
+pub(crate) const BRANCH_SUMMARY_OPTIONS: [&str; 3] = [
+    "No summary",
+    "Summarize",
+    "Summarize with custom prompt",
+];
+
+/// The one-line custom summarization instructions opened by the third answer.
+pub(crate) struct BranchSummaryEditor {
+    pub(crate) target: EntryId,
+    pub(crate) text: String,
+    pub(crate) cursor: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum SessionTreeFilter {
     #[default]

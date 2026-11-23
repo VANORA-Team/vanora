@@ -247,14 +247,18 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         Some(BranchPickerKind::Fork) => PickerMouseTarget::Fork,
         _ => PickerMouseTarget::Tree,
     };
-    push_picker_block(
-        lines,
-        &mut rows,
-        branch,
-        PickerMouseActivate::Confirm,
-        branch_picker_block(app, width),
-        width,
-    );
+    // The `Summarize branch?` selector replaces the tree it was opened from, then returns to it
+    // on Escape. The tree state stays in `app.branch_picker` and reappears when the selector goes.
+    if app.branch_summary_picker.is_none() && app.branch_summary_editor.is_none() {
+        push_picker_block(
+            lines,
+            &mut rows,
+            branch,
+            PickerMouseActivate::Confirm,
+            branch_picker_block(app, width),
+            width,
+        );
+    }
     push_picker_block(
         lines,
         &mut rows,
@@ -294,6 +298,14 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseActivate::Toggle,
         scoped_models_editor_block(app, width),
         width,
+    );
+    push_block(
+        lines,
+        block(branch_summary_picker_block(app, width).framed(width).rows),
+    );
+    push_block(
+        lines,
+        block(branch_summary_editor_block(app, width).framed(width).rows),
     );
     push_block(lines, login_panel(app, width));
     push_block(
@@ -1553,6 +1565,103 @@ fn tree_status_labels(picker: &BranchPicker) -> String {
     labels
 }
 
+/// pi's `Summarize branch?` title, bold in the accent colour.
+fn branch_summary_title_runs(title: &str) -> Vec<RowRun> {
+    let mut title = row_run(Some("accent"), format!("  {title}"));
+    title.bold = true;
+    vec![title]
+}
+
+/// One row of pi's extension selector: the accent cursor and label when selected, two spaces and
+/// the plain label otherwise.
+fn branch_summary_option_runs(label: &str, selected: bool) -> Vec<RowRun> {
+    let cursor = if selected {
+        row_run(Some("accent"), "→ ")
+    } else {
+        row_run(None, "  ")
+    };
+    vec![cursor, row_run(selected.then_some("accent"), label)]
+}
+
+fn branch_summary_hint(app: &App, width: u16) -> Line<'static> {
+    hint_row(
+        app,
+        width,
+        &[
+            (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "navigate"),
+            (&[keymap::SELECT_CONFIRM], "select"),
+            (&[keymap::SELECT_CANCEL], "cancel"),
+        ],
+    )
+}
+
+fn branch_summary_picker_block(app: &App, width: u16) -> PickerBlock {
+    let Some(picker) = &app.branch_summary_picker else {
+        return PickerBlock::default();
+    };
+    let width = width.max(1);
+    let mut rows = PickerBlock::new([
+        runs_row(branch_summary_title_runs("Summarize branch?")),
+        blank_row(),
+    ]);
+    for (index, label) in crate::BRANCH_SUMMARY_OPTIONS.iter().enumerate() {
+        rows.push_item(
+            [runs_row(clip_runs(
+                branch_summary_option_runs(label, index == picker.selected),
+                usize::from(width),
+            ))],
+            index,
+        );
+    }
+    rows.push(blank_row());
+    rows.push(branch_summary_hint(app, width));
+    rows
+}
+
+fn branch_summary_editor_block(app: &App, width: u16) -> PickerBlock {
+    let Some(editor) = &app.branch_summary_editor else {
+        return PickerBlock::default();
+    };
+    let frame_width = width.max(1);
+    let cursor = editor.cursor.min(editor.text.graphemes(true).count());
+    let (before, after) = editor
+        .text
+        .grapheme_indices(true)
+        .nth(cursor)
+        .map_or((editor.text.as_str(), ""), |(byte, _)| {
+            (&editor.text[..byte], &editor.text[byte..])
+        });
+    let mut rows = PickerBlock::new([
+        runs_row(branch_summary_title_runs(
+            "Custom summarization instructions",
+        )),
+        blank_row(),
+        text::line(vec![
+            text::plain("  > ["),
+            text::plain(sanitize_single_line(before)),
+            text::span(theme::fg("accent"), "▏"),
+            text::plain(sanitize_single_line(after)),
+            text::plain("]"),
+        ]),
+        blank_row(),
+        hint_row(
+            app,
+            frame_width,
+            &[
+                (&[keymap::SELECT_CONFIRM], "summarize"),
+                (&[keymap::SELECT_CANCEL], "back"),
+            ],
+        ),
+        blank_row(),
+    ]);
+    rows.rows = rows
+        .rows
+        .into_iter()
+        .map(|row| text::clip(row, frame_width))
+        .collect();
+    rows
+}
+
 #[cfg(test)]
 fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(branch_picker_block(app, width).rows)
@@ -2527,14 +2636,15 @@ mod tests {
     use super::*;
     use crate::widgets::{equivalence, init_test_theme, text};
     use crate::{
-        BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, EntryId, InteractionKind,
-        ModelCatalogRefreshRequest, ModelScope, ModelThinkingPicker, ModelThinkingStage,
-        PermissionPresetPicker, PromptAutocompleteItem, RunState, ScopedModel, ScopedModelsEditor,
-        ScopedModelsEditorItem, SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor,
-        SessionScope, SessionSort, SessionTreeFilter, SessionTreeState, SettingsPicker,
-        SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
-        TreeLabelEditor, TreeRow, TreeTextRun, TrustPicker, UiInteractionRequest,
-        filtered_model_picker_items, overlay_lines, scoped_model_key, wrap_text,
+        BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, BranchSummaryEditor,
+        BranchSummaryPicker, EntryId, InteractionKind, ModelCatalogRefreshRequest, ModelScope,
+        ModelThinkingPicker, ModelThinkingStage, PermissionPresetPicker, PromptAutocompleteItem,
+        RunState, ScopedModel, ScopedModelsEditor, ScopedModelsEditorItem, SessionId,
+        SessionPicker, SessionPickerItem, SessionRenameEditor, SessionScope, SessionSort,
+        SessionTreeFilter, SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall,
+        ThemePicker, ThinkingLevel, ThinkingPicker, TreeLabelEditor, TreeRow, TreeTextRun,
+        TrustPicker, UiInteractionRequest, filtered_model_picker_items, overlay_lines,
+        scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -6149,5 +6259,50 @@ mod tests {
             overlay.push_str(&panel);
         }
         overlay
+    }
+
+    #[test]
+    fn branch_summary_selector_renders_pis_three_answers() {
+        init_test_theme();
+        let mut app = test_app();
+        app.branch_summary_picker = Some(BranchSummaryPicker {
+            target: EntryId::new(),
+            selected: 1,
+        });
+        let rendered = block(branch_summary_picker_block(&app, 60).rows)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Summarize branch?"), "{rendered}");
+        assert!(rendered.contains("→ Summarize"), "{rendered}");
+        assert!(rendered.contains("  No summary"), "{rendered}");
+        assert!(
+            rendered.contains("Summarize with custom prompt"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn branch_summary_editor_shows_the_instructions_cursor() {
+        init_test_theme();
+        let mut app = test_app();
+        app.branch_summary_editor = Some(BranchSummaryEditor {
+            target: EntryId::new(),
+            text: "focus tests".to_owned(),
+            cursor: "focus tests".graphemes(true).count(),
+        });
+        let rendered = block(branch_summary_editor_block(&app, 60).rows)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Custom summarization instructions"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[focus tests▏]"), "{rendered}");
+        assert!(rendered.contains("summarize"), "{rendered}");
+        assert!(rendered.contains("back"), "{rendered}");
     }
 }

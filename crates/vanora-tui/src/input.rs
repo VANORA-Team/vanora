@@ -22,6 +22,8 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
         || app.branch_picker.is_some()
+        || app.branch_summary_picker.is_some()
+        || app.branch_summary_editor.is_some()
         || app.tree_label_edit.is_some()
         || app.scoped_models_editor.is_some()
         || app.durable_panel.is_some()
@@ -2174,7 +2176,12 @@ fn preview_theme_selection(app: &mut App, setting: &str) {
 /// `None` while something above the picker owns the keys: the login panel, a tree label edit, or
 /// the session picker's rename and delete-confirmation editors, whose Enter saves or deletes.
 fn active_picker(app: &App) -> Option<PickerMouseTarget> {
-    if app.login.is_some() || app.im_setup.is_some() || app.tree_label_edit.is_some() {
+    if app.login.is_some()
+        || app.im_setup.is_some()
+        || app.tree_label_edit.is_some()
+        || app.branch_summary_picker.is_some()
+        || app.branch_summary_editor.is_some()
+    {
         return None;
     }
     if app
@@ -2396,6 +2403,126 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::End => app.goal_scroll_from_bottom = 0,
             _ => {}
         }
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.branch_summary_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        if keymap.matches(&key, keymap::SELECT_UP) || key.code == KeyCode::Char('k') {
+            picker.selected = picker.selected.saturating_sub(1);
+        } else if keymap.matches(&key, keymap::SELECT_DOWN) || key.code == KeyCode::Char('j') {
+            picker.selected = (picker.selected + 1).min(BRANCH_SUMMARY_OPTIONS.len() - 1);
+        } else if keymap.matches(&key, keymap::SELECT_CANCEL) {
+            app.status = "Session tree".to_owned();
+            return Action::None;
+        } else if keymap.matches(&key, keymap::SELECT_CONFIRM) {
+            match picker.selected {
+                0 => {
+                    app.branch_picker = None;
+                    return Action::NavigateTree {
+                        target: picker.target,
+                        summarize: false,
+                        custom_instructions: None,
+                    };
+                }
+                1 => {
+                    app.branch_picker = None;
+                    return Action::NavigateTree {
+                        target: picker.target,
+                        summarize: true,
+                        custom_instructions: None,
+                    };
+                }
+                _ => {
+                    app.branch_summary_editor = Some(BranchSummaryEditor {
+                        target: picker.target,
+                        text: String::new(),
+                        cursor: 0,
+                    });
+                    app.status = "Custom summarization instructions".to_owned();
+                    return Action::None;
+                }
+            }
+        }
+        app.branch_summary_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut editor) = app.branch_summary_editor.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Esc => {
+                app.branch_summary_picker = Some(BranchSummaryPicker {
+                    target: editor.target,
+                    selected: 2,
+                });
+                app.status = "Summarize branch?".to_owned();
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let instructions = editor.text.trim().to_owned();
+                app.branch_picker = None;
+                return Action::NavigateTree {
+                    target: editor.target,
+                    summarize: true,
+                    custom_instructions: Some(instructions),
+                };
+            }
+            KeyCode::Backspace => {
+                if editor.cursor > 0 {
+                    let byte_start = editor
+                        .text
+                        .grapheme_indices(true)
+                        .nth(editor.cursor - 1)
+                        .map_or(0, |(byte, _)| byte);
+                    let byte_end = editor
+                        .text
+                        .grapheme_indices(true)
+                        .nth(editor.cursor)
+                        .map_or(editor.text.len(), |(byte, _)| byte);
+                    editor.text.replace_range(byte_start..byte_end, "");
+                    editor.cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                let byte_start = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                let byte_end = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor + 1)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                editor.text.replace_range(byte_start..byte_end, "");
+            }
+            KeyCode::Left => editor.cursor = editor.cursor.saturating_sub(1),
+            KeyCode::Right => {
+                editor.cursor = (editor.cursor + 1).min(editor.text.graphemes(true).count());
+            }
+            KeyCode::Home => editor.cursor = 0,
+            KeyCode::End => editor.cursor = editor.text.graphemes(true).count(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                editor.text.clear();
+                editor.cursor = 0;
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let byte = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                editor.text.insert(byte, character);
+                editor.cursor += 1;
+            }
+            _ => {}
+        }
+        app.branch_summary_editor = Some(editor);
         return Action::None;
     }
 
@@ -3505,34 +3632,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     if let Some(mut picker) = app.branch_picker.take() {
         let is_tree = matches!(picker.kind, BranchPickerKind::Tree);
         if is_tree {
-            let plain_s = key.code == KeyCode::Char('s')
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
-            if app.tree_navigation_confirm && plain_s {
-                app.tree_navigation_confirm = false;
-                if let Some(target) = picker
-                    .items
-                    .get(picker.selected)
-                    .and_then(|item| item.entry_id)
-                {
-                    return Action::NavigateTree {
-                        target,
-                        summarize: true,
-                        custom_instructions: None,
-                    };
-                }
-                app.status = "No selectable entry to navigate to".to_owned();
-                app.branch_picker = Some(picker);
-                return Action::None;
-            }
-            app.tree_navigation_confirm = false;
-            if plain_s {
-                app.tree_navigation_confirm = true;
-                app.status = "Press s again to summarize and navigate".to_owned();
-                app.branch_picker = Some(picker);
-                return Action::None;
-            }
             if keymap.matches(&key, keymap::TREE_EDIT_LABEL) {
                 if app.remote_access.is_some() {
                     app.status = "Label editing is unsupported for remote sessions".to_owned();
@@ -3727,11 +3826,21 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 // the leaf and keeps the session file. Copying the session into a new tab is the
                 // fork picker's job, so a tree entry never writes a `parentSession` record.
                 if is_tree && let Some(target) = item.entry_id {
-                    return Action::NavigateTree {
+                    if app.branch_summary_skip_prompt {
+                        app.branch_picker = None;
+                        return Action::NavigateTree {
+                            target,
+                            summarize: false,
+                            custom_instructions: None,
+                        };
+                    }
+                    app.branch_picker = Some(picker);
+                    app.branch_summary_picker = Some(BranchSummaryPicker {
                         target,
-                        summarize: false,
-                        custom_instructions: None,
-                    };
+                        selected: 0,
+                    });
+                    app.status = "Summarize branch?".to_owned();
+                    return Action::None;
                 }
                 app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
                 app.status = "Opening branch…".to_owned();

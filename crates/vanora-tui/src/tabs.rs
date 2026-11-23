@@ -104,6 +104,7 @@ impl Tab {
         app.preferred_transport = settings.settings.preferred_transport;
         app.install_telemetry = settings.settings.enable_install_telemetry;
         app.anthropic_extra_usage_warning = settings.settings.anthropic_extra_usage_warning;
+        app.branch_summary_skip_prompt = settings.settings.branch_summary_skip_prompt;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.model_thinking_levels = settings.settings.model_thinking_levels.clone();
         app.scoped_model_options = scoped_model_options;

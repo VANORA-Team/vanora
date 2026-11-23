@@ -243,7 +243,7 @@ fn session_tree_hides_bookkeeping_entries_by_default() {
 }
 
 #[test]
-fn tree_navigation_s_requires_a_second_press_and_dispatches_summary_request() {
+fn tree_enter_opens_the_summary_selector_and_defaults_to_no_summary() {
     let (tree, _root, _assistant, sibling) = sample_session_tree();
     let mut app = test_app();
     let items = flatten_session_tree(&tree);
@@ -263,19 +263,66 @@ fn tree_navigation_s_requires_a_second_press_and_dispatches_summary_request() {
     assert!(matches!(
         handle_key(
             &mut app,
-            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             80
         ),
         Action::None
     ));
-    assert!(app.tree_navigation_confirm);
-    assert!(app.status.contains("Press s again"));
-    let picker = app.branch_picker.as_ref().unwrap();
-    assert!(picker.tree.as_ref().unwrap().search_query.is_empty());
+    assert!(app.branch_picker.is_some(), "the tree waits underneath");
+    let picker = app.branch_summary_picker.as_ref().expect("summary selector");
+    assert_eq!(picker.selected, 0);
+    assert_eq!(picker.target, sibling);
 
     match handle_key(
         &mut app,
-        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    ) {
+        Action::NavigateTree {
+            target,
+            summarize,
+            custom_instructions,
+        } => {
+            assert_eq!(target, sibling);
+            assert!(!summarize);
+            assert!(custom_instructions.is_none());
+        }
+        _ => panic!("No summary should dispatch a tree jump without a summary"),
+    }
+    assert!(app.branch_picker.is_none());
+    assert!(app.branch_summary_picker.is_none());
+}
+
+#[test]
+fn tree_summary_selector_dispatches_summarize_and_custom_answers() {
+    let (tree, _root, _assistant, sibling) = sample_session_tree();
+    let mut app = test_app();
+    let items = flatten_session_tree(&tree);
+    let selected = items
+        .iter()
+        .position(|item| item.entry_id == Some(sibling))
+        .unwrap();
+    app.branch_picker = Some(BranchPicker {
+        session_id: SessionId::new(),
+        kind: BranchPickerKind::Tree,
+        items,
+        selected,
+        last_selected: None,
+        tree: Some(tree),
+    });
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        80,
+    );
+    match handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         80,
     ) {
         Action::NavigateTree {
@@ -287,14 +334,75 @@ fn tree_navigation_s_requires_a_second_press_and_dispatches_summary_request() {
             assert!(summarize);
             assert!(custom_instructions.is_none());
         }
-        _ => panic!("the second s should dispatch a NavigateTree action"),
+        _ => panic!("Summarize should dispatch a summarizing tree jump"),
     }
-    assert!(!app.tree_navigation_confirm);
-    assert!(app.branch_picker.is_none());
+
+    let (tree, _root, _assistant, sibling) = sample_session_tree();
+    let mut app = test_app();
+    let items = flatten_session_tree(&tree);
+    let selected = items
+        .iter()
+        .position(|item| item.entry_id == Some(sibling))
+        .unwrap();
+    app.branch_picker = Some(BranchPicker {
+        session_id: SessionId::new(),
+        kind: BranchPickerKind::Tree,
+        items,
+        selected,
+        last_selected: None,
+        tree: Some(tree),
+    });
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        80,
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        80,
+    );
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
+    assert!(app.branch_summary_editor.is_some());
+    for character in "focus tests".chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            80,
+        );
+    }
+    match handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    ) {
+        Action::NavigateTree {
+            target,
+            summarize,
+            custom_instructions,
+        } => {
+            assert_eq!(target, sibling);
+            assert!(summarize);
+            assert_eq!(custom_instructions.as_deref(), Some("focus tests"));
+        }
+        _ => panic!("custom instructions should travel with the tree jump"),
+    }
 }
 
 #[test]
-fn tree_navigation_confirm_is_cancelled_by_any_other_key() {
+fn tree_summary_selector_cancels_back_to_the_tree() {
     let (tree, _root, _assistant, _sibling) = sample_session_tree();
     let mut app = test_app();
     app.branch_picker = Some(BranchPicker {
@@ -305,24 +413,57 @@ fn tree_navigation_confirm_is_cancelled_by_any_other_key() {
         selected: 0,
         tree: Some(tree),
     });
-
     handle_key(
         &mut app,
-        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         80,
     );
-    assert!(app.tree_navigation_confirm);
-
+    assert!(app.branch_summary_picker.is_some());
     assert!(matches!(
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            80
-        ),
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80),
         Action::None
     ));
-    assert!(!app.tree_navigation_confirm);
+    assert!(app.branch_summary_picker.is_none());
     assert!(app.branch_picker.is_some());
+    assert_eq!(app.status, "Session tree");
+}
+
+#[test]
+fn tree_skip_prompt_jumps_without_a_summary_selector() {
+    let (tree, _root, _assistant, sibling) = sample_session_tree();
+    let mut app = test_app();
+    app.branch_summary_skip_prompt = true;
+    let items = flatten_session_tree(&tree);
+    let selected = items
+        .iter()
+        .position(|item| item.entry_id == Some(sibling))
+        .unwrap();
+    app.branch_picker = Some(BranchPicker {
+        session_id: SessionId::new(),
+        kind: BranchPickerKind::Tree,
+        items,
+        selected,
+        last_selected: None,
+        tree: Some(tree),
+    });
+    match handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    ) {
+        Action::NavigateTree {
+            target,
+            summarize,
+            custom_instructions,
+        } => {
+            assert_eq!(target, sibling);
+            assert!(!summarize);
+            assert!(custom_instructions.is_none());
+        }
+        _ => panic!("skipPrompt should jump directly"),
+    }
+    assert!(app.branch_summary_picker.is_none());
+    assert!(app.branch_picker.is_none());
 }
 
 #[test]
@@ -2616,6 +2757,14 @@ fn tree_picker_enter_navigates_instead_of_forking_a_session() {
         tree: Some(tree),
     });
 
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
     match handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -2630,7 +2779,7 @@ fn tree_picker_enter_navigates_instead_of_forking_a_session() {
                 target, sibling,
                 "the selected entry is the navigation target"
             );
-            assert!(!summarize, "a plain Enter navigates without a summary");
+            assert!(!summarize, "the default answer navigates without a summary");
             assert!(custom_instructions.is_none());
         }
         _ => panic!("a tree entry navigates the session, not forks it"),

@@ -1322,3 +1322,60 @@ fn half_block_text_is_not_mistaken_for_a_thumbnail() {
     assert!(images.is_empty(), "the cells carry no pixel colours");
     assert_eq!(row_symbols(&buffer, 0), " ▀▀▀▀               ");
 }
+
+#[test]
+fn assistant_text_trims_trailing_blank_rows_before_a_tool_card() {
+    init_test_theme();
+    let mut app = test_app();
+    app.append_streaming_text("先看 pi.\n\n\n\n");
+    app.handle_agent_event(AgentEvent::ToolCallStart {
+        id: "c1".to_owned(),
+        name: "bash".to_owned(),
+        input: json!({"command": "echo hi"}),
+        arguments_error: None,
+    });
+    app.handle_agent_event(AgentEvent::ToolCallEnd {
+        id: "c1".to_owned(),
+        name: "bash".to_owned(),
+        content: "hi\n".to_owned(),
+        is_error: false,
+        details: None,
+        duration_ms: Some(10),
+    });
+
+    let expanded = HashSet::new();
+    let toggled = HashSet::new();
+    let request = TranscriptRenderRequest {
+        expanded: &expanded,
+        all_tool_details_expanded: false,
+        focused: None,
+        width: 60,
+        workspace_root: None,
+        hide_thinking: false,
+        toggled_thinking: &toggled,
+        summary_cards_expanded: false,
+        toggled_summary_cards: &HashSet::new(),
+        tool_details_key: "Ctrl+O",
+    };
+    let rows = app.transcript.with_rendered(&request, |rendered| {
+        (0..rendered.line_count())
+            .map(|index| line_text(rendered.line(index)))
+            .collect::<Vec<_>>()
+    });
+    let text_index = rows
+        .iter()
+        .position(|row| row.contains("先看 pi."))
+        .expect("the assistant text is painted");
+    let title_index = rows
+        .iter()
+        .position(|row| row.contains("$ echo hi"))
+        .expect("the tool card is painted");
+    assert_eq!(
+        title_index,
+        text_index + 3,
+        "pi leaves two blank rows between assistant text and the card: {rows:?}"
+    );
+    assert!(rows[text_index + 1..title_index]
+        .iter()
+        .all(|row| row.trim().is_empty()));
+}

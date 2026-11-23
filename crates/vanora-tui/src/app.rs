@@ -220,6 +220,9 @@ pub(crate) struct App {
     pub(crate) streaming_text_content: Option<StreamingTextContent>,
     pub(crate) retry_stream_start_offset: Option<usize>,
     pub(crate) assistant_markdown_open: bool,
+    /// Byte offset where the open assistant markdown starts, so its trailing blank rows can be
+    /// trimmed before the block closes, the way pi trims assistant text before rendering it.
+    assistant_markdown_start: Option<usize>,
     pub(crate) state: RunState,
     pub(crate) goal_state: GoalState,
     pub(crate) plan_active: bool,
@@ -321,8 +324,13 @@ pub(crate) struct App {
     pub(crate) durable_panel: Option<DurablePanel>,
     pub(crate) pending_resume_session: Option<SessionId>,
     pub(crate) branch_picker: Option<BranchPicker>,
+    /// pi's `Summarize branch?` selector, shown after choosing a tree entry.
+    pub(crate) branch_summary_picker: Option<BranchSummaryPicker>,
+    /// The custom instructions editor reached from the summary selector.
+    pub(crate) branch_summary_editor: Option<BranchSummaryEditor>,
+    /// `branchSummary.skipPrompt`: jump without the selector and never summarize.
+    pub(crate) branch_summary_skip_prompt: bool,
     pub(crate) tree_label_edit: Option<TreeLabelEditor>,
-    pub(crate) tree_navigation_confirm: bool,
     /// The newest post-navigation transcript re-read; snapshots from a superseded
     /// read are dropped instead of replacing fresher history.
     pub(crate) transcript_refresh_id: u64,
@@ -498,6 +506,7 @@ impl App {
             streaming_text_content: None,
             retry_stream_start_offset: None,
             assistant_markdown_open: false,
+            assistant_markdown_start: None,
             state: RunState::Editing,
             goal_state: GoalState::default(),
             plan_active: false,
@@ -562,8 +571,10 @@ impl App {
             durable_panel: None,
             pending_resume_session: None,
             branch_picker: None,
+            branch_summary_picker: None,
+            branch_summary_editor: None,
+            branch_summary_skip_prompt: false,
             tree_label_edit: None,
-            tree_navigation_confirm: false,
             transcript_refresh_id: 0,
             pending_branch: None,
             rename_prefill: false,

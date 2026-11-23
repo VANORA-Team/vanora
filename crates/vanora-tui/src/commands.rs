@@ -1999,7 +1999,6 @@ pub(crate) fn install_branch_tree(
     let selected = tree_nearest_visible_index(&tree, &items, tree.leaf)
         .unwrap_or(items.len().saturating_sub(1));
     let last_selected = items.get(selected).and_then(|item| item.entry_id);
-    app.tree_navigation_confirm = false;
     app.branch_picker = Some(BranchPicker {
         session_id,
         kind: BranchPickerKind::Tree,
