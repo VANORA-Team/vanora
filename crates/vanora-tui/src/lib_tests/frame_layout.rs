@@ -1365,33 +1365,39 @@ fn streamed_output_holds_a_reader_scrolled_away_from_the_end_still() {
 
     app.scroll_with_wheel(-1, false);
     assert_eq!(app.scroll_from_bottom, 3);
-    assert_eq!(app.transcript_frozen_scroll, Some(3));
-
-    // The streamed text grows the document by four rows. A frozen reader keeps the rows they
-    // were looking at instead of being pulled down with the end of the transcript.
-    app.document_rows = 40;
-    app.hold_frozen_transcript_scroll(44);
     assert_eq!(
-        app.scroll_from_bottom, 7,
-        "the offset gains every row the document grew below the window"
+        app.transcript_frozen_row,
+        Some(27),
+        "the window starts 27 rows into a 40-row document"
     );
+
+    // Every delta grows the document below the window. The row the window starts on is what is
+    // frozen, so it must not move frame after frame: only the offset derived from it changes.
+    for painted in [41, 42, 44, 51, 80] {
+        app.hold_frozen_transcript_scroll(painted);
+        assert_eq!(
+            app.transcript_frozen_row,
+            Some(27),
+            "a {painted}-row document leaves the frozen window on row 27"
+        );
+        assert_eq!(
+            app.scroll_from_bottom,
+            painted - 10 - 27,
+            "the offset follows the frozen row, so the reader sees the same rows"
+        );
+    }
 
     app.follow_stream_output();
     assert_eq!(
-        app.scroll_from_bottom, 7,
+        app.scroll_from_bottom, 43,
         "a delta never pulls a frozen reader back to the end"
     );
 
-    // A frame that keeps the same document length leaves the frozen offset alone.
-    app.hold_frozen_transcript_scroll(44);
-    assert_eq!(app.scroll_from_bottom, 7);
-
-    // The document getting shorter above the window keeps the window where it is, too.
-    app.hold_frozen_transcript_scroll(41);
-    assert_eq!(
-        app.scroll_from_bottom, 4,
-        "rows that left above the window are given back"
-    );
+    // A document that shrinks below the frozen row clamps the window to the new end instead of
+    // scrolling past it.
+    app.hold_frozen_transcript_scroll(20);
+    assert_eq!(app.transcript_frozen_row, Some(10));
+    assert_eq!(app.scroll_from_bottom, 0);
 }
 
 #[test]
@@ -1402,12 +1408,12 @@ fn a_reader_back_at_the_end_follows_the_output_again() {
     app.document_rows = 40;
 
     app.scroll_with_wheel(-1, false);
-    assert_eq!(app.transcript_frozen_scroll, Some(3));
+    assert_eq!(app.transcript_frozen_row, Some(27));
 
     app.scroll_with_wheel(1, false);
     assert_eq!(app.scroll_from_bottom, 0);
     assert_eq!(
-        app.transcript_frozen_scroll, None,
+        app.transcript_frozen_row, None,
         "a wheel back to the end releases the frozen window"
     );
 
@@ -1445,8 +1451,15 @@ fn a_frozen_window_stays_put_across_model_and_tool_output() {
     );
 
     app.hold_frozen_transcript_scroll(34);
-    assert_eq!(app.scroll_from_bottom, 10);
-    assert_eq!(app.transcript_frozen_scroll, Some(10));
+    assert_eq!(
+        app.scroll_from_bottom, 10,
+        "the four rows the document grew below the window move the offset, not the text"
+    );
+    assert_eq!(
+        app.transcript_frozen_row,
+        Some(14),
+        "the window still starts on row 14 of the document"
+    );
 
     let _ = &mut app;
 }

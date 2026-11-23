@@ -237,14 +237,15 @@ pub(crate) struct App {
     pub(crate) reveal_focused_tool_detail: bool,
     pub(crate) show_streaming_tool_details: bool,
     pub(crate) scroll_from_bottom: usize,
-    /// The `scroll_from_bottom` the reader last parked away from the end, held still while new
-    /// output grows the document below it.
+    /// The document row the frozen window starts on, held still while new output grows the
+    /// document below it.
     ///
     /// Only a reader who scrolled away from the end sets it; a frame that merely repositions a
-    /// follow-to-bottom reader leaves it `None`. While it is set, new rows below the window move
-    /// nothing above the window, so streamed model output never slides the text the reader is
-    /// looking at.
-    pub(crate) transcript_frozen_scroll: Option<usize>,
+    /// follow-to-bottom reader leaves it `None`. It is a row from the top of the document, not a
+    /// row from the end, so output arriving below the window cannot move it. pi's `ScrollView`
+    /// keeps its `scrollTop` the same way and only clamps it to the new maximum, which is what
+    /// keeps a scrolled-up reader from jittering as deltas land.
+    pub(crate) transcript_frozen_row: Option<usize>,
     /// The transcript rows the last painted frame had room for, which is what a page step
     /// scrolls by.
     pub(crate) transcript_rows: usize,
@@ -513,7 +514,7 @@ impl App {
             reveal_focused_tool_detail: false,
             show_streaming_tool_details: false,
             scroll_from_bottom: 0,
-            transcript_frozen_scroll: None,
+            transcript_frozen_row: None,
             transcript_rows: 10,
             transcript_selection: None,
             prompt_selection: None,

@@ -1355,7 +1355,7 @@ impl App {
                                 }
                             }
                             self.scroll_from_bottom = 0;
-                            self.transcript_frozen_scroll = None;
+                            self.transcript_frozen_row = None;
                             self.status = if detail.next_after.is_some() {
                                 format!(
                                     "Durable task #{} · {} · {} transcript entr(y/ies)",

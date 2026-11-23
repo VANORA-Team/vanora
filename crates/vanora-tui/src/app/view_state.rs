@@ -235,7 +235,7 @@ impl App {
 
     pub(crate) fn follow_output(&mut self) {
         self.scroll_from_bottom = 0;
-        self.transcript_frozen_scroll = None;
+        self.transcript_frozen_row = None;
     }
 
     /// Follow streamed model output only while the reader is already at the bottom and is not
@@ -247,44 +247,49 @@ impl App {
     }
 
     /// Moves the reader away from the end and holds that place while output arrives below it.
+    ///
+    /// The window is remembered by the document row it starts on, the way pi's `ScrollView` keeps
+    /// its `scrollTop`: rows that arrive below the window leave that row where it is, so the text
+    /// under the reader never moves.
     pub(crate) fn freeze_transcript_scroll(&mut self) {
-        self.transcript_frozen_scroll = Some(self.scroll_from_bottom);
+        self.transcript_frozen_row = Some(self.transcript_top_row());
     }
 
     /// Freezes the window when the reader stepped away from the end, and follows the output again
     /// once they stepped back to it.
     pub(crate) fn freeze_while_away_from_bottom(&mut self) {
         if self.scroll_from_bottom == 0 {
-            self.transcript_frozen_scroll = None;
+            self.transcript_frozen_row = None;
         } else {
             self.freeze_transcript_scroll();
         }
     }
 
-    /// Holds a frozen window still when the transcript above it changed length.
+    /// The document row the transcript window starts on, from the top of the document.
+    fn transcript_top_row(&self) -> usize {
+        self.document_rows
+            .saturating_sub(self.scroll_from_bottom)
+            .saturating_sub(self.transcript_rows.max(1))
+    }
+
+    /// Holds a frozen window still when the document changed length above or below it.
     ///
-    /// `now` is the document length the frame is about to paint. A window parked `frozen` rows
-    /// from the end kept its place only as long as the document ended where it did, so the rows
-    /// that arrived below it are added back; rows that left above it (an expanded detail
-    /// collapsing) are given back again with a smaller offset. The reader never moves: the same
-    /// document rows stay under the window.
+    /// `painted` is the document length the frame is about to paint. The frozen row is a row from
+    /// the top, so output growing the document below the window leaves it untouched and only the
+    /// derived offset changes; a document that shrank to a length above the frozen row clamps the
+    /// window to the new end rather than scrolling past it.
     pub(crate) fn hold_frozen_transcript_scroll(&mut self, painted: usize) {
-        let Some(frozen) = self.transcript_frozen_scroll else {
+        let Some(frozen) = self.transcript_frozen_row else {
             return;
         };
-        // `document_rows` still holds the length the previous frame painted, which is the length
-        // the frozen offset was measured against. A document that grew below the window adds those
-        // rows to the offset; one that shrank above it gives them back, so the same document rows
-        // stay under the window either way.
-        let offset = if painted >= self.document_rows {
-            frozen.saturating_add(painted - self.document_rows)
-        } else {
-            frozen.saturating_sub(self.document_rows - painted)
-        };
-        if offset != frozen {
+        let rows = self.transcript_rows.max(1);
+        let max_top = painted.saturating_sub(rows);
+        let top = frozen.min(max_top);
+        let offset = painted.saturating_sub(rows).saturating_sub(top);
+        if offset != self.scroll_from_bottom {
             self.scroll_from_bottom = offset;
-            self.transcript_frozen_scroll = Some(offset);
         }
+        self.transcript_frozen_row = Some(top);
         self.document_rows = painted;
     }
 
