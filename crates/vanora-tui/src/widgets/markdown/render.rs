@@ -6,32 +6,33 @@ use super::code::{
 };
 use super::latex::{LatexSpan, parse_latex_block, parse_latex_span, render_latex};
 use super::links::{
-    collect_markdown_references, find_codespan, find_markdown_closing_delimiter,
-    is_markdown_escapable, is_markdown_image_start, normalize_reference_label,
-    parse_markdown_autolink, parse_markdown_bare_autolink, parse_markdown_link,
-    parse_markdown_reference_link, push_inline_link,
+    find_codespan, find_markdown_closing_delimiter, is_markdown_escapable, is_markdown_image_start,
+    normalize_reference_label, parse_markdown_autolink, parse_markdown_bare_autolink,
+    parse_markdown_link, parse_markdown_reference_link, push_inline_link,
 };
 use super::table::{parse_markdown_table, render_markdown_table};
 use super::*;
 
-/// Appends the rows of `text`, and reports how many of its lines were rendered when
-/// `stop_at_blank_line` ended the render at the first blank line outside a fence.
+/// Appends the rows of `source` from line `first_line` on, and reports how many lines from
+/// `first_line` were rendered when `stop_at_cut` ended the render at a cut: the end of a blank
+/// line outside a fence, or the end of a line inside a fence no diagram can replace.
 pub(super) fn append_layout(
     rows: &mut Rows,
-    text: &str,
+    source: &MarkdownSource<'_>,
+    first_line: usize,
     layout: &mut MarkdownLayout,
     width: usize,
-    stop_at_blank_line: bool,
+    stop_at_cut: bool,
 ) -> Option<usize> {
     layout.width = width.max(1);
-    let normalized = text.replace('\t', "   ");
-    let lines = normalized.split('\n').collect::<Vec<_>>();
-    let definitions = collect_markdown_references(&lines, layout);
-    let mut index = 0;
+    let lines: &[&str] = &source.lines;
+    let definitions: &[bool] = &source.definitions;
+    let ends_with_newline = source.text.ends_with('\n');
+    let mut index = first_line;
     let mut last_was_paragraph = false;
     while index < lines.len() {
         let line = lines[index];
-        if index + 1 == lines.len() && line.is_empty() && normalized.ends_with('\n') {
+        if index + 1 == lines.len() && line.is_empty() && ends_with_newline {
             break;
         }
         let has_newline = index + 1 < lines.len();
@@ -71,7 +72,7 @@ pub(super) fn append_layout(
                 continue;
             }
             if index + 1 == lines.len()
-                && !normalized.ends_with('\n')
+                && !ends_with_newline
                 && is_partial_closing_fence_prefix(line, character, minimum_length)
             {
                 index += 1;
@@ -82,10 +83,16 @@ pub(super) fn append_layout(
                 highlight_code_line(line, &language, &mut fence.in_block_comment)
             };
             let mut row = Styled::default();
-            row.plain(&crate::preferences::markdown_code_block_indent());
+            row.plain(&source.code_block_indent);
             row.extend(highlighted);
             rows.push(row.spans, has_newline);
             index += 1;
+            if stop_at_cut && has_newline && fence_rows_are_final(source, &language) {
+                // A code row depends only on the rows above it, and the layout carries the
+                // fence and its block-comment state into the next line, so a long code block
+                // that streams in re-highlights its last line instead of the whole block.
+                return Some(index - first_line);
+            }
             continue;
         }
 
@@ -98,7 +105,7 @@ pub(super) fn append_layout(
             // Only a fence completed in this segment can be replaced; an incomplete or
             // unsupported one keeps the streaming code-block path below.
             if let Some((end_index, rendered)) = render_mermaid_fence(
-                &lines,
+                lines,
                 index,
                 fence_char,
                 fence_len,
@@ -124,6 +131,7 @@ pub(super) fn append_layout(
             row.foreground("mdCodeBlockBorder", &opening);
             rows.push(row.spans, has_newline);
             layout.lists.clear();
+            let cut = stop_at_cut && has_newline && fence_rows_are_final(source, &language_name);
             layout.fence = Some(MarkdownFenceLayout {
                 character: fence_char,
                 minimum_length: fence_len,
@@ -131,11 +139,17 @@ pub(super) fn append_layout(
                 in_block_comment: false,
             });
             index += 1;
+            if cut {
+                return Some(index - first_line);
+            }
             continue;
         }
 
-        let tail = lines[index..].join("\n");
-        if let Some(block) = parse_latex_block(&tail) {
+        // Only a line opening a display block can start one, so the rest of the segment is not
+        // handed to the block parser for every other line.
+        if starts_latex_block(line)
+            && let Some(block) = parse_latex_block(source.tail(index))
+        {
             block_spacing(rows, &mut last_was_paragraph);
             layout.lists.clear();
             let rendered = if block.pending {
@@ -201,7 +215,7 @@ pub(super) fn append_layout(
             continue;
         }
 
-        if let Some((table, consumed)) = parse_markdown_table(&lines, index) {
+        if let Some((table, consumed)) = parse_markdown_table(lines, index) {
             block_spacing(rows, &mut last_was_paragraph);
             layout.lists.clear();
             let context = MarkdownInlineContext::layout(layout);
@@ -337,10 +351,10 @@ pub(super) fn append_layout(
             last_was_paragraph = false;
             if has_newline {
                 rows.newline();
-                if stop_at_blank_line {
+                if stop_at_cut {
                     // Every branch above consumed its whole construct, so this blank line is the
                     // end of a block: the rows so far stay valid however the text continues.
-                    return Some(index + 1);
+                    return Some(index + 1 - first_line);
                 }
             }
             index += 1;
@@ -353,6 +367,22 @@ pub(super) fn append_layout(
         index += 1;
     }
     None
+}
+
+/// Whether `line` opens a display math block: `$$` or `\[` after at most three spaces, the
+/// prefix [`parse_latex_block`] requires before it reads any further.
+fn starts_latex_block(line: &str) -> bool {
+    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+    let rest = &line[indentation..];
+    indentation <= 3 && (rest.starts_with("$$") || rest.starts_with("\\["))
+}
+
+/// Whether the rows of a fence in `language` already rendered can stand as they are.
+///
+/// A mermaid fence is replaced by its diagram once its closer arrives, so its code rows are only
+/// a placeholder and a render cannot stop inside it.
+fn fence_rows_are_final(source: &MarkdownSource<'_>, language: &str) -> bool {
+    language != "mermaid" || !source.mermaid_enabled
 }
 
 fn is_markdown_html_block_start(line: &str) -> bool {

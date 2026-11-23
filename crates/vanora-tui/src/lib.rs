@@ -2544,6 +2544,9 @@ struct Transcript {
     /// The shortest length [`Transcript::truncate_text`] cut the text back to since the last
     /// layout, so the next one re-parses the blocks that held the text that is gone.
     truncated_to: std::cell::Cell<Option<usize>>,
+    /// Whether a layout at another width is kept while the terminal is being resized; see
+    /// [`Transcript::hold_layout_width`].
+    hold_layout_width: std::cell::Cell<bool>,
 }
 
 impl Default for Transcript {
@@ -2564,6 +2567,7 @@ impl Default for Transcript {
             text_revision: 0,
             layout: RefCell::new(None),
             truncated_to: std::cell::Cell::new(None),
+            hold_layout_width: std::cell::Cell::new(false),
         }
     }
 }
@@ -3120,28 +3124,73 @@ impl Transcript {
         })
     }
 
-    /// Brings the layout up to date with the text, the tool details and `key`.
+    /// Keeps a layout laid out at another width instead of laying the transcript out again at the
+    /// width a frame asks for, while `hold` is set.
+    ///
+    /// A window being resized reports a new width for every frame, and each one would lay out
+    /// every block again; the frame loop holds the layout while the size keeps changing and lets
+    /// go once it settles, so the transcript is laid out at the size the resize ended on. Rows
+    /// wider than the screen are clipped by the painter meanwhile.
+    pub(crate) fn hold_layout_width(&self, hold: bool) {
+        self.hold_layout_width.set(hold);
+    }
+
+    /// Brings the layout up to date with the text, the tool details and `requested`.
     ///
     /// A key that only expands, collapses or moves the focus between tool cards renders the blocks
-    /// of those cards again; any other setting lays the whole transcript out again.
-    fn refresh_render_cache(&self, key: &RenderKey) {
+    /// of those cards again, and one that only shows or collapses thinking runs or summary cards
+    /// parses their stretch of the text again; any other setting lays the whole transcript out
+    /// again. While [`Transcript::hold_layout_width`] is set, a layout at another width keeps its
+    /// width.
+    fn refresh_render_cache(&self, requested: &RenderKey) {
+        let held_key = if self.hold_layout_width.get() {
+            self.layout
+                .borrow()
+                .as_ref()
+                .filter(|cache| cache.key.width != requested.width)
+                .map(|cache| RenderKey {
+                    width: cache.key.width,
+                    ..requested.clone()
+                })
+        } else {
+            None
+        };
+        let key = held_key.as_ref().unwrap_or(requested);
         let truncated_to = self.truncated_to.take();
         let mut slot = self.layout.borrow_mut();
         let cache = match slot.as_mut() {
-            Some(cache) if cache.key == *key || cache.key.differs_only_in_tool_cards(key) => cache,
+            Some(cache) if cache.key == *key || cache.key.differs_only_in_toggles(key) => cache,
             _ => {
                 *slot = Some(self.build_render_cache(key));
                 return;
             }
         };
         let mut dirty_from = None;
+        let mut reparse_tail = false;
         if let Some(len) = truncated_to {
             // The blocks the cut reached hold text that is gone; the tail refresh below parses
             // the text again from the first of them.
             cache.reopen_at(len);
         }
         if cache.key != *key {
-            dirty_from = self.refresh_render_cache_tool_cards(cache, key);
+            let previous = std::mem::replace(&mut cache.key, key.clone());
+            dirty_from = self.refresh_render_cache_tool_cards(cache, &previous, key);
+            match self.refresh_render_cache_regions(cache, &previous, key) {
+                RegionRefresh::Spliced(None) => {}
+                RegionRefresh::Spliced(Some(index)) => {
+                    dirty_from =
+                        Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+                }
+                RegionRefresh::FromTail(index) => {
+                    dirty_from =
+                        Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+                    reparse_tail = true;
+                }
+                RegionRefresh::Rebuild => {
+                    *slot = Some(self.build_render_cache(key));
+                    return;
+                }
+            }
         }
         debug_assert!(cache.blocks.iter().all(|block| {
             block.hide_thinking == cache.key.hide_thinking
@@ -3165,7 +3214,10 @@ impl Transcript {
                     | TranscriptBlockKind::Bash => true,
                 }
         }));
-        if cache.text_revision != self.text_revision || cache.text_len != self.text.len() {
+        if reparse_tail
+            || cache.text_revision != self.text_revision
+            || cache.text_len != self.text.len()
+        {
             let index = self.refresh_render_cache_tail(cache, key);
             dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
         }
@@ -3219,7 +3271,12 @@ impl Transcript {
     /// first block it rebuilt.
     fn refresh_render_cache_tail(&self, cache: &mut TranscriptLayout, key: &RenderKey) -> usize {
         let consumed = cache.consumed;
-        cache.blocks.retain(|block| block.text_start < consumed);
+        // Blocks are in text order, so the ones the tail starts at are a suffix: dropping them
+        // costs the tail, not a pass over every block on every streamed frame.
+        let kept = cache
+            .blocks
+            .partition_point(|block| block.text_start < consumed);
+        cache.blocks.truncate(kept);
         let mut first_rebuilt = cache.blocks.len();
         let mut state = TranscriptParseState {
             markdown: cache.markdown.clone(),
@@ -3279,16 +3336,19 @@ impl Transcript {
         first_rebuilt
     }
 
-    /// Adopts `key`, whose settings differ from the layout's only in the tool cards it expands or
-    /// focuses, by rendering again the blocks of the cards that changed. Returns the index of the
-    /// first block it rebuilt.
+    /// Renders again the blocks of the tool cards `key` expands, collapses, or focuses differently
+    /// from `previous`, the key the layout was built with. Returns the index of the first block it
+    /// rebuilt.
     fn refresh_render_cache_tool_cards(
         &self,
         cache: &mut TranscriptLayout,
+        previous: &RenderKey,
         key: &RenderKey,
     ) -> Option<usize> {
-        debug_assert!(cache.key.differs_only_in_tool_cards(key));
-        let previous = std::mem::replace(&mut cache.key, key.clone());
+        debug_assert!(previous.differs_only_in_toggles(key));
+        if previous.expanded == key.expanded && previous.focused == key.focused {
+            return None;
+        }
         let mut first_rebuilt = None;
         for index in 0..cache.blocks.len() {
             let changed = cache.blocks[index]
@@ -3302,6 +3362,207 @@ impl Transcript {
             first_rebuilt.get_or_insert(index);
         }
         first_rebuilt
+    }
+
+    /// Parses again the stretches of text whose thinking runs or summary cards `key` shows or
+    /// collapses differently from `previous`, the key the layout was built with.
+    ///
+    /// A collapsed run or card renders as one label and consumes its whole text, so toggling one
+    /// changes which blocks its stretch becomes. A stretch runs from the block its start marker is
+    /// in to the first block after it that starts outside it; when parsing the stretch again
+    /// arrives at that block in the state the block started from, every block after it is
+    /// unchanged and only the stretch is replaced. A stretch that reaches the open tail, or a
+    /// parse that arrives in another state, leaves the rest of the text to the tail refresh.
+    fn refresh_render_cache_regions(
+        &self,
+        cache: &mut TranscriptLayout,
+        previous: &RenderKey,
+        key: &RenderKey,
+    ) -> RegionRefresh {
+        if previous.hide_thinking != key.hide_thinking {
+            for block in &mut cache.blocks {
+                block.hide_thinking = key.hide_thinking;
+            }
+        }
+        let blocks = &cache.blocks;
+        let count = blocks.len();
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+
+        if previous.hide_thinking != key.hide_thinking
+            || previous.toggled_thinking != key.toggled_thinking
+        {
+            // The runs whose own toggle changed; a run the last block may still start has no
+            // upper bound to scan up to.
+            let flipped_runs =
+                symmetric_difference(&previous.toggled_thinking, &key.toggled_thinking);
+            let mut index = 0;
+            while index < count {
+                let runs_before = blocks[index].thinking_before.runs;
+                let starts_changed_run = match blocks.get(index + 1) {
+                    Some(next) => (runs_before..next.thinking_before.runs)
+                        .any(|run| previous.thinking_run_changes(key, run)),
+                    None => {
+                        previous.hide_thinking != key.hide_thinking
+                            || flipped_runs.iter().any(|run| *run >= runs_before)
+                    }
+                };
+                if !starts_changed_run {
+                    index += 1;
+                    continue;
+                }
+                let mut end = index + 1;
+                while end < count
+                    && blocks[end]
+                        .thinking_before
+                        .current
+                        .is_some_and(|run| previous.thinking_run_changes(key, run))
+                {
+                    end += 1;
+                }
+                regions.push((index, end));
+                index = end;
+            }
+        }
+
+        // `summary_cards_expanded` is the same under both keys, so a card changes exactly when
+        // its own toggle does.
+        let changed_cards =
+            symmetric_difference(&previous.toggled_summary_cards, &key.toggled_summary_cards);
+        for card in changed_cards {
+            // The first block holding the card's rows is the one its start marker is in, unless
+            // the parse was already inside the card there.
+            let Some(first) = blocks
+                .iter()
+                .position(|block| block.summary_card == Some(card))
+                .filter(|first| blocks[*first].summary_card_before != Some(card))
+            else {
+                return RegionRefresh::Rebuild;
+            };
+            let mut end = first + 1;
+            while end < count && blocks[end].summary_card_before == Some(card) {
+                end += 1;
+            }
+            regions.push((first, end));
+        }
+
+        regions.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (first, end) in regions {
+            match merged.last_mut() {
+                Some(last) if first < last.1 => last.1 = last.1.max(end),
+                _ => merged.push((first, end)),
+            }
+        }
+        // From the last stretch back, so splicing one leaves the indexes of those before it
+        // alone; a stretch handed to the tail refresh drops every block after its start.
+        let mut first_rebuilt = None;
+        let mut tail_from = None;
+        for &(first, end) in merged.iter().rev() {
+            first_rebuilt = Some(first);
+            if !self.splice_reparsed_region(cache, first, end, key) {
+                cache.blocks.truncate(first + 1);
+                tail_from = Some(first);
+            }
+        }
+        match tail_from {
+            Some(first) => {
+                cache.adopt_tail_state();
+                // The stretches spliced after the fallback all sit before it.
+                RegionRefresh::FromTail(first_rebuilt.unwrap_or(first))
+            }
+            None => RegionRefresh::Spliced(first_rebuilt),
+        }
+    }
+
+    /// Parses blocks `first..end` again under `key`, and replaces them with the result once the
+    /// parse arrives at the start of a cached block in the state that block started from. Returns
+    /// whether it did.
+    ///
+    /// The new parse can close its blocks elsewhere than the old one did: a run that opens again
+    /// ends with an end marker that starts a block of its own. Then the parse goes on to the next
+    /// cached block, a few blocks at most, before it leaves the rest to the tail refresh.
+    fn splice_reparsed_region(
+        &self,
+        cache: &mut TranscriptLayout,
+        first: usize,
+        mut end: usize,
+        key: &RenderKey,
+    ) -> bool {
+        /// How many cached blocks past the stretch the parse may go to line up again.
+        const MAX_EXTRA_BLOCKS: usize = 8;
+        let ends_with_blank_row = |block: &CachedBlock| {
+            block
+                .content
+                .rows
+                .last()
+                .is_some_and(widgets::text::is_blank_row)
+        };
+        let state_before =
+            |block: &CachedBlock, accumulated_ends_with_newline: bool| TranscriptParseState {
+                markdown: block.markdown_before.clone(),
+                in_markdown: block.in_markdown_before,
+                in_user_message_band: block.in_user_message_band_before,
+                carried_style: block.carried_style_before,
+                thinking: block.thinking_before,
+                summary_card: block.summary_card_before,
+                accumulated_ends_with_newline,
+            };
+        let starts_closed = first
+            .checked_sub(1)
+            .and_then(|previous| cache.blocks.get(previous))
+            .is_some_and(ends_with_blank_row);
+        let mut start = cache.blocks[first].text_start;
+        let mut state = state_before(&cache.blocks[first], starts_closed);
+        let mut parsed: Vec<CachedBlock> = Vec::new();
+        for _ in 0..=MAX_EXTRA_BLOCKS {
+            let Some(next) = cache.blocks.get(end) else {
+                return false;
+            };
+            let limit = next.text_start;
+            // A block at the very end only holds the closer of a segment still open, which
+            // belongs to the tail; a cached block before `end` that is still open continues
+            // into it.
+            if limit >= self.text.len() || !ends_with_blank_row(&cache.blocks[end - 1]) {
+                return false;
+            }
+            let mut blocks =
+                self.parse_transcript_blocks(&self.text, start, limit, &mut state, key, true);
+            if blocks.last().is_some_and(ends_with_blank_row)
+                && let Some(last) = blocks.last_mut()
+            {
+                // The parse stopped at `limit`, so it wrapped its last block as the transcript's
+                // last; blocks follow it here.
+                last.set_lines(key.width, false);
+            }
+            parsed.extend(blocks);
+            let next = &cache.blocks[end];
+            let closed = parsed.last().is_some_and(ends_with_blank_row);
+            if closed
+                && state.markdown == next.markdown_before
+                && state.in_markdown == next.in_markdown_before
+                && state.in_user_message_band == next.in_user_message_band_before
+                && state.carried_style == next.carried_style_before
+                && state.thinking == next.thinking_before
+                && state.summary_card == next.summary_card_before
+            {
+                let after = cache.blocks.split_off(end);
+                cache.blocks.truncate(first);
+                cache.blocks.extend(parsed);
+                cache.blocks.extend(after);
+                return true;
+            }
+            if !closed && let Some(open) = parsed.pop() {
+                // The parse stopped inside a block, which is parsed again from its start
+                // together with the next cached block.
+                start = open.text_start;
+                let open_starts_closed = parsed.last().map_or(starts_closed, ends_with_blank_row);
+                state = state_before(&open, open_starts_closed);
+            } else {
+                start = limit;
+            }
+            end += 1;
+        }
+        false
     }
 
     /// Renders block `index` again from its own text range, with the parse state it started from.
@@ -3329,10 +3590,9 @@ impl Transcript {
 
     /// The card rows of one tool detail.
     ///
-    /// A card renders again whenever its block is rebuilt, and a full layout (a new width, a
-    /// thinking or summary toggle) rebuilds every block, so the rows are not kept between layouts:
-    /// a theme reload changes their colours without telling the layout. The collapsed card reads
-    /// only the output rows it shows, which keeps a full layout cheap.
+    /// A card renders again whenever its block is rebuilt, and a full layout (a new width, a theme
+    /// or preference change) rebuilds every block, so the rows are not kept between layouts. The
+    /// collapsed card reads only the output rows it shows, which keeps a full layout cheap.
     fn tool_card_rows(
         &self,
         detail_id: u64,
@@ -3446,14 +3706,11 @@ impl Transcript {
             .find("\n\n")
             .map(|index| index + 2)
             .unwrap_or(self.text.len());
-        let mut history_text = history.text;
         let history_image_preview_count = history.image_preview_count;
         let mut detail_ids = HashMap::new();
         for (old_id, detail) in history.tool_details {
             self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);
             let new_id = self.next_detail_id;
-            history_text =
-                history_text.replace(&tool_detail_marker(old_id), &tool_detail_marker(new_id));
             detail_ids.insert(old_id, new_id);
             self.tool_details.insert(new_id, detail);
         }
@@ -3463,13 +3720,17 @@ impl Transcript {
             }
         }
         let preview_offset = self.inline_previews.len();
-        for (old_index, preview) in history.inline_previews.into_iter().enumerate() {
-            history_text = history_text.replace(
-                &transcript_image_marker(old_index),
-                &transcript_image_marker(preview_offset + old_index),
-            );
-            self.inline_previews.push(preview);
-        }
+        let history_preview_count = history.inline_previews.len();
+        self.inline_previews.extend(history.inline_previews);
+        // One pass renames every marker from the old numbering: renaming them one id at a time
+        // copied the whole text per marker, and renamed again a marker whose new id another old
+        // marker still had to give up.
+        let history_text = renumber_transcript_markers(
+            &history.text,
+            &detail_ids,
+            preview_offset,
+            history_preview_count,
+        );
         self.image_preview_count = self
             .image_preview_count
             .saturating_add(history_image_preview_count)
@@ -3504,6 +3765,29 @@ impl Deref for Transcript {
     }
 }
 
+/// What parsing again the stretches of text a thinking or summary card toggle changed did to the
+/// layout.
+enum RegionRefresh {
+    /// Every stretch was replaced in place; the first block rebuilt, if any was.
+    Spliced(Option<usize>),
+    /// A stretch could not be replaced on its own, so the blocks after its start were dropped for
+    /// the tail refresh to parse again; the first block rebuilt.
+    FromTail(usize),
+    /// A toggled summary card is not where the blocks say a card starts, so the whole transcript
+    /// is laid out again.
+    Rebuild,
+}
+
+/// The items in exactly one of `first` and `second`.
+fn symmetric_difference<T: Copy + PartialEq>(first: &[T], second: &[T]) -> Vec<T> {
+    first
+        .iter()
+        .filter(|item| !second.contains(item))
+        .chain(second.iter().filter(|item| !first.contains(item)))
+        .copied()
+        .collect()
+}
+
 /// Everything that changes how a block renders; a mismatch rebuilds the whole cache.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RenderKey {
@@ -3520,6 +3804,12 @@ struct RenderKey {
     expanded: Vec<u64>,
     all_tool_details_expanded: bool,
     focused: Option<u64>,
+    /// The palette the rows were painted in: cached spans hold resolved colours, so a theme
+    /// preview, save, or reload has to lay the transcript out again.
+    theme_generation: u64,
+    /// The preferences the rows were rendered with, such as the code-block indent, the mermaid
+    /// mode, and the output padding.
+    preferences_generation: u64,
 }
 
 impl RenderKey {
@@ -3547,6 +3837,8 @@ impl RenderKey {
             expanded,
             all_tool_details_expanded: request.all_tool_details_expanded,
             focused: request.focused,
+            theme_generation: theme::generation(),
+            preferences_generation: preferences::generation(),
         }
     }
 
@@ -3555,29 +3847,41 @@ impl RenderKey {
     }
 
     /// Whether laying the transcript out with `other` only changes which tool cards are expanded or
-    /// focused. Only a card's own rows read those, so the blocks of the cards that changed are the
-    /// only ones to render again.
-    fn differs_only_in_tool_cards(&self, other: &Self) -> bool {
-        // Destructured so a new field has to say whether it is a tool card setting.
+    /// focused, and which thinking runs and summary cards show their content.
+    ///
+    /// Only a card's own rows read the first two, so the blocks of the cards that changed are the
+    /// only ones to render again; a run or card that is shown or collapsed changes the blocks of
+    /// its own stretch of the text, which can be found and parsed again on their own. Expanding
+    /// every tool detail also repaints the `!` command blocks, which carry no card, so it lays the
+    /// whole transcript out again.
+    fn differs_only_in_toggles(&self, other: &Self) -> bool {
+        // Destructured so a new field has to say whether it is a toggle.
         let Self {
             width,
-            hide_thinking,
-            toggled_thinking,
+            hide_thinking: _,
+            toggled_thinking: _,
             summary_cards_expanded,
-            toggled_summary_cards,
+            toggled_summary_cards: _,
             tool_details_key,
             workspace_root,
             expanded: _,
-            all_tool_details_expanded: _,
+            all_tool_details_expanded,
             focused: _,
+            theme_generation,
+            preferences_generation,
         } = self;
         *width == other.width
-            && *hide_thinking == other.hide_thinking
-            && *toggled_thinking == other.toggled_thinking
             && *summary_cards_expanded == other.summary_cards_expanded
-            && *toggled_summary_cards == other.toggled_summary_cards
             && *tool_details_key == other.tool_details_key
             && *workspace_root == other.workspace_root
+            && *all_tool_details_expanded == other.all_tool_details_expanded
+            && *theme_generation == other.theme_generation
+            && *preferences_generation == other.preferences_generation
+    }
+
+    /// Whether thinking run `run` shows its content under one of the keys and not the other.
+    fn thinking_run_changes(&self, other: &Self, run: usize) -> bool {
+        self.shows_thinking_content(run) != other.shows_thinking_content(run)
     }
 
     /// Whether the card of `detail_id` renders differently under `other`.
@@ -3602,7 +3906,7 @@ impl RenderKey {
 ///
 /// Blocks close on line boundaries, so a run spans several blocks and a re-parse can start in the
 /// middle of one; every block keeps the point it started at, the way it keeps its style prefix.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ThinkingParsePoint {
     /// Runs whose start marker the parser has consumed.
     runs: usize,
@@ -4091,9 +4395,10 @@ impl RenderedTranscript<'_> {
 impl Transcript {
     /// Parses the transcript text between `from` and `limit` into cached blocks.
     ///
-    /// `split_blank_lines` ends a block at every blank line outside a fence, which is what makes a
-    /// streamed segment re-parse one block per frame instead of whole: the settled blocks are
-    /// retained and only the block after the last blank line is parsed again.
+    /// `split_blank_lines` ends a block at every markdown cut, a blank line outside a fence or a
+    /// line inside one, which is what makes a streamed segment re-parse one block per frame
+    /// instead of whole: the settled blocks are retained and only the block after the last cut is
+    /// parsed again.
     fn parse_transcript_blocks(
         &self,
         text: &str,
@@ -4117,8 +4422,15 @@ impl Transcript {
             let segment_end = marker.map_or(limit, |(position, _)| offset + position);
             if segment_end > offset {
                 let mut chunk_start = offset;
-                // A chunk ends at a blank line, so it is the whole of a markdown block and its
-                // rows do not depend on the text after it.
+                // A markdown segment is split into lines and scanned once, however many chunks
+                // it is rendered in.
+                let normalized = state
+                    .in_markdown
+                    .then(|| widgets::markdown::normalize(&text[offset..segment_end]));
+                let mut source: Option<widgets::markdown::MarkdownSource<'_>> = None;
+                let mut source_line = 0;
+                // A chunk ends at a cut, so it is the whole of a markdown block and its rows do
+                // not depend on the text after it.
                 while chunk_start < segment_end {
                     let start = transcript_block_start(&open, state);
                     let kind = if state.in_markdown {
@@ -4129,17 +4441,45 @@ impl Transcript {
                     let mut atom = TranscriptAtom::new(chunk_start, segment_end, kind);
                     atom.thinking_run = state.thinking.current;
                     atom.summary_card = state.summary_card;
-                    let chunk_end = append_transcript_piece(
-                        &mut atom,
-                        text,
-                        chunk_start,
-                        segment_end,
-                        state.in_markdown,
-                        &mut state.markdown,
-                        width,
-                        state.thinking.current.is_some(),
-                        split_blank_lines,
-                    );
+                    let thinking = state.thinking.current.is_some();
+                    let chunk_end = match normalized.as_deref() {
+                        Some(normalized) => {
+                            // Preparing the segment adds its reference definitions to the layout,
+                            // so it waits until the first chunk's block captured the layout it
+                            // started from.
+                            let source = source.get_or_insert_with(|| {
+                                widgets::markdown::MarkdownSource::new(
+                                    normalized,
+                                    &mut state.markdown,
+                                )
+                            });
+                            let (chunk_end, used_lines) = append_markdown_chunk(
+                                &mut atom,
+                                text,
+                                chunk_start,
+                                segment_end,
+                                source,
+                                source_line,
+                                &mut state.markdown,
+                                width,
+                                thinking,
+                                split_blank_lines,
+                            );
+                            source_line += used_lines;
+                            chunk_end
+                        }
+                        None => append_transcript_piece(
+                            &mut atom,
+                            text,
+                            chunk_start,
+                            segment_end,
+                            false,
+                            &mut state.markdown,
+                            width,
+                            thinking,
+                            split_blank_lines,
+                        ),
+                    };
                     atom.text_end = chunk_end;
                     push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
                     chunk_start = chunk_end;
@@ -4666,6 +5006,67 @@ fn tool_detail_marker(detail_id: u64) -> String {
 
 fn transcript_image_marker(index: usize) -> String {
     format!("{TRANSCRIPT_IMAGE_MARKER_PREFIX}{index}{TOOL_DETAIL_MARKER_SUFFIX}")
+}
+
+/// `text` with every tool detail marker named in `detail_ids` moved to its new id, and every image
+/// marker below `preview_count` moved up by `preview_offset`, in one pass.
+///
+/// Each marker is read once from the old numbering, so a new id that an old marker still holds is
+/// never renamed a second time. Markers outside both ranges, and bodies that are not the canonical
+/// number a marker is written with, are copied unchanged, the way an exact replace left them.
+fn renumber_transcript_markers(
+    text: &str,
+    detail_ids: &HashMap<u64, u64>,
+    preview_offset: usize,
+    preview_count: usize,
+) -> String {
+    /// The marker body when it is the canonical decimal number a marker is written with.
+    fn canonical_number<T: std::str::FromStr + ToString>(body: &str) -> Option<T> {
+        let number = body.parse::<T>().ok()?;
+        (number.to_string() == body).then_some(number)
+    }
+
+    let mut renumbered = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(lead) = rest.find(TRANSCRIPT_MARKER_LEAD) {
+        renumbered.push_str(&rest[..lead]);
+        let from_lead = &rest[lead..];
+        let prefix = [TOOL_DETAIL_MARKER_PREFIX, TRANSCRIPT_IMAGE_MARKER_PREFIX]
+            .into_iter()
+            .find(|prefix| from_lead.starts_with(prefix));
+        // Only a whole marker with a canonical number is one; anything else is text, and the scan
+        // resumes right after its lead so a marker that follows is still found.
+        let marker = prefix.and_then(|prefix| {
+            let body = &from_lead[prefix.len()..];
+            let end = body.find(TOOL_DETAIL_MARKER_SUFFIX)?;
+            let length = prefix.len() + end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+            let renamed = if prefix == TOOL_DETAIL_MARKER_PREFIX {
+                let old_id = canonical_number::<u64>(&body[..end])?;
+                detail_ids
+                    .get(&old_id)
+                    .map(|new_id| tool_detail_marker(*new_id))
+            } else {
+                let index = canonical_number::<usize>(&body[..end])?;
+                (index < preview_count).then(|| transcript_image_marker(preview_offset + index))
+            };
+            Some((length, renamed))
+        });
+        match marker {
+            Some((length, renamed)) => {
+                match renamed {
+                    Some(renamed) => renumbered.push_str(&renamed),
+                    None => renumbered.push_str(&from_lead[..length]),
+                }
+                rest = &from_lead[length..];
+            }
+            None => {
+                renumbered.push(TRANSCRIPT_MARKER_LEAD);
+                rest = &from_lead[TRANSCRIPT_MARKER_LEAD.len_utf8()..];
+            }
+        }
+    }
+    renumbered.push_str(rest);
+    renumbered
 }
 
 /// The marker that opens one collapsible summary card in the transcript text.
@@ -10802,6 +11203,9 @@ fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
     };
     let mut document_prefix = widgets::header::header(app);
     document_prefix.push(widgets::progress::progress_summary(app));
+    // The rows printed on exit stay in the scrollback, so they are laid out at the width asked
+    // for even when the frame loop was holding a layout through a resize.
+    app.transcript.hold_layout_width(false);
     app.transcript.with_rendered(&request, |rendered| {
         let lines = TranscriptLines::with_cached(document_prefix, rendered, Vec::new());
         let total = lines.line_count();
@@ -13484,11 +13888,12 @@ enum TranscriptMarkerKind {
 /// past what it consumed.
 ///
 /// A markdown segment renders its rows here; the surrounding theme-style markers carry the colours
-/// the block adds to them. With `stop_at_cut` the piece ends at the end of the first blank line
-/// outside a fence, where the markdown renderer can stop: the rows it rendered do not depend on
-/// the text after that line, so the next piece continues the segment from the layout this one
-/// leaves behind and renders what rendering the whole segment would. A raw piece splits at its
-/// first blank line, which its line-per-row rendering also keeps identical.
+/// the block adds to them. With `stop_at_cut` the piece ends at the markdown renderer's first cut
+/// (see [`append_markdown_chunk`]): the rows it rendered do not depend on the text after it, so
+/// the next piece continues the segment from the layout this one leaves behind and renders what
+/// rendering the whole segment would. A raw piece splits at its first blank line, which its
+/// line-per-row rendering also keeps identical. The block parser renders a whole markdown segment
+/// through [`append_markdown_chunk`] instead, preparing the segment once for all of its chunks.
 #[allow(clippy::too_many_arguments)] // Mirrors the parse state the piece reads.
 fn append_transcript_piece(
     atom: &mut TranscriptAtom,
@@ -13502,31 +13907,24 @@ fn append_transcript_piece(
     stop_at_cut: bool,
 ) -> usize {
     let piece = &text[start..limit];
-    let (mut content, cut) = if markdown_enabled {
-        let rows = if stop_at_cut {
-            widgets::markdown::markdown_lines_to_cut(piece, layout, width)
-        } else {
-            widgets::markdown::markdown_lines(piece, layout, width)
-        };
-        let mut content = rows.lines;
-        if rows.ends_with_newline {
-            if content.is_empty() {
-                content.push(Line::default());
-            }
-            content.push(Line::default());
-        }
-        let cut = rows.used_lines.map(|lines| {
-            // Newlines are what the renderer counts lines by, and they are the bytes the piece
-            // and the text it came from share, so the line count maps straight back to an offset.
-            start
-                + piece
-                    .split_inclusive('\n')
-                    .take(lines)
-                    .map(str::len)
-                    .sum::<usize>()
-        });
-        (content, cut)
-    } else if stop_at_cut {
+    if markdown_enabled {
+        let normalized = widgets::markdown::normalize(piece);
+        let source = widgets::markdown::MarkdownSource::new(&normalized, layout);
+        return append_markdown_chunk(
+            atom,
+            text,
+            start,
+            limit,
+            &source,
+            0,
+            layout,
+            width,
+            thinking,
+            stop_at_cut,
+        )
+        .0;
+    }
+    let (content, cut) = if stop_at_cut {
         let cut = piece.find("\n\n").map(|blank| start + blank + 2);
         (
             widgets::text::raw_rows(&text[start..cut.unwrap_or(limit)]),
@@ -13535,6 +13933,59 @@ fn append_transcript_piece(
     } else {
         (widgets::text::raw_rows(piece), None)
     };
+    append_piece_rows(atom, content, thinking);
+    cut.unwrap_or(limit)
+}
+
+/// Appends the rows of the markdown segment `source` holds, from its line `first_line` on, to
+/// the atom being parsed. That line starts at byte `start` of `text`, and the segment ends at
+/// `limit`.
+///
+/// Returns the offset just past what it consumed and how many lines that was: with `stop_at_cut`
+/// the rows end at the renderer's first cut, after which the rows do not depend on the text that
+/// follows, so the next chunk continues from the layout this one leaves behind.
+#[allow(clippy::too_many_arguments)] // Mirrors the parse state the chunk reads.
+fn append_markdown_chunk(
+    atom: &mut TranscriptAtom,
+    text: &str,
+    start: usize,
+    limit: usize,
+    source: &widgets::markdown::MarkdownSource<'_>,
+    first_line: usize,
+    layout: &mut MarkdownLayout,
+    width: usize,
+    thinking: bool,
+    stop_at_cut: bool,
+) -> (usize, usize) {
+    let rows =
+        widgets::markdown::markdown_source_rows(source, first_line, layout, width, stop_at_cut);
+    let mut content = rows.lines;
+    if rows.ends_with_newline {
+        if content.is_empty() {
+            content.push(Line::default());
+        }
+        content.push(Line::default());
+    }
+    let consumed = match rows.used_lines {
+        Some(lines) => {
+            // Newlines are what the renderer counts lines by, and they are the bytes the text and
+            // its tab-expanded copy share, so the line count maps straight back to an offset.
+            let end = start
+                + text[start..limit]
+                    .split_inclusive('\n')
+                    .take(lines)
+                    .map(str::len)
+                    .sum::<usize>();
+            (end, lines)
+        }
+        None => (limit, 0),
+    };
+    append_piece_rows(atom, content, thinking);
+    consumed
+}
+
+/// Appends a piece's rows to the atom, in italics inside a thinking run.
+fn append_piece_rows(atom: &mut TranscriptAtom, mut content: Vec<Line<'static>>, thinking: bool) {
     if thinking {
         for row in &mut content {
             for span in &mut row.spans {
@@ -13543,7 +13994,6 @@ fn append_transcript_piece(
         }
     }
     atom.append(&content);
-    cut.unwrap_or(limit)
 }
 
 /// Appends the closer of a fence the markdown segment left open to the atom being parsed.

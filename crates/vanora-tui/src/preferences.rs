@@ -7,7 +7,10 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{OnceLock, RwLock},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -654,11 +657,44 @@ fn numeric_setting(value: Option<&Value>, fallback: usize) -> usize {
 static CURRENT: OnceLock<RwLock<TuiPreferences>> = OnceLock::new();
 static SETTINGS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
+/// Bumped whenever a preference changes in memory.
+///
+/// The transcript layout keeps rows rendered with the code-block indent, the mermaid mode, and the
+/// output padding, so it compares this counter to tell that a settings change left them stale.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The preferences generation; it changes whenever any preference changes.
+#[cfg(not(test))]
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// The preference changes this thread made.
+///
+/// Every test runs on a thread of its own, so a test that changes a preference cannot lay out
+/// again the transcript another test is in the middle of checking.
+#[cfg(test)]
+pub(crate) fn generation() -> u64 {
+    TEST_GENERATION.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_change() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    #[cfg(test)]
+    TEST_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+}
+
 /// Load the user settings file once at startup.
 pub(crate) fn initialize(settings_path: PathBuf) {
     let preferences = TuiPreferences::load_from(&settings_path);
     let _ = SETTINGS_PATH.set(settings_path);
     let _ = CURRENT.set(RwLock::new(preferences));
+    note_change();
 }
 
 pub(crate) fn current() -> TuiPreferences {
@@ -682,6 +718,8 @@ fn persist(key: &str, value: Value, update: impl FnOnce(&mut TuiPreferences)) ->
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
     }
+    // The in-memory value is what renders, so it counts as changed even when saving fails.
+    note_change();
     if let Some(path) = SETTINGS_PATH.get() {
         persist_value(path, key, value)?;
     }
@@ -700,6 +738,7 @@ fn persist_nested(
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
     }
+    note_change();
     if let Some(path) = SETTINGS_PATH.get() {
         persist_nested_value(path, keys, value)?;
     }
@@ -723,8 +762,31 @@ fn read_settings_value(path: &Path) -> Result<Value> {
 }
 
 /// The `markdown.codeBlockIndent` setting, defaulting to two spaces.
+///
+/// The markdown renderer asks for it per code block, so only this field is copied out instead of
+/// every preference [`current`] clones.
 pub(crate) fn markdown_code_block_indent() -> String {
-    current().markdown_code_block_indent
+    match CURRENT.get() {
+        Some(preferences) => preferences
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .markdown_code_block_indent
+            .clone(),
+        None => TuiPreferences::default().markdown_code_block_indent,
+    }
+}
+
+/// The `markdown.mermaid` setting, read without cloning every preference.
+pub(crate) fn markdown_mermaid() -> MarkdownMermaidMode {
+    match CURRENT.get() {
+        Some(preferences) => {
+            preferences
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .markdown_mermaid
+        }
+        None => TuiPreferences::default().markdown_mermaid,
+    }
 }
 
 /// The top-level `defaultModel` setting, if the settings file names one.
@@ -938,6 +1000,7 @@ pub(crate) fn set_clear_on_shrink(value: bool) -> Result<()> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_on_shrink = value;
     }
+    note_change();
     Ok(())
 }
 
@@ -1016,6 +1079,7 @@ pub(crate) fn set_task_completion_notification_mode(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.task_completion_notification_mode = value;
     }
+    note_change();
     if let Some(path) = SETTINGS_PATH.get() {
         let settings = read_settings_value(path)?;
         let mut notifications = settings

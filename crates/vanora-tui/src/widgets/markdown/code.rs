@@ -342,7 +342,7 @@ pub(super) fn render_mermaid_fence(
     width: usize,
 ) -> Option<(usize, Vec<Row>)> {
     if language_name != "mermaid"
-        || crate::preferences::current().markdown_mermaid == MarkdownMermaidMode::Off
+        || crate::preferences::markdown_mermaid() == MarkdownMermaidMode::Off
     {
         return None;
     }

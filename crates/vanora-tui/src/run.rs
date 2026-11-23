@@ -238,6 +238,17 @@ pub async fn run() -> Result<()> {
         None => theme::initialize(args.use_theme.as_deref())?,
     }
     preferences::initialize(theme::settings_path());
+    // The first markdown render asks whether links can be hyperlinks, which inside tmux waits up
+    // to a second for `tmux display-message`, and the first mermaid fence needs the diagram
+    // engine's bundle evaluated. Both start now, off the thread that paints frames.
+    let _ = std::thread::Builder::new()
+        .name("vanora-hyperlink-probe".to_owned())
+        .spawn(|| {
+            let _ = terminal_supports_hyperlinks();
+        });
+    if preferences::markdown_mermaid() != preferences::MarkdownMermaidMode::Off {
+        widgets::markdown::warm_mermaid_renderer();
+    }
     // `tuiMode` is read once: switching it repaints the whole screen model, so the
     // settings picker only persists the value and asks for a restart.
     let tui_mode = preferences::current().tui_mode;
@@ -899,6 +910,13 @@ pub async fn run() -> Result<()> {
     // The loop paints dozens of frames per second, so the terminal size is read once and kept
     // current from the resize events instead of asking the terminal on every iteration.
     let (mut width, mut height) = terminal::size().context("read terminal size")?;
+    // A window being dragged to a new size reports every size it passes through, and each width
+    // lays the whole transcript out again. The first size of a resize is laid out at once; the
+    // sizes that follow it within `RESIZE_SETTLE` keep that layout until the size has stopped
+    // changing for that long, and the transcript is then laid out at the size the resize ended on.
+    const RESIZE_SETTLE: Duration = Duration::from_millis(120);
+    let mut last_resize: Option<Instant> = None;
+    let mut resize_hold_until: Option<Instant> = None;
     // A theme edit is a file the user saves while the TUI runs, so the file is checked for a
     // change at this pace rather than on every frame.
     const THEME_CHECK: Duration = Duration::from_secs(1);
@@ -1108,6 +1126,13 @@ pub async fn run() -> Result<()> {
                 Event::Resize(columns, rows) => {
                     width = columns;
                     height = rows;
+                    let resized_at = Instant::now();
+                    if last_resize.is_some_and(|previous| {
+                        resized_at.saturating_duration_since(previous) < RESIZE_SETTLE
+                    }) {
+                        resize_hold_until = Some(resized_at + RESIZE_SETTLE);
+                    }
+                    last_resize = Some(resized_at);
                 }
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -3029,6 +3054,11 @@ pub async fn run() -> Result<()> {
         {
             changed = true;
         }
+        if resize_hold_until.is_some_and(|until| Instant::now() >= until) {
+            // The size stopped changing: lay the transcript out at the size the resize ended on.
+            resize_hold_until = None;
+            changed = true;
+        }
         if changed {
             dirty = true;
         }
@@ -3040,6 +3070,10 @@ pub async fn run() -> Result<()> {
             dirty = true;
         }
         if dirty && clock.is_due(Instant::now()) {
+            tabs[active_tab]
+                .app
+                .transcript
+                .hold_layout_width(resize_hold_until.is_some());
             // Hold the terminal lock for the whole frame. `restore()` runs on the
             // signal thread and writes LeaveAlternateScreen, so letting it run between
             // ratatui's cells and its trailing flush would leave garbage in the shell.
@@ -3219,6 +3253,9 @@ pub async fn run() -> Result<()> {
         } else {
             Instant::now() + IDLE_WAIT
         };
+        // A held layout is laid out again once the resize settles, even when nothing else wakes
+        // the loop.
+        let wake_at = resize_hold_until.map_or(wake_at, |until| wake_at.min(until));
 
         tokio::select! {
             _ = time::sleep_until(wake_at.into()) => {

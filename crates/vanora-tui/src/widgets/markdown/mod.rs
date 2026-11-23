@@ -5,7 +5,7 @@
 //! oracle still uses: the same word and CJK breaking, the same trailing-space trimming, and the
 //! same one-row-per-source-line shape.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -25,13 +25,16 @@ use crate::{
 /// One rendered row: styled runs in paint order.
 type Row = Vec<Span<'static>>;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct MarkdownReference {
     destination: String,
 }
 
 /// The fence, list, and reference state a transcript carries across markdown segments.
-#[derive(Clone, Default)]
+///
+/// Two equal layouts render the text after them identically, which is what lets the transcript
+/// stop re-parsing once a re-parse reaches a block that starts from the same layout.
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct MarkdownLayout {
     fence: Option<MarkdownFenceLayout>,
     width: usize,
@@ -40,7 +43,7 @@ pub(crate) struct MarkdownLayout {
     in_html_comment: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct MarkdownFenceLayout {
     character: char,
     minimum_length: usize,
@@ -48,7 +51,7 @@ struct MarkdownFenceLayout {
     in_block_comment: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct MarkdownListLevel {
     indent: usize,
     depth: usize,
@@ -76,41 +79,102 @@ pub(crate) struct MarkdownRows {
     pub(crate) lines: Vec<Line<'static>>,
     /// Whether the rendered markdown ends with a newline, which the block assembly splits on.
     pub(crate) ends_with_newline: bool,
-    /// How many input lines the rows cover when the render stopped at a blank line; `None` when it
-    /// rendered the whole input.
+    /// How many input lines the rows cover when the render stopped at a cut; `None` when it
+    /// rendered the rest of the input.
     pub(crate) used_lines: Option<usize>,
 }
 
+/// Expands the tabs of a markdown segment the way the renderer measures them, copying the text
+/// only when it has a tab.
+pub(crate) fn normalize(text: &str) -> Cow<'_, str> {
+    if text.contains('\t') {
+        Cow::Owned(text.replace('\t', "   "))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// One markdown segment, prepared once to be rendered a block at a time.
+///
+/// The text is split into lines and scanned for reference definitions when it is prepared, so
+/// rendering one block costs that block: copying and scanning the rest of the segment for every
+/// block made a segment rendered in many blocks quadratic in its length.
+pub(crate) struct MarkdownSource<'a> {
+    /// The segment after [`normalize`].
+    text: &'a str,
+    lines: Vec<&'a str>,
+    /// Where each line starts in `text`.
+    line_starts: Vec<usize>,
+    /// Whether each line is a reference definition, which renders no row of its own.
+    definitions: Vec<bool>,
+    /// The `markdown.codeBlockIndent` preference, read once for the segment.
+    code_block_indent: String,
+    /// Whether the `markdown.mermaid` preference renders mermaid fences as diagrams.
+    mermaid_enabled: bool,
+}
+
+impl<'a> MarkdownSource<'a> {
+    /// Prepares `text`, which [`normalize`] returned, and adds the reference definitions it holds
+    /// to `layout`.
+    pub(crate) fn new(text: &'a str, layout: &mut MarkdownLayout) -> Self {
+        let mut lines = Vec::new();
+        let mut line_starts = Vec::new();
+        let mut start = 0;
+        for line in text.split('\n') {
+            lines.push(line);
+            line_starts.push(start);
+            start += line.len() + 1;
+        }
+        let definitions = links::collect_markdown_references(&lines, layout);
+        Self {
+            text,
+            lines,
+            line_starts,
+            definitions,
+            code_block_indent: crate::preferences::markdown_code_block_indent(),
+            mermaid_enabled: crate::preferences::markdown_mermaid()
+                != crate::preferences::MarkdownMermaidMode::Off,
+        }
+    }
+
+    /// The text from the start of line `index` to the end of the segment.
+    fn tail(&self, index: usize) -> &'a str {
+        &self.text[self.line_starts[index]..]
+    }
+}
+
 /// The rows of one markdown segment, wrapped to `width`.
+///
+/// The transcript renders through [`MarkdownSource`], which it prepares once per segment; the
+/// tests and the benchmark render a whole segment at once with this.
+#[cfg(test)]
 pub(crate) fn markdown_lines(
     text: &str,
     layout: &mut MarkdownLayout,
     width: usize,
 ) -> MarkdownRows {
-    markdown_rows(text, layout, width, false)
+    let normalized = normalize(text);
+    let source = MarkdownSource::new(&normalized, layout);
+    markdown_source_rows(&source, 0, layout, width, false)
 }
 
-/// The rows of the markdown up to the end of its first blank line outside a fence.
+/// The rows of `source` from line `first_line` on, wrapped to `width`.
 ///
-/// A blank line outside a fence ends a markdown block: the rows before it do not depend on the
-/// text after it, and the next call continues from the same layout with the rest. A transcript
-/// that streams in is parsed one block at a time instead of whole on every frame.
-pub(crate) fn markdown_lines_to_cut(
-    text: &str,
+/// With `stop_at_cut` the render ends at the first cut: the end of a blank line outside a fence,
+/// or the end of a line inside a fence that can no longer be replaced by a diagram. The rows
+/// before a cut do not depend on the text after it, so the next call continues from the same
+/// layout at the line after the cut, and a transcript that streams in is parsed one block at a
+/// time instead of whole on every frame. `used_lines` counts the lines from `first_line`.
+pub(crate) fn markdown_source_rows(
+    source: &MarkdownSource<'_>,
+    first_line: usize,
     layout: &mut MarkdownLayout,
     width: usize,
-) -> MarkdownRows {
-    markdown_rows(text, layout, width, true)
-}
-
-fn markdown_rows(
-    text: &str,
-    layout: &mut MarkdownLayout,
-    width: usize,
-    stop_at_blank_line: bool,
+    stop_at_cut: bool,
 ) -> MarkdownRows {
     let mut rows = Rows::default();
-    let used_lines = render::append_layout(&mut rows, text, layout, width, stop_at_blank_line);
+    let used_lines =
+        render::append_layout(&mut rows, source, first_line, layout, width, stop_at_cut);
     MarkdownRows {
         lines: rows.lines,
         ends_with_newline: rows.terminated,
@@ -417,6 +481,12 @@ mod render;
 mod table;
 
 pub(crate) use code::highlight_tool_line;
+
+/// Starts the mermaid engine, which evaluates its bundle off the UI thread, so the first diagram
+/// a transcript shows does not wait for it.
+pub(crate) fn warm_mermaid_renderer() {
+    lovely_mermaid::warm();
+}
 
 /// One measured grapheme of a row, with the escape sequences that precede it.
 ///
@@ -851,6 +921,85 @@ fn wrap_line(glyphs: Vec<Glyph>, width: usize) -> Vec<(Style, Vec<Glyph>)> {
     }
 }
 
+/// The runs of a row that fits in `width`, merged the way [`row_spans`] merges the wrapper's
+/// graphemes, or `None` when the row needs the wrapper: it is wider than `width`, or it holds a
+/// newline the wrapper splits at.
+///
+/// The wrapper leaves a fitting row as it is apart from the runs: neighbouring text of one style
+/// becomes one run, empty runs go, and escape sequences stand in runs of their own, the ones that
+/// meet with no text between them in one run.
+fn fitting_row_spans(spans: &[Span<'static>], width: usize) -> Option<Row> {
+    let mut used = 0usize;
+    let mut row: Row = Vec::new();
+    let mut run: Option<(Style, String)> = None;
+    let mut sequences = String::new();
+    for span in spans {
+        let mut rest = span.content.as_ref();
+        while !rest.is_empty() {
+            if let Some(length) = terminal_escape_sequence_len(rest) {
+                sequences.push_str(&rest[..length]);
+                rest = &rest[length..];
+                continue;
+            }
+            let (text, after) = rest.split_at(next_sequence_start(rest));
+            rest = after;
+            if text.contains('\n') {
+                return None;
+            }
+            used += text_width(text);
+            if used > width {
+                return None;
+            }
+            if !sequences.is_empty() {
+                flush_run(&mut row, &mut run);
+                row.push(text::span(Style::default(), std::mem::take(&mut sequences)));
+            }
+            match &mut run {
+                Some((style, run_text)) if *style == span.style => run_text.push_str(text),
+                _ => {
+                    flush_run(&mut row, &mut run);
+                    run = Some((span.style, text.to_owned()));
+                }
+            }
+        }
+    }
+    flush_run(&mut row, &mut run);
+    if !sequences.is_empty() {
+        row.push(text::span(Style::default(), sequences));
+    }
+    Some(row)
+}
+
+/// Where the first escape sequence after the first character of `text` starts, or its length.
+///
+/// An escape byte that starts no complete sequence is text, the way the wrapper reads it.
+fn next_sequence_start(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut from = 1;
+    while let Some(offset) = bytes
+        .get(from..)
+        .and_then(|tail| tail.iter().position(|byte| *byte == 0x1b))
+    {
+        let position = from + offset;
+        if terminal_escape_sequence_len(&text[position..]).is_some() {
+            return position;
+        }
+        from = position + 1;
+    }
+    text.len()
+}
+
+/// The painted width of text without escape sequences, summed over its graphemes the way
+/// [`Glyph::width`] measures them.
+fn text_width(text: &str) -> usize {
+    // Every printable ASCII character is a grapheme of its own one column wide.
+    if text.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+        text.len()
+    } else {
+        text.graphemes(true).map(grapheme_width).sum()
+    }
+}
+
 /// One wrapped row and the style the row before it left in force.
 struct WrappedRow {
     /// The style in force where the row starts, which the row's prefix inherits.
@@ -865,6 +1014,14 @@ fn wrap_styled(spans: Vec<Span<'static>>, width: usize) -> Vec<WrappedRow> {
         return vec![WrappedRow {
             carried: Style::default(),
             spans: Vec::new(),
+        }];
+    }
+    // Most rows fit, and the wrapper hands those back with their runs merged; measuring first
+    // skips the string it would allocate for every grapheme of every row.
+    if let Some(spans) = fitting_row_spans(&spans, width) {
+        return vec![WrappedRow {
+            carried: Style::default(),
+            spans,
         }];
     }
     let mut rows = Vec::new();

@@ -2193,6 +2193,389 @@ fn empty_delta_keeps_the_synthesized_closing_fence() {
     render_cache_assert_matches_legacy(&transcript, &expanded, None, 40, false);
 }
 
+#[test]
+fn a_streamed_fence_settles_line_by_line_and_renders_like_one_parse() {
+    init_test_theme();
+    let expanded = HashSet::new();
+    let mut lines = vec![
+        "intro paragraph\n".to_owned(),
+        "\n".to_owned(),
+        "```rust\n".to_owned(),
+    ];
+    for index in 0..30 {
+        lines.push(match index % 5 {
+            0 => format!("/* a block comment {index} that opens here\n"),
+            1 => format!("   and closes {index} */ let value_{index} = {index};\n"),
+            2 => "\n".to_owned(),
+            3 => format!(
+                "fn step_{index}() {{ println!(\"a call long enough to wrap at forty columns\"); }}\n"
+            ),
+            _ => format!("    // trailing comment {index}\n"),
+        });
+    }
+    let fence_end = lines.len();
+    lines.extend(["```\n", "\n", "after the fence\n"].map(str::to_owned));
+
+    let mut streamed = Transcript::default();
+    streamed.begin_markdown();
+    for (index, line) in lines.iter().enumerate() {
+        // Each line arrives in two deltas, so frames also see the text end inside a line.
+        let (head, tail) = line.split_at(line.len() / 2);
+        for delta in [head, tail] {
+            streamed.push_str(delta);
+            // The legacy renderer parses the whole text once, so every frame proves the blocks
+            // the fence settled on render what one parse of the same text renders.
+            render_cache_assert_matches_legacy(&streamed, &expanded, None, 40, false);
+        }
+        if (2..fence_end).contains(&index) {
+            let layout = streamed.layout.borrow();
+            let starts = layout
+                .as_ref()
+                .expect("the streamed render filled the layout")
+                .blocks
+                .iter()
+                .map(|block| block.text_start)
+                .collect::<Vec<_>>();
+            // The line just completed is a block of its own, followed only by the closer the
+            // open fence is drawn with: the next frame parses neither the lines above it again.
+            assert_eq!(
+                starts[starts.len().saturating_sub(2)..],
+                [streamed.text.len() - line.len(), streamed.text.len()],
+                "line {index} settled inside the fence"
+            );
+        }
+    }
+    streamed.end_markdown();
+    render_cache_assert_matches_legacy(&streamed, &expanded, None, 40, false);
+
+    let mut whole = Transcript::default();
+    whole.begin_markdown();
+    whole.push_str(&lines.concat());
+    whole.end_markdown();
+    assert_eq!(
+        cached_rows(&streamed, 40),
+        cached_rows(&whole, 40),
+        "a fence streamed line by line renders like parsing the text once"
+    );
+}
+
+#[test]
+fn a_streamed_mermaid_fence_stays_in_the_open_tail_until_it_closes() {
+    init_test_theme();
+    let expanded = HashSet::new();
+    let mut streamed = Transcript::default();
+    streamed.begin_markdown();
+    streamed.push_str("intro\n\n");
+    render_cache_assert_matches_legacy(&streamed, &expanded, None, 60, false);
+    let fence_start = streamed.text.len();
+    streamed.push_str("```mermaid\ngraph TD\n    A --> B\n");
+    render_cache_assert_matches_legacy(&streamed, &expanded, None, 60, false);
+    let layout = streamed.layout.borrow();
+    let starts = layout
+        .as_ref()
+        .expect("the streamed render filled the layout")
+        .blocks
+        .iter()
+        .map(|block| block.text_start)
+        .collect::<Vec<_>>();
+    // The closer turns the fence into a diagram, so its code rows cannot settle before it: the
+    // whole fence is one block, followed only by the closer it is drawn with for now.
+    assert_eq!(
+        starts[starts.len().saturating_sub(2)..],
+        [fence_start, streamed.text.len()],
+        "{starts:?}"
+    );
+}
+
+fn toggle_request<'a>(
+    expanded: &'a HashSet<u64>,
+    toggled_thinking: &'a HashSet<usize>,
+    toggled_summary_cards: &'a HashSet<EntryId>,
+    hide_thinking: bool,
+    width: usize,
+) -> TranscriptRenderRequest<'a> {
+    TranscriptRenderRequest {
+        expanded,
+        all_tool_details_expanded: false,
+        focused: None,
+        width,
+        workspace_root: None,
+        hide_thinking,
+        toggled_thinking,
+        summary_cards_expanded: false,
+        toggled_summary_cards,
+        tool_details_key: "Ctrl+O",
+    }
+}
+
+/// The rows a layout holds, with its thinking, summary card and tool lines.
+type LayoutSnapshot = (
+    Vec<Line<'static>>,
+    Vec<(usize, usize)>,
+    Vec<(EntryId, usize)>,
+    Vec<(u64, usize)>,
+);
+
+/// The rows the layout holds for `request`, with its thinking, summary card and tool lines.
+fn layout_snapshot(
+    transcript: &Transcript,
+    request: &TranscriptRenderRequest<'_>,
+) -> LayoutSnapshot {
+    transcript.with_rendered(request, |rendered| {
+        (
+            (0..rendered.line_count())
+                .map(|index| rendered.line(index).clone())
+                .collect(),
+            rendered.thinking_hit_lines().to_vec(),
+            rendered.summary_card_hit_lines().to_vec(),
+            rendered.tool_detail_lines().to_vec(),
+        )
+    })
+}
+
+/// Where the rows of the layout's first block live, which only rendering that block again moves.
+fn first_block_rows(transcript: &Transcript) -> *const Line<'static> {
+    transcript
+        .layout
+        .borrow()
+        .as_ref()
+        .and_then(|cache| cache.blocks.first())
+        .map(|block| block.lines.as_ptr())
+        .expect("the transcript is laid out")
+}
+
+/// Panics unless the layout `request` refreshed to matches a layout built from scratch for it.
+#[track_caller]
+fn assert_refresh_matches_rebuild(
+    label: &str,
+    transcript: &mut Transcript,
+    request: &TranscriptRenderRequest<'_>,
+) {
+    let refreshed = layout_snapshot(transcript, request);
+    transcript.drop_render_cache();
+    let rebuilt = layout_snapshot(transcript, request);
+    assert_eq!(refreshed, rebuilt, "{label}");
+}
+
+/// A transcript of replies and thinking runs, rendered after every piece so the tail refresh
+/// splits it into blocks the way a streamed session is.
+fn streamed_thinking_transcript(width: usize) -> Transcript {
+    let expanded = HashSet::new();
+    let none = HashSet::new();
+    let cards = HashSet::new();
+    let request = toggle_request(&expanded, &none, &cards, false, width);
+    let mut transcript = Transcript::default();
+    transcript.push_str("header line\n\n");
+    let _ = layout_snapshot(&transcript, &request);
+    for index in 0..3 {
+        transcript.begin_markdown();
+        transcript.push_str(&format!("reply {index} before the reasoning\n\n"));
+        transcript.end_markdown();
+        let _ = layout_snapshot(&transcript, &request);
+        push_thinking_run(
+            &mut transcript,
+            &format!("reasoning {index} that wraps when the terminal is narrow\n\nand goes on"),
+        );
+        let _ = layout_snapshot(&transcript, &request);
+        transcript.begin_markdown();
+        transcript.push_str(&format!("reply {index} after the reasoning\n\n"));
+        transcript.end_markdown();
+        let _ = layout_snapshot(&transcript, &request);
+    }
+    transcript
+}
+
+#[test]
+fn toggling_one_thinking_run_parses_only_its_stretch_again() {
+    init_test_theme();
+    let mut transcript = streamed_thinking_transcript(40);
+    let expanded = HashSet::new();
+    let cards = HashSet::new();
+    let header = first_block_rows(&transcript);
+
+    let toggled = HashSet::from([1_usize]);
+    let request = toggle_request(&expanded, &toggled, &cards, false, 40);
+    let (rows, hits, _, _) = layout_snapshot(&transcript, &request);
+    assert_eq!(
+        first_block_rows(&transcript),
+        header,
+        "the blocks before the run are kept"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| line_text(row).contains("Thinking..."))
+            .count(),
+        1,
+        "only the toggled run collapses"
+    );
+    assert!(hits.iter().any(|(run, _)| *run == 1));
+    assert_refresh_matches_rebuild("one run collapsed", &mut transcript, &request);
+
+    // Opening it again, from a layout built in one parse, renders like a fresh build too.
+    let none = HashSet::new();
+    let reopened = toggle_request(&expanded, &none, &cards, false, 40);
+    assert_refresh_matches_rebuild("the run opened again", &mut transcript, &reopened);
+}
+
+#[test]
+fn hiding_every_thinking_run_parses_only_the_runs_again() {
+    init_test_theme();
+    let mut transcript = streamed_thinking_transcript(40);
+    let expanded = HashSet::new();
+    let none = HashSet::new();
+    let cards = HashSet::new();
+    let header = first_block_rows(&transcript);
+
+    let hidden = toggle_request(&expanded, &none, &cards, true, 40);
+    let (rows, _, _, _) = layout_snapshot(&transcript, &hidden);
+    assert_eq!(
+        first_block_rows(&transcript),
+        header,
+        "the blocks before the first run are kept"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| line_text(row).contains("Thinking..."))
+            .count(),
+        3,
+        "every run collapses"
+    );
+    assert_refresh_matches_rebuild("every run hidden", &mut transcript, &hidden);
+
+    // One run flipped back open against the hidden default.
+    let toggled = HashSet::from([2_usize]);
+    let one_open = toggle_request(&expanded, &toggled, &cards, true, 40);
+    assert_refresh_matches_rebuild("one run open while hidden", &mut transcript, &one_open);
+}
+
+#[test]
+fn toggling_one_summary_card_parses_only_its_stretch_again() {
+    init_test_theme();
+    let expanded = HashSet::new();
+    let none = HashSet::new();
+    let collapsed_cards = HashSet::new();
+    let collapsed = toggle_request(&expanded, &none, &collapsed_cards, false, 60);
+    let mut transcript = Transcript::default();
+    transcript.push_str("header line\n\n");
+    let _ = layout_snapshot(&transcript, &collapsed);
+    let mut cards = Vec::new();
+    for index in 0..3 {
+        let card = EntryId::new();
+        cards.push(card);
+        append_summary_card(
+            &mut transcript,
+            SummaryCardKind::Compaction,
+            card,
+            1_000 * (index + 1),
+            &format!("summary {index} of the work so far\n\nwith a second paragraph"),
+        );
+        let _ = layout_snapshot(&transcript, &collapsed);
+        transcript.begin_markdown();
+        transcript.push_str(&format!("reply {index} after the card\n\n"));
+        transcript.end_markdown();
+        let _ = layout_snapshot(&transcript, &collapsed);
+    }
+    let header = first_block_rows(&transcript);
+
+    let opened_cards = HashSet::from([cards[1]]);
+    let opened = toggle_request(&expanded, &none, &opened_cards, false, 60);
+    let (rows, _, hits, _) = layout_snapshot(&transcript, &opened);
+    assert_eq!(
+        first_block_rows(&transcript),
+        header,
+        "the blocks before the card are kept"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| line_text(row).contains("summary 1 of the work so far")),
+        "the toggled card shows its summary"
+    );
+    assert!(hits.iter().any(|(card, _)| *card == cards[1]));
+    assert_refresh_matches_rebuild("one card opened", &mut transcript, &opened);
+    assert_refresh_matches_rebuild("the card closed again", &mut transcript, &collapsed);
+}
+
+#[test]
+fn a_held_layout_keeps_its_width_until_it_is_let_go() {
+    init_test_theme();
+    let expanded = HashSet::new();
+    let none = HashSet::new();
+    let cards = HashSet::new();
+    let wide = toggle_request(&expanded, &none, &cards, false, 80);
+    let narrow = toggle_request(&expanded, &none, &cards, false, 30);
+    let mut transcript = Transcript::default();
+    transcript.begin_markdown();
+    transcript.push_str(
+        "a paragraph long enough to wrap differently at thirty and at eighty columns\n\n",
+    );
+    let wide_rows = layout_snapshot(&transcript, &wide).0;
+
+    transcript.hold_layout_width(true);
+    assert_eq!(
+        layout_snapshot(&transcript, &narrow).0,
+        wide_rows,
+        "a held layout keeps the width it was laid out at"
+    );
+    transcript.push_str("text that streams in while the layout is held\n");
+    let held_rows = layout_snapshot(&transcript, &narrow).0;
+    assert!(
+        held_rows
+            .iter()
+            .any(|row| line_text(row).contains("text that streams in while the layout is held")),
+        "text keeps streaming into a held layout: {held_rows:?}"
+    );
+
+    transcript.hold_layout_width(false);
+    let let_go = layout_snapshot(&transcript, &narrow).0;
+    assert_ne!(let_go, held_rows, "let go, the layout takes the new width");
+    transcript.drop_render_cache();
+    assert_eq!(let_go, layout_snapshot(&transcript, &narrow).0);
+}
+
+#[test]
+fn theme_and_preference_changes_paint_the_transcript_again() {
+    init_test_theme();
+    let expanded = HashSet::new();
+    let none = HashSet::new();
+    let cards = HashSet::new();
+    let request = toggle_request(&expanded, &none, &cards, false, 60);
+    let mut transcript = Transcript::default();
+    transcript.begin_markdown();
+    transcript.push_str("# heading\n\nsome `code` text\n\n```rust\nfn main() {}\n```\n");
+    transcript.end_markdown();
+    let painted = layout_snapshot(&transcript, &request).0;
+
+    // Cached spans hold resolved colours; a stale cache is one that still holds these.
+    let paint_stale = |transcript: &Transcript| {
+        let stale = Style::new().fg(Color::Rgb(1, 2, 3));
+        let mut layout = transcript.layout.borrow_mut();
+        for block in &mut layout.as_mut().expect("the transcript is laid out").blocks {
+            for line in &mut block.lines {
+                for span in &mut line.spans {
+                    span.style = stale;
+                }
+            }
+        }
+    };
+    paint_stale(&transcript);
+    assert_ne!(
+        layout_snapshot(&transcript, &request).0,
+        painted,
+        "an unchanged key reuses the cached rows"
+    );
+
+    // Resolving the active theme again moves the palette generation the way a preview, a save
+    // or a reload does, so the rows are painted again in the palette now active.
+    theme::restore_active_setting().expect("the active theme resolves");
+    assert_eq!(layout_snapshot(&transcript, &request).0, painted);
+
+    // A preference such as the mermaid mode or the code-block indent does the same.
+    paint_stale(&transcript);
+    preferences::set_markdown_mermaid(preferences::markdown_mermaid())
+        .expect("no settings file is written in tests");
+    assert_eq!(layout_snapshot(&transcript, &request).0, painted);
+}
+
 fn strip_ansi(text: &str) -> String {
     let mut visible = String::new();
     let mut rest = text;
@@ -2449,6 +2832,67 @@ fn tool_detail_order_is_rebuilt_when_history_is_merged_in() {
     // tool call recorded afterwards.
     assert_eq!(transcript.tool_detail_ids_in_order(), [1, 2]);
     render_cache_assert_matches_legacy(&transcript, &HashSet::new(), None, 60, false);
+}
+
+#[test]
+fn merging_history_renames_each_marker_once_when_the_id_ranges_overlap() {
+    init_test_theme();
+    let mut transcript = Transcript::default();
+    transcript.push_str("session header\n\n");
+    push_tool_call(&mut transcript, "live-1", "live one", "live output\n");
+    push_tool_call(&mut transcript, "live-2", "live two", "live output\n");
+    let mut history = Transcript::default();
+    for index in 1..=4 {
+        push_tool_call(
+            &mut history,
+            &format!("old-{index}"),
+            &format!("old command {index}"),
+            "old output\n",
+        );
+    }
+    transcript.merge_history_after_header(history);
+    // The history's ids 1..=4 move to 3..=6, a range that overlaps the old one: renaming one id at
+    // a time turned old 1 into 3 and then both 3s into 5.
+    assert_eq!(transcript.tool_detail_ids_in_order(), [3, 4, 5, 6, 1, 2]);
+    for index in 1..=4_u64 {
+        let new_id = index + 2;
+        assert_eq!(
+            transcript.text.matches(&tool_detail_marker(new_id)).count(),
+            1,
+            "detail {new_id} has exactly one marker"
+        );
+        assert_eq!(
+            transcript.call_detail_ids.get(&format!("old-{index}")),
+            Some(&new_id)
+        );
+        assert_eq!(
+            transcript.tool_details[&new_id].input["command"].as_str(),
+            Some(format!("old command {index}").as_str()),
+            "detail {new_id} keeps its own call"
+        );
+    }
+    render_cache_assert_matches_legacy(&transcript, &HashSet::new(), None, 60, false);
+}
+
+#[test]
+fn renumbering_markers_moves_overlapping_image_indexes_once() {
+    let text = format!(
+        "a{}b{}c{}d\u{e000}vanora-image:01\u{e001}",
+        transcript_image_marker(0),
+        transcript_image_marker(1),
+        tool_detail_marker(7),
+    );
+    let renumbered = renumber_transcript_markers(&text, &HashMap::from([(7, 2)]), 1, 2);
+    assert_eq!(
+        renumbered,
+        format!(
+            "a{}b{}c{}d\u{e000}vanora-image:01\u{e001}",
+            transcript_image_marker(1),
+            transcript_image_marker(2),
+            tool_detail_marker(2),
+        ),
+        "every marker moves once and a non-canonical body stays text"
+    );
 }
 
 #[test]

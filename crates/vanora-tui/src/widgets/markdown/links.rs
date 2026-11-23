@@ -51,7 +51,13 @@ pub(super) fn collect_markdown_references(
     layout: &mut MarkdownLayout,
 ) -> Vec<bool> {
     let mut definitions = vec![false; lines.len()];
-    let mut fence: Option<(char, usize)> = None;
+    // The lines may continue a fence an earlier render opened; the renderer reads them as code, so
+    // the scan does too, and a re-parse that starts inside a fence finds the definitions a parse
+    // of the whole segment found.
+    let mut fence: Option<(char, usize)> = layout
+        .fence
+        .as_ref()
+        .map(|fence| (fence.character, fence.minimum_length));
     for (index, line) in lines.iter().enumerate() {
         if let Some((character, minimum_length)) = fence {
             if is_closing_fence(line, character, minimum_length) {

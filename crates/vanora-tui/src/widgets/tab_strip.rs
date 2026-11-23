@@ -12,6 +12,11 @@ use crate::{
 /// Overflowing tab titles are truncated, not scrolled, so only the running
 /// spinner animates. The strip width is still passed by the frame loop but no
 /// longer changes the answer.
+///
+/// A tab waiting for the user's reply is not working, so it does not keep the
+/// frame animated: a permission prompt can wait for minutes, and repainting the
+/// whole screen at the spinner's rate the whole time bought nothing. Its border
+/// spinner holds still until another tab's spinner or an event repaints it.
 pub(crate) fn frame_is_animated(tabs: &[Tab], active_tab: usize, _width: usize) -> bool {
     if tabs
         .iter()
@@ -24,11 +29,7 @@ pub(crate) fn frame_is_animated(tabs: &[Tab], active_tab: usize, _width: usize) 
     };
     matches!(
         active.app.state,
-        RunState::Running
-            | RunState::Cancelling
-            | RunState::Connecting
-            | RunState::AwaitingInteraction
-            | RunState::Uncertain
+        RunState::Running | RunState::Cancelling | RunState::Connecting | RunState::Uncertain
     )
 }
 
@@ -319,6 +320,17 @@ mod tests {
 
         let running = vec![test_tab(1, "fix the login bug", RunState::Running)];
         assert!(frame_is_animated(&running, 0, 12));
+
+        // A prompt waiting for the user's reply repaints on events, not at the spinner's rate.
+        let awaiting = vec![test_tab(1, "waiting", RunState::AwaitingInteraction)];
+        assert!(!frame_is_animated(&awaiting, 0, 12));
+
+        // Another tab that is still working keeps its spinner moving.
+        let mixed = vec![
+            test_tab(1, "waiting", RunState::AwaitingInteraction),
+            test_tab(2, "working", RunState::Running),
+        ];
+        assert!(frame_is_animated(&mixed, 0, 12));
     }
 
     #[test]

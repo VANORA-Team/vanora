@@ -282,6 +282,102 @@ fn wrap_styled_keeps_the_rows_wrap_text_builds() {
     }
 }
 
+/// A row that fits comes back from the fast path with the runs the wrapper would have built.
+#[test]
+fn a_fitting_row_keeps_the_runs_the_wrapper_merges() {
+    init_test_theme();
+    let link = "\x1b]8;;https://example.com\x1b\\";
+    let close = "\x1b]8;;\x1b\\";
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let plain = Style::default();
+    let samples: Vec<Vec<Span<'static>>> = vec![
+        vec![text::span(plain, "plain "), text::span(plain, "text")],
+        vec![
+            text::span(bold, "bold"),
+            text::span(plain, ""),
+            text::span(bold, " still bold"),
+        ],
+        vec![
+            text::span(plain, format!("{link}label{close}")),
+            text::span(bold, " after"),
+        ],
+        vec![
+            text::span(plain, link),
+            text::span(bold, "label"),
+            text::span(plain, format!("{close}{link}")),
+            text::span(bold, "next"),
+            text::span(plain, close),
+        ],
+        vec![text::span(plain, "e\u{301}cole 日本 😀")],
+        vec![
+            text::span(plain, "tab\there"),
+            text::span(bold, "\x1b stray"),
+        ],
+        vec![text::span(plain, "two\nlines")],
+    ];
+    for spans in samples {
+        for width in [4_usize, 12, 40] {
+            let fast = wrap_styled(spans.clone(), width)
+                .into_iter()
+                .map(|row| (row.carried, row.spans))
+                .collect::<Vec<_>>();
+            let slow = split_lines(glyphs(&spans))
+                .into_iter()
+                .flat_map(|line| wrap_line(line, width))
+                .map(|(carried, glyphs)| (carried, row_spans(glyphs)))
+                .collect::<Vec<_>>();
+            assert_eq!(fast, slow, "{spans:?} at {width} columns");
+        }
+    }
+}
+
+/// A source rendered one cut at a time renders what rendering it whole does, and cuts inside
+/// its fence after every line.
+#[test]
+fn a_source_rendered_cut_by_cut_renders_like_one_render() {
+    init_test_theme();
+    let text = "See [the docs][docs] and $x$ inline.\n\n$$\na^2 + b^2\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nlet\tx = 1; /* opens\n   closes */ let y = 2;\n\nfn main() {}\n```\n\n- item\n\n[docs]: https://example.com/docs\n";
+    for width in [30_usize, 80] {
+        let mut whole_layout = MarkdownLayout::default();
+        let whole = markdown_lines(text, &mut whole_layout, width);
+
+        let mut layout = MarkdownLayout::default();
+        let normalized = normalize(text);
+        let source = MarkdownSource::new(&normalized, &mut layout);
+        let mut lines = Vec::new();
+        let mut first_line = 0;
+        let mut cuts = 0;
+        let mut ends_with_newline = false;
+        loop {
+            let rows = markdown_source_rows(&source, first_line, &mut layout, width, true);
+            // A chunk that renders no rows (here the trailing reference definition) says nothing
+            // about the newline; the transcript keeps the previous chunk's state for an empty
+            // atom (`push_transcript_atom`), so compose the flag the same way.
+            if !rows.lines.is_empty() {
+                ends_with_newline = rows.ends_with_newline;
+            }
+            lines.extend(rows.lines);
+            match rows.used_lines {
+                Some(used) => {
+                    assert!(rows.ends_with_newline, "a cut ends its rows with a newline");
+                    first_line += used;
+                    cuts += 1;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(lines, whole.lines, "rows at {width} columns");
+        assert_eq!(ends_with_newline, whole.ends_with_newline);
+        assert!(
+            layout == whole_layout,
+            "the layout after the last cut at {width} columns"
+        );
+        // Five blank lines outside the fence, and every line from its opening to its last code
+        // line inside it.
+        assert!(cuts >= 10, "{cuts} cuts at {width} columns");
+    }
+}
+
 fn strip_terminal_sequences(text: &str) -> String {
     let mut stripped = String::new();
     let mut cursor = 0;

@@ -7,11 +7,15 @@
 //! `packages/tui/src/oklab.ts`, MIT licensed).
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashSet},
     env, fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{OnceLock, RwLock},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -86,6 +90,143 @@ const REQUIRED_TOKENS: [&str; 51] = [
 ];
 
 static THEME_MANAGER: OnceLock<RwLock<ThemeManager>> = OnceLock::new();
+
+/// Bumped, under the manager's write lock, whenever the active palette changes.
+///
+/// Rendered rows hold resolved colours, so a cache of them compares this counter to tell that a
+/// theme preview, save, or reload left it painted in the previous palette.
+static PALETTE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The number of colour tokens a palette snapshot holds: every required and optional token.
+const PALETTE_TOKENS: usize = REQUIRED_TOKENS.len() + OPTIONAL_TOKENS.len();
+
+thread_local! {
+    /// This thread's copy of the active palette, indexed by [`token_slot`].
+    ///
+    /// Every rendered span asks for a colour, so the lookup reads a per-thread array instead of
+    /// taking the manager's lock and searching its map; the copy is replaced when
+    /// [`PALETTE_GENERATION`] moves past the one it was taken at.
+    static PALETTE: RefCell<Option<PaletteSnapshot>> = const { RefCell::new(None) };
+}
+
+/// The active theme's cell colours at one palette generation.
+struct PaletteSnapshot {
+    generation: u64,
+    colors: [Option<Color>; PALETTE_TOKENS],
+}
+
+impl PaletteSnapshot {
+    fn take() -> Self {
+        let manager = manager_read();
+        // Writers bump the generation while they hold the write lock, so the value read under the
+        // read lock is the one these colours belong to.
+        let generation = PALETTE_GENERATION.load(Ordering::Acquire);
+        let mut colors = [None; PALETTE_TOKENS];
+        for (slot, token) in color_tokens().enumerate() {
+            colors[slot] = manager
+                .active
+                .colors
+                .get(token)
+                .copied()
+                .unwrap_or(TerminalColor::Default)
+                .cell_color();
+        }
+        Self { generation, colors }
+    }
+}
+
+/// The palette generation: it changes whenever a theme preview, save, or reload changes the
+/// colours that [`color`], [`fg`], [`bg`], and [`style`] resolve.
+#[cfg(not(test))]
+pub(crate) fn generation() -> u64 {
+    PALETTE_GENERATION.load(Ordering::Acquire)
+}
+
+/// The palette changes this thread made.
+///
+/// Tests share the one process-wide theme but each runs on a thread of its own, so a test only
+/// sees the changes it made itself: another test's theme change cannot lay its transcript out
+/// again halfway through. The colours themselves still follow [`PALETTE_GENERATION`].
+#[cfg(test)]
+pub(crate) fn generation() -> u64 {
+    TEST_PALETTE_GENERATION.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PALETTE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Records that the active palette changed; the caller still holds the manager's write lock.
+fn note_palette_change() {
+    PALETTE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    #[cfg(test)]
+    TEST_PALETTE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+}
+
+/// The slot of `token` in a palette snapshot: its position in [`color_tokens`].
+fn token_slot(token: &str) -> Option<usize> {
+    let slot = match token {
+        "accent" => 0,
+        "border" => 1,
+        "borderAccent" => 2,
+        "borderMuted" => 3,
+        "success" => 4,
+        "error" => 5,
+        "warning" => 6,
+        "muted" => 7,
+        "dim" => 8,
+        "text" => 9,
+        "thinkingText" => 10,
+        "selectedBg" => 11,
+        "userMessageBg" => 12,
+        "userMessageText" => 13,
+        "customMessageBg" => 14,
+        "customMessageText" => 15,
+        "customMessageLabel" => 16,
+        "toolPendingBg" => 17,
+        "toolSuccessBg" => 18,
+        "toolErrorBg" => 19,
+        "toolTitle" => 20,
+        "toolOutput" => 21,
+        "mdHeading" => 22,
+        "mdLink" => 23,
+        "mdLinkUrl" => 24,
+        "mdCode" => 25,
+        "mdCodeBlock" => 26,
+        "mdCodeBlockBorder" => 27,
+        "mdQuote" => 28,
+        "mdQuoteBorder" => 29,
+        "mdHr" => 30,
+        "mdListBullet" => 31,
+        "toolDiffAdded" => 32,
+        "toolDiffRemoved" => 33,
+        "toolDiffContext" => 34,
+        "syntaxComment" => 35,
+        "syntaxKeyword" => 36,
+        "syntaxFunction" => 37,
+        "syntaxVariable" => 38,
+        "syntaxString" => 39,
+        "syntaxNumber" => 40,
+        "syntaxType" => 41,
+        "syntaxOperator" => 42,
+        "syntaxPunctuation" => 43,
+        "thinkingOff" => 44,
+        "thinkingMinimal" => 45,
+        "thinkingLow" => 46,
+        "thinkingMedium" => 47,
+        "thinkingHigh" => 48,
+        "thinkingXhigh" => 49,
+        "bashMode" => 50,
+        "scrollbarTrack" => 51,
+        "scrollbarThumb" => 52,
+        "searchMatchBg" => 53,
+        "searchMatchText" => 54,
+        "thinkingMax" => 55,
+        _ => return None,
+    };
+    Some(slot)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalColor {
@@ -288,6 +429,7 @@ pub(crate) fn initialize_with_palette(
     THEME_MANAGER
         .set(RwLock::new(manager))
         .map_err(|_| anyhow::anyhow!("Vanora theme manager was initialized more than once"))?;
+    note_palette_change();
     Ok(())
 }
 
@@ -414,6 +556,7 @@ pub fn preview_setting(setting: &str) -> Result<String> {
     let theme = resolve_setting(setting, &manager.themes, appearance)?;
     let resolved_name = theme.name.clone();
     manager.active = theme;
+    note_palette_change();
     Ok(resolved_name)
 }
 
@@ -424,6 +567,7 @@ pub fn restore_active_setting() -> Result<String> {
     let theme = resolve_setting(&setting, &manager.themes, appearance)?;
     let name = theme.name.clone();
     manager.active = theme;
+    note_palette_change();
     Ok(name)
 }
 
@@ -435,6 +579,7 @@ pub fn save_setting(setting: &str) -> Result<String> {
     let name = theme.name.clone();
     manager.active = theme;
     manager.active_setting = setting.to_owned();
+    note_palette_change();
     Ok(name)
 }
 
@@ -457,6 +602,7 @@ pub fn reload_custom_themes() -> Result<ThemeReload> {
     match resolve_setting(&manager.active_setting, &manager.themes, appearance) {
         Ok(active) => {
             manager.active = active;
+            note_palette_change();
             Ok(ThemeReload {
                 loaded,
                 fell_back_to_system: false,
@@ -467,6 +613,8 @@ pub fn reload_custom_themes() -> Result<ThemeReload> {
             let system = resolve_setting(SYSTEM_THEME_NAME, &manager.themes, appearance)?;
             manager.active_setting = SYSTEM_THEME_NAME.to_owned();
             manager.active = system;
+            // The palette changed even when saving the fallback below fails.
+            note_palette_change();
             persist_theme_setting(&manager.settings_path, SYSTEM_THEME_NAME).context(
                 "the selected theme is unavailable; switched to system theme but could not save the fallback preference",
             )?;
@@ -498,6 +646,7 @@ pub fn reload_if_changed() -> Option<String> {
             let name = theme.name.clone();
             manager.themes.insert(name.clone(), theme.clone());
             manager.active = theme;
+            note_palette_change();
             Some(format!("Reloaded theme {name}"))
         }
         Ok(theme) => {
@@ -519,7 +668,6 @@ pub fn reload_if_changed() -> Option<String> {
 
 /// Every Pi theme color token understood by the TUI. Pi's schema currently
 /// defines 56 tokens: 51 required plus 5 with defaults.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn color_tokens() -> impl Iterator<Item = &'static str> {
     REQUIRED_TOKENS
         .iter()
@@ -581,7 +729,25 @@ pub fn background(token: &str, text: &str) -> String {
 /// compares exactly against the ANSI path, which emits no escape sequence for an
 /// unset token.
 pub(crate) fn color(token: &str) -> Option<Color> {
-    active_color(token).cell_color()
+    let Some(slot) = token_slot(token) else {
+        // A theme only holds the known tokens, so another name resolves the slow way to the
+        // same unset colour.
+        return active_color(token).cell_color();
+    };
+    let generation = PALETTE_GENERATION.load(Ordering::Acquire);
+    PALETTE
+        .try_with(|palette| {
+            let mut palette = palette.borrow_mut();
+            if palette
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.generation != generation)
+            {
+                *palette = Some(PaletteSnapshot::take());
+            }
+            palette.as_ref().and_then(|snapshot| snapshot.colors[slot])
+        })
+        // The thread is shutting down and its copy is gone; the manager still has the answer.
+        .unwrap_or_else(|_| active_color(token).cell_color())
 }
 
 /// The style for an optional foreground and background token pair.
@@ -2474,6 +2640,36 @@ fn parse_theme_pair(setting: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_color_token_has_its_own_palette_slot() {
+        for (slot, token) in color_tokens().enumerate() {
+            assert_eq!(token_slot(token), Some(slot), "{token} sits at slot {slot}");
+        }
+        assert_eq!(color_tokens().count(), PALETTE_TOKENS);
+        assert_eq!(token_slot("notAToken"), None);
+    }
+
+    #[test]
+    fn the_palette_snapshot_resolves_what_the_manager_holds() {
+        let _ = initialize(Some("dark"));
+        for token in color_tokens().chain(["notAToken"]) {
+            assert_eq!(
+                color(token),
+                active_color(token).cell_color(),
+                "{token} resolves to the active theme's colour"
+            );
+        }
+        // Restoring the active setting re-resolves the same theme, so the colours stay put while
+        // the generation still tells a cache of rendered rows to drop them.
+        let before = generation();
+        restore_active_setting().expect("the active setting resolves");
+        assert!(
+            generation() > before,
+            "a palette change moves the generation"
+        );
+        assert_eq!(color("accent"), active_color("accent").cell_color());
+    }
 
     #[test]
     fn parse_hex_color_accepts_rgb_and_rrggbb() {
