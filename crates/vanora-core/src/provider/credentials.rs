@@ -1663,18 +1663,32 @@ async fn resolve_command_config_value(config: &str) -> Option<String> {
     value
 }
 
+/// How a shell for a `!command` value gets the command text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandInput {
+    /// As its last argument.
+    #[cfg_attr(windows, allow(dead_code))]
+    Argument,
+    /// On standard input.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    StandardInput,
+    /// Already in the arguments or environment the shell was built with.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Prepared,
+}
+
 async fn execute_default_shell_command(command: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        if let Some((mut shell, command_on_stdin)) = configured_windows_bash() {
-            match execute_shell_command(&mut shell, command, command_on_stdin).await {
+        if let Some((mut shell, input)) = configured_windows_bash(command) {
+            match execute_shell_command(&mut shell, command, input).await {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 result => return result.ok().flatten(),
             }
         }
 
-        let mut shell = default_windows_shell();
-        return execute_shell_command(&mut shell, command, false)
+        let mut shell = default_windows_shell(command);
+        return execute_shell_command(&mut shell, command, CommandInput::Prepared)
             .await
             .ok()
             .flatten();
@@ -1683,7 +1697,7 @@ async fn execute_default_shell_command(command: &str) -> Option<String> {
     {
         let mut shell = Command::new("/bin/sh");
         shell.arg("-c");
-        execute_shell_command(&mut shell, command, false)
+        execute_shell_command(&mut shell, command, CommandInput::Argument)
             .await
             .ok()
             .flatten()
@@ -1693,17 +1707,21 @@ async fn execute_default_shell_command(command: &str) -> Option<String> {
 async fn execute_shell_command(
     shell: &mut Command,
     command: &str,
-    command_on_stdin: bool,
+    input: CommandInput,
 ) -> std::io::Result<Option<String>> {
     shell
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if command_on_stdin {
-        shell.stdin(Stdio::piped());
-    } else {
-        shell.arg(command);
+    match input {
+        CommandInput::Argument => {
+            shell.arg(command);
+        }
+        CommandInput::StandardInput => {
+            shell.stdin(Stdio::piped());
+        }
+        CommandInput::Prepared => {}
     }
     #[cfg(windows)]
     {
@@ -1713,7 +1731,9 @@ async fn execute_shell_command(
 
     let output = timeout(Duration::from_secs(10), async {
         let mut child = shell.spawn()?;
-        if command_on_stdin && let Some(mut stdin) = child.stdin.take() {
+        if input == CommandInput::StandardInput
+            && let Some(mut stdin) = child.stdin.take()
+        {
             stdin.write_all(command.as_bytes()).await?;
         }
         child.wait_with_output().await
@@ -1730,32 +1750,43 @@ async fn execute_shell_command(
     Ok((!value.is_empty()).then_some(value))
 }
 
-/// The Windows bash for `!command` values, found by the same lookup as the
-/// tools' shell (`crate::tool_shell`). Unlike the tools, these values also
-/// accept WSL's legacy launcher, which gets the command on standard input.
+/// The Windows bash that runs `command` for a `!command` value, found by the
+/// same lookup as the tools' shell (`crate::tool_shell`), and how it gets the
+/// command.
+///
+/// Git Bash rereads its command line with rules that halve backslash pairs,
+/// so it gets the command in its environment, as the tools do. Unlike the
+/// tools, these values also accept WSL's launchers, the legacy one and the
+/// `WindowsApps` alias; Windows environment variables do not reach Linux, so
+/// those get the command on standard input.
 #[cfg(windows)]
-fn configured_windows_bash() -> Option<(Command, bool)> {
-    use crate::tool_shell::{is_legacy_wsl_bash_path, windows_bash_candidates};
+fn configured_windows_bash(command: &str) -> Option<(Command, CommandInput)> {
+    use crate::tool_shell::{is_wsl_bash_launcher, windows_bash_candidates, windows_bash_command};
 
     let shell_path = windows_bash_candidates(|name| env::var_os(name))
         .into_iter()
         .find(|path| path.exists())?;
-    let command_on_stdin =
-        is_legacy_wsl_bash_path(&shell_path, env::var_os("SystemRoot").as_deref());
-    let mut shell = Command::new(&shell_path);
-    if command_on_stdin {
+    if is_wsl_bash_launcher(&shell_path, env::var_os("SystemRoot").as_deref()) {
+        let mut shell = Command::new(&shell_path);
         shell.arg("-s");
-    } else {
-        shell.arg("-c");
+        return Some((shell, CommandInput::StandardInput));
     }
-    Some((shell, command_on_stdin))
+    Some((
+        windows_bash_command(&shell_path, command),
+        CommandInput::Prepared,
+    ))
 }
 
+/// `cmd.exe` running `command`. cmd does not read the C runtime's escapes:
+/// with `/s /c` it drops the first and last quote of the rest of its command
+/// line and runs what is between them verbatim, so the command goes between
+/// one pair of quotes as it is, where Rust's quoting would have turned each
+/// `"` into `\"`.
 #[cfg(windows)]
-fn default_windows_shell() -> Command {
+fn default_windows_shell(command: &str) -> Command {
     let shell = env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
     let mut shell = Command::new(shell);
-    shell.args(["/d", "/s", "/c"]);
+    shell.raw_arg(format!("/d /s /c \"{command}\""));
     shell
 }
 
@@ -1777,6 +1808,44 @@ fn valid_env_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Git Bash gets `!command` values with their backslashes and quotes.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_bash_command_values_keep_backslashes_and_quotes() {
+        if !matches!(
+            configured_windows_bash(""),
+            Some((_, CommandInput::Prepared))
+        ) {
+            return;
+        }
+        assert_eq!(
+            execute_default_shell_command(r#"printf '%s' 'a\\b' "x\"y""#)
+                .await
+                .as_deref(),
+            Some(r#"a\\bx"y"#)
+        );
+    }
+
+    /// cmd gets a `!command` value's quotes as they are, so a quoted path
+    /// with a space names one file.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_command_values_keep_their_quotes() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("with space");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("key.txt"), "secret-value").unwrap();
+        let command = format!(r#"type "{}""#, folder.join("key.txt").display());
+        let mut shell = default_windows_shell(&command);
+        assert_eq!(
+            execute_shell_command(&mut shell, &command, CommandInput::Prepared)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("secret-value")
+        );
+    }
 
     fn write(path: &Path, value: Value) {
         fs::create_dir_all(path.parent().expect("path parent")).unwrap();

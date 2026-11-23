@@ -80,6 +80,17 @@ struct ShellInvocation {
     environment: Option<(&'static str, String)>,
 }
 
+/// A process that runs `command` in the Windows bash `program`, which reads
+/// it from the environment (see the module documentation).
+#[cfg(windows)]
+pub(crate) fn windows_bash_command(program: &Path, command: &str) -> Command {
+    let mut process = Command::new(program);
+    process
+        .args(["-c", WINDOWS_BASH_SCRIPT])
+        .env(WINDOWS_BASH_COMMAND_VARIABLE, command);
+    process
+}
+
 /// `script` as one argument for an MSYS2 or Cygwin program, such as Git
 /// Bash, on a Windows command line that is quoted with the C runtime's rules,
 /// as Rust and the Windows sandbox quote it.
@@ -374,7 +385,7 @@ pub(crate) fn windows_bash_candidates(var: impl Fn(&str) -> Option<OsString>) ->
 /// Whether `path` starts WSL rather than a Windows bash: the legacy
 /// `System32\bash.exe` launcher or an app execution alias in `WindowsApps`.
 #[cfg(windows)]
-fn is_wsl_bash_launcher(path: &Path, system_root: Option<&OsStr>) -> bool {
+pub(crate) fn is_wsl_bash_launcher(path: &Path, system_root: Option<&OsStr>) -> bool {
     is_legacy_wsl_bash_path(path, system_root)
         || path
             .parent()
