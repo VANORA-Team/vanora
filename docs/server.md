@@ -296,7 +296,7 @@ by route.
 | `GET` | `/v2/sessions/{session_id}/ws` | Owner or matching grant | Upgrade to the session RPC and event stream. |
 | `GET` | `/v2/durable/task-kinds` | Owner | List compiled Durable task definitions available to this server. |
 | `POST` | `/v2/durable/tasks` | Owner | Persist and schedule one task from a registered definition; optional `requestId` makes retries idempotent. |
-| `GET` | `/v2/durable/tasks` | Owner | List Durable task records. |
+| `GET` | `/v2/durable/tasks` | Owner | List Durable task records. Without query parameters it returns every task. Optional `after` (a task ID) and `limit` (1–200, default 50) select one forward page in creation order, with `nextAfter` present only when more tasks follow; invalid values return `400` with `durable_tasks_invalid_limit` or `durable_tasks_invalid_after`. |
 | `GET` | `/v2/durable/tasks/{task_id}` | Owner | Read one task's persisted state and outcome. |
 | `GET` | `/v2/durable/submissions/{submission_id}` | Owner | Read one submission with its placed entry, answer, or unanswered reason. |
 | `DELETE` | `/v2/durable/tasks/{task_id}` | Owner | Request cooperative task abort. |

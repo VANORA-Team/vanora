@@ -39,6 +39,12 @@ CREATE INDEX IF NOT EXISTS rpc_requests_by_state_time
     ON rpc_requests(state, updated_at_ms);
 "#;
 
+/// Drop settled claims past the replay window. The schema allows only
+/// `in_flight`, `completed`, and `unknown`; naming the settled states lets the
+/// `(state, updated_at_ms)` index serve the range scan.
+const DELETE_EXPIRED_REQUESTS_SQL: &str =
+    "DELETE FROM rpc_requests WHERE state IN ('completed', 'unknown') AND updated_at_ms <= ?1";
+
 const SESSION_RUN_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS session_runs (
     session_id TEXT NOT NULL PRIMARY KEY,
@@ -184,7 +190,7 @@ impl RpcRequestStore {
             params![now],
         )?;
         connection.execute(
-            "DELETE FROM rpc_requests WHERE state != 'in_flight' AND updated_at_ms <= ?1",
+            DELETE_EXPIRED_REQUESTS_SQL,
             params![now.saturating_sub(request_ttl_ms())],
         )?;
 
@@ -208,14 +214,15 @@ impl RpcRequestStore {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        transaction.execute(
-            "DELETE FROM rpc_requests WHERE state != 'in_flight' AND updated_at_ms <= ?1",
-            params![expiry],
-        )?;
+        transaction
+            .prepare_cached(DELETE_EXPIRED_REQUESTS_SQL)?
+            .execute(params![expiry])?;
 
         let existing = transaction
-            .query_row(
+            .prepare_cached(
                 "SELECT fingerprint, state FROM rpc_requests WHERE session_id = ?1 AND request_key = ?2",
+            )?
+            .query_row(
                 params![session_id.to_string(), request_key.as_slice()],
                 |row| {
                     let fingerprint: Vec<u8> = row.get(0)?;
@@ -247,20 +254,24 @@ impl RpcRequestStore {
             return Ok(result);
         }
 
-        let count: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM rpc_requests WHERE session_id = ?1",
-            params![session_id.to_string()],
-            |row| row.get(0),
-        )?;
+        let count: i64 = transaction
+            .prepare_cached("SELECT COUNT(*) FROM rpc_requests WHERE session_id = ?1")?
+            .query_row(params![session_id.to_string()], |row| row.get(0))?;
         if count >= i64::try_from(RPC_REQUEST_LEDGER_CAPACITY).unwrap_or(i64::MAX) {
             transaction.commit()?;
             return Ok(PersistentClaim::Full);
         }
 
-        transaction.execute(
-            "INSERT INTO rpc_requests (session_id, request_key, fingerprint, state, updated_at_ms) VALUES (?1, ?2, ?3, 'in_flight', ?4)",
-            params![session_id.to_string(), request_key.as_slice(), fingerprint.as_slice(), now],
-        )?;
+        transaction
+            .prepare_cached(
+                "INSERT INTO rpc_requests (session_id, request_key, fingerprint, state, updated_at_ms) VALUES (?1, ?2, ?3, 'in_flight', ?4)",
+            )?
+            .execute(params![
+                session_id.to_string(),
+                request_key.as_slice(),
+                fingerprint.as_slice(),
+                now
+            ])?;
         transaction.commit()?;
         Ok(PersistentClaim::New)
     }
@@ -311,12 +322,22 @@ impl RpcRequestStore {
     }
 
     /// Mark a claimed request as completed before sending its response.
+    ///
+    /// The mark is committed without its own fsync: losing it in an OS crash
+    /// leaves the claim in flight, which the next start reports as an unknown
+    /// outcome, so a retry is still never executed twice. The next durable
+    /// commit or checkpoint syncs it with the rest of the log.
     pub(super) fn complete(&self, session_id: SessionId, request_id: &str) -> Result<()> {
         let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
-        let changed = self.connection()?.execute(
-            "UPDATE rpc_requests SET state = 'completed', updated_at_ms = ?3 WHERE session_id = ?1 AND request_key = ?2 AND state = 'in_flight'",
-            params![session_id.to_string(), request_key.as_slice(), now_ms()?],
-        )?;
+        let now = now_ms()?;
+        let connection = self.connection()?;
+        let changed = with_relaxed_sync(&connection, |connection| {
+            Ok(connection
+                .prepare_cached(
+                    "UPDATE rpc_requests SET state = 'completed', updated_at_ms = ?3 WHERE session_id = ?1 AND request_key = ?2 AND state = 'in_flight'",
+                )?
+                .execute(params![session_id.to_string(), request_key.as_slice(), now])?)
+        })?;
         if changed != 1 {
             bail!(
                 "RPC request database has no in-flight claim for session {session_id} request ID {request_id:?}"
@@ -328,8 +349,9 @@ impl RpcRequestStore {
     /// Persist a new run before starting it. The session worker serializes
     /// runs, so any older active marker is from an unrecorded settlement.
     pub(super) fn begin_session_run(&self, session_id: SessionId, run_id: &str) -> Result<()> {
-        self.connection()?.execute(
-            r#"
+        self.connection()?
+            .prepare_cached(
+                r#"
             INSERT INTO session_runs (session_id, active_run_id) VALUES (?1, ?2)
             ON CONFLICT (session_id) DO UPDATE SET
                 last_run_id = COALESCE(session_runs.active_run_id, session_runs.last_run_id),
@@ -340,12 +362,16 @@ impl RpcRequestStore {
                 active_run_id = excluded.active_run_id
             WHERE session_runs.active_run_id IS NOT excluded.active_run_id
             "#,
-            params![session_id.to_string(), run_id],
-        )?;
+            )?
+            .execute(params![session_id.to_string(), run_id])?;
         Ok(())
     }
 
     /// Persist the result of the active run and remove its running marker.
+    ///
+    /// Like a completed request mark, the outcome is committed without its own
+    /// fsync: an OS crash that loses it leaves the active marker, which
+    /// recovery reports as an interrupted run.
     pub(super) fn complete_session_run(
         &self,
         session_id: SessionId,
@@ -358,14 +384,18 @@ impl RpcRequestStore {
             SessionRunOutcome::Failed => "failed",
             SessionRunOutcome::Interrupted => "interrupted",
         };
-        let changed = self.connection()?.execute(
-            r#"
+        let connection = self.connection()?;
+        let changed = with_relaxed_sync(&connection, |connection| {
+            Ok(connection
+                .prepare_cached(
+                    r#"
             UPDATE session_runs
             SET active_run_id = NULL, last_run_id = ?2, last_outcome = ?3
             WHERE session_id = ?1 AND active_run_id = ?2
             "#,
-            params![session_id.to_string(), run_id, outcome],
-        )?;
+                )?
+                .execute(params![session_id.to_string(), run_id, outcome])?)
+        })?;
         if changed != 1 {
             bail!("RPC request database has no active run {run_id:?} for session {session_id}");
         }
@@ -442,11 +472,8 @@ impl RpcRequestStore {
     pub(super) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
         Ok(self
             .connection()?
-            .query_row(
-                "SELECT archived_at_ms FROM session_archives WHERE session_id = ?1",
-                params![session_id.to_string()],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT archived_at_ms FROM session_archives WHERE session_id = ?1")?
+            .query_row(params![session_id.to_string()], |row| row.get(0))
             .optional()?)
     }
 
@@ -472,6 +499,26 @@ impl RpcRequestStore {
             )
         })
     }
+}
+
+/// Commit `write` with `synchronous=NORMAL`, then restore the connection's
+/// `FULL` durability.
+///
+/// In WAL mode a `NORMAL` commit is not synced on its own; the next `FULL`
+/// commit or checkpoint syncs the log including it. Use this only for writes
+/// whose loss in an OS crash degrades to a state the store already reports
+/// safely.
+fn with_relaxed_sync<T>(
+    connection: &Connection,
+    write: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    // SQLite numbers the levels: 1 is NORMAL and 2 is FULL.
+    connection.pragma_update(None, "synchronous", 1)?;
+    let result = write(connection);
+    let restored = connection.pragma_update(None, "synchronous", 2);
+    let value = result?;
+    restored?;
+    Ok(value)
 }
 
 fn lock_path_for(database_path: &Path) -> PathBuf {
@@ -799,6 +846,60 @@ mod tests {
                 outcome: SessionRunOutcome::Failed,
             })
         );
+    }
+
+    #[test]
+    fn completion_restores_full_durability_and_settled_claims_expire() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = RpcRequestStore::open(directory.path().join("requests.sqlite")).unwrap();
+        let session_id = SessionId::new();
+        assert!(matches!(
+            store.claim(session_id, "first", [1; 32]).unwrap(),
+            PersistentClaim::New
+        ));
+        store.complete(session_id, "first").unwrap();
+        let synchronous: i64 = store
+            .connection()
+            .unwrap()
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2, "claims keep FULL durability");
+        assert!(matches!(
+            store.claim(session_id, "first", [1; 32]).unwrap(),
+            PersistentClaim::Existing {
+                state: ExistingRequestState::CompletedWithoutCachedResponse,
+                ..
+            }
+        ));
+
+        // Age the settled claim past the replay window; the next claim drops
+        // it while an in-flight claim stays.
+        store
+            .connection()
+            .unwrap()
+            .execute("UPDATE rpc_requests SET updated_at_ms = 0", params![])
+            .unwrap();
+        assert!(matches!(
+            store.claim(session_id, "second", [2; 32]).unwrap(),
+            PersistentClaim::New
+        ));
+        store
+            .connection()
+            .unwrap()
+            .execute("UPDATE rpc_requests SET updated_at_ms = 0", params![])
+            .unwrap();
+        assert!(matches!(
+            store.claim(session_id, "third", [3; 32]).unwrap(),
+            PersistentClaim::New
+        ));
+        let remaining: i64 = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM rpc_requests", params![], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 2, "only the in-flight claims remain");
     }
 
     #[test]

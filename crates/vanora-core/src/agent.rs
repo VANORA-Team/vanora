@@ -258,7 +258,7 @@ fn emit_retry_start<F>(
     error_message: String,
 ) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     // Pi ends the failed pass before scheduling the retry delay.
     sink(AgentEvent::AgentEnd)?;
@@ -272,7 +272,7 @@ where
 
 fn emit_retry_exhausted<F>(sink: &mut F, attempt: u32, final_error: Option<String>) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     // Pi emits the final failed pass before its post-run retry failure.
     sink(AgentEvent::AgentEnd)?;
@@ -285,7 +285,7 @@ where
 
 fn emit_retry_aborted<F>(sink: &mut F, attempt: u32, final_error: &str) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     sink(AgentEvent::AutoRetryEnd {
         success: false,
@@ -563,7 +563,7 @@ enum OverflowRecoveryOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn compact_and_retry_overflow<F>(
+async fn compact_and_retry_overflow<P, R, F>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     system_prompt: &str,
@@ -576,14 +576,16 @@ async fn compact_and_retry_overflow<F>(
     compaction_active: &AtomicBool,
     retry_excluded_messages: &mut HashSet<usize>,
     failed_message_indices: &[usize],
-    persist: &mut impl FnMut(&Message) -> Result<()>,
-    persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
+    persist: &mut P,
+    persist_retry_exclusion: &mut R,
     recovery_attempted: &mut bool,
     message_entry_ids: Option<&Mutex<Vec<crate::EntryId>>>,
     sink: &mut F,
 ) -> Result<OverflowRecoveryOutcome>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    R: FnMut(usize, &str) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     *recovery_attempted = true;
     for &message_index in failed_message_indices {
@@ -813,8 +815,73 @@ pub(crate) enum RunPromptOutcome {
     },
 }
 
+/// Session state, services, and settings that one agent pass reads and
+/// updates, and where the pass starts.
+pub(crate) struct PromptRunContext<'a> {
+    pub(crate) provider: &'a ProviderClient,
+    pub(crate) messages: &'a mut Vec<Message>,
+    pub(crate) tool_dir: &'a Path,
+    pub(crate) tool_workspace: &'a ToolWorkspace,
+    pub(crate) command_executor: &'a Arc<dyn ToolCommandExecutor>,
+    pub(crate) permissions: &'a mut SessionPermissions,
+    pub(crate) reviewer: Option<&'a dyn AutoReviewer>,
+    pub(crate) tool_execution_mode: ToolExecutionMode,
+    pub(crate) interaction: Option<&'a InteractionClient>,
+    pub(crate) session_allowed_tools: &'a mut HashSet<String>,
+    pub(crate) mcp: &'a mut McpClientManager,
+    pub(crate) plugins: Option<&'a PluginManager>,
+    pub(crate) session_id: &'a str,
+    pub(crate) plugin_actions: Option<&'a Arc<PluginActions>>,
+    pub(crate) goal: &'a mut GoalState,
+    pub(crate) todos: &'a mut TodoState,
+    pub(crate) subagent_config: &'a SubagentConfig,
+    pub(crate) background_subagents: Option<&'a BackgroundSubagentManager>,
+    pub(crate) mid_convo_state: &'a mut MidConvoState,
+    /// Input that opens the pass; `None` starts from queued input.
+    pub(crate) prompt: Option<UserInput>,
+    pub(crate) cancellation: &'a CancellationToken,
+    pub(crate) system_prompt: &'a str,
+    pub(crate) allowed_tools: Option<&'a HashSet<String>>,
+    pub(crate) codemode_store: &'a mut CodeModeStore,
+    pub(crate) queue: Option<&'a AgentQueueHandle>,
+    pub(crate) request_options: &'a ProviderRequestOptions,
+    /// `None` keeps the pre-existing subagent image behavior.
+    pub(crate) auto_resize_images: Option<&'a AtomicBool>,
+    pub(crate) auto_compaction_enabled: bool,
+    pub(crate) compaction_settings: CompactionSettings,
+    pub(crate) compaction_active: &'a AtomicBool,
+    pub(crate) auto_retry_enabled: bool,
+    pub(crate) retry_policy: RetryPolicy,
+    pub(crate) retry_control: &'a RetryControlHandle,
+    pub(crate) retry_excluded_messages: &'a mut HashSet<usize>,
+    pub(crate) message_entry_ids: Option<&'a Mutex<Vec<crate::EntryId>>>,
+    pub(crate) start_turn: usize,
+    pub(crate) start_with_follow_up: bool,
+    pub(crate) pending_switch: Option<&'a PendingSwitchHandle>,
+}
+
+/// Callbacks through which an agent pass persists durable state and reports
+/// events.
+///
+/// They are trait objects so the agent loop compiles once rather than once per
+/// frontend sink. `Send` keeps the pass future `Send` for sessions that run it
+/// on a spawned task.
+pub(crate) struct PromptRunCallbacks<'a> {
+    pub(crate) persist: &'a mut (dyn FnMut(&Message) -> Result<()> + Send),
+    pub(crate) persist_goal: &'a mut (dyn FnMut(&GoalState) -> Result<()> + Send),
+    pub(crate) persist_todos: &'a mut (dyn FnMut(&TodoState) -> Result<()> + Send),
+    pub(crate) persist_plan:
+        &'a mut (dyn FnMut(&crate::permissions::PlanState) -> Result<()> + Send),
+    pub(crate) persist_codemode_store: &'a mut (dyn FnMut(&StoreWrites) -> Result<()> + Send),
+    pub(crate) persist_retry_exclusion: &'a mut (dyn FnMut(usize, &str) -> Result<()> + Send),
+    pub(crate) sink: &'a mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
+}
+
+/// Run one prompt as a self-contained pass: no pending model switch, no
+/// session entry IDs, and default compaction and retry settings. Subagents use
+/// this; sessions call [`run_prompt_with_queue`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_prompt<F>(
+pub(crate) async fn run_prompt(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     tool_dir: &Path,
@@ -839,23 +906,21 @@ pub(crate) async fn run_prompt<F>(
     queue: Option<&AgentQueueHandle>,
     system_prompt: &str,
     allowed_tools: Option<&HashSet<String>>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
-    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
-    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    persist: &mut (dyn FnMut(&Message) -> Result<()> + Send),
+    persist_goal: &mut (dyn FnMut(&GoalState) -> Result<()> + Send),
+    persist_todos: &mut (dyn FnMut(&TodoState) -> Result<()> + Send),
     request_options: &ProviderRequestOptions,
-    sink: &mut F,
-) -> Result<bool>
-where
-    F: FnMut(AgentEvent) -> Result<()>,
-{
+    sink: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
+) -> Result<bool> {
     let mut codemode_store = CodeModeStore::default();
     let mut retry_excluded_messages = HashSet::new();
     let retry_control = RetryControlHandle::default();
     let compaction_active = AtomicBool::new(false);
-    let mut persist_codemode_store = |_writes: &StoreWrites| Ok(());
-    let mut persist_plan = |_plan: &crate::permissions::PlanState| Ok(());
-    let mut persist_retry_exclusion = |_message_index: usize, _reason: &str| Ok(());
-    match run_prompt_inner(
+    let mut persist_codemode_store = |_writes: &StoreWrites| -> Result<()> { Ok(()) };
+    let mut persist_plan = |_plan: &crate::permissions::PlanState| -> Result<()> { Ok(()) };
+    let mut persist_retry_exclusion =
+        |_message_index: usize, _reason: &str| -> Result<()> { Ok(()) };
+    let context = PromptRunContext {
         provider,
         messages,
         tool_dir,
@@ -875,42 +940,43 @@ where
         subagent_config,
         background_subagents,
         mid_convo_state,
-        Some(UserInput::text(prompt)),
+        prompt: Some(UserInput::text(prompt)),
         cancellation,
         system_prompt,
         allowed_tools,
-        persist,
-        persist_goal,
-        persist_todos,
-        &mut persist_plan,
-        &mut codemode_store,
-        &mut persist_codemode_store,
+        codemode_store: &mut codemode_store,
         queue,
         request_options,
-        None,
-        true,
-        CompactionSettings {
+        auto_resize_images: None,
+        auto_compaction_enabled: true,
+        compaction_settings: CompactionSettings {
             reserve_tokens: crate::DEFAULT_COMPACTION_RESERVE_TOKENS,
             keep_recent_tokens: crate::DEFAULT_COMPACTION_KEEP_RECENT_TOKENS,
         },
-        &compaction_active,
-        true,
-        RetryPolicy {
+        compaction_active: &compaction_active,
+        auto_retry_enabled: true,
+        retry_policy: RetryPolicy {
             max_retries: crate::DEFAULT_RETRY_MAX_RETRIES,
             base_delay_ms: crate::DEFAULT_RETRY_BASE_DELAY_MS,
             max_agent_delay_ms: crate::DEFAULT_RETRY_MAX_AGENT_DELAY_MS,
         },
-        &retry_control,
-        &mut retry_excluded_messages,
-        &mut persist_retry_exclusion,
-        None,
-        1,
-        false,
-        None,
+        retry_control: &retry_control,
+        retry_excluded_messages: &mut retry_excluded_messages,
+        message_entry_ids: None,
+        start_turn: 1,
+        start_with_follow_up: false,
+        pending_switch: None,
+    };
+    let callbacks = PromptRunCallbacks {
+        persist,
+        persist_goal,
+        persist_todos,
+        persist_plan: &mut persist_plan,
+        persist_codemode_store: &mut persist_codemode_store,
+        persist_retry_exclusion: &mut persist_retry_exclusion,
         sink,
-    )
-    .await?
-    {
+    };
+    match run_prompt_inner(context, callbacks).await? {
         RunPromptOutcome::Completed(cancelled) => Ok(cancelled),
         RunPromptOutcome::PendingSwitch { .. } => {
             unreachable!("run_prompt does not install a pending-switch handle")
@@ -918,58 +984,19 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_prompt_with_queue<F>(
-    provider: &ProviderClient,
-    messages: &mut Vec<Message>,
-    tool_dir: &Path,
-    tool_workspace: &ToolWorkspace,
-    command_executor: &Arc<dyn ToolCommandExecutor>,
-    permissions: &mut SessionPermissions,
-    reviewer: Option<&dyn AutoReviewer>,
-    tool_execution_mode: ToolExecutionMode,
-    interaction: Option<&InteractionClient>,
-    session_allowed_tools: &mut HashSet<String>,
-    mcp: &mut McpClientManager,
-    plugins: Option<&PluginManager>,
-    session_id: &str,
-    plugin_actions: Option<&Arc<PluginActions>>,
-    goal: &mut GoalState,
-    todos: &mut TodoState,
-    subagent_config: &SubagentConfig,
-    background_subagents: Option<&BackgroundSubagentManager>,
-    mid_convo_state: &mut MidConvoState,
-    prompt: Option<UserInput>,
-    cancellation: &CancellationToken,
-    system_prompt: &str,
-    allowed_tools: Option<&HashSet<String>>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
-    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
-    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
-    persist_plan: &mut impl FnMut(&crate::permissions::PlanState) -> Result<()>,
-    codemode_store: &mut CodeModeStore,
-    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
-    queue: &AgentQueueHandle,
-    request_options: &ProviderRequestOptions,
-    auto_resize_images: &AtomicBool,
-    auto_compaction_enabled: bool,
-    compaction_settings: CompactionSettings,
-    compaction_active: &AtomicBool,
-    auto_retry_enabled: bool,
-    retry_policy: RetryPolicy,
-    retry_control: &RetryControlHandle,
-    retry_excluded_messages: &mut HashSet<usize>,
-    persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
-    message_entry_ids: &Mutex<Vec<crate::EntryId>>,
-    start_turn: usize,
-    start_with_follow_up: bool,
-    pending_switch: Option<&PendingSwitchHandle>,
-    sink: &mut F,
-) -> Result<RunPromptOutcome>
-where
-    F: FnMut(AgentEvent) -> Result<()>,
-{
-    run_prompt_inner(
+/// Run one agent pass for a session, draining its prompt queue between turns.
+pub(crate) async fn run_prompt_with_queue(
+    context: PromptRunContext<'_>,
+    callbacks: PromptRunCallbacks<'_>,
+) -> Result<RunPromptOutcome> {
+    run_prompt_inner(context, callbacks).await
+}
+
+async fn run_prompt_inner(
+    context: PromptRunContext<'_>,
+    callbacks: PromptRunCallbacks<'_>,
+) -> Result<RunPromptOutcome> {
+    let PromptRunContext {
         provider,
         messages,
         tool_dir,
@@ -993,15 +1020,10 @@ where
         cancellation,
         system_prompt,
         allowed_tools,
-        persist,
-        persist_goal,
-        persist_todos,
-        persist_plan,
         codemode_store,
-        persist_codemode_store,
-        Some(queue),
+        queue,
         request_options,
-        Some(auto_resize_images),
+        auto_resize_images,
         auto_compaction_enabled,
         compaction_settings,
         compaction_active,
@@ -1009,67 +1031,22 @@ where
         retry_policy,
         retry_control,
         retry_excluded_messages,
-        persist_retry_exclusion,
-        Some(message_entry_ids),
+        message_entry_ids,
         start_turn,
         start_with_follow_up,
         pending_switch,
-        sink,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_prompt_inner<F>(
-    provider: &ProviderClient,
-    messages: &mut Vec<Message>,
-    tool_dir: &Path,
-    tool_workspace: &ToolWorkspace,
-    command_executor: &Arc<dyn ToolCommandExecutor>,
-    permissions: &mut SessionPermissions,
-    reviewer: Option<&dyn AutoReviewer>,
-    tool_execution_mode: ToolExecutionMode,
-    interaction: Option<&InteractionClient>,
-    session_allowed_tools: &mut HashSet<String>,
-    mcp: &mut McpClientManager,
-    plugins: Option<&PluginManager>,
-    session_id: &str,
-    plugin_actions: Option<&Arc<PluginActions>>,
-    goal: &mut GoalState,
-    todos: &mut TodoState,
-    subagent_config: &SubagentConfig,
-    background_subagents: Option<&BackgroundSubagentManager>,
-    mid_convo_state: &mut MidConvoState,
-    prompt: Option<UserInput>,
-    cancellation: &CancellationToken,
-    system_prompt: &str,
-    allowed_tools: Option<&HashSet<String>>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
-    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
-    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
-    persist_plan: &mut impl FnMut(&crate::permissions::PlanState) -> Result<()>,
-    codemode_store: &mut CodeModeStore,
-    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
-    queue: Option<&AgentQueueHandle>,
-    request_options: &ProviderRequestOptions,
-    auto_resize_images: Option<&AtomicBool>,
-    auto_compaction_enabled: bool,
-    compaction_settings: CompactionSettings,
-    compaction_active: &AtomicBool,
-    auto_retry_enabled: bool,
-    retry_policy: RetryPolicy,
-    retry_control: &RetryControlHandle,
-    retry_excluded_messages: &mut HashSet<usize>,
-    persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
-    message_entry_ids: Option<&Mutex<Vec<crate::EntryId>>>,
-    start_turn: usize,
-    start_with_follow_up: bool,
-    pending_switch: Option<&PendingSwitchHandle>,
-    sink: &mut F,
-) -> Result<RunPromptOutcome>
-where
-    F: FnMut(AgentEvent) -> Result<()>,
-{
+    } = context;
+    // `tools::execute` takes its callbacks as sized generic references, so it
+    // borrows these trait-object references through mutable bindings.
+    let PromptRunCallbacks {
+        persist,
+        mut persist_goal,
+        mut persist_todos,
+        mut persist_plan,
+        mut persist_codemode_store,
+        persist_retry_exclusion,
+        mut sink,
+    } = callbacks;
     let mut tool_specs = current_model_tool_specs(
         messages,
         mcp,
@@ -1167,6 +1144,7 @@ where
                 message_entry_ids,
             ))
         };
+        let mut request_view = None;
         let compaction = compaction::compact_if_needed(
             auto_compaction_enabled,
             provider,
@@ -1182,6 +1160,7 @@ where
             retry_excluded_messages,
             persist,
             &mut compaction_events,
+            &mut request_view,
         )
         .await?;
         drop(compaction_events);
@@ -1199,11 +1178,16 @@ where
             )
             .map(|()| RunPromptOutcome::Completed(true));
         }
-        let context_messages = compaction::project_context_excluding(
-            messages,
-            provider.history_identity(),
-            retry_excluded_messages,
-        );
+        // The threshold check usually projected this same transcript already;
+        // reuse that view instead of parsing checkpoints and projecting again.
+        let request_view = request_view.unwrap_or_else(|| {
+            compaction::ContextView::new(
+                messages,
+                provider.history_identity(),
+                retry_excluded_messages,
+            )
+        });
+        let context_messages = request_view.request_messages(messages);
 
         // Freeze the schema set for this model response. A `tool_search` call
         // can load tools for the next request, not the current call batch.
@@ -1317,7 +1301,7 @@ where
             };
             let request_started = Instant::now();
             let completion_future = provider.complete_with_stream_events(
-                context_messages.as_slice(),
+                &context_messages,
                 system_prompt,
                 &tool_specs,
                 &observed_request_options,
@@ -1331,6 +1315,9 @@ where
                 _ = cancellation.cancelled() => None,
             }
         };
+        // The request may borrow the transcript; release it before the
+        // response is appended.
+        drop(context_messages);
         if let Some(error) = sink_error
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1725,6 +1712,7 @@ where
                     retry_excluded_messages,
                     persist,
                     &mut compaction_events,
+                    &mut None,
                 )
                 .await?;
                 drop(compaction_events);
@@ -2012,12 +2000,12 @@ where
                         mcp,
                         goal,
                         todos,
-                        persist_goal,
-                        persist_todos,
-                        persist_plan,
-                        emit_event: sink,
+                        persist_goal: &mut persist_goal,
+                        persist_todos: &mut persist_todos,
+                        persist_plan: &mut persist_plan,
+                        emit_event: &mut sink,
                         codemode_store,
-                        persist_codemode_store,
+                        persist_codemode_store: &mut persist_codemode_store,
                         subagent_config,
                         background_subagents,
                         cancellation,
@@ -2475,7 +2463,7 @@ fn load_deferred_tools(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_cancelled<F>(
+fn finish_cancelled<P, F>(
     messages: &mut Vec<Message>,
     text: String,
     turn: usize,
@@ -2483,11 +2471,12 @@ fn finish_cancelled<F>(
     assistant_timestamp: Option<u64>,
     provider: &ProviderClient,
     tool_results: Vec<Value>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist: &mut P,
     sink: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     let (provider_id, api, model_id) = provider.history_identity();
     let timestamp = assistant_timestamp.unwrap_or_else(unix_timestamp_ms);
@@ -2639,14 +2628,15 @@ pub(crate) fn tool_result_message_with_blocks_and_details(
     }
 }
 
-fn append_tool_result_message<F>(
+fn append_tool_result_message<P, F>(
     messages: &mut Vec<Message>,
     message: Message,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist: &mut P,
     sink: &mut F,
 ) -> Result<Value>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     let event_value = message.pi_event_value(unix_timestamp_ms())?;
     append_message(messages, message, persist)?;
@@ -2656,7 +2646,7 @@ where
 
 fn emit_message_start_end<F>(message: &Message, sink: &mut F) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     // Runtime instructions such as a goal continuation are model context, not
     // conversation. Pi keeps them out of the transcript event stream.
@@ -2668,7 +2658,7 @@ where
 
 fn emit_message_start_end_value<F>(message: Value, sink: &mut F) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     sink(AgentEvent::MessageStart {
         message: message.clone(),
@@ -2704,7 +2694,7 @@ fn image_resize_options<'a>(
 /// forward streaming output as it arrives, then append results in provider call
 /// order. MCP transport calls serialize on their server's client lock.
 #[allow(clippy::too_many_arguments)]
-async fn execute_parallel_tool_batch<F>(
+async fn execute_parallel_tool_batch<P, F>(
     calls: &[ToolCall],
     request_tool_names: &HashSet<String>,
     tool_dir: &Path,
@@ -2719,11 +2709,12 @@ async fn execute_parallel_tool_batch<F>(
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
     messages: &mut Vec<Message>,
     tool_result_values: &mut Vec<Value>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist: &mut P,
     sink: &mut F,
 ) -> Result<bool>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     let mut outcomes = (0..calls.len())
         .map(|_| None)
@@ -2935,7 +2926,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_cancelled_tool_batch<F>(
+fn finish_cancelled_tool_batch<P, F>(
     messages: &mut Vec<Message>,
     calls: &[ToolCall],
     first_unfinished: usize,
@@ -2950,11 +2941,12 @@ fn finish_cancelled_tool_batch<F>(
     error_message: Option<String>,
     assistant_message: Value,
     tool_results: &mut Vec<Value>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist: &mut P,
     sink: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     let first_was_dispatched = first_was_started && first_duration_ms.is_some();
     for (index, call) in calls.iter().enumerate().skip(first_unfinished) {
@@ -3014,7 +3006,7 @@ where
 /// Pi emits the assistant-with-tool-calls `turn_end`, then starts the next
 /// turn, where the already-aborted request produces an aborted assistant.
 #[allow(clippy::too_many_arguments)]
-fn finish_cancelled_after_tool_turn<F>(
+fn finish_cancelled_after_tool_turn<P, F>(
     messages: &mut Vec<Message>,
     turn: usize,
     tool_calls: usize,
@@ -3025,11 +3017,12 @@ fn finish_cancelled_after_tool_turn<F>(
     error_message: Option<String>,
     assistant_message: Value,
     tool_results: Vec<Value>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist: &mut P,
     sink: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
     sink(AgentEvent::TurnEnd {
         turn,
@@ -3056,11 +3049,10 @@ where
     )
 }
 
-fn append_message(
-    messages: &mut Vec<Message>,
-    message: Message,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
-) -> Result<()> {
+fn append_message<P>(messages: &mut Vec<Message>, message: Message, persist: &mut P) -> Result<()>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+{
     persist(&message)?;
     messages.push(message);
     Ok(())
@@ -3069,12 +3061,16 @@ fn append_message(
 /// Stop goal work once it has spent its token budget and tell the model to wrap
 /// up. The wrap-up is a developer message appended after the turn's tool
 /// results, so the next request stays a valid tool-call exchange.
-fn enforce_goal_budget(
+fn enforce_goal_budget<P, G>(
     goal: &mut GoalState,
     messages: &mut Vec<Message>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
-    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
-) -> Result<()> {
+    persist: &mut P,
+    persist_goal: &mut G,
+) -> Result<()>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    G: FnMut(&GoalState) -> Result<()> + ?Sized,
+{
     if !limit_goal_at_budget(goal, persist_goal)? {
         return Ok(());
     }
@@ -3086,10 +3082,10 @@ fn enforce_goal_budget(
 /// The caller defers the single wrap-up developer message until after the
 /// turn's tool results; a developer message between assistant tool calls and
 /// their results is invalid wire format.
-fn limit_goal_at_budget(
-    goal: &mut GoalState,
-    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
-) -> Result<bool> {
+fn limit_goal_at_budget<G>(goal: &mut GoalState, persist_goal: &mut G) -> Result<bool>
+where
+    G: FnMut(&GoalState) -> Result<()> + ?Sized,
+{
     if !goal.budget_exhausted() || !goal.limit_for_budget() {
         return Ok(false);
     }
@@ -3098,11 +3094,14 @@ fn limit_goal_at_budget(
     Ok(true)
 }
 
-fn append_goal_budget_wrap_up(
+fn append_goal_budget_wrap_up<P>(
     goal: &GoalState,
     messages: &mut Vec<Message>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
-) -> Result<()> {
+    persist: &mut P,
+) -> Result<()>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+{
     let Some(current) = goal.current() else {
         return Ok(());
     };

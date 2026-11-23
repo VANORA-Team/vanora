@@ -5,6 +5,7 @@
 //! uses the newest checkpoint plus its retained tail after a restart.
 
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
@@ -91,8 +92,12 @@ pub(super) enum CompactionLifecycleEvent {
 /// retry policy; no checkpoint is appended unless the summary is complete and
 /// contains no tool call. Cancellation during a request or retry delay leaves
 /// the transcript unchanged and follows the agent's usual cancellation path.
+///
+/// When it projects the context, `request_view` receives the projection of the
+/// transcript as it stands on return, so the caller can build the next request
+/// without parsing checkpoints and projecting again.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn compact_if_needed(
+pub(super) async fn compact_if_needed<P>(
     enabled: bool,
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
@@ -105,9 +110,13 @@ pub(super) async fn compact_if_needed(
     settings: super::CompactionSettings,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist: &mut P,
     events: &mut impl FnMut(CompactionLifecycleEvent) -> Result<()>,
-) -> Result<CompactionOutcome> {
+    request_view: &mut Option<ContextView>,
+) -> Result<CompactionOutcome>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+{
     if !enabled {
         return Ok(CompactionOutcome::Unchanged);
     }
@@ -129,6 +138,7 @@ pub(super) async fn compact_if_needed(
         CompactionReason::Threshold,
         false,
         events,
+        request_view,
     )
     .await
 }
@@ -136,7 +146,7 @@ pub(super) async fn compact_if_needed(
 /// Compact after a provider reports context overflow, without applying the
 /// normal automatic-compaction threshold.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn compact_after_overflow(
+pub(super) async fn compact_after_overflow<P>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     system: &str,
@@ -148,10 +158,13 @@ pub(super) async fn compact_after_overflow(
     settings: super::CompactionSettings,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist: &mut P,
     will_retry: bool,
     events: &mut impl FnMut(CompactionLifecycleEvent) -> Result<()>,
-) -> Result<CompactionOutcome> {
+) -> Result<CompactionOutcome>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+{
     compact_context(
         provider,
         messages,
@@ -170,13 +183,14 @@ pub(super) async fn compact_after_overflow(
         CompactionReason::Overflow,
         will_retry,
         events,
+        &mut None,
     )
     .await
 }
 
 /// Compact the current projection regardless of the automatic token threshold.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn compact_manually(
+pub(super) async fn compact_manually<P>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     system: &str,
@@ -189,8 +203,11 @@ pub(super) async fn compact_manually(
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
-) -> Result<CompactionDetails> {
+    persist: &mut P,
+) -> Result<CompactionDetails>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+{
     let identity = provider.history_identity();
     if messages
         .last()
@@ -217,6 +234,7 @@ pub(super) async fn compact_manually(
         CompactionReason::Manual,
         false,
         &mut |_| Ok(()),
+        &mut None,
     )
     .await?
     {
@@ -234,7 +252,7 @@ fn compaction_threshold(context_window: u64, settings: super::CompactionSettings
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn compact_context(
+async fn compact_context<P>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     system: &str,
@@ -248,11 +266,15 @@ async fn compact_context(
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
     force: bool,
-    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist: &mut P,
     reason: CompactionReason,
     will_retry: bool,
     events: &mut impl FnMut(CompactionLifecycleEvent) -> Result<()>,
-) -> Result<CompactionOutcome> {
+    request_view: &mut Option<ContextView>,
+) -> Result<CompactionOutcome>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+{
     let custom_instructions =
         custom_instructions.filter(|instructions| !instructions.trim().is_empty());
     let identity = provider.history_identity();
@@ -271,21 +293,23 @@ async fn compact_context(
         return Ok(CompactionOutcome::Unchanged);
     }
 
-    let (context, context_sources): (Vec<_>, Vec<_>) =
-        project_context_with_source_indices(messages, identity, excluded_messages)
-            .into_iter()
-            .unzip();
-    let tokens_before = estimate_context_tokens(messages, &context, identity, excluded_messages);
+    // Most turns stay under the threshold, so estimate on the borrowed view and
+    // clone the context only once compaction actually runs.
+    let view = ContextView::new(messages, identity, excluded_messages);
+    let tokens_before = view.estimated_tokens(messages, excluded_messages);
     let threshold = compaction_threshold(context_window, settings);
     if !force && tokens_before <= threshold {
+        *request_view = Some(view);
         return Ok(CompactionOutcome::Unchanged);
     }
-    if context.is_empty() {
+    if view.is_empty() {
         if force {
             anyhow::bail!("Nothing to compact");
         }
+        *request_view = Some(view);
         return Ok(CompactionOutcome::Unchanged);
     }
+    let context = view.to_messages(messages);
 
     let compaction_guard = CompactionActivityGuard::enter(compaction_active);
     events(CompactionLifecycleEvent::Start { reason })?;
@@ -322,7 +346,7 @@ async fn compact_context(
             retained_message_count_from(&context, cut)
         };
         let retained_source_start = if retained_messages > 0 {
-            context_sources.get(cut).copied().flatten()
+            view.source_index(cut)
         } else {
             None
         };
@@ -356,9 +380,9 @@ async fn compact_context(
                 .context("encode Codex server compaction checkpoint")?,
             persist,
         )?;
-        let projected_after = project_context_excluding(messages, identity, excluded_messages);
-        let estimated_tokens_after =
-            estimate_context_tokens(messages, &projected_after, identity, excluded_messages);
+        let view_after = ContextView::new(messages, identity, excluded_messages);
+        let estimated_tokens_after = view_after.estimated_tokens(messages, excluded_messages);
+        *request_view = Some(view_after);
         return Ok(CompactionOutcome::Compacted(CompactionDetails {
             first_kept_message_index: retained_source_start,
             summary: None,
@@ -506,9 +530,9 @@ async fn compact_context(
         )?,
         persist,
     )?;
-    let projected_after = project_context_excluding(messages, identity, excluded_messages);
-    let estimated_tokens_after =
-        estimate_context_tokens(messages, &projected_after, identity, excluded_messages);
+    let view_after = ContextView::new(messages, identity, excluded_messages);
+    let estimated_tokens_after = view_after.estimated_tokens(messages, excluded_messages);
+    *request_view = Some(view_after);
     Ok(CompactionOutcome::Compacted(CompactionDetails {
         first_kept_message_index,
         summary: Some(summary),
@@ -568,15 +592,16 @@ async fn compact_context(
 /// Project the append-only transcript while omitting failed provider attempts
 /// marked for recovery. Persistent IDs are resolved to these local indices on
 /// resume, so branch replay does not rely on an index as a durable identity.
+///
+/// The agent loop builds its request from a [`ContextView`] instead, so this
+/// owned projection only backs the projection tests.
+#[cfg(test)]
 pub(super) fn project_context_excluding(
     messages: &[Message],
     identity: (&str, &str, &str),
     excluded_messages: &HashSet<usize>,
 ) -> Vec<Message> {
-    project_context_with_source_indices(messages, identity, excluded_messages)
-        .into_iter()
-        .map(|(message, _)| message)
-        .collect()
+    ContextView::new(messages, identity, excluded_messages).to_messages(messages)
 }
 
 fn project_context_with_source_indices(
@@ -584,65 +609,219 @@ fn project_context_with_source_indices(
     identity: (&str, &str, &str),
     excluded_messages: &HashSet<usize>,
 ) -> Vec<(Message, Option<usize>)> {
-    let Some((index, checkpoint)) = latest_checkpoint(messages, identity) else {
-        let mut context = Vec::new();
-        extend_visible_context(&mut context, messages, 0, messages.len(), excluded_messages);
-        return context;
-    };
-
-    let (retained_count, source_start) = match &checkpoint {
-        Checkpoint::Local(checkpoint) => (
-            checkpoint.retained_messages,
-            checkpoint.retained_source_start,
-        ),
-        Checkpoint::Codex(checkpoint) => (
-            checkpoint.retained_messages,
-            checkpoint.retained_source_start,
-        ),
-    };
-    let retained_start = if retained_count == 0 {
-        None
-    } else if let Some(start) = source_start {
-        validated_retained_start(messages, start, index, retained_count, excluded_messages)
-    } else if matches!(checkpoint, Checkpoint::Local(_)) {
-        Some(legacy_retained_start(
-            messages,
-            index,
-            retained_count,
-            excluded_messages,
-        ))
-    } else {
-        None
-    };
-
-    let mut context = Vec::with_capacity(retained_count.min(index) + messages.len() - index);
-    if let Checkpoint::Local(checkpoint) = &checkpoint {
-        context.push((
-            Message::User(format!(
-                "{COMPACTION_SUMMARY_PREFIX}Estimated context before compaction: {} tokens.\n\n{}{}",
-                checkpoint.tokens_before, checkpoint.summary, COMPACTION_SUMMARY_SUFFIX,
-            )),
-            None,
-        ));
-    }
-    if let Some(start) = retained_start {
-        extend_visible_context(&mut context, messages, start, index, excluded_messages);
-    }
-    if matches!(checkpoint, Checkpoint::Codex(_)) && !excluded_messages.contains(&index) {
-        context.push((messages[index].clone(), Some(index)));
-    }
-    extend_visible_context(
-        &mut context,
-        messages,
-        index + 1,
-        messages.len(),
-        excluded_messages,
-    );
-    context
+    ContextView::new(messages, identity, excluded_messages).with_source_indices(messages)
 }
 
-fn extend_visible_context(
-    context: &mut Vec<(Message, Option<usize>)>,
+/// The context the next provider request would send, described by transcript
+/// indices instead of copies.
+///
+/// Every projected message except a local checkpoint's summary is a transcript
+/// record, and records can hold images and large tool output. The agent loop
+/// checks the compaction threshold and builds its request from one view per
+/// turn, so the newest checkpoint is parsed once and messages are cloned only
+/// when compaction runs or the request cannot borrow the transcript.
+pub(super) struct ContextView {
+    /// Index of the newest checkpoint that applies to the request identity.
+    checkpoint_index: Option<usize>,
+    /// Server-reported size of the state an opaque Codex checkpoint replaces.
+    codex_compacted_tokens: Option<u64>,
+    /// Summary a local checkpoint projects ahead of the retained records.
+    summary: Option<Message>,
+    /// Transcript indices of the remaining projected records, in ascending order.
+    sources: Vec<usize>,
+}
+
+impl ContextView {
+    pub(super) fn new(
+        messages: &[Message],
+        identity: (&str, &str, &str),
+        excluded_messages: &HashSet<usize>,
+    ) -> Self {
+        let Some((index, checkpoint)) = latest_checkpoint(messages, identity) else {
+            let mut sources = Vec::new();
+            push_visible_sources(&mut sources, messages, 0, messages.len(), excluded_messages);
+            return Self {
+                checkpoint_index: None,
+                codex_compacted_tokens: None,
+                summary: None,
+                sources,
+            };
+        };
+
+        let (retained_count, source_start) = match &checkpoint {
+            Checkpoint::Local(checkpoint) => (
+                checkpoint.retained_messages,
+                checkpoint.retained_source_start,
+            ),
+            Checkpoint::Codex(checkpoint) => (
+                checkpoint.retained_messages,
+                checkpoint.retained_source_start,
+            ),
+        };
+        let retained_start = if retained_count == 0 {
+            None
+        } else if let Some(start) = source_start {
+            validated_retained_start(messages, start, index, retained_count, excluded_messages)
+        } else if matches!(checkpoint, Checkpoint::Local(_)) {
+            Some(legacy_retained_start(
+                messages,
+                index,
+                retained_count,
+                excluded_messages,
+            ))
+        } else {
+            None
+        };
+
+        let mut sources = Vec::with_capacity(retained_count.min(index) + messages.len() - index);
+        let (summary, codex_compacted_tokens) = match &checkpoint {
+            Checkpoint::Local(checkpoint) => (
+                Some(Message::User(format!(
+                    "{COMPACTION_SUMMARY_PREFIX}Estimated context before compaction: {} tokens.\n\n{}{}",
+                    checkpoint.tokens_before, checkpoint.summary, COMPACTION_SUMMARY_SUFFIX,
+                ))),
+                None,
+            ),
+            Checkpoint::Codex(checkpoint) => (None, checkpoint.compacted_tokens),
+        };
+        if let Some(start) = retained_start {
+            push_visible_sources(&mut sources, messages, start, index, excluded_messages);
+        }
+        if matches!(checkpoint, Checkpoint::Codex(_)) && !excluded_messages.contains(&index) {
+            sources.push(index);
+        }
+        push_visible_sources(
+            &mut sources,
+            messages,
+            index + 1,
+            messages.len(),
+            excluded_messages,
+        );
+        Self {
+            checkpoint_index: Some(index),
+            codex_compacted_tokens,
+            summary,
+            sources,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        usize::from(self.summary.is_some()) + self.sources.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.summary.is_none() && self.sources.is_empty()
+    }
+
+    /// Transcript index of the projected message at `position`. The summary and
+    /// positions past the end have none.
+    fn source_index(&self, position: usize) -> Option<usize> {
+        let position = if self.summary.is_some() {
+            position.checked_sub(1)?
+        } else {
+            position
+        };
+        self.sources.get(position).copied()
+    }
+
+    fn iter<'a>(&'a self, messages: &'a [Message]) -> impl Iterator<Item = &'a Message> + 'a {
+        self.summary
+            .iter()
+            .chain(self.sources.iter().map(move |&index| &messages[index]))
+    }
+
+    /// Clone the projected messages.
+    pub(super) fn to_messages(&self, messages: &[Message]) -> Vec<Message> {
+        let mut context = Vec::with_capacity(self.len());
+        context.extend(self.iter(messages).cloned());
+        context
+    }
+
+    fn with_source_indices(&self, messages: &[Message]) -> Vec<(Message, Option<usize>)> {
+        let mut context = Vec::with_capacity(self.len());
+        context.extend(self.summary.iter().map(|summary| (summary.clone(), None)));
+        context.extend(
+            self.sources
+                .iter()
+                .map(|&index| (messages[index].clone(), Some(index))),
+        );
+        context
+    }
+
+    /// The messages for the next request. Until the first checkpoint or
+    /// omission the projection is a contiguous run of transcript records, which
+    /// the request borrows instead of copying.
+    pub(super) fn request_messages<'m>(&self, messages: &'m [Message]) -> Cow<'m, [Message]> {
+        if self.summary.is_none() {
+            match (self.sources.first(), self.sources.last()) {
+                (Some(&first), Some(&last)) if last - first + 1 == self.sources.len() => {
+                    return Cow::Borrowed(&messages[first..=last]);
+                }
+                (None, _) => return Cow::Borrowed(&[]),
+                _ => {}
+            }
+        }
+        Cow::Owned(self.to_messages(messages))
+    }
+
+    /// Estimate the tokens the projected context occupies. The newest visible
+    /// provider usage counts everything before it; later records are estimated.
+    pub(super) fn estimated_tokens(
+        &self,
+        messages: &[Message],
+        excluded_messages: &HashSet<usize>,
+    ) -> u64 {
+        let usage_start = self
+            .checkpoint_index
+            .map_or(0, |index| index.saturating_add(1));
+        let latest_usage = messages
+            .iter()
+            .enumerate()
+            .skip(usage_start)
+            .rev()
+            .find_map(|(index, message)| match message {
+                Message::Assistant {
+                    usage: Some(usage),
+                    stop_reason,
+                    ..
+                } if !excluded_messages.contains(&index)
+                    && !matches!(stop_reason.as_deref(), Some("aborted" | "error")) =>
+                {
+                    let tokens = if usage.total_tokens > 0 {
+                        usage.total_tokens
+                    } else {
+                        usage
+                            .input_tokens
+                            .saturating_add(usage.output_tokens)
+                            .saturating_add(usage.cache_read_tokens)
+                            .saturating_add(usage.cache_write_tokens)
+                    };
+                    (tokens > 0).then_some((index, tokens))
+                }
+                _ => None,
+            });
+
+        if let Some((index, usage_tokens)) = latest_usage {
+            let trailing_tokens = messages[index + 1..]
+                .iter()
+                .enumerate()
+                .filter(|(offset, _)| !excluded_messages.contains(&(index + 1 + offset)))
+                .map(|(_, message)| estimate_message_tokens(message))
+                .fold(0u64, u64::saturating_add);
+            usage_tokens.saturating_add(trailing_tokens)
+        } else {
+            self.codex_compacted_tokens.unwrap_or(0).saturating_add(
+                self.iter(messages)
+                    .filter(|message| codex_server_compaction_checkpoint(message).is_none())
+                    .map(estimate_message_tokens)
+                    .fold(0u64, u64::saturating_add),
+            )
+        }
+    }
+}
+
+fn push_visible_sources(
+    sources: &mut Vec<usize>,
     messages: &[Message],
     start: usize,
     end: usize,
@@ -651,7 +830,7 @@ fn extend_visible_context(
     for (offset, message) in messages[start..end].iter().enumerate() {
         let index = start + offset;
         if !excluded_messages.contains(&index) && !is_any_checkpoint_message(message) {
-            context.push((message.clone(), Some(index)));
+            sources.push(index);
         }
     }
 }
@@ -690,10 +869,7 @@ pub(super) fn project_context(
     identity: (&str, &str, &str),
     excluded_messages: &HashSet<usize>,
 ) -> Vec<Message> {
-    project_context_with_source_indices(messages, identity, excluded_messages)
-        .into_iter()
-        .map(|(message, _)| message)
-        .collect()
+    ContextView::new(messages, identity, excluded_messages).to_messages(messages)
 }
 
 /// Index of the newest compaction checkpoint that applies to `identity`.
@@ -702,69 +878,6 @@ pub(super) fn context_checkpoint_index(
     identity: (&str, &str, &str),
 ) -> Option<usize> {
     latest_checkpoint(messages, identity).map(|(index, _)| index)
-}
-
-fn estimate_context_tokens(
-    messages: &[Message],
-    projected: &[Message],
-    identity: (&str, &str, &str),
-    excluded_messages: &HashSet<usize>,
-) -> u64 {
-    let last_checkpoint = latest_checkpoint(messages, identity);
-    let usage_start = last_checkpoint
-        .as_ref()
-        .map_or(0, |(index, _)| index.saturating_add(1));
-    let latest_usage = messages
-        .iter()
-        .enumerate()
-        .skip(usage_start)
-        .rev()
-        .find_map(|(index, message)| match message {
-            Message::Assistant {
-                usage: Some(usage),
-                stop_reason,
-                ..
-            } if !excluded_messages.contains(&index)
-                && !matches!(stop_reason.as_deref(), Some("aborted" | "error")) =>
-            {
-                let tokens = if usage.total_tokens > 0 {
-                    usage.total_tokens
-                } else {
-                    usage
-                        .input_tokens
-                        .saturating_add(usage.output_tokens)
-                        .saturating_add(usage.cache_read_tokens)
-                        .saturating_add(usage.cache_write_tokens)
-                };
-                (tokens > 0).then_some((index, tokens))
-            }
-            _ => None,
-        });
-
-    if let Some((index, usage_tokens)) = latest_usage {
-        let trailing_tokens = messages[index + 1..]
-            .iter()
-            .enumerate()
-            .filter(|(offset, _)| !excluded_messages.contains(&(index + 1 + offset)))
-            .map(|(_, message)| estimate_message_tokens(message))
-            .fold(0u64, u64::saturating_add);
-        usage_tokens.saturating_add(trailing_tokens)
-    } else {
-        let compacted_tokens = last_checkpoint
-            .as_ref()
-            .and_then(|(_, checkpoint)| match checkpoint {
-                Checkpoint::Codex(checkpoint) => checkpoint.compacted_tokens,
-                Checkpoint::Local(_) => None,
-            })
-            .unwrap_or(0);
-        compacted_tokens.saturating_add(
-            projected
-                .iter()
-                .filter(|message| codex_server_compaction_checkpoint(message).is_none())
-                .map(estimate_message_tokens)
-                .fold(0u64, u64::saturating_add),
-        )
-    }
 }
 
 enum Checkpoint {

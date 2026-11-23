@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 
+pub mod commands;
+pub mod durable;
+
 /// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
 /// `protocolVersion` reject clients that do not understand session event
 /// envelopes and reconnect cursors. Pi-compatible JSONL records stay unversioned.

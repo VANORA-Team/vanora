@@ -20,6 +20,7 @@ mod session_history;
 mod session_requests;
 mod session_worker;
 mod sessions;
+mod store_thread;
 mod sync;
 
 pub use durable::{

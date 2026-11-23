@@ -90,11 +90,122 @@ fn context_estimate_uses_usage_from_the_latest_visible_attempt() {
         Message::User("Continue".to_owned()),
     ];
     let excluded = HashSet::from([2]);
-    let projected = project_context_excluding(&messages, LOCAL_IDENTITY, &excluded);
+    let view = ContextView::new(&messages, LOCAL_IDENTITY, &excluded);
 
     assert_eq!(
-        estimate_context_tokens(&messages, &projected, LOCAL_IDENTITY, &excluded),
+        view.estimated_tokens(&messages, &excluded),
         visible_usage + estimate_message_tokens(&messages[3]),
+    );
+}
+
+#[test]
+fn context_estimate_without_usage_counts_the_codex_compacted_state() {
+    let checkpoint = CodexServerCompactionCheckpoint {
+        version: 1,
+        provider: CODEX_IDENTITY.0.to_owned(),
+        api: CODEX_IDENTITY.1.to_owned(),
+        model: CODEX_IDENTITY.2.to_owned(),
+        compaction_item: json!({"type": "compaction", "encrypted_content": "opaque-fixture"}),
+        retained_messages: 0,
+        retained_source_start: None,
+        tokens_before: 50_000,
+        response_id: None,
+        compacted_tokens: Some(25),
+        usage: None,
+    };
+    let messages = [
+        Message::User("Earlier conversation".to_owned()),
+        codex_server_compaction_checkpoint_message(&checkpoint).unwrap(),
+        Message::User("Continue".to_owned()),
+    ];
+    let excluded = HashSet::new();
+
+    let view = ContextView::new(&messages, CODEX_IDENTITY, &excluded);
+
+    // The opaque item itself is not estimated; the server's count stands in
+    // for the state it replaces.
+    assert_eq!(
+        view.estimated_tokens(&messages, &excluded),
+        25 + estimate_message_tokens(&messages[2]),
+    );
+}
+
+#[test]
+fn request_context_borrows_a_contiguous_projection() {
+    let messages = [
+        Message::User("First".to_owned()),
+        assistant_response("Reply", "stop", Some(10)),
+        Message::User("Second".to_owned()),
+    ];
+
+    let view = ContextView::new(&messages, LOCAL_IDENTITY, &HashSet::new());
+    let request = view.request_messages(&messages);
+
+    assert!(matches!(request, Cow::Borrowed(_)));
+    assert_messages(&request, &[&messages[0], &messages[1], &messages[2]]);
+}
+
+#[test]
+fn request_context_copies_around_an_omission_or_summary() {
+    let messages = [
+        Message::User("First".to_owned()),
+        assistant_response("Omitted reply", "error", None),
+        Message::User("Second".to_owned()),
+    ];
+    let view = ContextView::new(&messages, LOCAL_IDENTITY, &HashSet::from([1]));
+    let request = view.request_messages(&messages);
+    assert!(matches!(request, Cow::Owned(_)));
+    assert_messages(&request, &[&messages[0], &messages[2]]);
+
+    let [tool_call, tool_result] = tool_exchange();
+    let messages = [
+        Message::User("Earlier conversation".to_owned()),
+        tool_call,
+        tool_result,
+        local_checkpoint(2, Some(1)),
+        Message::User("Continue".to_owned()),
+    ];
+    let view = ContextView::new(&messages, LOCAL_IDENTITY, &HashSet::new());
+    let request = view.request_messages(&messages);
+    assert!(matches!(request, Cow::Owned(_)));
+    assert_eq!(
+        serde_json::to_value(&*request).unwrap(),
+        serde_json::to_value(project_context_excluding(
+            &messages,
+            LOCAL_IDENTITY,
+            &HashSet::new()
+        ))
+        .unwrap(),
+    );
+}
+
+#[test]
+fn view_source_indices_skip_the_local_summary() {
+    let [tool_call, tool_result] = tool_exchange();
+    let messages = [
+        Message::User("Earlier conversation".to_owned()),
+        tool_call,
+        tool_result,
+        local_checkpoint(2, Some(1)),
+        Message::User("Continue".to_owned()),
+    ];
+
+    let view = ContextView::new(&messages, LOCAL_IDENTITY, &HashSet::new());
+
+    assert_eq!(view.len(), 4);
+    assert_eq!(view.source_index(0), None);
+    assert_eq!(view.source_index(1), Some(1));
+    assert_eq!(view.source_index(2), Some(2));
+    assert_eq!(view.source_index(3), Some(4));
+    assert_eq!(view.source_index(4), None);
+    let with_sources =
+        project_context_with_source_indices(&messages, LOCAL_IDENTITY, &HashSet::new());
+    assert_eq!(
+        with_sources
+            .iter()
+            .map(|(_, source)| *source)
+            .collect::<Vec<_>>(),
+        [None, Some(1), Some(2), Some(4)],
     );
 }
 

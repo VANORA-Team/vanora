@@ -2543,10 +2543,10 @@ async fn run_one_subagent(
     let mut session_allowed_tools = HashSet::new();
     let mut child_mid_convo = crate::agent::MidConvoState::default();
     let mut child_mcp = McpClientManager::empty(child_root.to_path_buf());
-    let mut no_persist_message = |_message: &crate::model::Message| Ok(());
-    let mut no_persist_goal = |_goal: &GoalState| Ok(());
-    let mut no_persist_todos = |_todos: &TodoState| Ok(());
-    let mut sink = |_event| Ok(());
+    let mut no_persist_message = |_message: &crate::model::Message| -> Result<()> { Ok(()) };
+    let mut no_persist_goal = |_goal: &GoalState| -> Result<()> { Ok(()) };
+    let mut no_persist_todos = |_todos: &TodoState| -> Result<()> { Ok(()) };
+    let mut sink = |_event: AgentEvent| -> Result<()> { Ok(()) };
     let child_access = SessionPermissions::new(
         crate::legacy_permission_preset(permission_mode),
         PermissionRules::empty(),
@@ -2922,7 +2922,8 @@ mod skill_read_tests {
             "Use descriptive headings.\n"
         );
 
-        let mut custom = ToolWorkspace::new(local.root.clone(), Arc::new(LocalToolFileSystem::default()));
+        let mut custom =
+            ToolWorkspace::new(local.root.clone(), Arc::new(LocalToolFileSystem::default()));
         custom.set_skill_catalog(catalog);
         assert!(
             read_file(&read_reference, &custom, None, &cancellation)

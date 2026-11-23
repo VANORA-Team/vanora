@@ -25,6 +25,9 @@ use crate::{CancellationToken, lsp::WorkspaceLsp, skills::SkillCatalog};
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
+/// Walk entries sent from the local walker to its stream in one handoff.
+const WALK_STREAM_BATCH_ENTRIES: usize = 256;
+
 /// Incremental recursive search events. `Finished` is sent after all entries
 /// have been visited and reports whether the configured walk cap was exceeded.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -469,8 +472,7 @@ pub struct LocalToolFileSystem {
 impl ToolFileSystem for LocalToolFileSystem {
     fn set_file_access(&self, read_outside: bool, write_outside: bool) {
         self.read_outside.store(read_outside, Ordering::Release);
-        self.write_outside
-            .store(write_outside, Ordering::Release);
+        self.write_outside.store(write_outside, Ordering::Release);
     }
 
     fn local_path(&self, path: &ToolPath) -> Option<PathBuf> {
@@ -524,8 +526,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             let canonical_ancestor = existing_ancestor.canonicalize().with_context(|| {
                 format!("resolve parent directory {}", existing_ancestor.display())
             })?;
-            if !self.write_outside.load(Ordering::Acquire)
-                && !canonical_ancestor.starts_with(&root)
+            if !self.write_outside.load(Ordering::Acquire) && !canonical_ancestor.starts_with(&root)
             {
                 bail!("path escapes the working directory: {input}");
             }
@@ -591,8 +592,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             if canonical_ancestor.as_path() != existing_ancestor {
                 bail!("path changed while preparing write: {}", path.display());
             }
-            if !self.write_outside.load(Ordering::Acquire)
-                && !canonical_ancestor.starts_with(&root)
+            if !self.write_outside.load(Ordering::Acquire) && !canonical_ancestor.starts_with(&root)
             {
                 bail!("path escapes the working directory: {}", path.display());
             }
@@ -886,7 +886,10 @@ impl ToolFileSystem for LocalToolFileSystem {
         let root = local_path(root);
         let walk_root = root.clone();
         let cancellation = cancellation.clone();
-        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<ToolWalkStreamEvent>>(1);
+        // Entries cross to the async side in batches, so the walk does not pay
+        // a channel handoff per entry. A small queue still stops the walk soon
+        // after the consumer drops the stream.
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<ToolWalkEntry>>(2);
         let worker = tokio::task::spawn_blocking(move || -> Result<bool> {
             // The ignore crate requires a Git repository before applying
             // .gitignore by default. Pi applies ignore files in plain
@@ -904,16 +907,25 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .build();
             let mut scanned_entries = 0usize;
             let mut truncated = false;
+            let mut batch = Vec::with_capacity(WALK_STREAM_BATCH_ENTRIES);
+            let mut failure = None;
             for entry in walker {
                 if sender.is_closed() {
                     return Ok(false);
                 }
                 if cancellation.is_cancelled() {
-                    bail!("Operation aborted");
+                    failure = Some(anyhow::anyhow!("Operation aborted"));
+                    break;
                 }
-                let entry = entry.with_context(|| {
-                    format!("walk workspace search root {}", walk_root.display())
-                })?;
+                let entry = entry
+                    .with_context(|| format!("walk workspace search root {}", walk_root.display()));
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
                 if entry.path() == walk_root {
                     continue;
                 }
@@ -940,18 +952,29 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .unwrap_or(entry.path())
                     .to_string_lossy()
                     .replace('\\', "/");
-                let walk_entry = ToolWalkEntry {
+                batch.push(ToolWalkEntry {
                     path: ToolPath::new(entry.path().to_string_lossy().into_owned()),
                     relative_path,
                     is_directory: file_type.is_dir(),
                     is_symlink: file_type.is_symlink(),
-                };
-                if sender
-                    .blocking_send(Ok(ToolWalkStreamEvent::Entry(walk_entry)))
-                    .is_err()
-                {
-                    return Ok(false);
+                });
+                if batch.len() >= WALK_STREAM_BATCH_ENTRIES {
+                    let full = std::mem::replace(
+                        &mut batch,
+                        Vec::with_capacity(WALK_STREAM_BATCH_ENTRIES),
+                    );
+                    if sender.blocking_send(full).is_err() {
+                        return Ok(false);
+                    }
                 }
+            }
+            // Deliver the entries walked before the outcome, including an
+            // error, so the stream still reports every visited entry first.
+            if !batch.is_empty() && sender.blocking_send(batch).is_err() {
+                return Ok(false);
+            }
+            if let Some(error) = failure {
+                return Err(error);
             }
             if cancellation.is_cancelled() {
                 bail!("Operation aborted");
@@ -959,10 +982,22 @@ impl ToolFileSystem for LocalToolFileSystem {
             Ok(truncated)
         });
         let stream = stream::unfold(
-            (receiver, Some(worker)),
-            |(mut receiver, worker)| async move {
-                if let Some(event) = receiver.recv().await {
-                    return Some((event, (receiver, worker)));
+            (
+                receiver,
+                Some(worker),
+                Vec::<ToolWalkEntry>::new().into_iter(),
+            ),
+            |(mut receiver, worker, mut batch)| async move {
+                loop {
+                    if let Some(entry) = batch.next() {
+                        let event: Result<ToolWalkStreamEvent> =
+                            Ok(ToolWalkStreamEvent::Entry(entry));
+                        return Some((event, (receiver, worker, batch)));
+                    }
+                    match receiver.recv().await {
+                        Some(next) => batch = next.into_iter(),
+                        None => break,
+                    }
                 }
                 let worker = worker?;
                 let event = worker
@@ -970,7 +1005,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .context("workspace search worker failed")
                     .and_then(|result| result)
                     .map(|truncated| ToolWalkStreamEvent::Finished { truncated });
-                Some((event, (receiver, None)))
+                Some((event, (receiver, None, batch)))
             },
         );
         Box::pin(stream)
@@ -1198,6 +1233,44 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(paths.contains(&"kept.txt"), "walked paths: {paths:?}");
         assert!(!paths.contains(&"ignored.txt"), "walked paths: {paths:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn walk_stream_delivers_every_batched_entry_before_finishing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let file_count = WALK_STREAM_BATCH_ENTRIES * 2 + 7;
+        for index in 0..file_count {
+            fs::write(root.join(format!("file-{index:04}.txt")), "content").await?;
+        }
+        let file_system = LocalToolFileSystem::default();
+        let root = ToolPath::new(root.to_string_lossy().into_owned());
+        let cancellation = CancellationToken::new();
+
+        for (max_entries, expected_entries, expected_truncated) in [
+            (file_count + 1, file_count, false),
+            (
+                WALK_STREAM_BATCH_ENTRIES + 3,
+                WALK_STREAM_BATCH_ENTRIES + 3,
+                true,
+            ),
+        ] {
+            let mut stream = file_system.walk_entries_stream(&root, max_entries, &cancellation);
+            let mut entries = 0usize;
+            let mut finished = None;
+            while let Some(event) = stream.next().await {
+                match event? {
+                    ToolWalkStreamEvent::Entry(_) => {
+                        assert!(finished.is_none(), "entry after the walk finished");
+                        entries += 1;
+                    }
+                    ToolWalkStreamEvent::Finished { truncated } => finished = Some(truncated),
+                }
+            }
+            assert_eq!(entries, expected_entries);
+            assert_eq!(finished, Some(expected_truncated));
+        }
         Ok(())
     }
 }

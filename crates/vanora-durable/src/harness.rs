@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     path::Path,
     pin::Pin,
@@ -101,11 +101,19 @@ impl TaskRegistry {
 }
 
 /// Operations scoped to one active task invocation.
+///
+/// Methods that may read a lot or wait for a commit (`entries`, `outcomes`,
+/// `memo`, `memo_or_store`, and `read_signal`) are async and run their SQLite
+/// work on Tokio's blocking pool. The rest are point reads or only stage
+/// effects in memory.
 #[derive(Clone)]
 pub struct TaskRuntime {
     store: DurableStore,
     registry: Arc<TaskRegistry>,
     task_id: DurableTaskId,
+    // A task never changes conversation, so staging and scoping checks use
+    // this copy instead of re-reading the task record.
+    conversation_id: ConversationId,
     cancellation: watch::Receiver<bool>,
     active: Arc<AtomicBool>,
     effects: Arc<Mutex<PhaseEffects>>,
@@ -140,18 +148,21 @@ impl TaskRuntime {
     }
 
     /// Read all committed transcript entries in this task's conversation.
-    pub fn entries(&self) -> Result<Vec<EntryRecord>> {
-        let task = self.task()?;
-        self.store.entries(task.conversation_id)
+    pub async fn entries(&self) -> Result<Vec<EntryRecord>> {
+        self.ensure_active()?;
+        let conversation_id = self.conversation_id;
+        self.store
+            .blocking(move |store| store.entries(conversation_id))
+            .await
     }
 
     /// Read a submission in this task's conversation.
     pub fn submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>> {
-        let task = self.task()?;
+        self.ensure_active()?;
         let Some(submission) = self.store.submission(id)? else {
             return Ok(None);
         };
-        if submission.conversation_id != task.conversation_id {
+        if submission.conversation_id != self.conversation_id {
             bail!("Durable submission {id} belongs to another conversation");
         }
         Ok(Some(submission))
@@ -165,18 +176,17 @@ impl TaskRuntime {
     ) -> Result<()> {
         let mut effects = self.lock_effects()?;
         self.ensure_active()?;
-        let task = self.task()?;
         let submission = self
             .store
             .submission(id)?
             .with_context(|| format!("Durable submission {id} does not exist"))?;
-        if submission.conversation_id != task.conversation_id {
+        if submission.conversation_id != self.conversation_id {
             bail!("Durable submission {id} belongs to another conversation");
         }
-        if submission.task_id != Some(task.id) {
+        if submission.task_id != Some(self.task_id) {
             bail!(
                 "Durable task {} is not responsible for submission {id}",
-                task.id
+                self.task_id
             );
         }
         effects.submission_settlements.push((id, settlement));
@@ -219,11 +229,10 @@ impl TaskRuntime {
             .registry
             .get(kind)
             .with_context(|| format!("unknown Durable task definition {kind:?}"))?;
-        let parent = self.task()?;
         let initial_checkpoint = definition.initial_checkpoint(&input)?;
         let child = TaskRecord {
             id: self.store.reserve_task_id()?,
-            conversation_id: parent.conversation_id,
+            conversation_id: self.conversation_id,
             request_id: None,
             kind: kind.to_owned(),
             version: definition.version(),
@@ -252,7 +261,6 @@ impl TaskRuntime {
     pub fn append_entry(&self, draft: EntryDraft) -> Result<EntryRecord> {
         let mut effects = self.lock_effects()?;
         self.ensure_active()?;
-        let task = self.task()?;
         let id = self.store.reserve_entry_id()?;
         let head = match draft.head {
             Some(EntryHead::Entry(entry)) => Some(entry),
@@ -261,7 +269,7 @@ impl TaskRuntime {
         };
         let entry = EntryRecord {
             id,
-            conversation_id: task.conversation_id,
+            conversation_id: self.conversation_id,
             kind: draft.kind,
             model: draft.model,
             data: draft.data,
@@ -276,11 +284,10 @@ impl TaskRuntime {
     /// Read a task in this task's conversation.
     pub fn get_task(&self, id: DurableTaskId) -> Result<Option<TaskRecord>> {
         self.ensure_active()?;
-        let current = self.task()?;
         let Some(task) = self.store.task(id)? else {
             return Ok(None);
         };
-        if task.conversation_id != current.conversation_id {
+        if task.conversation_id != self.conversation_id {
             bail!("Durable task {id} belongs to another conversation");
         }
         Ok(Some(task))
@@ -289,52 +296,74 @@ impl TaskRuntime {
     /// Return live tasks directly owned by this task, in creation order.
     pub fn owned_tasks(&self) -> Result<Vec<TaskRecord>> {
         self.ensure_active()?;
-        let current = self.task()?;
-        Ok(self
-            .store
-            .tasks(Some(current.conversation_id))?
-            .into_iter()
-            .filter(|task| task.owner == Some(self.task_id) && !task.state.is_terminal())
-            .collect())
+        self.store.owned_live_tasks(self.task_id)
     }
 
     /// Read terminal outcomes in the same order as the requested task IDs.
-    pub fn outcomes(&self, ids: &[DurableTaskId]) -> Result<Vec<TaskOutcome>> {
-        let mut outcomes = Vec::with_capacity(ids.len());
-        for id in ids {
-            let task = self
-                .get_task(*id)?
-                .with_context(|| format!("Durable task {id} does not exist"))?;
-            let TaskState::Terminal { outcome } = task.state else {
-                bail!("Durable task {id} has not settled");
-            };
-            outcomes.push(outcome);
-        }
-        Ok(outcomes)
+    pub async fn outcomes(&self, ids: &[DurableTaskId]) -> Result<Vec<TaskOutcome>> {
+        self.ensure_active()?;
+        let ids = ids.to_vec();
+        let conversation_id = self.conversation_id;
+        self.store
+            .blocking(move |store| {
+                let mut outcomes = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let task = store
+                        .task(id)?
+                        .with_context(|| format!("Durable task {id} does not exist"))?;
+                    if task.conversation_id != conversation_id {
+                        bail!("Durable task {id} belongs to another conversation");
+                    }
+                    let TaskState::Terminal { outcome } = task.state else {
+                        bail!("Durable task {id} has not settled");
+                    };
+                    outcomes.push(outcome);
+                }
+                Ok(outcomes)
+            })
+            .await
     }
 
     /// Read a durable memo written by this task's earlier invocation.
-    pub fn memo(&self, name: &str) -> Result<Option<Value>> {
-        let _effects = self.lock_effects()?;
-        self.ensure_active()?;
-        self.store.task_memo(self.task_id, name, None)
+    pub async fn memo(&self, name: &str) -> Result<Option<Value>> {
+        self.task_memo(name, None).await
     }
 
     /// Store `candidate` if no value exists, then return the committed winner.
-    pub fn memo_or_store(&self, name: &str, candidate: Value) -> Result<Value> {
-        let _effects = self.lock_effects()?;
-        self.ensure_active()?;
-        self.store
-            .task_memo(self.task_id, name, Some(candidate))?
+    pub async fn memo_or_store(&self, name: &str, candidate: Value) -> Result<Value> {
+        self.task_memo(name, Some(candidate))
+            .await?
             .with_context(|| format!("Durable task memo {name:?} was not stored"))
     }
 
+    async fn task_memo(&self, name: &str, candidate: Option<Value>) -> Result<Option<Value>> {
+        let effects = self.effects.clone();
+        let active = self.active.clone();
+        let task_id = self.task_id;
+        let name = name.to_owned();
+        self.store
+            .blocking(move |store| {
+                // Hold the effect buffer across the memo access, as the staging
+                // methods do, so no memo can land after `take_effects` has
+                // ended this invocation. The lock is taken on the blocking
+                // thread and never held across an await.
+                let _effects = effects
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Durable task effect buffer lock was poisoned"))?;
+                if !active.load(Ordering::Acquire) {
+                    bail!("Durable task invocation has ended");
+                }
+                store.task_memo(task_id, &name, candidate)
+            })
+            .await
+    }
+
     /// Read the value or expiry state for one signal key after this task wakes.
-    pub fn read_signal(&self, signal: &str, key: &str) -> Result<Option<SignalState>> {
+    pub async fn read_signal(&self, signal: &str, key: &str) -> Result<Option<SignalState>> {
         if signal.is_empty() || signal.contains('/') || key.is_empty() {
             bail!("signal name or key is invalid");
         }
-        let Some(memo) = self.memo(&signal_memo_name(signal, key))? else {
+        let Some(memo) = self.memo(&signal_memo_name(signal, key)).await? else {
             return Ok(None);
         };
         if memo.get("expired").and_then(Value::as_bool) == Some(true) {
@@ -553,23 +582,7 @@ impl Harness {
 
     /// Mark a task and its ordinary children for abort, and signal active invocations.
     pub fn request_abort(&self, id: DurableTaskId) -> Result<usize> {
-        let changed = self.store.request_abort(id)?;
-        let records = self.store.tasks(None)?;
-        let mut affected = HashSet::from([id]);
-        loop {
-            let before = affected.len();
-            for task in &records {
-                if !task.background
-                    && !task.state.is_terminal()
-                    && task.owner.is_some_and(|owner| affected.contains(&owner))
-                {
-                    affected.insert(task.id);
-                }
-            }
-            if affected.len() == before {
-                break;
-            }
-        }
+        let (changed, affected) = self.store.request_abort_tree(id)?;
         let active = self
             .active
             .lock()
@@ -605,14 +618,12 @@ impl Harness {
         let mut blocked = HashMap::new();
         let mut workers = JoinSet::new();
         loop {
-            self.store.wake_ready_tasks(now_ms())?;
+            let now = now_ms();
+            self.store
+                .blocking(move |store| store.wake_ready_tasks(now))
+                .await?;
             while workers.len() < max_parallelism {
-                let pending = self
-                    .store
-                    .tasks(None)?
-                    .into_iter()
-                    .filter(|task| matches!(&task.state, TaskState::Pending { .. }))
-                    .collect::<Vec<_>>();
+                let pending = self.store.blocking(|store| store.pending_tasks()).await?;
                 let mut claimed = false;
                 for candidate in pending {
                     if blocked.contains_key(&candidate.id) && !candidate.abort_requested {
@@ -622,8 +633,13 @@ impl Harness {
                     let prepared = match self.prepare_task(&candidate) {
                         Ok(prepared) => prepared,
                         Err(reason) => {
+                            let id = candidate.id;
+                            let stored_reason = reason.clone();
                             self.store
-                                .set_task_blocked_reason(candidate.id, Some(&reason))?;
+                                .blocking(move |store| {
+                                    store.set_task_blocked_reason(id, Some(&stored_reason))
+                                })
+                                .await?;
                             blocked.insert(
                                 candidate.id,
                                 BlockedTask {
@@ -635,12 +651,17 @@ impl Harness {
                             continue;
                         }
                     };
-                    let Some(task) = self.store.claim_task(
-                        &candidate,
-                        prepared.version,
-                        prepared.input,
-                        prepared.checkpoint,
-                    )?
+                    let Some(task) = self
+                        .store
+                        .blocking(move |store| {
+                            store.claim_task(
+                                &candidate,
+                                prepared.version,
+                                prepared.input,
+                                prepared.checkpoint,
+                            )
+                        })
+                        .await?
                     else {
                         continue;
                     };
@@ -706,13 +727,8 @@ impl Harness {
             }
             let deadline = self
                 .store
-                .tasks(None)?
-                .into_iter()
-                .filter_map(|task| match task.state {
-                    TaskState::Sleeping { until_ms, .. } => until_ms,
-                    _ => None,
-                })
-                .min();
+                .blocking(|store| store.next_wake_deadline())
+                .await?;
             tokio::select! {
                 changed = changes.changed() => {
                     if changed.is_err() {
@@ -797,28 +813,36 @@ impl Harness {
         cancellation: watch::Receiver<bool>,
     ) -> Result<TaskRecord> {
         let Some(definition) = self.registry.get(&task.kind) else {
-            return self.finish_orphaned(task, "task definition is not registered");
+            return self
+                .finish_orphaned(task, "task definition is not registered")
+                .await;
         };
         if definition.version() != task.version {
-            return self.finish_orphaned(
-                task,
-                &format!(
-                    "stored task version {} does not match registered version {}",
-                    task.version,
-                    definition.version()
-                ),
+            let reason = format!(
+                "stored task version {} does not match registered version {}",
+                task.version,
+                definition.version()
             );
+            return self.finish_orphaned(task, &reason).await;
         }
 
+        let task_id = task.id;
         loop {
-            if let Some(latest) = self.store.task(task.id)? {
+            if let Some(latest) = self
+                .store
+                .blocking(move |store| store.task(task_id))
+                .await?
+            {
                 *task = latest;
             }
             if task.state.status() != TaskStatus::Running {
                 return Ok(task.clone());
             }
             if task.abort_requested
-                && let Some(parked) = self.store.park_aborted_task_for_children(task.id)?
+                && let Some(parked) = self
+                    .store
+                    .blocking(move |store| store.park_aborted_task_for_children(task_id))
+                    .await?
             {
                 *task = parked;
                 return Ok(task.clone());
@@ -829,6 +853,7 @@ impl Harness {
                 store: self.store.clone(),
                 registry: self.registry.clone(),
                 task_id: task.id,
+                conversation_id: task.conversation_id,
                 cancellation: cancellation.clone(),
                 active: active.clone(),
                 effects: Arc::new(Mutex::new(PhaseEffects::default())),
@@ -902,16 +927,26 @@ impl Harness {
                     },
                 };
             }
-            match self.store.commit_task_phase(
-                task.id,
-                next,
-                entries,
-                children,
-                submission_settlements,
-            ) {
+            let committed = self
+                .store
+                .blocking(move |store| {
+                    store.commit_task_phase(
+                        task_id,
+                        next,
+                        entries,
+                        children,
+                        submission_settlements,
+                    )
+                })
+                .await;
+            match committed {
                 Ok(updated) => *task = updated,
                 Err(error) => {
-                    let Some(latest) = self.store.task(task.id)? else {
+                    let Some(latest) = self
+                        .store
+                        .blocking(move |store| store.task(task_id))
+                        .await?
+                    else {
                         return Err(error).context("read Durable task after commit failure");
                     };
                     if latest.abort_requested && !task.abort_requested {
@@ -931,7 +966,8 @@ impl Harness {
                     };
                     *task = self
                         .store
-                        .commit_task_state(task.id, failure)
+                        .blocking(move |store| store.commit_task_state(task_id, failure))
+                        .await
                         .context("persist Durable task phase failure")?;
                     return Ok(task.clone());
                 }
@@ -942,15 +978,17 @@ impl Harness {
         }
     }
 
-    fn finish_orphaned(&self, task: &mut TaskRecord, reason: &str) -> Result<TaskRecord> {
-        let updated = self.store.commit_task_state(
-            task.id,
-            TaskState::Terminal {
-                outcome: TaskOutcome::Orphaned {
-                    reason: reason.to_owned(),
-                },
+    async fn finish_orphaned(&self, task: &mut TaskRecord, reason: &str) -> Result<TaskRecord> {
+        let task_id = task.id;
+        let orphaned = TaskState::Terminal {
+            outcome: TaskOutcome::Orphaned {
+                reason: reason.to_owned(),
             },
-        )?;
+        };
+        let updated = self
+            .store
+            .blocking(move |store| store.commit_task_state(task_id, orphaned))
+            .await?;
         *task = updated.clone();
         Ok(updated)
     }

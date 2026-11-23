@@ -27,5 +27,6 @@ pub use types::{
     TaskRequestConflict, TaskState, TaskStatus,
 };
 
-/// Durable SQLite schema version for newly created stores.
-pub const DURABLE_SCHEMA_VERSION: u32 = 1;
+/// Durable SQLite schema version for newly created stores. Opening a store
+/// migrates a version 1 database in place.
+pub const DURABLE_SCHEMA_VERSION: u32 = 2;

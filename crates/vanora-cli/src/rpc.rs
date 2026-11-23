@@ -21,6 +21,7 @@ use vanora_core::{
     SessionReadHandle, SessionReadSnapshot, SessionStore, SessionTreeOrder, SkillCatalog,
     TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
+use vanora_protocol::commands::{is_known_input_record_type, unknown_record_correlation};
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
     GetMessagesResult, GetSessionStatsResult, InteractionKind, InteractionReplyStatus,
@@ -436,9 +437,7 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
                         }
                     }
                     Err(error) => {
-                        if let Some((id, command)) = unknown_command_record(&line)
-                            && !known_record_type(&command)
-                        {
+                        if let Some((id, command)) = unknown_command_record(&line) {
                             if sender
                                 .send(InputRecord::UnknownCommand { id, command })
                                 .is_err()
@@ -464,60 +463,12 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
     });
 }
 
-fn known_record_type(command: &str) -> bool {
-    matches!(
-        command,
-        "prompt"
-            | "steer"
-            | "follow_up"
-            | "abort"
-            | "clear_queue"
-            | "set_steering_mode"
-            | "set_follow_up_mode"
-            | "set_thinking_level"
-            | "set_model"
-            | "cycle_model"
-            | "get_available_models"
-            | "cycle_thinking_level"
-            | "get_available_thinking_levels"
-            | "set_auto_compaction"
-            | "set_auto_retry"
-            | "abort_retry"
-            | "reply_interaction"
-            | "bash"
-            | "abort_bash"
-            | "export_html"
-            | "set_session_name"
-            | "compact"
-            | "new_session"
-            | "fork"
-            | "clone"
-            | "switch_session"
-            | "get_state"
-            | "get_messages"
-            | "get_fork_messages"
-            | "get_entries"
-            | "get_tree"
-            | "get_last_assistant_text"
-            | "get_session_stats"
-            | "get_commands"
-            | "interaction_response"
-    )
-}
-
 /// Recover the correlation ID and command name from an unknown command object.
-/// This lets every well-formed request receive a correlated failure response.
+/// This lets every well-formed request receive a correlated failure response;
+/// a known command that fails to decode keeps the generic parse error.
 fn unknown_command_record(line: &[u8]) -> Option<(Option<String>, String)> {
     let value: serde_json::Value = serde_json::from_slice(line).ok()?;
-    let command = value
-        .get("type")
-        .and_then(serde_json::Value::as_str)?
-        .to_owned();
-    let id = value
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    Some((id, command))
+    unknown_record_correlation(&value, is_known_input_record_type)
 }
 
 fn read_limited_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<LimitedLine> {
@@ -2321,7 +2272,8 @@ fn session_read_response(
             (
                 id.clone(),
                 "get_state",
-                session_read_value(reader, |snapshot| {
+                session_read_with_handle(reader, |reader| {
+                    let snapshot = reader.load_state()?;
                     let queue = queue.snapshot();
                     let is_busy =
                         queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty();
@@ -2365,9 +2317,9 @@ fn session_read_response(
         RpcCommand::GetForkMessages { id } => (
             id.clone(),
             "get_fork_messages",
-            session_read_value(reader, |snapshot| {
-                let messages = snapshot
-                    .fork_messages
+            session_read_with_handle(reader, |reader| {
+                let messages = reader
+                    .load_fork_messages()?
                     .into_iter()
                     .map(serde_json::from_value::<ForkMessage>)
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2377,14 +2329,17 @@ fn session_read_response(
         RpcCommand::GetEntries { id, since } => (
             id.clone(),
             "get_entries",
-            session_read_value(reader, |snapshot| {
+            session_read_with_handle(reader, |reader| {
+                let snapshot = reader.load_state_with_entries()?;
+                let leaf_id = snapshot.active_leaf.clone();
+                let entries = snapshot
+                    .into_entries_since(since.as_deref())?
+                    .iter()
+                    .map(pi_session_entry)
+                    .collect::<Vec<_>>();
                 Ok(json!({
-                    "entries": snapshot
-                        .entries_since(since.as_deref())?
-                        .iter()
-                        .map(pi_session_entry)
-                        .collect::<Vec<_>>(),
-                    "leafId": snapshot.active_leaf,
+                    "entries": entries,
+                    "leafId": leaf_id,
                 }))
             }),
         ),
@@ -2406,17 +2361,17 @@ fn session_read_response(
         RpcCommand::GetLastAssistantText { id } => (
             id.clone(),
             "get_last_assistant_text",
-            session_read_value(reader, |snapshot| {
+            session_read_with_handle(reader, |reader| {
                 Ok(serde_json::to_value(GetLastAssistantTextResult {
-                    text: snapshot.last_assistant_text,
+                    text: reader.load_last_assistant_text()?,
                 })?)
             }),
         ),
         RpcCommand::GetSessionStats { id } => (
             id.clone(),
             "get_session_stats",
-            session_read_value(reader, |snapshot| {
-                let mut stats = snapshot.stats;
+            session_read_with_handle(reader, |reader| {
+                let mut stats = reader.load_stats()?;
                 if context_usage.is_some() {
                     stats.context_usage = context_usage;
                 }
@@ -2464,8 +2419,17 @@ fn session_read_value(
     reader: Option<&SessionReadHandle>,
     build: impl FnOnce(SessionReadSnapshot) -> Result<serde_json::Value>,
 ) -> Result<serde_json::Value> {
+    session_read_with_handle(reader, |reader| build(reader.load_flat()?))
+}
+
+/// Run a read that chooses its own projection, so state and statistics
+/// queries do not decode the whole transcript.
+fn session_read_with_handle(
+    reader: Option<&SessionReadHandle>,
+    build: impl FnOnce(&SessionReadHandle) -> Result<serde_json::Value>,
+) -> Result<serde_json::Value> {
     let reader = reader.ok_or_else(|| anyhow::anyhow!("session history is unavailable"))?;
-    build(reader.load_flat()?)
+    build(reader)
 }
 
 /// Translate the Vanora entries that have a lossless Pi session-entry shape.
@@ -2536,89 +2500,21 @@ fn pi_session_entry(entry: &serde_json::Value) -> serde_json::Value {
             mapped["modelId"] = json!(model_id);
             mapped
         }
-        "label" => {
-            let Some(target_id) = data.get("targetId").and_then(|v| v.as_str()) else {
+        // The server adds the same Pi fields to its Vanora-shaped entries;
+        // only the envelope around them differs.
+        "label" | "branch_summary" | "compaction" => {
+            let Some((entry_type, fields)) = SessionReadSnapshot::pi_entry_fields(entry) else {
                 return entry.clone();
             };
             let mut mapped = base();
-            mapped["type"] = json!("label");
-            mapped["targetId"] = json!(target_id);
-            if let Some(label) = data.get("label").and_then(|v| v.as_str()) {
-                mapped["label"] = json!(label);
+            mapped["type"] = json!(entry_type);
+            for (key, value) in fields {
+                mapped[key] = value;
             }
             mapped
         }
-        "branch_summary" => {
-            let Some(summary) = pi_branch_summary_fields(data, base) else {
-                return entry.clone();
-            };
-            summary
-        }
-        "compaction" => {
-            let Some(compaction) = pi_compaction_fields(data, base, id) else {
-                return entry.clone();
-            };
-            compaction
-        }
         _ => entry.clone(),
     }
-}
-
-/// Map a stored compaction entry to Pi's `CompactionEntry` fields.
-fn pi_compaction_fields(
-    data: &serde_json::Value,
-    base: impl FnOnce() -> serde_json::Value,
-    id: &str,
-) -> Option<serde_json::Value> {
-    let summary = data.get("summary")?.as_str()?;
-    let tokens_before = data.get("tokensBefore")?.as_u64()?;
-    let mut mapped = base();
-    mapped["type"] = json!("compaction");
-    mapped["summary"] = json!(summary);
-    mapped["firstKeptEntryId"] = data
-        .get("firstKeptEntryId")
-        .cloned()
-        .unwrap_or_else(|| json!(id));
-    mapped["tokensBefore"] = json!(tokens_before);
-    if let Some(details) = data.get("details") {
-        mapped["details"] = details.clone();
-    }
-    if let Some(usage) = data.get("usage") {
-        let usage = serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
-            .map(|usage| pi_usage(&usage))
-            .unwrap_or_else(|_| usage.clone());
-        mapped["usage"] = usage;
-    }
-    if let Some(from_hook) = data.get("fromHook") {
-        mapped["fromHook"] = from_hook.clone();
-    }
-    Some(mapped)
-}
-
-/// Map a stored branch summary to Pi's `BranchSummaryEntry` fields.
-fn pi_branch_summary_fields(
-    data: &serde_json::Value,
-    base: impl FnOnce() -> serde_json::Value,
-) -> Option<serde_json::Value> {
-    let from_id = data.get("fromId")?.as_str()?;
-    let summary = data.get("summary")?.as_str()?;
-    let mut mapped = base();
-    mapped["type"] = json!("branch_summary");
-    mapped["fromId"] = json!(from_id);
-    mapped["summary"] = json!(summary);
-    if let Some(details) = data.get("details") {
-        mapped["details"] = details.clone();
-    }
-    if let Some(usage) = data.get("usage") {
-        let usage = serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
-            .map(|usage| pi_usage(&usage))
-            .unwrap_or_else(|_| usage.clone());
-        mapped["usage"] = usage;
-    }
-    if let Some(from_hook) = data.get("fromHook") {
-        mapped["fromHook"] = from_hook.clone();
-    }
-    Some(mapped)
 }
 
 /// Map Vanora's stored conversation envelope to Pi's AgentMessage.
@@ -3102,9 +2998,14 @@ mod tests {
             unknown_command_record(line),
             Some((Some("req-1".to_owned()), "set_theme".to_owned()))
         );
-        assert!(!known_record_type("set_theme"));
-        assert!(known_record_type("switch_session"));
-        assert!(known_record_type("get_state"));
+        assert!(!is_known_input_record_type("set_theme"));
+        assert!(is_known_input_record_type("switch_session"));
+        assert!(is_known_input_record_type("get_state"));
+        assert_eq!(
+            unknown_command_record(br#"{"type": "switch_session", "id": "req-2"}"#),
+            None,
+            "a known command that fails to decode keeps the parse error"
+        );
         assert_eq!(unknown_command_record(b"not json"), None);
     }
 

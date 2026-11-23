@@ -6,7 +6,7 @@
 //! This crate intentionally does not inspect or
 //! import any legacy Pi data.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -20,10 +20,22 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use uuid::Uuid;
 
+mod summary;
+
 /// Current on-disk schema version. Every JSONL record carries this version.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
 
 const MAX_SESSION_HEADER_SCAN_BYTES: u64 = 1024 * 1024;
+
+/// Parsed sessions a store keeps for repeated readers. Each entry is a whole
+/// session, so the count stays small.
+const PARSED_SESSION_CACHE_ENTRIES: usize = 8;
+/// Total JSONL bytes behind the cached sessions. A few very long sessions must
+/// not pin unbounded memory; a session larger than this is never cached.
+const PARSED_SESSION_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Bytes kept from the end of the last parsed line. A file that grew is only
+/// extended when these bytes still end its parsed prefix.
+const PARSED_TAIL_CHECK_BYTES: usize = 256;
 
 /// Source label for diagnostics about an imported session stream.
 const IMPORT_SOURCE_LABEL: &str = "<session import>";
@@ -209,7 +221,7 @@ impl BranchSummaryData {
         if entry.kind != BRANCH_SUMMARY_ENTRY_KIND {
             return None;
         }
-        serde_json::from_value(entry.data.clone()).ok()
+        Self::deserialize(&entry.data).ok()
     }
 }
 
@@ -245,7 +257,7 @@ impl CompactionEntryData {
         if entry.kind != COMPACTION_ENTRY_KIND {
             return None;
         }
-        serde_json::from_value(entry.data.clone()).ok()
+        Self::deserialize(&entry.data).ok()
     }
 }
 
@@ -640,6 +652,9 @@ pub struct SessionStore {
     /// matches is the one this store wrote and the append needs no parse at all; any other writer
     /// changes the length or the time and sends the call back through the loading path.
     appended: Arc<Mutex<HashMap<SessionId, AppendedFileState>>>,
+    /// Parsed snapshots shared by every clone of this store, for readers that
+    /// load the same session repeatedly. See [`SessionStore::load_shared`].
+    parsed: Arc<Mutex<ParsedSessionCache>>,
 }
 
 /// The size and tail of a session file this store wrote, used to append without reading it.
@@ -649,6 +664,77 @@ struct AppendedFileState {
     modified: Option<SystemTime>,
     entry_count: usize,
     active_leaf: Option<EntryId>,
+}
+
+/// A parsed session and the exact file state it was read from.
+///
+/// Every writer appends to a session file or atomically replaces it. The
+/// first line and the end of the last parsed line identify the parsed prefix,
+/// so a file that only grew is extended by parsing just its new lines, while
+/// a replaced file is parsed again from the start.
+#[derive(Debug)]
+struct ParsedSession {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Bytes up to and including the last complete line. A torn final record
+    /// stays unparsed, exactly as a full load leaves it.
+    complete_len: u64,
+    /// The first line of the file, which holds the header record. Empty when
+    /// the header does not start the file, which disables extension.
+    first_line: Vec<u8>,
+    /// The last bytes of the last complete line, ending at `complete_len`.
+    last_line_tail: Vec<u8>,
+    validator: RecordValidator,
+    snapshot: Arc<SessionSnapshot>,
+}
+
+impl ParsedSession {
+    fn is_current(&self, len: u64, modified: Option<SystemTime>) -> bool {
+        self.len == len && self.modified == modified
+    }
+}
+
+/// Least-recently-used parsed sessions, bounded by count and file bytes.
+#[derive(Debug, Default)]
+struct ParsedSessionCache {
+    entries: HashMap<SessionId, ParsedSession>,
+    /// Least recently used first.
+    order: VecDeque<SessionId>,
+    bytes: u64,
+}
+
+impl ParsedSessionCache {
+    fn take(&mut self, id: SessionId) -> Option<ParsedSession> {
+        let parsed = self.entries.remove(&id)?;
+        self.order.retain(|cached| *cached != id);
+        self.bytes = self.bytes.saturating_sub(parsed.complete_len);
+        Some(parsed)
+    }
+
+    /// Cache `parsed` and return what the bounds evicted, so the caller can
+    /// release large snapshots after unlocking the cache.
+    fn insert(&mut self, id: SessionId, parsed: ParsedSession) -> Vec<ParsedSession> {
+        let mut evicted = self.take(id).into_iter().collect::<Vec<_>>();
+        if parsed.complete_len > PARSED_SESSION_CACHE_BYTES {
+            evicted.push(parsed);
+            return evicted;
+        }
+        self.bytes = self.bytes.saturating_add(parsed.complete_len);
+        self.entries.insert(id, parsed);
+        self.order.push_back(id);
+        while self.entries.len() > PARSED_SESSION_CACHE_ENTRIES
+            || self.bytes > PARSED_SESSION_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(parsed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(parsed.complete_len);
+                evicted.push(parsed);
+            }
+        }
+        evicted
+    }
 }
 
 /// Session file state observed while holding the session's exclusive lock.
@@ -704,10 +790,7 @@ impl SessionStore {
 
     /// Use an explicitly supplied `.vanora` data directory.
     pub fn from_data_dir(data_dir: impl AsRef<Path>) -> Self {
-        Self {
-            sessions_dir: data_dir.as_ref().join("sessions"),
-            appended: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self::from_sessions_dir(data_dir.as_ref().join("sessions"))
     }
 
     /// Use an explicitly supplied directory that directly contains session files.
@@ -716,6 +799,7 @@ impl SessionStore {
         Self {
             sessions_dir: sessions_dir.as_ref().to_path_buf(),
             appended: Arc::new(Mutex::new(HashMap::new())),
+            parsed: Arc::new(Mutex::new(ParsedSessionCache::default())),
         }
     }
 
@@ -896,9 +980,194 @@ impl SessionStore {
     }
 
     /// Load a session and validate its complete JSONL record sequence.
+    ///
+    /// A copy that [`SessionStore::load_shared`] already cached is reused while
+    /// it still describes the file, but this call never caches a session
+    /// itself: its caller takes ownership of the snapshot.
     pub fn load(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
+        self.load_cached(id, false).map(Arc::unwrap_or_clone)
+    }
+
+    /// Load a session through the parsed-snapshot cache shared by this store's
+    /// clones.
+    ///
+    /// An unchanged file is served from memory, and a file that only grew
+    /// since it was parsed has just its new lines read and validated. Readers
+    /// that query the same session repeatedly, such as state and statistics
+    /// requests during a run, therefore do not reparse the whole log.
+    pub fn load_shared(&self, id: SessionId) -> Result<Arc<SessionSnapshot>, SessionError> {
+        self.load_cached(id, true)
+    }
+
+    fn load_cached(
+        &self,
+        id: SessionId,
+        cache_new: bool,
+    ) -> Result<Arc<SessionSnapshot>, SessionError> {
         let _lock = self.lock(id, LockKind::Shared)?;
-        self.load_unlocked(id)
+        let path = self.session_path(id);
+        let mut file = File::open(&path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                SessionError::SessionNotFound(id)
+            } else {
+                SessionError::io(path.clone(), source)
+            }
+        })?;
+        // The shared lock keeps every writer out, so these statistics describe
+        // exactly the bytes read below.
+        let metadata = file
+            .metadata()
+            .map_err(|source| SessionError::io(path.clone(), source))?;
+        let (len, modified) = (metadata.len(), metadata.modified().ok());
+        let cached = self
+            .parsed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(id);
+        let was_cached = cached.is_some();
+        let parsed = match cached {
+            Some(cached) if cached.is_current(len, modified) => cached,
+            Some(cached) => match Self::extend_parsed(cached, &mut file, &path, len, modified) {
+                Some(extended) => extended,
+                None => Self::parse_whole(&mut file, &path, id, len, modified)?,
+            },
+            None => Self::parse_whole(&mut file, &path, id, len, modified)?,
+        };
+        self.remember_loaded(id, &parsed);
+        let snapshot = Arc::clone(&parsed.snapshot);
+        if was_cached || cache_new {
+            let evicted = self
+                .parsed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, parsed);
+            drop(evicted);
+        }
+        Ok(snapshot)
+    }
+
+    /// Parse a session file from its first byte.
+    fn parse_whole(
+        file: &mut File,
+        path: &Path,
+        id: SessionId,
+        len: u64,
+        modified: Option<SystemTime>,
+    ) -> Result<ParsedSession, SessionError> {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+        let mut validator = RecordValidator::default();
+        let mut snapshot = None;
+        let mut first_line = None;
+        let mut last_line_tail = Vec::new();
+        let complete_len = Self::read_record_lines(
+            BufReader::new(Read::take(&mut *file, len)),
+            path,
+            Some(id),
+            &mut validator,
+            &mut snapshot,
+            |line| {
+                if first_line.is_none() {
+                    first_line = Some(line.as_bytes().to_vec());
+                }
+                last_line_tail = line_tail(line);
+            },
+        )?;
+        let snapshot = validator.finish(snapshot, path)?;
+        Ok(ParsedSession {
+            len,
+            modified,
+            complete_len,
+            first_line: first_line
+                .filter(|line| !line.trim_ascii().is_empty())
+                .unwrap_or_default(),
+            last_line_tail,
+            validator,
+            snapshot: Arc::new(snapshot),
+        })
+    }
+
+    /// Continue a parsed session with the lines appended since it was read.
+    ///
+    /// Returns `None` when the parsed prefix no longer starts the file or the
+    /// new lines do not continue it, so the caller reparses the whole file.
+    fn extend_parsed(
+        cached: ParsedSession,
+        file: &mut File,
+        path: &Path,
+        len: u64,
+        modified: Option<SystemTime>,
+    ) -> Option<ParsedSession> {
+        let tail_len = cached.last_line_tail.len() as u64;
+        if cached.first_line.is_empty()
+            || len <= cached.complete_len
+            || cached.complete_len < tail_len
+        {
+            return None;
+        }
+        let mut first_line = vec![0; cached.first_line.len()];
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_exact(&mut first_line).ok()?;
+        let mut last_line_tail = vec![0; cached.last_line_tail.len()];
+        file.seek(SeekFrom::Start(cached.complete_len - tail_len))
+            .ok()?;
+        file.read_exact(&mut last_line_tail).ok()?;
+        if first_line != cached.first_line || last_line_tail != cached.last_line_tail {
+            return None;
+        }
+
+        let ParsedSession {
+            complete_len,
+            first_line,
+            mut last_line_tail,
+            mut validator,
+            snapshot,
+            ..
+        } = cached;
+        // A reader that still holds the previous snapshot keeps it; otherwise
+        // the cached copy is extended in place.
+        let mut snapshot =
+            Some(Arc::try_unwrap(snapshot).unwrap_or_else(|shared| (*shared).clone()));
+        let appended = Self::read_record_lines(
+            BufReader::new(Read::take(&mut *file, len - complete_len)),
+            path,
+            None,
+            &mut validator,
+            &mut snapshot,
+            |line| last_line_tail = line_tail(line),
+        )
+        .ok()?;
+        let snapshot = validator.finish(snapshot, path).ok()?;
+        Some(ParsedSession {
+            len,
+            modified,
+            complete_len: complete_len + appended,
+            first_line,
+            last_line_tail,
+            validator,
+            snapshot: Arc::new(snapshot),
+        })
+    }
+
+    /// Record a cleanly loaded file as known, so the next append to it does not
+    /// read the log again. A torn final record must be repaired by a rewrite
+    /// first, so such a file is not recorded.
+    fn remember_loaded(&self, id: SessionId, parsed: &ParsedSession) {
+        if parsed.complete_len != parsed.len {
+            return;
+        }
+        self.appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                AppendedFileState {
+                    len: parsed.len,
+                    modified: parsed.modified,
+                    entry_count: parsed.snapshot.entries.len(),
+                    active_leaf: parsed.snapshot.active_leaf,
+                },
+            );
     }
 
     /// Validate and load a session file at an arbitrary path.
@@ -983,23 +1252,10 @@ impl SessionStore {
             let modified = fs::metadata(self.session_path(id))
                 .and_then(|metadata| metadata.modified())
                 .unwrap_or(UNIX_EPOCH);
-            let Ok(snapshot) = self.load(id) else {
+            let Ok(summary) = self.session_summary(id) else {
                 continue;
             };
-            sessions.push((
-                SessionSummary {
-                    id,
-                    created_at_ms: snapshot.created_at_ms,
-                    display_name: snapshot.display_name().map(str::to_owned),
-                    entry_count: snapshot.entries.len(),
-                    active_leaf: snapshot.active_leaf,
-                    cwd: snapshot.cwd().map(|cwd| cwd.to_string_lossy().into_owned()),
-                    last_message_at_ms: snapshot.last_message_at_ms(),
-                    first_message_preview: snapshot.first_message_preview(),
-                    parent_session: snapshot.parent_session().map(str::to_owned),
-                },
-                modified,
-            ));
+            sessions.push((summary, modified));
         }
         sessions.sort_unstable_by(|(left, left_modified), (right, right_modified)| {
             let left_time = left
@@ -1013,6 +1269,24 @@ impl SessionStore {
                 .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
         });
         Ok(sessions.into_iter().map(|(summary, _)| summary).collect())
+    }
+
+    /// Summarize one persisted session without building its entries.
+    ///
+    /// The record sequence is validated exactly as [`SessionStore::load`]
+    /// validates it, but entry payloads are skipped except for the few message
+    /// fields the summary reports, so listing long sessions stays cheap.
+    pub fn session_summary(&self, id: SessionId) -> Result<SessionSummary, SessionError> {
+        let _lock = self.lock(id, LockKind::Shared)?;
+        let path = self.session_path(id);
+        let file = File::open(&path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                SessionError::SessionNotFound(id)
+            } else {
+                SessionError::io(path.clone(), source)
+            }
+        })?;
+        summary::read_summary(BufReader::new(file), &path, id)
     }
 
     /// Copy a session's exact JSONL contents to a caller-provided writer.
@@ -1080,6 +1354,12 @@ impl SessionStore {
         // The lock file is disposable: leaving a stale one is harmless, so a
         // cleanup failure must not turn a successful deletion into an error.
         let _ = fs::remove_file(self.sessions_dir.join(format!("{id}.lock")));
+        let removed = self
+            .parsed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(id);
+        drop(removed);
         result
     }
 
@@ -1220,10 +1500,11 @@ impl SessionStore {
         }
         file.write_all(&buffer)
             .map_err(|source| SessionError::io(path.clone(), source))?;
-        file.sync_all()
+        // The file already existed and its directory entry was synced when it
+        // was created or replaced, so only the appended bytes and the new
+        // length need to reach the disk; `sync_data` covers both.
+        file.sync_data()
             .map_err(|source| SessionError::io(path.clone(), source))?;
-        sync_directory(&self.sessions_dir)
-            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
         self.appended
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1376,16 +1657,36 @@ impl SessionStore {
     /// `path` only labels diagnostics: stored files and imported streams are
     /// read through the same validator.
     fn read_records(
-        mut reader: impl BufRead,
+        reader: impl BufRead,
         path: &Path,
         expected_id: Option<SessionId>,
     ) -> Result<SessionSnapshot, SessionError> {
-        let mut line = String::new();
-        let mut line_number = 0usize;
-        let mut snapshot: Option<SessionSnapshot> = None;
-        let mut seen_entry_ids = HashSet::new();
-        let mut saw_head = false;
+        let mut validator = RecordValidator::default();
+        let mut snapshot = None;
+        Self::read_record_lines(
+            reader,
+            path,
+            expected_id,
+            &mut validator,
+            &mut snapshot,
+            |_| {},
+        )?;
+        validator.finish(snapshot, path)
+    }
 
+    /// Apply each line of `reader` to `snapshot` until the end of the input or
+    /// a torn final record, and return the bytes of the complete lines read.
+    /// `on_complete_line` sees every line that ends with a line feed.
+    fn read_record_lines(
+        mut reader: impl BufRead,
+        path: &Path,
+        expected_id: Option<SessionId>,
+        validator: &mut RecordValidator,
+        snapshot: &mut Option<SessionSnapshot>,
+        mut on_complete_line: impl FnMut(&str),
+    ) -> Result<u64, SessionError> {
+        let mut line = String::new();
+        let mut complete = 0u64;
         loop {
             line.clear();
             let read = reader
@@ -1394,130 +1695,15 @@ impl SessionStore {
             if read == 0 {
                 break;
             }
-            line_number += 1;
-            if line.trim().is_empty() {
-                continue;
+            if let RecordLine::TornTail = validator.apply(snapshot, &line, path, expected_id)? {
+                break;
             }
-            let record: DiskRecord = match serde_json::from_str(&line) {
-                Ok(record) => record,
-                // A crash during an append can leave a partial final record.
-                // Ignore that tail and use the last complete checkpoint.
-                Err(_) if !line.ends_with('\n') => break,
-                Err(source) => {
-                    return Err(SessionError::InvalidJsonLine {
-                        path: path.to_path_buf(),
-                        line: line_number,
-                        source,
-                    });
-                }
-            };
-            let version = record.version();
-            if version != SESSION_SCHEMA_VERSION {
-                return Err(SessionError::UnsupportedVersion {
-                    path: path.to_path_buf(),
-                    line: line_number,
-                    version,
-                });
-            }
-
-            match record {
-                DiskRecord::Header {
-                    id: header_id,
-                    created_at_ms,
-                    metadata,
-                    ..
-                } => {
-                    if snapshot.is_some() {
-                        return Err(SessionError::InvalidRecordSequence {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            message: "header must be the first record".into(),
-                        });
-                    }
-                    if let Some(expected_id) = expected_id
-                        && header_id != expected_id
-                    {
-                        return Err(SessionError::SessionIdMismatch {
-                            path: path.to_path_buf(),
-                            expected: expected_id,
-                            actual: header_id,
-                        });
-                    }
-                    snapshot = Some(SessionSnapshot {
-                        id: header_id,
-                        created_at_ms,
-                        metadata,
-                        entries: Vec::new(),
-                        active_leaf: None,
-                    });
-                }
-                DiskRecord::Entry { entry, .. } => {
-                    let current =
-                        snapshot
-                            .as_mut()
-                            .ok_or_else(|| SessionError::InvalidRecordSequence {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                message: "entry appears before header".into(),
-                            })?;
-                    if seen_entry_ids.contains(&entry.id) {
-                        return Err(SessionError::InvalidRecordSequence {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            message: format!("duplicate entry ID {}", entry.id),
-                        });
-                    }
-                    if let Some(parent_id) = entry.parent_id
-                        && !seen_entry_ids.contains(&parent_id)
-                    {
-                        return Err(SessionError::InvalidRecordSequence {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            message: format!(
-                                "parent entry {parent_id} is missing or appears later"
-                            ),
-                        });
-                    }
-                    seen_entry_ids.insert(entry.id);
-                    current.entries.push(entry);
-                }
-                DiskRecord::ActiveLeaf { entry_id, .. } => {
-                    let current =
-                        snapshot
-                            .as_mut()
-                            .ok_or_else(|| SessionError::InvalidRecordSequence {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                message: "active-leaf record appears before header".into(),
-                            })?;
-                    if let Some(entry_id) = entry_id
-                        && !seen_entry_ids.contains(&entry_id)
-                    {
-                        return Err(SessionError::InvalidRecordSequence {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            message: format!("active leaf {entry_id} does not exist"),
-                        });
-                    }
-                    current.active_leaf = entry_id;
-                    saw_head = true;
-                }
+            if line.ends_with('\n') {
+                complete = complete.saturating_add(read as u64);
+                on_complete_line(&line);
             }
         }
-
-        let snapshot = snapshot.ok_or_else(|| SessionError::InvalidRecordSequence {
-            path: path.to_path_buf(),
-            line: 1,
-            message: "session file is empty".into(),
-        })?;
-        if !saw_head {
-            return Err(SessionError::InvalidRecordSequence {
-                path: path.to_path_buf(),
-                line: line_number,
-                message: "active-leaf record is missing".into(),
-            });
-        }
-        Ok(snapshot)
+        Ok(complete)
     }
 
     fn persist(&self, snapshot: &SessionSnapshot) -> Result<(), SessionError> {
@@ -1660,10 +1846,10 @@ impl SessionStore {
         buffer.push(b'\n');
         file.write_all(&buffer)
             .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
-        file.sync_all()
+        // Appending leaves the directory entry unchanged; it was synced when
+        // the file was created or replaced.
+        file.sync_data()
             .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
-        sync_directory(&self.sessions_dir)
-            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
         Ok(true)
     }
 
@@ -1778,6 +1964,173 @@ impl DiskRecord {
             | Self::ActiveLeaf { version, .. } => *version,
         }
     }
+}
+
+/// What one line contributed to a record sequence.
+enum RecordLine {
+    Applied,
+    Blank,
+    /// A partial final record left by an interrupted append. Reading stops
+    /// here and the last complete checkpoint stands.
+    TornTail,
+}
+
+/// Validation state of one session JSONL record sequence.
+///
+/// Lines are applied one at a time, so a reader that already holds a parsed
+/// prefix of a file can continue it with only the appended lines.
+#[derive(Debug, Clone, Default)]
+struct RecordValidator {
+    seen_entry_ids: HashSet<EntryId>,
+    saw_head: bool,
+    line_number: usize,
+}
+
+impl RecordValidator {
+    fn apply(
+        &mut self,
+        snapshot: &mut Option<SessionSnapshot>,
+        line: &str,
+        path: &Path,
+        expected_id: Option<SessionId>,
+    ) -> Result<RecordLine, SessionError> {
+        self.line_number += 1;
+        let line_number = self.line_number;
+        if line.trim().is_empty() {
+            return Ok(RecordLine::Blank);
+        }
+        let record: DiskRecord = match serde_json::from_str(line) {
+            Ok(record) => record,
+            // A crash during an append can leave a partial final record.
+            // Ignore that tail and use the last complete checkpoint.
+            Err(_) if !line.ends_with('\n') => return Ok(RecordLine::TornTail),
+            Err(source) => {
+                return Err(SessionError::InvalidJsonLine {
+                    path: path.to_path_buf(),
+                    line: line_number,
+                    source,
+                });
+            }
+        };
+        let version = record.version();
+        if version != SESSION_SCHEMA_VERSION {
+            return Err(SessionError::UnsupportedVersion {
+                path: path.to_path_buf(),
+                line: line_number,
+                version,
+            });
+        }
+
+        match record {
+            DiskRecord::Header {
+                id: header_id,
+                created_at_ms,
+                metadata,
+                ..
+            } => {
+                if snapshot.is_some() {
+                    return Err(SessionError::InvalidRecordSequence {
+                        path: path.to_path_buf(),
+                        line: line_number,
+                        message: "header must be the first record".into(),
+                    });
+                }
+                if let Some(expected_id) = expected_id
+                    && header_id != expected_id
+                {
+                    return Err(SessionError::SessionIdMismatch {
+                        path: path.to_path_buf(),
+                        expected: expected_id,
+                        actual: header_id,
+                    });
+                }
+                *snapshot = Some(SessionSnapshot {
+                    id: header_id,
+                    created_at_ms,
+                    metadata,
+                    entries: Vec::new(),
+                    active_leaf: None,
+                });
+            }
+            DiskRecord::Entry { entry, .. } => {
+                let current =
+                    snapshot
+                        .as_mut()
+                        .ok_or_else(|| SessionError::InvalidRecordSequence {
+                            path: path.to_path_buf(),
+                            line: line_number,
+                            message: "entry appears before header".into(),
+                        })?;
+                if self.seen_entry_ids.contains(&entry.id) {
+                    return Err(SessionError::InvalidRecordSequence {
+                        path: path.to_path_buf(),
+                        line: line_number,
+                        message: format!("duplicate entry ID {}", entry.id),
+                    });
+                }
+                if let Some(parent_id) = entry.parent_id
+                    && !self.seen_entry_ids.contains(&parent_id)
+                {
+                    return Err(SessionError::InvalidRecordSequence {
+                        path: path.to_path_buf(),
+                        line: line_number,
+                        message: format!("parent entry {parent_id} is missing or appears later"),
+                    });
+                }
+                self.seen_entry_ids.insert(entry.id);
+                current.entries.push(entry);
+            }
+            DiskRecord::ActiveLeaf { entry_id, .. } => {
+                let current =
+                    snapshot
+                        .as_mut()
+                        .ok_or_else(|| SessionError::InvalidRecordSequence {
+                            path: path.to_path_buf(),
+                            line: line_number,
+                            message: "active-leaf record appears before header".into(),
+                        })?;
+                if let Some(entry_id) = entry_id
+                    && !self.seen_entry_ids.contains(&entry_id)
+                {
+                    return Err(SessionError::InvalidRecordSequence {
+                        path: path.to_path_buf(),
+                        line: line_number,
+                        message: format!("active leaf {entry_id} does not exist"),
+                    });
+                }
+                current.active_leaf = entry_id;
+                self.saw_head = true;
+            }
+        }
+        Ok(RecordLine::Applied)
+    }
+
+    /// Check that the sequence read so far is a complete session.
+    fn finish(
+        &self,
+        snapshot: Option<SessionSnapshot>,
+        path: &Path,
+    ) -> Result<SessionSnapshot, SessionError> {
+        let snapshot = snapshot.ok_or_else(|| SessionError::InvalidRecordSequence {
+            path: path.to_path_buf(),
+            line: 1,
+            message: "session file is empty".into(),
+        })?;
+        if !self.saw_head {
+            return Err(SessionError::InvalidRecordSequence {
+                path: path.to_path_buf(),
+                line: self.line_number,
+                message: "active-leaf record is missing".into(),
+            });
+        }
+        Ok(snapshot)
+    }
+}
+
+/// The last bytes of one line, kept to recognize where a parsed prefix ends.
+fn line_tail(line: &str) -> Vec<u8> {
+    let bytes = line.as_bytes();
+    bytes[bytes.len().saturating_sub(PARSED_TAIL_CHECK_BYTES)..].to_vec()
 }
 
 #[derive(Debug, Error)]
@@ -2727,5 +3080,210 @@ mod tests {
             matches!(error, SessionError::SessionNotFound(id) if id == remove.id),
             "deleting twice reports the missing session: {error}"
         );
+    }
+
+    #[test]
+    fn shared_loads_reuse_an_unchanged_file_and_extend_a_grown_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        store.append(session.id, "message", json!("first")).unwrap();
+
+        let first = store.load_shared(session.id).unwrap();
+        let again = store.load_shared(session.id).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "an unchanged file is not parsed again"
+        );
+        drop((first, again));
+
+        // Another store instance appends, so this store learns of the new
+        // lines only from the file and parses just those.
+        let other = SessionStore::from_data_dir(directory.path());
+        other
+            .append(session.id, "message", json!("second"))
+            .unwrap();
+        let extended = store.load_shared(session.id).unwrap();
+        assert_eq!(*extended, store.load_unlocked(session.id).unwrap());
+        assert_eq!(extended.entries.len(), 2);
+        assert_eq!(extended.active_leaf, Some(extended.entries[1].id));
+
+        // An owning load reuses the cached copy and returns the same session.
+        assert_eq!(store.load(session.id).unwrap(), *extended);
+    }
+
+    #[test]
+    fn shared_loads_reparse_a_replaced_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store
+            .create(SessionMetadata::new(json!({"name": "first"})))
+            .unwrap();
+        store.append(session.id, "message", json!("entry")).unwrap();
+        assert_eq!(
+            store.load_shared(session.id).unwrap().display_name(),
+            Some("first")
+        );
+
+        // The rename rewrites the header and the append grows the file, so
+        // only a full parse sees both.
+        let other = SessionStore::from_data_dir(directory.path());
+        other.set_display_name(session.id, "renamed").unwrap();
+        other.append(session.id, "message", json!("later")).unwrap();
+        let reloaded = store.load_shared(session.id).unwrap();
+        assert_eq!(reloaded.display_name(), Some("renamed"));
+        assert_eq!(*reloaded, store.load_unlocked(session.id).unwrap());
+    }
+
+    #[test]
+    fn shared_loads_keep_ignoring_a_torn_tail_until_it_is_repaired() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        store.append(session.id, "message", json!("first")).unwrap();
+        let path = store.session_path(session.id);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"type\":\"entry\",\"version\":1")
+            .unwrap();
+        drop(file);
+
+        assert_eq!(store.load_shared(session.id).unwrap().entries.len(), 1);
+        assert_eq!(store.load_shared(session.id).unwrap().entries.len(), 1);
+
+        let other = SessionStore::from_data_dir(directory.path());
+        other
+            .append(session.id, "message", json!("second"))
+            .unwrap();
+        let repaired = store.load_shared(session.id).unwrap();
+        assert_eq!(repaired.entries.len(), 2);
+        assert_eq!(*repaired, store.load_unlocked(session.id).unwrap());
+    }
+
+    #[test]
+    fn a_clean_load_lets_the_next_append_skip_reading_the_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer = SessionStore::from_data_dir(directory.path());
+        let session = writer.create(SessionMetadata::empty()).unwrap();
+        writer
+            .append(session.id, "message", json!("first"))
+            .unwrap();
+
+        let reader = SessionStore::from_data_dir(directory.path());
+        let loaded = reader.load(session.id).unwrap();
+        let known = reader
+            .append_to_known_file(session.id, "message", &json!("second"))
+            .unwrap()
+            .expect("the loaded file is known to the reader");
+        assert_eq!(known.index, 1);
+        assert_eq!(known.entry.parent_id, loaded.active_leaf);
+        let reloaded = writer.load(session.id).unwrap();
+        assert_eq!(reloaded.entries.len(), 2);
+        assert_eq!(reloaded.active_leaf, Some(known.entry.id));
+    }
+
+    #[test]
+    fn summaries_match_the_loaded_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store
+            .create(SessionMetadata::new(json!({
+                "name": "summarized",
+                "cwd": "/work/project",
+                "parentSession": "parent-id",
+            })))
+            .unwrap();
+        let root = store
+            .append(
+                session.id,
+                "message",
+                json!({
+                    "type": "user_at",
+                    "payload": {"text": "branch\n  root", "timestamp": 1},
+                    "vanoraRpcBash": false,
+                }),
+            )
+            .unwrap();
+        // This entry is left off the active branch by the fork below, so its
+        // current creation time must not count as the last message time.
+        store
+            .append(
+                session.id,
+                "message",
+                json!({"type": "user", "payload": "rpc bash", "vanoraRpcBash": true}),
+            )
+            .unwrap();
+        store.fork(session.id, root.id).unwrap();
+        store
+            .append(
+                session.id,
+                "message",
+                json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "   ",
+                        "replay": {
+                            "timestamp": 1_700_000_100_000u64,
+                            "content": [
+                                {"type": "toolCall", "arguments": {"text": "ignored"}},
+                                {"type": "text", "text": " "},
+                                {"type": "text", "text": "replayed   answer"},
+                            ],
+                        },
+                    },
+                }),
+            )
+            .unwrap();
+        store
+            .append(session.id, "goal_state", json!({"text": "not a message"}))
+            .unwrap();
+        store
+            .append(
+                session.id,
+                "message",
+                json!({"type": "user_with_images", "text": "own text", "timestamp": 5}),
+            )
+            .unwrap();
+
+        let snapshot = store.load(session.id).unwrap();
+        let summary = store.session_summary(session.id).unwrap();
+        assert_eq!(summary.id, session.id);
+        assert_eq!(summary.created_at_ms, snapshot.created_at_ms);
+        assert_eq!(summary.display_name.as_deref(), snapshot.display_name());
+        assert_eq!(summary.entry_count, snapshot.entries.len());
+        assert_eq!(summary.active_leaf, snapshot.active_leaf);
+        assert_eq!(summary.cwd.as_deref(), Some("/work/project"));
+        assert_eq!(summary.parent_session.as_deref(), snapshot.parent_session());
+        assert_eq!(
+            summary.first_message_preview,
+            snapshot.first_message_preview()
+        );
+        assert_eq!(summary.last_message_at_ms, snapshot.last_message_at_ms());
+        assert_eq!(
+            summary.first_message_preview.as_deref(),
+            Some("branch root")
+        );
+        assert_eq!(summary.last_message_at_ms, Some(1_700_000_100_000));
+
+        // Without user text on the branch, the preview falls back to the first
+        // assistant text, including text found only in the replay record.
+        let assistant_only = store.create(SessionMetadata::empty()).unwrap();
+        store
+            .append(
+                assistant_only.id,
+                "message",
+                json!({"type": "assistant", "payload": {"replay": {"content": [{"type": "text", "text": "from replay"}]}}}),
+            )
+            .unwrap();
+        let snapshot = store.load(assistant_only.id).unwrap();
+        let summary = store.session_summary(assistant_only.id).unwrap();
+        assert_eq!(
+            summary.first_message_preview.as_deref(),
+            Some("from replay")
+        );
+        assert_eq!(
+            summary.first_message_preview,
+            snapshot.first_message_preview()
+        );
+        assert_eq!(summary.last_message_at_ms, snapshot.last_message_at_ms());
     }
 }

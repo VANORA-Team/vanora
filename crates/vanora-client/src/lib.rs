@@ -43,7 +43,7 @@ pub use durable::{
     RemoteDurableAbortResult, RemoteDurableEntriesPage, RemoteDurableEntry,
     RemoteDurableSignalDelivery, RemoteDurableSignalResult, RemoteDurableSubmission,
     RemoteDurableTask, RemoteDurableTaskAdmission, RemoteDurableTaskKind,
-    RemoteDurableTaskSubmission,
+    RemoteDurableTaskSubmission, RemoteDurableTasksPage,
 };
 
 /// An HTTP error returned by a Vanora API request or WebSocket handshake.

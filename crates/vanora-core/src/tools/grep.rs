@@ -6,18 +6,23 @@ use super::{
 };
 use crate::{
     CancellationToken,
-    tool_fs::{ToolWalkStreamEvent, ToolWorkspace},
+    tool_fs::{ToolPath, ToolWalkStreamEvent, ToolWorkspace},
 };
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream, stream::BoxStream};
 use globset::{GlobBuilder, GlobMatcher};
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
+use std::{collections::VecDeque, path::Path};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const MAX_GREP_LINE_CHARS: usize = 500;
 
 pub(super) const MAX_GREP_LINE_BYTES: usize = 1024 * 1024;
+
+/// Read buffer for scanning a file. Larger than the usual 8 KiB so a scan makes
+/// fewer reads; for the async backend each read is a blocking-pool round trip.
+const GREP_READ_BUFFER_BYTES: usize = 64 * 1024;
 
 pub(super) async fn grep_files(
     input: &Value,
@@ -130,16 +135,20 @@ pub(super) async fn grep_files(
         bail!("Operation aborted");
     }
 
-    let mut output = SearchOutput::default();
-    let mut match_count = 0usize;
-    let mut match_limit_reached = false;
-    let mut lines_truncated = false;
-    let mut overlong_lines_skipped = 0usize;
-    let mut stop_search = false;
-    let mut last_match_path = String::new();
-    let mut last_match_trailing_end = 0u64;
+    let mut search = GrepSearch {
+        matcher,
+        context,
+        effective_limit,
+        output: SearchOutput::default(),
+        match_count: 0,
+        match_limit_reached: false,
+        lines_truncated: false,
+        overlong_lines_skipped: 0,
+        last_match_path: String::new(),
+        last_match_trailing_end: 0,
+    };
 
-    'files: while let Some(event) = files.next().await {
+    while let Some(event) = files.next().await {
         let (file_path, display_path) = match event? {
             GrepWalkEvent::File { path, display } => (path, display),
             GrepWalkEvent::Skip => continue,
@@ -158,197 +167,43 @@ pub(super) async fn grep_files(
         if cancellation.is_cancelled() {
             bail!("Operation aborted");
         }
-        let file = workspace
-            .file_system
-            .open_read(&file_path)
-            .await
-            .with_context(|| format!("read {display_path}"))?;
-        let mut reader = BufReader::new(file.reader);
-        let is_binary = reader
-            .fill_buf()
-            .await
-            .with_context(|| format!("read {display_path}"))?
-            .iter()
-            .take(1024)
-            .any(|byte| *byte == 0);
-        if is_binary {
-            continue;
-        }
-        let mut line_buffer = Vec::new();
-        let mut line_number = 0u64;
-        let mut last_output_line = 0u64;
-        let mut trailing_end = 0u64;
-        let mut before_context = std::collections::VecDeque::<(u64, String)>::new();
-        let mut pending_context = Vec::<(u64, String)>::new();
-        let mut confirming_context = false;
-
-        loop {
-            if cancellation.is_cancelled() {
-                bail!("Operation aborted");
+        let outcome = match workspace.file_system.local_path(&file_path) {
+            Some(local_path) => {
+                // Scan a native file on the blocking pool with std I/O: one
+                // handoff per file instead of one per buffered async read. The
+                // search state moves to the worker and back with the result.
+                let task_cancellation = cancellation.clone();
+                let mut task = tokio::task::spawn_blocking(move || {
+                    let outcome =
+                        search.search_local_file(&local_path, &display_path, &task_cancellation);
+                    (search, outcome)
+                });
+                let (returned, outcome) = tokio::select! {
+                    _ = cancellation.cancelled() => bail!("Operation aborted"),
+                    joined = &mut task => joined.context("grep search task failed")?,
+                };
+                search = returned;
+                outcome?
             }
-            match read_grep_line(&mut reader, &mut line_buffer, cancellation)
-                .await
-                .with_context(|| format!("read {display_path}"))?
-            {
-                GrepLineRead::Eof => break,
-                GrepLineRead::Line => {}
-                GrepLineRead::Skipped => {
-                    line_number = line_number.saturating_add(1);
-                    overlong_lines_skipped = overlong_lines_skipped.saturating_add(1);
-                    continue;
-                }
+            None => {
+                search
+                    .search_streamed_file(workspace, &file_path, &display_path, cancellation)
+                    .await?
             }
-            line_number = line_number.saturating_add(1);
-            if line_buffer.last() == Some(&b'\n') {
-                line_buffer.pop();
-                if line_buffer.last() == Some(&b'\r') {
-                    line_buffer.pop();
-                }
-            }
-            let line = String::from_utf8_lossy(&line_buffer).into_owned();
-            let is_match = matcher.is_match(&line);
-            let context_line = if context > 0 {
-                truncate_grep_line(&line).0
-            } else {
-                String::new()
-            };
-
-            if confirming_context {
-                output.push_grep_line(
-                    &display_path,
-                    line_number,
-                    &line,
-                    false,
-                    &mut lines_truncated,
-                );
-                last_output_line = line_number;
-                if line_number >= last_match_trailing_end {
-                    stop_search = true;
-                    break;
-                }
-                continue;
-            }
-
-            if match_count >= effective_limit && is_match {
-                match_limit_reached = true;
-                if display_path == last_match_path && line_number <= trailing_end {
-                    for (number, text) in pending_context.drain(..) {
-                        output.push_grep_line(
-                            &display_path,
-                            number,
-                            &text,
-                            false,
-                            &mut lines_truncated,
-                        );
-                        last_output_line = number;
-                    }
-                    if line_number > last_output_line {
-                        output.push_grep_line(
-                            &display_path,
-                            line_number,
-                            &context_line,
-                            false,
-                            &mut lines_truncated,
-                        );
-                        last_output_line = line_number;
-                    }
-                    confirming_context = true;
-                    if line_number >= last_match_trailing_end {
-                        stop_search = true;
-                        break;
-                    }
-                    continue;
-                }
-                break 'files;
-            }
-
-            if is_match {
-                for (number, text) in pending_context.drain(..) {
-                    output.push_grep_line(
-                        &display_path,
-                        number,
-                        &text,
-                        false,
-                        &mut lines_truncated,
-                    );
-                    last_output_line = number;
-                }
-                if context > 0 {
-                    for (number, text) in &before_context {
-                        if *number > last_output_line && *number < line_number {
-                            output.push_grep_line(
-                                &display_path,
-                                *number,
-                                text,
-                                false,
-                                &mut lines_truncated,
-                            );
-                            last_output_line = *number;
-                        }
-                    }
-                }
-                output.push_grep_line(
-                    &display_path,
-                    line_number,
-                    &line,
-                    true,
-                    &mut lines_truncated,
-                );
-                last_output_line = line_number;
-                match_count += 1;
-                trailing_end = line_number.saturating_add(context as u64);
-                last_match_path.clone_from(&display_path);
-                last_match_trailing_end = trailing_end;
-            } else if match_count > 0
-                && display_path == last_match_path
-                && line_number <= trailing_end
-            {
-                pending_context.push((line_number, context_line.clone()));
-            } else if !pending_context.is_empty() {
-                for (number, text) in pending_context.drain(..) {
-                    output.push_grep_line(
-                        &display_path,
-                        number,
-                        &text,
-                        false,
-                        &mut lines_truncated,
-                    );
-                    last_output_line = number;
-                }
-            }
-
-            if context > 0 {
-                before_context.push_back((line_number, context_line));
-                while before_context.len() > context {
-                    before_context.pop_front();
-                }
-            }
-            if match_count >= effective_limit
-                && display_path == last_match_path
-                && line_number > trailing_end
-            {
-                for (number, text) in pending_context.drain(..) {
-                    output.push_grep_line(
-                        &display_path,
-                        number,
-                        &text,
-                        false,
-                        &mut lines_truncated,
-                    );
-                    last_output_line = number;
-                }
-            }
-        }
-        for (number, text) in pending_context.drain(..) {
-            output.push_grep_line(&display_path, number, &text, false, &mut lines_truncated);
-            last_output_line = number;
-        }
-        let _ = last_output_line;
-        if stop_search {
+        };
+        if matches!(outcome, GrepFileOutcome::Stop) {
             break;
         }
     }
 
+    let GrepSearch {
+        output,
+        match_count,
+        match_limit_reached,
+        lines_truncated,
+        overlong_lines_skipped,
+        ..
+    } = search;
     if match_count == 0 {
         let mut notices = Vec::new();
         if walk_truncated {
@@ -466,6 +321,351 @@ where
                 GrepLineRead::Line
             });
         }
+    }
+}
+
+/// Blocking counterpart of [`read_grep_line`] for files scanned with std I/O.
+fn read_grep_line_blocking(
+    reader: &mut impl std::io::BufRead,
+    line_buffer: &mut Vec<u8>,
+    cancellation: &CancellationToken,
+) -> Result<GrepLineRead> {
+    line_buffer.clear();
+    let mut skipped = false;
+    loop {
+        // An overlong line can span many reads; stay responsive to abort.
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        let available = reader.fill_buf().context("read grep line")?;
+        if available.is_empty() {
+            return Ok(if skipped {
+                GrepLineRead::Skipped
+            } else if line_buffer.is_empty() {
+                GrepLineRead::Eof
+            } else {
+                GrepLineRead::Line
+            });
+        }
+
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let chunk_len = newline.map_or(available.len(), |index| index + 1);
+        if !skipped && line_buffer.len().saturating_add(chunk_len) > MAX_GREP_LINE_BYTES {
+            skipped = true;
+            line_buffer.clear();
+        }
+        if !skipped {
+            line_buffer.extend_from_slice(&available[..chunk_len]);
+        }
+        reader.consume(chunk_len);
+
+        if newline.is_some() {
+            return Ok(if skipped {
+                GrepLineRead::Skipped
+            } else {
+                GrepLineRead::Line
+            });
+        }
+    }
+}
+
+/// Search state that spans files: the output so far and the limits that end
+/// the search.
+struct GrepSearch {
+    matcher: Regex,
+    context: usize,
+    effective_limit: usize,
+    output: SearchOutput,
+    match_count: usize,
+    match_limit_reached: bool,
+    lines_truncated: bool,
+    overlong_lines_skipped: usize,
+    last_match_path: String,
+    last_match_trailing_end: u64,
+}
+
+/// Whether the search goes on to the next file.
+enum GrepFileOutcome {
+    Continue,
+    Stop,
+}
+
+/// What the scan of a file does after one line.
+enum GrepLineStep {
+    Next,
+    /// The trailing context of the last counted match is complete: flush the
+    /// file's pending context, then stop the search.
+    Finish,
+    /// A match past the limit fell outside any trailing context: stop the
+    /// search without flushing pending context.
+    Abandon,
+}
+
+/// Line state for the file being scanned. Context lines are kept as raw bytes
+/// and decoded only if they are output.
+struct GrepFileScan<'a> {
+    display_path: &'a str,
+    line_number: u64,
+    last_output_line: u64,
+    trailing_end: u64,
+    before_context: VecDeque<(u64, Vec<u8>)>,
+    pending_context: Vec<(u64, Vec<u8>)>,
+    confirming_context: bool,
+}
+
+impl<'a> GrepFileScan<'a> {
+    fn new(display_path: &'a str) -> Self {
+        Self {
+            display_path,
+            line_number: 0,
+            last_output_line: 0,
+            trailing_end: 0,
+            before_context: VecDeque::new(),
+            pending_context: Vec::new(),
+            confirming_context: false,
+        }
+    }
+}
+
+impl GrepSearch {
+    /// Scan a native file with blocking std I/O. Callers run this on the
+    /// blocking pool.
+    fn search_local_file(
+        &mut self,
+        path: &Path,
+        display_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<GrepFileOutcome> {
+        use std::io::BufRead;
+
+        // Match the errors of the local backend's `open_read`, which this
+        // replaces for native paths.
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("open {} as UTF-8 text", path.display()))
+            .with_context(|| format!("read {display_path}"))?;
+        file.metadata()
+            .with_context(|| format!("inspect {}", path.display()))
+            .with_context(|| format!("read {display_path}"))?;
+        let mut reader = std::io::BufReader::with_capacity(GREP_READ_BUFFER_BYTES, file);
+        let is_binary = reader
+            .fill_buf()
+            .with_context(|| format!("read {display_path}"))?
+            .iter()
+            .take(1024)
+            .any(|byte| *byte == 0);
+        if is_binary {
+            return Ok(GrepFileOutcome::Continue);
+        }
+        let mut file_scan = GrepFileScan::new(display_path);
+        let mut line_buffer = Vec::new();
+        loop {
+            if cancellation.is_cancelled() {
+                bail!("Operation aborted");
+            }
+            match read_grep_line_blocking(&mut reader, &mut line_buffer, cancellation)
+                .with_context(|| format!("read {display_path}"))?
+            {
+                GrepLineRead::Eof => break,
+                GrepLineRead::Line => {}
+                GrepLineRead::Skipped => {
+                    self.skip_line(&mut file_scan);
+                    continue;
+                }
+            }
+            match self.scan_line(&mut file_scan, &mut line_buffer) {
+                GrepLineStep::Next => {}
+                GrepLineStep::Finish => {
+                    self.flush_pending(&mut file_scan);
+                    return Ok(GrepFileOutcome::Stop);
+                }
+                GrepLineStep::Abandon => return Ok(GrepFileOutcome::Stop),
+            }
+        }
+        self.flush_pending(&mut file_scan);
+        Ok(GrepFileOutcome::Continue)
+    }
+
+    /// Scan a file through the workspace backend's async reader, for backends
+    /// without native paths.
+    async fn search_streamed_file(
+        &mut self,
+        workspace: &ToolWorkspace,
+        path: &ToolPath,
+        display_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<GrepFileOutcome> {
+        let file = workspace
+            .file_system
+            .open_read(path)
+            .await
+            .with_context(|| format!("read {display_path}"))?;
+        let mut reader = BufReader::with_capacity(GREP_READ_BUFFER_BYTES, file.reader);
+        let is_binary = reader
+            .fill_buf()
+            .await
+            .with_context(|| format!("read {display_path}"))?
+            .iter()
+            .take(1024)
+            .any(|byte| *byte == 0);
+        if is_binary {
+            return Ok(GrepFileOutcome::Continue);
+        }
+        let mut file_scan = GrepFileScan::new(display_path);
+        let mut line_buffer = Vec::new();
+        loop {
+            if cancellation.is_cancelled() {
+                bail!("Operation aborted");
+            }
+            match read_grep_line(&mut reader, &mut line_buffer, cancellation)
+                .await
+                .with_context(|| format!("read {display_path}"))?
+            {
+                GrepLineRead::Eof => break,
+                GrepLineRead::Line => {}
+                GrepLineRead::Skipped => {
+                    self.skip_line(&mut file_scan);
+                    continue;
+                }
+            }
+            match self.scan_line(&mut file_scan, &mut line_buffer) {
+                GrepLineStep::Next => {}
+                GrepLineStep::Finish => {
+                    self.flush_pending(&mut file_scan);
+                    return Ok(GrepFileOutcome::Stop);
+                }
+                GrepLineStep::Abandon => return Ok(GrepFileOutcome::Stop),
+            }
+        }
+        self.flush_pending(&mut file_scan);
+        Ok(GrepFileOutcome::Continue)
+    }
+
+    fn skip_line(&mut self, file: &mut GrepFileScan<'_>) {
+        file.line_number = file.line_number.saturating_add(1);
+        self.overlong_lines_skipped = self.overlong_lines_skipped.saturating_add(1);
+    }
+
+    fn push_line(&mut self, path: &str, line_number: u64, text: &str, is_match: bool) {
+        self.output
+            .push_grep_line(path, line_number, text, is_match, &mut self.lines_truncated);
+    }
+
+    /// The text recorded for a context line: the line truncated for display,
+    /// or nothing when no context was requested.
+    fn context_text(&self, line: &[u8]) -> String {
+        if self.context > 0 {
+            truncate_grep_line(&String::from_utf8_lossy(line)).0
+        } else {
+            String::new()
+        }
+    }
+
+    fn flush_pending(&mut self, file: &mut GrepFileScan<'_>) {
+        for (number, line) in file.pending_context.drain(..) {
+            let text = self.context_text(&line);
+            self.push_line(file.display_path, number, &text, false);
+            file.last_output_line = number;
+        }
+    }
+
+    /// Process one line read from the file, without its trailing newline
+    /// stripped yet.
+    fn scan_line(
+        &mut self,
+        file: &mut GrepFileScan<'_>,
+        line_buffer: &mut Vec<u8>,
+    ) -> GrepLineStep {
+        file.line_number = file.line_number.saturating_add(1);
+        if line_buffer.last() == Some(&b'\n') {
+            line_buffer.pop();
+            if line_buffer.last() == Some(&b'\r') {
+                line_buffer.pop();
+            }
+        }
+        let bytes: &[u8] = line_buffer;
+        // Valid UTF-8 is matched in place; only an invalid line is copied
+        // with replacement characters, as the matcher has always seen it.
+        let line = String::from_utf8_lossy(bytes);
+        let is_match = self.matcher.is_match(&line);
+        let line_number = file.line_number;
+        let display_path = file.display_path;
+
+        if file.confirming_context {
+            self.push_line(display_path, line_number, &line, false);
+            file.last_output_line = line_number;
+            if line_number >= self.last_match_trailing_end {
+                return GrepLineStep::Finish;
+            }
+            return GrepLineStep::Next;
+        }
+
+        if self.match_count >= self.effective_limit && is_match {
+            self.match_limit_reached = true;
+            if display_path == self.last_match_path && line_number <= file.trailing_end {
+                self.flush_pending(file);
+                if line_number > file.last_output_line {
+                    let text = self.context_text(bytes);
+                    self.push_line(display_path, line_number, &text, false);
+                    file.last_output_line = line_number;
+                }
+                file.confirming_context = true;
+                if line_number >= self.last_match_trailing_end {
+                    return GrepLineStep::Finish;
+                }
+                return GrepLineStep::Next;
+            }
+            return GrepLineStep::Abandon;
+        }
+
+        if is_match {
+            self.flush_pending(file);
+            if self.context > 0 {
+                for (number, context_line) in &file.before_context {
+                    if *number > file.last_output_line && *number < line_number {
+                        let text = self.context_text(context_line);
+                        self.push_line(display_path, *number, &text, false);
+                        file.last_output_line = *number;
+                    }
+                }
+            }
+            self.push_line(display_path, line_number, &line, true);
+            file.last_output_line = line_number;
+            self.match_count += 1;
+            file.trailing_end = line_number.saturating_add(self.context as u64);
+            self.last_match_path.clear();
+            self.last_match_path.push_str(display_path);
+            self.last_match_trailing_end = file.trailing_end;
+        } else if self.match_count > 0
+            && display_path == self.last_match_path
+            && line_number <= file.trailing_end
+        {
+            file.pending_context.push((line_number, bytes.to_vec()));
+        } else if !file.pending_context.is_empty() {
+            self.flush_pending(file);
+        }
+
+        if self.context > 0 {
+            // Reuse the evicted line's buffer, so a steady scan with context
+            // does not allocate per line.
+            let mut slot = if file.before_context.len() >= self.context {
+                file.before_context
+                    .pop_front()
+                    .map(|(_, evicted)| evicted)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            slot.clear();
+            slot.extend_from_slice(bytes);
+            file.before_context.push_back((line_number, slot));
+        }
+        if self.match_count >= self.effective_limit
+            && display_path == self.last_match_path
+            && line_number > file.trailing_end
+        {
+            self.flush_pending(file);
+        }
+        GrepLineStep::Next
     }
 }
 
@@ -635,4 +835,74 @@ fn validate_grep_fields(input: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn grep_file(contents: &[u8], input: Value) -> Result<(String, Option<Value>)> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("f.txt"), contents)?;
+        let workspace = ToolWorkspace::local(directory.path())?;
+        grep_files(&input, &workspace, &CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn context_lines_surround_each_match_once() -> Result<()> {
+        let contents = b"alpha\nneedle one\nbeta\ngamma\ndelta\nneedle two\nepsilon\n";
+
+        let (content, details) = grep_file(
+            contents,
+            json!({"pattern": "needle", "path": "f.txt", "context": 1}),
+        )
+        .await?;
+
+        assert_eq!(
+            content,
+            "f.txt-1- alpha\nf.txt:2: needle one\nf.txt-3- beta\nf.txt-5- delta\nf.txt:6: needle two\nf.txt-7- epsilon"
+        );
+        assert!(details.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_match_past_the_limit_inside_trailing_context_is_shown_as_context() -> Result<()> {
+        let contents = b"needle a\nneedle b\nafter\n";
+
+        let (content, details) = grep_file(
+            contents,
+            json!({"pattern": "needle", "path": "f.txt", "context": 1, "limit": 1}),
+        )
+        .await?;
+
+        assert_eq!(
+            content,
+            "f.txt:1: needle a\nf.txt-2- needle b\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]"
+        );
+        assert_eq!(details, Some(json!({"matchLimitReached": 1})));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_is_matched_as_replacement_characters() -> Result<()> {
+        let (content, _) =
+            grep_file(b"ab\xffcd\n", json!({"pattern": "b.c", "path": "f.txt"})).await?;
+
+        assert_eq!(content, "f.txt:1: ab\u{fffd}cd");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn binary_files_are_skipped() -> Result<()> {
+        let (content, details) = grep_file(
+            b"needle\0binary\n",
+            json!({"pattern": "needle", "path": "f.txt"}),
+        )
+        .await?;
+
+        assert_eq!(content, "No matches found");
+        assert!(details.is_none());
+        Ok(())
+    }
 }

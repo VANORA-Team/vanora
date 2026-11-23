@@ -11,7 +11,9 @@ use crate::rpc_request_store::{
     ExistingRequestState, PersistentClaim, RPC_REQUEST_LEDGER_CAPACITY, RPC_REQUEST_LEDGER_TTL,
     RpcRequestStore,
 };
-use crate::sessions::{SessionHandle, WorkerReply, enqueue_worker_request};
+use crate::sessions::{
+    SessionHandle, WorkerReply, enqueue_owned_worker_request, enqueue_worker_request,
+};
 use crate::sync::mutex_lock;
 
 use crate::sessions::receive_worker_reply;
@@ -37,13 +39,25 @@ pub(crate) struct SessionRuntimeStore {
 pub(crate) struct RpcRequestLedgerState {
     entries: HashMap<String, RpcRequestEntry>,
     cached_response_bytes: usize,
+    /// Source of [`RpcRequestEntry::claim`] identifiers.
+    next_claim: u64,
 }
 
 struct RpcRequestEntry {
     fingerprint: [u8; 32],
+    /// The claim that created this entry, so a claim the database rejects
+    /// removes only its own placeholder.
+    claim: u64,
     completed_at: Option<Instant>,
     response_bytes: usize,
     completion: watch::Sender<Option<CachedRpcOutcome>>,
+}
+
+/// The in-memory half of a claim.
+enum MemoryClaim {
+    Decided(RpcRequestClaim),
+    /// A placeholder now reserves the request ID while the database decides.
+    Pending(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -60,11 +74,87 @@ pub(crate) enum RpcRequestClaim {
 }
 
 impl RpcRequestLedger {
-    pub(crate) fn claim(
+    /// Claim `request_id` for one execution.
+    ///
+    /// The ledger lock is released while the database records the claim, so
+    /// a slow durable write never blocks this session's other claims or
+    /// completions. A placeholder reserves the ID meanwhile: a concurrent
+    /// duplicate waits on it and receives the same outcome as this claim.
+    pub(crate) async fn claim(
         &self,
         request_id: &str,
         fingerprint: [u8; 32],
     ) -> std::result::Result<RpcRequestClaim, String> {
+        let claim = match self.claim_in_memory(request_id, fingerprint) {
+            MemoryClaim::Decided(claim) => return Ok(claim),
+            MemoryClaim::Pending(claim) => claim,
+        };
+        let Some(persistent) = self.persistent.clone() else {
+            return Ok(RpcRequestClaim::New);
+        };
+        let persisted_request_id = request_id.to_owned();
+        let persisted = crate::store_thread::run(move || {
+            persistent
+                .store
+                .claim(persistent.session_id, &persisted_request_id, fingerprint)
+        })
+        .await
+        .and_then(|claim| claim)
+        .map_err(|error| format!("{error:#}"));
+        let (decided, waiter_failure) = match persisted {
+            Ok(PersistentClaim::New) => return Ok(RpcRequestClaim::New),
+            Ok(PersistentClaim::Conflict) => (
+                Ok(RpcRequestClaim::Conflict),
+                rpc_request_conflict_message(request_id),
+            ),
+            Ok(PersistentClaim::Full) => (Ok(RpcRequestClaim::Full), rpc_request_full_message()),
+            Ok(PersistentClaim::Existing {
+                fingerprint: stored_fingerprint,
+                ..
+            }) if stored_fingerprint != fingerprint => (
+                Ok(RpcRequestClaim::Conflict),
+                rpc_request_conflict_message(request_id),
+            ),
+            Ok(PersistentClaim::Existing {
+                state: existing_state,
+                ..
+            }) => {
+                let reason = match existing_state {
+                    ExistingRequestState::CompletedWithoutCachedResponse => {
+                        "this request already completed; its response is no longer cached, and it was not re-executed; inspect session history or issue a read-only query with a new requestId"
+                    }
+                    ExistingRequestState::OutcomeUnknownAfterRestart => {
+                        "this request was in flight before a server restart; its outcome is unknown and it was not re-executed; inspect session history before submitting new work"
+                    }
+                };
+                let (completion, receiver) =
+                    watch::channel(Some(CachedRpcOutcome::Failure(reason.to_owned())));
+                drop(completion);
+                (Ok(RpcRequestClaim::Existing(receiver)), reason.to_owned())
+            }
+            Err(error) => (Err(error.clone()), error),
+        };
+        self.reject_pending_claim(request_id, claim, waiter_failure);
+        decided
+    }
+
+    /// Drop the placeholder of a claim the database refused, so it does not
+    /// outlive the claim, and give duplicates that waited on it the same answer.
+    fn reject_pending_claim(&self, request_id: &str, claim: u64, failure: String) {
+        let mut state = mutex_lock(&self.state);
+        if state
+            .entries
+            .get(request_id)
+            .is_some_and(|entry| entry.claim == claim)
+            && let Some(entry) = state.entries.remove(request_id)
+        {
+            entry
+                .completion
+                .send_replace(Some(CachedRpcOutcome::Failure(failure)));
+        }
+    }
+
+    fn claim_in_memory(&self, request_id: &str, fingerprint: [u8; 32]) -> MemoryClaim {
         let now = Instant::now();
         let mut state = mutex_lock(&self.state);
         let expired = state
@@ -84,82 +174,64 @@ impl RpcRequestLedger {
         }
 
         if let Some(entry) = state.entries.get(request_id) {
-            return Ok(if entry.fingerprint == fingerprint {
+            return MemoryClaim::Decided(if entry.fingerprint == fingerprint {
                 RpcRequestClaim::Existing(entry.completion.subscribe())
             } else {
                 RpcRequestClaim::Conflict
             });
         }
-
-        match &self.persistent {
-            Some(persistent) => match persistent
-                .store
-                .claim(persistent.session_id, request_id, fingerprint)
-                .map_err(|error| format!("{error:#}"))?
-            {
-                PersistentClaim::New => {}
-                PersistentClaim::Conflict => return Ok(RpcRequestClaim::Conflict),
-                PersistentClaim::Full => return Ok(RpcRequestClaim::Full),
-                PersistentClaim::Existing {
-                    fingerprint: stored_fingerprint,
-                    state: existing_state,
-                } => {
-                    if stored_fingerprint != fingerprint {
-                        return Ok(RpcRequestClaim::Conflict);
-                    }
-                    let reason = match existing_state {
-                        ExistingRequestState::CompletedWithoutCachedResponse => {
-                            "this request already completed; its response is no longer cached, and it was not re-executed; inspect session history or issue a read-only query with a new requestId"
-                        }
-                        ExistingRequestState::OutcomeUnknownAfterRestart => {
-                            "this request was in flight before a server restart; its outcome is unknown and it was not re-executed; inspect session history before submitting new work"
-                        }
-                    };
-                    let (completion, receiver) =
-                        watch::channel(Some(CachedRpcOutcome::Failure(reason.to_owned())));
-                    drop(completion);
-                    return Ok(RpcRequestClaim::Existing(receiver));
-                }
-            },
-            None if state.entries.len() >= RPC_REQUEST_LEDGER_CAPACITY => {
-                return Ok(RpcRequestClaim::Full);
-            }
-            None => {}
+        if self.persistent.is_none() && state.entries.len() >= RPC_REQUEST_LEDGER_CAPACITY {
+            return MemoryClaim::Decided(RpcRequestClaim::Full);
         }
 
+        state.next_claim = state.next_claim.wrapping_add(1);
+        let claim = state.next_claim;
         let (completion, _) = watch::channel(None);
         state.entries.insert(
             request_id.to_owned(),
             RpcRequestEntry {
                 fingerprint,
+                claim,
                 completed_at: None,
                 response_bytes: 0,
                 completion,
             },
         );
-        Ok(RpcRequestClaim::New)
+        MemoryClaim::Pending(claim)
     }
 
-    fn complete(
+    async fn complete(
         &self,
         request_id: &str,
         result: std::result::Result<Option<RpcOutputRecord>, String>,
     ) -> std::result::Result<Option<RpcOutputRecord>, String> {
-        let mut state = mutex_lock(&self.state);
-        let Some(entry) = state.entries.get(request_id) else {
-            return Err(
-                "the server dropped the idempotent request record before completion".to_owned(),
-            );
-        };
-        if entry.completed_at.is_some() {
-            return Err(
-                "the server completed the idempotent request record more than once".to_owned(),
-            );
+        {
+            let state = mutex_lock(&self.state);
+            let Some(entry) = state.entries.get(request_id) else {
+                return Err(
+                    "the server dropped the idempotent request record before completion".to_owned(),
+                );
+            };
+            if entry.completed_at.is_some() {
+                return Err(
+                    "the server completed the idempotent request record more than once".to_owned(),
+                );
+            }
         }
 
-        let result = match &self.persistent {
+        // Only this completion settles the entry, and the expiry sweep keeps
+        // unsettled entries, so it is still present once the mark is written.
+        let result = match self.persistent.clone() {
             Some(persistent) => {
-                match persistent.store.complete(persistent.session_id, request_id) {
+                let persisted_request_id = request_id.to_owned();
+                let persisted = crate::store_thread::run(move || {
+                    persistent
+                        .store
+                        .complete(persistent.session_id, &persisted_request_id)
+                })
+                .await
+                .and_then(|completed| completed);
+                match persisted {
                     Ok(()) => result,
                     Err(error) => Err(format!(
                         "the RPC may have completed, but the server could not persist its idempotency outcome ({error:#}); inspect session history before retrying"
@@ -203,6 +275,7 @@ impl RpcRequestLedger {
             }
         };
 
+        let mut state = mutex_lock(&self.state);
         if state.cached_response_bytes.saturating_add(response_bytes)
             > RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES
         {
@@ -213,10 +286,9 @@ impl RpcRequestLedger {
             response_bytes = 0;
         }
 
-        let entry = state
-            .entries
-            .get_mut(request_id)
-            .expect("pending RPC request remains in ledger");
+        let Some(entry) = state.entries.get_mut(request_id) else {
+            return result;
+        };
         entry.completed_at = Some(Instant::now());
         entry.response_bytes = response_bytes;
         entry.completion.send_replace(Some(cached));
@@ -264,46 +336,68 @@ pub(crate) enum PendingSocketReply {
     Replay(watch::Receiver<Option<CachedRpcOutcome>>),
 }
 
+fn rpc_request_conflict_message(request_id: &str) -> String {
+    format!("requestId {request_id:?} was already used for a different RPC payload")
+}
+
+fn rpc_request_full_message() -> String {
+    format!(
+        "the session retains {RPC_REQUEST_LEDGER_CAPACITY} idempotent RPC requests; retry after a retained request expires"
+    )
+}
+
 pub(crate) async fn enqueue_socket_request(
     session: &SessionHandle,
     request_id: Option<String>,
     record: RpcInputRecord,
 ) -> Result<PendingSocketReply, String> {
-    // Reserve capacity before recording the claim. Then enqueue without an
-    // await so losing the connection cannot strand a claim between the
-    // durable write and the worker queue.
-    let permit = session
-        .commands
-        .reserve()
-        .await
-        .map_err(|_| "session worker is no longer available".to_owned())?;
     let Some(request_id) = request_id else {
+        let permit = session
+            .commands
+            .reserve()
+            .await
+            .map_err(|_| "session worker is no longer available".to_owned())?;
         return Ok(PendingSocketReply::Worker(enqueue_worker_request(
             permit, record,
         )));
     };
     let fingerprint = rpc_request_fingerprint(&record)?;
-    match session.rpc_requests.claim(&request_id, fingerprint)? {
-        RpcRequestClaim::Conflict => Err(format!(
-            "requestId {request_id:?} was already used for a different RPC payload"
-        )),
-        RpcRequestClaim::Full => Err(format!(
-            "the session retains {RPC_REQUEST_LEDGER_CAPACITY} idempotent RPC requests; retry after a retained request expires"
-        )),
-        RpcRequestClaim::Existing(completion) => Ok(PendingSocketReply::Replay(completion)),
-        RpcRequestClaim::New => {
-            let worker_reply = enqueue_worker_request(permit, record);
-            let (response, reply) = oneshot::channel();
-            let ledger = session.rpc_requests.clone();
-            // Finish the claim even if the socket drops its reply receiver.
-            tokio::spawn(async move {
+    // Reserve capacity before recording the claim. The durable claim is then
+    // written off the async workers by a task that owns the reserved slot, so
+    // losing the connection cannot strand a claim between the durable write
+    // and the worker queue. The caller still waits until the request is
+    // queued, which keeps socket order: an immediate abort cannot overtake the
+    // work it cancels.
+    let permit = session
+        .commands
+        .clone()
+        .reserve_owned()
+        .await
+        .map_err(|_| "session worker is no longer available".to_owned())?;
+    let ledger = session.rpc_requests.clone();
+    let (queued, queued_reply) = oneshot::channel();
+    tokio::spawn(async move {
+        let pending = match ledger.claim(&request_id, fingerprint).await {
+            Ok(RpcRequestClaim::New) => {
+                let worker_reply = enqueue_owned_worker_request(permit, record);
+                let (response, reply) = oneshot::channel();
+                let _ = queued.send(Ok(PendingSocketReply::Worker(reply)));
+                // Finish the claim even if the socket drops its reply receiver.
                 let result = receive_worker_reply(worker_reply).await;
-                let result = ledger.complete(&request_id, result);
+                let result = ledger.complete(&request_id, result).await;
                 let _ = response.send(result);
-            });
-            Ok(PendingSocketReply::Worker(reply))
-        }
-    }
+                return;
+            }
+            Ok(RpcRequestClaim::Conflict) => Err(rpc_request_conflict_message(&request_id)),
+            Ok(RpcRequestClaim::Full) => Err(rpc_request_full_message()),
+            Ok(RpcRequestClaim::Existing(completion)) => Ok(PendingSocketReply::Replay(completion)),
+            Err(error) => Err(error),
+        };
+        let _ = queued.send(pending);
+    });
+    queued_reply.await.unwrap_or_else(|_| {
+        Err("the server dropped an idempotent request before queuing it".to_owned())
+    })
 }
 
 pub(crate) async fn resolve_socket_reply(
@@ -330,5 +424,80 @@ pub(crate) async fn resolve_socket_reply(
         Err(error) => Some(RpcOutputRecord::Response(RpcResponse::failure(
             id, command, error,
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_rejected_claim_answers_waiting_duplicates_and_frees_its_id() {
+        let ledger = RpcRequestLedger::default();
+        let MemoryClaim::Pending(claim) = ledger.claim_in_memory("shared", [1; 32]) else {
+            panic!("the first claim reserves the request ID");
+        };
+        let Ok(RpcRequestClaim::Existing(waiter)) = ledger.claim("shared", [1; 32]).await else {
+            panic!("a duplicate waits on the placeholder");
+        };
+        assert!(matches!(
+            ledger.claim("shared", [2; 32]).await,
+            Ok(RpcRequestClaim::Conflict)
+        ));
+
+        ledger.reject_pending_claim("shared", claim.wrapping_add(1), "stale".to_owned());
+        assert!(
+            mutex_lock(&ledger.state).entries.contains_key("shared"),
+            "another claim's rejection leaves the placeholder"
+        );
+        ledger.reject_pending_claim("shared", claim, "rejected".to_owned());
+        assert!(matches!(
+            wait_for_rpc_request(waiter).await,
+            CachedRpcOutcome::Failure(error) if error == "rejected"
+        ));
+        assert!(mutex_lock(&ledger.state).entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn claims_the_database_refuses_leave_no_placeholder() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(RpcRequestStore::open(directory.path().join("requests.sqlite")).unwrap());
+        let session_id = SessionId::new();
+        assert!(matches!(
+            store.claim(session_id, "shared", [1; 32]).unwrap(),
+            PersistentClaim::New
+        ));
+        let ledger = RpcRequestLedger {
+            state: Arc::default(),
+            persistent: Some(SessionRuntimeStore { session_id, store }),
+        };
+
+        assert!(matches!(
+            ledger.claim("shared", [2; 32]).await,
+            Ok(RpcRequestClaim::Conflict)
+        ));
+        assert!(mutex_lock(&ledger.state).entries.is_empty());
+        let Ok(RpcRequestClaim::Existing(unknown)) = ledger.claim("shared", [1; 32]).await else {
+            panic!("a recorded claim is replayed, not executed");
+        };
+        assert!(matches!(
+            wait_for_rpc_request(unknown).await,
+            CachedRpcOutcome::Failure(_)
+        ));
+        assert!(mutex_lock(&ledger.state).entries.is_empty());
+
+        assert!(matches!(
+            ledger.claim("fresh", [3; 32]).await,
+            Ok(RpcRequestClaim::New)
+        ));
+        assert!(matches!(ledger.complete("fresh", Ok(None)).await, Ok(None)));
+        let Ok(RpcRequestClaim::Existing(cached)) = ledger.claim("fresh", [3; 32]).await else {
+            panic!("a completed claim replays its cached outcome");
+        };
+        assert!(matches!(
+            wait_for_rpc_request(cached).await,
+            CachedRpcOutcome::Response(None)
+        ));
     }
 }

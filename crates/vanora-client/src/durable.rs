@@ -3,12 +3,23 @@
 //! This client surface intentionally does not depend on `vanora-durable`.
 //! Durable task input, state, and transcript payloads remain JSON values so
 //! clients can consume server-defined workflows without linking the runtime.
+//! The wire records and response envelopes are defined once in
+//! `vanora_protocol::durable` and shared with the server.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vanora_protocol::durable::{
+    DurableEntriesResponse, DurableSignalRequest, DurableSignalResponse, DurableSubmissionResponse,
+    DurableTaskAbortResponse, DurableTaskAdmissionResponse, DurableTaskKindsResponse,
+    DurableTaskListResponse, DurableTaskResponse,
+};
+pub use vanora_protocol::durable::{
+    RemoteDurableEntry, RemoteDurableSignalDelivery, RemoteDurableSubmission, RemoteDurableTask,
+    RemoteDurableTaskKind, RemoteDurableTaskSubmission,
+};
 
 use super::{RemoteServerClient, check_protocol_version};
 
@@ -114,6 +125,42 @@ impl RemoteServerClient {
         Ok(response.tasks)
     }
 
+    /// Read one page of persisted Durable tasks in creation order.
+    ///
+    /// `after` is an exclusive task ID cursor and `limit` is the maximum page
+    /// size (the server accepts 1 through 200 and defaults to 50 when either
+    /// paging argument is supplied). Passing neither argument performs the
+    /// same full read as [`Self::list_durable_tasks`]. A page's `nextAfter` is
+    /// present only when more tasks follow. Invalid cursors and limits remain
+    /// HTTP 400 errors. The owner bearer token is required.
+    pub async fn list_durable_tasks_page(
+        &self,
+        after: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<RemoteDurableTasksPage> {
+        if after.is_some_and(|after| after <= 0) {
+            bail!("Durable task cursor must be a positive task ID");
+        }
+        if limit == Some(0) {
+            bail!("Durable task page limit must be positive");
+        }
+        let mut url = self.endpoint(&["v2", "durable", "tasks"])?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(after) = after {
+                query.append_pair("after", &after.to_string());
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+        }
+        let response: DurableTaskListResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("list Vanora Durable task page")?;
+        validated_task_page(response, after, limit)
+    }
+
     /// Read one persisted Durable task. An unknown ID remains an HTTP 404
     /// error from the server. The owner bearer token is required.
     pub async fn get_durable_task(&self, task_id: i64) -> Result<RemoteDurableTask> {
@@ -168,7 +215,7 @@ impl RemoteServerClient {
         let task_id_text = task_id.to_string();
         let url = self.endpoint(&["v2", "durable", "tasks", &task_id_text, "signals"])?;
         let response: DurableSignalResponse = self
-            .get_json(self.http.post(url).json(&RemoteDurableSignalRequest {
+            .get_json(self.http.post(url).json(&DurableSignalRequest {
                 signal: signal.to_owned(),
                 key: key.to_owned(),
                 version,
@@ -280,68 +327,6 @@ impl RemoteServerClient {
     }
 }
 
-/// A task kind registered by the connected server.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteDurableTaskKind {
-    pub kind: String,
-    pub version: u32,
-}
-
-/// Parameters for submitting one server-registered Durable task.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteDurableTaskSubmission {
-    pub kind: String,
-    pub input: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub background: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub abandon_on_restart: bool,
-}
-
-impl RemoteDurableTaskSubmission {
-    /// Create a foreground task submission with default restart behavior.
-    pub fn new(kind: impl Into<String>, input: Value) -> Self {
-        Self {
-            kind: kind.into(),
-            input,
-            request_id: None,
-            background: false,
-            abandon_on_restart: false,
-        }
-    }
-}
-
-/// One Durable submission admitted by the server's task entry point.
-///
-/// `payload` and `detail` remain JSON values because the client does not link
-/// the Durable runtime or assume a workflow's input schema.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteDurableSubmission {
-    pub id: i64,
-    pub conversation_id: i64,
-    pub kind: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<i64>,
-}
-
 /// Admission returned by the Durable task entry point.
 ///
 /// A direct task kind fills only `task`. A workflow kind such as `vanora.agent`
@@ -358,60 +343,12 @@ pub struct RemoteDurableTaskAdmission {
     pub entry: Option<RemoteDurableEntry>,
 }
 
-/// Persisted task summary and runtime state returned by the server.
-///
-/// `input` and `state` remain JSON values because the client does not link the
-/// Durable runtime or assume that the server registers a particular workflow.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteDurableTask {
-    pub id: i64,
-    pub conversation_id: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    pub kind: String,
-    pub version: u32,
-    pub input: Value,
-    pub state: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<i64>,
-    #[serde(default)]
-    pub background: bool,
-    #[serde(default)]
-    pub abort_requested: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub abort_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub abandon_on_restart: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_at_ms: Option<u64>,
-    #[serde(default)]
-    pub restarts: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_reason: Option<String>,
-    #[serde(default)]
-    pub memos: BTreeMap<String, Value>,
-}
-
 /// Result of requesting cooperative task abort.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDurableAbortResult {
     pub task_id: i64,
     pub affected: usize,
-}
-
-/// Signal delivery outcome reported by a successful server response.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteDurableSignalDelivery {
-    Delivered,
-    Duplicate,
-    Closed,
-    NotFound,
-    Invalid,
 }
 
 /// Result of delivering one versioned task signal.
@@ -422,97 +359,23 @@ pub struct RemoteDurableSignalResult {
     pub delivery: RemoteDurableSignalDelivery,
 }
 
-/// One entry in a Durable conversation transcript.
+/// One page of persisted Durable tasks in creation order.
+///
+/// `nextAfter` is present only when the server has more tasks after this
+/// page. Pass it back as `after` to read the next page.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RemoteDurableEntry {
-    pub id: i64,
-    pub conversation_id: i64,
-    pub kind: String,
+pub struct RemoteDurableTasksPage {
+    pub tasks: Vec<RemoteDurableTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<i64>,
-    #[serde(default)]
-    pub edits: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by_task_id: Option<i64>,
+    pub next_after: Option<i64>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteDurableSignalRequest {
-    signal: String,
-    key: String,
-    version: u32,
-    value: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DurableTaskKindsResponse {
-    protocol_version: u32,
-    task_kinds: Vec<RemoteDurableTaskKind>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DurableTaskListResponse {
-    protocol_version: u32,
-    tasks: Vec<RemoteDurableTask>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DurableTaskResponse {
-    protocol_version: u32,
-    task: RemoteDurableTask,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DurableTaskAdmissionResponse {
-    protocol_version: u32,
-    task: RemoteDurableTask,
-    #[serde(default)]
-    submission: Option<RemoteDurableSubmission>,
-    #[serde(default)]
-    entry: Option<RemoteDurableEntry>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DurableSubmissionResponse {
-    protocol_version: u32,
-    submission: RemoteDurableSubmission,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DurableTaskAbortResponse {
-    protocol_version: u32,
-    task_id: i64,
-    affected: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DurableSignalResponse {
-    protocol_version: u32,
-    task_id: i64,
-    delivery: RemoteDurableSignalDelivery,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DurableEntriesResponse {
-    protocol_version: u32,
-    conversation_id: i64,
-    entries: Vec<RemoteDurableEntry>,
-    #[serde(default)]
-    next_after: Option<i64>,
+impl RemoteDurableTasksPage {
+    /// Whether another page can be requested with [`Self::next_after`].
+    pub fn has_more(&self) -> bool {
+        self.next_after.is_some()
+    }
 }
 
 /// One page of a Durable conversation transcript.
@@ -643,6 +506,39 @@ fn validated_entry_page(
     })
 }
 
+fn validated_task_page(
+    response: DurableTaskListResponse,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<RemoteDurableTasksPage> {
+    check_protocol_version(response.protocol_version)?;
+    validate_tasks(&response.tasks)?;
+    if let Some(limit) = limit
+        && response.tasks.len() > limit
+    {
+        bail!("Vanora server returned more Durable tasks than the requested limit");
+    }
+    if let Some(after) = after
+        && response.tasks.iter().any(|task| task.id <= after)
+    {
+        bail!("Vanora server returned Durable tasks at or before the requested cursor");
+    }
+    if let Some(next_after) = response.next_after {
+        if next_after <= 0 {
+            bail!("Vanora server returned an invalid Durable task next-page cursor");
+        }
+        if response.tasks.last().map(|task| task.id) != Some(next_after) {
+            bail!(
+                "Vanora server returned a Durable task next-page cursor that is not the last task"
+            );
+        }
+    }
+    Ok(RemoteDurableTasksPage {
+        tasks: response.tasks,
+        next_after: response.next_after,
+    })
+}
+
 fn validate_entry(entry: &RemoteDurableEntry, conversation_id: i64) -> Result<()> {
     if entry.id <= 0
         || entry.conversation_id != conversation_id
@@ -653,10 +549,6 @@ fn validate_entry(entry: &RemoteDurableEntry, conversation_id: i64) -> Result<()
         bail!("Vanora server returned a Durable entry with invalid identity");
     }
     Ok(())
-}
-
-fn is_false(value: &bool) -> bool {
-    !value
 }
 
 #[cfg(test)]
@@ -764,6 +656,45 @@ mod tests {
         ))
         .expect("parse zero next cursor");
         assert!(validated_entry_page(1, zero_next, None, Some(2)).is_err());
+    }
+
+    fn task_page_response(ids: &[i64], next_after: Option<i64>) -> DurableTaskListResponse {
+        let tasks = ids
+            .iter()
+            .map(|id| {
+                let mut task = task_wire_value();
+                task["id"] = json!(id);
+                task
+            })
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({
+            "protocolVersion": vanora_protocol::PROTOCOL_VERSION,
+            "tasks": tasks,
+            "nextAfter": next_after,
+        }))
+        .expect("parse task page")
+    }
+
+    #[test]
+    fn task_pages_parse_a_next_cursor_and_reject_invalid_server_cursors() {
+        let page = validated_task_page(task_page_response(&[3, 4], Some(4)), Some(2), Some(2))
+            .expect("valid page");
+        assert_eq!(
+            page.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(page.has_more());
+
+        let last = validated_task_page(task_page_response(&[], None), Some(4), Some(2))
+            .expect("empty last page");
+        assert!(last.tasks.is_empty());
+        assert!(!last.has_more());
+
+        assert!(validated_task_page(task_page_response(&[3, 3], None), None, Some(2)).is_err());
+        assert!(validated_task_page(task_page_response(&[3, 4], None), None, Some(1)).is_err());
+        assert!(validated_task_page(task_page_response(&[3], None), Some(3), Some(2)).is_err());
+        assert!(validated_task_page(task_page_response(&[3], Some(4)), None, Some(2)).is_err());
+        assert!(validated_task_page(task_page_response(&[3], Some(0)), None, Some(2)).is_err());
     }
 
     #[test]

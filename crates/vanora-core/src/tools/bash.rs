@@ -371,15 +371,19 @@ async fn run_shell_with_session(
                 append_bash_status(&mut combined, &bash_timeout_status(timeout));
                 return Ok(tool_error_result(combined, details));
             }
-            let structured_output = exit_code.map(|exit_code| {
-                build_bash_structured_output(
-                    raw_display_output,
-                    full_output_path.as_deref(),
-                    truncation.truncated,
-                    exit_code,
-                    started_at.elapsed(),
-                )
-            });
+            let structured_output = match exit_code {
+                Some(exit_code) => Some(
+                    build_bash_structured_output(
+                        raw_display_output,
+                        full_output_path.as_deref(),
+                        truncation.truncated,
+                        exit_code,
+                        started_at.elapsed(),
+                    )
+                    .await,
+                ),
+                None => None,
+            };
             if exit_code != Some(0) {
                 let status = exit_code.map_or_else(
                     || "Command terminated without an exit code".to_owned(),
@@ -520,7 +524,7 @@ fn format_timeout_seconds(timeout: Duration) -> String {
 
 const STRUCTURED_BASH_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 
-fn build_bash_structured_output(
+async fn build_bash_structured_output(
     display_output: String,
     full_output_path: Option<&str>,
     display_truncated: bool,
@@ -529,8 +533,16 @@ fn build_bash_structured_output(
 ) -> Value {
     let (output, truncated) = match full_output_path {
         Some(path) if display_truncated => {
-            read_structured_output(path, STRUCTURED_BASH_OUTPUT_MAX_BYTES)
-                .unwrap_or((display_output, false))
+            // The spilled log can be very large, so its head and tail are read
+            // on the blocking pool instead of stalling an async worker.
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || {
+                read_structured_output(&path, STRUCTURED_BASH_OUTPUT_MAX_BYTES)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or((display_output, false))
         }
         _ => (display_output, false),
     };
@@ -546,21 +558,33 @@ fn build_bash_structured_output(
     value
 }
 
+/// Read a spilled bash log for the structured result: the whole log when it
+/// fits in `max_bytes`, otherwise its head and tail around an omission marker.
+/// Only the retained bytes are read, because the log can be gigabytes.
 fn read_structured_output(path: &str, max_bytes: usize) -> std::io::Result<(String, bool)> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() <= max_bytes {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len <= max_bytes as u64 {
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes)?;
         return Ok((String::from_utf8_lossy(&bytes).into_owned(), false));
     }
     let head_bytes = max_bytes / 2;
     let tail_bytes = max_bytes - head_bytes;
-    let head = String::from_utf8_lossy(&bytes[..head_bytes]);
-    let tail = &bytes[bytes.len() - tail_bytes..];
+    let mut head = vec![0; head_bytes];
+    file.read_exact(&mut head)?;
+    let mut tail = vec![0; tail_bytes];
+    file.seek(SeekFrom::Start(len - tail_bytes as u64))?;
+    file.read_exact(&mut tail)?;
+    let head = String::from_utf8_lossy(&head);
     let mut tail_start = 0;
     while tail_start < tail.len() && (tail[tail_start] & 0xc0) == 0x80 {
         tail_start += 1;
     }
     let tail = String::from_utf8_lossy(&tail[tail_start..]);
-    let omitted = bytes.len() - head_bytes - tail_bytes;
+    let omitted = len - head_bytes as u64 - tail_bytes as u64;
     Ok((
         format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
         true,
@@ -650,7 +674,13 @@ where
 
 #[derive(Default)]
 struct BashOutputAccumulator {
+    /// Rolling output buffer; the retained tail is `tail[tail_start..]`.
     tail: String,
+    /// Byte offset where the retained tail starts. Bytes before it have rolled
+    /// out and are dropped in bulk once they outgrow the retained tail, so each
+    /// push costs time proportional to its own length instead of moving the
+    /// whole tail.
+    tail_start: usize,
     full_output_prefix: String,
     full_output_file: Option<NamedTempFile>,
     full_output_error: Option<String>,
@@ -685,13 +715,17 @@ impl BashOutputAccumulator {
         self.ends_with_newline = text.ends_with('\n');
         self.append_full_output(text);
         self.tail.push_str(text);
-        if self.tail.len() > MAX_BASH_OUTPUT_BYTES {
-            let mut remove = self.tail.len() - MAX_BASH_OUTPUT_BYTES;
-            while !self.tail.is_char_boundary(remove) {
-                remove += 1;
+        if self.tail.len() - self.tail_start > MAX_BASH_OUTPUT_BYTES {
+            let mut start = self.tail.len() - MAX_BASH_OUTPUT_BYTES;
+            while !self.tail.is_char_boundary(start) {
+                start += 1;
             }
-            self.tail_starts_mid_line = !self.tail[..remove].ends_with('\n');
-            self.tail.drain(..remove);
+            self.tail_starts_mid_line = self.tail.as_bytes()[start - 1] != b'\n';
+            self.tail_start = start;
+            if self.tail_start >= MAX_BASH_OUTPUT_BYTES {
+                self.tail.drain(..self.tail_start);
+                self.tail_start = 0;
+            }
         }
     }
 
@@ -789,6 +823,7 @@ impl BashOutputAccumulator {
         let was_truncated = self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
             || total_lines > MAX_BASH_OUTPUT_LINES as u64;
         let mut tail = self.tail;
+        tail.drain(..self.tail_start);
         let mut last_line_partial = false;
         if self.tail_starts_mid_line {
             let newline_count = tail.bytes().filter(|byte| *byte == b'\n').count();
@@ -887,5 +922,64 @@ impl LossyUtf8Stream {
         let output = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_tail_keeps_the_same_bytes_as_a_direct_trim() {
+        let mut accumulator = BashOutputAccumulator::default();
+        // The tail as it was kept before the start offset: the buffer itself
+        // is trimmed after every push.
+        let mut expected = String::new();
+        let mut expected_mid_line = false;
+        for index in 0..6_000 {
+            let ending = if index % 3 == 0 { "\n" } else { "漢" };
+            let chunk = format!("{index}: {}{ending}", "é".repeat(index % 7));
+            accumulator.push(&chunk);
+            expected.push_str(&chunk);
+            if expected.len() > MAX_BASH_OUTPUT_BYTES {
+                let mut remove = expected.len() - MAX_BASH_OUTPUT_BYTES;
+                while !expected.is_char_boundary(remove) {
+                    remove += 1;
+                }
+                expected_mid_line = !expected[..remove].ends_with('\n');
+                expected.drain(..remove);
+            }
+            assert_eq!(&accumulator.tail[accumulator.tail_start..], expected);
+            assert_eq!(accumulator.tail_starts_mid_line, expected_mid_line);
+            assert!(accumulator.tail.len() < 2 * MAX_BASH_OUTPUT_BYTES);
+        }
+    }
+
+    #[test]
+    fn structured_output_reads_a_small_log_whole() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all("héllo\nworld\n".as_bytes()).unwrap();
+
+        let output = read_structured_output(file.path().to_str().unwrap(), 64).unwrap();
+
+        assert_eq!(output, ("héllo\nworld\n".to_owned(), false));
+    }
+
+    #[test]
+    fn structured_output_keeps_the_head_and_a_char_aligned_tail() {
+        let mut file = NamedTempFile::new().unwrap();
+        // 14 bytes: the 3-byte head ends inside `é`, and the 3-byte tail starts
+        // with a continuation byte that is skipped.
+        file.write_all("abécdefghéé".as_bytes()).unwrap();
+
+        let output = read_structured_output(file.path().to_str().unwrap(), 6).unwrap();
+
+        assert_eq!(
+            output,
+            (
+                "ab\u{fffd}\n\n[... 8 bytes omitted ...]\n\né".to_owned(),
+                true
+            )
+        );
     }
 }

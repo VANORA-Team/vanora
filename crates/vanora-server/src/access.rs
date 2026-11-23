@@ -15,6 +15,7 @@ use crate::grants::{
 use crate::http::{ensure_session_exists, parse_session_id};
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 pub(crate) enum AuthenticatedPrincipal {
     Owner,
@@ -80,19 +81,24 @@ pub(crate) async fn create_session_grant(
     authorize(&headers, &state.owner_token)?;
     let session_id = parse_session_id(&raw_session_id)?;
     ensure_session_exists(&state.sessions, session_id)?;
+    // The grant is committed with a full fsync, so it is written on a
+    // blocking thread instead of an async worker.
+    let grants = Arc::clone(&state.grants);
     let CreatedSessionGrant {
         grant,
         bearer_token,
-    } = state
-        .grants
-        .create(session_id, request.permission, request.expires_in_ms)
-        .map_err(|error| {
-            if error.downcast_ref::<InvalidGrantExpiry>().is_some() {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        })?;
+    } = tokio::task::spawn_blocking(move || {
+        grants.create(session_id, request.permission, request.expires_in_ms)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|error| {
+        if error.downcast_ref::<InvalidGrantExpiry>().is_some() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    })?;
     let mut response = grant_metadata(&grant);
     response["protocolVersion"] = json!(PROTOCOL_VERSION);
     response["bearerToken"] = json!(bearer_token);
@@ -106,9 +112,10 @@ pub(crate) async fn revoke_session_grant(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     let grant_id = SessionGrantId::from_str(&raw_grant_id).map_err(|_| StatusCode::NOT_FOUND)?;
-    let revoked = state
-        .grants
-        .revoke(grant_id)
+    let grants = Arc::clone(&state.grants);
+    let revoked = tokio::task::spawn_blocking(move || grants.revoke(grant_id))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if !revoked {
         return Err(StatusCode::NOT_FOUND);

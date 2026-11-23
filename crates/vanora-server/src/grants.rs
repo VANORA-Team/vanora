@@ -223,15 +223,16 @@ impl SessionGrantStore {
         let digest = token_digest(token);
         let connection = self.connection()?;
         let now_ms = now_ms()?;
+        // Every grant-authenticated RPC and connection recheck runs this, so
+        // its prepared statement is cached on the connection.
         let raw = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms, expires_at_ms \
                  FROM session_grants \
                  WHERE token_hash = ?1 AND revoked_at_ms IS NULL \
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
-                params![digest.as_slice(), now_ms],
-                read_grant_row,
-            )
+            )?
+            .query_row(params![digest.as_slice(), now_ms], read_grant_row)
             .optional()
             .with_context(|| {
                 format!("look up session grant in {}", self.database_path.display())

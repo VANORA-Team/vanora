@@ -24,7 +24,7 @@ use vanora_protocol::{
     InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
     SessionActiveBash, SessionActiveCompaction, SessionActiveRun, SessionBashSummary,
     SessionCompactionSummary, SessionListItem, SessionRunSummary, SessionSettingChange,
-    SessionSnapshotResponse, SessionStateChange, serialized_json_size,
+    SessionSnapshotResponse, SessionStateChange,
 };
 
 use crate::active_run::ActiveRun;
@@ -113,7 +113,64 @@ pub(crate) struct PublishedSessionEvent {
     pub(crate) cursor: Option<u64>,
     pub(crate) replayed: bool,
     /// The protocol record delivered to the subscriber.
-    pub(crate) record: RpcOutputRecord,
+    pub(crate) record: PublishedRecord,
+}
+
+/// The record of a [`PublishedSessionEvent`].
+#[derive(Clone)]
+pub(crate) enum PublishedRecord {
+    /// A runtime event shared by the journal, the active run, and every
+    /// subscriber without being copied.
+    Event(Arc<SharedEvent>),
+    /// Interaction records, cursor controls, and replacement events.
+    Record(RpcOutputRecord),
+}
+
+impl PublishedRecord {
+    /// The event payload, when this record is a runtime event.
+    pub(crate) fn event(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::Event(event) => Some(event.value()),
+            Self::Record(RpcOutputRecord::Event(event)) => Some(event),
+            Self::Record(_) => None,
+        }
+    }
+
+    pub(crate) fn into_output(self) -> RpcOutputRecord {
+        match self {
+            Self::Event(event) => RpcOutputRecord::Event(match Arc::try_unwrap(event) {
+                Ok(event) => event.value,
+                Err(shared) => shared.value.clone(),
+            }),
+            Self::Record(record) => record,
+        }
+    }
+}
+
+/// A runtime event serialized once, when it is published.
+///
+/// The journal needs the encoded size anyway, and every WebSocket subscriber
+/// needs the encoding: keeping it lets each socket write only its own envelope
+/// fields around the stored JSON instead of reserializing the event.
+pub(crate) struct SharedEvent {
+    value: serde_json::Value,
+    json: String,
+}
+
+impl SharedEvent {
+    pub(crate) fn new(value: serde_json::Value) -> serde_json::Result<Self> {
+        let json = serde_json::to_string(&value)?;
+        Ok(Self { value, json })
+    }
+
+    pub(crate) fn value(&self) -> &serde_json::Value {
+        &self.value
+    }
+
+    /// The compact JSON encoding of [`SharedEvent::value`].
+    pub(crate) fn json(&self) -> &str {
+        &self.json
+    }
 }
 
 #[derive(Default)]
@@ -154,7 +211,7 @@ pub(crate) struct SessionActivitySnapshot {
 struct JournaledEvent {
     cursor: u64,
     bytes: usize,
-    record: RpcOutputRecord,
+    event: Arc<SharedEvent>,
 }
 
 pub(crate) struct EventJournalSnapshot {
@@ -210,6 +267,17 @@ pub(crate) type WorkerReply = Result<Option<RpcOutputRecord>, String>;
 
 pub(crate) fn enqueue_worker_request(
     permit: mpsc::Permit<'_, WorkerRequest>,
+    record: RpcInputRecord,
+) -> oneshot::Receiver<WorkerReply> {
+    let (response, reply) = oneshot::channel();
+    permit.send(WorkerRequest::Rpc(WorkerRpcRequest { record, response }));
+    reply
+}
+
+/// [`enqueue_worker_request`] for capacity reserved by a task that outlives
+/// the borrow of the worker's sender.
+pub(crate) fn enqueue_owned_worker_request(
+    permit: mpsc::OwnedPermit<WorkerRequest>,
     record: RpcInputRecord,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
@@ -506,10 +574,22 @@ impl SessionEventHub {
         record: RpcOutputRecord,
         update: ActivityUpdate<'_>,
     ) -> Result<()> {
-        if let RpcOutputRecord::Event(event) = &record {
-            // Reconnect limits only need the compact encoded length; measuring it
-            // skips the serialized copy the broadcast never uses.
-            let record_size = serialized_json_size(event).context("serialize server event")?;
+        let event = match record {
+            RpcOutputRecord::Event(event) => event,
+            record => {
+                let _ = self.events.send(PublishedSessionEvent {
+                    cursor: None,
+                    replayed: false,
+                    record: PublishedRecord::Record(record),
+                });
+                return Ok(());
+            }
+        };
+        // The encoding measures the event for the reconnect limits and is then
+        // shared with every subscriber, so each event is serialized once.
+        let event = Arc::new(SharedEvent::new(event).context("serialize server event")?);
+        let record_size = event.json().len();
+        {
             let mut journal = mutex_lock(&self.journal);
             journal.cursor = journal
                 .cursor
@@ -520,7 +600,7 @@ impl SessionEventHub {
                 ActivityUpdate::Unchanged => {}
                 ActivityUpdate::PromptEvent(runtime_event) => {
                     if let Some(run) = journal.active_run.as_mut() {
-                        run.observe(runtime_event, event, record_size);
+                        run.observe(runtime_event, &event, record_size);
                     }
                 }
                 ActivityUpdate::PromptSettled(run) => {
@@ -562,54 +642,67 @@ impl SessionEventHub {
                 journal.events.push_back(JournaledEvent {
                     cursor,
                     bytes: record_size,
-                    record: record.clone(),
+                    event: Arc::clone(&event),
                 });
             }
             let published_record = if record_size <= EVENT_JOURNAL_MAX_RECORD_BYTES {
-                record
+                PublishedRecord::Event(event)
             } else {
-                RpcOutputRecord::Event(json!({ "type": "server_resync_required" }))
+                PublishedRecord::Record(RpcOutputRecord::Event(
+                    json!({ "type": "server_resync_required" }),
+                ))
             };
+            // Sending while the journal is locked keeps journal order and
+            // broadcast order identical for subscribers that replay.
             let _ = self.events.send(PublishedSessionEvent {
                 cursor: Some(cursor),
                 replayed: false,
                 record: published_record,
             });
-            return Ok(());
         }
-
-        let _ = self.events.send(PublishedSessionEvent {
-            cursor: None,
-            replayed: false,
-            record,
-        });
         Ok(())
     }
 
-    pub(crate) fn begin_run(&self, run_id: &str, prompt_id: Option<&str>) -> Result<()> {
-        if let Some(persistence) = &self.persistence {
-            persistence
-                .store
-                .begin_session_run(persistence.session_id, run_id)?;
+    /// Record a new run. The durable marker is written on the RPC store
+    /// thread, so the fsync stalls neither the async workers nor, while slow
+    /// blocking work holds Tokio's blocking pool, this session's controls.
+    pub(crate) async fn begin_run(&self, run_id: &str, prompt_id: Option<&str>) -> Result<()> {
+        if let Some(persistence) = self.persistence.clone() {
+            let persisted_run_id = run_id.to_owned();
+            crate::store_thread::run(move || {
+                persistence
+                    .store
+                    .begin_session_run(persistence.session_id, &persisted_run_id)
+            })
+            .await
+            .context("run start persistence")??;
         }
         mutex_lock(&self.journal).active_run = Some(ActiveRun::new(run_id, prompt_id));
         Ok(())
     }
 
-    pub(crate) fn settle_run(
+    pub(crate) async fn settle_run(
         &self,
         summary: SessionRunSummary,
         prompt_id: Option<String>,
         success: bool,
         error: Option<String>,
     ) -> Result<()> {
-        if let Some(persistence) = &self.persistence
-            && let Err(error) = persistence.store.complete_session_run(
-                persistence.session_id,
-                &summary.run_id,
-                summary.outcome,
-            )
-        {
+        let persisted = match self.persistence.clone() {
+            Some(persistence) => {
+                let (run_id, outcome) = (summary.run_id.clone(), summary.outcome);
+                crate::store_thread::run(move || {
+                    persistence
+                        .store
+                        .complete_session_run(persistence.session_id, &run_id, outcome)
+                })
+                .await
+                .context("run outcome persistence")
+                .and_then(|completed| completed)
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = persisted {
             // The live worker still knows its outcome. A later recovery
             // sees the unfinished marker if this write did not commit.
             eprintln!(
@@ -730,7 +823,7 @@ impl SessionEventHub {
                 events.push_back(PublishedSessionEvent {
                     cursor: Some(event.cursor),
                     replayed: true,
-                    record: event.record.clone(),
+                    record: PublishedRecord::Event(Arc::clone(&event.event)),
                 });
                 expected = event.cursor.checked_add(1);
             }
@@ -754,7 +847,7 @@ fn cursor_control_event(cursor: u64, event_type: &'static str) -> PublishedSessi
     PublishedSessionEvent {
         cursor: Some(cursor),
         replayed: false,
-        record: RpcOutputRecord::Event(json!({ "type": event_type })),
+        record: PublishedRecord::Record(RpcOutputRecord::Event(json!({ "type": event_type }))),
     }
 }
 
@@ -935,10 +1028,15 @@ impl SessionManager {
         {
             return Err(ForkSessionError::Busy);
         }
-        let source = self.store.load(source_id).map_err(|error| match error {
-            SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
-            error => ForkSessionError::Failed(error.into()),
-        })?;
+        // A shared load reuses a parsed copy and leaves it cached for the
+        // branch copy below, which reads the same source again.
+        let source = self
+            .store
+            .load_shared(source_id)
+            .map_err(|error| match error {
+                SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
+                error => ForkSessionError::Failed(error.into()),
+            })?;
         let SessionForkTarget {
             entry: fork_at,
             selected_text,
@@ -1012,8 +1110,14 @@ impl SessionManager {
         let archived = self.runtime_store()?.archived_sessions()?;
         let mut summaries = Vec::new();
         for session_id in self.store.list_session_ids()? {
-            let snapshot = match self.store.load(session_id) {
-                Ok(snapshot) => snapshot,
+            let archived_at_ms = archived.get(&session_id).copied();
+            if archived_only != archived_at_ms.is_some() {
+                continue;
+            }
+            // A summary validates the session like a load but skips entry
+            // payloads, so listing long sessions stays cheap.
+            let summary = match self.store.session_summary(session_id) {
+                Ok(summary) => summary,
                 Err(error) => {
                     eprintln!(
                         "vanora: skip unreadable session {session_id} in session list: {error:#}"
@@ -1021,16 +1125,12 @@ impl SessionManager {
                     continue;
                 }
             };
-            let archived_at_ms = archived.get(&session_id).copied();
-            if archived_only != archived_at_ms.is_some() {
-                continue;
-            }
             summaries.push(SessionListItem {
                 session_id: session_id.to_string(),
-                created_at_ms: snapshot.created_at_ms,
-                session_name: snapshot.display_name().map(str::to_owned),
-                entry_count: snapshot.entries.len(),
-                active_leaf: snapshot.active_leaf.map(|entry_id| entry_id.to_string()),
+                created_at_ms: summary.created_at_ms,
+                session_name: summary.display_name,
+                entry_count: summary.entry_count,
+                active_leaf: summary.active_leaf.map(|entry_id| entry_id.to_string()),
                 archived_at_ms,
             });
         }
@@ -1045,13 +1145,13 @@ impl SessionManager {
 
     /// Return metadata for one persisted session without listing other sessions.
     pub fn session_summary(&self, session_id: SessionId) -> Result<SessionListItem> {
-        let session = self.store.load(session_id)?;
+        let summary = self.store.session_summary(session_id)?;
         Ok(SessionListItem {
-            session_id: session.id.to_string(),
-            created_at_ms: session.created_at_ms,
-            session_name: session.display_name().map(str::to_owned),
-            entry_count: session.entries.len(),
-            active_leaf: session.active_leaf.map(|entry_id| entry_id.to_string()),
+            session_id: summary.id.to_string(),
+            created_at_ms: summary.created_at_ms,
+            session_name: summary.display_name,
+            entry_count: summary.entry_count,
+            active_leaf: summary.active_leaf.map(|entry_id| entry_id.to_string()),
             archived_at_ms: self.archived_at(session_id)?,
         })
     }
@@ -1079,7 +1179,8 @@ impl SessionManager {
         tokio::spawn(async move {
             let attach_gate = sessions.supervisor.attach_gate(session_id);
             let _attach = attach_gate.lock().await;
-            sessions.store.load(session_id)?;
+            // Validate the session file without building its entries.
+            sessions.store.session_summary(session_id)?;
             let store = sessions
                 .runtime_store()
                 .map_err(SessionAccessError::Failed)?;
@@ -1166,7 +1267,9 @@ impl SessionManager {
             return Ok(session);
         }
 
-        let snapshot = self.store.load(session_id)?;
+        // The shared load caches the parsed session, so the resume below and
+        // the worker's first reads reuse it instead of parsing the file again.
+        let snapshot = self.store.load_shared(session_id)?;
 
         let config = match config_override {
             Some(config) => config,
@@ -1424,7 +1527,9 @@ impl SessionSubscription {
     pub async fn recv(
         &mut self,
     ) -> std::result::Result<RpcOutputRecord, broadcast::error::RecvError> {
-        self.recv_published().await.map(|event| event.record)
+        self.recv_published()
+            .await
+            .map(|event| event.record.into_output())
     }
 
     pub(crate) async fn recv_published(
@@ -1463,18 +1568,21 @@ impl SessionSubscription {
         from_receiver: bool,
     ) -> Option<PublishedSessionEvent> {
         match &event.record {
-            RpcOutputRecord::Event(value)
-                if value.get("type").and_then(serde_json::Value::as_str)
+            record
+                if record
+                    .event()
+                    .and_then(|value| value.get("type"))
+                    .and_then(serde_json::Value::as_str)
                     == Some("server_resync_required") =>
             {
                 self.queue_resync_interactions();
             }
-            RpcOutputRecord::InteractionRequest(request)
+            PublishedRecord::Record(RpcOutputRecord::InteractionRequest(request))
                 if from_receiver && self.pending_interaction_snapshot_ids.contains(&request.id) =>
             {
                 return None;
             }
-            RpcOutputRecord::InteractionResolved(resolved) => {
+            PublishedRecord::Record(RpcOutputRecord::InteractionResolved(resolved)) => {
                 self.pending_interaction_snapshot_ids.remove(&resolved.id);
             }
             _ => {}
@@ -1497,7 +1605,7 @@ impl SessionSubscription {
             .extend(requests.into_iter().map(|record| PublishedSessionEvent {
                 cursor: None,
                 replayed: false,
-                record: RpcOutputRecord::InteractionRequest(record),
+                record: PublishedRecord::Record(RpcOutputRecord::InteractionRequest(record)),
             }));
     }
 }
@@ -1576,7 +1684,7 @@ impl SessionHandle {
                 .map(|request| PublishedSessionEvent {
                     cursor: None,
                     replayed: false,
-                    record: RpcOutputRecord::InteractionRequest(request),
+                    record: PublishedRecord::Record(RpcOutputRecord::InteractionRequest(request)),
                 })
                 .collect()
         };

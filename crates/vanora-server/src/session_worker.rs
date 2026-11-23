@@ -1026,33 +1026,10 @@ async fn run_compact(params: RunCompactParams<'_>) {
     }
 }
 
-fn pi_usage_value(usage: &vanora_core::ProviderUsage) -> serde_json::Value {
-    let cost = usage.cost.as_ref().map_or_else(
-        || json!({"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}),
-        |cost| {
-            json!({
-                "input": cost.input,
-                "output": cost.output,
-                "cacheRead": cost.cache_read,
-                "cacheWrite": cost.cache_write,
-                "total": cost.total,
-            })
-        },
-    );
-    json!({
-        "input": usage.input_tokens,
-        "output": usage.output_tokens,
-        "cacheRead": usage.cache_read_tokens,
-        "cacheWrite": usage.cache_write_tokens,
-        "totalTokens": usage.total_tokens,
-        "cost": cost,
-    })
-}
-
 pub(crate) fn compact_result_value(
     result: ManualCompactionResult,
 ) -> std::result::Result<serde_json::Value, String> {
-    let usage = result.usage.as_ref().map(pi_usage_value);
+    let usage = result.usage.as_ref().map(vanora_core::pi_events::pi_usage);
     serde_json::to_value(CompactResult {
         summary: result.summary,
         tokens_before: result.tokens_before,
@@ -1564,7 +1541,7 @@ async fn run_goal_continuation(params: RunGoalParams<'_>) {
         .await
         .expect("operation gate is never closed");
     let run_id = Uuid::new_v4().to_string();
-    if events.begin_run(&run_id, None).is_err() {
+    if events.begin_run(&run_id, None).await.is_err() {
         return;
     }
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
@@ -1622,12 +1599,14 @@ async fn run_goal_continuation(params: RunGoalParams<'_>) {
     close_pending_interactions(&pending, events);
     queue.wait_for_idle().await;
     events.publish_queue_state(queue.status());
-    let _ = events.settle_run(
-        SessionRunSummary { run_id, outcome },
-        None,
-        succeeded,
-        error,
-    );
+    let _ = events
+        .settle_run(
+            SessionRunSummary { run_id, outcome },
+            None,
+            succeeded,
+            error,
+        )
+        .await;
 }
 
 struct RunPromptParams<'a> {
@@ -1679,7 +1658,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
         .await
         .expect("operation gate is never closed");
     let run_id = Uuid::new_v4().to_string();
-    if let Err(error) = events.begin_run(&run_id, id.as_deref()) {
+    if let Err(error) = events.begin_run(&run_id, id.as_deref()).await {
         send_failure(
             response,
             id,
@@ -1841,12 +1820,14 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
 
     queue.wait_for_idle().await;
     events.publish_queue_state(queue.status());
-    let _ = events.settle_run(
-        SessionRunSummary { run_id, outcome },
-        settled_prompt_id,
-        prompt_succeeded,
-        settled_error,
-    );
+    let _ = events
+        .settle_run(
+            SessionRunSummary { run_id, outcome },
+            settled_prompt_id,
+            prompt_succeeded,
+            settled_error,
+        )
+        .await;
     for (id, response) in abort_responses {
         send_response(response, RpcResponse::success(id, "abort", None));
     }
@@ -2206,7 +2187,9 @@ pub(crate) fn capture_session_snapshot(
                 }),
             )
         }
-        None => (reader.load_flat()?, None),
+        // The response carries state and entries only, so the messages and
+        // statistics of a full projection would be built and discarded.
+        None => (reader.load_state_with_entries()?, None),
     };
     let queue = queue.snapshot();
     events.publish_queue_state(queue_status_from_snapshot(&queue));
@@ -2224,8 +2207,8 @@ pub(crate) fn capture_session_snapshot(
         entries: GetEntriesResult {
             entries: snapshot
                 .entries
-                .iter()
-                .map(pi_compatible_session_entry)
+                .into_iter()
+                .map(into_pi_compatible_session_entry)
                 .collect(),
             leaf_id: snapshot.active_leaf,
         },
@@ -2312,7 +2295,8 @@ fn session_read_response(
         RpcCommand::GetState { id } => (
             id.clone(),
             "get_state",
-            session_read_value(reader, |snapshot| {
+            session_read_with_handle(reader, |reader| {
+                let snapshot = reader.load_state()?;
                 let queue = queue.snapshot();
                 events.publish_queue_state(queue_status_from_snapshot(&queue));
                 Ok(serde_json::to_value(session_state_from_snapshot(
@@ -2352,9 +2336,9 @@ fn session_read_response(
         RpcCommand::GetForkMessages { id } => (
             id.clone(),
             "get_fork_messages",
-            session_read_value(reader, |snapshot| {
-                let messages = snapshot
-                    .fork_messages
+            session_read_with_handle(reader, |reader| {
+                let messages = reader
+                    .load_fork_messages()?
                     .into_iter()
                     .map(serde_json::from_value::<ForkMessage>)
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2364,16 +2348,15 @@ fn session_read_response(
         RpcCommand::GetEntries { id, since } => (
             id.clone(),
             "get_entries",
-            session_read_value(reader, |snapshot| {
+            session_read_with_handle(reader, |reader| {
+                let snapshot = reader.load_state_with_entries()?;
+                let leaf_id = snapshot.active_leaf.clone();
                 let entries = snapshot
-                    .entries_since(since.as_deref())?
-                    .iter()
-                    .map(pi_compatible_session_entry)
+                    .into_entries_since(since.as_deref())?
+                    .into_iter()
+                    .map(into_pi_compatible_session_entry)
                     .collect();
-                Ok(serde_json::to_value(GetEntriesResult {
-                    entries,
-                    leaf_id: snapshot.active_leaf,
-                })?)
+                Ok(serde_json::to_value(GetEntriesResult { entries, leaf_id })?)
             }),
         ),
         RpcCommand::GetTree { id } => (
@@ -2393,17 +2376,17 @@ fn session_read_response(
         RpcCommand::GetLastAssistantText { id } => (
             id.clone(),
             "get_last_assistant_text",
-            session_read_value(reader, |snapshot| {
+            session_read_with_handle(reader, |reader| {
                 Ok(serde_json::to_value(GetLastAssistantTextResult {
-                    text: snapshot.last_assistant_text,
+                    text: reader.load_last_assistant_text()?,
                 })?)
             }),
         ),
         RpcCommand::GetSessionStats { id } => (
             id.clone(),
             "get_session_stats",
-            session_read_value(reader, |snapshot| {
-                let mut stats = snapshot.stats;
+            session_read_with_handle(reader, |reader| {
+                let mut stats = reader.load_stats()?;
                 if context_usage.is_some() {
                     stats.context_usage = context_usage;
                 }
@@ -2453,126 +2436,41 @@ fn session_read_with_handle(
     build(reader)
 }
 
-/// Add Pi's label-entry discriminator and fields to the server's otherwise
+/// Add Pi's entry discriminator and fields to the server's otherwise
 /// Vanora-shaped entry. Existing `kind`/`data` fields remain so protocol v4
 /// clients can keep projecting the slot and tree.
 pub(crate) fn pi_compatible_session_entry(entry: &serde_json::Value) -> serde_json::Value {
-    let kind = entry.get("kind").and_then(serde_json::Value::as_str);
-    match kind {
-        Some("label") => pi_compatible_label_entry(entry),
-        Some("branch_summary") => pi_compatible_branch_summary_entry(entry),
-        Some("compaction") => pi_compatible_compaction_entry(entry),
-        _ => entry.clone(),
-    }
+    into_pi_compatible_session_entry(entry.clone())
 }
 
-fn pi_compatible_entry_base(
-    entry: &serde_json::Value,
-    entry_type: &str,
-) -> Option<serde_json::Value> {
-    let created_at_ms = entry.get("created_at_ms")?.as_u64()?;
-    let timestamp = pi_iso_timestamp(created_at_ms)?;
-    let mut mapped = entry.clone();
-    let object = mapped.as_object_mut()?;
-    object.insert("type".to_owned(), json!(entry_type));
-    if let Some(parent_id) = entry.get("parent_id").filter(|parent| !parent.is_null()) {
-        object.insert("parentId".to_owned(), parent_id.clone());
-    }
-    object.insert("timestamp".to_owned(), json!(timestamp));
-    Some(mapped)
-}
-
-fn pi_compatible_label_entry(entry: &serde_json::Value) -> serde_json::Value {
-    let Some(target_id) = entry
-        .pointer("/data/targetId")
-        .and_then(serde_json::Value::as_str)
+/// [`pi_compatible_session_entry`] for an entry the caller owns, which is
+/// extended in place instead of being copied.
+fn into_pi_compatible_session_entry(mut entry: serde_json::Value) -> serde_json::Value {
+    // Only label, branch-summary, and compaction entries have Pi fields, and
+    // every check happens before the entry is changed.
+    let Some((entry_type, fields)) = SessionReadSnapshot::pi_entry_fields(&entry) else {
+        return entry;
+    };
+    let Some(timestamp) = entry
+        .get("created_at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(pi_iso_timestamp)
     else {
-        return entry.clone();
+        return entry;
     };
-    let Some(mut mapped) = pi_compatible_entry_base(entry, "label") else {
-        return entry.clone();
-    };
-    let Some(object) = mapped.as_object_mut() else {
-        return entry.clone();
-    };
-    object.insert("targetId".to_owned(), json!(target_id));
-    if let Some(label) = entry
-        .pointer("/data/label")
-        .and_then(serde_json::Value::as_str)
-    {
-        object.insert("label".to_owned(), json!(label));
+    let parent_id = entry
+        .get("parent_id")
+        .filter(|parent| !parent.is_null())
+        .cloned();
+    if let Some(object) = entry.as_object_mut() {
+        object.insert("type".to_owned(), json!(entry_type));
+        if let Some(parent_id) = parent_id {
+            object.insert("parentId".to_owned(), parent_id);
+        }
+        object.insert("timestamp".to_owned(), json!(timestamp));
+        for (key, value) in fields {
+            object.insert(key.to_owned(), value);
+        }
     }
-    mapped
-}
-
-fn pi_compatible_compaction_entry(entry: &serde_json::Value) -> serde_json::Value {
-    let Some(data) = entry.get("data") else {
-        return entry.clone();
-    };
-    let Some(summary) = data.get("summary").and_then(serde_json::Value::as_str) else {
-        return entry.clone();
-    };
-    let Some(tokens_before) = data.get("tokensBefore").and_then(serde_json::Value::as_u64) else {
-        return entry.clone();
-    };
-    let Some(mut mapped) = pi_compatible_entry_base(entry, "compaction") else {
-        return entry.clone();
-    };
-    let Some(object) = mapped.as_object_mut() else {
-        return entry.clone();
-    };
-    object.insert("summary".to_owned(), json!(summary));
-    object.insert(
-        "firstKeptEntryId".to_owned(),
-        data.get("firstKeptEntryId")
-            .cloned()
-            .unwrap_or_else(|| entry.get("id").cloned().unwrap_or(serde_json::Value::Null)),
-    );
-    object.insert("tokensBefore".to_owned(), json!(tokens_before));
-    if let Some(details) = data.get("details") {
-        object.insert("details".to_owned(), details.clone());
-    }
-    if let Some(usage) = data.get("usage") {
-        let usage = serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
-            .map(|usage| pi_usage_value(&usage))
-            .unwrap_or_else(|_| usage.clone());
-        object.insert("usage".to_owned(), usage);
-    }
-    if let Some(from_hook) = data.get("fromHook") {
-        object.insert("fromHook".to_owned(), from_hook.clone());
-    }
-    mapped
-}
-
-fn pi_compatible_branch_summary_entry(entry: &serde_json::Value) -> serde_json::Value {
-    let Some(data) = entry.get("data") else {
-        return entry.clone();
-    };
-    let Some(from_id) = data.get("fromId").and_then(serde_json::Value::as_str) else {
-        return entry.clone();
-    };
-    let Some(summary) = data.get("summary").and_then(serde_json::Value::as_str) else {
-        return entry.clone();
-    };
-    let Some(mut mapped) = pi_compatible_entry_base(entry, "branch_summary") else {
-        return entry.clone();
-    };
-    let Some(object) = mapped.as_object_mut() else {
-        return entry.clone();
-    };
-    object.insert("fromId".to_owned(), json!(from_id));
-    object.insert("summary".to_owned(), json!(summary));
-    if let Some(details) = data.get("details") {
-        object.insert("details".to_owned(), details.clone());
-    }
-    if let Some(usage) = data.get("usage") {
-        let usage = serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
-            .map(|usage| pi_usage_value(&usage))
-            .unwrap_or_else(|_| usage.clone());
-        object.insert("usage".to_owned(), usage);
-    }
-    if let Some(from_hook) = data.get("fromHook") {
-        object.insert("fromHook".to_owned(), from_hook.clone());
-    }
-    mapped
+    entry
 }

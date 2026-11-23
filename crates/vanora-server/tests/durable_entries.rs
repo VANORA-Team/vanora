@@ -1,4 +1,5 @@
-//! Cursor pagination for the Durable conversation transcript HTTP route.
+//! Cursor pagination for the Durable conversation transcript and task list
+//! HTTP routes.
 
 mod common;
 
@@ -223,6 +224,56 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
     // Existing conversation-not-found behavior is unchanged.
     let (status, _) = raw_get(address, "/v2/durable/conversations/999999/entries?limit=2").await;
     assert_eq!(status, 404);
+
+    // The task list keeps its unpaged shape and pages forward by task ID.
+    let all_tasks = client.list_durable_tasks().await.expect("list tasks");
+    let task_ids: Vec<i64> = all_tasks.iter().map(|task| task.id).collect();
+    assert_eq!(task_ids.len(), 5, "five signal tasks");
+    let (status, body) = raw_get(address, "/v2/durable/tasks").await;
+    assert_eq!(status, 200);
+    assert!(body.get("nextAfter").is_none(), "{body}");
+    assert_eq!(body["tasks"].as_array().expect("tasks").len(), 5);
+
+    let first_tasks = client
+        .list_durable_tasks_page(None, Some(2))
+        .await
+        .expect("first task page");
+    assert_eq!(
+        first_tasks
+            .tasks
+            .iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>(),
+        task_ids[0..2]
+    );
+    assert_eq!(first_tasks.next_after, Some(task_ids[1]));
+    let last_tasks = client
+        .list_durable_tasks_page(first_tasks.next_after, Some(3))
+        .await
+        .expect("last task page");
+    assert_eq!(
+        last_tasks
+            .tasks
+            .iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>(),
+        task_ids[2..5]
+    );
+    assert_eq!(
+        last_tasks.next_after, None,
+        "a page ending at the last task"
+    );
+
+    for (query, code) in [
+        ("limit=0", "durable_tasks_invalid_limit"),
+        ("limit=201", "durable_tasks_invalid_limit"),
+        ("after=0", "durable_tasks_invalid_after"),
+        ("after=abc", "durable_tasks_invalid_after"),
+    ] {
+        let (status, body) = raw_get(address, &format!("/v2/durable/tasks?{query}")).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        assert_eq!(body["error"]["code"], json!(code), "{query}: {body}");
+    }
 
     server.abort();
     let _ = server.await;

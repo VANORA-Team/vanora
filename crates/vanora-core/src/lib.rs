@@ -4450,7 +4450,7 @@ impl AgentSession {
     /// Submit one prompt while retaining prior turns in this conversation.
     pub async fn prompt<F>(&mut self, prompt: String, sink: &mut F) -> Result<()>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         self.prompt_with_images(prompt, Vec::new(), sink).await
     }
@@ -4463,7 +4463,7 @@ impl AgentSession {
         sink: &mut F,
     ) -> Result<()>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         let cancellation = CancellationToken::new();
         self.prompt_with_images_with_cancel(prompt, images, &cancellation, sink)
@@ -4479,7 +4479,7 @@ impl AgentSession {
         sink: &mut F,
     ) -> Result<()>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         let cancellation = CancellationToken::new();
         self.prompt_with_raw_images_with_cancel(prompt, images, &cancellation, sink)
@@ -4495,7 +4495,7 @@ impl AgentSession {
         sink: &mut F,
     ) -> Result<PromptDisposition>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         self.prompt(prompt, sink).await?;
         Ok(PromptDisposition::Started)
@@ -4512,7 +4512,7 @@ impl AgentSession {
         sink: &mut F,
     ) -> Result<bool>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         if self.permission.plan.is_active() {
             return Ok(false);
@@ -4545,7 +4545,7 @@ impl AgentSession {
         sink: &mut F,
     ) -> Result<()>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         self.prompt_with_images_with_cancel(prompt, Vec::new(), cancellation, sink)
             .await
@@ -4676,7 +4676,7 @@ impl AgentSession {
         sink: &mut F,
     ) -> Result<()>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         let Some(prompt) = self.try_plugin_command(prompt).await? else {
             return Ok(());
@@ -4707,7 +4707,9 @@ impl AgentSession {
         sink: &mut F,
     ) -> Result<()>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        // The agent loop takes its sink as a `Send` trait object so it compiles
+        // once and its future stays `Send` for spawned sessions.
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         // Model goal actions may create state the session cannot persist (an
         // ephemeral --no-session run) or exceed a configured budget cap.
@@ -5016,51 +5018,55 @@ impl AgentSession {
                     request_options,
                 );
                 let outcome = agent::run_prompt_with_queue(
-                    provider,
-                    messages,
-                    tool_dir,
-                    tool_workspace,
-                    command_executor,
-                    permission,
-                    Some(&reviewer),
-                    *tool_execution_mode,
-                    interaction.as_ref(),
-                    session_allowed_tools,
-                    mcp,
-                    Some(self.plugins.as_ref()),
-                    &session_id,
-                    Some(&plugin_actions),
-                    goal,
-                    todos,
-                    subagent_config,
-                    Some(&*background_subagents),
-                    &mut self.mid_convo_state,
-                    next_prompt.take(),
-                    cancellation,
-                    &active_system_prompt,
-                    None,
-                    &mut persist,
-                    &mut persist_goal,
-                    &mut persist_todos,
-                    &mut persist_plan,
-                    codemode_store,
-                    &mut persist_codemode_store,
-                    &queue,
-                    request_options,
-                    auto_resize_images.as_ref(),
-                    *auto_compaction_enabled,
-                    compaction_settings,
-                    compaction_active.as_ref(),
-                    *auto_retry_enabled,
-                    retry_policy,
-                    &retry_control,
-                    retry_excluded_messages,
-                    &mut persist_retry_exclusion,
-                    &session_message_entry_ids,
-                    start_turn,
-                    start_with_follow_up,
-                    Some(pending_switch),
-                    &mut tracked_sink,
+                    agent::PromptRunContext {
+                        provider,
+                        messages,
+                        tool_dir,
+                        tool_workspace,
+                        command_executor,
+                        permissions: permission,
+                        reviewer: Some(&reviewer),
+                        tool_execution_mode: *tool_execution_mode,
+                        interaction: interaction.as_ref(),
+                        session_allowed_tools,
+                        mcp,
+                        plugins: Some(self.plugins.as_ref()),
+                        session_id: &session_id,
+                        plugin_actions: Some(&plugin_actions),
+                        goal,
+                        todos,
+                        subagent_config,
+                        background_subagents: Some(&*background_subagents),
+                        mid_convo_state: &mut self.mid_convo_state,
+                        prompt: next_prompt.take(),
+                        cancellation,
+                        system_prompt: &active_system_prompt,
+                        allowed_tools: None,
+                        codemode_store,
+                        queue: Some(&queue),
+                        request_options,
+                        auto_resize_images: Some(auto_resize_images.as_ref()),
+                        auto_compaction_enabled: *auto_compaction_enabled,
+                        compaction_settings,
+                        compaction_active: compaction_active.as_ref(),
+                        auto_retry_enabled: *auto_retry_enabled,
+                        retry_policy,
+                        retry_control: &retry_control,
+                        retry_excluded_messages,
+                        message_entry_ids: Some(&session_message_entry_ids),
+                        start_turn,
+                        start_with_follow_up,
+                        pending_switch: Some(pending_switch),
+                    },
+                    agent::PromptRunCallbacks {
+                        persist: &mut persist,
+                        persist_goal: &mut persist_goal,
+                        persist_todos: &mut persist_todos,
+                        persist_plan: &mut persist_plan,
+                        persist_codemode_store: &mut persist_codemode_store,
+                        persist_retry_exclusion: &mut persist_retry_exclusion,
+                        sink: &mut tracked_sink,
+                    },
                 )
                 .await?;
                 if *command_executor_sandbox_mode != permission.effective_sandbox_mode() {
@@ -5300,7 +5306,7 @@ impl AgentSession {
         sink: &mut F,
     ) -> Result<()>
     where
-        F: FnMut(AgentEvent) -> Result<()>,
+        F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         let Some(prompt) = self.try_plugin_command(prompt).await? else {
             return Ok(());
@@ -5445,7 +5451,7 @@ impl AgentSession {
 /// Runs one prompt through the shared headless conversation runtime.
 pub async fn run<F>(config: RunConfig, prompt: String, sink: &mut F) -> Result<()>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    F: FnMut(AgentEvent) -> Result<()> + Send,
 {
     AgentSession::new(config)?.prompt(prompt, sink).await
 }

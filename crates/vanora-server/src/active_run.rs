@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use serde_json::Value;
 use vanora_core::AgentEvent;
 use vanora_protocol::SessionActiveRun;
 
 use super::EVENT_JOURNAL_MAX_RECORD_BYTES;
+use crate::sessions::SharedEvent;
 
 const MAX_ACTIVE_RUN_EVENTS: usize = 2_048;
 const MAX_ACTIVE_RUN_BYTES: usize = 1024 * 1024;
@@ -27,7 +28,8 @@ enum EventOwner {
 
 struct BufferedEvent {
     owner: EventOwner,
-    payload: Value,
+    /// Shared with the event journal and subscribers instead of copied.
+    payload: Arc<SharedEvent>,
     bytes: usize,
 }
 
@@ -43,7 +45,7 @@ impl ActiveRun {
         }
     }
 
-    pub(super) fn observe(&mut self, event: &AgentEvent, payload: &Value, bytes: usize) {
+    pub(super) fn observe(&mut self, event: &AgentEvent, payload: &Arc<SharedEvent>, bytes: usize) {
         let owner = match event {
             AgentEvent::AgentStart => {
                 self.turn = None;
@@ -103,7 +105,7 @@ impl ActiveRun {
         }
         self.events.push_back(BufferedEvent {
             owner,
-            payload: payload.clone(),
+            payload: Arc::clone(payload),
             bytes,
         });
         self.bytes += bytes;
@@ -117,7 +119,7 @@ impl ActiveRun {
             events: self
                 .events
                 .iter()
-                .map(|event| event.payload.clone())
+                .map(|event| event.payload.value().clone())
                 .collect(),
             truncated: self.truncated,
         }
@@ -147,8 +149,8 @@ mod tests {
     use serde_json::json;
 
     fn observe(run: &mut ActiveRun, event: AgentEvent) {
-        let record = serde_json::to_value(&event).unwrap();
-        let bytes = serde_json::to_vec(&record).unwrap().len();
+        let record = Arc::new(SharedEvent::new(serde_json::to_value(&event).unwrap()).unwrap());
+        let bytes = record.json().len();
         run.observe(&event, &record, bytes);
     }
 

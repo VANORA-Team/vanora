@@ -45,6 +45,10 @@ impl CommandJob {
 }
 
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
+/// Reads a pty reader thread may queue before it waits for its session task.
+/// The bound turns a stalled session into backpressure on the child instead of
+/// unbounded buffering; at 8 KiB per read it still covers the retained output.
+const PTY_READ_QUEUE_CHUNKS: usize = 64;
 const MAX_ACTIVE_SESSIONS: usize = 32;
 /// When the session table is full, keep this many of the most recently used
 /// exited sessions and evict older ones, so a model cannot wedge itself by
@@ -701,7 +705,10 @@ impl LocalCommandSessionState {
 
 struct SessionOutputChunk {
     stream: OutputStream,
-    bytes: Vec<u8>,
+    /// A ring buffer, so trimming the oldest output once the session buffer is
+    /// full costs the bytes removed rather than a move of the whole chunk while
+    /// the session lock is held.
+    bytes: VecDeque<u8>,
 }
 
 impl LocalCommandSession {
@@ -826,14 +833,19 @@ fn pty_command(command: &str) -> CommandBuilder {
 }
 
 fn spawn_pty_reader(mut reader: Box<dyn StdRead + Send>, session: Arc<LocalCommandSession>) {
-    let (sender, mut receiver) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(PTY_READ_QUEUE_CHUNKS);
     std::thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    if sender.send(buffer[..read].to_vec()).is_err() {
+                    // This plain thread is outside the runtime, so it may block
+                    // until the session task drains the queue. That task only
+                    // holds the session lock briefly and never waits on this
+                    // thread, so the wait cannot deadlock, and every chunk is
+                    // delivered before the sender drops at end of output.
+                    if sender.blocking_send(buffer[..read].to_vec()).is_err() {
                         break;
                     }
                 }
@@ -1362,10 +1374,13 @@ async fn snapshot(id: &str, session: &LocalCommandSession) -> ToolCommandSession
     let mut stderr = Vec::new();
     let mut combined_output = Vec::with_capacity(combined_capacity);
     for chunk in chunks {
-        combined_output.extend_from_slice(&chunk.bytes);
-        match chunk.stream {
-            OutputStream::Stdout => stdout.extend_from_slice(&chunk.bytes),
-            OutputStream::Stderr => stderr.extend_from_slice(&chunk.bytes),
+        let (front, back) = chunk.bytes.as_slices();
+        for part in [front, back] {
+            combined_output.extend_from_slice(part);
+            match chunk.stream {
+                OutputStream::Stdout => stdout.extend_from_slice(part),
+                OutputStream::Stderr => stderr.extend_from_slice(part),
+            }
         }
     }
     let combined_output_text = state.combined_decoder.push(&combined_output);
@@ -1510,11 +1525,11 @@ fn append_session_output(state: &mut LocalCommandSessionState, stream: OutputStr
         .back_mut()
         .filter(|last| same_output_stream(last.stream, stream))
     {
-        last.bytes.extend_from_slice(bytes);
+        last.bytes.extend(bytes);
     } else {
         state.output_chunks.push_back(SessionOutputChunk {
             stream,
-            bytes: bytes.to_vec(),
+            bytes: VecDeque::from(bytes.to_vec()),
         });
     }
 }
@@ -1592,6 +1607,47 @@ mod tests {
         let mut decoder = Utf8StreamDecoder::default();
         assert_eq!(decoder.push(&[0xe2, 0x82]), "");
         assert_eq!(decoder.push(&[0xac]), "€");
+    }
+
+    #[test]
+    fn session_output_keeps_the_newest_bytes_of_each_stream() {
+        let mut state = LocalCommandSessionState {
+            output_chunks: VecDeque::new(),
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            stdout_truncated_bytes: 0,
+            stderr_truncated_bytes: 0,
+            readers_remaining: 1,
+            exit_code: None,
+            exit_observed_at: None,
+            timed_out: false,
+            combined_decoder: Utf8StreamDecoder::default(),
+        };
+        let mut written = Vec::new();
+        for index in 0..100_u8 {
+            let chunk = vec![index; 8 * 1024];
+            append_session_output(&mut state, OutputStream::Stdout, &chunk);
+            written.extend_from_slice(&chunk);
+        }
+        append_session_output(&mut state, OutputStream::Stderr, b"error");
+
+        let retained = state
+            .output_chunks
+            .iter()
+            .filter(|chunk| matches!(chunk.stream, OutputStream::Stdout))
+            .flat_map(|chunk| chunk.bytes.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            retained.as_slice(),
+            &written[written.len() - MAX_SESSION_OUTPUT_BYTES..]
+        );
+        assert_eq!(state.stdout_bytes, MAX_SESSION_OUTPUT_BYTES);
+        assert_eq!(
+            state.stdout_truncated_bytes,
+            written.len() - MAX_SESSION_OUTPUT_BYTES
+        );
+        assert_eq!(state.stderr_bytes, 5);
+        assert_eq!(state.stderr_truncated_bytes, 0);
     }
 
     #[cfg(unix)]

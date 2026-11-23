@@ -394,6 +394,9 @@ pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
     /// First-writer-wins values retained while this task can still run.
+    ///
+    /// The store keeps memos in their own table rather than in the stored
+    /// record, and fills this map in when it returns a task.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub memos: BTreeMap<String, Value>,
 }

@@ -21,7 +21,7 @@ use tokio::{net::TcpListener, sync::broadcast, sync::oneshot};
 use vanora_core::{
     EntryId, ImageContent, SessionForkPosition, SessionId, SessionSnapshot, SessionStore,
 };
-use vanora_protocol::{PROTOCOL_VERSION, SessionArchiveResponse};
+use vanora_protocol::{PROTOCOL_VERSION, SessionArchiveResponse, SessionListItem};
 
 use crate::access::{AuthenticatedPrincipal, active_grant_for_connection};
 use crate::durable::DurableManager;
@@ -498,33 +498,40 @@ async fn list_sessions(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let principal = authenticate(&headers, &state)?;
-    let session_summaries = match principal {
-        AuthenticatedPrincipal::Owner => state
-            .sessions
-            .session_summaries_for(query.archived)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        AuthenticatedPrincipal::Grant { bearer_token, .. } => {
-            if query.archived {
-                return Err(StatusCode::FORBIDDEN);
+    if query.archived && matches!(principal, AuthenticatedPrincipal::Grant { .. }) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let sessions = state.sessions.clone();
+    let grants = Arc::clone(&state.grants);
+    // A listing reads every session file and the runtime database, so it runs
+    // on a blocking thread instead of an async worker.
+    let session_summaries = tokio::task::spawn_blocking(
+        move || -> std::result::Result<Vec<SessionListItem>, StatusCode> {
+            match principal {
+                AuthenticatedPrincipal::Owner => sessions
+                    .session_summaries_for(query.archived)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+                AuthenticatedPrincipal::Grant { bearer_token, .. } => {
+                    let summaries = grants
+                        .list_session_ids_for_token(&bearer_token)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                        .into_iter()
+                        .map(|session_id| {
+                            sessions
+                                .session_summary(session_id)
+                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    Ok(summaries
+                        .into_iter()
+                        .filter(|summary| summary.archived_at_ms.is_none())
+                        .collect())
+                }
             }
-            let summaries = state
-                .grants
-                .list_session_ids_for_token(&bearer_token)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .into_iter()
-                .map(|session_id| {
-                    state
-                        .sessions
-                        .session_summary(session_id)
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            summaries
-                .into_iter()
-                .filter(|summary| summary.archived_at_ms.is_none())
-                .collect()
-        }
-    };
+        },
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     let sessions = session_summaries
         .iter()
         .map(|summary| summary.session_id.clone())
@@ -873,11 +880,12 @@ fn cached_saved_snapshot(
     if stamp.is_none() {
         mutex_lock(cache).invalidate(session_id);
     }
+    // The store's own cache parses only appended lines after a change, so a
+    // page read after the session grew does not reparse the whole file.
     let snapshot = store
-        .load(session_id)
+        .load_shared(session_id)
         .map_err(SessionAccessError::from)
         .map_err(saved_session_access_error)?;
-    let snapshot = Arc::new(snapshot);
     if let Some(stamp) = stamp
         && SavedFileStamp::read(&path).ok() == Some(stamp)
     {

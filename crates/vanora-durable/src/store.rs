@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -7,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Params, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -22,7 +23,16 @@ use crate::{
     TaskState, TaskStatus,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = crate::DURABLE_SCHEMA_VERSION as i64;
+/// IDs reserved per write of `durable_metadata.next_id`. A restart skips the
+/// unused rest of the block, so IDs stay unique and increasing but not dense.
+const ID_BLOCK_SIZE: i64 = 32;
+/// The hot paths reuse a few dozen distinct statements; rusqlite's default
+/// cache of 16 would keep evicting and re-preparing them.
+const STATEMENT_CACHE_CAPACITY: usize = 64;
+/// Version 2 added `tasks.wake_at_ms` and moved memos out of task records into
+/// `task_memos`. The tables below are the current shape; `open` migrates an
+/// older database in place before creating `SCHEMA_INDEX_SQL`.
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS durable_schema (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -53,7 +63,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     background INTEGER NOT NULL CHECK (background IN (0, 1)),
     owner_id INTEGER REFERENCES tasks(id),
     commit_seq INTEGER NOT NULL,
-    record TEXT NOT NULL CHECK (json_valid(record))
+    record TEXT NOT NULL CHECK (json_valid(record)),
+    wake_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS tasks_by_status ON tasks(status, id);
 CREATE INDEX IF NOT EXISTS tasks_by_conversation ON tasks(conversation_id, id);
@@ -73,11 +84,104 @@ CREATE UNIQUE INDEX IF NOT EXISTS submissions_by_request
     ON submissions(conversation_id, request_id) WHERE request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS submissions_by_conversation ON submissions(conversation_id, id);
 CREATE INDEX IF NOT EXISTS submissions_by_status ON submissions(status, id);
+CREATE TABLE IF NOT EXISTS task_memos (
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    name TEXT NOT NULL,
+    value TEXT NOT NULL CHECK (json_valid(value)),
+    PRIMARY KEY (task_id, name)
+) WITHOUT ROWID;
 "#;
+/// Indexes over columns that a version 1 database gains during migration.
+const SCHEMA_INDEX_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS tasks_by_wake ON tasks(wake_at_ms) WHERE wake_at_ms IS NOT NULL;
+"#;
+
+/// Selects the sleeping and waiting tasks a wake pass must inspect. A sleeper
+/// qualifies once its deadline passes or once it holds any signal memo, which
+/// covers every sleeper `sleeping_wake` can wake. Signal memo names start with
+/// `pi.signal.`, and `/` sorts directly after `.`, so the name range below is
+/// exactly that prefix.
+const WAKE_CANDIDATES_SQL: &str = "SELECT record, id FROM tasks WHERE status = 'waiting'
+     UNION ALL
+     SELECT record, id FROM tasks
+     WHERE status = 'sleeping'
+       AND (wake_at_ms <= ?1
+            OR EXISTS (SELECT 1 FROM task_memos
+                       WHERE task_memos.task_id = tasks.id
+                         AND task_memos.name >= 'pi.signal.'
+                         AND task_memos.name < 'pi.signal/'))
+     ORDER BY id";
+
+/// A task's ordinary (non-background) live children, in creation order.
+const OWNED_LIVE_CHILDREN_SQL: &str = "SELECT id FROM tasks
+     WHERE owner_id = ?1 AND background = 0 AND status <> 'terminal'
+     ORDER BY id";
+
+/// A task plus its ordinary live descendants.
+const ABORT_TREE_SQL: &str = "WITH RECURSIVE tree(id) AS (
+         SELECT ?1
+         UNION
+         SELECT child.id FROM tasks AS child JOIN tree ON child.owner_id = tree.id
+         WHERE child.background = 0 AND child.status <> 'terminal'
+     )
+     SELECT id FROM tree";
+
+/// A task's ordinary live children plus their ordinary live descendants.
+const OWNED_ABORT_TREE_SQL: &str = "WITH RECURSIVE tree(id) AS (
+         SELECT id FROM tasks
+         WHERE owner_id = ?1 AND background = 0 AND status <> 'terminal'
+         UNION
+         SELECT child.id FROM tasks AS child JOIN tree ON child.owner_id = tree.id
+         WHERE child.background = 0 AND child.status <> 'terminal'
+     )
+     SELECT id FROM tree";
+
+/// Completing tasks whose ordinary owned children have all settled.
+const SETTLEABLE_COMPLETING_SQL: &str = "SELECT record FROM tasks AS parent
+     WHERE parent.status = 'completing'
+       AND (?1 IS NULL OR parent.conversation_id = ?1)
+       AND NOT EXISTS (
+           SELECT 1 FROM tasks AS child
+           WHERE child.owner_id = parent.id AND child.background = 0
+             AND child.status <> 'terminal')
+     ORDER BY parent.id";
+
+/// Durable IDs already reserved in `durable_metadata.next_id` but not yet
+/// handed out.
+///
+/// Every ID comes from this one in-memory block, whether a transaction
+/// allocates it or a running task stages a record before its phase commits,
+/// so IDs keep increasing in allocation order and transcript order stays the
+/// order entries were created. Handing out an ID from the block costs no
+/// write; reserving a new block costs one, inside whatever transaction needs
+/// it. A block is only used after the transaction that reserved it commits,
+/// so a crash can skip IDs but never reissue one.
+#[derive(Clone, Copy, Debug, Default)]
+struct IdReservation {
+    next: i64,
+    end: i64,
+}
+
+impl IdReservation {
+    fn take(&mut self) -> Option<i64> {
+        if self.next < self.end {
+            let id = self.next;
+            self.next += 1;
+            Some(id)
+        } else {
+            None
+        }
+    }
+}
+
+struct Db {
+    connection: Connection,
+    ids: IdReservation,
+}
 
 struct Inner {
     // Keep the SQLite connection alive until before the owner lock is released.
-    connection: Mutex<Connection>,
+    db: Mutex<Db>,
     _owner_lock: File,
     changes: watch::Sender<u64>,
     // Test-only count of committed transactions. It pins that one task phase
@@ -125,6 +229,7 @@ impl DurableStore {
         connection.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
         )?;
+        connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         connection.execute_batch(SCHEMA_SQL)?;
 
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -142,9 +247,21 @@ impl DurableStore {
                 "Durable database schema version {version} is newer than supported version {SCHEMA_VERSION}"
             );
         }
-        if version != SCHEMA_VERSION {
+        if version < 1 {
             bail!("no migration is available for Durable schema version {version}");
         }
+        // Checked on every open rather than only for version 1, so a database
+        // whose first open stopped before recording its version still gains
+        // the column.
+        ensure_task_wake_column(&transaction)?;
+        if version < 2 {
+            move_record_memos_to_table(&transaction)?;
+            transaction.execute(
+                "UPDATE durable_schema SET version = 2 WHERE singleton = 1",
+                [],
+            )?;
+        }
+        transaction.execute_batch(SCHEMA_INDEX_SQL)?;
         transaction.execute(
             "INSERT OR IGNORE INTO durable_metadata(singleton, next_id, next_seq) VALUES(1, 2, 1)",
             [],
@@ -172,7 +289,10 @@ impl DurableStore {
         let (changes, _) = watch::channel(0);
 
         Ok(Self(Arc::new(Inner {
-            connection: Mutex::new(connection),
+            db: Mutex::new(Db {
+                connection,
+                ids: IdReservation::default(),
+            }),
             _owner_lock: owner_lock,
             changes,
             #[cfg(test)]
@@ -186,13 +306,11 @@ impl DurableStore {
 
     /// Return a stored conversation by its stable ID.
     pub fn conversation(&self, id: ConversationId) -> Result<Option<ConversationRecord>> {
-        let connection = self.connection()?;
-        let record = connection
-            .query_row(
-                "SELECT record FROM conversations WHERE id = ?1",
-                [id.get()],
-                |row| row.get::<_, String>(0),
-            )
+        let db = self.db()?;
+        let record = db
+            .connection
+            .prepare_cached("SELECT record FROM conversations WHERE id = ?1")?
+            .query_row([id.get()], |row| row.get::<_, String>(0))
             .optional()?;
         record.map(|record| decode(&record)).transpose()
     }
@@ -203,7 +321,7 @@ impl DurableStore {
         parent: Option<ConversationParent>,
         owner: Option<ConversationOwner>,
     ) -> Result<ConversationRecord> {
-        self.transaction(|transaction| {
+        self.transaction_with_ids(|transaction, ids| {
             if let Some(parent) = &parent {
                 ensure_conversation(transaction, parent.conversation_id)?;
                 ensure_entry_in_conversation(transaction, parent.at, parent.conversation_id)?;
@@ -215,17 +333,16 @@ impl DurableStore {
                     bail!("conversation owner task belongs to another conversation");
                 }
             }
-            let id = ConversationId::from_raw(next_id(transaction)?);
+            let id = ConversationId::from_raw(next_id(transaction, ids)?);
             let record = ConversationRecord {
                 id,
                 parent,
                 owner,
                 created_at_ms: now_ms(),
             };
-            transaction.execute(
-                "INSERT INTO conversations(id, record) VALUES(?1, ?2)",
-                params![id.get(), encode(&record)?],
-            )?;
+            transaction
+                .prepare_cached("INSERT INTO conversations(id, record) VALUES(?1, ?2)")?
+                .execute(params![id.get(), encode(&record)?])?;
             Ok(record)
         })
     }
@@ -237,33 +354,92 @@ impl DurableStore {
         draft: EntryDraft,
         by_task_id: Option<DurableTaskId>,
     ) -> Result<EntryRecord> {
-        self.transaction(|transaction| {
+        self.transaction_with_ids(|transaction, ids| {
             let seq = next_seq(transaction)?;
-            append_entry_tx(transaction, conversation_id, draft, by_task_id, seq)
+            append_entry_tx(transaction, ids, conversation_id, draft, by_task_id, seq)
         })
     }
 
+    /// Hand out the ID of an entry a running task stages before its phase
+    /// commits. This usually comes from the reserved block without touching
+    /// SQLite, so staging does not add commits to a phase.
     pub(crate) fn reserve_entry_id(&self) -> Result<EntryId> {
-        self.transaction(|transaction| Ok(EntryId::from_raw(next_id(transaction)?)))
+        self.reserve_id().map(EntryId::from_raw)
     }
 
+    /// Hand out the ID of a child task staged before its phase commits.
     pub(crate) fn reserve_task_id(&self) -> Result<DurableTaskId> {
-        self.transaction(|transaction| Ok(DurableTaskId::from_raw(next_id(transaction)?)))
+        self.reserve_id().map(DurableTaskId::from_raw)
+    }
+
+    fn reserve_id(&self) -> Result<i64> {
+        let reserved = self.db()?.ids.take();
+        if let Some(id) = reserved {
+            return Ok(id);
+        }
+        // The block is used up: reserving the next one is its own commit.
+        self.transaction_with_ids(next_id)
     }
 
     /// Read one conversation's entries in commit order.
     pub fn entries(&self, conversation_id: ConversationId) -> Result<Vec<EntryRecord>> {
-        let connection = self.connection()?;
-        let mut statement = connection
-            .prepare("SELECT record FROM entries WHERE conversation_id = ?1 ORDER BY id")?;
-        let rows = statement.query_map([conversation_id.get()], |row| row.get::<_, String>(0))?;
-        rows.map(|row| decode(&row?)).collect()
+        let db = self.db()?;
+        load_entries(
+            &db.connection,
+            "SELECT record FROM entries WHERE conversation_id = ?1 ORDER BY id",
+            [conversation_id.get()],
+        )
+    }
+
+    /// Read up to `limit` entries of one conversation that follow the
+    /// exclusive `after` cursor, in commit order. This is a keyset read over
+    /// the `(conversation_id, id)` index, so a page costs the same however
+    /// long the transcript is.
+    pub fn entries_page(
+        &self,
+        conversation_id: ConversationId,
+        after: Option<EntryId>,
+        limit: usize,
+    ) -> Result<Vec<EntryRecord>> {
+        let db = self.db()?;
+        load_entries(
+            &db.connection,
+            "SELECT record FROM entries WHERE conversation_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+            params![
+                conversation_id.get(),
+                after.map_or(0, EntryId::get),
+                sql_limit(limit)
+            ],
+        )
+    }
+
+    /// Read one transcript entry by its stable ID.
+    pub fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>> {
+        let db = self.db()?;
+        load_entry_optional(&db.connection, id)
+    }
+
+    /// Whether `id` names an entry of `conversation_id`, without decoding it.
+    pub fn entry_in_conversation(
+        &self,
+        conversation_id: ConversationId,
+        id: EntryId,
+    ) -> Result<bool> {
+        let db = self.db()?;
+        let exists = db
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1 AND conversation_id = ?2)",
+            )?
+            .query_row(params![id.get(), conversation_id.get()], |row| row.get(0))
+            .context("check Durable entry conversation")?;
+        Ok(exists)
     }
 
     /// Admit a submission. A repeated request ID in one conversation replays
     /// the original record only when its kind and payload match.
     pub fn admit_submission(&self, create: SubmissionCreate) -> Result<SubmissionRecord> {
-        self.transaction(|transaction| {
+        self.transaction_with_ids(|transaction, ids| {
             ensure_conversation(transaction, create.conversation_id)?;
             if let Some(request_id) = create.request_id.as_deref()
                 && let Some(record) =
@@ -273,7 +449,7 @@ impl DurableStore {
                 return Ok(record);
             }
 
-            let id = SubmissionId::from_raw(next_id(transaction)?);
+            let id = SubmissionId::from_raw(next_id(transaction, ids)?);
             let status = if create.kind == SubmissionKind::Continue {
                 SubmissionStatus::Placed
             } else {
@@ -332,7 +508,7 @@ impl DurableStore {
             _ => {}
         }
 
-        self.transaction(|transaction| {
+        self.transaction_with_ids(|transaction, ids| {
             ensure_conversation(transaction, create.conversation_id)?;
             let (mut submission, replayed) = if let Some(request_id) = create.request_id.as_deref()
             {
@@ -350,10 +526,10 @@ impl DurableStore {
                         }
                         (record, true)
                     }
-                    None => (new_submission(transaction, create.clone())?, false),
+                    None => (new_submission(transaction, ids, create.clone())?, false),
                 }
             } else {
-                (new_submission(transaction, create.clone())?, false)
+                (new_submission(transaction, ids, create.clone())?, false)
             };
 
             let mut placed_entry = None;
@@ -362,8 +538,14 @@ impl DurableStore {
                     .clone()
                     .context("queued submission has no transcript entry draft")?;
                 let seq = next_seq(transaction)?;
-                let entry =
-                    append_entry_tx(transaction, submission.conversation_id, draft, None, seq)?;
+                let entry = append_entry_tx(
+                    transaction,
+                    ids,
+                    submission.conversation_id,
+                    draft,
+                    None,
+                    seq,
+                )?;
                 submission.entry = Some(entry.id);
                 submission.status = if submission.kind == SubmissionKind::Write {
                     SubmissionStatus::Done
@@ -384,7 +566,7 @@ impl DurableStore {
             ) && submission.status == SubmissionStatus::Placed
             {
                 if let Some(task_id) = submission.task_id {
-                    scheduled_task = Some(load_task(transaction, task_id)?);
+                    scheduled_task = Some(load_task_with_memos(transaction, task_id)?);
                 } else {
                     let (kind, version) = task_definition
                         .as_ref()
@@ -392,7 +574,7 @@ impl DurableStore {
                     if kind.trim().is_empty() || *version == 0 {
                         bail!("generation task definition has an invalid kind or version");
                     }
-                    let task_id = DurableTaskId::from_raw(next_id(transaction)?);
+                    let task_id = DurableTaskId::from_raw(next_id(transaction, ids)?);
                     let task_input = serde_json::json!({ "submissionId": submission.id });
                     let checkpoint = initial_checkpoint(&task_input)?;
                     let task = TaskRecord {
@@ -425,7 +607,7 @@ impl DurableStore {
                     scheduled_task = Some(task);
                 }
             } else if let Some(task_id) = submission.task_id {
-                scheduled_task = Some(load_task(transaction, task_id)?);
+                scheduled_task = Some(load_task_with_memos(transaction, task_id)?);
             }
 
             let entry = if let Some(entry) = placed_entry {
@@ -450,28 +632,14 @@ impl DurableStore {
         conversation_id: ConversationId,
         request_id: &str,
     ) -> Result<Option<SubmissionRecord>> {
-        let connection = self.connection()?;
-        let record = connection
-            .query_row(
-                "SELECT record FROM submissions WHERE conversation_id = ?1 AND request_id = ?2",
-                params![conversation_id.get(), request_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        record.map(|record| decode(&record)).transpose()
+        let db = self.db()?;
+        load_submission_by_request(&db.connection, conversation_id, request_id)
     }
 
     /// Read a durable submission by ID.
     pub fn submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>> {
-        let connection = self.connection()?;
-        let record = connection
-            .query_row(
-                "SELECT record FROM submissions WHERE id = ?1",
-                [id.get()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        record.map(|record| decode(&record)).transpose()
+        let db = self.db()?;
+        load_submission_optional(&db.connection, id)
     }
 
     /// Place queued input/write into the transcript and update its submission
@@ -482,7 +650,7 @@ impl DurableStore {
         draft: EntryDraft,
         by_task_id: Option<DurableTaskId>,
     ) -> Result<EntryRecord> {
-        self.transaction(|transaction| {
+        self.transaction_with_ids(|transaction, ids| {
             let mut submission = load_submission(transaction, id)?;
             if matches!(
                 submission.status,
@@ -500,6 +668,7 @@ impl DurableStore {
             let seq = next_seq(transaction)?;
             let entry = append_entry_tx(
                 transaction,
+                ids,
                 submission.conversation_id,
                 draft,
                 by_task_id,
@@ -536,7 +705,7 @@ impl DurableStore {
         if create.owner.is_some() && create.background {
             bail!("task-owned tasks cannot be background tasks");
         }
-        self.transaction(|transaction| {
+        self.transaction_with_ids(|transaction, ids| {
             ensure_conversation(transaction, create.conversation_id)?;
             if let Some(request_id) = create.request_id.as_deref()
                 && let Some(record) =
@@ -556,7 +725,7 @@ impl DurableStore {
                     bail!("owned task must use its owner's conversation");
                 }
             }
-            let id = DurableTaskId::from_raw(next_id(transaction)?);
+            let id = DurableTaskId::from_raw(next_id(transaction, ids)?);
             let record = TaskRecord {
                 id,
                 conversation_id: create.conversation_id,
@@ -634,17 +803,14 @@ impl DurableStore {
         })
     }
 
-    /// Read one task record.
+    /// Read one task record, including its memos.
     pub fn task(&self, id: DurableTaskId) -> Result<Option<TaskRecord>> {
-        let connection = self.connection()?;
-        let record = connection
-            .query_row(
-                "SELECT record FROM tasks WHERE id = ?1",
-                [id.get()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        record.map(|record| decode(&record)).transpose()
+        let db = self.db()?;
+        let Some(mut task) = load_task_optional(&db.connection, id)? else {
+            return Ok(None);
+        };
+        attach_memos(&db.connection, std::slice::from_mut(&mut task))?;
+        Ok(Some(task))
     }
 
     /// Find a task by its conversation-scoped idempotency key.
@@ -653,48 +819,42 @@ impl DurableStore {
         conversation_id: ConversationId,
         request_id: &str,
     ) -> Result<Option<TaskRecord>> {
-        let connection = self.connection()?;
-        let record = connection
-            .query_row(
-                "SELECT record FROM tasks
-                 WHERE conversation_id = ?1 AND json_extract(record, '$.requestId') = ?2",
-                params![conversation_id.get(), request_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        record.map(|record| decode(&record)).transpose()
+        let db = self.db()?;
+        load_task_by_request(&db.connection, conversation_id, request_id)
     }
 
     /// Read or establish a task's first-writer-wins memo while it is running.
+    ///
+    /// Memos live in `task_memos` keyed by task and name, so storing one
+    /// writes one row instead of re-encoding the task record and every
+    /// earlier memo with it.
     pub(crate) fn task_memo(
         &self,
         id: DurableTaskId,
         name: &str,
         candidate: Option<Value>,
     ) -> Result<Option<Value>> {
+        let Some(candidate) = candidate else {
+            // A read changes nothing, so it skips the write transaction. The
+            // connection mutex keeps the two queries consistent with writers.
+            let db = self.db()?;
+            ensure_task_memo_access(&db.connection, id, false)?;
+            return load_task_memo(&db.connection, id, name);
+        };
         self.transaction(|transaction| {
-            let mut task = load_task(transaction, id)?;
-            if task.state.status() != TaskStatus::Running {
-                bail!("Durable task {id} has no active invocation");
+            ensure_task_memo_access(transaction, id, true)?;
+            if let Some(value) = load_task_memo(transaction, id, name)? {
+                return Ok(Some(value));
             }
-            if candidate.is_some() && task.abort_requested {
-                bail!("Durable task {id} is aborting and cannot change memos");
-            }
-            if let Some(value) = task.memos.get(name) {
-                return Ok(Some(value.clone()));
-            }
-            let Some(candidate) = candidate else {
-                return Ok(None);
-            };
-            task.memos.insert(name.to_owned(), candidate.clone());
             let seq = next_seq(transaction)?;
-            update_task(transaction, &task, seq)?;
+            put_task_memo(transaction, id, name, &candidate)?;
+            touch_task(transaction, id, seq)?;
             Ok(Some(candidate))
         })
     }
 
     /// Deliver a JSON signal value to a live task. Signals are kept in the task's
-    /// memo record so an early delivery survives until the task sleeps on its key.
+    /// memos so an early delivery survives until the task sleeps on its key.
     pub(crate) fn deliver_signal(
         &self,
         id: DurableTaskId,
@@ -708,17 +868,9 @@ impl DurableStore {
             return Ok(SignalDelivery::Invalid);
         }
         self.transaction(|transaction| {
-            let record = transaction
-                .query_row(
-                    "SELECT record FROM tasks WHERE id = ?1",
-                    [id.get()],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            let Some(record) = record else {
+            let Some(task) = load_task_optional(transaction, id)? else {
                 return Ok(SignalDelivery::NotFound);
             };
-            let mut task: TaskRecord = decode(&record)?;
             if task.abort_requested
                 || matches!(
                     &task.state,
@@ -728,7 +880,7 @@ impl DurableStore {
                 return Ok(SignalDelivery::Closed);
             }
             let memo_name = signal_memo_name(signal, key);
-            if let Some(existing) = task.memos.get(&memo_name) {
+            if let Some(existing) = load_task_memo(transaction, id, &memo_name)? {
                 return Ok(
                     if existing.get("expired").and_then(Value::as_bool) == Some(true) {
                         SignalDelivery::Closed
@@ -747,42 +899,94 @@ impl DurableStore {
                     .iter()
                     .any(|waiting| waiting.signal == signal && waiting.key == key)
             {
-                task.memos
-                    .insert(memo_name, serde_json::json!({ "expired": true }));
                 let seq = next_seq(transaction)?;
-                update_task(transaction, &task, seq)?;
+                put_task_memo(
+                    transaction,
+                    id,
+                    &memo_name,
+                    &serde_json::json!({ "expired": true }),
+                )?;
+                touch_task(transaction, id, seq)?;
                 return Ok(SignalDelivery::Closed);
             }
-            task.memos.insert(
-                memo_name,
-                serde_json::json!({ "version": version, "value": value }),
-            );
             let seq = next_seq(transaction)?;
-            update_task(transaction, &task, seq)?;
+            put_task_memo(
+                transaction,
+                id,
+                &memo_name,
+                &serde_json::json!({ "version": version, "value": value }),
+            )?;
+            touch_task(transaction, id, seq)?;
             Ok(SignalDelivery::Delivered)
         })
     }
 
     /// Read task records in creation order, optionally scoped to one conversation.
     pub fn tasks(&self, conversation_id: Option<ConversationId>) -> Result<Vec<TaskRecord>> {
-        let connection = self.connection()?;
-        let mut records = Vec::new();
-        if let Some(conversation_id) = conversation_id {
-            let mut statement = connection
-                .prepare("SELECT record FROM tasks WHERE conversation_id = ?1 ORDER BY id")?;
-            let rows =
-                statement.query_map([conversation_id.get()], |row| row.get::<_, String>(0))?;
-            for row in rows {
-                records.push(decode(&row?)?);
-            }
-        } else {
-            let mut statement = connection.prepare("SELECT record FROM tasks ORDER BY id")?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            for row in rows {
-                records.push(decode(&row?)?);
-            }
-        }
-        Ok(records)
+        let db = self.db()?;
+        let mut tasks = match conversation_id {
+            Some(conversation_id) => load_tasks(
+                &db.connection,
+                "SELECT record FROM tasks WHERE conversation_id = ?1 ORDER BY id",
+                [conversation_id.get()],
+            )?,
+            None => load_tasks(&db.connection, "SELECT record FROM tasks ORDER BY id", [])?,
+        };
+        attach_memos(&db.connection, &mut tasks)?;
+        Ok(tasks)
+    }
+
+    /// Read up to `limit` tasks created after the exclusive `after` cursor, in
+    /// creation order. Task IDs only grow, so this keyset read pages the same
+    /// list `tasks(None)` returns.
+    pub fn tasks_page(
+        &self,
+        after: Option<DurableTaskId>,
+        limit: usize,
+    ) -> Result<Vec<TaskRecord>> {
+        let db = self.db()?;
+        let mut tasks = load_tasks(
+            &db.connection,
+            "SELECT record FROM tasks WHERE id > ?1 ORDER BY id LIMIT ?2",
+            params![after.map_or(0, DurableTaskId::get), sql_limit(limit)],
+        )?;
+        attach_memos(&db.connection, &mut tasks)?;
+        Ok(tasks)
+    }
+
+    /// Live tasks directly owned by `owner`, in creation order.
+    pub(crate) fn owned_live_tasks(&self, owner: DurableTaskId) -> Result<Vec<TaskRecord>> {
+        let db = self.db()?;
+        let mut tasks = load_tasks(
+            &db.connection,
+            "SELECT record FROM tasks WHERE owner_id = ?1 AND status <> 'terminal' ORDER BY id",
+            [owner.get()],
+        )?;
+        attach_memos(&db.connection, &mut tasks)?;
+        Ok(tasks)
+    }
+
+    /// Pending tasks in creation order, read through the status index.
+    ///
+    /// The records omit memos: the scheduler only claims them, and a claim
+    /// compares against a record loaded the same way.
+    pub(crate) fn pending_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let db = self.db()?;
+        load_tasks(
+            &db.connection,
+            "SELECT record FROM tasks WHERE status = 'pending' ORDER BY id",
+            [],
+        )
+    }
+
+    /// The earliest deadline of any sleeping task, from the `tasks_by_wake` index.
+    pub(crate) fn next_wake_deadline(&self) -> Result<Option<u64>> {
+        let db = self.db()?;
+        let deadline: Option<i64> = db
+            .connection
+            .prepare_cached("SELECT MIN(wake_at_ms) FROM tasks WHERE wake_at_ms IS NOT NULL")?
+            .query_row([], |row| row.get(0))?;
+        Ok(deadline.map(|deadline| u64::try_from(deadline).unwrap_or_default()))
     }
 
     /// Persist a task's next checkpoint, wait, sleep, or terminal outcome.
@@ -802,13 +1006,7 @@ impl DurableStore {
             if task.state.status() != TaskStatus::Running || !task.abort_requested {
                 return Ok(None);
             }
-            let children = load_tasks_tx(transaction, Some(task.conversation_id))?
-                .into_iter()
-                .filter(|child| {
-                    child.owner == Some(id) && !child.background && !child.state.is_terminal()
-                })
-                .map(|child| child.id)
-                .collect::<Vec<_>>();
+            let children = task_ids(transaction, OWNED_LIVE_CHILDREN_SQL, id)?;
             if children.is_empty() {
                 return Ok(None);
             }
@@ -885,12 +1083,9 @@ impl DurableStore {
                     task.id,
                     task.conversation_id,
                 )?;
-                transaction.execute(
-                    "INSERT INTO entries(id, conversation_id, commit_seq, record) VALUES(?1, ?2, ?3, ?4)",
-                    params![entry.id.get(), entry.conversation_id.get(), seq, encode(entry)?],
-                )?;
+                insert_entry(transaction, entry, seq)?;
             }
-            let mut settled_submission_ids = std::collections::HashSet::new();
+            let mut settled_submission_ids = HashSet::new();
             for (submission_id, settlement) in submission_settlements {
                 if !settled_submission_ids.insert(submission_id) {
                     bail!("task phase settled submission {submission_id} more than once");
@@ -910,7 +1105,7 @@ impl DurableStore {
                     if on.is_empty() {
                         bail!("waiting task must name at least one dependency");
                     }
-                    let mut unique = std::collections::HashSet::new();
+                    let mut unique = HashSet::new();
                     for dependency in on {
                         if *dependency == id || !unique.insert(*dependency) {
                             bail!(
@@ -924,9 +1119,7 @@ impl DurableStore {
                     }
                 }
                 TaskState::Sleeping {
-                    until_ms,
-                    signals,
-                    ..
+                    until_ms, signals, ..
                 } => {
                     if until_ms.is_some_and(|deadline| deadline == 0) {
                         bail!("sleep deadline must be a positive timestamp");
@@ -934,16 +1127,17 @@ impl DurableStore {
                     if until_ms.is_none() && signals.is_empty() {
                         bail!("sleep must have a deadline or at least one signal key");
                     }
-                    let mut unique = std::collections::HashSet::new();
+                    let mut unique = HashSet::new();
                     for signal in signals {
                         validate_signal_key(signal)?;
                         if !unique.insert(signal) {
                             bail!("sleep signal keys must be unique");
                         }
-                        if let Some(memo) = task.memos.get(&signal_memo_name(
-                            &signal.signal,
-                            &signal.key,
-                        )) {
+                        if let Some(memo) = load_task_memo(
+                            transaction,
+                            id,
+                            &signal_memo_name(&signal.signal, &signal.key),
+                        )? {
                             if memo.get("expired").and_then(Value::as_bool) == Some(true) {
                                 bail!(
                                     "task {id} cannot sleep on expired signal {} key {}",
@@ -971,7 +1165,7 @@ impl DurableStore {
                     if !outcome.is_success() {
                         cascade_abort_owned_children(transaction, id, None, seq)?;
                     }
-                    task.memos.clear();
+                    clear_task_memos(transaction, id)?;
                     task.state = if has_live_children(transaction, id)? {
                         TaskState::Completing { outcome }
                     } else {
@@ -982,41 +1176,56 @@ impl DurableStore {
                 state => task.state = state,
             }
             update_task(transaction, &task, seq)?;
-            settle_completing_tasks(transaction, task.conversation_id, seq)?;
-            load_task(transaction, id)
+            settle_completing_tasks(transaction, Some(task.conversation_id), seq)?;
+            load_task_with_memos(transaction, id)
         })
     }
 
     /// Mark a task and its ordinary owned descendants for cooperative abort.
     /// Background conversation tasks are not included in an ancestor cascade.
     pub fn request_abort(&self, id: DurableTaskId) -> Result<usize> {
+        self.request_abort_tree(id).map(|(changed, _)| changed)
+    }
+
+    /// Mark a task and its ordinary live descendants for abort, and return
+    /// how many marks changed together with the IDs of that whole task tree,
+    /// so the scheduler can signal any of them that are running.
+    pub(crate) fn request_abort_tree(
+        &self,
+        id: DurableTaskId,
+    ) -> Result<(usize, Vec<DurableTaskId>)> {
         self.transaction(|transaction| {
             let root = load_task(transaction, id)?;
+            let tree = task_ids(transaction, ABORT_TREE_SQL, id)?;
             if root.state.is_terminal() {
-                return Ok(0);
+                return Ok((0, tree));
             }
             let seq = next_seq(transaction)?;
-            cascade_abort(transaction, id, None, seq)
+            let changed = abort_tasks(transaction, &tree, None, seq)?;
+            Ok((changed, tree))
         })
     }
 
     /// Wake due sleeps and waits whose task dependencies now satisfy their join policy.
+    ///
+    /// Only waiting tasks and sleepers that can be due are read, and a wait
+    /// checks just the status of the tasks it depends on.
     pub fn wake_ready_tasks(&self, now_ms: u64) -> Result<usize> {
         self.transaction(|transaction| {
-            let all = load_tasks_tx(transaction, None)?;
+            let candidates = load_tasks(transaction, WAKE_CANDIDATES_SQL, [sql_time(now_ms)])?;
             let mut wake_records = Vec::new();
             let mut abort_ids = Vec::new();
-            for task in &all {
+            for task in &candidates {
                 match &task.state {
                     TaskState::Sleeping { checkpoint, .. } => {
-                        if let Some((wake, memos)) = sleeping_wake(task, now_ms)? {
+                        if let Some((wake, memos)) = sleeping_wake(transaction, task, now_ms)? {
                             wake_records.push((
                                 task.id,
                                 TaskState::Pending {
                                     checkpoint: checkpoint.clone(),
                                     wake: Some(wake),
                                 },
-                                Some(memos),
+                                memos,
                             ));
                         }
                     }
@@ -1028,11 +1237,10 @@ impl DurableStore {
                         let mut ended = Vec::new();
                         let mut failed = Vec::new();
                         for dependency in on {
-                            let child = load_task(transaction, *dependency)?;
-                            if let TaskState::Terminal { outcome } = &child.state {
-                                ended.push(child.id);
-                                if !outcome.is_success() {
-                                    failed.push(child.id);
+                            if let Some(succeeded) = dependency_outcome(transaction, *dependency)? {
+                                ended.push(*dependency);
+                                if !succeeded {
+                                    failed.push(*dependency);
                                 }
                             }
                         }
@@ -1051,7 +1259,7 @@ impl DurableStore {
                                         checkpoint: checkpoint.clone(),
                                         wake: Some(ReplayWake::Tasks { ended: failed }),
                                     },
-                                    None,
+                                    WakeMemos::default(),
                                 ));
                             } else {
                                 wake_records.push((
@@ -1060,7 +1268,7 @@ impl DurableStore {
                                         checkpoint: checkpoint.clone(),
                                         wake: Some(ReplayWake::Tasks { ended }),
                                     },
-                                    None,
+                                    WakeMemos::default(),
                                 ));
                             }
                         }
@@ -1076,16 +1284,15 @@ impl DurableStore {
             for dependency in abort_ids {
                 cascade_abort(transaction, dependency, None, seq)?;
             }
-            for (id, state, memos) in &wake_records {
-                let mut task = load_task(transaction, *id)?;
-                task.state = state.clone();
-                if let Some(memos) = memos {
-                    task.memos = memos.clone();
-                }
+            let woken = wake_records.len();
+            for (id, state, memos) in wake_records {
+                let mut task = load_task(transaction, id)?;
+                task.state = state;
                 update_task(transaction, &task, seq)?;
+                memos.apply(transaction, id)?;
             }
-            settle_completing_tasks_all(transaction, seq)?;
-            Ok(wake_records.len())
+            settle_completing_tasks(transaction, None, seq)?;
+            Ok(woken)
         })
     }
 
@@ -1097,15 +1304,16 @@ impl DurableStore {
             bail!("task restart limit must be positive");
         }
         self.transaction(|transaction| {
-            let tasks = load_tasks_tx(transaction, None)?;
+            let tasks = load_tasks(
+                transaction,
+                "SELECT record FROM tasks WHERE status <> 'terminal' ORDER BY id",
+                [],
+            )?;
             let seq = next_seq(transaction)?;
             let mut recovered = 0;
             let mut abort_roots = Vec::new();
             let mut failed_roots = Vec::new();
             for mut task in tasks {
-                if task.state.is_terminal() {
-                    continue;
-                }
                 let had_abort_mark = task.abort_requested;
                 let abandon = task.abandon_on_restart == Some(true) && !had_abort_mark;
                 match task.state.clone() {
@@ -1130,7 +1338,7 @@ impl DurableStore {
                                 task.ended_at_ms = Some(now_ms());
                                 TaskState::Terminal { outcome }
                             };
-                            task.memos.clear();
+                            clear_task_memos(transaction, task.id)?;
                             failed_roots.push(task.id);
                         } else {
                             task.state = TaskState::Pending { checkpoint, wake };
@@ -1154,14 +1362,31 @@ impl DurableStore {
             for id in failed_roots {
                 cascade_abort_owned_children(transaction, id, None, seq)?;
             }
-            settle_completing_tasks_all(transaction, seq)?;
+            settle_completing_tasks(transaction, None, seq)?;
             Ok(recovered)
         })
     }
 
-    fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
+    /// Run synchronous store work on Tokio's blocking pool.
+    ///
+    /// Store calls hold the connection mutex while SQLite reads and fsyncs, so
+    /// async callers go through here instead of blocking a runtime worker.
+    /// Each caller awaits one call before issuing the next, which keeps every
+    /// caller's store operations in program order.
+    pub(crate) async fn blocking<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce(&DurableStore) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || operation(&store))
+            .await
+            .context("join Durable store operation")?
+    }
+
+    fn db(&self) -> Result<MutexGuard<'_, Db>> {
         self.0
-            .connection
+            .db
             .lock()
             .map_err(|_| anyhow::anyhow!("Durable SQLite connection lock was poisoned"))
     }
@@ -1172,12 +1397,38 @@ impl DurableStore {
     }
 
     fn transaction<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut connection = self.connection()?;
+        self.transaction_with_ids(|transaction, _ids| operation(transaction))
+    }
+
+    /// Run `operation` in one IMMEDIATE transaction with access to the ID
+    /// reservation, which only this connection's mutex guards.
+    fn transaction_with_ids<T>(
+        &self,
+        operation: impl FnOnce(&Transaction<'_>, &mut IdReservation) -> Result<T>,
+    ) -> Result<T> {
+        let mut db = self.db()?;
+        let Db { connection, ids } = &mut *db;
+        let before = *ids;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous_seq = read_next_seq(&transaction)?;
-        let result = operation(&transaction)?;
-        let next_seq = read_next_seq(&transaction)?;
-        transaction.commit()?;
+        let staged = read_next_seq(&transaction).and_then(|previous_seq| {
+            let result = operation(&transaction, ids)?;
+            Ok((previous_seq, result, read_next_seq(&transaction)?))
+        });
+        let (previous_seq, result, next_seq) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                // Dropping the transaction rolls it back, so every ID it
+                // handed out or reserved is unused and can be handed out again.
+                *ids = before;
+                return Err(error);
+            }
+        };
+        if let Err(error) = transaction.commit() {
+            // A failed commit may or may not have reached the disk. Keep the
+            // high-water mark so no ID this transaction used is issued twice.
+            ids.next = ids.end;
+            return Err(error.into());
+        }
         #[cfg(test)]
         self.0
             .commits
@@ -1239,18 +1490,76 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Add `tasks.wake_at_ms` to a database created before it existed and fill it
+/// from the sleeping tasks' stored deadlines.
+fn ensure_task_wake_column(transaction: &Transaction<'_>) -> Result<()> {
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'wake_at_ms')",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    // `TaskState` renames its variants but not their fields, so the stored
+    // deadline is `until_ms`. CAST clamps an out-of-range value to an integer.
+    transaction.execute_batch(
+        "ALTER TABLE tasks ADD COLUMN wake_at_ms INTEGER;
+         UPDATE tasks
+         SET wake_at_ms = CAST(json_extract(record, '$.state.until_ms') AS INTEGER)
+         WHERE status = 'sleeping' AND json_extract(record, '$.state.until_ms') IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+/// Move memos that version 1 kept inside task records into `task_memos`, and
+/// rewrite those records without them. Only live tasks carry memos, so this
+/// touches few rows.
+fn move_record_memos_to_table(transaction: &Transaction<'_>) -> Result<()> {
+    let mut statement = transaction.prepare(
+        "SELECT id, record FROM tasks WHERE json_extract(record, '$.memos') IS NOT NULL",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, record) in rows {
+        let mut task: TaskRecord = decode(&record)?;
+        for (name, value) in std::mem::take(&mut task.memos) {
+            transaction.execute(
+                "INSERT OR REPLACE INTO task_memos(task_id, name, value) VALUES(?1, ?2, ?3)",
+                params![id, name, encode(&value)?],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE tasks SET record = ?2 WHERE id = ?1",
+            params![id, encode(&task)?],
+        )?;
+    }
+    Ok(())
+}
+
 fn read_next_seq(transaction: &Transaction<'_>) -> Result<i64> {
     transaction
-        .query_row(
-            "SELECT next_seq FROM durable_metadata WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT next_seq FROM durable_metadata WHERE singleton = 1")?
+        .query_row([], |row| row.get(0))
         .context("read Durable commit sequence")
+}
+
+/// Convert a page size for a SQL `LIMIT`.
+fn sql_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
+/// Convert a millisecond timestamp for comparison with stored deadlines.
+fn sql_time(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
 fn append_entry_tx(
     transaction: &Transaction<'_>,
+    ids: &mut IdReservation,
     conversation_id: ConversationId,
     draft: EntryDraft,
     by_task_id: Option<DurableTaskId>,
@@ -1279,7 +1588,7 @@ fn append_entry_tx(
         }
     }
 
-    let id = EntryId::from_raw(next_id(transaction)?);
+    let id = EntryId::from_raw(next_id(transaction, ids)?);
     let head = match draft.head {
         Some(EntryHead::Entry(head)) => Some(head),
         Some(EntryHead::SelfEntry) => Some(id),
@@ -1295,11 +1604,22 @@ fn append_entry_tx(
         edits: draft.edits,
         by_task_id,
     };
-    transaction.execute(
-        "INSERT INTO entries(id, conversation_id, commit_seq, record) VALUES(?1, ?2, ?3, ?4)",
-        params![id.get(), conversation_id.get(), seq, encode(&entry)?],
-    )?;
+    insert_entry(transaction, &entry, seq)?;
     Ok(entry)
+}
+
+fn insert_entry(transaction: &Transaction<'_>, entry: &EntryRecord, seq: i64) -> Result<()> {
+    transaction
+        .prepare_cached(
+            "INSERT INTO entries(id, conversation_id, commit_seq, record) VALUES(?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![
+            entry.id.get(),
+            entry.conversation_id.get(),
+            seq,
+            encode(entry)?
+        ])?;
+    Ok(())
 }
 
 fn validate_pending_entry(
@@ -1346,26 +1666,28 @@ fn insert_submission(
     record: &SubmissionRecord,
     seq: i64,
 ) -> Result<()> {
-    transaction.execute(
-        "INSERT INTO submissions(id, conversation_id, request_id, status, commit_seq, record)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
+    transaction
+        .prepare_cached(
+            "INSERT INTO submissions(id, conversation_id, request_id, status, commit_seq, record)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
             record.id.get(),
             record.conversation_id.get(),
             record.request_id,
             submission_status_str(record.status),
             seq,
             encode(record)?
-        ],
-    )?;
+        ])?;
     Ok(())
 }
 
 fn new_submission(
     transaction: &Transaction<'_>,
+    ids: &mut IdReservation,
     create: SubmissionCreate,
 ) -> Result<SubmissionRecord> {
-    let id = SubmissionId::from_raw(next_id(transaction)?);
+    let id = SubmissionId::from_raw(next_id(transaction, ids)?);
     let status = if create.kind == SubmissionKind::Continue {
         SubmissionStatus::Placed
     } else {
@@ -1510,15 +1832,16 @@ fn update_submission(
     record: &SubmissionRecord,
     seq: i64,
 ) -> Result<()> {
-    let changed = transaction.execute(
-        "UPDATE submissions SET status = ?2, commit_seq = ?3, record = ?4 WHERE id = ?1",
-        params![
+    let changed = transaction
+        .prepare_cached(
+            "UPDATE submissions SET status = ?2, commit_seq = ?3, record = ?4 WHERE id = ?1",
+        )?
+        .execute(params![
             record.id.get(),
             submission_status_str(record.status),
             seq,
             encode(record)?
-        ],
-    )?;
+        ])?;
     if changed != 1 {
         bail!("submission {} disappeared during update", record.id);
     }
@@ -1535,10 +1858,13 @@ fn submission_status_str(status: SubmissionStatus) -> &'static str {
 }
 
 fn insert_task(transaction: &Transaction<'_>, task: &TaskRecord, seq: i64) -> Result<()> {
-    transaction.execute(
-        "INSERT INTO tasks(id, conversation_id, kind, status, abort_requested, background, owner_id, commit_seq, record)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
+    let record = encode_task(task)?;
+    transaction
+        .prepare_cached(
+            "INSERT INTO tasks(id, conversation_id, kind, status, abort_requested, background, owner_id, commit_seq, wake_at_ms, record)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?
+        .execute(params![
             task.id.get(),
             task.conversation_id.get(),
             task.kind,
@@ -1547,19 +1873,22 @@ fn insert_task(transaction: &Transaction<'_>, task: &TaskRecord, seq: i64) -> Re
             task.background,
             task.owner.map(DurableTaskId::get),
             seq,
-            encode(task)?
-        ],
-    )?;
+            task_wake_at_ms(&task.state),
+            record
+        ])?;
     Ok(())
 }
 
 fn update_task(transaction: &Transaction<'_>, task: &TaskRecord, seq: i64) -> Result<()> {
-    let changed = transaction.execute(
-        "UPDATE tasks
-         SET conversation_id = ?2, kind = ?3, status = ?4, abort_requested = ?5,
-             background = ?6, owner_id = ?7, commit_seq = ?8, record = ?9
-         WHERE id = ?1",
-        params![
+    let record = encode_task(task)?;
+    let changed = transaction
+        .prepare_cached(
+            "UPDATE tasks
+             SET conversation_id = ?2, kind = ?3, status = ?4, abort_requested = ?5,
+                 background = ?6, owner_id = ?7, commit_seq = ?8, wake_at_ms = ?9, record = ?10
+             WHERE id = ?1",
+        )?
+        .execute(params![
             task.id.get(),
             task.conversation_id.get(),
             task.kind,
@@ -1568,41 +1897,181 @@ fn update_task(transaction: &Transaction<'_>, task: &TaskRecord, seq: i64) -> Re
             task.background,
             task.owner.map(DurableTaskId::get),
             seq,
-            encode(task)?
-        ],
-    )?;
+            task_wake_at_ms(&task.state),
+            record
+        ])?;
     if changed != 1 {
         bail!("task {} disappeared during update", task.id);
     }
     Ok(())
 }
 
-fn load_task(transaction: &Transaction<'_>, id: DurableTaskId) -> Result<TaskRecord> {
-    let record = transaction
-        .query_row(
-            "SELECT record FROM tasks WHERE id = ?1",
-            [id.get()],
-            |row| row.get::<_, String>(0),
-        )
+/// Encode a task record for the `tasks` table.
+fn encode_task(task: &TaskRecord) -> Result<String> {
+    // Memos live in `task_memos`. A record that carried them would hold a
+    // second copy that goes stale, so internal records are always loaded and
+    // written without them.
+    if !task.memos.is_empty() {
+        bail!("Durable task {} record must not carry memos", task.id);
+    }
+    encode(task)
+}
+
+/// The deadline column kept in step with a task's state, so the scheduler can
+/// find due and upcoming sleeps through an index instead of decoding records.
+fn task_wake_at_ms(state: &TaskState) -> Option<i64> {
+    match state {
+        TaskState::Sleeping {
+            until_ms: Some(deadline),
+            ..
+        } => Some(sql_time(*deadline)),
+        _ => None,
+    }
+}
+
+/// Mark a task row as changed at `seq` without rewriting its record, for
+/// writes that only touch its memos.
+fn touch_task(transaction: &Transaction<'_>, id: DurableTaskId, seq: i64) -> Result<()> {
+    transaction
+        .prepare_cached("UPDATE tasks SET commit_seq = ?2 WHERE id = ?1")?
+        .execute(params![id.get(), seq])?;
+    Ok(())
+}
+
+/// Load a task record without its memos. Records written by this version
+/// never contain memos; see `encode_task`.
+fn load_task_optional(connection: &Connection, id: DurableTaskId) -> Result<Option<TaskRecord>> {
+    let record = connection
+        .prepare_cached("SELECT record FROM tasks WHERE id = ?1")?
+        .query_row([id.get()], |row| row.get::<_, String>(0))
+        .optional()?;
+    record.map(|record| decode(&record)).transpose()
+}
+
+fn load_task(connection: &Connection, id: DurableTaskId) -> Result<TaskRecord> {
+    load_task_optional(connection, id)?.with_context(|| format!("Durable task {id} does not exist"))
+}
+
+/// Load a task record as callers outside the store see it, memos included.
+fn load_task_with_memos(connection: &Connection, id: DurableTaskId) -> Result<TaskRecord> {
+    let mut task = load_task(connection, id)?;
+    attach_memos(connection, std::slice::from_mut(&mut task))?;
+    Ok(task)
+}
+
+/// Load task records (without memos) from a query whose first column is the record.
+fn load_tasks<P: Params>(connection: &Connection, sql: &str, params: P) -> Result<Vec<TaskRecord>> {
+    let mut statement = connection.prepare_cached(sql)?;
+    let rows = statement
+        .query_map(params, |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.iter().map(|record| decode(record)).collect()
+}
+
+/// Fill in the memos of `tasks` from `task_memos` with one range read.
+fn attach_memos(connection: &Connection, tasks: &mut [TaskRecord]) -> Result<()> {
+    let (Some(low), Some(high)) = (
+        tasks.iter().map(|task| task.id.get()).min(),
+        tasks.iter().map(|task| task.id.get()).max(),
+    ) else {
+        return Ok(());
+    };
+    let positions = tasks
+        .iter()
+        .enumerate()
+        .map(|(position, task)| (task.id.get(), position))
+        .collect::<HashMap<_, _>>();
+    let mut statement = connection.prepare_cached(
+        "SELECT task_id, name, value FROM task_memos WHERE task_id BETWEEN ?1 AND ?2",
+    )?;
+    let rows = statement.query_map([low, high], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (task_id, name, value) = row?;
+        if let Some(&position) = positions.get(&task_id) {
+            tasks[position].memos.insert(name, decode(&value)?);
+        }
+    }
+    Ok(())
+}
+
+/// Check that a running invocation may read, or with `writing` change, a memo.
+fn ensure_task_memo_access(
+    connection: &Connection,
+    id: DurableTaskId,
+    writing: bool,
+) -> Result<()> {
+    let (status, abort_requested) = connection
+        .prepare_cached("SELECT status, abort_requested FROM tasks WHERE id = ?1")?
+        .query_row([id.get()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })
         .optional()?
         .with_context(|| format!("Durable task {id} does not exist"))?;
-    decode(&record)
+    if status != TaskStatus::Running.as_str() {
+        bail!("Durable task {id} has no active invocation");
+    }
+    if writing && abort_requested {
+        bail!("Durable task {id} is aborting and cannot change memos");
+    }
+    Ok(())
+}
+
+fn load_task_memo(connection: &Connection, id: DurableTaskId, name: &str) -> Result<Option<Value>> {
+    let value = connection
+        .prepare_cached("SELECT value FROM task_memos WHERE task_id = ?1 AND name = ?2")?
+        .query_row(params![id.get(), name], |row| row.get::<_, String>(0))
+        .optional()?;
+    value.map(|value| decode(&value)).transpose()
+}
+
+fn put_task_memo(
+    transaction: &Transaction<'_>,
+    id: DurableTaskId,
+    name: &str,
+    value: &Value,
+) -> Result<()> {
+    transaction
+        .prepare_cached(
+            "INSERT INTO task_memos(task_id, name, value) VALUES(?1, ?2, ?3)
+             ON CONFLICT(task_id, name) DO UPDATE SET value = excluded.value",
+        )?
+        .execute(params![id.get(), name, encode(value)?])?;
+    Ok(())
+}
+
+fn clear_task_memos(transaction: &Transaction<'_>, id: DurableTaskId) -> Result<()> {
+    transaction
+        .prepare_cached("DELETE FROM task_memos WHERE task_id = ?1")?
+        .execute([id.get()])?;
+    Ok(())
 }
 
 fn load_task_by_request(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     conversation_id: ConversationId,
     request_id: &str,
 ) -> Result<Option<TaskRecord>> {
-    let record = transaction
-        .query_row(
+    let record = connection
+        .prepare_cached(
             "SELECT record FROM tasks
              WHERE conversation_id = ?1 AND json_extract(record, '$.requestId') = ?2",
-            params![conversation_id.get(), request_id],
-            |row| row.get::<_, String>(0),
-        )
+        )?
+        .query_row(params![conversation_id.get(), request_id], |row| {
+            row.get::<_, String>(0)
+        })
         .optional()?;
-    record.map(|record| decode(&record)).transpose()
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let mut task: TaskRecord = decode(&record)?;
+    attach_memos(connection, std::slice::from_mut(&mut task))?;
+    Ok(Some(task))
 }
 
 fn task_create_matches(record: &TaskRecord, create: &TaskCreate) -> bool {
@@ -1614,80 +2083,68 @@ fn task_create_matches(record: &TaskRecord, create: &TaskCreate) -> bool {
         && record.abandon_on_restart == Some(create.abandon_on_restart)
 }
 
-fn load_submission(transaction: &Transaction<'_>, id: SubmissionId) -> Result<SubmissionRecord> {
-    load_submission_optional(transaction, id)?
+fn load_submission(connection: &Connection, id: SubmissionId) -> Result<SubmissionRecord> {
+    load_submission_optional(connection, id)?
         .with_context(|| format!("Durable submission {id} does not exist"))
 }
 
 fn load_submission_optional(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     id: SubmissionId,
 ) -> Result<Option<SubmissionRecord>> {
-    let record = transaction
-        .query_row(
-            "SELECT record FROM submissions WHERE id = ?1",
-            [id.get()],
-            |row| row.get::<_, String>(0),
-        )
+    let record = connection
+        .prepare_cached("SELECT record FROM submissions WHERE id = ?1")?
+        .query_row([id.get()], |row| row.get::<_, String>(0))
         .optional()?;
     record.map(|record| decode(&record)).transpose()
 }
 
 fn load_submission_by_request(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     conversation_id: ConversationId,
     request_id: &str,
 ) -> Result<Option<SubmissionRecord>> {
-    let record = transaction
-        .query_row(
+    let record = connection
+        .prepare_cached(
             "SELECT record FROM submissions WHERE conversation_id = ?1 AND request_id = ?2",
-            params![conversation_id.get(), request_id],
-            |row| row.get::<_, String>(0),
-        )
+        )?
+        .query_row(params![conversation_id.get(), request_id], |row| {
+            row.get::<_, String>(0)
+        })
         .optional()?;
     record.map(|record| decode(&record)).transpose()
 }
 
-fn load_entry(transaction: &Transaction<'_>, id: EntryId) -> Result<EntryRecord> {
-    let record = transaction
-        .query_row(
-            "SELECT record FROM entries WHERE id = ?1",
-            [id.get()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .with_context(|| format!("Durable entry {id} does not exist"))?;
-    decode(&record)
+fn load_entry_optional(connection: &Connection, id: EntryId) -> Result<Option<EntryRecord>> {
+    let record = connection
+        .prepare_cached("SELECT record FROM entries WHERE id = ?1")?
+        .query_row([id.get()], |row| row.get::<_, String>(0))
+        .optional()?;
+    record.map(|record| decode(&record)).transpose()
 }
 
-fn load_tasks_tx(
-    transaction: &Transaction<'_>,
-    conversation_id: Option<ConversationId>,
-) -> Result<Vec<TaskRecord>> {
-    let mut tasks = Vec::new();
-    if let Some(conversation_id) = conversation_id {
-        let mut statement = transaction
-            .prepare("SELECT record FROM tasks WHERE conversation_id = ?1 ORDER BY id")?;
-        let rows = statement.query_map([conversation_id.get()], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            tasks.push(decode(&row?)?);
-        }
-    } else {
-        let mut statement = transaction.prepare("SELECT record FROM tasks ORDER BY id")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            tasks.push(decode(&row?)?);
-        }
-    }
-    Ok(tasks)
+fn load_entry(connection: &Connection, id: EntryId) -> Result<EntryRecord> {
+    load_entry_optional(connection, id)?
+        .with_context(|| format!("Durable entry {id} does not exist"))
 }
 
-fn ensure_conversation(transaction: &Transaction<'_>, id: ConversationId) -> Result<()> {
-    let exists: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)",
-        [id.get()],
-        |row| row.get(0),
-    )?;
+/// Load entry records from a query whose first column is the record.
+fn load_entries<P: Params>(
+    connection: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<EntryRecord>> {
+    let mut statement = connection.prepare_cached(sql)?;
+    let rows = statement
+        .query_map(params, |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.iter().map(|record| decode(record)).collect()
+}
+
+fn ensure_conversation(connection: &Connection, id: ConversationId) -> Result<()> {
+    let exists: bool = connection
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)")?
+        .query_row([id.get()], |row| row.get(0))?;
     if !exists {
         bail!("Durable conversation {id} does not exist");
     }
@@ -1695,16 +2152,13 @@ fn ensure_conversation(transaction: &Transaction<'_>, id: ConversationId) -> Res
 }
 
 fn ensure_entry_in_conversation(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     entry_id: EntryId,
     conversation_id: ConversationId,
 ) -> Result<()> {
-    let owner = transaction
-        .query_row(
-            "SELECT conversation_id FROM entries WHERE id = ?1",
-            [entry_id.get()],
-            |row| row.get::<_, i64>(0),
-        )
+    let owner = connection
+        .prepare_cached("SELECT conversation_id FROM entries WHERE id = ?1")?
+        .query_row([entry_id.get()], |row| row.get::<_, i64>(0))
         .optional()?
         .with_context(|| format!("Durable entry {entry_id} does not exist"))?;
     if owner != conversation_id.get() {
@@ -1713,84 +2167,107 @@ fn ensure_entry_in_conversation(
     Ok(())
 }
 
-fn next_id(transaction: &Transaction<'_>) -> Result<i64> {
-    let current: i64 = transaction.query_row(
-        "SELECT next_id FROM durable_metadata WHERE singleton = 1",
-        [],
-        |row| row.get(0),
-    )?;
-    let next = current
-        .checked_add(1)
+/// Allocate the next Durable ID inside `transaction`, reserving a new block
+/// in the same transaction when the current one is used up.
+///
+/// `transaction_with_ids` forgets a block reserved by a transaction that rolls
+/// back, so IDs from it are only ever handed out after it committed.
+fn next_id(transaction: &Transaction<'_>, ids: &mut IdReservation) -> Result<i64> {
+    if let Some(id) = ids.take() {
+        return Ok(id);
+    }
+    let persisted: i64 = transaction
+        .prepare_cached("SELECT next_id FROM durable_metadata WHERE singleton = 1")?
+        .query_row([], |row| row.get(0))?;
+    // After a failed commit the persisted value can trail IDs this process
+    // already used, so never start below the in-memory high-water mark.
+    let start = persisted.max(ids.end);
+    let end = start
+        .checked_add(ID_BLOCK_SIZE)
         .context("Durable ID space is exhausted")?;
-    transaction.execute(
-        "UPDATE durable_metadata SET next_id = ?1 WHERE singleton = 1",
-        [next],
-    )?;
-    Ok(current)
+    transaction
+        .prepare_cached("UPDATE durable_metadata SET next_id = ?1 WHERE singleton = 1")?
+        .execute([end])?;
+    *ids = IdReservation {
+        next: start + 1,
+        end,
+    };
+    Ok(start)
 }
 
 fn next_seq(transaction: &Transaction<'_>) -> Result<i64> {
-    let current: i64 = transaction.query_row(
-        "SELECT next_seq FROM durable_metadata WHERE singleton = 1",
-        [],
-        |row| row.get(0),
-    )?;
+    let current: i64 = transaction
+        .prepare_cached("SELECT next_seq FROM durable_metadata WHERE singleton = 1")?
+        .query_row([], |row| row.get(0))?;
     let next = current
         .checked_add(1)
         .context("Durable commit sequence space is exhausted")?;
-    transaction.execute(
-        "UPDATE durable_metadata SET next_seq = ?1 WHERE singleton = 1",
-        [next],
-    )?;
+    transaction
+        .prepare_cached("UPDATE durable_metadata SET next_seq = ?1 WHERE singleton = 1")?
+        .execute([next])?;
     Ok(current)
 }
 
-fn has_live_children(transaction: &Transaction<'_>, id: DurableTaskId) -> Result<bool> {
-    transaction
-        .query_row(
+fn has_live_children(connection: &Connection, id: DurableTaskId) -> Result<bool> {
+    let live = connection
+        .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_id = ?1 AND background = 0 AND status <> 'terminal')",
-            [id.get()],
-            |row| row.get(0),
-        )
-        .context("check live Durable child tasks")
+        )?
+        .query_row([id.get()], |row| row.get(0))
+        .context("check live Durable child tasks")?;
+    Ok(live)
 }
 
-fn settle_completing_tasks_all(transaction: &Transaction<'_>, seq: i64) -> Result<()> {
-    let conversations = transaction
-        .prepare("SELECT DISTINCT conversation_id FROM tasks WHERE status = 'completing'")?
-        .query_map([], |row| row.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for conversation_id in conversations {
-        settle_completing_tasks(transaction, ConversationId::from_raw(conversation_id), seq)?;
-    }
-    Ok(())
-}
-
+/// Settle completing tasks whose ordinary children have all settled, until
+/// none remain; settling a child can release its completing parent. Only
+/// completing rows are read, through the status index.
 fn settle_completing_tasks(
     transaction: &Transaction<'_>,
-    conversation_id: ConversationId,
+    conversation_id: Option<ConversationId>,
     seq: i64,
 ) -> Result<()> {
+    let conversation_id = conversation_id.map(ConversationId::get);
     loop {
-        let tasks = load_tasks_tx(transaction, Some(conversation_id))?;
-        let mut settled = false;
-        for mut task in tasks {
-            let TaskState::Completing { outcome } = task.state.clone() else {
+        let ready = load_tasks(transaction, SETTLEABLE_COMPLETING_SQL, [conversation_id])?;
+        if ready.is_empty() {
+            return Ok(());
+        }
+        for mut task in ready {
+            let TaskState::Completing { outcome } = task.state else {
                 continue;
             };
-            if has_live_children(transaction, task.id)? {
-                continue;
-            }
             task.state = TaskState::Terminal { outcome };
             task.ended_at_ms = Some(now_ms());
             update_task(transaction, &task, seq)?;
-            settled = true;
-        }
-        if !settled {
-            break;
         }
     }
-    Ok(())
+}
+
+/// Whether a wait dependency has settled and, if so, whether it succeeded.
+/// Reads two columns instead of decoding a record that may carry a large
+/// tool result.
+fn dependency_outcome(connection: &Connection, id: DurableTaskId) -> Result<Option<bool>> {
+    let (status, outcome) = connection
+        .prepare_cached(
+            "SELECT status, json_extract(record, '$.state.outcome.status') FROM tasks WHERE id = ?1",
+        )?
+        .query_row([id.get()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .optional()?
+        .with_context(|| format!("Durable task {id} does not exist"))?;
+    // `TaskOutcome` tags its variants with `status`; only `completed` succeeds.
+    Ok((status == TaskStatus::Terminal.as_str()).then(|| outcome.as_deref() == Some("completed")))
+}
+
+/// Read the IDs of a recursive task-tree query.
+fn task_ids(connection: &Connection, sql: &str, id: DurableTaskId) -> Result<Vec<DurableTaskId>> {
+    let mut statement = connection.prepare_cached(sql)?;
+    let ids = statement
+        .query_map([id.get()], |row| row.get::<_, i64>(0))?
+        .map(|row| row.map(DurableTaskId::from_raw))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
 }
 
 fn validate_signal_key(signal: &SignalKey) -> Result<()> {
@@ -1800,10 +2277,37 @@ fn validate_signal_key(signal: &SignalKey) -> Result<()> {
     Ok(())
 }
 
+/// Memo changes that go with waking a sleeper: a consumed signal replaces its
+/// memo, while an expiry only fills signal keys that have no memo yet.
+#[derive(Default)]
+struct WakeMemos {
+    consumed: Option<(String, Value)>,
+    expired: Vec<String>,
+}
+
+impl WakeMemos {
+    fn apply(self, transaction: &Transaction<'_>, id: DurableTaskId) -> Result<()> {
+        if let Some((name, value)) = self.consumed {
+            put_task_memo(transaction, id, &name, &value)?;
+        }
+        if !self.expired.is_empty() {
+            let mut statement = transaction.prepare_cached(
+                "INSERT OR IGNORE INTO task_memos(task_id, name, value) VALUES(?1, ?2, ?3)",
+            )?;
+            let expired = encode(&serde_json::json!({ "expired": true }))?;
+            for name in &self.expired {
+                statement.execute(params![id.get(), name, expired])?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn sleeping_wake(
+    connection: &Connection,
     task: &TaskRecord,
     now_ms: u64,
-) -> Result<Option<(ReplayWake, std::collections::BTreeMap<String, Value>)>> {
+) -> Result<Option<(ReplayWake, WakeMemos)>> {
     let TaskState::Sleeping {
         until_ms, signals, ..
     } = &task.state
@@ -1811,10 +2315,9 @@ fn sleeping_wake(
         return Ok(None);
     };
 
-    let mut memos = task.memos.clone();
     for signal in signals {
         let name = signal_memo_name(&signal.signal, &signal.key);
-        let Some(memo) = memos.get(&name) else {
+        let Some(memo) = load_task_memo(connection, task.id, &name)? else {
             continue;
         };
         if memo.get("expired").and_then(Value::as_bool) == Some(true)
@@ -1829,18 +2332,20 @@ fn sleeping_wake(
         if version == 0 || version > u32::MAX as u64 || memo.get("value").is_none() {
             bail!("stored Durable signal has an invalid version or value");
         }
-        let mut consumed = memo.clone();
+        let mut consumed = memo;
         consumed
             .as_object_mut()
             .context("stored Durable signal is not an object")?
             .insert("consumed".to_owned(), Value::Bool(true));
-        memos.insert(name, consumed);
         return Ok(Some((
             ReplayWake::Signal {
                 signal: signal.signal.clone(),
                 key: signal.key.clone(),
             },
-            memos,
+            WakeMemos {
+                consumed: Some((name, consumed)),
+                expired: Vec::new(),
+            },
         )));
     }
 
@@ -1848,87 +2353,78 @@ fn sleeping_wake(
         return Ok(None);
     }
     if signals.is_empty() {
-        return Ok(Some((ReplayWake::Time, memos)));
+        return Ok(Some((ReplayWake::Time, WakeMemos::default())));
     }
-    for signal in signals {
-        let name = signal_memo_name(&signal.signal, &signal.key);
-        memos
-            .entry(name)
-            .or_insert_with(|| serde_json::json!({ "expired": true }));
-    }
-    Ok(Some((ReplayWake::Expired, memos)))
+    let expired = signals
+        .iter()
+        .map(|signal| signal_memo_name(&signal.signal, &signal.key))
+        .collect();
+    Ok(Some((
+        ReplayWake::Expired,
+        WakeMemos {
+            consumed: None,
+            expired,
+        },
+    )))
 }
 
+/// Mark `root` and its ordinary live descendants for abort.
 fn cascade_abort(
     transaction: &Transaction<'_>,
     root: DurableTaskId,
     abort_reason: Option<&str>,
     seq: i64,
 ) -> Result<usize> {
-    let tasks = load_tasks_tx(transaction, None)?;
-    cascade_abort_from(transaction, &tasks, vec![root], abort_reason, seq)
+    let tree = task_ids(transaction, ABORT_TREE_SQL, root)?;
+    abort_tasks(transaction, &tree, abort_reason, seq)
 }
 
+/// Mark the ordinary live children of `owner`, and their descendants, for abort.
 fn cascade_abort_owned_children(
     transaction: &Transaction<'_>,
     owner: DurableTaskId,
     abort_reason: Option<&str>,
     seq: i64,
 ) -> Result<usize> {
-    let tasks = load_tasks_tx(transaction, None)?;
-    let children = tasks
-        .iter()
-        .filter(|task| task.owner == Some(owner) && !task.background && !task.state.is_terminal())
-        .map(|task| task.id)
-        .collect();
-    cascade_abort_from(transaction, &tasks, children, abort_reason, seq)
+    let tree = task_ids(transaction, OWNED_ABORT_TREE_SQL, owner)?;
+    abort_tasks(transaction, &tree, abort_reason, seq)
 }
 
-fn cascade_abort_from(
+/// Mark each live task in `ids` for abort and move its wait or sleep back to
+/// pending so its abort handler runs. Returns how many abort marks were new.
+fn abort_tasks(
     transaction: &Transaction<'_>,
-    tasks: &[TaskRecord],
-    roots: Vec<DurableTaskId>,
+    ids: &[DurableTaskId],
     abort_reason: Option<&str>,
     seq: i64,
 ) -> Result<usize> {
-    let mut pending = roots;
-    let mut seen = std::collections::HashSet::new();
     let mut changed = 0;
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
+    for &id in ids {
+        let mut task = load_task(transaction, id)?;
+        if task.state.is_terminal() {
             continue;
         }
-        let Some(mut task) = tasks.iter().find(|task| task.id == id).cloned() else {
-            bail!("Durable task {id} does not exist");
-        };
-        if !task.state.is_terminal() {
-            let mut should_update = false;
-            if !task.abort_requested {
-                task.abort_requested = true;
-                if let Some(reason) = abort_reason {
-                    task.abort_reason = Some(reason.to_owned());
-                }
-                changed += 1;
-                should_update = true;
+        let mut should_update = false;
+        if !task.abort_requested {
+            task.abort_requested = true;
+            if let Some(reason) = abort_reason {
+                task.abort_reason = Some(reason.to_owned());
             }
-            task.state = match task.state {
-                TaskState::Waiting { checkpoint, .. } | TaskState::Sleeping { checkpoint, .. } => {
-                    should_update = true;
-                    TaskState::Pending {
-                        checkpoint,
-                        wake: None,
-                    }
-                }
-                state => state,
-            };
-            if should_update {
-                update_task(transaction, &task, seq)?;
-            }
+            changed += 1;
+            should_update = true;
         }
-        for child in tasks.iter().filter(|child| child.owner == Some(id)) {
-            if !child.background && !child.state.is_terminal() {
-                pending.push(child.id);
+        task.state = match task.state {
+            TaskState::Waiting { checkpoint, .. } | TaskState::Sleeping { checkpoint, .. } => {
+                should_update = true;
+                TaskState::Pending {
+                    checkpoint,
+                    wake: None,
+                }
             }
+            state => state,
+        };
+        if should_update {
+            update_task(transaction, &task, seq)?;
         }
     }
     Ok(changed)
@@ -1952,6 +2448,526 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn task_create(conversation_id: ConversationId, kind: &str) -> TaskCreate {
+        TaskCreate {
+            conversation_id,
+            request_id: None,
+            kind: kind.to_owned(),
+            version: 1,
+            input: json!({}),
+            initial_checkpoint: json!({"step": 0}),
+            owner: None,
+            background: false,
+            abandon_on_restart: false,
+        }
+    }
+
+    fn claim(store: &DurableStore, id: DurableTaskId) -> TaskRecord {
+        let pending = store
+            .pending_tasks()
+            .expect("read pending tasks")
+            .into_iter()
+            .find(|task| task.id == id)
+            .expect("task is pending");
+        let checkpoint = pending
+            .state
+            .checkpoint()
+            .cloned()
+            .expect("pending task has a checkpoint");
+        store
+            .claim_task(&pending, pending.version, pending.input.clone(), checkpoint)
+            .expect("claim task")
+            .expect("pending task was claimed")
+    }
+
+    fn child(store: &DurableStore, owner: &TaskRecord, background: bool) -> TaskRecord {
+        TaskRecord {
+            id: store.reserve_task_id().expect("reserve child task ID"),
+            conversation_id: owner.conversation_id,
+            request_id: None,
+            kind: "test.child".to_owned(),
+            version: 1,
+            input: json!({}),
+            state: TaskState::Pending {
+                checkpoint: json!({"step": 0}),
+                wake: None,
+            },
+            owner: Some(owner.id),
+            background,
+            abort_requested: false,
+            abort_reason: None,
+            abandon_on_restart: Some(false),
+            started_at_ms: None,
+            ended_at_ms: None,
+            restarts: 0,
+            blocked_reason: None,
+            memos: Default::default(),
+        }
+    }
+
+    fn raw_task_record(store: &DurableStore, id: DurableTaskId) -> String {
+        store
+            .db()
+            .expect("lock store")
+            .connection
+            .query_row(
+                "SELECT record FROM tasks WHERE id = ?1",
+                [id.get()],
+                |row| row.get(0),
+            )
+            .expect("read raw task record")
+    }
+
+    #[test]
+    fn staged_ids_come_from_reserved_blocks_and_stay_increasing_across_reopen() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("durable.sqlite");
+        let store = DurableStore::open(&path).expect("open store");
+        let mut previous = store.reserve_entry_id().expect("reserve first ID").get();
+        let before = store.committed_transactions();
+        for _ in 0..ID_BLOCK_SIZE * 2 {
+            let id = store.reserve_entry_id().expect("reserve ID").get();
+            assert!(id > previous, "{id} follows {previous}");
+            previous = id;
+        }
+        assert!(
+            store.committed_transactions() - before <= 2,
+            "staging IDs commits once per block, not once per ID"
+        );
+
+        // Transaction allocations continue the same increasing sequence.
+        let conversation = store
+            .create_conversation(None, None)
+            .expect("create conversation");
+        assert!(conversation.id.get() > previous);
+        let highest = conversation.id.get();
+        drop(store);
+
+        let reopened = DurableStore::open(&path).expect("reopen store");
+        let after_restart = reopened.reserve_task_id().expect("reserve after reopen");
+        assert!(
+            after_restart.get() > highest,
+            "a restart skips the unused block instead of reissuing it"
+        );
+    }
+
+    #[test]
+    fn a_rolled_back_transaction_releases_the_ids_it_allocated() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store =
+            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
+        let first = store
+            .create_task(task_create(ROOT_CONVERSATION_ID, "test.request"))
+            .expect("create task");
+
+        // The submission and its entry take IDs before the empty task kind
+        // fails the transaction.
+        store
+            .admit_submission_with_execution(
+                SubmissionCreate {
+                    conversation_id: ROOT_CONVERSATION_ID,
+                    kind: SubmissionKind::Input,
+                    request_id: None,
+                    payload: None,
+                },
+                Some(EntryDraft {
+                    kind: "message".to_owned(),
+                    ..EntryDraft::default()
+                }),
+                Some((String::new(), 1)),
+                false,
+                |_| Ok(json!(null)),
+            )
+            .expect_err("an empty generation task kind fails the admission");
+        assert!(
+            store
+                .entries(ROOT_CONVERSATION_ID)
+                .expect("read entries")
+                .is_empty()
+        );
+
+        let second = store
+            .create_task(task_create(ROOT_CONVERSATION_ID, "test.request"))
+            .expect("create second task");
+        assert_eq!(second.id.get(), first.id.get() + 1);
+    }
+
+    #[test]
+    fn memos_live_outside_the_task_record_and_clear_when_the_task_settles() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store =
+            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
+        let created = store
+            .create_task(task_create(ROOT_CONVERSATION_ID, "test.memo"))
+            .expect("create task");
+        let running = claim(&store, created.id);
+        for step in 0..3 {
+            let name = format!("generation.step.{step}");
+            assert_eq!(
+                store
+                    .task_memo(running.id, &name, Some(json!({"step": step})))
+                    .expect("store memo"),
+                Some(json!({"step": step}))
+            );
+        }
+        assert_eq!(
+            store
+                .task_memo(running.id, "generation.step.0", Some(json!("late")))
+                .expect("first writer wins"),
+            Some(json!({"step": 0}))
+        );
+        assert_eq!(
+            store
+                .task_memo(running.id, "generation.step.9", None)
+                .expect("read missing memo"),
+            None
+        );
+        assert!(
+            !raw_task_record(&store, running.id).contains("memos"),
+            "storing a memo does not rewrite the task record"
+        );
+        assert_eq!(
+            store
+                .task(running.id)
+                .expect("read task")
+                .expect("task exists")
+                .memos
+                .len(),
+            3
+        );
+
+        store
+            .commit_task_state(
+                running.id,
+                TaskState::Terminal {
+                    outcome: TaskOutcome::Completed { result: json!({}) },
+                },
+            )
+            .expect("settle task");
+        assert!(
+            store
+                .task(running.id)
+                .expect("read task")
+                .expect("task exists")
+                .memos
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sleep_deadlines_are_indexed_and_cleared_on_wake() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store =
+            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
+        assert_eq!(store.next_wake_deadline().expect("no deadline"), None);
+        let created = store
+            .create_task(task_create(ROOT_CONVERSATION_ID, "test.sleep"))
+            .expect("create task");
+        let running = claim(&store, created.id);
+        let deadline = now_ms() + 60_000;
+        store
+            .commit_task_state(
+                running.id,
+                TaskState::Sleeping {
+                    checkpoint: json!({"step": 1}),
+                    until_ms: Some(deadline),
+                    signals: Vec::new(),
+                },
+            )
+            .expect("sleep");
+        assert_eq!(
+            store.next_wake_deadline().expect("read deadline"),
+            Some(deadline)
+        );
+        assert_eq!(store.wake_ready_tasks(deadline - 1).expect("early pass"), 0);
+        assert_eq!(store.wake_ready_tasks(deadline).expect("due pass"), 1);
+        let woken = store
+            .task(running.id)
+            .expect("read task")
+            .expect("task exists");
+        assert_eq!(
+            woken.state,
+            TaskState::Pending {
+                checkpoint: json!({"step": 1}),
+                wake: Some(ReplayWake::Time),
+            }
+        );
+        assert_eq!(store.next_wake_deadline().expect("deadline cleared"), None);
+    }
+
+    #[test]
+    fn a_fail_fast_wait_wakes_on_a_failed_dependency_and_aborts_the_rest() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store =
+            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
+        let created = store
+            .create_task(task_create(ROOT_CONVERSATION_ID, "test.parent"))
+            .expect("create parent");
+        let parent = claim(&store, created.id);
+        let first = child(&store, &parent, false);
+        let second = child(&store, &parent, false);
+        store
+            .commit_task_phase(
+                parent.id,
+                TaskState::Waiting {
+                    checkpoint: json!({"step": 1}),
+                    on: vec![first.id, second.id],
+                    policy: JoinPolicy::FailFast,
+                },
+                Vec::new(),
+                vec![first.clone(), second.clone()],
+                Vec::new(),
+            )
+            .expect("wait on children");
+        assert_eq!(store.wake_ready_tasks(now_ms()).expect("nothing ended"), 0);
+
+        let running_child = claim(&store, first.id);
+        store
+            .commit_task_state(
+                running_child.id,
+                TaskState::Terminal {
+                    outcome: TaskOutcome::Failed {
+                        error: TaskOutcomeError {
+                            message: "child failed".to_owned(),
+                            detail: None,
+                        },
+                        result: None,
+                    },
+                },
+            )
+            .expect("fail first child");
+        assert_eq!(store.wake_ready_tasks(now_ms()).expect("wake parent"), 1);
+
+        let woken = store.task(parent.id).expect("read parent").expect("parent");
+        assert_eq!(
+            woken.state,
+            TaskState::Pending {
+                checkpoint: json!({"step": 1}),
+                wake: Some(ReplayWake::Tasks {
+                    ended: vec![first.id]
+                }),
+            }
+        );
+        assert!(
+            store
+                .task(second.id)
+                .expect("read sibling")
+                .expect("sibling")
+                .abort_requested,
+            "fail-fast aborts the dependency that is still live"
+        );
+    }
+
+    #[test]
+    fn an_abort_cascades_to_ordinary_descendants_but_not_background_children() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store =
+            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
+        let created = store
+            .create_task(task_create(ROOT_CONVERSATION_ID, "test.parent"))
+            .expect("create parent");
+        let parent = claim(&store, created.id);
+        let ordinary = child(&store, &parent, false);
+        let background = child(&store, &parent, true);
+        store
+            .commit_task_phase(
+                parent.id,
+                TaskState::Running {
+                    checkpoint: json!({"step": 1}),
+                    wake: None,
+                },
+                Vec::new(),
+                vec![ordinary.clone(), background.clone()],
+                Vec::new(),
+            )
+            .expect("spawn children");
+        let running_child = claim(&store, ordinary.id);
+        let grandchild = child(&store, &running_child, false);
+        store
+            .commit_task_phase(
+                running_child.id,
+                TaskState::Running {
+                    checkpoint: json!({"step": 1}),
+                    wake: None,
+                },
+                Vec::new(),
+                vec![grandchild.clone()],
+                Vec::new(),
+            )
+            .expect("spawn grandchild");
+
+        let (changed, mut tree) = store.request_abort_tree(parent.id).expect("abort parent");
+        tree.sort();
+        assert_eq!(changed, 3);
+        assert_eq!(tree, vec![parent.id, ordinary.id, grandchild.id]);
+        for id in [parent.id, ordinary.id, grandchild.id] {
+            assert!(
+                store
+                    .task(id)
+                    .expect("read task")
+                    .expect("task")
+                    .abort_requested
+            );
+        }
+        assert!(
+            !store
+                .task(background.id)
+                .expect("read background task")
+                .expect("background task")
+                .abort_requested
+        );
+    }
+
+    /// The version 1 schema, kept to build databases the migration upgrades.
+    const VERSION_1_SCHEMA_SQL: &str = r#"
+CREATE TABLE durable_schema (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL);
+CREATE TABLE durable_metadata (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), next_id INTEGER NOT NULL CHECK (next_id > 0), next_seq INTEGER NOT NULL CHECK (next_seq > 0));
+CREATE TABLE conversations (id INTEGER PRIMARY KEY, record TEXT NOT NULL CHECK (json_valid(record)));
+CREATE TABLE entries (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id), commit_seq INTEGER NOT NULL, record TEXT NOT NULL CHECK (json_valid(record)));
+CREATE INDEX entries_by_conversation ON entries(conversation_id, id);
+CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),
+    abort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),
+    background INTEGER NOT NULL CHECK (background IN (0, 1)),
+    owner_id INTEGER REFERENCES tasks(id),
+    commit_seq INTEGER NOT NULL,
+    record TEXT NOT NULL CHECK (json_valid(record))
+);
+CREATE INDEX tasks_by_status ON tasks(status, id);
+CREATE INDEX tasks_by_conversation ON tasks(conversation_id, id);
+CREATE INDEX tasks_by_owner ON tasks(owner_id, id);
+CREATE UNIQUE INDEX tasks_by_request
+    ON tasks(conversation_id, json_extract(record, '$.requestId'))
+    WHERE json_extract(record, '$.requestId') IS NOT NULL;
+CREATE TABLE submissions (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id), request_id TEXT, status TEXT NOT NULL CHECK (status IN ('queued', 'placed', 'done', 'unanswered')), commit_seq INTEGER NOT NULL, record TEXT NOT NULL CHECK (json_valid(record)));
+CREATE UNIQUE INDEX submissions_by_request ON submissions(conversation_id, request_id) WHERE request_id IS NOT NULL;
+CREATE INDEX submissions_by_conversation ON submissions(conversation_id, id);
+CREATE INDEX submissions_by_status ON submissions(status, id);
+"#;
+
+    #[test]
+    fn a_version_1_database_migrates_memos_and_deadlines_in_place() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("durable.sqlite");
+        let deadline = 4_000_000_000_000_u64;
+        let mut memos = std::collections::BTreeMap::new();
+        memos.insert(
+            signal_memo_name("go", "k"),
+            json!({"version": 1, "value": {"approved": true}}),
+        );
+        let task = TaskRecord {
+            id: DurableTaskId::from_raw(3),
+            conversation_id: ROOT_CONVERSATION_ID,
+            request_id: None,
+            kind: "test.signal".to_owned(),
+            version: 1,
+            input: json!({}),
+            state: TaskState::Sleeping {
+                checkpoint: json!({"step": 1}),
+                until_ms: Some(deadline),
+                signals: vec![SignalKey {
+                    signal: "go".to_owned(),
+                    key: "k".to_owned(),
+                }],
+            },
+            owner: None,
+            background: false,
+            abort_requested: false,
+            abort_reason: None,
+            abandon_on_restart: Some(false),
+            started_at_ms: Some(1),
+            ended_at_ms: None,
+            restarts: 0,
+            blocked_reason: None,
+            memos: memos.clone(),
+        };
+        {
+            let connection = Connection::open(&path).expect("create version 1 database");
+            connection
+                .execute_batch(VERSION_1_SCHEMA_SQL)
+                .expect("create version 1 schema");
+            connection
+                .execute(
+                    "INSERT INTO durable_schema(singleton, version) VALUES(1, 1)",
+                    [],
+                )
+                .expect("record version 1");
+            connection
+                .execute(
+                    "INSERT INTO durable_metadata(singleton, next_id, next_seq) VALUES(1, 10, 5)",
+                    [],
+                )
+                .expect("record counters");
+            let root = ConversationRecord {
+                id: ROOT_CONVERSATION_ID,
+                parent: None,
+                owner: None,
+                created_at_ms: 1,
+            };
+            connection
+                .execute(
+                    "INSERT INTO conversations(id, record) VALUES(1, ?1)",
+                    [encode(&root).expect("encode root")],
+                )
+                .expect("insert root conversation");
+            connection
+                .execute(
+                    "INSERT INTO tasks(id, conversation_id, kind, status, abort_requested, background, owner_id, commit_seq, record)
+                     VALUES(3, 1, 'test.signal', 'sleeping', 0, 0, NULL, 4, ?1)",
+                    [serde_json::to_string(&task).expect("encode version 1 task")],
+                )
+                .expect("insert version 1 task");
+        }
+
+        let store = DurableStore::open(&path).expect("migrate store");
+        let version: i64 = store
+            .db()
+            .expect("lock store")
+            .connection
+            .query_row("SELECT version FROM durable_schema", [], |row| row.get(0))
+            .expect("read schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(!raw_task_record(&store, task.id).contains("memos"));
+        let migrated = store.task(task.id).expect("read task").expect("task");
+        assert_eq!(migrated, task, "the migrated task reads back unchanged");
+        assert_eq!(
+            store.next_wake_deadline().expect("read deadline"),
+            Some(deadline)
+        );
+        assert!(
+            store
+                .create_conversation(None, None)
+                .expect("allocate after migration")
+                .id
+                .get()
+                >= 10
+        );
+
+        // The delivered signal memo still wakes the sleeper.
+        assert_eq!(store.wake_ready_tasks(now_ms()).expect("wake"), 1);
+        let woken = store.task(task.id).expect("read task").expect("task");
+        assert_eq!(
+            woken.state,
+            TaskState::Pending {
+                checkpoint: json!({"step": 1}),
+                wake: Some(ReplayWake::Signal {
+                    signal: "go".to_owned(),
+                    key: "k".to_owned(),
+                }),
+            }
+        );
+        assert_eq!(
+            woken.memos[&signal_memo_name("go", "k")]["consumed"],
+            json!(true)
+        );
+        drop(store);
+        DurableStore::open(&path).expect("reopen a migrated store");
+    }
 
     #[test]
     fn a_durable_task_phase_commits_every_staged_entry_in_one_transaction() {

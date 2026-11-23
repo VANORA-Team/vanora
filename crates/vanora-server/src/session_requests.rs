@@ -71,7 +71,7 @@ pub(super) async fn request_session(
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let operation = request.operation.with_fork_default();
-    let fingerprint = Sha256::digest(
+    let fingerprint: [u8; 32] = Sha256::digest(
         serde_json::to_vec(&operation).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     )
     .into();
@@ -79,10 +79,16 @@ pub(super) async fn request_session(
     let database = sessions
         .runtime_store()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let id = match database
-        .reserve_session_request(&request.request_id, fingerprint)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    {
+    // The reservation is committed with a full fsync, so it is written on a
+    // blocking thread instead of an async worker.
+    let request_id = request.request_id.clone();
+    let reservation = tokio::task::spawn_blocking(move || {
+        database.reserve_session_request(&request_id, fingerprint)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let id = match reservation {
         SessionRequestReservation::Reserved(id) => id,
         SessionRequestReservation::Conflict => {
             return Ok(session_http_error_response(
@@ -98,7 +104,8 @@ pub(super) async fn request_session(
     // share its attachment gate and use the persisted file if it already exists.
     let gate = sessions.supervisor.attach_gate(id);
     let _guard = gate.lock().await;
-    let already_created = match sessions.store.load(id) {
+    // A summary validates the file without building its entries.
+    let already_created = match sessions.store.session_summary(id) {
         Ok(_) => true,
         Err(SessionError::SessionNotFound(_)) => false,
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into()),
@@ -133,7 +140,7 @@ pub(super) async fn request_session(
                 if position == Some(SessionForkPosition::Before) {
                     let source = sessions
                         .store
-                        .load(source_session_id)
+                        .load_shared(source_session_id)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                     let selection = select_fork_target(&source, entry_id, position)
                         .map_err(|error| fork_session_http_error(source_session_id, error))?;

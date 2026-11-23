@@ -223,17 +223,17 @@ impl TaskDefinition for GenerationTask {
             let prior_tool_outcomes = if tool_task_ids.is_empty() {
                 Vec::new()
             } else {
-                runtime.outcomes(&tool_task_ids)?
+                runtime.outcomes(&tool_task_ids).await?
             };
             let memo_name = format!("generation.step.{step}");
-            let generated = if let Some(memo) = runtime.memo(&memo_name)? {
+            let generated = if let Some(memo) = runtime.memo(&memo_name).await? {
                 serde_json::from_value::<GenerationMemo>(memo)?.step
             } else {
                 let request = GenerationRequest {
                     task_id: task.id,
                     submission_id,
                     submission: submission.clone(),
-                    transcript: runtime.entries()?,
+                    transcript: runtime.entries().await?,
                     step,
                     prior_tool_outcomes,
                     replay_key: format!("vanora-generation-{}-{step}", task.id),
@@ -256,8 +256,10 @@ impl TaskDefinition for GenerationTask {
                 let memo = serde_json::to_value(GenerationMemo {
                     step: generated.clone(),
                 })?;
-                serde_json::from_value::<GenerationMemo>(runtime.memo_or_store(&memo_name, memo)?)?
-                    .step
+                serde_json::from_value::<GenerationMemo>(
+                    runtime.memo_or_store(&memo_name, memo).await?,
+                )?
+                .step
             };
 
             match generated {
@@ -386,7 +388,7 @@ impl TaskDefinition for ToolTask {
             // before the phase commits. The store rejects memo writes while a
             // task is aborting, so the aborted path records the transcript
             // entry without one and settles as aborted instead of faulting.
-            let (memo, aborted) = if let Some(memo) = runtime.memo("tool.result")? {
+            let (memo, aborted) = if let Some(memo) = runtime.memo("tool.result").await? {
                 (
                     serde_json::from_value::<ToolMemo>(memo)?,
                     runtime.is_cancelled(),
@@ -416,7 +418,7 @@ impl TaskDefinition for ToolTask {
                 } else {
                     let candidate = serde_json::to_value(&memo)?;
                     let committed = serde_json::from_value::<ToolMemo>(
-                        runtime.memo_or_store("tool.result", candidate)?,
+                        runtime.memo_or_store("tool.result", candidate).await?,
                     )?;
                     (committed, false)
                 }

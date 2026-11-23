@@ -11,19 +11,11 @@ use serde::Deserialize;
 use std::{sync::Arc, sync::atomic::AtomicBool, sync::atomic::Ordering, time::Duration};
 use tokio::{sync::broadcast, sync::mpsc, sync::oneshot, sync::watch};
 use vanora_core::{EntryId, SessionForkPosition, SessionId};
+use vanora_protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
 use vanora_protocol::{
-    COMMAND_ABORT, COMMAND_ABORT_BASH, COMMAND_ABORT_RETRY, COMMAND_BASH, COMMAND_CLEAR_QUEUE,
-    COMMAND_CLONE, COMMAND_COMPACT, COMMAND_CYCLE_MODEL, COMMAND_CYCLE_THINKING_LEVEL,
-    COMMAND_EXPORT_HTML, COMMAND_FOLLOW_UP, COMMAND_FORK, COMMAND_GET_AVAILABLE_MODELS,
-    COMMAND_GET_AVAILABLE_THINKING_LEVELS, COMMAND_GET_COMMANDS, COMMAND_GET_ENTRIES,
-    COMMAND_GET_FORK_MESSAGES, COMMAND_GET_LAST_ASSISTANT_TEXT, COMMAND_GET_MESSAGES,
-    COMMAND_GET_SESSION_STATS, COMMAND_GET_STATE, COMMAND_GET_TREE, COMMAND_NEW_SESSION,
-    COMMAND_PROMPT, COMMAND_REPLY_INTERACTION, COMMAND_SET_AUTO_COMPACTION, COMMAND_SET_AUTO_RETRY,
-    COMMAND_SET_FOLLOW_UP_MODE, COMMAND_SET_MODEL, COMMAND_SET_SESSION_NAME,
-    COMMAND_SET_STEERING_MODE, COMMAND_SET_THINKING_LEVEL, COMMAND_STEER, COMMAND_SWITCH_SESSION,
     MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcWebSocketInput,
-    SessionEventEnvelope, SessionEventType, serialized_json_size,
+    SessionEventEnvelope, SessionEventType,
 };
 
 use crate::access::{
@@ -32,8 +24,8 @@ use crate::access::{
 };
 use crate::grants::{SessionGrantId, SessionGrantStore};
 use crate::sessions::{
-    PublishedSessionEvent, SessionHandle, SessionManager, SessionSubscription, fork_rpc_response,
-    fork_session_error_text,
+    PublishedRecord, PublishedSessionEvent, SessionHandle, SessionManager, SessionSubscription,
+    SharedEvent, fork_rpc_response, fork_session_error_text,
 };
 use crate::{ServerState, SessionHttpError, authenticate};
 
@@ -116,7 +108,9 @@ pub(crate) fn parse_websocket_input(
     match serde_json::from_value::<RpcWebSocketInput>(value.clone()) {
         Ok(input) => Ok(input),
         Err(error) => {
-            if let Some((id, command)) = unknown_command_correlation(&value) {
+            if let Some((id, command)) =
+                unknown_record_correlation(&value, is_known_websocket_record_type)
+            {
                 return Err(Box::new(RpcResponse::failure(
                     id,
                     command.clone(),
@@ -130,63 +124,6 @@ pub(crate) fn parse_websocket_input(
             )))
         }
     }
-}
-
-/// Recover the correlation ID and command name from an unknown command
-/// object. Known commands that fail to decode keep the generic parse error.
-fn unknown_command_correlation(value: &serde_json::Value) -> Option<(Option<String>, String)> {
-    let object = value.as_object()?;
-    let command = object.get("type")?.as_str()?;
-    if known_websocket_record_type(command) {
-        return None;
-    }
-    let id = object
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    Some((id, command.to_owned()))
-}
-
-fn known_websocket_record_type(command: &str) -> bool {
-    matches!(
-        command,
-        COMMAND_PROMPT
-            | COMMAND_STEER
-            | COMMAND_FOLLOW_UP
-            | COMMAND_ABORT
-            | COMMAND_CLEAR_QUEUE
-            | COMMAND_SET_STEERING_MODE
-            | COMMAND_SET_FOLLOW_UP_MODE
-            | COMMAND_SET_THINKING_LEVEL
-            | COMMAND_SET_MODEL
-            | COMMAND_CYCLE_MODEL
-            | COMMAND_GET_AVAILABLE_MODELS
-            | COMMAND_CYCLE_THINKING_LEVEL
-            | COMMAND_GET_AVAILABLE_THINKING_LEVELS
-            | COMMAND_SET_AUTO_COMPACTION
-            | COMMAND_SET_AUTO_RETRY
-            | COMMAND_ABORT_RETRY
-            | COMMAND_REPLY_INTERACTION
-            | COMMAND_BASH
-            | COMMAND_ABORT_BASH
-            | COMMAND_EXPORT_HTML
-            | COMMAND_SET_SESSION_NAME
-            | COMMAND_COMPACT
-            | COMMAND_NEW_SESSION
-            | COMMAND_FORK
-            | COMMAND_CLONE
-            | COMMAND_SWITCH_SESSION
-            | COMMAND_GET_STATE
-            | COMMAND_GET_MESSAGES
-            | COMMAND_GET_FORK_MESSAGES
-            | COMMAND_GET_ENTRIES
-            | COMMAND_GET_TREE
-            | COMMAND_GET_LAST_ASSISTANT_TEXT
-            | COMMAND_GET_SESSION_STATS
-            | COMMAND_GET_COMMANDS
-            | "rpc_request"
-            | "interaction_response"
-    )
 }
 
 fn rpc_correlation(record: &RpcInputRecord) -> (Option<String>, String) {
@@ -203,7 +140,7 @@ pub(crate) enum SocketOutput {
     Record(RpcOutputRecord),
     SessionEvent {
         session_id: SessionId,
-        record: RpcOutputRecord,
+        record: SessionOutput,
     },
     SetSession {
         session_id: SessionId,
@@ -212,6 +149,18 @@ pub(crate) enum SocketOutput {
     Ping,
     Flush,
     Close,
+}
+
+/// One record from a session subscription on its way to the socket writer.
+pub(crate) enum SessionOutput {
+    Record(RpcOutputRecord),
+    /// A runtime event that was serialized once when it was published. The
+    /// writer adds only this socket's envelope fields around its JSON.
+    Event {
+        cursor: u64,
+        replayed: bool,
+        event: Arc<SharedEvent>,
+    },
 }
 
 enum SubscriptionSwitch {
@@ -239,21 +188,29 @@ async fn send_published_event(
     last_cursor: &mut Option<u64>,
 ) -> bool {
     let record = match (event.cursor, event.replayed, event.record) {
-        (Some(cursor), replayed, RpcOutputRecord::Event(event)) => {
+        (Some(cursor), replayed, PublishedRecord::Event(event)) => {
             *last_cursor = Some(cursor);
-            RpcOutputRecord::SessionEvent(SessionEventEnvelope {
+            SessionOutput::Event {
+                cursor,
+                replayed,
+                event,
+            }
+        }
+        (Some(cursor), replayed, PublishedRecord::Record(RpcOutputRecord::Event(event))) => {
+            *last_cursor = Some(cursor);
+            SessionOutput::Record(RpcOutputRecord::SessionEvent(SessionEventEnvelope {
                 event_type: SessionEventType::Event,
                 session_id: session_id.to_string(),
                 cursor,
                 replayed,
                 event,
-            })
+            }))
         }
         (cursor, _, record) => {
             if let Some(cursor) = cursor {
                 *last_cursor = Some(cursor);
             }
-            record
+            SessionOutput::Record(record.into_output())
         }
     };
     sender
@@ -307,8 +264,11 @@ async fn recover_event_subscription(
 }
 
 fn websocket_output_message(record: &RpcOutputRecord) -> Option<Message> {
-    let size = serialized_json_size(record).ok()?;
+    // Serialize once and check the length of the text that is sent.
+    let json = serde_json::to_string(record).ok()?;
+    let size = json.len();
     let json = if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+        drop(json);
         let RpcOutputRecord::Response(response) = record else {
             return None;
         };
@@ -320,14 +280,46 @@ fn websocket_output_message(record: &RpcOutputRecord) -> Option<Message> {
                 "response is {size} bytes; the WebSocket limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
             ),
         );
-        if serialized_json_size(&replacement).ok()? > MAX_WEBSOCKET_MESSAGE_BYTES {
+        let replacement = serde_json::to_string(&replacement).ok()?;
+        if replacement.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
             return None;
         }
-        serde_json::to_string(&replacement).ok()?
+        replacement
     } else {
-        serde_json::to_string(record).ok()?
+        json
     };
     Some(Message::Text(json.into()))
+}
+
+/// The WebSocket text for a session event that was serialized when it was
+/// published. Only the envelope fields are written for this socket; the bytes
+/// match serializing the equivalent [`SessionEventEnvelope`].
+fn session_event_message(
+    session_id: SessionId,
+    cursor: u64,
+    replayed: bool,
+    event: &SharedEvent,
+) -> Option<Message> {
+    let json = session_event_json(session_id, cursor, replayed, event.json());
+    (json.len() <= MAX_WEBSOCKET_MESSAGE_BYTES).then(|| Message::Text(json.into()))
+}
+
+fn session_event_json(session_id: SessionId, cursor: u64, replayed: bool, event: &str) -> String {
+    // A session ID is a hyphenated UUID, which needs no JSON escaping.
+    let session_id = session_id.to_string();
+    let cursor = cursor.to_string();
+    let mut json = String::with_capacity(event.len() + session_id.len() + cursor.len() + 80);
+    json.push_str(r#"{"type":"session_event","sessionId":""#);
+    json.push_str(&session_id);
+    json.push_str(r#"","cursor":"#);
+    json.push_str(&cursor);
+    if replayed {
+        json.push_str(r#","replayed":true"#);
+    }
+    json.push_str(r#","event":"#);
+    json.push_str(event);
+    json.push('}');
+    json
 }
 
 pub(crate) async fn wait_for_websocket_idle(
@@ -483,7 +475,15 @@ async fn websocket_connection(
                     if session_id != writer_session_id {
                         continue;
                     }
-                    let Some(message) = websocket_output_message(&record) else {
+                    let message = match record {
+                        SessionOutput::Record(record) => websocket_output_message(&record),
+                        SessionOutput::Event {
+                            cursor,
+                            replayed,
+                            event,
+                        } => session_event_message(session_id, cursor, replayed, &event),
+                    };
+                    let Some(message) = message else {
                         break;
                     };
                     message
@@ -983,4 +983,57 @@ async fn request_session_command(session: &SessionHandle, command: RpcCommand) -
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_session_events_keep_the_serialized_envelope_bytes() {
+        let session_id = SessionId::new();
+        let value = json!({
+            "type": "message_update",
+            "text": "quoted \" and unicode \u{2603}",
+            "nested": {"z": 1, "a": [1.5, null, true]},
+        });
+        let event = SharedEvent::new(value.clone()).unwrap();
+        for replayed in [false, true] {
+            let expected =
+                serde_json::to_string(&RpcOutputRecord::SessionEvent(SessionEventEnvelope {
+                    event_type: SessionEventType::Event,
+                    session_id: session_id.to_string(),
+                    cursor: 4_503_599_627_370_495,
+                    replayed,
+                    event: value.clone(),
+                }))
+                .unwrap();
+            assert_eq!(
+                session_event_json(session_id, 4_503_599_627_370_495, replayed, event.json()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_responses_are_replaced_with_a_correlated_failure() {
+        let response = RpcOutputRecord::Response(RpcResponse::success(
+            Some("big".to_owned()),
+            "get_messages",
+            Some(json!("x".repeat(MAX_WEBSOCKET_MESSAGE_BYTES))),
+        ));
+        let Some(Message::Text(text)) = websocket_output_message(&response) else {
+            panic!("an oversized response is replaced, not dropped");
+        };
+        let replacement: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(replacement["id"], "big");
+        assert_eq!(replacement["success"], false);
+        assert!(
+            replacement["error"]
+                .as_str()
+                .unwrap()
+                .contains("the WebSocket limit")
+        );
+    }
 }
