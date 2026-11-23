@@ -52,6 +52,16 @@ const MAX_ACTIVE_SESSIONS: usize = 32;
 const MAX_PROTECTED_EXITED_SESSIONS: usize = 8;
 const POST_EXIT_OUTPUT_IDLE: Duration = Duration::from_millis(100);
 const PROCESS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A terminal's cursor position query. ConPTY sends it before the command
+/// starts, because portable-pty lets the pseudoconsole inherit the cursor,
+/// and starts the command only once the terminal answers.
+const CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
+/// The answer Vanora gives as the terminal: the top left corner.
+const CURSOR_POSITION_REPLY: &[u8] = b"\x1b[1;1R";
+/// How long a Windows pseudoconsole stays open after its command exits, so
+/// it can pass on the command's last output before it closes.
+#[cfg(windows)]
+const PSEUDOCONSOLE_CLOSE_DELAY: Duration = Duration::from_millis(250);
 
 /// Boxed future used to keep ToolCommandExecutor object-safe.
 pub type ToolCommandFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -653,8 +663,10 @@ struct LocalCommandSession {
     stdin: Mutex<Option<ChildStdin>>,
     pty_writer: StdMutex<Option<Box<dyn StdWrite + Send>>>,
     // Keeping the master alive keeps the pty pair open for the reader and
-    // writer handles cloned from it.
-    _pty_master: StdMutex<Option<Box<dyn MasterPty + Send>>>,
+    // writer handles cloned from it. On Windows it is closed once the command
+    // exits; see `spawn_pty_child_waiter`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pty_master: StdMutex<Option<Box<dyn MasterPty + Send>>>,
     write_lock: Mutex<()>,
     state: Mutex<LocalCommandSessionState>,
     notify: Notify,
@@ -703,7 +715,7 @@ impl LocalCommandSession {
         Self {
             stdin: Mutex::new(Some(stdin)),
             pty_writer: StdMutex::new(None),
-            _pty_master: StdMutex::new(None),
+            pty_master: StdMutex::new(None),
             write_lock: Mutex::new(()),
             state: Mutex::new(LocalCommandSessionState {
                 output_chunks: VecDeque::new(),
@@ -737,7 +749,7 @@ impl LocalCommandSession {
         Self {
             stdin: Mutex::new(None),
             pty_writer: StdMutex::new(Some(writer)),
-            _pty_master: StdMutex::new(Some(master)),
+            pty_master: StdMutex::new(Some(master)),
             write_lock: Mutex::new(()),
             state: Mutex::new(LocalCommandSessionState {
                 output_chunks: VecDeque::new(),
@@ -829,17 +841,106 @@ fn spawn_pty_reader(mut reader: Box<dyn StdRead + Send>, session: Arc<LocalComma
         }
     });
     tokio::spawn(async move {
+        // Only ConPTY asks before it starts the command; elsewhere a query
+        // belongs to the command and stays in its output.
+        let mut cursor_queries = cfg!(windows).then(CursorQueryFilter::default);
         while let Some(bytes) = receiver.recv().await {
+            let bytes = match &mut cursor_queries {
+                Some(filter) => {
+                    let (bytes, queries) = filter.push(&bytes);
+                    if queries > 0 {
+                        reply_to_cursor_queries(&session, queries).await;
+                    }
+                    bytes
+                }
+                None => bytes,
+            };
+            if bytes.is_empty() {
+                continue;
+            }
             let mut state = session.state.lock().await;
             append_session_output(&mut state, OutputStream::Stdout, &bytes);
             drop(state);
             session.notify.notify_waiters();
         }
+        let rest = cursor_queries
+            .as_mut()
+            .map(CursorQueryFilter::finish)
+            .unwrap_or_default();
         let mut state = session.state.lock().await;
+        if !rest.is_empty() {
+            append_session_output(&mut state, OutputStream::Stdout, &rest);
+        }
         state.readers_remaining = state.readers_remaining.saturating_sub(1);
         drop(state);
         session.notify.notify_waiters();
     });
+}
+
+/// Takes cursor position queries out of a terminal output stream, including
+/// one split across reads, and counts them.
+#[derive(Default)]
+struct CursorQueryFilter {
+    /// The end of the previous read, when it may begin a query.
+    pending: Vec<u8>,
+}
+
+impl CursorQueryFilter {
+    /// `bytes` without the queries in it, and how many there were.
+    fn push(&mut self, bytes: &[u8]) -> (Vec<u8>, usize) {
+        let mut data = std::mem::take(&mut self.pending);
+        data.extend_from_slice(bytes);
+        let mut output = Vec::with_capacity(data.len());
+        let mut queries = 0;
+        let mut index = 0;
+        while index < data.len() {
+            let rest = &data[index..];
+            if rest.starts_with(CURSOR_POSITION_QUERY) {
+                queries += 1;
+                index += CURSOR_POSITION_QUERY.len();
+            } else if rest.len() < CURSOR_POSITION_QUERY.len()
+                && CURSOR_POSITION_QUERY.starts_with(rest)
+            {
+                self.pending = rest.to_vec();
+                break;
+            } else {
+                output.push(data[index]);
+                index += 1;
+            }
+        }
+        (output, queries)
+    }
+
+    /// What the stream ended with that only looked like the start of a query.
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Answers `count` cursor position queries on the session's terminal input,
+/// in turn with the model's writes.
+async fn reply_to_cursor_queries(session: &LocalCommandSession, count: usize) {
+    let _write_guard = session.write_lock.lock().await;
+    let writer = session
+        .pty_writer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(mut writer) = writer else {
+        return;
+    };
+    let reply = CURSOR_POSITION_REPLY.repeat(count);
+    if let Ok(writer) = tokio::task::spawn_blocking(move || {
+        let _ = writer.write_all(&reply).and_then(|()| writer.flush());
+        writer
+    })
+    .await
+    {
+        *session
+            .pty_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(writer);
+    }
 }
 
 fn spawn_pty_child_waiter(
@@ -870,6 +971,23 @@ fn spawn_pty_child_waiter(
         state.exit_observed_at = Some(Instant::now());
         drop(state);
         session.notify.notify_waiters();
+        // ConPTY keeps its output pipe open until the pseudoconsole closes,
+        // so the reader would never see the end of an exited command and the
+        // session would never be pruned. Close it once the last output had
+        // time to come through.
+        #[cfg(windows)]
+        {
+            tokio::time::sleep(PSEUDOCONSOLE_CLOSE_DELAY).await;
+            let master = session
+                .pty_master
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(master) = master {
+                // Closing waits for the pseudoconsole to flush.
+                let _ = tokio::task::spawn_blocking(move || drop(master)).await;
+            }
+        }
     });
 }
 
@@ -1458,6 +1576,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursor_queries_are_taken_out_and_counted_across_reads() {
+        let mut filter = CursorQueryFilter::default();
+        assert_eq!(filter.push(b"\x1b[6nready"), (b"ready".to_vec(), 1));
+        // A query split across reads, and text that only starts like one.
+        assert_eq!(filter.push(b"a\x1b["), (b"a".to_vec(), 0));
+        assert_eq!(filter.push(b"6nb\x1b[6n\x1b[6"), (b"b".to_vec(), 2));
+        assert_eq!(filter.push(b"1m"), (b"\x1b[61m".to_vec(), 0));
+        assert_eq!(filter.push(b"\x1b"), (Vec::new(), 0));
+        assert_eq!(filter.finish(), b"\x1b");
+    }
+
+    #[test]
     fn utf8_decoder_keeps_a_split_sequence_for_the_next_read() {
         let mut decoder = Utf8StreamDecoder::default();
         assert_eq!(decoder.push(&[0xe2, 0x82]), "");
@@ -1649,13 +1779,6 @@ mod tests {
                     sandbox_permissions: SandboxPermissions::UseDefault,
                 })
                 .await?;
-            if tty {
-                // ConPTY asks for the cursor position (`ESC[6n`) and starts
-                // the command only once it has an answer.
-                executor
-                    .write_session(&snapshot.id, b"\x1b[1;1R".to_vec())
-                    .await?;
-            }
             let mut output = snapshot.combined_output_text.unwrap_or_default();
             for _ in 0..40 {
                 if output.contains("started") {
@@ -1698,6 +1821,59 @@ mod tests {
             std::fs::read_to_string(directory.path().join("background.txt"))?.trim(),
             "background"
         );
+        Ok(())
+    }
+
+    /// A finished TTY session keeps its last output and is pruned like a
+    /// pipe session once that output is read.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_finished_tty_sessions_are_pruned() -> Result<()> {
+        use crate::tool_shell::ToolShellKind;
+
+        let command = match tool_shell().kind() {
+            ToolShellKind::WindowsBash => "sleep 0.3; echo last-line",
+            _ => "Start-Sleep -Milliseconds 300; Write-Output last-line",
+        };
+        let executor = LocalToolCommandExecutor::default();
+        let directory = tempfile::tempdir()?;
+        let mut snapshot = executor
+            .start_session(ToolCommandSessionStart {
+                command: command.to_owned(),
+                working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
+                initial_wait: Duration::from_millis(250),
+                timeout: Some(Duration::from_secs(60)),
+                tty: true,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        let id = snapshot.id.clone();
+        let mut text = snapshot.combined_output_text.clone().unwrap_or_default();
+        for _ in 0..40 {
+            if matches!(snapshot.status, ToolCommandSessionStatus::Exited { .. }) {
+                break;
+            }
+            snapshot = executor
+                .read_session(&id, Duration::from_millis(250))
+                .await?;
+            text.push_str(snapshot.combined_output_text.as_deref().unwrap_or_default());
+        }
+        assert!(
+            matches!(snapshot.status, ToolCommandSessionStatus::Exited { .. }),
+            "{text:?}"
+        );
+        // The pseudoconsole closes shortly after the command exits.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let snapshot = executor.read_session(&id, Duration::ZERO).await?;
+        text.push_str(snapshot.combined_output_text.as_deref().unwrap_or_default());
+        assert!(text.contains("last-line"), "{text:?}");
+        assert!(!text.contains("\x1b[6n"), "{text:?}");
+        let mut sessions = executor
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        prune_sessions(&mut sessions, None);
+        assert!(sessions.is_empty(), "the finished TTY session was kept");
         Ok(())
     }
 
