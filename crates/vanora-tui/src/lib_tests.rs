@@ -16366,3 +16366,18 @@ fn fork_picker_enter_still_opens_a_branched_tab() {
         "the fork picker still copies the session into a new tab"
     );
 }
+
+/// The editor gets the prompt file as one argument, without quotes in its
+/// name, even when the path has a space; `findstr` exits with 0 only when it
+/// opens the file and finds the text.
+#[cfg(windows)]
+#[test]
+fn the_external_editor_gets_the_prompt_path_as_one_argument() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("with space");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("prompt.md");
+    std::fs::write(&path, "hello editor\n").unwrap();
+    let status = external_editor_status("findstr /c:editor", &path).unwrap();
+    assert!(status.success(), "{status}");
+}

@@ -10897,8 +10897,16 @@ fn external_editor_command() -> String {
 fn external_editor_status(command: &str, path: &Path) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", &format!("{command} \"{}\"", path.display())])
+        use std::os::windows::process::CommandExt;
+
+        // `cmd` does not read the C runtime's escapes: with `/s /c` it drops
+        // the first and last quote of the rest of its command line and runs
+        // what is between them verbatim. Rust's quoting would have turned the
+        // path's quotes into `\"`, which reached the editor as part of the
+        // file name and split a path with a space in two.
+        let shell = env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        std::process::Command::new(shell)
+            .raw_arg(format!("/d /s /c \"{command} \"{}\"\"", path.display()))
             .status()
     }
     #[cfg(not(windows))]
