@@ -43,6 +43,16 @@ Child agents cannot invoke orchestration tools (`agent`, task tools,
 rejected. `codemode` can be granted, but its script manifest also excludes
 orchestration tools. Fork mode does not lift this restriction.
 
+## Permissions
+
+A child inherits the parent session's permission axes (sandbox mode, approval
+policy, and the automatic-review flag) and its permission rules. The child's
+own command executor decides whether its commands are really confined: a
+sandboxed parent hands each child an isolated sandbox, while an unconfined
+parent (full access, or a sandbox that failed to start) gives the child
+unconfined commands. The child's permissions instructions report what that
+executor actually enforces.
+
 ## Background tasks
 
 `agent` returns a `task_id` for background work. At most eight background

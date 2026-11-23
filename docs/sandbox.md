@@ -16,6 +16,35 @@ When the sandbox cannot start, Vanora runs commands with the local executor
 instead, under the session's approval rules. `vanora sandbox status` (or
 `/sandbox` in the TUI) says which case applies and what fixes it.
 
+## Permissions
+
+A session has two independent axes:
+
+- `sandbox_mode`: `read-only`, `workspace-write`, or `danger-full-access`.
+- `approval_policy`: `on-request` or `never`.
+
+The approval policy answers only one question: may a call that would leave the
+sandbox run outside it? A call that stays inside the confinement never asks.
+With `on-request`, a call that leaves the sandbox asks for approval, or goes to
+automatic review when automatic review is enabled; with `never`, it is refused
+instead of approved. `danger-full-access` has no confinement to leave, so
+every call is allowed except protected paths and deny rules.
+
+The `/permissions` presets expand into both axes and the automatic-review flag:
+
+| Preset | Sandbox mode | Approval policy | Automatic review |
+| --- | --- | --- | --- |
+| `ask-for-approval` | `workspace-write` | `on-request` | off |
+| `approve-for-me` | `workspace-write` | `on-request` | on |
+| `full-access` | `danger-full-access` | `never` | off |
+| `read-only` | `read-only` | `on-request` | off |
+
+`--sandbox-mode`, `--approval-policy`, and `--auto-review` override the preset,
+and explicit values win over `--permission-preset` and `--permission-mode`.
+Axes that match no preset are labelled `custom`. Plan mode narrows only the
+sandbox mode to `read-only` and restores the saved mode when it ends; the
+approval policy is unchanged.
+
 ## Commands
 
 The same subcommands exist as `vanora sandbox <subcommand>` and, in the TUI,
@@ -46,7 +75,7 @@ is unset.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | `false` runs commands with the local executor. |
-| `mode` | `workspace-write` | `workspace-write`, `read-only` or `danger-full-access`. The session's permission preset chooses the mode in effect. |
+| `mode` | `workspace-write` | `workspace-write`, `read-only` or `danger-full-access`. The session's sandbox mode chooses the mode in effect; a permission preset expands into it. |
 | `networkAccess` | `false` | Whether sandboxed commands may reach the network. |
 | `runnerPath` | | Linux: the `linux-sandbox-runner` to use (`VANORA_SANDBOX_RUNNER`). |
 | `toolRoots` | `[]` | Folders whose tools sandboxed commands may run. `~` expands to the home folder. |

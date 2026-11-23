@@ -433,10 +433,14 @@ tool claims exactly-once: inspection tools declare `replay_safe`, while `bash`,
 at-least-once. A task can resume at most four times; the fifth recovery faults
 instead of resuming.
 
-A Durable task has no interactive frontend, so permission prompts and questions
-fail closed: under `--permission-mode ask` a side-effecting tool returns an
-error result instead of being approved, and `ask` fails rather than assuming an
-answer. `vanora serve` defaults to `ask`, so unattended tool work needs
+A Durable task has no interactive frontend, so the permission policy is
+applied exactly and anything it would ask about fails closed: a call the axes
+leave unconfined returns an error result instead of being approved, and `ask`
+fails rather than assuming an answer. Calls the policy allows outright, such as
+a write confined to the workspace, still run. The server's `permission` axes
+apply here too, so an explicit sandbox mode, approval policy, or automatic
+review setting reaches the tool gate and the file access it derives.
+`vanora serve` defaults to `ask`, so unattended tool work needs
 `--permission-mode allow` (or `read-only` to restrict the server). Foreground
 `subagent` runs execute inside one at-least-once tool task; background
 subagents are rejected. Goal, TODO, and CodeMode store state stay in process
@@ -614,9 +618,12 @@ connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
 `model`, `thinkingLevel`, `autoCompactionEnabled`, `autoRetryEnabled`, `goal`,
-`todos`, `isBusy`, `isBashRunning`, `isCompacting`, and
-`pendingMessageCount`. `pendingSteeringCount` and `pendingFollowUpCount`
-show the breakdown of the pending total. Model, thinking, and automatic-setting
+`todos`, `plan`, `permission`, `permission_preset`, `isBusy`, `isBashRunning`,
+`isCompacting`, and `pendingMessageCount`. `permission` reports the axes in
+force (`sandboxMode`, `approvalPolicy`, `autoReview`) and `permission_preset`
+names the matching bundle, or `custom` after an axis was set individually.
+`pendingSteeringCount` and `pendingFollowUpCount` show the breakdown of the
+pending total. Model, thinking, and automatic-setting
 fields report the state persisted by an applied change; a switch queued during
 a run is not reflected until its applied event is published at a turn boundary.
 For a live worker, `isBusy` is true from prompt preparation through settlement,
@@ -724,6 +731,9 @@ The command records are:
 - `compact` to summarize the model context of an idle session;
 - `set_steering_mode` and `set_follow_up_mode` to select queue delivery modes;
 - `set_auto_compaction` and `set_auto_retry` to change automatic runtime behavior;
+- `set_permission_preset` to apply one permission bundle, and `set_permissions`
+  to apply a preset and/or explicit sandbox mode, approval policy, and automatic
+  review axes;
 - `set_session_name` to set the display name for the session;
 - `set_goal` to apply a user-requested goal mutation (set, pause, resume, or clear);
 - `export_html` to write a standalone HTML copy of a persisted session;

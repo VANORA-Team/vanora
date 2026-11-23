@@ -113,9 +113,13 @@ directory, and `env` values support `${NAME}` expansion. Stdio stdout is
 reserved for MCP JSON-RPC; child stderr is discarded to protect the TUI.
 Children are killed when the session ends.
 
-MCP tools use the normal Vanora permission gate. They are treated as
-side-effecting because MCP tool annotations are not yet mapped to Vanora
-permissions. The default `ask` mode requests approval; `read-only` blocks them.
+MCP tool calls are not sandbox-gated. They do not run inside the shell
+sandbox, so there is no confinement for them to leave and they run without an
+approval prompt in every sandbox mode. The permission rules and plan mode still
+govern them: a `deny` rule or an active plan refuses an MCP call, an `ask` rule
+prompts for it, and an `allow` rule grants it. Deny and ask rules run before the
+plan-mode check, and an `allow` rule cannot reopen a call that plan mode refuses.
+MCP tool annotations are not yet mapped to Vanora permissions.
 
 ## Tool exposure
 
