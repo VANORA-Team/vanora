@@ -74,7 +74,7 @@ fn the_document_opening_scrolls_away_with_the_transcript() {
     );
 
     app.scroll_from_bottom = 2;
-    let (scrolled, _) = draw_document_opening(&app, opening, &body, width, 4);
+    let (scrolled, _) = draw_document_opening(&app, opening.clone(), &body, width, 4);
 
     assert_eq!(
         row_symbols(&scrolled, 1),
@@ -83,6 +83,46 @@ fn the_document_opening_scrolls_away_with_the_transcript() {
     );
     assert_eq!(row_symbols(&scrolled, 2), format!("{:<20}", " Plan 0/0"));
     assert_eq!(row_symbols(&scrolled, 3), format!("{:<20}", " row a"));
+
+    app.scroll_from_bottom = usize::MAX;
+    let (overscrolled, _) = draw_document_opening(&app, opening, &body, width, 4);
+    assert_eq!(
+        overscrolled, scrolled,
+        "a scroll past the top keeps all four rows"
+    );
+}
+
+#[test]
+fn scrolling_up_when_all_rows_fit_keeps_the_frame_at_the_latest_message() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.wheel_scroll_lines = Some(3);
+    let (initial, drawn) = draw_rows(&app, &tabs, 80, 32);
+    assert!(drawn.document_rows > 0 && drawn.document_rows < drawn.painted_rows);
+    app.document_rows = drawn.document_rows;
+    app.transcript_rows = drawn.painted_rows;
+
+    app.scroll_with_wheel(-1, false);
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.transcript_frozen_row, None);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        80,
+    );
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.transcript_frozen_row, None);
+
+    // A resize or a shorter document can leave the previous frame's offset out of bounds.
+    app.scroll_from_bottom = 3;
+    let (scrolled, drawn) = draw_rows(&app, &tabs, 80, 32);
+    assert_eq!(scrolled, initial);
+    assert!(drawn.jump_to_latest.is_none());
 }
 
 #[test]

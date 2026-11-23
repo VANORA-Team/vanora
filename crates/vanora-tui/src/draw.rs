@@ -61,10 +61,7 @@ pub(crate) fn paint_jump_to_latest(
     left_pad: usize,
     text_width: usize,
 ) -> Option<JumpToLatestHit> {
-    if app.scroll_from_bottom == 0
-        || app.search.is_some()
-        || app.transcript_overlay_blocks_selection()
-    {
+    if app.search.is_some() {
         return None;
     }
     let key = app.keymap.current().display_keys(keymap::ALT_SCREEN_BOTTOM);
@@ -238,48 +235,26 @@ pub(crate) fn draw_transcript_lines(
     let left_pad = window.left_pad;
     let transcript_start = window.start_row;
     let selectable = window.selectable;
-    let (scroll_from_bottom, scroll) = if app.durable_panel.is_some() {
-        (app.scroll_from_bottom, TranscriptScroll::Transcript)
+    let scroll = if app.durable_panel.is_some() {
+        TranscriptScroll::Transcript
     } else if app.show_team {
-        (
-            app.team_scroll_from_bottom
-                .min(total.saturating_sub(output_rows)),
-            TranscriptScroll::Team,
-        )
+        TranscriptScroll::Team
     } else if app.show_tasks {
-        (
-            app.tasks_scroll_from_bottom
-                .min(total.saturating_sub(output_rows)),
-            TranscriptScroll::Tasks,
-        )
+        TranscriptScroll::Tasks
     } else if app.sidebar_preview.is_some() {
-        (
-            app.sidebar_preview_scroll_from_bottom
-                .min(total.saturating_sub(output_rows)),
-            TranscriptScroll::Preview,
-        )
+        TranscriptScroll::Preview
     } else if app.show_workflows {
-        (
-            app.workflows_scroll_from_bottom
-                .min(total.saturating_sub(output_rows)),
-            TranscriptScroll::Workflows,
-        )
+        TranscriptScroll::Workflows
     } else if app.show_todos {
-        (
-            app.todos_scroll_from_bottom
-                .min(total.saturating_sub(output_rows)),
-            TranscriptScroll::Todos,
-        )
+        TranscriptScroll::Todos
     } else if app.show_goal {
-        (
-            app.goal_scroll_from_bottom
-                .min(total.saturating_sub(output_rows)),
-            TranscriptScroll::Goal,
-        )
+        TranscriptScroll::Goal
     } else {
-        (app.scroll_from_bottom, TranscriptScroll::Transcript)
+        TranscriptScroll::Transcript
     };
-    let mut end = total.saturating_sub(scroll_from_bottom);
+    let max_offset = total.saturating_sub(output_rows);
+    let scroll_from_bottom = scroll.offset(app).min(max_offset);
+    let mut end = total - scroll_from_bottom;
     let mut start = end.saturating_sub(output_rows);
     if app.reveal_focused_tool_detail
         && let Some(focused_line) = rendered
@@ -358,6 +333,9 @@ pub(crate) fn draw_transcript_lines(
         }
     }
     let visible = end.saturating_sub(start).min(output_rows);
+    if selectable && scroll_from_bottom > 0 && visible > 0 {
+        hits.jump_to_latest_row = Some(transcript_start + visible - 1);
+    }
     let mut row = 0;
     while row < visible {
         let preview = window
@@ -470,7 +448,7 @@ pub(crate) fn draw_transcript_lines(
         rows: output_rows.min(usize::from(u16::MAX)) as u16,
         thumb_start: thumb.start.min(usize::from(u16::MAX)) as u16,
         thumb_rows: (thumb.end - thumb.start).min(usize::from(u16::MAX)) as u16,
-        max_offset: total.saturating_sub(output_rows),
+        max_offset,
         scroll,
     });
     // The pointer resting on the track keeps an `Auto` track on screen, so the geometry exists
@@ -700,9 +678,6 @@ pub(crate) fn draw(
     let tasks_body = app.show_tasks && app.durable_panel.is_none();
     let workflows_body = app.show_workflows && app.durable_panel.is_none();
     let team_body = app.show_team && app.durable_panel.is_none();
-    // The plain transcript branch owns the document rows; an access, durable, TODO, or goal panel
-    // replaces them and leaves no transcript row for the jump-to-latest label to sit on.
-    let transcript_document_visible = base_lines.is_none() && !todos_body && !goal_body;
     // The tab strip is the only pinned row. Everything between it and the dock is one document
     // that scrolls, so the header rows and the progress summary scroll away with the history.
     let transcript_start = 1usize;
@@ -904,19 +879,9 @@ pub(crate) fn draw(
     let transcript_text = hits.transcript_text;
     let user_prompt_rows = hits.user_prompts;
     let selection_expired = hits.selection_expired;
-    let jump_to_latest = transcript_document_visible
-        .then(|| {
-            // The label sits on the last row the window really painted, which is the last row of
-            // the document while it is shorter than the window.
-            let visible = hits
-                .document_rows
-                .saturating_sub(app.scroll_from_bottom)
-                .min(output_rows)
-                .max(1);
-            let row = transcript_start.saturating_add(visible).saturating_sub(1);
-            paint_jump_to_latest(frame, app, row, output_padding, output_width)
-        })
-        .flatten();
+    let jump_to_latest = hits
+        .jump_to_latest_row
+        .and_then(|row| paint_jump_to_latest(frame, app, row, output_padding, output_width));
     let search_buttons = app
         .search
         .as_ref()

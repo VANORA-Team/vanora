@@ -84,6 +84,8 @@ fn remapped_shortcuts_dispatch_through_the_keymap() {
 #[test]
 fn ctrl_page_keys_page_the_prompt_and_ctrl_shift_page_switches_tabs() {
     let mut app = test_app();
+    app.transcript_rows = 12;
+    app.document_rows = 30;
     let key = |code, modifiers| KeyEvent::new(code, modifiers);
 
     assert!(matches!(
@@ -173,6 +175,7 @@ fn ctrl_x_copies_the_transcript_selection_when_copy_on_select_is_off() {
 fn alt_screen_scroll_actions_step_by_the_painted_transcript_rows() {
     let mut app = test_app();
     app.transcript_rows = 12;
+    app.document_rows = 22;
     let key = |code, modifiers| KeyEvent::new(code, modifiers);
 
     assert!(matches!(
@@ -195,7 +198,9 @@ fn alt_screen_scroll_actions_step_by_the_painted_transcript_rows() {
         handle_key(&mut app, key(KeyCode::Home, KeyModifiers::CONTROL), 80),
         Action::None
     ));
-    assert_eq!(app.scroll_from_bottom, usize::MAX);
+    assert_eq!(app.scroll_from_bottom, 10);
+    handle_key(&mut app, key(KeyCode::PageUp, KeyModifiers::NONE), 80);
+    assert_eq!(app.scroll_from_bottom, 10, "PageUp stops at the top");
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::End, KeyModifiers::CONTROL), 80),
         Action::None
@@ -231,12 +236,12 @@ fn alt_screen_prompt_jumps_centre_the_previous_and_next_prompt() {
     handle_key(&mut app, up(), 80);
     handle_key(&mut app, up(), 80);
     assert_eq!(
-        app.scroll_from_bottom, 32,
+        app.scroll_from_bottom, 30,
         "row 2 cannot be centred, so the window stops at the document start"
     );
     handle_key(&mut app, up(), 80);
     assert_eq!(
-        app.scroll_from_bottom, 32,
+        app.scroll_from_bottom, 30,
         "the first prompt has no predecessor, so the offset stays"
     );
     handle_key(&mut app, down(), 80);
@@ -283,6 +288,7 @@ fn alt_screen_line_and_half_page_steps_follow_user_bindings() {
     let mut app = test_app();
     app.keymap = keymap::KeymapCell::new(Some(path.clone()));
     app.transcript_rows = 9;
+    app.document_rows = 30;
     app.scroll_from_bottom = 5;
 
     handle_key(

@@ -864,8 +864,7 @@ fn alt_screen_scroll(app: &App, keymap: &keymap::Keymap, key: &KeyEvent) -> Opti
     } else if keymap.matches(key, keymap::ALT_SCREEN_NEXT_PROMPT) {
         Some(adjacent_prompt_offset(app, true))
     } else if keymap.matches(key, keymap::ALT_SCREEN_TOP) {
-        // The transcript window clamps an oversized offset to the first row, and the frame that
-        // paints it trims the offset back to the real document length.
+        // The scroll setter clamps this to the first row of the document.
         Some(usize::MAX)
     } else if keymap.matches(key, keymap::ALT_SCREEN_BOTTOM) {
         Some(0)
@@ -4092,7 +4091,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // pickers, login, and interactions handle their own keys below.
     if prompt_editor_active(app) {
         if let Some(scrolled) = alt_screen_scroll(app, &keymap, &key) {
-            app.scroll_from_bottom = scrolled;
+            app.set_transcript_scroll(scrolled);
             return Action::None;
         }
         if keymap.matches(&key, keymap::TAB_NEXT) {
@@ -4467,12 +4466,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 return Action::None;
             }
             if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                app.set_transcript_scroll(app.scroll_from_bottom.saturating_add(5));
                 return Action::None;
             }
             if keymap.matches(&key, keymap::EDITOR_PAGE_DOWN) {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
-                app.freeze_while_away_from_bottom();
+                app.set_transcript_scroll(app.scroll_from_bottom.saturating_sub(5));
                 return Action::None;
             }
             if keymap.matches(&key, keymap::EDITOR_CURSOR_UP) {

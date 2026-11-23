@@ -144,11 +144,24 @@ impl App {
         } else {
             offset.saturating_sub(lines)
         };
-        target.set_offset(self, next);
-        // A wheel that left the transcript away from the end holds the window still while the
-        // model keeps writing below it; one that reached the end follows the output again.
-        if matches!(target, TranscriptScroll::Transcript) {
-            self.freeze_while_away_from_bottom();
+        if target == TranscriptScroll::Transcript {
+            self.set_transcript_scroll(next);
+        } else {
+            target.set_offset(self, next);
+        }
+    }
+
+    /// Moves within the last painted transcript and updates whether new output is followed.
+    pub(crate) fn set_transcript_scroll(&mut self, offset: usize) {
+        let max_offset = self
+            .document_rows
+            .saturating_sub(self.transcript_rows.max(1));
+        let offset = offset.min(max_offset);
+        if offset == 0 {
+            self.follow_output();
+        } else if offset != self.scroll_from_bottom {
+            self.scroll_from_bottom = offset;
+            self.freeze_transcript_scroll();
         }
     }
 

@@ -137,6 +137,8 @@ pub(crate) struct TranscriptHitRows {
     pub(crate) hyperlinks: Vec<HyperlinkHit>,
     /// The document rows the painted window was cut from.
     pub(crate) document_rows: usize,
+    /// The last painted row when the transcript is scrolled away from the end.
+    pub(crate) jump_to_latest_row: Option<usize>,
     /// The plain text of every document row the paint covered, indexed by document row, reported
     /// while an open search reads it.
     pub(crate) transcript_text: Option<TranscriptText>,

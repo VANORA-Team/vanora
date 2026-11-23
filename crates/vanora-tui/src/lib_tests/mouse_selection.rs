@@ -1722,6 +1722,8 @@ fn auto_wheel_accelerates_a_fast_spin_and_resets_on_a_new_gesture() {
 fn wheel_scrolls_the_visible_panel_at_the_configured_rate_and_keeps_a_selection() {
     let mut app = test_app();
     app.wheel_scroll_lines = Some(2);
+    app.transcript_rows = 10;
+    app.document_rows = 28;
     app.scroll_from_bottom = 10;
     app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
     app.scroll_with_wheel(1, false);
@@ -1736,6 +1738,8 @@ fn wheel_scrolls_the_visible_panel_at_the_configured_rate_and_keeps_a_selection(
         app.scroll_from_bottom, 18,
         "alt+wheel multiplies the notch by five"
     );
+    app.scroll_with_wheel(-1, false);
+    assert_eq!(app.scroll_from_bottom, 18, "the wheel stops at the top");
 
     app.show_todos = true;
     app.todos_scroll_from_bottom = 5;
