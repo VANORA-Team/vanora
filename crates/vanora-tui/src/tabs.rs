@@ -618,7 +618,10 @@ pub(crate) fn place_resumed_tab(
         // Events name the tab by id, which is not its position once another tab has closed.
         Err(error) => {
             if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                requesting_tab.app.status = format!("Could not resume session: {error}");
+                report_resume_error(
+                    &mut requesting_tab.app,
+                    &format!("Could not resume session: {error}"),
+                );
             }
         }
     }
@@ -646,7 +649,10 @@ pub(crate) fn place_remote_resumed_tab(
         }
         Err(error) => {
             if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                requesting_tab.app.status = format!("Could not resume session: {error}");
+                report_resume_error(
+                    &mut requesting_tab.app,
+                    &format!("Could not resume session: {error}"),
+                );
             }
         }
     }

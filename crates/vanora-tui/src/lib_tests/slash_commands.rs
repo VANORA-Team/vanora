@@ -566,7 +566,10 @@ fn importing_an_exported_session_starts_a_resume() {
         Some(&target),
         &format!("/import {}", path.display())
     ));
-    assert_eq!(app.pending_resume_session, Some(created.id));
+    assert_eq!(
+        app.pending_resume_session,
+        Some(SessionResumeTarget::Id(created.id))
+    );
     assert!(app.status.contains("Imported"), "{}", app.status);
 
     let mut app = test_app();

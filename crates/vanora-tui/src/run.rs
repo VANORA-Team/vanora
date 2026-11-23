@@ -1559,51 +1559,14 @@ pub async fn run() -> Result<()> {
                             if prompt.starts_with('/') {
                                 clear_submitted_command(&mut tabs[active_tab].app, &prompt);
                             }
-                            if let Some(session_id) =
-                                tabs[active_tab].app.pending_resume_session.take()
+                            if let Some(target) = tabs[active_tab].app.pending_resume_session.take()
                             {
-                                // The session file is parsed in full, and a remote resume waits
-                                // for the server; keep both off the loop so the spinner keeps
-                                // painting.
-                                tabs[active_tab].app.status = RESUME_LOADING_STATUS.to_owned();
-                                let requester = tabs[active_tab].id;
-                                if matches!(mode, SessionMode::Remote(_)) {
-                                    let tab_id = next_tab_id;
-                                    next_tab_id += 1;
-                                    let mode = mode.clone();
-                                    let event_tx = event_tx.clone();
-                                    tokio::spawn(async move {
-                                        let result = mode
-                                            .create_remote_tab(tab_id, session_id, event_tx.clone())
-                                            .await
-                                            .map_err(|error| format!("{error:#}"));
-                                        let _ = event_tx.send((
-                                            requester,
-                                            UiEvent::RemoteTabResumed {
-                                                result: Box::new(result),
-                                            },
-                                        ));
-                                    });
-                                } else {
-                                    let mode = mode.clone();
-                                    let event_tx = event_tx.clone();
-                                    tokio::spawn(async move {
-                                        let loaded = tokio::task::spawn_blocking(move || {
-                                            mode.load_resumed_session(session_id)
-                                        })
-                                        .await
-                                        .map_err(|error| format!("resume task failed: {error}"))
-                                        .and_then(|result| {
-                                            result.map_err(|error| format!("{error:#}"))
-                                        });
-                                        let _ = event_tx.send((
-                                            requester,
-                                            UiEvent::TabResumed {
-                                                result: Box::new(loaded),
-                                            },
-                                        ));
-                                    });
-                                }
+                                mode.request_resume(
+                                    &mut tabs[active_tab],
+                                    target,
+                                    &mut next_tab_id,
+                                    &event_tx,
+                                );
                             }
                         }
                         Action::SubmitBash {
@@ -1696,49 +1659,12 @@ pub async fn run() -> Result<()> {
                             active_tab = tabs.len() - 1;
                             next_tab_id += 1;
                         }
-                        Action::ResumeTab(session_id) => {
-                            // The session file is parsed in full; keep it off the loop. A
-                            // remote tab instead asks the server to attach the session.
-                            tabs[active_tab].app.status = RESUME_LOADING_STATUS.to_owned();
-                            let requester = tabs[active_tab].id;
-                            if matches!(mode, SessionMode::Remote(_)) {
-                                let tab_id = next_tab_id;
-                                next_tab_id += 1;
-                                let mode = mode.clone();
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    let result = mode
-                                        .create_remote_tab(tab_id, session_id, event_tx.clone())
-                                        .await
-                                        .map_err(|error| format!("{error:#}"));
-                                    let _ = event_tx.send((
-                                        requester,
-                                        UiEvent::RemoteTabResumed {
-                                            result: Box::new(result),
-                                        },
-                                    ));
-                                });
-                            } else {
-                                let mode = mode.clone();
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    let loaded = tokio::task::spawn_blocking(move || {
-                                        mode.load_resumed_session(session_id)
-                                    })
-                                    .await
-                                    .map_err(|error| format!("resume task failed: {error}"))
-                                    .and_then(|result| {
-                                        result.map_err(|error| format!("{error:#}"))
-                                    });
-                                    let _ = event_tx.send((
-                                        requester,
-                                        UiEvent::TabResumed {
-                                            result: Box::new(loaded),
-                                        },
-                                    ));
-                                });
-                            }
-                        }
+                        Action::ResumeTab(session_id) => mode.request_resume(
+                            &mut tabs[active_tab],
+                            SessionResumeTarget::Id(session_id),
+                            &mut next_tab_id,
+                            &event_tx,
+                        ),
                         Action::Suspend => {
                             #[cfg(unix)]
                             {

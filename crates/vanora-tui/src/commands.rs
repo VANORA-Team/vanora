@@ -733,7 +733,7 @@ pub(crate) fn handle_tui_import_command(
         .and_then(|file| store.import_jsonl(file).map_err(anyhow::Error::from));
     match imported {
         Ok(snapshot) => {
-            app.pending_resume_session = Some(snapshot.id);
+            app.pending_resume_session = Some(SessionResumeTarget::Id(snapshot.id));
             app.status = format!("Imported session {}…", snapshot.id);
         }
         Err(error) => {
@@ -750,6 +750,13 @@ pub(crate) fn handle_tui_import_command(
 /// The status `/resume` shows until its session listing arrives.
 const SESSION_PICKER_LOADING_STATUS: &str = "Loading sessions…";
 
+/// Give a resume failure a visible message even while the editor owns the dock.
+pub(crate) fn report_resume_error(app: &mut App, message: &str) {
+    let message = sanitize_single_line(message);
+    app.status = message.clone();
+    app.set_flash(message, Duration::from_secs(4));
+}
+
 /// Open the `/resume` picker over `items`; an empty listing keeps the picker closed and says so.
 pub(crate) fn open_session_picker(
     app: &mut App,
@@ -758,7 +765,7 @@ pub(crate) fn open_session_picker(
     current_session: Option<SessionId>,
 ) {
     if items.is_empty() {
-        app.status = "No saved sessions found".to_owned();
+        report_resume_error(app, "No saved sessions found");
         return;
     }
     app.session_picker = Some(SessionPicker::new(items, current_dir, current_session));
@@ -840,15 +847,10 @@ pub(crate) fn handle_tui_resume_command(
     }
     let argument = argument.trim();
     if !argument.is_empty() {
-        match argument.parse::<SessionId>() {
-            Ok(id) => {
-                app.pending_resume_session = Some(id);
-                app.status = format!("Resuming session {id}…");
-            }
-            Err(_) => {
-                app.status = "Use /resume or /resume <session-id>".to_owned();
-            }
-        }
+        app.pending_resume_session = Some(match argument.parse::<SessionId>() {
+            Ok(id) => SessionResumeTarget::Id(id),
+            Err(_) => SessionResumeTarget::Prefix(argument.to_owned()),
+        });
         clear_submitted_command(app, prompt);
         return true;
     }

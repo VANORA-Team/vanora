@@ -48,7 +48,9 @@ impl App {
                 }
                 match result {
                     Ok(items) => open_session_picker(self, items, current_dir, current_session),
-                    Err(error) => self.status = format!("Could not list sessions: {error}"),
+                    Err(error) => {
+                        report_resume_error(self, &format!("Could not list sessions: {error}"));
+                    }
                 }
             }
             UiEvent::CommandRefreshFailed(message) => {

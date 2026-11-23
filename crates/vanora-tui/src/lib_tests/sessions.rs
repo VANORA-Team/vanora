@@ -1440,6 +1440,83 @@ fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
 }
 
 #[test]
+fn resume_passes_explicit_uuids_and_prefixes_to_the_loader() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStore::project(directory.path());
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let id = SessionId::new();
+    for (argument, expected) in [
+        (id.to_string(), SessionResumeTarget::Id(id)),
+        (
+            "AABBCCDD".to_owned(),
+            SessionResumeTarget::Prefix("AABBCCDD".to_owned()),
+        ),
+    ] {
+        let mut app = test_app();
+        let command = format!("/resume {argument}");
+        app.prompt = command.clone();
+        assert!(handle_tui_resume_command(
+            &mut app,
+            3,
+            ResumeListSource::Local(&store),
+            None,
+            None,
+            &event_tx,
+            &command,
+        ));
+        assert_eq!(app.pending_resume_session, Some(expected));
+        assert!(app.prompt.is_empty());
+        assert!(app.session_picker.is_none());
+    }
+}
+
+#[test]
+fn resume_prefix_must_match_exactly_one_available_session() {
+    let first = "abcd1234-0000-0000-0000-000000000001"
+        .parse::<SessionId>()
+        .unwrap();
+    let second = "abcd5678-0000-0000-0000-000000000002"
+        .parse::<SessionId>()
+        .unwrap();
+    let ids = [first, second];
+    assert_eq!(resolve_session_prefix("ABCD1", ids).unwrap(), first);
+    assert!(
+        resolve_session_prefix("abcd", ids)
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+    );
+    assert!(
+        resolve_session_prefix("ffff", ids)
+            .unwrap_err()
+            .to_string()
+            .contains("no session matches")
+    );
+}
+
+#[test]
+fn an_empty_or_failed_resume_listing_flashes_on_the_requesting_tab() {
+    for (result, expected) in [
+        (Ok(Vec::new()), "No saved sessions found"),
+        (
+            Err("disconnected".to_owned()),
+            "Could not list sessions: disconnected",
+        ),
+    ] {
+        let mut app = test_app();
+        app.session_picker_request_id = 1;
+        app.handle_worker_event(UiEvent::SessionsLoaded {
+            request_id: 1,
+            current_dir: None,
+            current_session: None,
+            result,
+        });
+        assert!(app.session_picker.is_none());
+        assert_eq!(app.flash.as_ref().unwrap().message, expected);
+    }
+}
+
+#[test]
 fn a_loaded_resume_becomes_one_active_tab_with_the_next_id() {
     let mut tabs = vec![test_tab(3), test_tab(7)];
     tabs[1].app.status = RESUME_LOADING_STATUS.to_owned();
@@ -1484,8 +1561,25 @@ fn a_failed_resume_reports_on_the_requesting_tab_and_pushes_nothing() {
         tabs[1].app.status, "Could not resume session: session file is unreadable",
         "the event names the tab by id, not by its position"
     );
+    assert_eq!(
+        tabs[1].app.flash.as_ref().unwrap().message,
+        "Could not resume session: session file is unreadable",
+    );
     assert_eq!(active_tab, 0, "the frame stays on the tab that asked");
     assert_eq!(next_tab_id, 8, "a failed load does not use a tab id");
+}
+
+#[test]
+fn a_failed_remote_resume_flashes_without_opening_a_tab() {
+    let mut tabs = vec![test_tab(7)];
+    let mut active_tab = 0;
+    place_remote_resumed_tab(&mut tabs, &mut active_tab, 7, Err("not found".to_owned()));
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(active_tab, 0);
+    assert_eq!(
+        tabs[0].app.flash.as_ref().unwrap().message,
+        "Could not resume session: not found",
+    );
 }
 
 #[test]

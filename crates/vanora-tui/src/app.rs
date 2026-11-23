@@ -324,7 +324,7 @@ pub(crate) struct App {
     /// The scoped-models editor's search row; `/scoped-models` resets it on open.
     pub(crate) scoped_models_query: LineEditor,
     pub(crate) durable_panel: Option<DurablePanel>,
-    pub(crate) pending_resume_session: Option<SessionId>,
+    pub(crate) pending_resume_session: Option<SessionResumeTarget>,
     pub(crate) branch_picker: Option<BranchPicker>,
     /// pi's `Summarize branch?` selector, shown after choosing a tree entry.
     pub(crate) branch_summary_picker: Option<BranchSummaryPicker>,
