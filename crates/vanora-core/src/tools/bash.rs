@@ -11,7 +11,7 @@ use crate::{
         ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
     },
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -24,8 +24,13 @@ const MAX_BASH_OUTPUT_LINES: usize = 2_000;
 
 const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
 
-/// How often a running command's output is read while the tool waits for it to exit.
-const BASH_POLL: Duration = Duration::from_millis(100);
+const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(10);
+
+const BASH_YIELD_MAX_MS: u64 = 30_000;
+
+const BASH_YIELD_MIN_MS: u64 = 250;
+
+const BASH_YIELD_POLL: Duration = Duration::from_millis(100);
 
 pub(super) struct BashTruncation {
     pub(super) truncated: bool,
@@ -156,11 +161,13 @@ pub(super) async fn run_shell(
         _ = cancellation.cancelled() => bail!("Operation aborted"),
         result = executor.working_directory(root) => result?,
     };
+    let yield_wait = bash_yield(input)?;
     let tty = tty_arg(input)?;
     run_shell_with_session(
         command_text,
         working_directory,
         timeout,
+        yield_wait,
         tty,
         sandbox_permissions,
         started_at,
@@ -172,14 +179,16 @@ pub(super) async fn run_shell(
     .await
 }
 
-/// Run a command to completion, streaming its output. A command that should keep
-/// running belongs in the `process` tool instead; this one only returns when the
-/// command exits, is cancelled, or reaches its `timeout`.
+/// Run a command in a persistent session and yield its session ID when it is
+/// still running after `yield_wait`. This keeps a long command from holding the
+/// conversation: the model can keep working and use the `process` tool to read
+/// output, write stdin, or terminate the process.
 #[allow(clippy::too_many_arguments)]
 async fn run_shell_with_session(
     command_text: &str,
     working_directory: crate::tool_fs::ToolPath,
     timeout: Option<Duration>,
+    yield_wait: Duration,
     tty: bool,
     sandbox_permissions: SandboxPermissions,
     started_at: Instant,
@@ -219,15 +228,21 @@ async fn run_shell_with_session(
         emit_event,
     )?;
 
+    let yield_deadline = Instant::now() + yield_wait;
     let mut aborted = false;
     while matches!(snapshot.status, ToolCommandSessionStatus::Running) {
+        let remaining = yield_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait = remaining.min(BASH_YIELD_POLL);
         snapshot = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
                 aborted = true;
                 break;
             }
-            result = executor.read_session(&session_id, BASH_POLL) => result?,
+            result = executor.read_session(&session_id, wait) => result?,
         };
         push_session_output(
             &mut snapshot,
@@ -283,9 +298,12 @@ async fn run_shell_with_session(
         ));
     }
 
-    let final_chunk = decoder.finish();
-    output.push(&final_chunk);
-    output_events.push(&final_chunk, emit_event)?;
+    let running = matches!(snapshot.status, ToolCommandSessionStatus::Running);
+    if !running {
+        let final_chunk = decoder.finish();
+        output.push(&final_chunk);
+        output_events.push(&final_chunk, emit_event)?;
+    }
     output_events.finish(emit_event)?;
 
     let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
@@ -306,20 +324,45 @@ async fn run_shell_with_session(
             "\n[{discarded_bytes} earlier output bytes were dropped by the process session buffer]"
         ));
     }
-    let unavailable_reason = full_output_error
-        .as_deref()
-        .map(|error| format!("Full output could not be saved: {error}"))
-        .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned());
-    let details = bash_output_truncation_details(
+    let unavailable_reason = if running {
+        "The command is still running; the file contains output received before the process session handoff.".to_owned()
+    } else {
+        full_output_error
+            .as_deref()
+            .map(|error| format!("Full output could not be saved: {error}"))
+            .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned())
+    };
+    let mut details = bash_output_truncation_details(
         &truncation,
         full_output_path.as_deref(),
         &unavailable_reason,
     );
 
     match snapshot.status {
-        // The loop above only leaves a running session through the cancel branch, which
-        // returns before this point.
-        ToolCommandSessionStatus::Running => Ok(tool_error_result(combined, details)),
+        ToolCommandSessionStatus::Running => {
+            if combined.is_empty() {
+                combined.push_str("(no output yet)");
+            }
+            combined.push_str(&format!("\n\nProcess running with session ID {session_id}"));
+            let structured_output = json!({
+                "output": raw_display_output,
+                "truncated": truncation.truncated,
+                "session_id": session_id,
+                "wall_time_seconds": (started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            });
+            let details = details.get_or_insert_with(|| json!({}));
+            details["sessionId"] = structured_output["session_id"].clone();
+            details["status"] = json!("running");
+            Ok(ToolResult {
+                content: combined,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details: Some(details.clone()),
+                usage: None,
+                ordered_content: None,
+                codemode_value: Some(structured_output),
+            })
+        }
         ToolCommandSessionStatus::Exited { exit_code } => {
             if snapshot.timed_out {
                 if combined.is_empty() {
@@ -398,6 +441,25 @@ fn push_session_output(
     let decoded = decoder.push(&bytes);
     output.push(&decoded);
     output_events.push(&decoded, emit_event)
+}
+
+fn bash_yield(input: &Value) -> Result<Duration> {
+    match input.get("yieldMs") {
+        None => Ok(BASH_YIELD_DEFAULT),
+        Some(value) => {
+            let milliseconds = value.as_u64().with_context(|| {
+                format!(
+                    "bash field `yieldMs` must be an integer from {BASH_YIELD_MIN_MS} to {BASH_YIELD_MAX_MS}"
+                )
+            })?;
+            if !(BASH_YIELD_MIN_MS..=BASH_YIELD_MAX_MS).contains(&milliseconds) {
+                bail!(
+                    "bash field `yieldMs` must be from {BASH_YIELD_MIN_MS} to {BASH_YIELD_MAX_MS}"
+                );
+            }
+            Ok(Duration::from_millis(milliseconds))
+        }
+    }
 }
 
 fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {

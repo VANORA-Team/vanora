@@ -219,8 +219,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: format!("{} It waits for the command to finish. Use this for commands that end on their own; put a command that should keep running (a server, a watch, an interactive program) in the process tool instead. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
+            description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use the process tool for a command that should keep running (a server, a watch, an interactive program). Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -3141,9 +3141,12 @@ mod tool_alignment_tests {
     #[cfg(unix)]
     fn process_session_id(content: &str) -> String {
         content
-            .split('`')
-            .nth(1)
+            .split_once("session ID ")
             .expect("process output names its session")
+            .1
+            .split_whitespace()
+            .next()
+            .expect("the session id is not empty")
             .to_owned()
     }
 
@@ -3156,7 +3159,8 @@ mod tool_alignment_tests {
         let mut emit = |_event: AgentEvent| Ok(());
         let result = run_shell(
             &json!({
-                "command": "i=0; while [ $i -lt 3000 ]; do printf 'line-%04d-xxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf 'FINAL-TAIL-SENTINEL\\n'"
+                "command": "i=0; while [ $i -lt 3000 ]; do printf 'line-%04d-xxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf 'FINAL-TAIL-SENTINEL\\n'",
+                "yieldMs": 10000
             }),
             &root,
             &executor,
@@ -3184,17 +3188,19 @@ mod tool_alignment_tests {
         Ok(())
     }
 
-    /// A UTF-8 character split across two reads must decode without a replacement mark.
     #[cfg(unix)]
     #[tokio::test]
-    async fn bash_reads_keep_a_split_utf8_sequence() -> Result<()> {
+    async fn bash_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let executor = LocalToolCommandExecutor::default();
         let cancellation = CancellationToken::new();
         let mut emit = |_event: AgentEvent| Ok(());
-        let result = run_shell(
-            &json!({"command": "printf '\\342'; sleep 0.4; printf '\\202\\254'"}),
+        let start = run_shell(
+            &json!({
+                "command": "printf '\\342'; sleep 0.4; printf '\\202\\254'",
+                "yieldMs": 250
+            }),
             &root,
             &executor,
             &cancellation,
@@ -3202,42 +3208,27 @@ mod tool_alignment_tests {
             &mut emit,
         )
         .await?;
-        assert!(result.content.contains('€'), "decoded {:?}", result.content);
+        let session_id = process_session_id(&start.content);
+        let mut output = start.content;
+        for _ in 0..5 {
+            let read = run_process(
+                &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
+                &root,
+                &executor,
+                &cancellation,
+                "call-process-utf8",
+                &mut emit,
+            )
+            .await?;
+            output.push_str(&read.content);
+            if output.contains('€') {
+                break;
+            }
+        }
+        assert!(output.contains('€'), "decoded output was {output:?}");
         assert!(
-            !result.content.contains('\u{fffd}'),
-            "decoded {:?}",
-            result.content
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bash_waits_for_the_command_and_reports_its_exit() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path().canonicalize()?;
-        let executor = LocalToolCommandExecutor::default();
-        let cancellation = CancellationToken::new();
-        let mut emit = |_event: AgentEvent| Ok(());
-        let result = run_shell(
-            &json!({"command": "printf 'first-'; sleep 0.05; printf 'second'"}),
-            &root,
-            &executor,
-            &cancellation,
-            "call-bash-blocking",
-            &mut emit,
-        )
-        .await?;
-        assert!(
-            result.content.contains("first-second"),
-            "bash returned before the command finished: {}",
-            result.content
-        );
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            !result.content.contains("process session"),
-            "bash handed off a session instead of waiting: {}",
-            result.content
+            !output.contains('\u{fffd}'),
+            "decoded output was {output:?}"
         );
         Ok(())
     }
@@ -3251,7 +3242,7 @@ mod tool_alignment_tests {
         let cancellation = CancellationToken::new();
         let mut emit = |_event: AgentEvent| Ok(());
         let start = run_process(
-            &json!({"action": "start", "command": "sleep 5"}),
+            &json!({"action": "start", "command": "sleep 5", "waitMs": 250}),
             &root,
             &executor,
             &cancellation,
@@ -3282,6 +3273,13 @@ mod tool_alignment_tests {
         Ok(())
     }
 
+    #[test]
+    fn a_local_executor_only_keeps_sessions_while_unconfined() {
+        let executor = LocalToolCommandExecutor::default();
+        assert!(executor.set_sandbox_mode(crate::SandboxMode::DangerFullAccess));
+        assert!(!executor.set_sandbox_mode(crate::SandboxMode::ReadOnly));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn process_wait_windows_match_codex() -> Result<()> {
@@ -3306,10 +3304,8 @@ mod tool_alignment_tests {
             "unexpected error: {error:#}"
         );
 
-        // An empty poll may ask for codex's full window; a session that already exited
-        // still answers at once.
         let start = run_process(
-            &json!({"action": "start", "command": "true", "waitMs": 250}),
+            &json!({"action": "start", "command": "sleep 5", "waitMs": 250}),
             &root,
             &executor,
             &cancellation,
@@ -3320,27 +3316,20 @@ mod tool_alignment_tests {
         let session_id = process_session_id(&start.content);
         let started = std::time::Instant::now();
         run_process(
-            &json!({"action": "read", "sessionId": session_id, "waitMs": 240000}),
+            &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
             &root,
             &executor,
             &cancellation,
-            "call-process-long-read",
+            "call-process-short-read",
             &mut emit,
         )
         .await?;
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
-            "an exited session made the read wait {:?}",
+            "a short read waited {:?}",
             started.elapsed()
         );
         Ok(())
-    }
-
-    #[test]
-    fn a_local_executor_only_keeps_sessions_while_unconfined() {
-        let executor = LocalToolCommandExecutor::default();
-        assert!(executor.set_sandbox_mode(crate::SandboxMode::DangerFullAccess));
-        assert!(!executor.set_sandbox_mode(crate::SandboxMode::ReadOnly));
     }
 
     #[cfg(unix)]

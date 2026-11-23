@@ -219,30 +219,24 @@ pub(super) fn format_process_snapshot(
     output.push_str("\n\n");
     match snapshot.status {
         ToolCommandSessionStatus::Running if snapshot.timed_out => output.push_str(&format!(
-            "Process session `{}` reached its timeout and is being terminated.",
+            "Process running with session ID {}; it reached its timeout and is being terminated",
             snapshot.id
         )),
-        ToolCommandSessionStatus::Running => output.push_str(&format!(
-            "Process session `{}` is running. Use `process` with this sessionId to read output, write input, or terminate it.",
-            snapshot.id
-        )),
+        ToolCommandSessionStatus::Running => {
+            output.push_str(&format!("Process running with session ID {}", snapshot.id))
+        }
         ToolCommandSessionStatus::Exited { exit_code } if snapshot.timed_out => {
-            output.push_str(&format!(
-                "Process session `{}` was terminated after reaching its timeout.",
-                snapshot.id
-            ));
+            output.push_str("Process exited after reaching its timeout");
             if let Some(code) = exit_code {
                 output.push_str(&format!(" Exit code: {code}."));
             }
         }
-        ToolCommandSessionStatus::Exited { exit_code: Some(code) } => output.push_str(&format!(
-            "Process session `{}` exited with code {code}.",
-            snapshot.id
-        )),
-        ToolCommandSessionStatus::Exited { exit_code: None } => output.push_str(&format!(
-            "Process session `{}` exited without a normal exit code.",
-            snapshot.id
-        )),
+        ToolCommandSessionStatus::Exited {
+            exit_code: Some(code),
+        } => output.push_str(&format!("Process exited with code {code}")),
+        ToolCommandSessionStatus::Exited { exit_code: None } => {
+            output.push_str("Process exited without a normal exit code")
+        }
     }
     let mut details = if truncation.truncated || discarded_bytes > 0 {
         truncation_details(
