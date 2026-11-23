@@ -84,10 +84,12 @@ programs, for example a development build of them.
 Sandboxed commands run in the same shell as unsandboxed ones, the one the
 `bash` tool's description names: Git Bash when Vanora finds it, Windows
 PowerShell otherwise. The sandbox runs only the shells it registered when it
-was provisioned, so after installing Git for Windows on a machine whose
-sandbox was provisioned without it, run `vanora sandbox reinstall`; until then
-sandboxed commands fail with a message that says so. `upgrade` keeps the
-registered shells.
+was provisioned: a Git for Windows installed for all users (under Program
+Files) or found on `PATH`. The sandbox account cannot run one installed only
+for your user under your profile. After installing Git for Windows on a
+machine whose sandbox was provisioned without it, run `vanora sandbox
+reinstall`; until then sandboxed commands fail with a message that says so.
+`upgrade` keeps the registered shells.
 
 ## Tool roots on Windows
 

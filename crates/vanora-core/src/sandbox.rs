@@ -345,8 +345,16 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         let config = Arc::clone(&self.config);
         let mode = self.current_mode();
         Box::pin(async move {
+            let stop = StopOnDrop::new();
+            let worker_stop = stop.flag();
             let output = tokio::task::spawn_blocking(move || {
-                run_one_shot(&config, mode, &request, OneShotCapture::Separate)
+                run_one_shot(
+                    &config,
+                    mode,
+                    &request,
+                    OneShotCapture::Separate,
+                    &worker_stop,
+                )
             })
             .await
             .context("sandbox command task failed")??;
@@ -368,8 +376,16 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         let config = Arc::clone(&self.config);
         let mode = self.current_mode();
         Box::pin(async move {
+            let stop = StopOnDrop::new();
+            let worker_stop = stop.flag();
             let output = tokio::task::spawn_blocking(move || {
-                run_one_shot(&config, mode, &request, OneShotCapture::Combined)
+                run_one_shot(
+                    &config,
+                    mode,
+                    &request,
+                    OneShotCapture::Combined,
+                    &worker_stop,
+                )
             })
             .await
             .context("sandbox command task failed")??;
@@ -389,23 +405,21 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         let mode = self.current_mode();
         Box::pin(async move {
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = Arc::clone(&stop);
+            let stop = StopOnDrop::new();
+            let worker_stop = stop.flag();
             let worker = tokio::task::spawn_blocking(move || {
                 run_one_shot(
                     &config,
                     mode,
                     &request,
-                    OneShotCapture::Stream {
-                        sender,
-                        stop: worker_stop,
-                    },
+                    OneShotCapture::Stream { sender },
+                    &worker_stop,
                 )
             });
             let mut callback_error = None;
             while let Some(bytes) = receiver.recv().await {
                 if let Err(error) = on_output(&bytes) {
-                    stop.store(true, Ordering::Relaxed);
+                    stop.stop();
                     callback_error = Some(error);
                     break;
                 }
@@ -626,7 +640,7 @@ fn start_error(error: HostError) -> anyhow::Error {
         && crate::tool_shell::tool_shell().sandbox_needs_bash()
     {
         return anyhow!(
-            "cannot start the sandboxed command: shell commands here run in Git Bash, which the installed sandbox has not registered; run `vanora sandbox reinstall` to register it ({error})"
+            "cannot start the sandboxed command: shell commands here run in Git Bash, which the installed sandbox has not registered. The sandbox registers the Git Bash it finds when it is provisioned, from a Git for Windows installed for all users or on PATH; install it that way and run `vanora sandbox reinstall` ({error})"
         );
     }
     host_error("cannot start the sandboxed command", error)
@@ -699,8 +713,41 @@ fn host_error(context: &str, error: HostError) -> anyhow::Error {
     anyhow!("{context}: {error}")
 }
 
+/// A workload's exit code as a process's. Windows exit codes are 32-bit
+/// values such as `0xC0000005` for an access violation, which read as
+/// negative numbers, as `std::process::ExitStatus::code` reads them.
 fn exit_code_from_u32(code: Option<u32>) -> Option<i32> {
-    code.and_then(|code| i32::try_from(code).ok())
+    code.map(|code| code as i32)
+}
+
+/// Asks a one-shot command's worker to stop when the command's future is
+/// dropped, as when the user cancels it, so a command that prints nothing
+/// does not keep running in the sandbox until it exits by itself.
+struct StopOnDrop {
+    stop: Arc<AtomicBool>,
+}
+
+impl StopOnDrop {
+    fn new() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The flag the worker checks.
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 enum OneShotCapture {
@@ -708,7 +755,6 @@ enum OneShotCapture {
     Combined,
     Stream {
         sender: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-        stop: Arc<AtomicBool>,
     },
 }
 
@@ -759,8 +805,8 @@ impl OneShotSink {
                     combined.extend_from_slice(&bytes);
                 }
             }
-            OneShotCapture::Stream { sender, stop } => {
-                if stop.load(Ordering::Relaxed) || sender.send(bytes).is_err() {
+            OneShotCapture::Stream { sender } => {
+                if sender.send(bytes).is_err() {
                     return Ok(false);
                 }
             }
@@ -769,11 +815,15 @@ impl OneShotSink {
     }
 }
 
+/// Runs one command in the sandbox until it exits, or until `stop` is set.
+/// The loop sees `stop` between events; the Windows broker reports at least
+/// one every half second, even when the command prints nothing.
 fn run_one_shot(
     config: &SandboxExecutorConfig,
     mode: SandboxMode,
     request: &ToolCommandRequest,
     capture: OneShotCapture,
+    stop: &AtomicBool,
 ) -> Result<OneShotOutput> {
     let sandbox = build_sandbox(config, mode)?;
     let command = sandbox_command(
@@ -788,9 +838,7 @@ fn run_one_shot(
     let mut exit_code = None;
     let mut stopped = false;
     loop {
-        if let OneShotCapture::Stream { stop, .. } = &capture
-            && stop.load(Ordering::Relaxed)
-        {
+        if stop.load(Ordering::Relaxed) {
             stopped = true;
             break;
         }
@@ -837,7 +885,7 @@ fn run_one_shot(
         }
     }
     if stopped {
-        let _ = workload.cancel("output consumer stopped");
+        let _ = workload.cancel("the command was cancelled");
     }
     let _ = workload.release();
     let _ = sandbox.close();
@@ -1380,6 +1428,23 @@ mod tests {
         assert!(plain.is_absolute());
         assert_eq!(plain.canonicalize()?, canonical);
         Ok(())
+    }
+
+    #[test]
+    fn windows_exit_codes_read_as_the_process_reports_them() {
+        assert_eq!(exit_code_from_u32(Some(3)), Some(3));
+        // STATUS_ACCESS_VIOLATION, as `ExitStatus::code` reads it.
+        assert_eq!(exit_code_from_u32(Some(0xC000_0005)), Some(-1_073_741_819));
+        assert_eq!(exit_code_from_u32(None), None);
+    }
+
+    #[test]
+    fn dropping_a_one_shot_command_asks_its_worker_to_stop() {
+        let stop = StopOnDrop::new();
+        let flag = stop.flag();
+        assert!(!flag.load(Ordering::Relaxed));
+        drop(stop);
+        assert!(flag.load(Ordering::Relaxed));
     }
 
     /// The tool descriptions name the tool shell, so sandboxed commands run
