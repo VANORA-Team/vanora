@@ -8,6 +8,12 @@
 //! commands for the shell that runs them.
 //!
 //! Commands run through the session sandbox use the sandbox's own shell.
+//!
+//! A Windows bash is an MSYS2 program, which reads its command line with
+//! Cygwin's rules rather than the C runtime's that Rust quotes for: inside a
+//! quoted argument it turns `\\` into `\`. A command therefore never reaches
+//! it as a command-line argument: [`ToolShell::command`] hands it over in an
+//! environment variable.
 
 #[cfg(windows)]
 use std::ffi::{OsStr, OsString};
@@ -41,6 +47,22 @@ pub(crate) struct ToolShell {
     program: PathBuf,
     /// `std::env::consts::OS` of the machine the shell runs on.
     os: &'static str,
+}
+
+/// The environment variable that carries a command to a Windows bash.
+const WINDOWS_BASH_COMMAND_VARIABLE: &str = "VANORA_SHELL_COMMAND";
+
+/// What a Windows bash runs: the command in
+/// [`WINDOWS_BASH_COMMAND_VARIABLE`], after unsetting the variable so the
+/// command's own processes do not inherit it. The expansion happens before
+/// `eval` reads the text, so the command follows the `unset` on its first
+/// line and keeps its line numbers.
+const WINDOWS_BASH_SCRIPT: &str = r#"eval "unset VANORA_SHELL_COMMAND; $VANORA_SHELL_COMMAND""#;
+
+/// The arguments and environment that hand a command to a shell.
+struct ShellInvocation<'a> {
+    args: Vec<&'a str>,
+    environment: Option<(&'static str, &'a str)>,
 }
 
 /// The shell this process runs commands in, resolved once.
@@ -104,30 +126,48 @@ impl ToolShell {
         &self.program
     }
 
-    /// Arguments that come before the command text.
-    fn leading_args(&self) -> &'static [&'static str] {
+    /// The arguments that run `command`, and the environment variable that
+    /// carries it when it is not one of them.
+    fn invocation<'a>(&self, command: &'a str) -> ShellInvocation<'a> {
         match self.kind {
-            ToolShellKind::UnixBash => &["-lc"],
+            ToolShellKind::UnixBash => ShellInvocation {
+                args: ["-lc", command].into(),
+                environment: None,
+            },
             // A login shell reads Git Bash's profile scripts, which takes
             // about a second per command; `-c` already has the MSYS tools on
-            // PATH.
-            ToolShellKind::WindowsBash => &["-c"],
-            ToolShellKind::WindowsPowerShell => &["-NoProfile", "-Command"],
+            // PATH. See the module documentation for why the command travels
+            // in the environment.
+            ToolShellKind::WindowsBash => ShellInvocation {
+                args: ["-c", WINDOWS_BASH_SCRIPT].into(),
+                environment: Some((WINDOWS_BASH_COMMAND_VARIABLE, command)),
+            },
+            ToolShellKind::WindowsPowerShell => ShellInvocation {
+                args: ["-NoProfile", "-Command", command].into(),
+                environment: None,
+            },
         }
     }
 
     /// A process that runs `command` in this shell.
     pub(crate) fn command(&self, command: &str) -> Command {
+        let invocation = self.invocation(command);
         let mut process = Command::new(&self.program);
-        process.args(self.leading_args()).arg(command);
+        process.args(invocation.args);
+        if let Some((name, value)) = invocation.environment {
+            process.env(name, value);
+        }
         process
     }
 
     /// A PTY process that runs `command` in this shell.
     pub(crate) fn pty_command(&self, command: &str) -> CommandBuilder {
+        let invocation = self.invocation(command);
         let mut builder = CommandBuilder::new(&self.program);
-        builder.args(self.leading_args());
-        builder.arg(command);
+        builder.args(invocation.args);
+        if let Some((name, value)) = invocation.environment {
+            builder.env(name, value);
+        }
         builder
     }
 
@@ -295,6 +335,8 @@ pub(crate) fn is_legacy_wsl_bash_path(path: &Path, system_root: Option<&OsStr>) 
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     fn shell(kind: ToolShellKind, program: &str, os: &'static str) -> ToolShell {
@@ -336,7 +378,21 @@ mod tests {
             r"C:\Program Files\Git\bin\bash.exe",
             "windows",
         );
-        assert_eq!(args(&git_bash.command("ls -la")), ["-c", "ls -la"]);
+        let command = git_bash.command(r"ls -la C:\\repo");
+        assert_eq!(args(&command), ["-c", WINDOWS_BASH_SCRIPT]);
+        assert_eq!(
+            command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == WINDOWS_BASH_COMMAND_VARIABLE)
+                .and_then(|(_, value)| value),
+            Some(OsStr::new(r"ls -la C:\\repo"))
+        );
+        let pty = git_bash.pty_command("ls");
+        assert_eq!(
+            pty.get_env(WINDOWS_BASH_COMMAND_VARIABLE),
+            Some(OsStr::new("ls"))
+        );
         let summary = git_bash.bash_tool_summary();
         assert!(summary.contains("Git Bash on Windows"), "{summary}");
         assert!(summary.contains("/c/repo"), "{summary}");
@@ -538,6 +594,54 @@ mod tests {
                 Path::new(r"C:\Program Files\Git\bin\bash.exe"),
                 None
             ));
+        }
+
+        /// Commands whose backslashes and quotes the MSYS2 runtime rereads,
+        /// with what each prints when bash receives it unchanged.
+        const ROUND_TRIPS: &[(&str, &str)] = &[
+            (r"printf '%s\n' 'a\\b'", "a\\\\b\n"),
+            (r#"printf '%s\n' "a\\b""#, "a\\b\n"),
+            (r"printf '%s\n' a\\\b", "a\\b\n"),
+            (r#"printf '%s\n' "x\"y" 'q"r'"#, "x\"y\nq\"r\n"),
+            (r"printf 'C:\\Users\\me\n'", "C:\\Users\\me\n"),
+            (r#"printf '%s\n' "end\\""#, "end\\\n"),
+            (r"printf '%s\n' 'end\\'", "end\\\\\n"),
+            (r"echo it\'s 中文 €", "it's 中文 €\n"),
+            (
+                "printf '%s\\n' '{a,b}' '*' \"two\nlines\"",
+                "{a,b}\n*\ntwo\nlines\n",
+            ),
+        ];
+
+        /// Git Bash, or `None` on a machine without it.
+        fn git_bash() -> Option<&'static ToolShell> {
+            let shell = tool_shell();
+            (shell.kind() == ToolShellKind::WindowsBash).then_some(shell)
+        }
+
+        #[tokio::test]
+        async fn git_bash_receives_commands_unchanged() {
+            let Some(shell) = git_bash() else {
+                return;
+            };
+            for (command, expected) in ROUND_TRIPS {
+                let output = shell.command(command).output().await.unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    *expected,
+                    "{command:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            // The command's own processes do not see the variable.
+            let output = shell
+                .command("bash -c 'printf %s \"${VANORA_SHELL_COMMAND-unset}\"'")
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "unset");
+            let output = shell.command("exit 7").output().await.unwrap();
+            assert_eq!(output.status.code(), Some(7));
         }
 
         #[test]
