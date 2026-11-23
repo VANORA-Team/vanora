@@ -154,7 +154,16 @@ fn build_user_prompt(request: &ReviewRequest) -> String {
     prompt.push_str("Proposed tool call:\n");
     prompt.push_str(&format!("tool: {}\n", request.tool_name));
     prompt.push_str(&format!("boundary: {}\n", boundary_label(request.boundary)));
-    prompt.push_str(&format!("permission preset: {}\n", request.preset));
+    prompt.push_str(&format!("sandbox mode: {}\n", request.axes.sandbox_mode));
+    prompt.push_str(&format!("approval policy: {}\n", request.axes.approval));
+    prompt.push_str(&format!(
+        "automatic review: {}\n",
+        if request.axes.auto_review {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    ));
     prompt.push_str(&format!("working directory / workspace: {cwd}\n"));
     if let Some(command) = command {
         prompt.push_str(&format!("command: {command}\n"));
@@ -334,7 +343,7 @@ mod tests {
         ReviewRequest::new(
             &call,
             Boundary::OutsideSandbox,
-            PermissionPreset::ApproveForMe,
+            PermissionPreset::ApproveForMe.axes(),
         )
     }
 

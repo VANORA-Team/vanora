@@ -22,10 +22,10 @@ use crate::{
     SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, ToolCallDetails,
     display_width, distinct_model_name, filtered_scoped_models_indices, keymap, login,
     model_picker_identity, model_thinking_level_choices, permission_preset_description,
-    permission_preset_label, sanitize_single_line, sanitize_terminal_text,
-    scoped_selection_is_enabled, session_picker_item_label, session_picker_item_stats,
-    session_picker_tree_prefixes, settings_row_value, streaming_arguments_preview, theme,
-    thinking_selection_label, unix_now_ms, widgets::text,
+    permission_preset_label, permission_settings_description, sanitize_single_line,
+    sanitize_terminal_text, scoped_selection_is_enabled, session_picker_item_label,
+    session_picker_item_stats, session_picker_tree_prefixes, settings_row_value,
+    streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms, widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -699,6 +699,10 @@ fn permissions_picker_block(app: &App, width: u16) -> PickerBlock {
         let mut description = permission_preset_description(*preset).to_owned();
         if app.permission_preset == Some(*preset) {
             description = format!("current · {description}");
+            if let Some(settings) = &app.permission_settings {
+                description.push_str(" · ");
+                description.push_str(&permission_settings_description(settings));
+            }
         }
         rows.push_item(
             [select_row(

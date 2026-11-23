@@ -71,6 +71,25 @@ pub(crate) struct Args {
     )]
     pub(crate) permission_preset: Option<String>,
 
+    /// Sandbox mode: read-only, workspace-write, or danger-full-access. This axis
+    /// is independent of the approval policy; explicit values override
+    /// --permission-preset.
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = ["read-only", "workspace-write", "danger-full-access"]
+    )]
+    pub(crate) sandbox_mode: Option<String>,
+
+    /// Approval policy: on-request or never. It only decides whether a call that
+    /// leaves the sandbox may ask; explicit values override --permission-preset.
+    #[arg(long, value_name = "POLICY", value_parser = ["on-request", "never"])]
+    pub(crate) approval_policy: Option<String>,
+
+    /// Send calls that leave the sandbox to automatic review before asking.
+    #[arg(long)]
+    pub(crate) auto_review: bool,
+
     /// Resume a session stored under `~/.vanora/sessions`.
     #[arg(long)]
     pub(crate) resume: Option<vanora_core::SessionId>,

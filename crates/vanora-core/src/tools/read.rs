@@ -1,6 +1,6 @@
 //! `read` tool: text and image file reads.
 
-use super::{format_size, number_arg, string_arg, truncation_details};
+use super::{ensure_target_not_protected, format_size, number_arg, string_arg, truncation_details};
 use crate::{CancellationToken, model::PiInputContent, tool_fs::ToolWorkspace};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -37,6 +37,7 @@ pub(super) async fn read_file(
 ) -> Result<ReadFileOutput> {
     let path_arg = string_arg(input, "path")?;
     let path = workspace.resolve_for_read(path_arg).await?;
+    ensure_target_not_protected(&path)?;
     let _path_guard = tokio::select! {
         _ = cancellation.cancelled() => bail!("Operation aborted"),
         guard = workspace.lock_path(&path) => guard,

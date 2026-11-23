@@ -1,6 +1,6 @@
 //! `edit` tool: text replacement with diff reporting.
 
-use super::{string_arg, write::write_file_with_guard};
+use super::{ensure_target_not_protected, string_arg, write::write_file_with_guard};
 use crate::{AgentEvent, CancellationToken, tool_fs::ToolWorkspace};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -20,10 +20,14 @@ pub(super) async fn edit_file(
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<EditFileOutput> {
     let path_arg = string_arg(input, "path")?;
+    // Edits are writes: resolve through the write boundary so an in-workspace
+    // symlink cannot redirect them outside the workspace. An existing target
+    // still resolves to its canonical path.
     let path = workspace
         .file_system
-        .resolve_existing(&workspace.root, path_arg)
+        .resolve_for_write(&workspace.root, path_arg)
         .await?;
+    ensure_target_not_protected(&path)?;
     let write_guard = tokio::select! {
         biased;
         _ = cancellation.cancelled() => bail!("Operation aborted"),

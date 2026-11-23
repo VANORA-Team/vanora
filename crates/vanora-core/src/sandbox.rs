@@ -553,6 +553,10 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         })
     }
 
+    fn confinement(&self) -> crate::tool_command::CommandConfinement {
+        crate::tool_command::CommandConfinement::Sandbox(self.current_mode())
+    }
+
     fn set_sandbox_mode(&self, mode: SandboxMode) -> bool {
         // `danger-full-access` is not a sandbox: the caller has to swap in the local
         // executor, which ends the running sessions.

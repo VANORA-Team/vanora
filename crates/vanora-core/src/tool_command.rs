@@ -150,8 +150,40 @@ pub struct ToolCommandSessionSnapshot {
     pub timed_out: bool,
 }
 
+/// What an executor actually enforces for the commands it runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandConfinement {
+    /// Commands run with the user's own access.
+    Unconfined,
+    /// Commands run inside the OS sandbox in this mode.
+    Sandbox(crate::SandboxMode),
+}
+
+impl CommandConfinement {
+    /// Whether commands really run inside the OS sandbox.
+    pub fn is_sandboxed(self) -> bool {
+        matches!(self, Self::Sandbox(_))
+    }
+
+    /// The mode the sandbox enforces, when there is one.
+    pub fn sandbox_mode(self) -> Option<crate::SandboxMode> {
+        match self {
+            Self::Unconfined => None,
+            Self::Sandbox(mode) => Some(mode),
+        }
+    }
+}
+
 /// Process execution backend used by the built-in shell and process tools.
 pub trait ToolCommandExecutor: Send + Sync {
+    /// What this executor actually enforces for the commands it runs.
+    ///
+    /// The session trusts this report instead of a hand-written flag, so an
+    /// executor that runs with the user's access must say so.
+    fn confinement(&self) -> CommandConfinement {
+        CommandConfinement::Unconfined
+    }
+
     /// Construct an executor whose process sessions are isolated from the
     /// parent agent and whose commands use `local_root` as their working root.
     /// `git_checkout` is the Git repository Vanora made for the subagent,
@@ -163,7 +195,9 @@ pub trait ToolCommandExecutor: Send + Sync {
         _local_root: &Path,
         _git_checkout: &Path,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
-        bail!("command executor does not support isolated subagent workspaces")
+        Err(anyhow::anyhow!(
+            "command executor does not support isolated subagent workspaces"
+        ))
     }
 
     /// Resolve a local working directory into this executor's path namespace.

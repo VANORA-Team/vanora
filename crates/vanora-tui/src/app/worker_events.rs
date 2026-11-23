@@ -135,12 +135,16 @@ impl App {
                 todos,
                 plan_active,
                 permission_preset,
+                permission,
             } => {
                 self.goal_state = goal;
                 self.todo_state = todos;
                 self.plan_active = plan_active;
                 if permission_preset.is_some() {
                     self.permission_preset = permission_preset;
+                }
+                if permission.is_some() {
+                    self.permission_settings = permission;
                 }
             }
             UiEvent::GoalChanged { goal, message } => {

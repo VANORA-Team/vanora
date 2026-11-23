@@ -309,8 +309,16 @@ impl AgentSession {
             ThinkingSelection::Unspecified => persisted_selection,
             explicit => explicit,
         };
-        let (messages, retry_excluded_messages, goal, todos, plan, codemode_store, settings) =
-            decode_persisted_session(&snapshot)?;
+        let (
+            messages,
+            retry_excluded_messages,
+            goal,
+            todos,
+            plan,
+            persisted_axes,
+            codemode_store,
+            settings,
+        ) = decode_persisted_session(&snapshot)?;
 
         let mut session = Self::new(config.with_session_defaults(settings))?;
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
@@ -320,8 +328,21 @@ impl AgentSession {
         session.goal = goal;
         session.todos = todos;
         session.permission.plan = plan;
+        // A session that recorded its axes keeps them; older sessions fall back
+        // to the preset the caller passed. An active plan stays in force on top
+        // of the restored axes, so leaving it returns to the saved mode.
+        if let Some(axes) = persisted_axes {
+            session.permission.set_axes(axes);
+        }
+        // Re-applying the plan narrows the stored axes to read-only while the
+        // plan keeps the saved previous mode for `leave_plan`. A plan saved
+        // before that field existed adopts the restored mode instead.
         if session.permission.plan.is_active() {
-            session.permission.preset = PermissionPreset::ReadOnly;
+            session
+                .permission
+                .plan
+                .adopt(session.permission.axes.sandbox_mode);
+            session.permission.enter_plan();
         }
         session.permission_mode = crate::tools::permission_mode_for(&session.permission);
         session.sync_command_executor();
@@ -380,9 +401,7 @@ impl AgentSession {
         self.retry_excluded_messages.clear();
         self.goal = GoalState::default();
         self.todos = TodoState::default();
-        let mut preset = self.permission.preset;
-        self.permission.plan.deactivate(&mut preset);
-        self.permission.preset = preset;
+        self.permission.leave_plan();
         self.permission.plan = PlanState::default();
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         self.sync_command_executor();
@@ -472,8 +491,16 @@ impl AgentSession {
         let branch_name = branch.display_name().map(str::to_owned);
         let branch_model = persisted_model_selection(&branch)?;
         let branch_thinking_selection = persisted_thinking_selection(&branch)?;
-        let (messages, retry_excluded_messages, goal, todos, plan, codemode_store, settings) =
-            decode_persisted_session(&branch)?;
+        let (
+            messages,
+            retry_excluded_messages,
+            goal,
+            todos,
+            plan,
+            branch_axes,
+            codemode_store,
+            settings,
+        ) = decode_persisted_session(&branch)?;
 
         let switch = match branch_model {
             Some(selection) => {
@@ -505,8 +532,14 @@ impl AgentSession {
         self.goal = goal;
         self.todos = todos;
         self.permission.plan = plan;
+        if let Some(axes) = branch_axes {
+            self.permission.set_axes(axes);
+        }
         if self.permission.plan.is_active() {
-            self.permission.preset = PermissionPreset::ReadOnly;
+            self.permission
+                .plan
+                .adopt(self.permission.axes.sandbox_mode);
+            self.permission.enter_plan();
         }
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         self.sync_command_executor();
@@ -631,8 +664,16 @@ impl AgentSession {
 
     pub(crate) fn refresh_from_active_branch(&mut self) -> Result<()> {
         let snapshot = self.active_session_snapshot()?;
-        let (messages, retry_excluded_messages, goal, todos, _plan, codemode_store, _settings) =
-            decode_persisted_session(&snapshot)?;
+        let (
+            messages,
+            retry_excluded_messages,
+            goal,
+            todos,
+            _plan,
+            _persisted_axes,
+            codemode_store,
+            _settings,
+        ) = decode_persisted_session(&snapshot)?;
         self.messages = messages;
         self.retry_excluded_messages = retry_excluded_messages;
         self.goal = goal;
@@ -834,6 +875,9 @@ mod branch_navigation_tests {
             thinking_selection: ThinkingSelection::Unspecified,
             permission_mode: Default::default(),
             permission_preset: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            auto_review: None,
             tool_execution_mode: Default::default(),
             mcp: Default::default(),
             scoped_models: Vec::new(),

@@ -18,6 +18,7 @@ use vanora_core::{
     McpConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig,
     ThinkingSelection, ToolExecutionMode,
     durable_agent::{DurableAgentBackend, user_entry},
+    permissions::{ApprovalPolicy, SandboxMode},
 };
 use vanora_durable::{
     DurableToolCall, EntryDraft, EntryHead, GenerationEngine, GenerationFuture, GenerationRequest,
@@ -48,6 +49,9 @@ fn run_config(tool_dir: &Path, permission_mode: PermissionMode) -> RunConfig {
         thinking_selection: ThinkingSelection::Unspecified,
         permission_mode,
         permission_preset: None,
+        sandbox_mode: None,
+        approval_policy: None,
+        auto_review: None,
         tool_execution_mode: ToolExecutionMode::Sequential,
         mcp: McpConfig::default(),
         scoped_models: Vec::new(),
@@ -324,7 +328,7 @@ async fn tool_result_entry_carries_the_provider_message_for_the_next_step() {
 }
 
 #[tokio::test]
-async fn ask_permission_fails_closed_instead_of_approving_the_tool() {
+async fn ask_permission_runs_a_confined_write_but_refuses_an_unconfined_call() {
     let directory = tempfile::tempdir().expect("temp dir");
     let tool_dir = directory.path();
     let database = tool_dir.join("durable.sqlite");
@@ -336,26 +340,30 @@ async fn ask_permission_fails_closed_instead_of_approving_the_tool() {
             tool_calls_step(
                 "call-1",
                 "write",
-                json!({ "path": "written.txt", "content": "should not exist" }),
+                json!({ "path": "written.txt", "content": "confined" }),
             ),
+            tool_calls_step("call-2", "bash", json!({ "command": "touch escaped.txt" })),
             answer_step("finished"),
         ],
         None,
     );
     let harness =
         Harness::open(&database, registry(engine, &backend), RESTART_LIMIT).expect("open harness");
-    submit(&harness, "write a file");
+    submit(&harness, "write a file and run a command");
     harness.run_until_idle(4).await.expect("run scheduler");
 
-    assert!(
-        !target.exists(),
-        "a background Durable task must not approve a side-effecting tool"
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read the confined write"),
+        "confined",
+        "a workspace-confined write does not need approval"
     );
     let results = tool_result_entries(&harness);
-    assert_eq!(results.len(), 1);
-    let data = results[0].data.as_ref().expect("tool result data");
-    assert_eq!(data["isError"], json!(true), "{data}");
-    let message = &results[0].model.as_ref().expect("model-facing message")[0];
+    assert_eq!(results.len(), 2);
+    let write = results[0].data.as_ref().expect("tool result data");
+    assert_eq!(write["isError"], json!(false), "{write}");
+    let shell = results[1].data.as_ref().expect("tool result data");
+    assert_eq!(shell["isError"], json!(true), "{shell}");
+    let message = &results[1].model.as_ref().expect("model-facing message")[0];
     let content = message["payload"]["content"]
         .as_str()
         .expect("tool result text");
@@ -398,4 +406,105 @@ async fn read_only_permission_rejects_a_mutating_tool() {
         .as_str()
         .expect("tool result text");
     assert!(content.contains("read-only"), "{content}");
+}
+
+#[tokio::test]
+async fn explicit_axes_expand_into_the_durable_permission_gate() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tool_dir = directory.path().join("workspace");
+    std::fs::create_dir(&tool_dir).expect("create workspace");
+    let outside = directory.path().join("outside.txt");
+    std::fs::write(&outside, "outside body").expect("write outside file");
+
+    // workspace-write + never: the explicit axes, not the `ask` preset, decide
+    // that a write outside the workspace is refused.
+    let mut config = run_config(&tool_dir, PermissionMode::Ask);
+    config.sandbox_mode = Some(SandboxMode::WorkspaceWrite);
+    config.approval_policy = Some(ApprovalPolicy::Never);
+    let backend = DurableAgentBackend::new(&config).expect("backend");
+    let denied_target = directory.path().join("denied.txt");
+    let (engine, _reached) = ScriptedEngine::new(
+        vec![
+            tool_calls_step(
+                "call-1",
+                "write",
+                json!({ "path": denied_target.to_string_lossy(), "content": "denied" }),
+            ),
+            answer_step("finished"),
+        ],
+        None,
+    );
+    let harness = Harness::open(
+        &tool_dir.join("never.sqlite"),
+        registry(engine, &backend),
+        RESTART_LIMIT,
+    )
+    .expect("open harness");
+    submit(&harness, "write outside the workspace");
+    harness.run_until_idle(4).await.expect("run scheduler");
+
+    assert!(
+        !denied_target.exists(),
+        "`never` must not let an outside write through"
+    );
+    let results = tool_result_entries(&harness);
+    assert_eq!(results.len(), 1);
+    let data = results[0].data.as_ref().expect("tool result data");
+    assert_eq!(data["isError"], json!(true), "{data}");
+    let message = &results[0].model.as_ref().expect("model-facing message")[0];
+    let content = message["payload"]["content"]
+        .as_str()
+        .expect("tool result text");
+    assert!(
+        content.contains("the approval policy is `never`"),
+        "{content}"
+    );
+
+    // A read-only sandbox chosen without a preset replaces the `ask` preset's
+    // workspace-write mode, and the derived file access still reads outside the
+    // workspace while keeping writes confined.
+    let mut config = run_config(&tool_dir, PermissionMode::Ask);
+    config.sandbox_mode = Some(SandboxMode::ReadOnly);
+    config.approval_policy = Some(ApprovalPolicy::OnRequest);
+    let backend = DurableAgentBackend::new(&config).expect("backend");
+    let read_target = outside.to_string_lossy().into_owned();
+    let (engine, _reached) = ScriptedEngine::new(
+        vec![
+            tool_calls_step("call-2", "read", json!({ "path": read_target })),
+            tool_calls_step(
+                "call-3",
+                "write",
+                json!({ "path": "confined.txt", "content": "denied" }),
+            ),
+            answer_step("finished"),
+        ],
+        None,
+    );
+    let harness = Harness::open(
+        &tool_dir.join("read-only.sqlite"),
+        registry(engine, &backend),
+        RESTART_LIMIT,
+    )
+    .expect("open harness");
+    submit(&harness, "read outside the workspace and write inside it");
+    harness.run_until_idle(4).await.expect("run scheduler");
+
+    let results = tool_result_entries(&harness);
+    assert_eq!(results.len(), 2);
+    let read = results[0].data.as_ref().expect("tool result data");
+    assert_eq!(read["isError"], json!(false), "{read}");
+    let message = &results[0].model.as_ref().expect("model-facing message")[0];
+    let content = message["payload"]["content"]
+        .as_str()
+        .expect("tool result text");
+    assert!(
+        content.contains("outside body"),
+        "the read view reaches outside the workspace: {content}"
+    );
+    let write = results[1].data.as_ref().expect("tool result data");
+    assert_eq!(write["isError"], json!(true), "{write}");
+    assert!(
+        !tool_dir.join("confined.txt").exists(),
+        "the read-only sandbox denies file writes even inside the workspace"
+    );
 }

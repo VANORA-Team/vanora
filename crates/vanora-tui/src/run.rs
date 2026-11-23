@@ -750,6 +750,19 @@ pub async fn run() -> Result<()> {
                 .map(str::parse)
                 .transpose()
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
+            sandbox_mode: args
+                .sandbox_mode
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("{error}"))?,
+            approval_policy: args
+                .approval_policy
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("{error}"))?,
+            auto_review: args.auto_review.then_some(true),
             mcp,
             prompt_templates,
             skills,

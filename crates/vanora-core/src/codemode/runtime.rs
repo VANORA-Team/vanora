@@ -393,7 +393,8 @@ async fn authorize_action(
             // cannot hold the session's borrowed reviewer, so a review there
             // falls back to human approval and fails closed without a frontend.
             if let Some(reviewer) = reviewer {
-                let request = ReviewRequest::new(&permission_call, boundary, permissions.preset);
+                let request =
+                    ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
                 match reviewer.review(&request).await {
                     ReviewDecision::Allow => return Ok(()),
                     ReviewDecision::Ask => {}
@@ -1429,15 +1430,17 @@ async fn run_cell<S: CellEventSink>(
                         let config = job.subagent_config.clone();
                         let background = job.background_subagents.clone();
                         let cancellation = job.cancellation.clone();
-                        let subagent_permission_mode =
-                            crate::tools::permission_mode_for(&job.permissions);
+                        let subagent_permission = crate::tools::ChildPermission {
+                            axes: job.permissions.effective_axes(),
+                            rules: job.permissions.rules.clone(),
+                        };
                         subagent_running.push(Box::pin(async move {
                             let (result, grants) = tools::execute_subagent_nested(
                                 call,
                                 root,
                                 workspace,
                                 command_executor,
-                                subagent_permission_mode,
+                                subagent_permission,
                                 interaction,
                                 allowed_snapshot,
                                 config,

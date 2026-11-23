@@ -252,9 +252,15 @@ pub struct RunConfig {
     pub thinking_selection: ThinkingSelection,
     /// Policy for tools that may produce side effects.
     pub permission_mode: PermissionMode,
-    /// Permission preset. When set, it selects the sandbox and approval
-    /// behavior. `None` keeps `permission_mode`.
+    /// Permission preset. Expands into the sandbox mode, approval policy, and
+    /// automatic-review flag. Explicit axis values override it.
     pub permission_preset: Option<crate::permissions::PermissionPreset>,
+    /// Sandbox mode chosen independently of the preset.
+    pub sandbox_mode: Option<crate::permissions::SandboxMode>,
+    /// Approval policy chosen independently of the preset.
+    pub approval_policy: Option<crate::permissions::ApprovalPolicy>,
+    /// Route calls that leave the confinement to automatic review.
+    pub auto_review: Option<bool>,
     /// Scheduling policy for calls in one assistant response. Parallel is the Pi default.
     pub tool_execution_mode: ToolExecutionMode,
     /// User-configured MCP stdio servers connected for this session.
@@ -415,4 +421,27 @@ pub(crate) fn legacy_permission_preset(mode: PermissionMode) -> PermissionPreset
         PermissionMode::Ask => PermissionPreset::AskForApproval,
         PermissionMode::ReadOnly => PermissionPreset::ReadOnly,
     }
+}
+
+/// Expand a run configuration into the session's permission axes.
+///
+/// The preset supplies the bundle and the explicit `sandbox_mode`,
+/// `approval_policy`, and `auto_review` values override it, so an axis chosen
+/// without a preset survives in every runtime built from the same config.
+pub(crate) fn permission_axes_for_config(config: &RunConfig) -> crate::permissions::PermissionAxes {
+    let preset = match config.permission_preset {
+        Some(preset) => preset,
+        None => legacy_permission_preset(config.permission_mode),
+    };
+    let mut axes = preset.axes();
+    if let Some(sandbox_mode) = config.sandbox_mode {
+        axes.sandbox_mode = sandbox_mode;
+    }
+    if let Some(approval_policy) = config.approval_policy {
+        axes.approval = approval_policy;
+    }
+    if let Some(auto_review) = config.auto_review {
+        axes.auto_review = auto_review;
+    }
+    axes
 }

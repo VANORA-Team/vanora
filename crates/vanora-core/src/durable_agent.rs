@@ -50,7 +50,7 @@ use crate::{
     AgentEvent, CancellationToken, GoalState, LocalToolCommandExecutor, PermissionMode,
     ProviderRequestOptions, RunConfig, SubagentConfig, TodoState, ToolCommandExecutor,
     ToolWorkspace, agent, codemode, context_files, mcp, model,
-    permissions::{PermissionRules, PlanState, SessionPermissions},
+    permissions::{DecisionAction, PermissionRules, PlanState, SessionPermissions},
     provider, tools,
 };
 
@@ -150,16 +150,17 @@ impl DurableAgentBackend {
             .provider_client(None)?
             .model_image_resize()
             .cloned();
-        let preset = match config.permission_preset {
-            Some(preset) => preset,
-            None => crate::legacy_permission_preset(config.permission_mode),
-        };
-        let permission = SessionPermissions {
-            preset,
-            plan: PlanState::new(),
-            rules: PermissionRules::load_project(&tool_dir)?,
-            sandbox_active: false,
-        };
+        // The durable runtime always runs commands through the local executor,
+        // so `sandbox_active` stays false: the axes describe intent, not a
+        // confinement that is actually in force. The file tools still honor the
+        // axes the caller asked for.
+        let permission = SessionPermissions::from_axes(
+            crate::permission_axes_for_config(&config),
+            PermissionRules::load_project(&tool_dir)?,
+            false,
+        );
+        let access = permission.file_access();
+        tool_workspace.set_file_access(access.read_outside, access.write_outside);
         Ok(Self {
             runtime: Arc::new(Runtime {
                 tool_dir,
@@ -355,21 +356,26 @@ impl Runtime {
         let image_resize = self.image_resize.clone();
         let cancellation = CancellationToken::new();
         let mut abort = context.cancellation.clone();
-        // No frontend is attached to a Durable task, so permission prompts and
-        // questions fail closed instead of being auto-approved. A rule that allows a
-        // state-changing tool assumes a prompt exists, so ask mode refuses those here instead of
-        // running them silently.
-        if state.permission.preset == crate::permissions::PermissionPreset::AskForApproval
-            && !matches!(
-                crate::permissions::classify_tool(&tool_call.name, &tool_call.input),
-                crate::permissions::ToolCapability::ReadOnly
-                    | crate::permissions::ToolCapability::State
-            )
-        {
-            let reason = format!(
-                "tool {:?} requires permission, but a Durable task has no frontend to ask",
-                tool_call.name
-            );
+        // No frontend is attached to a Durable task, and this dispatch has no
+        // reviewer, so anything the policy does not allow outright fails closed
+        // instead of being auto-approved.
+        let boundary = crate::tools::permission_boundary(&tool_call, &state.permission);
+        let permission_call =
+            crate::permissions::PermissionCall::new(&tool_call.name, &tool_call.input);
+        let decision =
+            crate::permissions::decide(&permission_call, &state.permission.context(boundary));
+        if !decision.is_allowed() {
+            let reason = match decision.action {
+                DecisionAction::Deny => format!(
+                    "permission policy refused tool {:?}: {}",
+                    tool_call.name, decision.reason
+                ),
+                DecisionAction::Allow => unreachable!("an allowed decision is handled above"),
+                DecisionAction::Ask | DecisionAction::Review => format!(
+                    "tool {:?} requires permission ({}), but a Durable task has no frontend to ask",
+                    tool_call.name, decision.reason
+                ),
+            };
             let message = agent::tool_result_message_with_blocks_and_details(
                 &tool_call,
                 reason,

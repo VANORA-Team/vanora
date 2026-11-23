@@ -99,6 +99,9 @@ pub const COMMAND_SET_GOAL: &str = "set_goal";
 pub const COMMAND_SET_PLAN: &str = "set_plan";
 /// Apply a user-requested permission preset.
 pub const COMMAND_SET_PERMISSION_PRESET: &str = "set_permission_preset";
+/// Whether automatic review handles calls that leave the session's
+/// confinement.
+pub const COMMAND_SET_PERMISSIONS: &str = "set_permissions";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
@@ -135,6 +138,36 @@ pub enum PermissionPreset {
     ApproveForMe,
     FullAccess,
     ReadOnly,
+    /// Axes chosen individually; not a bundle the pickers offer.
+    Custom,
+}
+
+/// How much confinement the session's sandbox provides.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+/// When a call that cannot run inside the session's confinement may ask for
+/// approval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalPolicy {
+    OnRequest,
+    Never,
+}
+
+/// The independent permission axes a session runs with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionSettings {
+    pub sandbox_mode: SandboxMode,
+    pub approval_policy: ApprovalPolicy,
+    #[serde(default)]
+    pub auto_review: bool,
 }
 
 /// Commands accepted by the headless runtime.
@@ -289,6 +322,32 @@ pub enum RpcCommand {
         id: Option<String>,
         preset: PermissionPreset,
     },
+    /// Apply a preset and/or explicit permission axes. A preset expands first
+    /// and explicit fields override it.
+    SetPermissions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<PermissionPreset>,
+        #[serde(
+            default,
+            rename = "sandboxMode",
+            skip_serializing_if = "Option::is_none"
+        )]
+        sandbox_mode: Option<SandboxMode>,
+        #[serde(
+            default,
+            rename = "approvalPolicy",
+            skip_serializing_if = "Option::is_none"
+        )]
+        approval_policy: Option<ApprovalPolicy>,
+        #[serde(
+            default,
+            rename = "autoReview",
+            skip_serializing_if = "Option::is_none"
+        )]
+        auto_review: Option<bool>,
+    },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -403,6 +462,7 @@ impl RpcCommand {
             | Self::SetGoal { id, .. }
             | Self::SetPlan { id, .. }
             | Self::SetPermissionPreset { id, .. }
+            | Self::SetPermissions { id, .. }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
@@ -446,6 +506,7 @@ impl RpcCommand {
             Self::SetGoal { .. } => COMMAND_SET_GOAL,
             Self::SetPlan { .. } => COMMAND_SET_PLAN,
             Self::SetPermissionPreset { .. } => COMMAND_SET_PERMISSION_PRESET,
+            Self::SetPermissions { .. } => COMMAND_SET_PERMISSIONS,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
@@ -652,6 +713,9 @@ pub struct RpcSessionState {
     pub plan: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_preset: Option<PermissionPreset>,
+    /// The axes in force; present when the runtime reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<PermissionSettings>,
 }
 
 /// Persisted session metadata for a server's session-list response.
@@ -1626,6 +1690,70 @@ mod tests {
             assert_eq!(command.command_name(), COMMAND_SET_PERMISSION_PRESET);
             assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
         }
+    }
+
+    #[test]
+    fn set_permissions_round_trips_its_preset_and_axes() {
+        let command = RpcCommand::SetPermissions {
+            id: Some("permissions-2".to_owned()),
+            preset: Some(PermissionPreset::ApproveForMe),
+            sandbox_mode: Some(SandboxMode::WorkspaceWrite),
+            approval_policy: Some(ApprovalPolicy::Never),
+            auto_review: Some(true),
+        };
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["type"], "set_permissions");
+        assert_eq!(wire["preset"], "approve-for-me");
+        assert_eq!(wire["sandboxMode"], "workspace-write");
+        assert_eq!(wire["approvalPolicy"], "never");
+        assert_eq!(wire["autoReview"], true);
+        assert_eq!(command.command_name(), COMMAND_SET_PERMISSIONS);
+        assert_eq!(command.id(), Some("permissions-2"));
+        assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
+
+        // Every axis is optional, so a client may send only what it changes.
+        let command: RpcCommand =
+            serde_json::from_value(json!({"type": "set_permissions", "autoReview": false}))
+                .unwrap();
+        assert!(matches!(
+            &command,
+            RpcCommand::SetPermissions {
+                preset: None,
+                sandbox_mode: None,
+                approval_policy: None,
+                auto_review: Some(false),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn permission_settings_report_the_axes_in_camel_case() {
+        let settings = PermissionSettings {
+            sandbox_mode: SandboxMode::DangerFullAccess,
+            approval_policy: ApprovalPolicy::OnRequest,
+            auto_review: false,
+        };
+        assert_eq!(
+            serde_json::to_value(settings).unwrap(),
+            json!({
+                "sandboxMode": "danger-full-access",
+                "approvalPolicy": "on-request",
+                "autoReview": false,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<PermissionSettings>(json!({
+                "sandboxMode": "read-only",
+                "approvalPolicy": "never",
+            }))
+            .unwrap(),
+            PermissionSettings {
+                sandbox_mode: SandboxMode::ReadOnly,
+                approval_policy: ApprovalPolicy::Never,
+                auto_review: false,
+            }
+        );
     }
 
     #[test]

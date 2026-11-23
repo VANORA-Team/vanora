@@ -168,7 +168,6 @@ pub(crate) fn session_boundary(
 pub(crate) fn build_command_executor(
     tool_dir: &Path,
     sandbox_mode: SandboxMode,
-    sandbox_active: &mut bool,
 ) -> Arc<dyn ToolCommandExecutor> {
     if sandbox_mode == SandboxMode::DangerFullAccess {
         return Arc::new(LocalToolCommandExecutor::default());
@@ -181,10 +180,7 @@ pub(crate) fn build_command_executor(
     }
     config.settings.mode = sandbox_mode;
     match SandboxCommandExecutor::with_config(config) {
-        Ok(executor) => {
-            *sandbox_active = true;
-            Arc::new(executor)
-        }
+        Ok(executor) => Arc::new(executor),
         Err(_) => Arc::new(LocalToolCommandExecutor::default()),
     }
 }
@@ -202,13 +198,13 @@ pub(crate) fn rebuild_command_executor_for_session(
     // A permission change updates the executor's mode in place, so commands already
     // running keep the confinement they started with instead of being killed.
     if command_executor.set_sandbox_mode(sandbox_mode) {
+        permission.sandbox_active = command_executor.confinement().is_sandboxed();
         return sandbox_mode;
     }
-    let mut sandbox_active = false;
-    let executor = build_command_executor(tool_dir, sandbox_mode, &mut sandbox_active);
+    let executor = build_command_executor(tool_dir, sandbox_mode);
     command_executor.reset_sessions();
     *command_executor = executor;
-    permission.sandbox_active = sandbox_active;
+    permission.sandbox_active = command_executor.confinement().is_sandboxed();
     sandbox_mode
 }
 
@@ -236,23 +232,14 @@ impl AgentSession {
             )
         })?;
         let tool_workspace = ToolWorkspace::local(&tool_dir)?;
-        let permission_preset = match config.permission_preset {
-            Some(preset) => preset,
-            None => legacy_permission_preset(config.permission_mode),
-        };
+        let permission_axes = permission_axes_for_config(&config);
         let permission_rules = PermissionRules::load_project(&tool_dir)?;
-        let mut sandbox_active = false;
-        let command_executor = build_command_executor(
-            &tool_dir,
-            permission_preset.sandbox_mode(),
-            &mut sandbox_active,
+        let command_executor = build_command_executor(&tool_dir, permission_axes.sandbox_mode);
+        let permission = SessionPermissions::from_axes(
+            permission_axes,
+            permission_rules,
+            command_executor.confinement().is_sandboxed(),
         );
-        let permission = SessionPermissions {
-            preset: permission_preset,
-            plan: PlanState::new(),
-            rules: permission_rules,
-            sandbox_active,
-        };
         let access = permission.file_access();
         tool_workspace.set_file_access(access.read_outside, access.write_outside);
         let legacy_permission_mode = crate::tools::permission_mode_for(&permission);
@@ -328,7 +315,7 @@ impl AgentSession {
             append_system_prompt,
             tool_workspace,
             command_executor,
-            command_executor_sandbox_mode: permission_preset.sandbox_mode(),
+            command_executor_sandbox_mode: permission.effective_sandbox_mode(),
             messages: Vec::new(),
             context_usage_cache: Mutex::new(None),
             #[cfg(test)]
@@ -955,6 +942,7 @@ impl AgentSession {
     pub fn set_tool_command_executor(&mut self, executor: Arc<dyn ToolCommandExecutor>) {
         self.command_executor = executor;
         self.command_executor_sandbox_mode = self.permission.effective_sandbox_mode();
+        self.permission.sandbox_active = self.command_executor.confinement().is_sandboxed();
     }
 
     /// Rebuild the command executor for the session's effective sandbox mode.
@@ -981,16 +969,58 @@ impl AgentSession {
         &self.permission.plan
     }
 
-    /// Return the current permission preset.
+    /// Return the current permission preset label.
     pub fn permission_preset(&self) -> PermissionPreset {
         self.permission.preset
     }
 
+    /// The sandbox mode chosen for this session.
+    pub fn sandbox_mode(&self) -> crate::permissions::SandboxMode {
+        self.permission.effective_sandbox_mode()
+    }
+
+    /// The approval policy chosen for this session.
+    pub fn approval_policy(&self) -> crate::permissions::ApprovalPolicy {
+        self.permission.axes.approval
+    }
+
+    /// Whether calls that leave the confinement go to automatic review.
+    pub fn auto_review(&self) -> bool {
+        self.permission.axes.auto_review
+    }
+
+    /// The axes in force, with plan mode already applied.
+    pub fn permission_axes(&self) -> crate::permissions::PermissionAxes {
+        self.permission.effective_axes()
+    }
+
     /// Apply a frontend-requested permission preset change.
-    pub fn set_permission_preset(&mut self, preset: PermissionPreset) {
-        self.permission.preset = preset;
+    pub fn set_permission_preset(&mut self, preset: PermissionPreset) -> Result<()> {
+        self.set_permission_axes(preset.axes())
+    }
+
+    /// Apply axes chosen individually, keeping the preset label truthful.
+    ///
+    /// The axes are saved with the session so a resume does not silently fall
+    /// back to the preset the caller started with.
+    pub fn set_permission_axes(&mut self, axes: crate::permissions::PermissionAxes) -> Result<()> {
+        let previous_axes = self.permission.axes;
+        let previous_mode = self.permission_mode;
+        self.permission.set_axes(axes);
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         self.sync_command_executor();
+        if let Err(error) = append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "permission_state",
+            serde_json::to_value(self.permission.axes)?,
+        ) {
+            self.permission.set_axes(previous_axes);
+            self.permission_mode = previous_mode;
+            self.sync_command_executor();
+            return Err(error.context("could not persist permission axes"));
+        }
+        Ok(())
     }
 
     /// Apply a frontend-requested plan-mode mutation outside a model turn.
@@ -1010,12 +1040,12 @@ impl AgentSession {
             .filter(|plan| !plan.is_empty())
             .map(str::to_owned);
         let previous_plan = self.permission.plan.clone();
-        let previous_preset = self.permission.preset;
+        let previous_axes = self.permission.axes;
         let previous_mode = self.permission_mode;
         let changed = match action {
             "on" | "enter" | "start" => {
                 if !self.permission.plan.is_active() {
-                    self.permission.plan.activate(&mut self.permission.preset);
+                    self.permission.enter_plan();
                 }
                 if let Some(plan) = plan_text {
                     self.permission.plan.set_plan(plan);
@@ -1024,7 +1054,7 @@ impl AgentSession {
             }
             "off" | "exit" | "stop" => {
                 if self.permission.plan.is_active() {
-                    self.permission.plan.deactivate(&mut self.permission.preset);
+                    self.permission.leave_plan();
                 }
                 true
             }
@@ -1049,7 +1079,7 @@ impl AgentSession {
             )
         {
             self.permission.plan = previous_plan;
-            self.permission.preset = previous_preset;
+            self.permission.set_axes(previous_axes);
             self.permission_mode = previous_mode;
             self.sync_command_executor();
             return Err(error.context("could not persist plan state"));

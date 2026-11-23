@@ -511,7 +511,11 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let candidate = normalize_absolute_path(&resolve_path(&root, input));
-            if !self.write_outside.load(Ordering::Acquire) && !candidate.starts_with(&root) {
+            // A lexically outside request is the only case an approved write may
+            // leave the workspace for. Every lexically inside request must stay
+            // canonically contained so an in-workspace symlink cannot redirect it.
+            let requested_outside = !candidate.starts_with(&root);
+            if !self.write_outside.load(Ordering::Acquire) && requested_outside {
                 bail!("path escapes the working directory: {input}");
             }
             let parent = candidate
@@ -526,8 +530,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             let canonical_ancestor = existing_ancestor.canonicalize().with_context(|| {
                 format!("resolve parent directory {}", existing_ancestor.display())
             })?;
-            if !self.write_outside.load(Ordering::Acquire) && !canonical_ancestor.starts_with(&root)
-            {
+            if !requested_outside && !canonical_ancestor.starts_with(&root) {
                 bail!("path escapes the working directory: {input}");
             }
 
@@ -545,7 +548,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                     let canonical_target = fs::canonicalize(&target)
                         .await
                         .with_context(|| format!("resolve {}", target.display()))?;
-                    if !canonical_target.starts_with(&root) {
+                    if !requested_outside && !canonical_target.starts_with(&root) {
                         bail!("path escapes the working directory: {input}");
                     }
                     Ok(ToolPath::new(
@@ -659,7 +662,10 @@ impl ToolFileSystem for LocalToolFileSystem {
                     let canonical_target = fs::canonicalize(&path)
                         .await
                         .with_context(|| format!("resolve {}", path.display()))?;
-                    if canonical_target != path || !canonical_target.starts_with(&root) {
+                    if canonical_target != path
+                        || (!self.write_outside.load(Ordering::Acquire)
+                            && !canonical_target.starts_with(&root))
+                    {
                         bail!(
                             "path changed or escapes the working directory: {}",
                             path.display()
@@ -683,14 +689,17 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let path = local_path(path);
-            if !path.starts_with(&root) {
+            if !self.write_outside.load(Ordering::Acquire) && !path.starts_with(&root) {
                 bail!("path escapes the working directory: {}", path.display());
             }
             let parent = path.parent().context("file path has no parent directory")?;
             let canonical_parent = fs::canonicalize(parent)
                 .await
                 .with_context(|| format!("resolve parent directory {}", parent.display()))?;
-            if canonical_parent != parent || !canonical_parent.starts_with(&root) {
+            if canonical_parent != parent
+                || (!self.write_outside.load(Ordering::Acquire)
+                    && !canonical_parent.starts_with(&root))
+            {
                 bail!(
                     "path changed or escapes the working directory: {}",
                     path.display()
@@ -701,7 +710,10 @@ impl ToolFileSystem for LocalToolFileSystem {
                     let canonical_target = fs::canonicalize(&path)
                         .await
                         .with_context(|| format!("resolve {}", path.display()))?;
-                    if canonical_target != path || !canonical_target.starts_with(&root) {
+                    if canonical_target != path
+                        || (!self.write_outside.load(Ordering::Acquire)
+                            && !canonical_target.starts_with(&root))
+                    {
                         bail!(
                             "path changed or escapes the working directory: {}",
                             path.display()
@@ -1210,6 +1222,48 @@ mod tests {
                 .resolve_existing(&workspace.root, &outside_path)
                 .await
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_parent_cannot_redirect_a_write_outside_the_workspace() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        fs::create_dir(&root).await?;
+        fs::create_dir(&outside).await?;
+        fs::write(outside.join("existing.txt"), "outside\n").await?;
+        symlink(&outside, root.join("link"))?;
+
+        let workspace = ToolWorkspace::local(&root)?;
+        workspace.set_file_access(true, true);
+
+        // A lexically inside path must stay canonically contained even when the
+        // approval policy could grant an outside write. The symlink makes the
+        // new-file and overwrite destinations canonical outside paths.
+        for path in ["link/new.txt", "link/existing.txt"] {
+            let error = workspace
+                .file_system
+                .resolve_for_write(&workspace.root, path)
+                .await
+                .map(|_| ())
+                .expect_err("a symlinked parent must not resolve outside the workspace");
+            assert!(
+                error
+                    .to_string()
+                    .contains("path escapes the working directory"),
+                "{path}: {error}"
+            );
+        }
+        assert!(!outside.join("new.txt").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("existing.txt")).await?,
+            "outside\n"
         );
         Ok(())
     }

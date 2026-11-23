@@ -246,6 +246,7 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SetGoal { .. }
             | RpcCommand::SetPlan { .. }
             | RpcCommand::SetPermissionPreset { .. }
+            | RpcCommand::SetPermissions { .. }
             | RpcCommand::Compact { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }

@@ -146,7 +146,52 @@ pub(crate) fn permission_preset_label(preset: PermissionPreset) -> &'static str 
         PermissionPreset::ApproveForMe => "Approve for me",
         PermissionPreset::FullAccess => "Full access",
         PermissionPreset::ReadOnly => "Read only",
+        PermissionPreset::Custom => "Custom",
     }
+}
+
+/// Convert the session's permission axes into the protocol payload the TUI
+/// carries alongside the preset label.
+pub(crate) fn permission_settings(
+    axes: vanora_core::permissions::PermissionAxes,
+) -> RpcPermissionSettings {
+    RpcPermissionSettings {
+        sandbox_mode: match axes.sandbox_mode {
+            vanora_core::permissions::SandboxMode::ReadOnly => {
+                vanora_protocol::SandboxMode::ReadOnly
+            }
+            vanora_core::permissions::SandboxMode::WorkspaceWrite => {
+                vanora_protocol::SandboxMode::WorkspaceWrite
+            }
+            vanora_core::permissions::SandboxMode::DangerFullAccess => {
+                vanora_protocol::SandboxMode::DangerFullAccess
+            }
+        },
+        approval_policy: match axes.approval {
+            vanora_core::permissions::ApprovalPolicy::OnRequest => {
+                vanora_protocol::ApprovalPolicy::OnRequest
+            }
+            vanora_core::permissions::ApprovalPolicy::Never => {
+                vanora_protocol::ApprovalPolicy::Never
+            }
+        },
+        auto_review: axes.auto_review,
+    }
+}
+
+/// Human-readable axes shown under the `/permissions` picker.
+pub(crate) fn permission_settings_description(settings: &RpcPermissionSettings) -> String {
+    let sandbox = match settings.sandbox_mode {
+        vanora_protocol::SandboxMode::ReadOnly => "read-only",
+        vanora_protocol::SandboxMode::WorkspaceWrite => "workspace-write",
+        vanora_protocol::SandboxMode::DangerFullAccess => "danger-full-access",
+    };
+    let approval = match settings.approval_policy {
+        vanora_protocol::ApprovalPolicy::OnRequest => "on-request",
+        vanora_protocol::ApprovalPolicy::Never => "never",
+    };
+    let review = if settings.auto_review { "on" } else { "off" };
+    format!("sandbox {sandbox} · approval {approval} · auto-review {review}")
 }
 
 /// The picker description for one permission preset.
@@ -160,6 +205,7 @@ pub(crate) fn permission_preset_description(preset: PermissionPreset) -> &'stati
         }
         PermissionPreset::FullAccess => "no sandbox · no prompts",
         PermissionPreset::ReadOnly => "inspection only · all writes denied",
+        PermissionPreset::Custom => "sandbox and approval chosen independently",
     }
 }
 

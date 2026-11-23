@@ -228,6 +228,8 @@ pub(crate) struct App {
     pub(crate) plan_active: bool,
     /// The preset reported by the owning session; `None` until its first state event.
     pub(crate) permission_preset: Option<PermissionPreset>,
+    /// The sandbox and approval axes reported by the owning session.
+    pub(crate) permission_settings: Option<RpcPermissionSettings>,
     pub(crate) todo_state: TodoState,
     pub(crate) show_progress_details: bool,
     pub(crate) show_todos: bool,
@@ -528,6 +530,7 @@ impl App {
             goal_state: GoalState::default(),
             plan_active: false,
             permission_preset: None,
+            permission_settings: None,
             todo_state: TodoState::default(),
             show_progress_details: false,
             show_todos: false,

@@ -63,6 +63,8 @@ pub(crate) enum UiEvent {
         todos: TodoState,
         plan_active: bool,
         permission_preset: Option<PermissionPreset>,
+        /// The independent axes reported alongside the preset label.
+        permission: Option<RpcPermissionSettings>,
     },
     /// A `/goal` mutation applied by the session worker.
     GoalChanged {

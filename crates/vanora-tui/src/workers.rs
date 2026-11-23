@@ -1040,6 +1040,9 @@ pub(crate) async fn run_remote_session_connection(
                                             PermissionPreset::ReadOnly => {
                                                 RpcPermissionPreset::ReadOnly
                                             }
+                                            PermissionPreset::Custom => {
+                                                RpcPermissionPreset::Custom
+                                            }
                                         },
                                     },
                                 ))
@@ -1596,12 +1599,19 @@ pub(crate) async fn run_remote_session_connection(
                                 .get("permissionPreset")
                                 .and_then(serde_json::Value::as_str)
                                 .and_then(|preset| preset.parse().ok());
+                            let permission = data
+                                .get("permission")
+                                .cloned()
+                                .map(serde_json::from_value)
+                                .transpose()
+                                .context("decode remote session permission settings")?;
                             event_tx
                                 .send((tab_id, UiEvent::AgentState {
                                     goal,
                                     todos,
                                     plan_active,
                                     permission_preset,
+                                    permission,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             if reconciling_after_reconnect
@@ -3256,14 +3266,20 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::PermissionPreset(preset) => {
-                            session.set_permission_preset(preset);
-                            let applied = session.permission_preset();
-                            let event = UiEvent::PermissionPresetChanged {
-                                preset: applied,
-                                message: format!(
-                                    "Permission preset set to {}",
-                                    permission_preset_label(applied)
-                                ),
+                            let event = match session.set_permission_preset(preset) {
+                                Ok(()) => {
+                                    let applied = session.permission_preset();
+                                    UiEvent::PermissionPresetChanged {
+                                        preset: applied,
+                                        message: format!(
+                                            "Permission preset set to {}",
+                                            permission_preset_label(applied)
+                                        ),
+                                    }
+                                }
+                                Err(error) => UiEvent::PermissionPresetChangeFailed {
+                                    message: format!("{error:#}"),
+                                },
                             };
                             event_tx
                                 .send((tab_id, event))
@@ -4051,6 +4067,7 @@ pub(crate) fn send_agent_state(
                 todos: session.todo_state().clone(),
                 plan_active: session.plan_state().is_active(),
                 permission_preset: Some(session.permission_preset()),
+                permission: Some(crate::permission_settings(session.permission_axes())),
             },
         ))
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;

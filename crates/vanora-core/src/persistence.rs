@@ -354,6 +354,9 @@ pub(crate) type DecodedPersistedSession = (
     GoalState,
     TodoState,
     PlanState,
+    // Axes recorded by a newer writer; `None` for sessions written before the
+    // sandbox mode and approval policy were stored separately.
+    Option<crate::permissions::PermissionAxes>,
     codemode::CodeModeStore,
     SessionDefaults,
 );
@@ -367,6 +370,7 @@ pub(crate) fn decode_persisted_session(
     let mut goal = GoalState::default();
     let mut todos = TodoState::default();
     let mut plan = PlanState::default();
+    let mut permission_axes = None;
     let mut codemode_store = codemode::CodeModeStore::default();
     for entry in snapshot.active_branch()? {
         match entry.kind.as_str() {
@@ -409,6 +413,12 @@ pub(crate) fn decode_persisted_session(
                 plan = serde_json::from_value(entry.data.clone())
                     .with_context(|| format!("decode persisted plan state entry {}", entry.id))?;
             }
+            "permission_state" => {
+                permission_axes =
+                    Some(serde_json::from_value(entry.data.clone()).with_context(|| {
+                        format!("decode persisted permission state entry {}", entry.id)
+                    })?);
+            }
             "codemode_store" => {
                 let writes: codemode::StoreWrites = serde_json::from_value(entry.data.clone())
                     .with_context(|| {
@@ -447,6 +457,7 @@ pub(crate) fn decode_persisted_session(
         goal,
         todos,
         plan,
+        permission_axes,
         codemode_store,
         persisted_session_settings(snapshot)?,
     ))

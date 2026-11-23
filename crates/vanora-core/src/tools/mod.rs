@@ -22,7 +22,7 @@ use crate::{
     model::{PiInputContent, ToolCall, ToolSpec},
     permissions::{
         AutoReviewer, Boundary, DecisionAction, PermissionCall, PermissionRules, PlanState,
-        ReviewDecision, ReviewRequest, SessionPermissions, classify_tool, decide,
+        ReviewDecision, ReviewRequest, SessionPermissions, ToolCapability, classify_tool, decide,
         is_protected_path,
     },
     plugins::{PluginActions, PluginManager},
@@ -957,7 +957,7 @@ where
             };
             match decision {
                 PlanDecision::Execute => {
-                    permissions.plan.deactivate(&mut permissions.preset);
+                    permissions.leave_plan();
                     if let Err(error) = persist_plan(&permissions.plan) {
                         return error_result(format!(
                             "tool error: could not persist plan state: {error:#}"
@@ -1168,7 +1168,10 @@ where
                 root,
                 workspace,
                 command_executor,
-                permission_mode_for(permissions),
+                ChildPermission {
+                    axes: permissions.effective_axes(),
+                    rules: permissions.rules.clone(),
+                },
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1190,7 +1193,10 @@ where
                 root,
                 workspace,
                 command_executor,
-                permission_mode_for(permissions),
+                ChildPermission {
+                    axes: permissions.effective_axes(),
+                    rules: permissions.rules.clone(),
+                },
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1212,7 +1218,10 @@ where
                 root,
                 workspace,
                 command_executor,
-                permission_mode_for(permissions),
+                ChildPermission {
+                    axes: permissions.effective_axes(),
+                    rules: permissions.rules.clone(),
+                },
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1258,7 +1267,10 @@ where
                 root,
                 workspace,
                 command_executor,
-                permission_mode_for(permissions),
+                ChildPermission {
+                    axes: permissions.effective_axes(),
+                    rules: permissions.rules.clone(),
+                },
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1280,7 +1292,10 @@ where
                 root,
                 workspace,
                 command_executor,
-                permission_mode_for(permissions),
+                ChildPermission {
+                    axes: permissions.effective_axes(),
+                    rules: permissions.rules.clone(),
+                },
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1316,7 +1331,10 @@ where
                 root,
                 workspace,
                 command_executor,
-                permission_mode_for(permissions),
+                ChildPermission {
+                    axes: permissions.effective_axes(),
+                    rules: permissions.rules.clone(),
+                },
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1513,7 +1531,7 @@ pub(crate) async fn execute_subagent_nested(
     root: PathBuf,
     workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
-    permission_mode: PermissionMode,
+    permission: ChildPermission,
     interaction: Option<InteractionClient>,
     session_allowed_tools: HashSet<String>,
     config: SubagentConfig,
@@ -1548,7 +1566,7 @@ pub(crate) async fn execute_subagent_nested(
                 &root,
                 &workspace,
                 &command_executor,
-                permission_mode,
+                permission,
                 interaction.as_ref(),
                 &mut allowed,
                 &config,
@@ -1818,7 +1836,8 @@ pub(crate) async fn authorize(
             // allow or deny. `Ask`, or no reviewer at all, falls through to the
             // ordinary human approval prompt below.
             if let Some(reviewer) = reviewer {
-                let request = ReviewRequest::new(&permission_call, boundary, permissions.preset);
+                let request =
+                    ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
                 match reviewer.review(&request).await {
                     ReviewDecision::Allow => {
                         return Ok(AuthorizedCall { call: call.clone() });
@@ -1903,44 +1922,74 @@ async fn request_permission(
 
 /// Report how much confinement the caller can enforce for this call.
 ///
-/// File tools are confined by [`ToolWorkspace`]; shell tools are confined only
-/// when a sandbox executor was actually constructed. A path outside the
-/// workspace or a policy-protected path never counts as inside.
-fn permission_boundary(call: &ToolCall, permissions: &SessionPermissions) -> Boundary {
-    if matches!(
-        classify_tool(&call.name, &call.input),
-        crate::permissions::ToolCapability::ReadOnly | crate::permissions::ToolCapability::State
-    ) {
-        return Boundary::InsideSandbox;
+/// The answer describes the confinement this call would leave, not a
+/// sandboxed/unsandboxed property of the tool. Shell commands are confined by
+/// the OS sandbox when it is running; file writes are confined to the
+/// workspace; reads follow the sandbox's read view. MCP, subagent, and CodeMode
+/// calls do not run inside the shell sandbox and have nothing to leave.
+pub(crate) fn permission_boundary(call: &ToolCall, permissions: &SessionPermissions) -> Boundary {
+    if let Some(path) = call.input.get("path").and_then(Value::as_str)
+        && is_protected_path(Path::new(path))
+    {
+        return Boundary::ProtectedPath;
     }
 
-    if let Some(path) = call.input.get("path").and_then(Value::as_str) {
-        let path = Path::new(path);
-        if is_protected_path(path) {
-            return Boundary::ProtectedPath;
+    match classify_tool(&call.name, &call.input) {
+        ToolCapability::ReadOnly | ToolCapability::State => Boundary::InsideSandbox,
+        ToolCapability::Mcp | ToolCapability::Subagent => Boundary::InsideSandbox,
+        ToolCapability::FileWrite => match call.input.get("path").and_then(Value::as_str) {
+            Some(path) if path_stays_in_workspace(Path::new(path)) => Boundary::InsideSandbox,
+            _ => Boundary::OutsideSandbox,
+        },
+        ToolCapability::Shell => {
+            if sandbox_permissions(&call.input) == Some("require_escalated") {
+                return Boundary::OutsideSandbox;
+            }
+            if permissions.sandbox_active {
+                Boundary::InsideSandbox
+            } else {
+                Boundary::SandboxUnavailable
+            }
         }
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return Boundary::OutsideSandbox;
-        }
-        return Boundary::InsideSandbox;
+        ToolCapability::Other => Boundary::OutsideSandbox,
     }
+}
 
-    if matches!(call.name.as_str(), "bash" | "process") {
-        if sandbox_permissions(&call.input) == Some("require_escalated") {
-            return Boundary::OutsideSandbox;
-        }
-        return if permissions.sandbox_active {
-            Boundary::InsideSandbox
-        } else {
-            Boundary::SandboxUnavailable
-        };
+/// A workspace-relative path with no `..` component stays inside the file
+/// tools' confinement.
+///
+/// The file layer strips one leading `@` and expands `~` to the home
+/// directory, so those forms are judged after the same normalization: a `~`
+/// path segment names a path outside the workspace even though it is not
+/// absolute. A bare `~` inside a longer file name (`~notes.txt`) stays a
+/// workspace-relative file, matching [`crate::tool_fs`] path expansion.
+fn path_stays_in_workspace(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix('@').unwrap_or(&text);
+    if text == "~" || text.starts_with("~/") {
+        return false;
     }
+    #[cfg(windows)]
+    if text.starts_with("~\\") {
+        return false;
+    }
+    let path = Path::new(text);
+    !path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+}
 
-    Boundary::OutsideSandbox
+/// Refuse a file-tool target that policy protects after path resolution.
+///
+/// The policy sees only the request string, so an in-workspace symlink such as
+/// `evil -> .env` passes the request check and resolves to a protected path.
+/// File tools call this with their resolved target before touching the file.
+pub(crate) fn ensure_target_not_protected(path: &crate::tool_fs::ToolPath) -> Result<()> {
+    if is_protected_path(Path::new(path.as_str())) {
+        bail!("path is protected by permission policy (.git or .env)");
+    }
+    Ok(())
 }
 
 fn sandbox_permissions(input: &Value) -> Option<&str> {
@@ -2265,13 +2314,36 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
     }
 }
 
+/// What a child agent inherits from the session that starts it.
+///
+/// The axes travel with the rules so a child cannot end up with the parent's
+/// sandbox but somebody else's policy.
+#[derive(Clone)]
+pub(crate) struct ChildPermission {
+    pub axes: crate::permissions::PermissionAxes,
+    pub rules: PermissionRules,
+}
+
+/// A child's permissions: the parent's axes and rules, with `sandbox_active`
+/// taken from the executor that will actually run the child's commands.
+fn child_session_permissions(
+    permission: &ChildPermission,
+    command_executor: &dyn ToolCommandExecutor,
+) -> SessionPermissions {
+    SessionPermissions::from_axes(
+        permission.axes,
+        permission.rules.clone(),
+        command_executor.confinement().is_sandboxed(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_subagents(
     input: &Value,
     root: &Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
-    permission_mode: PermissionMode,
+    permission: ChildPermission,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     config: &SubagentConfig,
@@ -2474,7 +2546,7 @@ async fn run_subagents(
             workspace.clone(),
             Arc::clone(command_executor),
             config.clone(),
-            permission_mode,
+            permission.clone(),
             interaction.cloned(),
             cancellation.clone(),
             None,
@@ -2504,7 +2576,7 @@ async fn run_subagents(
                 workspace,
                 command_executor,
                 config,
-                permission_mode,
+                permission.clone(),
                 None,
                 task_cancellation,
                 Some(&inbox),
@@ -2537,7 +2609,7 @@ async fn run_subagents(
         workspace.clone(),
         Arc::clone(command_executor),
         config.clone(),
-        permission_mode,
+        permission.clone(),
         interaction.cloned(),
         cancellation.clone(),
         None,
@@ -2579,7 +2651,7 @@ async fn run_task_tool(
     root: &Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
-    permission_mode: PermissionMode,
+    permission: ChildPermission,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     config: &SubagentConfig,
@@ -2595,7 +2667,7 @@ async fn run_task_tool(
         root,
         workspace,
         command_executor,
-        permission_mode,
+        permission,
         interaction,
         session_allowed_tools,
         config,
@@ -2752,7 +2824,7 @@ async fn execute_subagent_work(
     workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
     config: SubagentConfig,
-    permission_mode: PermissionMode,
+    permission: ChildPermission,
     interaction: Option<InteractionClient>,
     cancellation: CancellationToken,
     inbox: Option<&AgentQueueHandle>,
@@ -2772,7 +2844,7 @@ async fn execute_subagent_work(
             workspace,
             command_executor,
             config,
-            permission_mode,
+            permission,
             interaction,
             cancellation,
             inbox,
@@ -2805,6 +2877,7 @@ async fn execute_subagent_work(
                     let interaction = interaction.clone();
                     let cancellation = cancellation.clone();
                     let background_subagents = background_subagents.clone();
+                    let permission = permission.clone();
                     async move {
                         let definition = definition.ok_or_else(|| {
                             anyhow::anyhow!("subagent {:?} was not found", task.agent)
@@ -2827,7 +2900,7 @@ async fn execute_subagent_work(
                             definition,
                             &isolated,
                             &config,
-                            permission_mode,
+                            &permission,
                             interaction.as_ref(),
                             &cancellation,
                             inbox,
@@ -2870,6 +2943,7 @@ async fn execute_subagent_work(
                 let interaction = interaction.clone();
                 let cancellation = cancellation.clone();
                 let background_subagents = background_subagents.clone();
+                let permission = permission.clone();
                 async move {
                     let definition = definition.ok_or_else(|| {
                         anyhow::anyhow!("subagent {:?} was not found", task.agent)
@@ -2879,7 +2953,7 @@ async fn execute_subagent_work(
                         definition,
                         &isolated,
                         &config,
-                        permission_mode,
+                        &permission,
                         interaction.as_ref(),
                         &cancellation,
                         inbox,
@@ -2913,7 +2987,7 @@ async fn execute_unisolated_work(
     workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
     config: SubagentConfig,
-    permission_mode: PermissionMode,
+    permission: ChildPermission,
     interaction: Option<InteractionClient>,
     cancellation: CancellationToken,
     inbox: Option<&AgentQueueHandle>,
@@ -2926,6 +3000,7 @@ async fn execute_unisolated_work(
         let workspace = workspace.clone();
         let command_executor = Arc::clone(&command_executor);
         let config = config.clone();
+        let permission = permission.clone();
         let interaction = interaction.clone();
         let cancellation = cancellation.clone();
         let background_subagents = background_subagents.clone();
@@ -2940,7 +3015,7 @@ async fn execute_unisolated_work(
                 &command_executor,
                 None,
                 &config,
-                permission_mode,
+                &permission,
                 interaction.as_ref(),
                 &cancellation,
                 inbox,
@@ -2959,7 +3034,7 @@ async fn run_isolated_subagent_task(
     definition: SubagentDefinition,
     isolated: &IsolatedSubagentWorkspace,
     config: &SubagentConfig,
-    permission_mode: PermissionMode,
+    permission: &ChildPermission,
     interaction: Option<&InteractionClient>,
     cancellation: &CancellationToken,
     inbox: Option<&AgentQueueHandle>,
@@ -2974,7 +3049,7 @@ async fn run_isolated_subagent_task(
         isolated.command_executor(),
         Some(isolated.worktree_root()),
         config,
-        permission_mode,
+        permission,
         interaction,
         cancellation,
         inbox,
@@ -3283,7 +3358,7 @@ async fn run_one_subagent(
     command_executor: &Arc<dyn ToolCommandExecutor>,
     worktree_root: Option<&Path>,
     config: &SubagentConfig,
-    permission_mode: PermissionMode,
+    permission: &ChildPermission,
     interaction: Option<&InteractionClient>,
     cancellation: &CancellationToken,
     inbox: Option<&AgentQueueHandle>,
@@ -3305,7 +3380,6 @@ async fn run_one_subagent(
             }
         })
     };
-    let child_permission_mode = definition_permission_mode(&definition, permission_mode)?;
     let child_request_options = {
         let mut options = config.request_options.clone();
         if let Some(level) = definition_thinking_level(&definition)? {
@@ -3349,7 +3423,7 @@ async fn run_one_subagent(
         ),
     };
     let system_prompt = format!(
-        "{}\n\nYou are subagent {:?}. {}\n{}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. This is not an OS sandbox: Bash/process can access Git history, the parent checkout via absolute paths or `git -C`, and external resources. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
+        "{}\n\nYou are subagent {:?}. {}\n{}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
         parent_system_prompt, definition.name, definition.description, isolation,
     );
     let system_prompt = if definition.instructions.is_empty() {
@@ -3360,18 +3434,30 @@ async fn run_one_subagent(
             definition.instructions
         )
     };
-    // A child runs through the local executor with no OS sandbox, so its
-    // permissions block must say exactly that instead of inheriting the
-    // parent's answer.
-    let child_permission_facts = SessionPermissions::new(
-        crate::legacy_permission_preset(permission_mode),
-        PermissionRules::empty(),
-        false,
-    );
+    // The child keeps the session's axes and rules, but its own executor
+    // decides whether commands are really confined: a sandboxed parent hands
+    // the child an isolated sandbox, while an unconfined parent does not.
+    let mut child_permissions = child_session_permissions(permission, command_executor.as_ref());
+    // A `read-only` definition and the read-only lane, which runs in the parent
+    // working tree instead of an isolated copy, narrow the sandbox instead of
+    // granting the parent's writes.
+    let child_permission_mode =
+        definition_permission_mode(&definition, permission_mode_for(&child_permissions))?;
+    if child_permission_mode == PermissionMode::ReadOnly || worktree_root.is_none() {
+        child_permissions.set_axes(crate::permissions::PermissionAxes {
+            sandbox_mode: crate::permissions::SandboxMode::ReadOnly,
+            ..child_permissions.axes
+        });
+    }
+    let child_boundary = if child_permissions.sandbox_active {
+        crate::permissions::Boundary::InsideSandbox
+    } else {
+        crate::permissions::Boundary::SandboxUnavailable
+    };
     let system_prompt = format!(
         "{system_prompt}\n\n<permissions instructions>\n{}\n</permissions instructions>",
         crate::permissions::render_permissions_instructions(
-            &child_permission_facts.context(crate::permissions::Boundary::SandboxUnavailable)
+            &child_permissions.context(child_boundary)
         )
         .trim_end()
     );
@@ -3420,20 +3506,8 @@ async fn run_one_subagent(
         }
         Ok(())
     };
-    if worktree_root.is_some() {
-        let child_access = SessionPermissions::new(
-            crate::legacy_permission_preset(child_permission_mode),
-            PermissionRules::empty(),
-            false,
-        )
-        .file_access();
-        child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
-    }
-    let mut child_permissions = SessionPermissions::new(
-        crate::legacy_permission_preset(child_permission_mode),
-        PermissionRules::empty(),
-        false,
-    );
+    let child_access = child_permissions.file_access();
+    child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
     let result = crate::agent::run_prompt(
         &provider,
         &mut messages,
@@ -3886,7 +3960,8 @@ mod tool_alignment_tests {
     use crate::{
         InteractionEvent,
         tool_command::{
-            LocalToolCommandExecutor, ToolCommandSessionSnapshot, ToolCommandSessionStatus,
+            CommandConfinement, LocalToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
+            ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStatus,
         },
     };
 
@@ -3896,7 +3971,9 @@ mod tool_alignment_tests {
         grep::MAX_GREP_LINE_BYTES,
         process::format_process_snapshot,
     };
-    use crate::permissions::{PermissionPreset, ReviewFuture};
+    use crate::permissions::{
+        ApprovalPolicy, PermissionAxes, PermissionCall, PermissionPreset, ReviewFuture, SandboxMode,
+    };
 
     fn tool_call(name: &str, input: Value) -> ToolCall {
         ToolCall {
@@ -4011,6 +4088,455 @@ mod tool_alignment_tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("requires permission"));
+    }
+
+    #[tokio::test]
+    async fn tilde_prefixed_writes_report_an_outside_boundary() {
+        let mut permissions = SessionPermissions::from_axes(
+            PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+            PermissionRules::empty(),
+            true,
+        );
+        for path in ["~/x", "@~/x"] {
+            let call = tool_call("write", json!({ "path": path }));
+            let boundary = permission_boundary(&call, &permissions);
+            assert_eq!(
+                boundary,
+                Boundary::OutsideSandbox,
+                "{path} expands to the home directory, so it leaves the workspace"
+            );
+            assert_eq!(
+                decide(
+                    &PermissionCall::new(&call.name, &call.input),
+                    &permissions.context(boundary)
+                )
+                .action,
+                DecisionAction::Ask,
+                "{path} leaves the workspace, so on-request must ask before writing"
+            );
+        }
+        assert_eq!(
+            permission_boundary(
+                &tool_call("write", json!({ "path": "notes/x.txt" })),
+                &permissions
+            ),
+            Boundary::InsideSandbox,
+            "a workspace-relative path stays inside"
+        );
+        assert_eq!(
+            permission_boundary(
+                &tool_call("write", json!({ "path": "~notes.txt" })),
+                &permissions
+            ),
+            Boundary::InsideSandbox,
+            "a `~` inside a file name is a workspace-relative file, matching the file layer"
+        );
+        let protected = tool_call("write", json!({ "path": "@.env", "content": "x" }));
+        assert_eq!(
+            permission_boundary(&protected, &permissions),
+            Boundary::ProtectedPath,
+            "the file layer strips one leading `@`, so `@.env` is the protected `.env`"
+        );
+        assert_eq!(
+            decide(
+                &PermissionCall::new(&protected.name, &protected.input),
+                &permissions.context(Boundary::ProtectedPath)
+            )
+            .action,
+            DecisionAction::Deny
+        );
+
+        permissions.set_axes(PermissionAxes::new(
+            SandboxMode::WorkspaceWrite,
+            ApprovalPolicy::Never,
+        ));
+        let never_call = tool_call("write", json!({ "path": "@~/x", "content": "x" }));
+        assert_eq!(
+            decide(
+                &PermissionCall::new(&never_call.name, &never_call.input),
+                &permissions.context(permission_boundary(&never_call, &permissions))
+            )
+            .action,
+            DecisionAction::Deny,
+            "`never` denies a write that leaves the workspace"
+        );
+        let error = match authorize(
+            &tool_call("write", json!({ "path": "@~/x", "content": "x" })),
+            &mut permissions,
+            None,
+            &mut HashSet::new(),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("`never` must refuse a write that leaves the workspace"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("the approval policy is `never`"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_outside_file_access_reaches_the_file_layer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let root = base.join("workspace");
+        fs::create_dir(&root)?;
+        let existing = base.join("existing.txt");
+        fs::write(&existing, "before\n")?;
+        let created = base.join("created.txt");
+        let workspace = ToolWorkspace::local(&root)?;
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+
+        workspace.set_file_access(true, true);
+        write_file(
+            &json!({ "path": existing, "content": "after\n" }),
+            &workspace,
+            &cancellation,
+        )
+        .await?;
+        assert_eq!(fs::read_to_string(&existing)?, "after\n");
+        write_file(
+            &json!({ "path": created, "content": "created\n" }),
+            &workspace,
+            &cancellation,
+        )
+        .await?;
+        assert_eq!(fs::read_to_string(&created)?, "created\n");
+        edit_file(
+            &json!({
+                "path": existing,
+                "edits": [{ "oldText": "after", "newText": "edited" }],
+            }),
+            "call-edit-outside",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await?;
+        assert_eq!(fs::read_to_string(&existing)?, "edited\n");
+
+        workspace.set_file_access(false, false);
+        assert!(
+            write_file(
+                &json!({ "path": existing, "content": "denied\n" }),
+                &workspace,
+                &cancellation,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            edit_file(
+                &json!({
+                    "path": existing,
+                    "edits": [{ "oldText": "edited", "newText": "denied" }],
+                }),
+                "call-edit-outside-denied",
+                &workspace,
+                &cancellation,
+                &mut emit,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&existing)?, "edited\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_edit_targets_cannot_escape_the_workspace() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        fs::create_dir(&root)?;
+        fs::create_dir(&outside)?;
+        fs::write(root.join("notes.txt"), "inside\n")?;
+        fs::write(outside.join("existing.txt"), "outside\n")?;
+        symlink(&outside, root.join("link"))?;
+
+        let workspace = ToolWorkspace::local(&root)?;
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        workspace.set_file_access(true, true);
+
+        edit_file(
+            &json!({
+                "path": "notes.txt",
+                "edits": [{ "oldText": "inside", "newText": "edited" }],
+            }),
+            "call-edit-inside",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await?;
+        assert_eq!(fs::read_to_string(root.join("notes.txt"))?, "edited\n");
+
+        let error = edit_file(
+            &json!({
+                "path": "link/existing.txt",
+                "edits": [{ "oldText": "outside", "newText": "escaped" }],
+            }),
+            "call-edit-symlink",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await
+        .err()
+        .expect("a symlinked edit target must not resolve outside the workspace");
+        assert!(
+            error
+                .to_string()
+                .contains("path escapes the working directory"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("existing.txt"))?,
+            "outside\n"
+        );
+
+        // The same containment through the public write path, not only the
+        // resolver: a new file and an existing one under the symlinked parent.
+        for path in ["link/new.txt", "link/existing.txt"] {
+            let error = write_file(
+                &json!({ "path": path, "content": "escaped" }),
+                &workspace,
+                &cancellation,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{path} must not write through the symlink"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("path escapes the working directory"),
+                "{path}: {error}"
+            );
+        }
+        assert!(!outside.join("new.txt").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("existing.txt"))?,
+            "outside\n"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_targets_cannot_reach_protected_paths() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?.join("workspace");
+        fs::create_dir(&root)?;
+        fs::write(root.join(".env"), "SECRET=1\n")?;
+        fs::write(root.join("notes.txt"), "inside\n")?;
+        symlink(".env", root.join("evil"))?;
+        symlink("notes.txt", root.join("good"))?;
+
+        let workspace = ToolWorkspace::local(&root)?;
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        // Full access is the strictest bypass attempt: protected paths stay
+        // denied whatever the axes allow.
+        workspace.set_file_access(true, true);
+
+        let protected = "path is protected by permission policy";
+        let Err(error) =
+            read_file(&json!({ "path": "evil" }), &workspace, None, &cancellation).await
+        else {
+            panic!("reading through a symlink to .env must be refused");
+        };
+        assert!(error.to_string().contains(protected), "{error}");
+        let Err(error) = write_file(
+            &json!({ "path": "evil", "content": "overwritten\n" }),
+            &workspace,
+            &cancellation,
+        )
+        .await
+        else {
+            panic!("writing through a symlink to .env must be refused");
+        };
+        assert!(error.to_string().contains(protected), "{error}");
+        let Err(error) = edit_file(
+            &json!({
+                "path": "evil",
+                "edits": [{ "oldText": "SECRET", "newText": "public" }],
+            }),
+            "call-edit-protected-symlink",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await
+        else {
+            panic!("editing through a symlink to .env must be refused");
+        };
+        assert!(error.to_string().contains(protected), "{error}");
+        assert_eq!(fs::read_to_string(root.join(".env"))?, "SECRET=1\n");
+
+        // The protected path itself is refused, not only the symlinked alias.
+        let Err(error) =
+            read_file(&json!({ "path": ".env" }), &workspace, None, &cancellation).await
+        else {
+            panic!("reading .env must be refused");
+        };
+        assert!(error.to_string().contains(protected), "{error}");
+        let Err(error) = write_file(
+            &json!({ "path": ".env", "content": "overwritten\n" }),
+            &workspace,
+            &cancellation,
+        )
+        .await
+        else {
+            panic!("writing .env must be refused");
+        };
+        assert!(error.to_string().contains(protected), "{error}");
+        let Err(error) = edit_file(
+            &json!({
+                "path": ".env",
+                "edits": [{ "oldText": "SECRET", "newText": "public" }],
+            }),
+            "call-edit-protected-env",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await
+        else {
+            panic!("editing .env must be refused");
+        };
+        assert!(error.to_string().contains(protected), "{error}");
+        assert_eq!(fs::read_to_string(root.join(".env"))?, "SECRET=1\n");
+
+        // A symlink to an unprotected workspace file still works.
+        let read = read_file(&json!({ "path": "good" }), &workspace, None, &cancellation).await?;
+        assert_eq!(read.content, "inside\n");
+        write_file(
+            &json!({ "path": "good", "content": "through symlink\n" }),
+            &workspace,
+            &cancellation,
+        )
+        .await?;
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt"))?,
+            "through symlink\n"
+        );
+        edit_file(
+            &json!({
+                "path": "good",
+                "edits": [{ "oldText": "symlink", "newText": "link" }],
+            }),
+            "call-edit-good-symlink",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await?;
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt"))?,
+            "through link\n"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn searches_skip_protected_targets_reached_through_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?.join("workspace");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join(".git"))?;
+        fs::create_dir(root.join("dir"))?;
+        fs::write(root.join(".env"), "SECRET=1\n")?;
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(root.join("notes.txt"), "visible needle\n")?;
+        fs::write(root.join("dir/.env"), "SECRET=2\n")?;
+        symlink(".env", root.join("evil"))?;
+        symlink(".git", root.join("gitsym"))?;
+        symlink("dir", root.join("dirlink"))?;
+
+        let workspace = ToolWorkspace::local(&root)?;
+        let cancellation = CancellationToken::new();
+        // Full access is the strictest bypass attempt: protected paths stay
+        // denied whatever the axes allow.
+        workspace.set_file_access(true, true);
+
+        // The pattern matches both protected files, so any leak shows up.
+        for path in ["evil", "dirlink", "gitsym", "gitsym/HEAD"] {
+            let (content, _) = grep_files(
+                &json!({ "pattern": "SECRET|refs", "path": path }),
+                &workspace,
+                &cancellation,
+            )
+            .await?;
+            assert_eq!(content, "No matches found", "grep({path}) read a target");
+        }
+        // An ordinary directory search still works and still skips the
+        // protected files it walks past.
+        let (content, _) = grep_files(
+            &json!({ "pattern": "SECRET|needle", "path": "." }),
+            &workspace,
+            &cancellation,
+        )
+        .await?;
+        assert!(content.contains("notes.txt:1: visible needle"), "{content}");
+        assert!(!content.contains("SECRET"), "{content}");
+
+        // Reading the file tools agree: the same aliases are denied.
+        let protected = "path is protected by permission policy";
+        let mut emit = |_event: AgentEvent| Ok(());
+        for path in ["evil", "gitsym/HEAD"] {
+            let Err(error) =
+                read_file(&json!({ "path": path }), &workspace, None, &cancellation).await
+            else {
+                panic!("reading {path} must be refused");
+            };
+            assert!(error.to_string().contains(protected), "{path}: {error}");
+            let Err(error) = write_file(
+                &json!({ "path": path, "content": "overwritten\n" }),
+                &workspace,
+                &cancellation,
+            )
+            .await
+            else {
+                panic!("writing {path} must be refused");
+            };
+            assert!(error.to_string().contains(protected), "{path}: {error}");
+            let Err(error) = edit_file(
+                &json!({
+                    "path": path,
+                    "edits": [{ "oldText": "refs", "newText": "overwritten" }],
+                }),
+                "call-edit-protected-alias",
+                &workspace,
+                &cancellation,
+                &mut emit,
+            )
+            .await
+            else {
+                panic!("editing {path} must be refused");
+            };
+            assert!(error.to_string().contains(protected), "{path}: {error}");
+        }
+        assert_eq!(fs::read_to_string(root.join(".env"))?, "SECRET=1\n");
+        assert_eq!(
+            fs::read_to_string(root.join(".git/HEAD"))?,
+            "ref: refs/heads/main\n"
+        );
+        Ok(())
     }
 
     #[test]
@@ -4416,11 +4942,55 @@ mod tool_alignment_tests {
     }
 
     fn test_permissions(mode: PermissionMode) -> SessionPermissions {
-        SessionPermissions::new(
-            crate::legacy_permission_preset(mode),
+        SessionPermissions::from_axes(
+            crate::legacy_permission_preset(mode).axes(),
             PermissionRules::empty(),
             false,
         )
+    }
+
+    struct TestConfinement(CommandConfinement);
+
+    impl ToolCommandExecutor for TestConfinement {
+        fn confinement(&self) -> CommandConfinement {
+            self.0
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _request: ToolCommandRequest,
+        ) -> ToolCommandFuture<'a, ToolCommandOutput> {
+            Box::pin(async { anyhow::bail!("test executor does not run commands") })
+        }
+    }
+
+    #[test]
+    fn a_child_inherits_the_parent_axes_and_rules_from_its_own_executor() {
+        let axes = PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest);
+        let parent = ChildPermission {
+            axes,
+            rules: PermissionRules::from_json(r#"{"allow": ["Bash(make:*)"]}"#)
+                .expect("permission rules"),
+        };
+        let make = json!({"command": "make test"});
+
+        let unconfined = TestConfinement(CommandConfinement::Unconfined);
+        let child = child_session_permissions(&parent, &unconfined);
+        assert_eq!(child.axes, axes);
+        assert!(!child.sandbox_active);
+        assert!(
+            child
+                .rules
+                .allow_match(&PermissionCall::new("bash", &make))
+                .is_some(),
+            "the child must keep the parent's rules"
+        );
+
+        let sandboxed = TestConfinement(CommandConfinement::Sandbox(SandboxMode::WorkspaceWrite));
+        let child = child_session_permissions(&parent, &sandboxed);
+        assert_eq!(child.axes, axes);
+        assert!(child.sandbox_active, "the executor decides confinement");
+        assert_eq!(child.effective_sandbox_mode(), SandboxMode::WorkspaceWrite);
     }
 
     #[tokio::test]
@@ -4430,7 +5000,7 @@ mod tool_alignment_tests {
             PermissionRules::empty(),
             false,
         );
-        permissions.plan.activate(&mut permissions.preset);
+        permissions.enter_plan();
         let mut allowed = HashSet::new();
         authorize(
             &tool_call("read", json!({"path": "src/main.rs"})),
@@ -4534,10 +5104,13 @@ mod tool_alignment_tests {
                     Ok(_) => panic!("{name} was authorized in {mode} mode without a frontend"),
                     Err(error) => error,
                 };
-                let expected = if mode == PermissionMode::Ask {
-                    "requires permission"
-                } else {
+                // The read-only sandbox denies file writes outright. Shell
+                // calls run or ask according to the approval policy, so
+                // without a sandbox they need the human prompt.
+                let expected = if mode == PermissionMode::ReadOnly && name == "write" {
                     "read-only"
+                } else {
+                    "requires permission"
                 };
                 assert!(
                     error.to_string().contains(expected),
@@ -5151,7 +5724,10 @@ mod subagent_sync_tests {
             root,
             &workspace,
             &executor,
-            PermissionMode::Allow,
+            super::ChildPermission {
+                axes: crate::permissions::PermissionPreset::FullAccess.axes(),
+                rules: PermissionRules::empty(),
+            },
             None,
             &mut HashSet::new(),
             &config,

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     CancellationToken,
+    permissions::is_protected_path,
     tool_fs::{ToolPath, ToolWalkStreamEvent, ToolWorkspace},
 };
 use anyhow::{Context, Result, bail};
@@ -67,6 +68,13 @@ pub(super) async fn grep_files(
         .file_system
         .resolve_existing(&workspace.root, input_path)
         .await?;
+    // The policy sees only the request string, so a symlink such as
+    // `evil -> .env` reaches the protected file after resolution. A search
+    // reports no matches rather than reading it, like a protected file found
+    // during a walk.
+    if is_protected_path(Path::new(search_path.as_str())) {
+        return Ok(("No matches found".to_owned(), None));
+    }
     let path_is_directory = workspace.file_system.is_directory(&search_path).await?;
     let mut walk_truncated = false;
     let mut files: BoxStream<'_, Result<GrepWalkEvent>> = if path_is_directory {
@@ -78,7 +86,16 @@ pub(super) async fn grep_files(
         );
         Box::pin(walk.map(move |event| {
             event.map(|event| match event {
-                ToolWalkStreamEvent::Entry(entry) if !entry.is_directory && !entry.is_symlink => {
+                // The walk starts at the canonical search root and never
+                // follows symlinks, so an entry's path carries the real
+                // components: a protected `.env` or `.git` shows up here even
+                // when it was reached through an alias. Skip it instead of
+                // reading it.
+                ToolWalkStreamEvent::Entry(entry)
+                    if !entry.is_directory
+                        && !entry.is_symlink
+                        && !is_protected_path(Path::new(entry.path.as_str())) =>
+                {
                     let matches_glob = glob.is_none_or(|glob| {
                         let candidate = if glob.match_basename {
                             entry

@@ -142,12 +142,14 @@ use vanora_protocol::{
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_SESSION_HISTORY_PAGE_ENTRIES, MAX_WEBSOCKET_MESSAGE_BYTES,
     PermissionDecision as RpcPermissionDecision, PermissionPreset as RpcPermissionPreset,
-    PlanDecision as RpcPlanDecision, QueuedInputResult, RpcCommand, RpcCycleDirection,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
+    PermissionSettings as RpcPermissionSettings, PlanDecision as RpcPlanDecision,
+    QueuedInputResult, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
+    RpcQueueMode, RpcThinkingLevel,
 };
 use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
 pub(crate) use draw::*;
+pub(crate) use pickers::{permission_settings, permission_settings_description};
 pub use run::run;
 /// Whether `grapheme` is one of the characters that keep a double-click selection in one word.
 pub(crate) use selection::*;

@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -26,10 +26,11 @@ use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
     GetMessagesResult, GetSessionStatsResult, InteractionKind, InteractionReplyStatus,
     InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
-    InteractionResolvedType, InteractionResponse, MAX_RPC_TREE_JSON_DEPTH, RpcCommand,
-    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcThinkingLevel, SessionStatsTokens, StreamingBehavior, SwitchSessionResult,
-    parse_input_record, serialize_jsonl_record,
+    InteractionResolvedType, InteractionResponse, MAX_RPC_TREE_JSON_DEPTH,
+    PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand, RpcCycleDirection,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel,
+    SessionStatsTokens, StreamingBehavior, SwitchSessionResult, parse_input_record,
+    serialize_jsonl_record,
 };
 
 use crate::TaskNotificationTracker;
@@ -68,6 +69,10 @@ struct JsonlRpcSessionState {
     auto_retry_enabled: bool,
     goal: serde_json::Value,
     todos: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission_preset: Option<RpcPermissionPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission: Option<PermissionSettings>,
 }
 
 #[derive(Default)]
@@ -686,7 +691,121 @@ fn core_permission_preset(
         vanora_protocol::PermissionPreset::ReadOnly => {
             vanora_core::permissions::PermissionPreset::ReadOnly
         }
+        vanora_protocol::PermissionPreset::Custom => {
+            vanora_core::permissions::PermissionPreset::Custom
+        }
     }
+}
+
+/// The core preset a `set_permission_preset` command may apply.
+///
+/// The `custom` label carries no bundle of its own, so applying it would
+/// silently overwrite the caller's axes with defaults; a client that wants
+/// individual axes must send `set_permissions` instead.
+fn permission_preset_from_command(
+    preset: vanora_protocol::PermissionPreset,
+) -> Result<vanora_core::permissions::PermissionPreset> {
+    if preset == vanora_protocol::PermissionPreset::Custom {
+        bail!(
+            "set_permission_preset cannot apply \"custom\" because it carries no permission bundle; send set_permissions with explicit axes instead"
+        );
+    }
+    Ok(core_permission_preset(preset))
+}
+
+fn rpc_permission_preset(
+    preset: vanora_core::permissions::PermissionPreset,
+) -> RpcPermissionPreset {
+    match preset {
+        vanora_core::permissions::PermissionPreset::AskForApproval => {
+            RpcPermissionPreset::AskForApproval
+        }
+        vanora_core::permissions::PermissionPreset::ApproveForMe => {
+            RpcPermissionPreset::ApproveForMe
+        }
+        vanora_core::permissions::PermissionPreset::FullAccess => RpcPermissionPreset::FullAccess,
+        vanora_core::permissions::PermissionPreset::ReadOnly => RpcPermissionPreset::ReadOnly,
+        vanora_core::permissions::PermissionPreset::Custom => RpcPermissionPreset::Custom,
+    }
+}
+
+fn core_sandbox_mode(mode: vanora_protocol::SandboxMode) -> vanora_core::permissions::SandboxMode {
+    match mode {
+        vanora_protocol::SandboxMode::ReadOnly => vanora_core::permissions::SandboxMode::ReadOnly,
+        vanora_protocol::SandboxMode::WorkspaceWrite => {
+            vanora_core::permissions::SandboxMode::WorkspaceWrite
+        }
+        vanora_protocol::SandboxMode::DangerFullAccess => {
+            vanora_core::permissions::SandboxMode::DangerFullAccess
+        }
+    }
+}
+
+fn rpc_sandbox_mode(mode: vanora_core::permissions::SandboxMode) -> vanora_protocol::SandboxMode {
+    match mode {
+        vanora_core::permissions::SandboxMode::ReadOnly => vanora_protocol::SandboxMode::ReadOnly,
+        vanora_core::permissions::SandboxMode::WorkspaceWrite => {
+            vanora_protocol::SandboxMode::WorkspaceWrite
+        }
+        vanora_core::permissions::SandboxMode::DangerFullAccess => {
+            vanora_protocol::SandboxMode::DangerFullAccess
+        }
+    }
+}
+
+fn core_approval_policy(
+    policy: vanora_protocol::ApprovalPolicy,
+) -> vanora_core::permissions::ApprovalPolicy {
+    match policy {
+        vanora_protocol::ApprovalPolicy::OnRequest => {
+            vanora_core::permissions::ApprovalPolicy::OnRequest
+        }
+        vanora_protocol::ApprovalPolicy::Never => vanora_core::permissions::ApprovalPolicy::Never,
+    }
+}
+
+fn rpc_approval_policy(
+    policy: vanora_core::permissions::ApprovalPolicy,
+) -> vanora_protocol::ApprovalPolicy {
+    match policy {
+        vanora_core::permissions::ApprovalPolicy::OnRequest => {
+            vanora_protocol::ApprovalPolicy::OnRequest
+        }
+        vanora_core::permissions::ApprovalPolicy::Never => vanora_protocol::ApprovalPolicy::Never,
+    }
+}
+
+fn rpc_permission_settings(axes: vanora_core::permissions::PermissionAxes) -> PermissionSettings {
+    PermissionSettings {
+        sandbox_mode: rpc_sandbox_mode(axes.sandbox_mode),
+        approval_policy: rpc_approval_policy(axes.approval),
+        auto_review: axes.auto_review,
+    }
+}
+
+/// Start from the preset when the client supplied one, then apply the explicit
+/// axes on top.
+fn apply_permission_settings(
+    agent: &mut AgentSession,
+    preset: Option<vanora_protocol::PermissionPreset>,
+    sandbox_mode: Option<vanora_protocol::SandboxMode>,
+    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
+    auto_review: Option<bool>,
+) -> Result<()> {
+    let mut axes = match preset {
+        Some(preset) => core_permission_preset(preset).axes(),
+        None => agent.permission_axes(),
+    };
+    if let Some(mode) = sandbox_mode {
+        axes.sandbox_mode = core_sandbox_mode(mode);
+    }
+    if let Some(policy) = approval_policy {
+        axes.approval = core_approval_policy(policy);
+    }
+    if let Some(auto_review) = auto_review {
+        axes.auto_review = auto_review;
+    }
+    agent.set_permission_axes(axes)
 }
 
 fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
@@ -1230,6 +1349,8 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                                 queue,
                                 true,
                                 None,
+                                None,
+                                None,
                             )
                         }).expect("matched session read command");
                         write_response(output, response)?;
@@ -1477,12 +1598,44 @@ async fn handle_idle_command(
             Err(error) => write_failure(output, id, "set_plan", format!("{error:#}")),
         },
         RpcCommand::SetPermissionPreset { id, preset } => {
-            agent.set_permission_preset(core_permission_preset(preset));
-            write_response(
-                output,
-                RpcResponse::success(id, "set_permission_preset", None),
-            )
+            let result = permission_preset_from_command(preset)
+                .and_then(|preset| agent.set_permission_preset(preset));
+            match result {
+                Ok(()) => write_response(
+                    output,
+                    RpcResponse::success(id, "set_permission_preset", None),
+                ),
+                Err(error) => {
+                    write_failure(output, id, "set_permission_preset", format!("{error:#}"))
+                }
+            }
         }
+        RpcCommand::SetPermissions {
+            id,
+            preset,
+            sandbox_mode,
+            approval_policy,
+            auto_review,
+        } => match apply_permission_settings(
+            agent,
+            preset,
+            sandbox_mode,
+            approval_policy,
+            auto_review,
+        ) {
+            Ok(()) => write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "set_permissions",
+                    Some(json!({
+                        "preset": rpc_permission_preset(agent.permission_preset()),
+                        "permission": rpc_permission_settings(agent.permission_axes()),
+                    })),
+                ),
+            ),
+            Err(error) => write_failure(output, id, "set_permissions", format!("{error:#}")),
+        },
         RpcCommand::ExportHtml { id, output_path } => {
             let reader = agent.session_read_handle();
             write_export_html_response(output, id, output_path.as_deref(), reader.as_ref())
@@ -1544,6 +1697,8 @@ async fn handle_idle_command(
                 queue,
                 false,
                 agent.context_usage(),
+                Some(rpc_permission_preset(agent.permission_preset())),
+                Some(rpc_permission_settings(agent.permission_axes())),
             )
             .expect("matched session read command"),
         ),
@@ -2084,6 +2239,13 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             "permission changes are unavailable while a turn is running; wait for it to finish"
                 .to_owned(),
         ),
+        RpcCommand::SetPermissions { id, .. } => write_failure(
+            output,
+            id,
+            "set_permissions",
+            "permission changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
         RpcCommand::ExportHtml { id, output_path } => {
             write_export_html_response(output, id, output_path.as_deref(), session_reader)
         }
@@ -2245,7 +2407,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => write_response(
             output,
-            session_read_response(&command, session_reader, queue, false, None)
+            session_read_response(&command, session_reader, queue, false, None, None, None)
                 .expect("matched session read command"),
         ),
     }
@@ -2257,6 +2419,8 @@ fn session_read_response(
     queue: &AgentQueueHandle,
     is_compacting: bool,
     context_usage: Option<serde_json::Value>,
+    permission_preset: Option<RpcPermissionPreset>,
+    permission: Option<PermissionSettings>,
 ) -> Option<RpcResponse> {
     let is_compacting = is_compacting || reader.is_some_and(SessionReadHandle::is_compacting);
     let (id, command_name, result) = match command {
@@ -2300,6 +2464,8 @@ fn session_read_response(
                         auto_retry_enabled: snapshot.auto_retry_enabled,
                         goal: snapshot.goal,
                         todos: snapshot.todos,
+                        permission_preset,
+                        permission,
                     })?)
                 }),
             )
@@ -2739,6 +2905,18 @@ mod tests {
         ] {
             assert_eq!(core_permission_preset(rpc), core);
         }
+    }
+
+    #[test]
+    fn preset_commands_reject_the_custom_label() {
+        let error = permission_preset_from_command(vanora_protocol::PermissionPreset::Custom)
+            .expect_err("custom carries no permission bundle");
+        assert!(error.to_string().contains("set_permissions"), "{error}");
+        assert_eq!(
+            permission_preset_from_command(vanora_protocol::PermissionPreset::ReadOnly)
+                .expect("a bundle preset maps"),
+            vanora_core::permissions::PermissionPreset::ReadOnly
+        );
     }
 
     #[test]

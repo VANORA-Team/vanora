@@ -1115,7 +1115,26 @@ fn core_permission_preset(
         vanora_protocol::PermissionPreset::ReadOnly => {
             vanora_core::permissions::PermissionPreset::ReadOnly
         }
+        vanora_protocol::PermissionPreset::Custom => {
+            vanora_core::permissions::PermissionPreset::Custom
+        }
     }
+}
+
+/// The core preset a `set_permission_preset` command may apply.
+///
+/// The `custom` label carries no bundle of its own, so applying it would
+/// silently overwrite the caller's axes with defaults; a client that wants
+/// individual axes must send `set_permissions` instead.
+fn permission_preset_from_command(
+    preset: vanora_protocol::PermissionPreset,
+) -> anyhow::Result<vanora_core::permissions::PermissionPreset> {
+    if preset == vanora_protocol::PermissionPreset::Custom {
+        anyhow::bail!(
+            "set_permission_preset cannot apply \"custom\" because it carries no permission bundle; send set_permissions with explicit axes instead"
+        );
+    }
+    Ok(core_permission_preset(preset))
 }
 
 fn rpc_permission_preset(
@@ -1134,7 +1153,91 @@ fn rpc_permission_preset(
         vanora_core::permissions::PermissionPreset::ReadOnly => {
             vanora_protocol::PermissionPreset::ReadOnly
         }
+        vanora_core::permissions::PermissionPreset::Custom => {
+            vanora_protocol::PermissionPreset::Custom
+        }
     }
+}
+
+fn core_sandbox_mode(mode: vanora_protocol::SandboxMode) -> vanora_core::permissions::SandboxMode {
+    match mode {
+        vanora_protocol::SandboxMode::ReadOnly => vanora_core::permissions::SandboxMode::ReadOnly,
+        vanora_protocol::SandboxMode::WorkspaceWrite => {
+            vanora_core::permissions::SandboxMode::WorkspaceWrite
+        }
+        vanora_protocol::SandboxMode::DangerFullAccess => {
+            vanora_core::permissions::SandboxMode::DangerFullAccess
+        }
+    }
+}
+
+fn rpc_sandbox_mode(mode: vanora_core::permissions::SandboxMode) -> vanora_protocol::SandboxMode {
+    match mode {
+        vanora_core::permissions::SandboxMode::ReadOnly => vanora_protocol::SandboxMode::ReadOnly,
+        vanora_core::permissions::SandboxMode::WorkspaceWrite => {
+            vanora_protocol::SandboxMode::WorkspaceWrite
+        }
+        vanora_core::permissions::SandboxMode::DangerFullAccess => {
+            vanora_protocol::SandboxMode::DangerFullAccess
+        }
+    }
+}
+
+fn core_approval_policy(
+    policy: vanora_protocol::ApprovalPolicy,
+) -> vanora_core::permissions::ApprovalPolicy {
+    match policy {
+        vanora_protocol::ApprovalPolicy::OnRequest => {
+            vanora_core::permissions::ApprovalPolicy::OnRequest
+        }
+        vanora_protocol::ApprovalPolicy::Never => vanora_core::permissions::ApprovalPolicy::Never,
+    }
+}
+
+fn rpc_approval_policy(
+    policy: vanora_core::permissions::ApprovalPolicy,
+) -> vanora_protocol::ApprovalPolicy {
+    match policy {
+        vanora_core::permissions::ApprovalPolicy::OnRequest => {
+            vanora_protocol::ApprovalPolicy::OnRequest
+        }
+        vanora_core::permissions::ApprovalPolicy::Never => vanora_protocol::ApprovalPolicy::Never,
+    }
+}
+
+fn rpc_permission_settings(
+    axes: vanora_core::permissions::PermissionAxes,
+) -> vanora_protocol::PermissionSettings {
+    vanora_protocol::PermissionSettings {
+        sandbox_mode: rpc_sandbox_mode(axes.sandbox_mode),
+        approval_policy: rpc_approval_policy(axes.approval),
+        auto_review: axes.auto_review,
+    }
+}
+
+/// Start from the preset when the client supplied one, then apply the explicit
+/// axes on top.
+fn apply_permission_settings(
+    agent: &mut AgentSession,
+    preset: Option<vanora_protocol::PermissionPreset>,
+    sandbox_mode: Option<vanora_protocol::SandboxMode>,
+    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
+    auto_review: Option<bool>,
+) -> anyhow::Result<()> {
+    let mut axes = match preset {
+        Some(preset) => core_permission_preset(preset).axes(),
+        None => agent.permission_axes(),
+    };
+    if let Some(mode) = sandbox_mode {
+        axes.sandbox_mode = core_sandbox_mode(mode);
+    }
+    if let Some(policy) = approval_policy {
+        axes.approval = core_approval_policy(policy);
+    }
+    if let Some(auto_review) = auto_review {
+        axes.auto_review = auto_review;
+    }
+    agent.set_permission_axes(axes)
 }
 
 fn core_cycle_direction(direction: RpcCycleDirection) -> ModelCycleDirection {
@@ -1413,15 +1516,46 @@ async fn handle_idle_command(
             Err(error) => Ok(Some(failure(id, "set_plan", format!("{error:#}")))),
         },
         RpcCommand::SetPermissionPreset { id, preset } => {
-            agent.set_permission_preset(core_permission_preset(preset));
-            Ok(Some(success(
-                id,
-                "set_permission_preset",
-                Some(json!({
-                    "preset": rpc_permission_preset(agent.permission_preset())
-                })),
-            )))
+            let result = permission_preset_from_command(preset)
+                .and_then(|preset| agent.set_permission_preset(preset));
+            match result {
+                Ok(()) => Ok(Some(success(
+                    id,
+                    "set_permission_preset",
+                    Some(json!({
+                        "preset": rpc_permission_preset(agent.permission_preset())
+                    })),
+                ))),
+                Err(error) => Ok(Some(failure(
+                    id,
+                    "set_permission_preset",
+                    format!("{error:#}"),
+                ))),
+            }
         }
+        RpcCommand::SetPermissions {
+            id,
+            preset,
+            sandbox_mode,
+            approval_policy,
+            auto_review,
+        } => match apply_permission_settings(
+            agent,
+            preset,
+            sandbox_mode,
+            approval_policy,
+            auto_review,
+        ) {
+            Ok(()) => Ok(Some(success(
+                id,
+                "set_permissions",
+                Some(json!({
+                    "preset": rpc_permission_preset(agent.permission_preset()),
+                    "permission": rpc_permission_settings(agent.permission_axes()),
+                })),
+            ))),
+            Err(error) => Ok(Some(failure(id, "set_permissions", format!("{error:#}")))),
+        },
         RpcCommand::ExportHtml { id, output_path } => {
             let reader = agent.session_read_handle();
             match reader
@@ -1474,6 +1608,7 @@ async fn handle_idle_command(
                 plan: serde_json::to_value(agent.plan_state())
                     .map_err(|error| format!("serialize plan state: {error}"))?,
                 permission_preset: Some(rpc_permission_preset(agent.permission_preset())),
+                permission: Some(rpc_permission_settings(agent.permission_axes())),
             };
             let data = serde_json::to_value(state)
                 .map_err(|error| format!("serialize session state: {error}"))?;
@@ -2011,6 +2146,13 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             "permission changes are unavailable while a turn is running; wait for it to finish"
                 .to_owned(),
         ),
+        RpcCommand::SetPermissions { id, .. } => send_failure(
+            response,
+            id,
+            "set_permissions",
+            "permission changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
         RpcCommand::ExportHtml { id, output_path } => {
             send_export_html_response(response, id, output_path.as_deref(), session_reader)
         }
@@ -2264,6 +2406,7 @@ fn session_state_from_snapshot(
         todos: snapshot.todos.clone(),
         plan: snapshot.plan.clone(),
         permission_preset: None,
+        permission: None,
     }
 }
 
@@ -2473,4 +2616,41 @@ fn into_pi_compatible_session_entry(mut entry: serde_json::Value) -> serde_json:
         }
     }
     entry
+}
+
+#[cfg(test)]
+mod permission_preset_tests {
+    use super::*;
+
+    #[test]
+    fn preset_commands_reject_the_custom_label() {
+        let error = permission_preset_from_command(vanora_protocol::PermissionPreset::Custom)
+            .expect_err("custom carries no permission bundle");
+        let message = format!("{error:#}");
+        assert!(message.contains("set_permissions"), "{message}");
+
+        for (rpc, core) in [
+            (
+                vanora_protocol::PermissionPreset::AskForApproval,
+                vanora_core::permissions::PermissionPreset::AskForApproval,
+            ),
+            (
+                vanora_protocol::PermissionPreset::ApproveForMe,
+                vanora_core::permissions::PermissionPreset::ApproveForMe,
+            ),
+            (
+                vanora_protocol::PermissionPreset::FullAccess,
+                vanora_core::permissions::PermissionPreset::FullAccess,
+            ),
+            (
+                vanora_protocol::PermissionPreset::ReadOnly,
+                vanora_core::permissions::PermissionPreset::ReadOnly,
+            ),
+        ] {
+            assert_eq!(
+                permission_preset_from_command(rpc).expect("a bundle preset maps"),
+                core
+            );
+        }
+    }
 }

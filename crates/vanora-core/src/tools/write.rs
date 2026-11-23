@@ -1,6 +1,6 @@
 //! `write` tool: file creation and overwrite.
 
-use super::string_arg;
+use super::{ensure_target_not_protected, string_arg};
 use crate::{CancellationToken, tool_fs::ToolWorkspace};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -17,6 +17,7 @@ pub(super) async fn write_file(
         .file_system
         .resolve_for_write(&workspace.root, path_arg)
         .await?;
+    ensure_target_not_protected(&path)?;
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }

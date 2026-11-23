@@ -14,6 +14,7 @@ use crate::lsp::protocol::{Diagnostic, Position, Range};
 use crate::lsp::server::{ServerHandle, WorkspaceLsp};
 use crate::lsp::uri::uri_to_path;
 use crate::tool_fs::{ToolPath, ToolWorkspace};
+use crate::tools::ensure_target_not_protected;
 
 const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LOCATION_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -369,6 +370,10 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {
 
 async fn prepare_file(workspace: &ToolWorkspace, input: &str) -> Result<(PathBuf, String)> {
     let tool_path = workspace.resolve_for_read(input).await?;
+    // A symlink or aliased path can resolve inside the workspace to a
+    // protected `.env` or `.git` target; the request string alone cannot show
+    // that, so the resolved path is checked before the file is read.
+    ensure_target_not_protected(&tool_path)?;
     let Some(path) = workspace.file_system.local_path(&tool_path) else {
         bail!("the lsp tools require a local workspace");
     };
@@ -519,6 +524,11 @@ fn format_location(
 }
 
 fn read_text_for_positions(path: &Path) -> Option<String> {
+    // A server-supplied location is display-only, but it still reads file
+    // contents, so it follows the same protected-path rule as the read tool.
+    if crate::permissions::is_protected_path(path) {
+        return None;
+    }
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_LOCATION_FILE_BYTES {
         return None;
@@ -878,6 +888,24 @@ mod tests {
     }
 
     #[test]
+    fn position_reads_skip_protected_paths() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".git")).unwrap();
+        fs::write(root.path().join(".env"), "SECRET=1\n").unwrap();
+        fs::write(root.path().join(".git/config"), "[core]\n").unwrap();
+        fs::write(root.path().join("notes.txt"), "hello\n").unwrap();
+        assert_eq!(read_text_for_positions(&root.path().join(".env")), None);
+        assert_eq!(
+            read_text_for_positions(&root.path().join(".git/config")),
+            None
+        );
+        assert_eq!(
+            read_text_for_positions(&root.path().join("notes.txt")),
+            Some("hello\n".to_owned())
+        );
+    }
+
+    #[test]
     fn formats_workspace_relative_locations() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("src")).unwrap();
@@ -1052,6 +1080,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("no LSP server is configured"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_file_rejects_symlinked_protected_targets() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(root.join("notes.txt"), "hello\n").unwrap();
+        symlink(".env", root.join("evil")).unwrap();
+        symlink(".git", root.join("gitsym")).unwrap();
+
+        let workspace = workspace(&root);
+        // Full access is the strictest bypass attempt: protected paths stay
+        // denied whatever the axes allow.
+        workspace.set_file_access(true, true);
+
+        for path in ["evil", "gitsym/HEAD"] {
+            let error = prepare_file(&workspace, path)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("lsp must refuse the protected target {path}"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("path is protected by permission policy"),
+                "{path}: {error}"
+            );
+        }
+        let (_, text) = prepare_file(&workspace, "notes.txt").await?;
+        assert_eq!(text, "hello\n");
+        Ok(())
     }
 
     #[tokio::test]

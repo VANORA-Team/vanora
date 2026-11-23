@@ -31,6 +31,9 @@ mod session_initialization_tests {
             thinking_selection: ThinkingSelection::Unspecified,
             permission_mode: Default::default(),
             permission_preset: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            auto_review: None,
             tool_execution_mode: Default::default(),
             mcp: Default::default(),
             scoped_models: Vec::new(),
@@ -241,6 +244,10 @@ module.exports = function (vanora) {
         let full = AgentSession::new(config).unwrap();
         assert!(full.tool_workspace.resolve_for_read(&outside).await.is_ok());
 
+        assert!(full.permission.file_access().write_outside);
+
+        // Reads follow the sandbox's read view, which sees the host read-only,
+        // so only writes stay inside the workspace boundary.
         let mut confined_config = run_config(&root);
         confined_config.permission_preset = Some(PermissionPreset::AskForApproval);
         let confined = AgentSession::new(confined_config).unwrap();
@@ -249,8 +256,17 @@ module.exports = function (vanora) {
                 .tool_workspace
                 .resolve_for_read(&outside)
                 .await
-                .is_err()
+                .is_ok()
         );
+        // On-request can grant an outside write at the moment it is asked for.
+        assert!(confined.permission.file_access().write_outside);
+
+        // `never` has no mechanism to grant one, so the workspace boundary holds.
+        let mut never_config = run_config(&root);
+        never_config.sandbox_mode = Some(SandboxMode::WorkspaceWrite);
+        never_config.approval_policy = Some(crate::permissions::ApprovalPolicy::Never);
+        let never = AgentSession::new(never_config).unwrap();
+        assert!(!never.permission.file_access().write_outside);
     }
 
     #[test]
@@ -536,7 +552,9 @@ module.exports = function (vanora) {
 
         session.apply_plan_action(&json!({"action": "on"})).unwrap();
         assert!(session.plan_state().is_active());
-        assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
+        // Plan mode narrows only the sandbox mode; approve-for-me's automatic
+        // review leaves axes that match no bundle.
+        assert_eq!(session.permission_preset(), PermissionPreset::Custom);
         session
             .apply_plan_action(&json!({"action": "set", "plan": "1. Add the gate"}))
             .unwrap();
@@ -547,7 +565,12 @@ module.exports = function (vanora) {
         let mut resumed = AgentSession::resume(config, store.clone(), id).unwrap();
         assert!(resumed.plan_state().is_active());
         assert_eq!(resumed.plan_state().plan(), Some("1. Add the gate"));
-        assert_eq!(resumed.permission_preset(), PermissionPreset::ReadOnly);
+        assert_eq!(resumed.permission_preset(), PermissionPreset::Custom);
+        assert_eq!(
+            resumed.sandbox_mode(),
+            SandboxMode::ReadOnly,
+            "the active plan still narrows the sandbox"
+        );
 
         resumed
             .apply_plan_action(&json!({"action": "off"}))
@@ -575,6 +598,45 @@ module.exports = function (vanora) {
         assert_eq!(
             resumed_inactive.permission_preset(),
             PermissionPreset::ApproveForMe
+        );
+    }
+
+    #[test]
+    fn legacy_plan_state_resumes_without_a_permission_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::AskForApproval);
+        let session =
+            AgentSession::create_with_id(config.clone(), store.clone(), SessionId::new()).unwrap();
+        session.persist_pending_for_test().unwrap();
+        let id = session.session_id().unwrap();
+        drop(session);
+        // Sessions written before the previous sandbox mode was recorded keep
+        // only the preset the plan narrowed.
+        store
+            .append(
+                id,
+                "plan_state",
+                json!({"active": true, "previousPreset": "ask-for-approval"}),
+            )
+            .unwrap();
+
+        let mut resumed = AgentSession::resume(config, store, id).unwrap();
+        assert!(resumed.plan_state().is_active());
+        assert_eq!(resumed.sandbox_mode(), SandboxMode::ReadOnly);
+
+        resumed
+            .apply_plan_action(&json!({"action": "off"}))
+            .unwrap();
+        assert_eq!(
+            resumed.sandbox_mode(),
+            SandboxMode::WorkspaceWrite,
+            "leaving a legacy plan restores the mode it narrowed"
+        );
+        assert_eq!(
+            resumed.permission_preset(),
+            PermissionPreset::AskForApproval
         );
     }
 
@@ -623,24 +685,98 @@ module.exports = function (vanora) {
     }
 
     #[test]
+    fn permission_axes_persist_and_resume_over_the_starting_preset() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let mut session =
+            AgentSession::create_with_id(config, store.clone(), SessionId::new()).unwrap();
+        session.persist_pending_for_test().unwrap();
+        session
+            .set_permission_axes(crate::permissions::PermissionAxes::new(
+                SandboxMode::WorkspaceWrite,
+                crate::permissions::ApprovalPolicy::Never,
+            ))
+            .unwrap();
+        let id = session.session_id().unwrap();
+        drop(session);
+
+        // A different starting preset must not overwrite the recorded axes.
+        let mut resume_config = run_config(directory.path());
+        resume_config.permission_preset = Some(PermissionPreset::FullAccess);
+        let resumed = AgentSession::resume(resume_config, store, id).unwrap();
+        assert_eq!(resumed.permission_preset(), PermissionPreset::Custom);
+        assert_eq!(
+            resumed.approval_policy(),
+            crate::permissions::ApprovalPolicy::Never
+        );
+        assert_eq!(resumed.sandbox_mode(), SandboxMode::WorkspaceWrite);
+    }
+
+    #[test]
     fn set_permission_preset_switches_the_executor_sandbox_mode() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());
         config.permission_preset = Some(PermissionPreset::AskForApproval);
         let mut session = AgentSession::new(config).unwrap();
 
-        session.set_permission_preset(PermissionPreset::ReadOnly);
+        session
+            .set_permission_preset(PermissionPreset::ReadOnly)
+            .unwrap();
         assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
         assert_eq!(session.permission_mode, PermissionMode::ReadOnly);
         assert_eq!(session.command_executor_sandbox_mode, SandboxMode::ReadOnly);
 
-        session.set_permission_preset(PermissionPreset::FullAccess);
+        session
+            .set_permission_preset(PermissionPreset::FullAccess)
+            .unwrap();
         assert_eq!(session.permission_preset(), PermissionPreset::FullAccess);
         assert_eq!(session.permission_mode, PermissionMode::Allow);
         assert_eq!(
             session.command_executor_sandbox_mode,
             SandboxMode::DangerFullAccess
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_write_with_never_axes_denies_an_outside_write_without_a_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::AskForApproval);
+        let mut session = AgentSession::new(config).unwrap();
+
+        session
+            .set_permission_axes(crate::permissions::PermissionAxes::new(
+                SandboxMode::WorkspaceWrite,
+                crate::permissions::ApprovalPolicy::Never,
+            ))
+            .unwrap();
+        assert_eq!(session.permission_preset(), PermissionPreset::Custom);
+        assert_eq!(
+            session.approval_policy(),
+            crate::permissions::ApprovalPolicy::Never
+        );
+        let call = crate::model::ToolCall {
+            id: "call-write-outside".to_owned(),
+            name: "write".to_owned(),
+            input: json!({"path": "/tmp/outside.txt", "content": "x"}),
+            arguments_error: None,
+        };
+        let mut allowed = std::collections::HashSet::new();
+        let error = match crate::tools::authorize(
+            &call,
+            &mut session.permission,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("`never` must refuse an outside write instead of asking"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("never"), "{error:?}");
     }
 
     #[tokio::test]

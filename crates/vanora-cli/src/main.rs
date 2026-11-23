@@ -115,6 +115,25 @@ struct RuntimeArgs {
     )]
     permission_preset: Option<String>,
 
+    /// Sandbox mode: read-only, workspace-write, or danger-full-access. This axis
+    /// is independent of the approval policy; explicit values override
+    /// --permission-preset.
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = ["read-only", "workspace-write", "danger-full-access"]
+    )]
+    sandbox_mode: Option<String>,
+
+    /// Approval policy: on-request or never. It only decides whether a call that
+    /// leaves the sandbox may ask; explicit values override --permission-preset.
+    #[arg(long, value_name = "POLICY", value_parser = ["on-request", "never"])]
+    approval_policy: Option<String>,
+
+    /// Send calls that leave the sandbox to automatic review before asking.
+    #[arg(long)]
+    auto_review: bool,
+
     /// Provider credential. Falls back to the provider-specific environment variable.
     #[arg(long)]
     api_key: Option<String>,
@@ -1894,6 +1913,19 @@ async fn build_run_config(
             .map(str::parse)
             .transpose()
             .map_err(|error| anyhow::anyhow!("{error}"))?, // validated by the clap value parser above
+        sandbox_mode: args
+            .sandbox_mode
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+        approval_policy: args
+            .approval_policy
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+        auto_review: args.auto_review.then_some(true),
         tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: vanora_core::McpConfig::load_for_project(&project_root)?,
         scoped_models,
