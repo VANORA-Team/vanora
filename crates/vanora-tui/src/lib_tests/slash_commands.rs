@@ -6,8 +6,8 @@ use super::*;
 fn prompt_template_and_skill_items_join_slash_autocomplete() {
     let resources = vec![
         PromptAutocompleteItem {
-            value: "plan".to_owned(),
-            label: "/plan".to_owned(),
+            value: "plan-review".to_owned(),
+            label: "/plan-review".to_owned(),
             description: "Plan work before editing".to_owned(),
             is_directory: false,
         },
@@ -20,7 +20,9 @@ fn prompt_template_and_skill_items_join_slash_autocomplete() {
     ];
     let matches = prompt_command_suggestions("pl", RunState::Editing, &resources);
     assert!(matches.iter().any(|item| {
-        item.value == "plan" && item.label == "/plan" && item.description.contains("Plan work")
+        item.value == "plan-review"
+            && item.label == "/plan-review"
+            && item.description.contains("Plan work")
     }));
 
     let matches = prompt_command_suggestions("skill:", RunState::Editing, &resources);
@@ -329,6 +331,25 @@ fn slash_autocomplete_includes_settings_import_and_reload() {
             .iter()
             .any(|item| item.value == "reload" && item.label == "/reload")
     );
+}
+
+#[test]
+fn slash_autocomplete_includes_orchestration_and_diagnostic_commands() {
+    let editing = prompt_command_suggestions("", RunState::Editing, &[]);
+    let running = prompt_command_suggestions("", RunState::Running, &[]);
+    for items in [&editing, &running] {
+        for name in ["sidebar", "tasks", "team", "workflows"] {
+            let label = format!("/{name}");
+            assert!(items.iter().any(|item| item.label == label), "{label}");
+        }
+    }
+    for name in ["debug", "plan", "think"] {
+        assert!(editing.iter().any(|item| item.value == name), "/{name}");
+        assert!(!running.iter().any(|item| item.value == name), "/{name}");
+    }
+    for name in ["follow-up", "steer"] {
+        assert!(running.iter().any(|item| item.value == name), "/{name}");
+    }
 }
 
 #[test]

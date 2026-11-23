@@ -1416,136 +1416,167 @@ pub(crate) fn prompt_command_suggestions(
     state: RunState,
     resource_items: &[PromptAutocompleteItem],
 ) -> Vec<PromptAutocompleteItem> {
-    const COMMANDS: &[(&str, &str, &str, bool)] = &[
+    enum Availability {
+        Editing,
+        Running,
+        Both,
+    }
+
+    use Availability::{Both, Editing, Running};
+
+    // Built-in slash commands in the prompt submission path.
+    const COMMANDS: &[(&str, &str, &str, Availability)] = &[
         (
             "auto-compact",
             "Show or change automatic compaction",
             "on|off",
-            false,
+            Editing,
         ),
         (
             "auto-retry",
             "Show or change automatic retry",
             "on|off",
-            false,
+            Editing,
         ),
         (
             "compact",
             "Manually compact the session context",
             "[instructions]",
-            false,
+            Editing,
         ),
         (
             "clone",
             "Duplicate the current session in a new tab",
             "",
-            false,
+            Editing,
         ),
-        ("copy", "Copy the last assistant message", "", false),
+        ("copy", "Copy the last assistant message", "", Editing),
+        ("debug", "Write TUI diagnostics to a local log", "", Editing),
         (
             "durable",
             "Inspect server Durable tasks (owner only, read-only)",
             "",
-            false,
+            Editing,
         ),
         (
             "export",
             "Export the session as standalone HTML",
             "[path]",
-            false,
+            Editing,
         ),
         (
             "follow-up",
             "Queue a follow-up message while the agent is running",
             "<message>",
-            true,
+            Running,
         ),
-        ("followup", "Alias for /follow-up", "<message>", true),
-        ("fork", "Fork from a previous user message", "", false),
+        ("followup", "Alias for /follow-up", "<message>", Running),
+        ("fork", "Fork from a previous user message", "", Editing),
         (
             "goal",
             "Set, inspect, or change the session goal",
             "<objective>|clear|edit|pause|resume",
-            false,
+            Editing,
         ),
-        ("hotkeys", "Show keyboard shortcuts", "", false),
+        ("hotkeys", "Show keyboard shortcuts", "", Editing),
         (
             "im",
             "Connect Telegram, Discord, Feishu, Lark, or WeCom step by step",
             "[platform]",
-            false,
+            Editing,
         ),
         (
             "image",
             "Attach an image or clear pending attachments",
             "<path>|clear",
-            false,
+            Editing,
         ),
         (
             "import",
             "Import an exported session file and resume it",
             "<path>",
-            false,
+            Editing,
         ),
-        ("login", "Sign in to a provider", "[provider]", false),
+        ("login", "Sign in to a provider", "[provider]", Editing),
         (
             "logout",
             "Remove a provider's stored credentials",
             "[provider]",
-            false,
+            Editing,
         ),
         (
             "model",
             "Switch this tab's model",
             "<provider>/<model-id>",
-            false,
+            Editing,
         ),
-        ("name", "Show or change the session name", "[name]", false),
-        ("new", "Start a new session tab", "", false),
+        ("name", "Show or change the session name", "[name]", Editing),
+        ("new", "Start a new session tab", "", Editing),
         (
             "permissions",
             "Choose the session permission preset",
             "",
-            false,
+            Editing,
         ),
-        ("quit", "Quit Vanora", "", false),
+        (
+            "plan",
+            "Inspect or change plan mode",
+            "[on|off|status|set <plan>]",
+            Editing,
+        ),
+        ("quit", "Quit Vanora", "", Editing),
         (
             "sandbox",
             "Show or manage the OS sandbox for shell commands",
             "status|install|upgrade|reinstall|uninstall|sync|suggest [add]|trust",
-            false,
+            Editing,
         ),
         (
             "reload",
             "Reload settings, themes, prompts, skills, and keybindings",
             "",
-            false,
+            Editing,
         ),
-        ("resume", "Resume a saved session", "[session-id]", false),
+        ("resume", "Resume a saved session", "[session-id]", Editing),
         (
             "scoped-models",
             "Enable or disable models for Ctrl+P cycling",
             "",
-            false,
+            Editing,
         ),
-        ("session", "Show session details and usage", "", false),
-        ("settings", "Show or change session settings", "", false),
-        ("steer", "Steer the current turn", "<message>", true),
-        ("theme", "Choose the TUI theme", "", false),
-        ("todos", "Show the session TODO list", "", false),
-        ("tree", "Open the indented session tree", "", false),
+        ("session", "Show session details and usage", "", Editing),
+        ("settings", "Show or change session settings", "", Editing),
+        (
+            "sidebar",
+            "Open or close the subagent sidebar",
+            "[close]",
+            Both,
+        ),
+        ("steer", "Steer the current turn", "<message>", Running),
+        ("tasks", "Show subagent runs", "[close]", Both),
+        (
+            "team",
+            "View or manage team sessions",
+            "[message <session> <text>|stop <session>|close]",
+            Both,
+        ),
+        ("theme", "Choose the TUI theme", "", Editing),
+        ("think", "Alias for /thinking", "<level>", Editing),
         (
             "thinking",
             "Show or set the thinking level",
             "<level>",
-            false,
+            Editing,
         ),
+        ("todos", "Show the session TODO list", "", Editing),
+        ("tree", "Open the indented session tree", "", Editing),
         (
             "trust",
             "Save project trust decision for future sessions",
             "",
-            false,
+            Editing,
         ),
+        ("workflows", "Show workflow cells", "[close]", Both),
     ];
 
     let builtin_values = COMMANDS
@@ -1554,8 +1585,13 @@ pub(crate) fn prompt_command_suggestions(
         .collect::<HashSet<_>>();
     let items = COMMANDS
         .iter()
-        .filter_map(|(name, description, hint, running_only)| {
-            if (*running_only) != (state == RunState::Running) {
+        .filter_map(|(name, description, hint, availability)| {
+            let available = match availability {
+                Editing => state == RunState::Editing,
+                Running => state == RunState::Running,
+                Both => matches!(state, RunState::Editing | RunState::Running),
+            };
+            if !available {
                 return None;
             }
             let description = if hint.is_empty() {
