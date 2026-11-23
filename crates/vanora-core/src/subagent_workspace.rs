@@ -1083,8 +1083,8 @@ fn copy_submodule_contents(repo_root: &Path, worktree_root: &Path) -> Result<()>
 fn copy_submodule_directory(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)
         .with_context(|| format!("create copied submodule directory {}", to.display()))?;
-    for entry in
-        fs::read_dir(from).with_context(|| format!("read submodule directory {}", from.display()))?
+    for entry in fs::read_dir(from)
+        .with_context(|| format!("read submodule directory {}", from.display()))?
     {
         let entry = entry?;
         let name = entry.file_name();

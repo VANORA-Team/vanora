@@ -1375,7 +1375,9 @@ fn assistant_text_trims_trailing_blank_rows_before_a_tool_card() {
         text_index + 3,
         "pi leaves two blank rows between assistant text and the card: {rows:?}"
     );
-    assert!(rows[text_index + 1..title_index]
-        .iter()
-        .all(|row| row.trim().is_empty()));
+    assert!(
+        rows[text_index + 1..title_index]
+            .iter()
+            .all(|row| row.trim().is_empty())
+    );
 }

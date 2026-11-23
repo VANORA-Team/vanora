@@ -342,7 +342,8 @@ pub(crate) fn handle_tui_sidebar_command(app: &mut App, prompt: &str) -> bool {
             app.show_team = false;
             app.show_todos = false;
             app.show_goal = false;
-            app.status = "Subagent sidebar · ↑/↓ select · Enter preview · s steer · Esc close".to_owned();
+            app.status =
+                "Subagent sidebar · ↑/↓ select · Enter preview · s steer · Esc close".to_owned();
         } else {
             app.status = "No active subagent runs".to_owned();
         }

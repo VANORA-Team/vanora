@@ -125,9 +125,7 @@ pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str
     let known = list(root)?;
     let matches = known
         .iter()
-        .filter(|session| {
-            session.id == target || session.name.as_deref() == Some(target)
-        })
+        .filter(|session| session.id == target || session.name.as_deref() == Some(target))
         .collect::<Vec<_>>();
     let target = match matches.as_slice() {
         [session] => session.id.clone(),

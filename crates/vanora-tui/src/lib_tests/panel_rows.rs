@@ -615,7 +615,6 @@ fn app_with_todos(count: usize) -> App {
     app
 }
 
-
 fn todos_panel_fixtures() -> Vec<(&'static str, App)> {
     let mut scrolled = app_with_todos(12);
     scrolled.todos_scroll_from_bottom = 4;

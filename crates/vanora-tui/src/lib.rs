@@ -122,15 +122,14 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND,
     BackgroundSubagentSnapshot, BackgroundSubagentStatus, BashControlHandle, BashExecutionResult,
     BranchSummaryData, COMPACTION_ENTRY_KIND, CancellationToken, CompactionEntryData,
-    ConfiguredProviderModels, DEFAULT_HTTP_IDLE_TIMEOUT_MS,
-    EntryId, GoalState, GoalStatus, LocalToolFileSystem, ModelConfig, ModelCycleDirection,
-    ModelRecord, NavigateTreeOptions, PermissionMode, PreferredTransport, PromptTemplateCommand,
-    PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent,
-    RunConfig, ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill,
-    SkillCatalog, SubagentStepStatus, TaskCompletionNotificationMode, TaskCompletionOutcome,
-    TeamSession, TeamTask, ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus,
-    ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings, WorkflowCellSnapshot,
-    format_http_idle_timeout,
+    ConfiguredProviderModels, DEFAULT_HTTP_IDLE_TIMEOUT_MS, EntryId, GoalState, GoalStatus,
+    LocalToolFileSystem, ModelConfig, ModelCycleDirection, ModelRecord, NavigateTreeOptions,
+    PermissionMode, PreferredTransport, PromptTemplateCommand, PromptTemplates, ProviderApi,
+    ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig, ScopedModel,
+    SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
+    SubagentStepStatus, TaskCompletionNotificationMode, TaskCompletionOutcome, TeamSession,
+    TeamTask, ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode,
+    ToolFileSystem, ToolPath, VanoraSettings, WorkflowCellSnapshot, format_http_idle_timeout,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -390,9 +389,10 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
             app.team_tasks.len()
         )),
     ])];
-    lines.push(text::line(vec![
-        text::span(theme::fg("accent"), "Sessions"),
-    ]));
+    lines.push(text::line(vec![text::span(
+        theme::fg("accent"),
+        "Sessions",
+    )]));
     if app.team_sessions.is_empty() {
         lines.push(text::line(vec![
             text::plain("  "),
@@ -405,9 +405,7 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
             text::plain(session.id.clone()),
         ]));
     }
-    lines.push(text::line(vec![
-        text::span(theme::fg("accent"), "Tasks"),
-    ]));
+    lines.push(text::line(vec![text::span(theme::fg("accent"), "Tasks")]));
     if app.team_tasks.is_empty() {
         lines.push(text::line(vec![
             text::plain("  "),
@@ -428,13 +426,15 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
         if !task.depends_on.is_empty() {
             lines.push(text::line(vec![
                 text::plain("    "),
-                text::span(theme::fg("dim"), format!("depends: {}", task.depends_on.join(", "))),
+                text::span(
+                    theme::fg("dim"),
+                    format!("depends: {}", task.depends_on.join(", ")),
+                ),
             ]));
         }
     }
     lines
 }
-
 
 #[cfg(test)]
 mod perf_bench;

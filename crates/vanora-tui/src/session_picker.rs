@@ -521,11 +521,8 @@ pub(crate) struct BranchSummaryPicker {
     pub(crate) selected: usize,
 }
 
-pub(crate) const BRANCH_SUMMARY_OPTIONS: [&str; 3] = [
-    "No summary",
-    "Summarize",
-    "Summarize with custom prompt",
-];
+pub(crate) const BRANCH_SUMMARY_OPTIONS: [&str; 3] =
+    ["No summary", "Summarize", "Summarize with custom prompt"];
 
 /// The one-line custom summarization instructions opened by the third answer.
 pub(crate) struct BranchSummaryEditor {
