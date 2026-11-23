@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use std::{collections::HashSet, fs, net::Ipv4Addr, path::Path, time::Duration};
 

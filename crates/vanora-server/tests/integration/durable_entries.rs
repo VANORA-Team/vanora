@@ -1,7 +1,7 @@
 //! Cursor pagination for the Durable conversation transcript and task list
 //! HTTP routes.
 
-mod common;
+use crate::common;
 
 use std::net::{Ipv4Addr, SocketAddr};
 

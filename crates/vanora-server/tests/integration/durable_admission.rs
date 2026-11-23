@@ -2,7 +2,7 @@
 //! `vanora.agent` prompt, read the admission record, replay the request ID, and
 //! read the persisted transcript through HTTP.
 
-mod common;
+use crate::common;
 
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
