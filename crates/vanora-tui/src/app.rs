@@ -341,6 +341,8 @@ pub(crate) struct App {
     pub(crate) unread_subagent_runs: HashSet<String>,
     pub(crate) show_tasks: bool,
     pub(crate) sidebar_dismissed: bool,
+    /// Explicitly opened with /sidebar or Ctrl-B, so it stays open without an active run.
+    pub(crate) sidebar_forced: bool,
     pub(crate) sidebar_focused: bool,
     pub(crate) sidebar_selected: Option<String>,
     pub(crate) sidebar_preview: Option<String>,
@@ -604,6 +606,7 @@ impl App {
             unread_subagent_runs: HashSet::new(),
             show_tasks: false,
             sidebar_dismissed: false,
+            sidebar_forced: false,
             sidebar_focused: false,
             sidebar_selected: None,
             sidebar_preview: None,

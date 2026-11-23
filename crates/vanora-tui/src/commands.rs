@@ -324,29 +324,23 @@ pub(crate) fn handle_tui_sidebar_command(app: &mut App, prompt: &str) -> bool {
     let argument = argument.trim();
     if argument.eq_ignore_ascii_case("close") {
         app.sidebar_focused = false;
+        app.sidebar_forced = false;
         app.sidebar_preview = None;
         app.sidebar_dismissed = true;
         app.status = "Closed subagent sidebar".to_owned();
     } else if argument.is_empty() {
-        if app
-            .subagent_runs
-            .iter()
-            .any(|run| !crate::subagent_run_terminal(run.status))
-        {
-            app.sidebar_dismissed = false;
-            app.sidebar_focused = true;
-            app.sidebar_preview = None;
-            app.sidebar_preview_scroll_from_bottom = 0;
-            app.show_tasks = false;
-            app.show_workflows = false;
-            app.show_team = false;
-            app.show_todos = false;
-            app.show_goal = false;
-            app.status =
-                "Subagent sidebar · ↑/↓ select · Enter preview · s steer · Esc close".to_owned();
-        } else {
-            app.status = "No active subagent runs".to_owned();
-        }
+        app.sidebar_dismissed = false;
+        app.sidebar_forced = true;
+        app.sidebar_focused = true;
+        app.sidebar_preview = None;
+        app.sidebar_preview_scroll_from_bottom = 0;
+        app.show_tasks = false;
+        app.show_workflows = false;
+        app.show_team = false;
+        app.show_todos = false;
+        app.show_goal = false;
+        app.status =
+            "Subagent sidebar · ↑/↓ select · Enter preview · s steer · Esc close".to_owned();
     } else {
         app.status = "Usage: /sidebar or /sidebar close".to_owned();
     }

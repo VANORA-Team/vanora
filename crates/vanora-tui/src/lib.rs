@@ -217,10 +217,11 @@ pub(crate) fn render_workflows_panel(app: &App) -> Vec<Line<'static>> {
 pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
     width >= 100
         && !app.sidebar_dismissed
-        && app
-            .subagent_runs
-            .iter()
-            .any(|run| !subagent_run_terminal(run.status))
+        && (app.sidebar_forced
+            || app
+                .subagent_runs
+                .iter()
+                .any(|run| !subagent_run_terminal(run.status)))
         && app.durable_panel.is_none()
         && app.access_panel.is_none()
         && !app.show_todos
