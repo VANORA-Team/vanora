@@ -253,7 +253,11 @@ pub(crate) fn draw_transcript_lines(
         TranscriptScroll::Transcript
     };
     let max_offset = total.saturating_sub(output_rows);
-    let scroll_from_bottom = scroll.offset(app).min(max_offset);
+    let scroll_from_bottom = if scroll == TranscriptScroll::Transcript {
+        app.transcript_offset_for_frame(max_offset)
+    } else {
+        scroll.offset(app).min(max_offset)
+    };
     let mut end = total - scroll_from_bottom;
     let mut start = end.saturating_sub(output_rows);
     if app.reveal_focused_tool_detail

@@ -257,7 +257,7 @@ pub(crate) fn advance_transcript_autoscroll(
         app.transcript_autoscroll = None;
         return false;
     }
-    app.scroll_from_bottom = next;
+    app.set_transcript_scroll(next);
     let top = document_rows.saturating_sub(next).saturating_sub(window);
     let document_row = if state.direction < 0 {
         top

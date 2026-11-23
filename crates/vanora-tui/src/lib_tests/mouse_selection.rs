@@ -944,6 +944,7 @@ fn a_drag_past_the_window_edge_scrolls_one_row_per_interval() {
     app.scroll_from_bottom = 5;
     let body = text::raw_rows(&"row\n".repeat(20));
     let (_, hits) = draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+    app.record_transcript_geometry(hits.document_rows, 6);
     let start = Instant::now();
     let selection = drag_selection(
         (hits.transcript.first_line + 1, 1),
@@ -1120,6 +1121,7 @@ fn dragging_the_scrollbar_scrolls_the_window_to_its_ends() {
     app.scroll_from_bottom = 10;
     app.transcript_scroll_activity = Some(Instant::now());
     let (_, hits) = draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+    app.record_transcript_geometry(hits.document_rows, 6);
     let scrollbar = hits
         .transcript
         .scrollbar
@@ -1135,6 +1137,7 @@ fn dragging_the_scrollbar_scrolls_the_window_to_its_ends() {
         app.scroll_from_bottom, scrollbar.max_offset,
         "the track's first row scrolls to the top of the document"
     );
+    assert_eq!(app.transcript_frozen_row, Some(0));
     assert!(
         app.transcript_selection.is_none(),
         "a scrollbar drag never starts a text selection"
@@ -1156,6 +1159,7 @@ fn dragging_the_scrollbar_scrolls_the_window_to_its_ends() {
         app.scroll_from_bottom, 0,
         "the track's last row scrolls to the bottom of the document"
     );
+    assert_eq!(app.transcript_frozen_row, None);
 }
 
 #[test]
@@ -1166,6 +1170,7 @@ fn a_press_inside_the_thumb_keeps_the_grab_offset_while_dragging() {
     app.scroll_from_bottom = 20;
     app.transcript_scroll_activity = Some(Instant::now());
     let (_, hits) = draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+    app.record_transcript_geometry(hits.document_rows, 6);
     let scrollbar = hits
         .transcript
         .scrollbar
@@ -1213,6 +1218,7 @@ fn a_track_click_centres_the_thumb_under_the_pointer() {
     app.scroll_from_bottom = 20;
     app.transcript_scroll_activity = Some(Instant::now());
     let (_, hits) = draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+    app.record_transcript_geometry(hits.document_rows, 6);
     let scrollbar = hits
         .transcript
         .scrollbar

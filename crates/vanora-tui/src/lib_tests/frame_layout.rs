@@ -1414,7 +1414,7 @@ fn streamed_output_holds_a_reader_scrolled_away_from_the_end_still() {
     // Every delta grows the document below the window. The row the window starts on is what is
     // frozen, so it must not move frame after frame: only the offset derived from it changes.
     for painted in [41, 42, 44, 51, 80] {
-        app.hold_frozen_transcript_scroll(painted);
+        app.record_transcript_geometry(painted, 10);
         assert_eq!(
             app.transcript_frozen_row,
             Some(27),
@@ -1435,7 +1435,7 @@ fn streamed_output_holds_a_reader_scrolled_away_from_the_end_still() {
 
     // A document that shrinks below the frozen row clamps the window to the new end instead of
     // scrolling past it.
-    app.hold_frozen_transcript_scroll(20);
+    app.record_transcript_geometry(20, 10);
     assert_eq!(app.transcript_frozen_row, Some(10));
     assert_eq!(app.scroll_from_bottom, 0);
 }
@@ -1458,7 +1458,7 @@ fn a_reader_back_at_the_end_follows_the_output_again() {
     );
 
     app.document_rows = 40;
-    app.hold_frozen_transcript_scroll(44);
+    app.record_transcript_geometry(44, 10);
     assert_eq!(app.scroll_from_bottom, 0, "a follower stays at the end");
 
     // New rows keep a follower at the end: the next delta follows at once.
@@ -1490,7 +1490,7 @@ fn a_frozen_window_stays_put_across_model_and_tool_output() {
         "a warning is output below the window, so it does not pull the reader down"
     );
 
-    app.hold_frozen_transcript_scroll(34);
+    app.record_transcript_geometry(34, 10);
     assert_eq!(
         app.scroll_from_bottom, 10,
         "the four rows the document grew below the window move the offset, not the text"
@@ -1502,4 +1502,35 @@ fn a_frozen_window_stays_put_across_model_and_tool_output() {
     );
 
     let _ = &mut app;
+}
+
+#[test]
+fn the_first_frame_after_each_streamed_delta_keeps_the_frozen_rows() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Running,
+    )];
+    let mut app = scrollable_app();
+    app.state = RunState::Running;
+    app.wheel_scroll_lines = Some(3);
+
+    let (_, bottom) = draw_rows(&app, &tabs, 80, 24);
+    app.record_transcript_geometry(bottom.document_rows, bottom.painted_rows);
+    app.scroll_with_wheel(-1, false);
+    let (_, frozen) = draw_rows(&app, &tabs, 80, 24);
+    assert!(frozen.transcript.first_line < bottom.transcript.first_line);
+    app.record_transcript_geometry(frozen.document_rows, frozen.painted_rows);
+
+    for delta in ["First paragraph.\n\n", "Another paragraph.\n\n"] {
+        app.handle_agent_event(AgentEvent::TextDelta {
+            text: delta.to_owned(),
+        });
+        let (_, frame) = draw_rows(&app, &tabs, 80, 24);
+        assert!(frame.document_rows > app.document_rows);
+        assert_eq!(frame.transcript.first_line, frozen.transcript.first_line);
+        assert_eq!(frame.transcript.rows, frozen.transcript.rows);
+        app.record_transcript_geometry(frame.document_rows, frame.painted_rows);
+    }
 }

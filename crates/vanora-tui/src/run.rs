@@ -3295,27 +3295,19 @@ pub async fn run() -> Result<()> {
                     tabs[active_tab].app.transcript_selection = None;
                     tabs[active_tab].app.transcript_autoscroll = None;
                 }
-                // The frame is where the transcript's size is known: remember the painted rows so
-                // a page step scrolls a screenful, and keep the offset inside the document so the
-                // status row counts rows the reader really moved past.
+                // Remember the frame's geometry so input scrolls from the position it painted.
                 {
                     let app = &mut tabs[active_tab].app;
-                    let top = last_rows
-                        .document_rows
-                        .saturating_sub(last_rows.painted_rows);
-                    app.transcript_rows = last_rows.painted_rows.max(1);
-                    // A reader parked away from the end keeps the document row the window starts
-                    // on, so output growing the document below it never moves the text they are
-                    // reading; a reader following the end is clamped to it.
-                    app.hold_frozen_transcript_scroll(last_rows.document_rows);
-                    app.scroll_from_bottom = app.scroll_from_bottom.min(top);
+                    app.record_transcript_geometry(last_rows.document_rows, last_rows.painted_rows);
+                    // The offset can grow when output arrives below a frozen window. That
+                    // compensation did not move the window or activate the scrollbar.
+                    painted_scroll.0 = app.scroll_from_bottom;
                     // Replacing the rows truncates them when the document got shorter, so a
                     // search never matches a row the last frame no longer drew. A frame that
                     // reused the last extraction leaves the rows it reported in place.
                     if let Some(text) = last_rows.transcript_text.take() {
                         app.last_transcript_text = text;
                     }
-                    app.document_rows = last_rows.document_rows;
                     if app.search.is_some() && app.search_pending_refresh {
                         app.search_pending_refresh = false;
                         input::refresh_transcript_search(app);

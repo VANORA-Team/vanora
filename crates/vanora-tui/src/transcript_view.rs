@@ -322,7 +322,7 @@ impl TranscriptScroll {
 
     pub(crate) fn set_offset(self, app: &mut App, rows: usize) {
         match self {
-            Self::Transcript => app.scroll_from_bottom = rows,
+            Self::Transcript => app.set_transcript_scroll(rows),
             Self::Todos => app.todos_scroll_from_bottom = rows,
             Self::Goal => app.goal_scroll_from_bottom = rows,
             Self::Tasks => app.tasks_scroll_from_bottom = rows,

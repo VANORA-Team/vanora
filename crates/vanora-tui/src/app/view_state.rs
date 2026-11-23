@@ -144,11 +144,7 @@ impl App {
         } else {
             offset.saturating_sub(lines)
         };
-        if target == TranscriptScroll::Transcript {
-            self.set_transcript_scroll(next);
-        } else {
-            target.set_offset(self, next);
-        }
+        target.set_offset(self, next);
     }
 
     /// Moves within the last painted transcript and updates whether new output is followed.
@@ -285,25 +281,33 @@ impl App {
             .saturating_sub(self.transcript_rows.max(1))
     }
 
-    /// Holds a frozen window still when the document changed length above or below it.
-    ///
-    /// `painted` is the document length the frame is about to paint. The frozen row is a row from
-    /// the top, so output growing the document below the window leaves it untouched and only the
-    /// derived offset changes; a document that shrank to a length above the frozen row clamps the
-    /// window to the new end rather than scrolling past it.
-    pub(crate) fn hold_frozen_transcript_scroll(&mut self, painted: usize) {
-        let Some(frozen) = self.transcript_frozen_row else {
-            return;
-        };
-        let rows = self.transcript_rows.max(1);
-        let max_top = painted.saturating_sub(rows);
-        let top = frozen.min(max_top);
-        let offset = painted.saturating_sub(rows).saturating_sub(top);
-        if offset != self.scroll_from_bottom {
-            self.scroll_from_bottom = offset;
-        }
-        self.transcript_frozen_row = Some(top);
-        self.document_rows = painted;
+    fn frozen_transcript_top(&self) -> Option<usize> {
+        // Some input paths still write the offset directly. An offset that no longer matches
+        // the anchor is a new position, including a reset to follow the end.
+        self.transcript_frozen_row
+            .filter(|&row| self.scroll_from_bottom != 0 && row == self.transcript_top_row())
+    }
+
+    /// Resolves the window against this frame's document length and viewport before painting.
+    pub(crate) fn transcript_offset_for_frame(&self, max_offset: usize) -> usize {
+        self.frozen_transcript_top()
+            .map_or(self.scroll_from_bottom.min(max_offset), |top| {
+                max_offset.saturating_sub(top)
+            })
+    }
+
+    /// Updates the previous-frame geometry used by subsequent scroll input.
+    pub(crate) fn record_transcript_geometry(
+        &mut self,
+        document_rows: usize,
+        viewport_rows: usize,
+    ) {
+        let max_offset = document_rows.saturating_sub(viewport_rows);
+        let offset = self.transcript_offset_for_frame(max_offset);
+        self.transcript_frozen_row = self.frozen_transcript_top().map(|row| row.min(max_offset));
+        self.scroll_from_bottom = offset;
+        self.transcript_rows = viewport_rows.max(1);
+        self.document_rows = document_rows;
     }
 
     /// Keeps the `Auto` scrollbar on screen for [`widgets::scrollbar::AUTO_HIDE_DELAY`] after a
