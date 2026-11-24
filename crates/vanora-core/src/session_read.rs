@@ -754,8 +754,12 @@ impl SessionReadHandle {
         let (store, id) = self
             .saved_session()
             .context("JSONL export is unavailable for an in-memory session")?;
-        let path =
-            resolve_jsonl_export_path(&self.working_directory, id, output_path.map(Path::new))?;
+        let path = export_html::resolve_session_export_path(
+            &self.working_directory,
+            id,
+            output_path.map(Path::new),
+            export_html::SessionExportFormat::Jsonl,
+        )?;
         export_html::check_export_destination(&path, store, "JSONL")?;
 
         let context = || format!("write JSONL session export at {}", path.display());
@@ -1268,52 +1272,6 @@ fn json_fits_depth(value: &Value, remaining: usize) -> bool {
         }),
         _ => true,
     }
-}
-
-fn resolve_jsonl_export_path(
-    working_directory: &Path,
-    session_id: SessionId,
-    output_path: Option<&Path>,
-) -> Result<PathBuf> {
-    let mut path = match output_path.map(Path::as_os_str) {
-        Some(path) if path.to_str().is_some_and(|path| path.trim().is_empty()) => {
-            anyhow::bail!("JSONL export output path cannot be empty")
-        }
-        Some(path) if path == "~" => {
-            home_directory().context("cannot expand `~` because the home directory is unknown")?
-        }
-        Some(path) if path.as_encoded_bytes().starts_with(b"~/") => {
-            let suffix = match path.to_str() {
-                Some(path) => Path::new(&path[2..]),
-                None => Path::new(path).strip_prefix("~")?,
-            };
-            home_directory()
-                .context("cannot expand `~` because the home directory is unknown")?
-                .join(suffix)
-        }
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from(format!("vanora-session-{session_id}.jsonl")),
-    };
-    if !path.is_absolute() {
-        path = working_directory.join(path);
-    }
-
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("JSONL export path must name a file"))?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("JSONL export path has no parent directory"))?;
-    let parent = parent
-        .canonicalize()
-        .with_context(|| format!("resolve JSONL export directory {}", parent.display()))?;
-    Ok(parent.join(file_name))
-}
-
-fn home_directory() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]

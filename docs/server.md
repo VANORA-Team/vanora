@@ -415,6 +415,7 @@ by route.
 | `GET` | `/v2/sessions/{session_id}/snapshot/recent` | Owner or matching grant | Read the current state, recent active-branch entries, and the event cursor. |
 | `GET` | `/v2/sessions/{session_id}/history` | Owner or matching grant | Read the saved ancestors preceding an entry. |
 | `GET` | `/v2/sessions/{session_id}/export.html` | Owner or matching grant | Download the saved session tree as a standalone HTML attachment. |
+| `GET` | `/v2/sessions/{session_id}/export.jsonl` | Owner or paired device | Download the saved session in Vanora's native JSONL format. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
 | `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant, optionally with an expiry. |
@@ -779,6 +780,12 @@ curl --fail --show-error \
 `RemoteServerClient::download_session_html(session_id, destination)` writes
 the response into a caller-supplied async writer. If the transfer is interrupted,
 the destination can contain a partial document.
+
+Use `GET /v2/sessions/{session_id}/export.jsonl` with owner or paired-device
+credentials to download the exact saved records. In a remote TUI tab,
+`/export [path]` saves the download on the client. Relative paths use the
+TUI process's working directory. A `.jsonl` suffix selects JSONL. The TUI
+replaces an existing destination only after the download completes.
 
 An archived session returns `409 session_archived` until restored. Using a
 grant for another session returns `403`. A revoked or expired grant returns

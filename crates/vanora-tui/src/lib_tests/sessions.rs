@@ -3022,7 +3022,7 @@ fn export_writes_the_session_off_the_event_loop() {
         handle_tui_export_command(
             &mut app,
             3,
-            Some(&reader),
+            Some(SessionExportSource::Local(reader)),
             &event_tx,
             &format!("/export {}", target.display()),
         )
@@ -3048,6 +3048,72 @@ fn export_writes_the_session_off_the_event_loop() {
             .text
             .contains(&format!("[session exported: {}]", target.display()))
     );
+}
+
+#[tokio::test]
+async fn remote_export_replaces_the_destination_only_after_a_complete_download() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use vanora_core::SessionExportFormat;
+
+    let directory = tempfile::tempdir().expect("export directory");
+    let destination = directory.path().join("remote.html");
+    let id = SessionId::new();
+    std::fs::write(&destination, b"existing export").expect("write existing destination");
+
+    for (length, body, success) in [
+        (40, "<!doctype html>", false),
+        (15, "<!doctype html>", true),
+    ] {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("listen for the download");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let server = tokio::spawn(async move {
+            let (connection, _) = listener.accept().await.expect("accept export request");
+            let mut stream = BufReader::new(connection);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.expect("read request");
+            assert!(line.starts_with(&format!("GET /v2/sessions/{id}/export.html ")));
+            loop {
+                line.clear();
+                assert!(stream.read_line(&mut line).await.expect("read header") > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .get_mut()
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+                        .as_bytes(),
+                )
+                .await
+                .expect("send export response");
+        });
+        let client = RemoteServerClient::new(&url, "test-token").expect("remote client");
+        let result = time::timeout(
+            Duration::from_secs(5),
+            export_remote_session(
+                client,
+                id,
+                Some(destination.to_string_lossy().into_owned()),
+                SessionExportFormat::Html,
+            ),
+        )
+        .await
+        .expect("download finished before timeout");
+        assert_eq!(result.is_ok(), success);
+        let expected = if success { body } else { "existing export" };
+        assert_eq!(
+            std::fs::read_to_string(&destination).expect("read export destination"),
+            expected
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        server.await.expect("finish export response");
+    }
 }
 
 #[test]

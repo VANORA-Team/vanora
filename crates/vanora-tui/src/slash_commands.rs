@@ -487,19 +487,25 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .view_only(),
     Command::new(
         "export",
-        "Export the session as standalone HTML",
+        "Export the session as standalone HTML or JSONL",
         "[path]",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_export_command(
-                &mut tab.app,
-                tab.id,
-                tab.session_reader.as_ref(),
-                ctx.event_tx,
-                prompt,
-            )
+            let source = match ctx.mode {
+                SessionMode::Local(_) => tab.session_reader.clone().map(SessionExportSource::Local),
+                SessionMode::Remote(mode) => tab
+                    .remote_session_id
+                    .as_deref()
+                    .and_then(|id| id.parse().ok())
+                    .map(|id| SessionExportSource::Remote {
+                        client: mode.client.clone(),
+                        id,
+                    }),
+            };
+            handle_tui_export_command(&mut tab.app, tab.id, source, ctx.event_tx, prompt)
         }),
-    ),
+    )
+    .view_only(),
     // Ctrl+F opens the same search; the command names it for whoever looks for it in the list,
     // and takes the text to look for.
     Command::new(

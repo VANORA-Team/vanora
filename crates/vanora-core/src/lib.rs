@@ -105,7 +105,10 @@ pub use classifier::{
 pub use codemode::WorkflowCellSnapshot;
 pub use control::*;
 pub use events::*;
-pub use export_html::{export_saved_session_html, write_session_html};
+pub use export_html::{
+    SessionExportFormat, check_export_destination, export_saved_session_html,
+    resolve_session_export_path, write_session_html,
+};
 pub use goal::{Goal, GoalPolicy, GoalState, GoalStatus};
 pub use interaction::{
     InteractionClient, InteractionEvent, InteractionIdAllocator, InteractionKind,

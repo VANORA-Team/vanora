@@ -106,11 +106,31 @@ async fn downloads_the_saved_tree_with_session_scoped_authorization() {
     assert_eq!(status, 401);
     assert!(!headers.contains_key("content-disposition"));
 
+    let mut jsonl = Vec::new();
+    timeout(WAIT, owner.download_session_jsonl(&session, &mut jsonl))
+        .await
+        .expect("JSONL download timeout")
+        .expect("download session JSONL");
+    assert_eq!(jsonl, source);
+
     let viewer = server.client(&view.bearer_token);
     let participant = server.client(&full.bearer_token);
     for client in [&viewer, &participant] {
         assert_eq!(download(client, &session).await, html);
         assert_download_error(client, &other, 403, None).await;
+        let mut jsonl = Vec::new();
+        let error = timeout(WAIT, client.download_session_jsonl(&session, &mut jsonl))
+            .await
+            .expect("unauthorized JSONL download timeout")
+            .expect_err("session grants cannot download the native JSONL");
+        assert_eq!(
+            error
+                .downcast_ref::<RemoteServerHttpError>()
+                .expect("HTTP error")
+                .status(),
+            403
+        );
+        assert!(jsonl.is_empty());
     }
     for missing in [
         SessionId::new().to_string(),

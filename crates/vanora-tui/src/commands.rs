@@ -3546,10 +3546,18 @@ pub(crate) fn is_jsonl_export_path(output_path: &str) -> bool {
     output_path.to_ascii_lowercase().ends_with(".jsonl")
 }
 
+pub(crate) enum SessionExportSource {
+    Local(SessionReadHandle),
+    Remote {
+        client: RemoteServerClient,
+        id: SessionId,
+    },
+}
+
 pub(crate) fn handle_tui_export_command(
     app: &mut App,
     tab_id: usize,
-    session_reader: Option<&SessionReadHandle>,
+    source: Option<SessionExportSource>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
@@ -3561,7 +3569,7 @@ pub(crate) fn handle_tui_export_command(
         return false;
     }
     let output_path = argument.trim();
-    let Some(reader) = session_reader else {
+    let Some(source) = source else {
         app.status = "Session export is unavailable for this tab".to_owned();
         clear_submitted_command(app, prompt);
         return true;
@@ -3569,27 +3577,85 @@ pub(crate) fn handle_tui_export_command(
     // The exporter reads the session and writes the file, so both run off the event
     // loop and the status line reports what the reply carries.
     let output_path = (!output_path.is_empty()).then(|| output_path.to_owned());
-    let reader = reader.clone();
     let event_tx = event_tx.clone();
     app.status = "Exporting session…".to_owned();
     clear_submitted_command(app, prompt);
+    let format = if output_path.as_deref().is_some_and(is_jsonl_export_path) {
+        vanora_core::SessionExportFormat::Jsonl
+    } else {
+        vanora_core::SessionExportFormat::Html
+    };
     tokio::spawn(async move {
-        let exported = tokio::task::spawn_blocking(move || {
-            if output_path.as_deref().is_some_and(is_jsonl_export_path) {
-                reader.export_jsonl(output_path.as_deref())
-            } else {
-                reader.export_html(output_path.as_deref())
+        use vanora_core::SessionExportFormat;
+        let result = match source {
+            SessionExportSource::Local(reader) => {
+                tokio::task::spawn_blocking(move || match format {
+                    SessionExportFormat::Html => reader.export_html(output_path.as_deref()),
+                    SessionExportFormat::Jsonl => reader.export_jsonl(output_path.as_deref()),
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(std::convert::identity)
             }
-        })
-        .await;
-        let result = match exported {
-            Ok(Ok(path)) => Ok(path),
-            Ok(Err(error)) => Err(format!("{error:#}")),
-            Err(error) => Err(format!("session export task failed: {error}")),
-        };
+            SessionExportSource::Remote { client, id } => {
+                export_remote_session(client, id, output_path, format).await
+            }
+        }
+        .map_err(|error| format!("{error:#}"));
         let _ = event_tx.send((tab_id, UiEvent::ExportFinished { result }));
     });
     true
+}
+
+pub(crate) async fn export_remote_session(
+    client: RemoteServerClient,
+    id: SessionId,
+    output_path: Option<String>,
+    format: vanora_core::SessionExportFormat,
+) -> Result<PathBuf> {
+    use tokio::io::AsyncWriteExt as _;
+    use vanora_core::{SessionExportFormat, check_export_destination, resolve_session_export_path};
+
+    let (destination, file) = tokio::task::spawn_blocking(move || {
+        let cwd = std::env::current_dir().context("find local export directory")?;
+        let destination =
+            resolve_session_export_path(&cwd, id, output_path.as_deref().map(Path::new), format)?;
+        if let Ok(config_dir) = user_config_dir() {
+            let store = VanoraSettings::read_for_workspace(&cwd, &config_dir).session_store()?;
+            check_export_destination(
+                &destination,
+                &store,
+                &format.extension().to_ascii_uppercase(),
+            )?;
+        }
+        let parent = destination
+            .parent()
+            .context("export destination has no parent")?;
+        let file =
+            tempfile::NamedTempFile::new_in(parent).context("create temporary export file")?;
+        Ok::<_, anyhow::Error>((destination, file))
+    })
+    .await??;
+    let (file, temporary_path) = file.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let session_id = id.to_string();
+    match format {
+        SessionExportFormat::Html => client.download_session_html(&session_id, &mut file).await?,
+        SessionExportFormat::Jsonl => {
+            client
+                .download_session_jsonl(&session_id, &mut file)
+                .await?
+        }
+    }
+    file.flush().await.context("flush session export")?;
+    drop(file);
+    tokio::task::spawn_blocking(move || {
+        temporary_path
+            .persist(&destination)
+            .context("save session export")?;
+        Ok(destination)
+    })
+    .await?
 }
 
 pub(crate) fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {

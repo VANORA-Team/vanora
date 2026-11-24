@@ -44,7 +44,12 @@ pub(super) fn export_session_html(
     output_path: Option<&Path>,
     store: Option<&SessionStore>,
 ) -> Result<PathBuf> {
-    let path = resolve_session_export_path(working_directory, snapshot.id, output_path)?;
+    let path = resolve_session_export_path(
+        working_directory,
+        snapshot.id,
+        output_path,
+        SessionExportFormat::Html,
+    )?;
     if let Some(store) = store {
         check_export_destination(&path, store, "HTML")?;
     }
@@ -59,11 +64,7 @@ pub(super) fn export_session_html(
 }
 
 /// The destination parent has already been canonicalized by the export path resolver.
-pub(super) fn check_export_destination(
-    path: &Path,
-    store: &SessionStore,
-    format: &str,
-) -> Result<()> {
+pub fn check_export_destination(path: &Path, store: &SessionStore, format: &str) -> Result<()> {
     if !path.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("jsonl") || extension.eq_ignore_ascii_case("lock")
     }) {
@@ -89,14 +90,34 @@ fn write_html(snapshot: &SessionSnapshot, file: &mut File) -> io::Result<()> {
     output.flush()
 }
 
-fn resolve_session_export_path(
+/// A format supported by the session exporters.
+#[derive(Clone, Copy)]
+pub enum SessionExportFormat {
+    Html,
+    Jsonl,
+}
+
+impl SessionExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Jsonl => "jsonl",
+        }
+    }
+}
+
+/// Resolve an explicit or default export destination on the filesystem receiving the file.
+pub fn resolve_session_export_path(
     working_directory: &Path,
     session_id: SessionId,
     output_path: Option<&Path>,
+    format: SessionExportFormat,
 ) -> Result<PathBuf> {
+    let extension = format.extension();
+    let format = extension.to_ascii_uppercase();
     let mut path = match output_path.map(Path::as_os_str) {
         Some(path) if path.to_str().is_some_and(|path| path.trim().is_empty()) => {
-            anyhow::bail!("HTML export output path cannot be empty")
+            anyhow::bail!("{format} export output path cannot be empty")
         }
         Some(path) if path == "~" => {
             home_directory().context("cannot expand `~` because the home directory is unknown")?
@@ -111,7 +132,7 @@ fn resolve_session_export_path(
                 .join(suffix)
         }
         Some(path) => PathBuf::from(path),
-        None => PathBuf::from(format!("vanora-session-{session_id}.html")),
+        None => PathBuf::from(format!("vanora-session-{session_id}.{extension}")),
     };
     if !path.is_absolute() {
         path = working_directory.join(path);
@@ -119,13 +140,13 @@ fn resolve_session_export_path(
 
     let file_name = path
         .file_name()
-        .ok_or_else(|| anyhow::anyhow!("HTML export path must name a file"))?;
+        .ok_or_else(|| anyhow::anyhow!("{format} export path must name a file"))?;
     let parent = path
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("HTML export path has no parent directory"))?;
+        .ok_or_else(|| anyhow::anyhow!("{format} export path has no parent directory"))?;
     let parent = parent
         .canonicalize()
-        .with_context(|| format!("resolve HTML export directory {}", parent.display()))?;
+        .with_context(|| format!("resolve {format} export directory {}", parent.display()))?;
     Ok(parent.join(file_name))
 }
 

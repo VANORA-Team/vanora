@@ -523,14 +523,49 @@ impl RemoteServerClient {
         session_id: &str,
         destination: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {
+        self.download_session_attachment(
+            session_id,
+            "export.html",
+            "text/html",
+            "HTML",
+            destination,
+        )
+        .await
+    }
+
+    /// Download a saved session's exact JSONL records using host credentials.
+    /// The caller controls flushing and finalization of the destination.
+    pub async fn download_session_jsonl(
+        &self,
+        session_id: &str,
+        destination: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        self.download_session_attachment(
+            session_id,
+            "export.jsonl",
+            "application/x-ndjson",
+            "JSONL",
+            destination,
+        )
+        .await
+    }
+
+    async fn download_session_attachment(
+        &self,
+        session_id: &str,
+        file_name: &str,
+        content_type: &str,
+        format: &str,
+        destination: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
         if session_id.is_empty() {
             bail!("Vanora session ID must not be empty");
         }
-        let url = self.endpoint(&["v2", "sessions", session_id, "export.html"])?;
+        let url = self.endpoint(&["v2", "sessions", session_id, file_name])?;
         let mut response = self
-            .send_request(self.http.get(url).header(header::ACCEPT, "text/html"))
+            .send_request(self.http.get(url).header(header::ACCEPT, content_type))
             .await
-            .context("request Vanora session HTML download")?;
+            .with_context(|| format!("request Vanora session {format} download"))?;
         let header_token_matches = |name, expected: &str| {
             response
                 .headers()
@@ -540,16 +575,20 @@ impl RemoteServerClient {
                 .is_some_and(|token| token.trim().eq_ignore_ascii_case(expected))
         };
         if response.status() != StatusCode::OK
-            || !header_token_matches(header::CONTENT_TYPE, "text/html")
+            || !header_token_matches(header::CONTENT_TYPE, content_type)
             || !header_token_matches(header::CONTENT_DISPOSITION, "attachment")
         {
-            bail!("Vanora server did not return a complete HTML attachment");
+            bail!("Vanora server did not return a complete {format} attachment");
         }
-        while let Some(chunk) = response.chunk().await.context("read Vanora session HTML")? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .with_context(|| format!("read Vanora session {format}"))?
+        {
             destination
                 .write_all(&chunk)
                 .await
-                .context("write Vanora session HTML")?;
+                .with_context(|| format!("write Vanora session {format}"))?;
         }
         Ok(())
     }
