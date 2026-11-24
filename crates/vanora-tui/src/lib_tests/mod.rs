@@ -132,6 +132,7 @@ fn test_tab(id: usize) -> Tab {
         autocomplete_root: None,
         git_branch: None,
         session_reader: None,
+        local_resources: None,
         session_store: None,
         session_id: None,
         bash_control: BashControlHandle::default(),

@@ -8,6 +8,7 @@ pub(crate) struct Tab {
     pub(crate) app: App,
     pub(crate) autocomplete_root: Option<PathBuf>,
     pub(crate) git_branch: Option<String>,
+    pub(crate) local_resources: Option<LocalTabResources>,
     pub(crate) session_reader: Option<SessionReadHandle>,
     pub(crate) session_store: Option<SessionStore>,
     pub(crate) session_id: Option<SessionId>,
@@ -24,6 +25,31 @@ pub(crate) struct Tab {
     pub(crate) cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
     pub(crate) worker: Option<JoinHandle<Result<()>>>,
     pub(crate) interaction_worker: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct LocalTabResources {
+    pub(crate) directory: PathBuf,
+    pub(crate) agent_user_dir: PathBuf,
+    pub(crate) prompt_paths: Vec<PathBuf>,
+    pub(crate) skill_paths: Vec<PathBuf>,
+    pub(crate) templates: Arc<PromptTemplates>,
+    pub(crate) skills: Arc<SkillCatalog>,
+    pub(crate) plugin_commands: Vec<PromptAutocompleteItem>,
+}
+
+impl LocalTabResources {
+    pub(crate) fn autocomplete_items(
+        &self,
+        enable_skill_commands: bool,
+    ) -> Vec<PromptAutocompleteItem> {
+        let mut items = prompt_resource_autocomplete_items(
+            self.templates.commands(),
+            self.skills.iter(),
+            enable_skill_commands,
+        );
+        items.extend(self.plugin_commands.iter().cloned());
+        items
+    }
 }
 
 pub(crate) struct NewTabParams {
@@ -60,12 +86,17 @@ impl Tab {
         let session_store = Some(settings.store.clone());
         session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
         session.set_skill_catalog(Arc::clone(&settings.skills));
-        let mut prompt_resource_items = prompt_resource_autocomplete_items(
-            settings.prompt_templates.commands(),
-            settings.skills.iter(),
-            preferences::current().enable_skill_commands,
-        );
-        prompt_resource_items.extend(global_plugin_prompt_autocomplete_items());
+        let resources = LocalTabResources {
+            directory: settings.tool_dir.clone(),
+            agent_user_dir: settings.agent_user_dir.clone(),
+            prompt_paths: settings.settings_prompt_paths.clone(),
+            skill_paths: settings.settings_skill_paths.clone(),
+            templates: settings.prompt_templates.clone(),
+            skills: settings.skills.clone(),
+            plugin_commands: plugin_prompt_autocomplete_items(session.plugins().commands()),
+        };
+        let prompt_resource_items =
+            resources.autocomplete_items(preferences::current().enable_skill_commands);
         let session_reader = session.session_read_handle();
         let bash_control = session.bash_control_handle();
         let queue_control = Some(session.queue_handle());
@@ -153,6 +184,7 @@ impl Tab {
             app,
             autocomplete_root,
             git_branch,
+            local_resources: Some(resources),
             session_reader,
             session_store,
             session_id: session_id_value,
@@ -228,6 +260,7 @@ impl Tab {
             app,
             autocomplete_root: None,
             git_branch: None,
+            local_resources: None,
             session_reader: None,
             session_store: None,
             session_id: None,
@@ -536,17 +569,43 @@ pub(crate) fn dispatch_worker_event_with_notification(
 /// The requester's status while its stored session loads off the event loop.
 pub(crate) const RESUME_LOADING_STATUS: &str = "Resuming session…";
 
-/// Builds the tab a [`UiEvent::TabResumed`] loaded, or the message for the tab that asked.
-pub(crate) fn resumed_tab(
+/// Only one local worker can own a session's live conversation state.
+pub(crate) fn place_loaded_resume(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    next_tab_id: &mut usize,
     mode: &SessionMode,
-    id: usize,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    requester: usize,
     loaded: ResumedSessionResult,
-) -> std::result::Result<Tab, String> {
-    loaded.and_then(|(session, transcript, prompts)| {
-        mode.create_tab_from_resumed(id, session, transcript, prompts, event_tx.clone())
+) {
+    if let Ok(loaded) = loaded.as_ref()
+        && let Some(position) = existing_local_tab(tabs, loaded.session.session_id())
+    {
+        finish_resume_loading(tabs, requester);
+        *active_tab = position;
+        return;
+    }
+
+    let placed = loaded.and_then(|loaded| {
+        mode.create_tab_from_resumed(*next_tab_id, loaded, event_tx.clone())
             .map_err(|error| format!("{error:#}"))
-    })
+    });
+    place_resumed_tab(tabs, active_tab, next_tab_id, requester, placed);
+}
+
+pub(crate) fn existing_local_tab(tabs: &[Tab], id: Option<SessionId>) -> Option<usize> {
+    let id = id?;
+    tabs.iter()
+        .position(|tab| tab.remote_session_id.is_none() && tab.session_id == Some(id))
+}
+
+fn finish_resume_loading(tabs: &mut [Tab], requester: usize) {
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester)
+        && tab.app.status == RESUME_LOADING_STATUS
+    {
+        tab.app.status.clear();
+    }
 }
 
 /// Builds the tab a branch created off the event loop, or reports why it could not open.
@@ -562,29 +621,21 @@ pub(crate) fn place_branched_tab(
     prompt: Option<String>,
 ) {
     match result {
-        Ok((session, transcript, prompts)) => {
-            match mode.create_tab_from_resumed(
-                *next_tab_id,
-                session,
-                transcript,
-                prompts,
-                event_tx.clone(),
-            ) {
-                Ok(mut tab) => {
-                    if let Some(prompt) = prompt {
-                        tab.app.set_prompt(prompt);
-                    }
-                    tabs.push(tab);
-                    *active_tab = tabs.len() - 1;
-                    *next_tab_id += 1;
+        Ok(loaded) => match mode.create_tab_from_resumed(*next_tab_id, loaded, event_tx.clone()) {
+            Ok(mut tab) => {
+                if let Some(prompt) = prompt {
+                    tab.app.set_prompt(prompt);
                 }
-                Err(error) => {
-                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                        tab.app.status = format!("Could not open branch: {error:#}");
-                    }
+                tabs.push(tab);
+                *active_tab = tabs.len() - 1;
+                *next_tab_id += 1;
+            }
+            Err(error) => {
+                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                    tab.app.status = format!("Could not open branch: {error:#}");
                 }
             }
-        }
+        },
         Err(error) => {
             if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
                 tab.app.status = format!("Could not open branch: {error}");
@@ -604,13 +655,7 @@ pub(crate) fn place_resumed_tab(
 ) {
     match placed {
         Ok(tab) => {
-            if let Some(requesting_tab) = tabs
-                .iter_mut()
-                .find(|tab| tab.id == requester)
-                .filter(|tab| tab.app.status == RESUME_LOADING_STATUS)
-            {
-                requesting_tab.app.status.clear();
-            }
+            finish_resume_loading(tabs, requester);
             tabs.push(tab);
             *active_tab = tabs.len() - 1;
             *next_tab_id += 1;
@@ -637,13 +682,7 @@ pub(crate) fn place_remote_resumed_tab(
 ) {
     match placed {
         Ok(tab) => {
-            if let Some(requesting_tab) = tabs
-                .iter_mut()
-                .find(|tab| tab.id == requester)
-                .filter(|tab| tab.app.status == RESUME_LOADING_STATUS)
-            {
-                requesting_tab.app.status.clear();
-            }
+            finish_resume_loading(tabs, requester);
             tabs.push(tab);
             *active_tab = tabs.len() - 1;
         }

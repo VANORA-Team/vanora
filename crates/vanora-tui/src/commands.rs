@@ -4550,29 +4550,28 @@ pub(crate) fn handle_tui_reload_command(
     let app = &mut tab.app;
     match mode {
         SessionMode::Local(local) => {
+            let Some(resources) = tab.local_resources.as_mut() else {
+                app.status = "Project resources are unavailable for this tab".to_owned();
+                clear_submitted_command(app, prompt);
+                return true;
+            };
             let (templates, skills) = discover_prompt_resources(
-                &local.settings.tool_dir,
-                &local.settings.agent_user_dir,
-                &local.settings.settings_prompt_paths,
-                &local.settings.settings_skill_paths,
+                &resources.directory,
+                &resources.agent_user_dir,
+                &resources.prompt_paths,
+                &resources.skill_paths,
             );
             let template_count = templates.commands().count();
             let skill_count = skills.iter().count();
-            let mut autocomplete_items = prompt_resource_autocomplete_items(
-                templates.commands(),
-                skills.iter(),
-                app.enable_skill_commands,
-            );
-            autocomplete_items.extend(global_plugin_prompt_autocomplete_items());
-            let autocomplete_count = autocomplete_items.len();
-            app.prompt_resource_items = autocomplete_items;
-            local.settings.prompt_templates = Arc::clone(&templates);
-            local.settings.skills = Arc::clone(&skills);
-            app.startup_resources = startup_resources(
-                &local.settings.tool_dir,
-                &local.settings.prompt_templates,
-                &local.settings.skills,
-            );
+            resources.templates = Arc::clone(&templates);
+            resources.skills = Arc::clone(&skills);
+            app.prompt_resource_items = resources.autocomplete_items(app.enable_skill_commands);
+            let autocomplete_count = app.prompt_resource_items.len();
+            if resources.directory == local.settings.tool_dir {
+                local.settings.prompt_templates = Arc::clone(&templates);
+                local.settings.skills = Arc::clone(&skills);
+            }
+            app.startup_resources = startup_resources(&resources.directory, &templates, &skills);
             let theme_result = theme::reload_custom_themes();
             let session_updated = tab
                 .setting_tx

@@ -8,8 +8,7 @@ pub(crate) type ModelCatalogRefreshResult =
 
 /// A stored session loaded off the event loop, or why it could not be. Boxed in [`UiEvent`] because
 /// the session and its transcript are far larger than the other payloads.
-pub(crate) type ResumedSessionResult =
-    std::result::Result<(AgentSession, Transcript, Vec<String>), String>;
+pub(crate) type ResumedSessionResult = std::result::Result<LoadedLocalSession, String>;
 
 pub(crate) enum UiEvent {
     PromptAutocompleteResults {

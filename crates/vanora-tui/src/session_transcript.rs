@@ -8,17 +8,6 @@ pub(crate) fn transcript_from_session(
     transcript_from_snapshot(&snapshot)
 }
 
-/// The transcript and the user messages a resumed session should seed the prompt history with,
-/// from one read of the session file.
-pub(crate) fn transcript_and_prompts_from_session(
-    store: &vanora_core::SessionStore,
-    id: vanora_core::SessionId,
-) -> Result<(Transcript, Vec<String>)> {
-    let snapshot = store.load(id)?;
-    let prompts = user_prompts_from_snapshot(&snapshot)?;
-    Ok((transcript_from_snapshot(&snapshot)?, prompts))
-}
-
 /// The text of every user message on the active branch, oldest first. Pi fills the editor history
 /// from the rendered user messages when it restores a session, so Up walks the sent messages of
 /// the session, not only the ones submitted in this process. Skill invocations are skipped: their

@@ -196,10 +196,16 @@ impl VanoraSettings {
     /// overriding individual user values. Missing or invalid values inherit
     /// the previous layer.
     pub fn load(workspace: &Path, user_config_dir: &Path) -> Self {
+        let settings = Self::read_for_workspace(workspace, user_config_dir);
+        crate::provider::configure_http_idle_timeout(settings.http_idle_timeout_ms);
+        settings
+    }
+
+    /// Read layered project and user settings without changing process-wide runtime settings.
+    pub fn read_for_workspace(workspace: &Path, user_config_dir: &Path) -> Self {
         let mut settings = Self::default();
         settings.load_layer(&user_config_dir.join("settings.json"), None);
         settings.load_layer(&workspace.join(".vanora/settings.json"), Some(workspace));
-        crate::provider::configure_http_idle_timeout(settings.http_idle_timeout_ms);
         settings
     }
 

@@ -105,6 +105,7 @@ pub(crate) struct LocalSessionMode {
     /// The `provider/model` the first login in this TUI switched to; new signed-out tabs switch
     /// to it instead of asking to sign in again.
     pub(crate) login_model: Option<String>,
+    pub(crate) cli_plugins: Option<Vec<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -113,6 +114,104 @@ pub(crate) struct RemoteSessionMode {
     pub(crate) access: RemoteAccess,
     pub(crate) model_autocomplete_items: Vec<PromptAutocompleteItem>,
     pub(crate) keymap: keymap::KeymapCell,
+}
+
+pub(crate) struct LoadedLocalSession {
+    pub(crate) session: AgentSession,
+    pub(crate) settings: SessionSettings,
+    pub(crate) transcript: Transcript,
+    pub(crate) prompts: Vec<String>,
+    pub(crate) provider: ProviderKind,
+    pub(crate) api: Option<ProviderApi>,
+    pub(crate) model: String,
+}
+
+impl LocalSessionMode {
+    async fn resume_snapshot(
+        &self,
+        snapshot: vanora_core::SessionSnapshot,
+    ) -> Result<LoadedLocalSession> {
+        let mut settings = self.settings.clone();
+        let mut config = settings.run_config();
+        config.thinking_selection = ThinkingSelection::Unspecified;
+        let mut config = vanora_core::restore_session_run_config(&config, &snapshot).await?;
+
+        let mut scoped_plugins = None;
+        if let Some(cwd) = vanora_core::session_working_directory(&snapshot)
+            && cwd != settings.tool_dir
+        {
+            let user_config = user_config_dir()?;
+            let workspace_settings =
+                Arc::new(VanoraSettings::read_for_workspace(&cwd, &user_config));
+            let mut plugins = PluginManager::empty();
+            if let Some(cli_plugins) = &self.cli_plugins {
+                let plugin_config = PluginLoadConfig {
+                    workspace: &cwd,
+                    user_config_dir: &user_config,
+                    settings: &workspace_settings,
+                    cli_plugins,
+                    // Startup trust applies only to the project it was granted for.
+                    trust_project: false,
+                };
+                for error in load_plugins(&mut plugins, &plugin_config).await {
+                    eprintln!("vanora-tui: plugin: {error}");
+                }
+            }
+            let mut mcp = vanora_core::McpConfig::load_for_project(&cwd)?;
+            for (plugin, path) in plugins.mcp_paths() {
+                match vanora_core::McpConfig::load_from_path(&path) {
+                    Ok(plugin_mcp) => {
+                        for (name, server) in plugin_mcp.servers {
+                            mcp.servers.insert(format!("{plugin}__{name}"), server);
+                        }
+                    }
+                    Err(error) => eprintln!("vanora-tui: plugin {plugin} MCP config: {error:#}"),
+                }
+            }
+            settings.settings_prompt_paths = workspace_settings.prompt_paths();
+            settings
+                .settings_prompt_paths
+                .extend(plugins.prompt_paths().into_iter().map(|(_, path)| path));
+            settings.settings_skill_paths = workspace_settings.skill_paths();
+            settings
+                .settings_skill_paths
+                .extend(plugins.skill_roots().into_iter().map(|(_, path)| path));
+            settings.tool_dir = cwd.clone();
+            settings.task_completion_notification_mode =
+                workspace_settings.task_completion_notification_mode;
+            settings.settings = workspace_settings;
+            config.mcp = mcp;
+            scoped_plugins = Some(Arc::new(plugins));
+        }
+
+        tokio::task::spawn_blocking(move || {
+            if scoped_plugins.is_some() {
+                (settings.prompt_templates, settings.skills) = discover_prompt_resources(
+                    &settings.tool_dir,
+                    &settings.agent_user_dir,
+                    &settings.settings_prompt_paths,
+                    &settings.settings_skill_paths,
+                );
+            }
+            let (provider, api, model) =
+                (config.provider.clone(), config.api, config.model.clone());
+            let mut session = AgentSession::resume(config, settings.store.clone(), snapshot.id)?;
+            session.set_settings(Arc::clone(&settings.settings));
+            if let Some(plugins) = scoped_plugins {
+                session.set_plugins(plugins);
+            }
+            Ok(LoadedLocalSession {
+                session,
+                settings,
+                provider,
+                api,
+                model,
+                transcript: transcript_from_snapshot(&snapshot)?,
+                prompts: user_prompts_from_snapshot(&snapshot)?,
+            })
+        })
+        .await?
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -183,34 +282,26 @@ impl SessionMode {
         }
     }
 
-    /// Loads a stored session and its transcript. Both parse the whole session file, so callers
-    /// hand this to the blocking pool instead of running it on the event loop.
-    pub(crate) fn load_resumed_session(
+    /// Read the branch snapshot off the input loop and restore its provider and project settings.
+    pub(crate) async fn load_resumed_session(
         &self,
         target: SessionResumeTarget,
-    ) -> Result<(AgentSession, Transcript, Vec<String>)> {
-        match self {
-            Self::Local(local) => {
-                let session_id = match target {
-                    SessionResumeTarget::Id(id) => id,
-                    SessionResumeTarget::Prefix(prefix) => {
-                        resolve_session_prefix(&prefix, local.settings.store.list_session_ids()?)?
-                    }
-                };
-                let (transcript, prompts) =
-                    transcript_and_prompts_from_session(&local.settings.store, session_id)?;
-                Ok((
-                    AgentSession::resume(
-                        local.settings.run_config(),
-                        local.settings.store.clone(),
-                        session_id,
-                    )?,
-                    transcript,
-                    prompts,
-                ))
-            }
-            Self::Remote(_) => bail!("resume is not available for remote tabs"),
-        }
+    ) -> Result<LoadedLocalSession> {
+        let Self::Local(local) = self else {
+            bail!("resume is not available for remote tabs");
+        };
+        let store = local.settings.store.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let session_id = match target {
+                SessionResumeTarget::Id(id) => id,
+                SessionResumeTarget::Prefix(prefix) => {
+                    resolve_session_prefix(&prefix, store.list_session_ids()?)?
+                }
+            };
+            store.load(session_id).map_err(anyhow::Error::from)
+        })
+        .await??;
+        local.resume_snapshot(snapshot).await
     }
 
     /// Connects a server-backed tab to an existing session. The server resumes
@@ -266,11 +357,10 @@ impl SessionMode {
         match self {
             Self::Local(_) => {
                 tokio::spawn(async move {
-                    let result =
-                        tokio::task::spawn_blocking(move || mode.load_resumed_session(target))
-                            .await
-                            .map_err(|error| format!("resume task failed: {error}"))
-                            .and_then(|result| result.map_err(|error| format!("{error:#}")));
+                    let result = mode
+                        .load_resumed_session(target)
+                        .await
+                        .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send((
                         requester,
                         UiEvent::TabResumed {
@@ -302,28 +392,28 @@ impl SessionMode {
     pub(crate) fn create_tab_from_resumed(
         &self,
         id: usize,
-        session: AgentSession,
-        transcript: Transcript,
-        prompts: Vec<String>,
+        loaded: LoadedLocalSession,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
         match self {
             Self::Local(local) => {
                 let mut tab = Tab::new(NewTabParams {
                     id,
-                    session,
-                    settings: local.settings.clone(),
-                    provider: local.provider.clone(),
-                    api: local.api,
-                    model: local.model.clone(),
+                    session: loaded.session,
+                    settings: loaded.settings,
+                    provider: loaded.provider,
+                    api: loaded.api,
+                    model: loaded.model,
                     model_autocomplete_items: local.model_autocomplete_items.clone(),
                     thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
                     scoped_model_options: local.scoped_model_options.clone(),
                     keymap: local.keymap.clone(),
                     event_tx,
                 });
-                tab.app.transcript.merge_history_after_header(transcript);
-                for prompt in prompts {
+                tab.app
+                    .transcript
+                    .merge_history_after_header(loaded.transcript);
+                for prompt in loaded.prompts {
                     tab.app.add_prompt_history(&prompt);
                 }
                 Ok(tab)
@@ -334,29 +424,24 @@ impl SessionMode {
 
     /// Creates the branch and loads it. The store parses and copies the session file, so
     /// callers run this in the blocking pool and build the tab from the result.
-    pub(crate) fn create_branched_session(
+    pub(crate) async fn create_branched_session(
         &self,
         source_id: SessionId,
         point: BranchPoint,
-    ) -> Result<(AgentSession, Transcript, Vec<String>)> {
-        match self {
-            Self::Local(local) => {
-                let at = match point {
-                    BranchPoint::Current => local.settings.store.load(source_id)?.active_leaf,
-                    BranchPoint::At(entry) => entry,
-                };
-                let branch = local.settings.store.create_branch(source_id, at)?;
-                let session = AgentSession::resume(
-                    local.settings.run_config(),
-                    local.settings.store.clone(),
-                    branch.id,
-                )?;
-                let (transcript, prompts) =
-                    transcript_and_prompts_from_session(&local.settings.store, branch.id)?;
-                Ok((session, transcript, prompts))
-            }
-            Self::Remote(_) => bail!("branch selection is not available for remote tabs"),
-        }
+    ) -> Result<LoadedLocalSession> {
+        let Self::Local(local) = self else {
+            bail!("branch selection is not available for remote tabs");
+        };
+        let store = local.settings.store.clone();
+        let branch = tokio::task::spawn_blocking(move || {
+            let at = match point {
+                BranchPoint::Current => store.load(source_id)?.active_leaf,
+                BranchPoint::At(entry) => entry,
+            };
+            store.create_branch(source_id, at)
+        })
+        .await??;
+        local.resume_snapshot(branch).await
     }
 }
 

@@ -1265,12 +1265,6 @@ pub(crate) fn plugin_prompt_autocomplete_items<'a>(
         .collect()
 }
 
-pub(crate) fn global_plugin_prompt_autocomplete_items() -> Vec<PromptAutocompleteItem> {
-    vanora_core::plugins::global_plugins()
-        .map(|plugins| plugin_prompt_autocomplete_items(plugins.commands()))
-        .unwrap_or_default()
-}
-
 pub(crate) fn prompt_resource_commands_from_rpc_metadata(
     data: &Value,
 ) -> Vec<PromptAutocompleteItem> {

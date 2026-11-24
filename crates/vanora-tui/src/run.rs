@@ -816,6 +816,7 @@ pub async fn run() -> Result<()> {
                 keymap,
                 signed_out,
                 login_model: None,
+                cli_plugins: (!args.no_plugins).then(|| args.plugins.clone()),
             })),
             tab,
             resumed_transcript,
@@ -948,8 +949,15 @@ pub async fn run() -> Result<()> {
         let more_worker_events =
             drain_worker_events(&mut deferred_events, &mut event_rx, |tab_id, event| {
                 if let UiEvent::TabResumed { result } = event {
-                    let placed = resumed_tab(&mode, next_tab_id, &event_tx, *result);
-                    place_resumed_tab(&mut tabs, &mut active_tab, &mut next_tab_id, tab_id, placed);
+                    place_loaded_resume(
+                        &mut tabs,
+                        &mut active_tab,
+                        &mut next_tab_id,
+                        &mode,
+                        &event_tx,
+                        tab_id,
+                        *result,
+                    );
                 } else if let UiEvent::RemoteTabResumed { result } = event {
                     place_remote_resumed_tab(&mut tabs, &mut active_tab, tab_id, *result);
                 } else if let UiEvent::BranchedTabReady { result, prompt } = event {
@@ -2132,29 +2140,23 @@ pub async fn run() -> Result<()> {
                                 SettingsRow::SkillCommands => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)
                                         .next_enable_skill_commands();
-                                    let app = &mut tabs[active_tab].app;
-                                    app.enable_skill_commands = value;
-                                    if let SessionMode::Local(local) = &mode {
-                                        app.prompt_resource_items =
-                                            prompt_resource_autocomplete_items(
-                                                local.settings.prompt_templates.commands(),
-                                                local.settings.skills.iter(),
-                                                value,
-                                            );
-                                        app.prompt_resource_items
-                                            .extend(global_plugin_prompt_autocomplete_items());
+                                    let tab = &mut tabs[active_tab];
+                                    tab.app.enable_skill_commands = value;
+                                    if let Some(resources) = tab.local_resources.as_ref() {
+                                        tab.app.prompt_resource_items =
+                                            resources.autocomplete_items(value);
                                     }
-                                    app.status = match preferences::set_enable_skill_commands(value)
-                                    {
-                                        Ok(()) => {
-                                            format!("Skill commands: {}", bool_value(value))
-                                        }
-                                        Err(error) => format!(
-                                            "Skill commands: {} · could not save: {}",
-                                            bool_value(value),
-                                            sanitize_terminal_text(&format!("{error:#}"))
-                                        ),
-                                    };
+                                    tab.app.status =
+                                        match preferences::set_enable_skill_commands(value) {
+                                            Ok(()) => {
+                                                format!("Skill commands: {}", bool_value(value))
+                                            }
+                                            Err(error) => format!(
+                                                "Skill commands: {} · could not save: {}",
+                                                bool_value(value),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
                                 }
                                 SettingsRow::ShowImages => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)
@@ -2584,12 +2586,10 @@ pub async fn run() -> Result<()> {
                         let event_tx = event_tx.clone();
                         let requester = tabs[active_tab].id;
                         tokio::spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || {
-                                mode.create_branched_session(source_id, point)
-                            })
-                            .await
-                            .map_err(|error| format!("branch task failed: {error}"))
-                            .and_then(|result| result.map_err(|error| format!("{error:#}")));
+                            let result = mode
+                                .create_branched_session(source_id, point)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
                             let _ = event_tx.send((
                                 requester,
                                 UiEvent::BranchedTabReady {
@@ -3307,13 +3307,14 @@ pub async fn run() -> Result<()> {
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
                     if let UiEvent::TabResumed { result } = event {
-                        let placed = resumed_tab(&mode, next_tab_id, &event_tx, *result);
-                        place_resumed_tab(
+                        place_loaded_resume(
                             &mut tabs,
                             &mut active_tab,
                             &mut next_tab_id,
+                            &mode,
+                            &event_tx,
                             tab_id,
-                            placed,
+                            *result,
                         );
                     } else if let UiEvent::RemoteTabResumed { result } = event {
                         place_remote_resumed_tab(&mut tabs, &mut active_tab, tab_id, *result);
