@@ -151,17 +151,27 @@ pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
 }
 
 pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str) -> Result<()> {
-    validate_id(target)?;
+    let target = target.trim();
+    if target.is_empty() {
+        bail!("team message requires a session ID or name");
+    }
     let known = list(root)?;
-    let matches = known
-        .iter()
-        .filter(|session| session.id == target || session.name.as_deref() == Some(target))
-        .collect::<Vec<_>>();
-    let target = match matches.as_slice() {
-        [session] => session.id.clone(),
-        [] => bail!("team session {target:?} is not registered"),
-        _ => bail!("team session name {target:?} is ambiguous"),
+    let session = if let Some(session) = known.iter().find(|session| session.id == target) {
+        session
+    } else {
+        let mut matching_names = known
+            .iter()
+            .filter(|session| session.name.as_deref() == Some(target));
+        let session = matching_names
+            .next()
+            .with_context(|| format!("team session {target:?} is not registered"))?;
+        if matching_names.next().is_some() {
+            bail!("team session name {target:?} is ambiguous");
+        }
+        session
     };
+    let target = &session.id;
+    validate_id(target)?;
     let directory = inboxes_dir(root);
     fs::create_dir_all(&directory)
         .with_context(|| format!("create team inboxes {}", directory.display()))?;
@@ -212,15 +222,15 @@ mod tests {
     fn register_list_send_and_drain() -> Result<()> {
         let directory = tempfile::tempdir()?;
         register(directory.path(), "session-a")?;
-        register_named(directory.path(), "session-b", Some("Reviewer"))?;
+        register_named(directory.path(), "session-b", Some("Code reviewer"))?;
         register(directory.path(), "session-b")?;
         let sessions = list(directory.path())?;
         assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[1].name.as_deref(), Some("Reviewer"));
+        assert_eq!(sessions[1].name.as_deref(), Some("Code reviewer"));
         send(
             directory.path(),
             "session-a",
-            "session-b",
+            "Code reviewer",
             "hello",
             "follow_up",
         )?;
