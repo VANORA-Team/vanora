@@ -463,7 +463,18 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agent".to_owned(),
-            description: "Delegate independent work to one subagent, a parallel batch, or a chain. Prefer this for read-only reviews, separate files, and parallelizable research; do not use it for trivial or same-file edits. Each run gets an isolated Git worktree unless the definition is read-only with isolation=none. Use task_list/task_get to follow runs, task_stop to cancel, and send_message to steer. Project-defined agents require confirmation; child agents cannot spawn agents.".to_owned(),
+            description: concat!(
+                "Track outstanding deliverables across the conversation. When several substantial tasks are requested together or arrive in later steering turns, identify dependencies and delegate independent work early. ",
+                "Keep in-flight work active when a user adds an independent task. Redirect only the affected lane when the user changes it, and stop a lane when the user cancels it. ",
+                "Use one `tasks` batch for independent investigations or edits to disjoint paths so the subagents start together. ",
+                "Give each lane its deliverable and verification criteria, and set `owns` on writing lanes. ",
+                "Use `chain` for simple ordered handoffs and `workflow` for several stages with dependencies or fan-in. ",
+                "Use shared Team tasks when active independent sessions need ongoing coordination across turns. ",
+                "Handle trivial changes and tightly coupled same-file edits directly. ",
+                "Each run gets an isolated Git worktree unless the definition is read-only with isolation=none. ",
+                "Use task_list/task_get to collect results, task_stop to cancel, and send_message to steer. ",
+                "The parent reviews and integrates the results. Project-defined agents require confirmation; child agents cannot spawn agents."
+            ).to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -552,7 +563,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "team_task_create".to_owned(),
-            description: "Create a shared team task. Team sessions use this list to coordinate; subagent runs use task_list instead.".to_owned(),
+            description: "Create a shared task for multi-turn work across active independent Team sessions. Record dependencies with depends_on, use list_agents to find teammates, and coordinate with send_message(session). Track ownership and completion with team_task_* tools. Use agent or workflow for bounded work inside one session.".to_owned(),
             input_schema: json!({"type":"object","properties":{"title":{"type":"string","minLength":1},"details":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -580,7 +591,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workflow".to_owned(),
-            description: "Run or manage an orchestration script with `agent`, `parallel`, `pipeline`, `phase`, and read-only file tools. `start` returns a run id; `status`, `result`, and `cancel` use it. Scripts receive `args` and cannot write files or run shell commands.".to_owned(),
+            description: "Coordinate several subagent stages in one session. Use parallel for independent lanes and pipeline or phase when later work depends on their results. Start with a single agent tasks batch for flat independent work. Scripts receive args and can use agent, parallel, pipeline, phase, and read-only file tools. Scripts cannot write files or run shell commands. start returns a run id for status, result, and cancel.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{

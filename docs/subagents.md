@@ -53,6 +53,18 @@ parent (full access, or a sandbox that failed to start) gives the child
 unconfined commands. The child's permissions instructions report what that
 executor actually enforces.
 
+## Coordinating multiple tasks
+
+Several independent deliverables can start together in one `agent` `tasks`
+batch. If the user adds an independent task while work is running, start a
+separate lane and keep the existing work active. Give each lane a deliverable,
+verification criteria, and disjoint ownership for edits. Use `chain` for simple
+ordered handoffs, or `workflow` when parallel stages feed a later stage.
+
+Use Team tasks when active independent sessions need to share ownership,
+dependencies, and updates over multiple turns. The top-level agent reviews
+and integrates the results from the lanes it starts.
+
 ## Background tasks
 
 `agent` returns a `task_id` for background work. At most eight background
