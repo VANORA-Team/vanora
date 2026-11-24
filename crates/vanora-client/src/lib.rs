@@ -35,7 +35,9 @@ mod coordinator;
 mod durable;
 mod history;
 mod lan;
-pub use lan::{LanHostCredentials, LanInvitation};
+mod lan_discovery;
+pub use lan::{LanHostCredentials, LanInvitation, LanPairingInvitation};
+pub use lan_discovery::LanPairingCode;
 
 pub use coordinator::{
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,

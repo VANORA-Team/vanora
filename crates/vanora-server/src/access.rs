@@ -168,7 +168,7 @@ pub(crate) fn authenticate(
     if constant_time_equal(provided.as_bytes(), state.owner_token.as_bytes()) {
         return Ok(AuthenticatedPrincipal::Owner);
     }
-    if state.lan_pairing && provided.starts_with(crate::pairing::DEVICE_TOKEN_PREFIX) {
+    if state.lan_pairing.is_some() && provided.starts_with(crate::pairing::DEVICE_TOKEN_PREFIX) {
         return state
             .grants
             .lookup_lan_device(provided)

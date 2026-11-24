@@ -5,6 +5,8 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 pub const INVITE_TTL_SECONDS: u64 = 300;
+pub const PAIRING_SERVICE: &str = "_vanora-pair._tcp.local.";
+pub const MAX_SEALED_INVITATION_LEN: usize = 8192;
 
 pub fn is_lan_ip(ip: IpAddr) -> bool {
     match ip {
@@ -17,6 +19,14 @@ pub fn is_lan_ip(ip: IpAddr) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct PairingChallenge {
     pub code: String,
+}
+
+/// The owner registers a one-time credential and its encrypted invitation.
+#[derive(Deserialize, Serialize)]
+pub struct PairingAdvertisement {
+    pub code: String,
+    pub locator: String,
+    pub sealed_invitation: String,
 }
 
 #[derive(Deserialize, Serialize)]

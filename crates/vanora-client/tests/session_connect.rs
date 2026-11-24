@@ -88,6 +88,38 @@ async fn respond(stream: &mut TcpStream, status: &str, headers: &str, body: &str
     stream.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn lan_pairing_reports_unsupported_and_unavailable_cores_without_fallback() {
+    for (status, code) in [("404 Not Found", 404), ("503 Service Unavailable", 503)] {
+        let (listener, client) = listener_and_client().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with("POST /v2/lan/advertised-invitations "));
+            read_json_request_body(&mut stream, &request).await.unwrap();
+            respond(&mut stream, status, "", "").await;
+        });
+        let result = client
+            .create_lan_pairing_invitation(
+                "test-host".into(),
+                "https://192.168.0.10:7717".into(),
+                "fixture".into(),
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("expected a pairing code error")
+        };
+        assert_eq!(
+            error
+                .downcast_ref::<RemoteServerHttpError>()
+                .unwrap()
+                .status(),
+            code
+        );
+        assert_eq!(error.to_string().contains("Restart the host"), code == 404);
+        server.await.unwrap();
+    }
+}
+
 async fn serve_rejections(replies: Vec<String>) -> (RemoteServerClient, JoinHandle<()>) {
     let (listener, client) = listener_and_client().await;
     let task = tokio::spawn(async move {

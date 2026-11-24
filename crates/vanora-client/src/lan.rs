@@ -1,17 +1,24 @@
 //! LAN invitations and automatically trusted host certificates.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use data_encoding::HEXLOWER;
 use reqwest::Url;
 use rustls::RootCertStore;
 use serde::{Deserialize, Serialize};
 use vanora_protocol::lan::{
-    PairedDevice, PairingChallenge, PairingRequest, PairingResponse, is_lan_ip,
+    PairedDevice, PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
+    is_lan_ip,
 };
 
-use crate::{RemoteServerClient, build_tls_config, http_client_builder, parse_ca_certificates};
+use crate::{
+    LanPairingCode, RemoteServerClient, RemoteServerHttpError, build_tls_config,
+    http_client_builder,
+    lan_discovery::{LanPairingLink, fill_random},
+    parse_ca_certificates,
+};
 
 const INVITE_PREFIX: &str = "vanora-lan:";
 
@@ -21,6 +28,19 @@ pub struct LanInvitation {
     pub url: String,
     pub certificate: String,
     pub code: String,
+}
+
+pub struct LanPairingInvitation {
+    pub invitation: LanInvitation,
+    pub pairing_code: LanPairingCode,
+}
+
+impl LanPairingInvitation {
+    pub fn qr_text(&self) -> Result<String> {
+        Ok(self
+            .pairing_code
+            .encode_link(endpoint_address(&self.invitation.url)?))
+    }
 }
 
 impl LanInvitation {
@@ -43,7 +63,18 @@ impl LanInvitation {
         Ok(invite)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub async fn from_pairing_input(input: &str) -> Result<Self> {
+        let input = input.trim();
+        if input.starts_with(INVITE_PREFIX) {
+            Self::decode(input)
+        } else if let Some(link) = LanPairingLink::parse(input) {
+            link?.fetch_invitation().await
+        } else {
+            LanPairingCode::parse(input)?.discover_invitation().await
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             (1..=48).contains(&self.name.len())
                 && self.name != "local"
@@ -57,7 +88,7 @@ impl LanInvitation {
             self.code.len() == 64 && self.code.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid LAN invitation code"
         );
-        validate_endpoint(&self.url)
+        endpoint_address(&self.url).map(|_| ())
     }
 
     pub async fn pair(self, device_name: String) -> Result<LanHostCredentials> {
@@ -93,18 +124,20 @@ impl LanHostCredentials {
     }
 }
 
-fn validate_endpoint(raw: &str) -> Result<()> {
+pub(crate) fn endpoint_address(raw: &str) -> Result<SocketAddr> {
     let url = Url::parse(raw).context("parse LAN host address")?;
     let ip = match url.host() {
         Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
         _ => None,
     };
-    ensure!(
-        url.scheme() == "https" && ip.is_some_and(is_lan_ip),
-        "LAN pairing requires a private HTTPS address"
-    );
-    Ok(())
+    let ip = ip
+        .filter(|ip| is_lan_ip(*ip) && url.scheme() == "https")
+        .context("LAN pairing requires a private HTTPS address")?;
+    let port = url
+        .port_or_known_default()
+        .context("missing LAN host port")?;
+    Ok(SocketAddr::new(ip, port))
 }
 
 impl RemoteServerClient {
@@ -114,7 +147,7 @@ impl RemoteServerClient {
         token: impl Into<String>,
         certificate: &str,
     ) -> Result<Self> {
-        validate_endpoint(server_url)?;
+        endpoint_address(server_url)?;
         let mut anchors = parse_ca_certificates(certificate.as_bytes())?;
         ensure!(
             anchors.len() == 1,
@@ -136,6 +169,43 @@ impl RemoteServerClient {
     pub async fn create_lan_invitation(&self) -> Result<PairingChallenge> {
         let url = self.endpoint(&["v2", "lan", "invitations"])?;
         self.get_json(self.http.post(url)).await
+    }
+
+    pub async fn create_lan_pairing_invitation(
+        &self,
+        name: String,
+        url: String,
+        certificate: String,
+    ) -> Result<LanPairingInvitation> {
+        let mut secret = [0; 32];
+        fill_random(&mut secret)?;
+        let invitation = LanInvitation {
+            name,
+            url,
+            certificate,
+            code: HEXLOWER.encode(&secret),
+        };
+        invitation.validate()?;
+        let pairing_code = LanPairingCode::generate()?;
+        let advertisement = PairingAdvertisement {
+            code: invitation.code.clone(),
+            locator: pairing_code.locator(),
+            sealed_invitation: pairing_code.seal(&invitation)?,
+        };
+        let path = self.endpoint(&["v2", "lan", "advertised-invitations"])?;
+        self.send_request(self.http.post(path).json(&advertisement))
+            .await
+            .map_err(|error| {
+                if error.downcast_ref::<RemoteServerHttpError>().is_some_and(|error| error.status() == 404) {
+                    error.context("Pairing codes require an updated background Core. Restart the host with this Vanora version and retry.")
+                } else {
+                    error
+                }
+            })?;
+        Ok(LanPairingInvitation {
+            invitation,
+            pairing_code,
+        })
     }
 
     pub async fn list_lan_devices(&self) -> Result<Vec<PairedDevice>> {

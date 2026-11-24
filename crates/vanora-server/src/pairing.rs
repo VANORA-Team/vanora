@@ -1,5 +1,11 @@
 //! Pairing and revocation for the explicitly enabled LAN listener.
 
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use anyhow::{Result, anyhow};
 use axum::{
     Json, Router,
@@ -7,16 +13,19 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::{delete, get, post},
 };
+use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 use vanora_protocol::lan::{
-    INVITE_TTL_SECONDS, PairedDevice, PairingChallenge, PairingRequest, PairingResponse,
+    INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice,
+    PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
 };
 
 use crate::{
     ServerState,
     access::{authorize, bearer},
     grants::{SessionGrantStore, now_ms, token_digest},
+    sync::mutex_lock,
 };
 
 pub(crate) const DEVICE_TOKEN_PREFIX: &str = "vlan_";
@@ -35,6 +44,11 @@ CREATE TABLE IF NOT EXISTS lan_devices (
 pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
     router
         .route("/v2/lan/invitations", post(invite))
+        .route("/v2/lan/advertised-invitations", post(advertise_invite))
+        .route(
+            "/v2/lan/advertised-invitations/{locator}",
+            get(sealed_invitation),
+        )
         .route("/v2/lan/pair", post(pair))
         .route("/v2/lan/devices", get(list))
         .route("/v2/lan/devices/{id}", delete(revoke))
@@ -45,16 +59,15 @@ fn secret() -> String {
 }
 
 impl SessionGrantStore {
-    fn issue_invitation(&self) -> Result<PairingChallenge> {
-        let code = secret();
+    fn issue_invitation(&self, code: &str) -> Result<()> {
         let expires_ms = now_ms()?
             .checked_add(INVITE_TTL_SECONDS as i64 * 1000)
             .ok_or_else(|| anyhow!("LAN invitation expiration overflow"))?;
         self.connection()?.execute(
             "INSERT OR REPLACE INTO lan_invitation (slot, code_hash, expires_ms) VALUES (1, ?1, ?2)",
-            params![token_digest(&code), expires_ms],
+            params![token_digest(code), expires_ms],
         )?;
-        Ok(PairingChallenge { code })
+        Ok(())
     }
 
     fn redeem_invitation(
@@ -107,6 +120,111 @@ impl SessionGrantStore {
     }
 }
 
+pub(crate) struct PairingDiscovery {
+    address: SocketAddr,
+    state: Mutex<DiscoveryState>,
+}
+
+#[derive(Default)]
+struct DiscoveryState {
+    daemon: Option<ServiceDaemon>,
+    active: Option<Advertisement>,
+}
+
+struct Advertisement {
+    locator: String,
+    sealed_invitation: String,
+    fullname: Option<String>,
+    expires: tokio::task::AbortHandle,
+}
+
+impl DiscoveryState {
+    fn clear(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.expires.abort();
+            if let (Some(daemon), Some(fullname)) = (&self.daemon, active.fullname) {
+                let _ = daemon.unregister(&fullname);
+            }
+        }
+    }
+}
+
+impl Drop for DiscoveryState {
+    fn drop(&mut self) {
+        self.clear();
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.shutdown();
+        }
+    }
+}
+
+impl PairingDiscovery {
+    pub(crate) fn new(address: SocketAddr) -> Self {
+        Self {
+            address,
+            state: Mutex::default(),
+        }
+    }
+
+    fn advertise(
+        self: &Arc<Self>,
+        grants: &SessionGrantStore,
+        request: PairingAdvertisement,
+    ) -> Result<()> {
+        let mut state = mutex_lock(&self.state);
+        grants.issue_invitation(&request.code)?;
+        state.clear();
+
+        // If multicast is unavailable, the same invitation still works
+        // through a QR link that carries the address.
+        let fullname = self.publish_address(&mut state, &request.locator);
+        let discovery = Arc::downgrade(self);
+        let expired_locator = request.locator.clone();
+        let expires = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(INVITE_TTL_SECONDS)).await;
+            if let Some(discovery) = discovery.upgrade() {
+                let mut state = mutex_lock(&discovery.state);
+                if state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.locator == expired_locator)
+                {
+                    state.clear();
+                }
+            }
+        })
+        .abort_handle();
+        state.active = Some(Advertisement {
+            locator: request.locator,
+            sealed_invitation: request.sealed_invitation,
+            fullname,
+            expires,
+        });
+        Ok(())
+    }
+
+    fn publish_address(&self, state: &mut DiscoveryState, locator: &str) -> Option<String> {
+        let host = format!("vanora-{locator}.local.");
+        let mut service = ServiceInfo::new(
+            PAIRING_SERVICE,
+            locator,
+            &host,
+            self.address.ip(),
+            self.address.port(),
+            None,
+        )
+        .ok()?;
+        // Each DNS instance uses a fresh random locator.
+        service.set_requires_probe(false);
+        let fullname = service.get_fullname().to_owned();
+        if state.daemon.is_none() {
+            state.daemon = ServiceDaemon::new().ok();
+        }
+        state.daemon.as_ref()?.register(service).ok()?;
+        Some(fullname)
+    }
+}
+
 type PrivateJson<T> = ([(header::HeaderName, &'static str); 1], Json<T>);
 
 async fn invite(
@@ -114,8 +232,60 @@ async fn invite(
     headers: HeaderMap,
 ) -> Result<PrivateJson<PairingChallenge>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
-    let challenge = blocking(move || state.grants.issue_invitation()).await?;
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let challenge = blocking(move || {
+        let mut discovery = mutex_lock(&discovery.state);
+        let code = secret();
+        state.grants.issue_invitation(&code)?;
+        discovery.clear();
+        Ok(PairingChallenge { code })
+    })
+    .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(challenge)))
+}
+
+async fn advertise_invite(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<PairingAdvertisement>,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    if request.code.len() != 64
+        || !request.code.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || request.locator.len() != 16
+        || !request
+            .locator
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
+        || request.sealed_invitation.is_empty()
+        || request.sealed_invitation.len() > MAX_SEALED_INVITATION_LEN
+        || !request
+            .sealed_invitation
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    blocking(move || discovery.advertise(&state.grants, request)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sealed_invitation(
+    State(state): State<ServerState>,
+    Path(locator): Path<String>,
+) -> Result<([(header::HeaderName, &'static str); 1], String), StatusCode> {
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let state = mutex_lock(&discovery.state);
+    let active = state
+        .active
+        .as_ref()
+        .filter(|active| active.locator == locator)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        active.sealed_invitation.clone(),
+    ))
 }
 
 async fn pair(
@@ -131,9 +301,17 @@ async fn pair(
     if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let response = blocking(move || state.grants.redeem_invitation(&code, name))
-        .await?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let response = blocking(move || {
+        let mut discovery = mutex_lock(&discovery.state);
+        let result = state.grants.redeem_invitation(&code, name)?;
+        if result.is_some() {
+            discovery.clear();
+        }
+        Ok(result)
+    })
+    .await?
+    .ok_or(StatusCode::UNAUTHORIZED)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
 }
 
@@ -196,18 +374,19 @@ mod tests {
     fn invitation_is_single_use_and_device_is_revocable() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = SessionGrantStore::open(root.path().join("grants.sqlite"))?;
-        let challenge = store.issue_invitation()?;
+        let challenge = secret();
+        store.issue_invitation(&challenge)?;
         assert!(
             store
                 .redeem_invitation("wrong", "Test device".into())?
                 .is_none()
         );
         let paired = store
-            .redeem_invitation(&challenge.code, "Test device".into())?
+            .redeem_invitation(&challenge, "Test device".into())?
             .unwrap();
         assert!(
             store
-                .redeem_invitation(&challenge.code, "Other device".into())?
+                .redeem_invitation(&challenge, "Other device".into())?
                 .is_none()
         );
         assert_eq!(
@@ -219,13 +398,14 @@ mod tests {
             .execute("DELETE FROM lan_devices WHERE id = ?1", [&paired.device.id])?;
         assert!(!store.lan_device_active(&paired.device.id)?);
         assert!(store.lookup_lan_device(&paired.bearer_token)?.is_none());
-        let expired = store.issue_invitation()?;
+        let expired = secret();
+        store.issue_invitation(&expired)?;
         store
             .connection()?
             .execute("UPDATE lan_invitation SET expires_ms = 0", [])?;
         assert!(
             store
-                .redeem_invitation(&expired.code, "Late device".into())?
+                .redeem_invitation(&expired, "Late device".into())?
                 .is_none()
         );
         Ok(())
