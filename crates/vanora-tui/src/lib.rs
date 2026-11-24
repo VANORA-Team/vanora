@@ -43,6 +43,7 @@ mod theme;
 mod transcript;
 mod transcript_view;
 mod trust_prompt;
+mod tui_plugins;
 mod widgets;
 mod workers;
 

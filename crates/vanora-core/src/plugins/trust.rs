@@ -87,9 +87,7 @@ fn file_stamp_matches(path: &Path, len: u64, modified: Option<SystemTime>) -> bo
 /// the bytes are unchanged, so trust decisions use
 /// [`compute_plugin_hash_uncached`].
 pub(crate) fn compute_plugin_hash(root: &Path) -> PluginResult<String> {
-    let mut files = Vec::new();
-    collect_files(root, root, &mut files)?;
-    files.sort_by(|left, right| left.relative.cmp(&right.relative));
+    let files = sorted_plugin_files(root)?;
 
     let signature = PluginTreeSignature {
         root: root.to_path_buf(),
@@ -135,10 +133,44 @@ pub(crate) fn compute_plugin_hash(root: &Path) -> PluginResult<String> {
 /// unchanged by size and modification time, not that its bytes are the ones the
 /// runtime is about to load.
 pub(crate) fn compute_plugin_hash_uncached(root: &Path) -> PluginResult<String> {
+    let files = sorted_plugin_files(root)?;
+    hash_plugin_files(&files, read_plugin_file)
+}
+
+/// Frontend loader snapshot of the files bound to the package digest.
+pub(crate) struct TuiSources {
+    pub digest: String,
+    pub manifest: Option<Arc<[u8]>>,
+    pub source: Option<Arc<[u8]>>,
+}
+
+pub(crate) fn hash_with_tui_sources(root: &Path, entry: &Path) -> PluginResult<TuiSources> {
+    let files = sorted_plugin_files(root)?;
+    let mut manifest = None;
+    let mut source = None;
+    let digest = hash_plugin_files(&files, |file| {
+        let bytes = read_plugin_file(file)?;
+        let relative = Path::new(&file.relative);
+        if relative == Path::new("plugin.json") {
+            manifest = Some(Arc::clone(&bytes));
+        }
+        if relative == entry {
+            source = Some(Arc::clone(&bytes));
+        }
+        Ok(bytes)
+    })?;
+    Ok(TuiSources {
+        digest,
+        manifest,
+        source,
+    })
+}
+
+fn sorted_plugin_files(root: &Path) -> PluginResult<Vec<PluginFile>> {
     let mut files = Vec::new();
     collect_files(root, root, &mut files)?;
     files.sort_by(|left, right| left.relative.cmp(&right.relative));
-    hash_plugin_files(&files, read_plugin_file)
+    Ok(files)
 }
 
 fn hash_plugin_files(

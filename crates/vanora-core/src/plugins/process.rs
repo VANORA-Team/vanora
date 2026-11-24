@@ -702,6 +702,7 @@ while True:
             runtime: Some(PluginRuntime::Process {
                 command: vec!["python3".to_owned(), "plugin.py".to_owned()],
             }),
+            tui: None,
             resources: Default::default(),
             permissions: Default::default(),
         };

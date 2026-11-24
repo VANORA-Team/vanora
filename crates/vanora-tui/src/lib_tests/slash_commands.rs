@@ -200,19 +200,19 @@ fn registered_argument_completion_works_for_subcommands_and_aliases() {
     schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
     assert_eq!(app.prompt, "/team stop");
 
-    let key = extract_prompt_tab_autocomplete_key("/think ", 7, RunState::Editing).unwrap();
+    let key = extract_prompt_tab_autocomplete_key("/think ", 7, RunState::Editing, None).unwrap();
     assert!(matches!(
         key.context,
         PromptAutocompleteContext::CommandArgument { command, .. } if command == "thinking"
     ));
-    assert!(extract_prompt_tab_autocomplete_key("/new ", 5, RunState::Editing).is_none());
+    assert!(extract_prompt_tab_autocomplete_key("/new ", 5, RunState::Editing, None).is_none());
 }
 
 #[test]
 fn slash_completion_uses_the_whole_draft_and_replaces_only_the_current_word() {
     let draft = "A regular prompt\n/model";
     assert!(!matches!(
-        extract_prompt_tab_autocomplete_key(draft, draft.len(), RunState::Editing),
+        extract_prompt_tab_autocomplete_key(draft, draft.len(), RunState::Editing, None),
         Some(PromptAutocompleteKey {
             context: PromptAutocompleteContext::SlashCommand,
             ..
@@ -222,7 +222,8 @@ fn slash_completion_uses_the_whole_draft_and_replaces_only_the_current_word() {
     let mut app = test_app();
     app.set_prompt("/moddel openai/gpt-5".to_owned());
     let cursor = "/mod".len();
-    let key = extract_prompt_tab_autocomplete_key(&app.prompt, cursor, RunState::Editing).unwrap();
+    let key =
+        extract_prompt_tab_autocomplete_key(&app.prompt, cursor, RunState::Editing, None).unwrap();
     let options = prompt_command_suggestions(&key.prefix, RunState::Editing, &[]);
     let model = options
         .iter()

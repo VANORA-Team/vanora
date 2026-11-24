@@ -5,6 +5,7 @@ use super::*;
 impl App {
     pub(crate) fn handle_worker_event(&mut self, event: UiEvent) {
         match event {
+            UiEvent::TuiPluginResult(result) => tui_plugins::deliver(self, *result),
             // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
             UiEvent::TabResumed { .. } => {}
             UiEvent::RemoteTabReady { .. }

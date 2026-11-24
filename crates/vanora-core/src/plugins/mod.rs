@@ -59,9 +59,24 @@ pub struct PluginManifest {
     #[serde(default)]
     pub runtime: Option<PluginRuntime>,
     #[serde(default)]
+    pub tui: Option<PluginTui>,
+    #[serde(default)]
     pub resources: PluginResources,
     #[serde(default)]
     pub permissions: PluginPermissions,
+}
+
+/// Optional JavaScript frontend executed by the local TUI.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PluginTui {
+    pub entry: PathBuf,
+}
+
+/// The source and capabilities of a frontend admitted by plugin discovery.
+pub struct PluginTuiEntry {
+    pub plugin: PluginId,
+    pub source: String,
+    pub session_access: SessionAccess,
 }
 
 /// Runtime entry declared by a plugin.
@@ -247,14 +262,14 @@ pub async fn load_plugins(
     manager: &mut PluginManager,
     config: &PluginLoadConfig<'_>,
 ) -> Vec<PluginError> {
-    let discovery = discovery::DiscoveryConfig {
-        workspace: config.workspace,
-        user_config_dir: config.user_config_dir,
-        settings: config.settings,
-        cli_plugins: config.cli_plugins,
-        trust_project: config.trust_project,
-    };
-    discovery::load_plugins(manager, &discovery).await
+    discovery::load_plugins(manager, &discovery::DiscoveryConfig::from(config)).await
+}
+
+/// Discover trusted frontend entries without starting a package's backend runtime.
+pub fn discover_tui_plugins(
+    config: &PluginLoadConfig<'_>,
+) -> (Vec<PluginTuiEntry>, Vec<PluginError>) {
+    discovery::discover_tui_plugins(&discovery::DiscoveryConfig::from(config))
 }
 
 /// Loaded plugins and their registered tools, commands, hooks, and resources.

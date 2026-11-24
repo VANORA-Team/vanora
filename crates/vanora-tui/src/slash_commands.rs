@@ -299,6 +299,60 @@ impl PromptSubmission {
     }
 }
 
+fn show_command_help(app: &mut App, prompt: &str) -> bool {
+    let Some((_, end)) = slash_input(prompt) else {
+        return false;
+    };
+    let topic = prompt[end..].trim().trim_start_matches('/');
+    let access = CommandAccess::from(&*app);
+    let mut lines = COMMANDS
+        .iter()
+        .filter(|command| command.is_suggested(access))
+        .filter(|command| topic.is_empty() || command.names().any(|name| name == topic))
+        .map(|command| {
+            (
+                command.name.to_owned(),
+                command.usage.to_owned(),
+                command.description.to_owned(),
+            )
+        })
+        .chain(
+            tui_plugins::available_commands(app)
+                .filter(|command| topic.is_empty() || command.name == topic)
+                .map(|command| {
+                    (
+                        command.name.clone(),
+                        command
+                            .argument_hint
+                            .as_deref()
+                            .map(sanitize_single_line)
+                            .unwrap_or_default(),
+                        sanitize_single_line(&command.description),
+                    )
+                }),
+        )
+        .collect::<Vec<_>>();
+    lines.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    if lines.is_empty() {
+        app.status = format!("No available command /{}", sanitize_single_line(topic));
+    } else {
+        app.finish_assistant_markdown();
+        app.transcript.push('\n');
+        for (name, usage, description) in lines {
+            let usage = if usage.is_empty() {
+                usage
+            } else {
+                format!(" {usage}")
+            };
+            app.transcript
+                .push_str(&format!("/{name}{usage}  {description}\n"));
+        }
+        app.status = "Slash commands".to_owned();
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
 pub(crate) struct CommandContext<'a> {
     pub(crate) tabs: &'a mut [Tab],
     pub(crate) active_tab: usize,
@@ -457,6 +511,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "clear", "edit", "pause", "resume", "--tokens", "--turns",
     ]))
     .nested_arguments(&[("edit", &["--tokens", "--turns"])])
+    .view_only(),
+    Command::new(
+        "help",
+        "List slash commands or show command usage",
+        "[command]",
+        AppHandler(show_command_help),
+    )
+    .suggest_during(Both)
     .view_only(),
     Command::new(
         "hotkeys",

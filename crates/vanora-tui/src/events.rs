@@ -11,6 +11,7 @@ pub(crate) type ModelCatalogRefreshResult =
 pub(crate) type ResumedSessionResult = std::result::Result<LoadedLocalSession, String>;
 
 pub(crate) enum UiEvent {
+    TuiPluginResult(Box<tui_plugins::ClientResult>),
     PromptAutocompleteResults {
         request_id: u64,
         key: PromptAutocompleteKey,

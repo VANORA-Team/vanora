@@ -274,6 +274,8 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
             hosts::HostProfiles::default()
         }
     };
+    let explicit_project_trust = args.trust_project;
+    let interactive = io::stdout().is_terminal() && io::stdin().is_terminal();
     let (mode, initial_tab, resumed_transcript, resumed_prompts) = if args.server.is_some()
         || args.host.is_some()
     {
@@ -352,7 +354,6 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
         // Resolve project plugin trust before any tab loads plugins. This runs
         // while the terminal is still on the normal screen, so an Ask prompt
         // can use plain stdout and temporary raw mode.
-        let interactive = io::stdout().is_terminal() && io::stdin().is_terminal();
         match project_trust_decision(
             preferences::current().default_project_trust,
             interactive,
@@ -820,6 +821,35 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
             resumed_prompts,
         )
     };
+    let tui_plugin_workspace = args.tool_dir();
+    let tui_plugin_config_dir = if args.no_plugins {
+        None
+    } else {
+        user_config_dir().ok()
+    };
+    let load_tui_plugins = || {
+        let trust_project = project_trust_decision(
+            preferences::current().default_project_trust,
+            interactive,
+            explicit_project_trust,
+            args.no_plugins,
+        ) == ProjectTrustDecision::Trust;
+        tui_plugin_config_dir.as_ref().map_or_else(
+            || (Arc::new(tui_plugins::Catalog::default()), Vec::new()),
+            |config_dir| {
+                tui_plugins::Catalog::load(
+                    &tui_plugin_workspace,
+                    config_dir,
+                    &args.plugins,
+                    trust_project,
+                )
+            },
+        )
+    };
+    let (mut tui_plugin_catalog, plugin_diagnostics) = load_tui_plugins();
+    for warning in &plugin_diagnostics {
+        eprintln!("vanora-tui: {warning}");
+    }
     let mut hosts = hosts::Hosts::new(host_profiles, &initial_tab, mode);
     let termination_signal = TerminationSignal::new()?;
     let session = TerminalSession::enter(
@@ -851,6 +881,11 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
         tabs[0].app.add_prompt_history(&prompt);
     }
     tabs[0].app.set_prompt(prompt);
+    if let Some(warning) = plugin_diagnostics.first() {
+        tabs[0]
+            .app
+            .set_flash(sanitize_single_line(warning), Duration::from_secs(8));
+    }
     let mut active_tab = 0usize;
     let mut next_tab_id = 2usize;
     let mut next_agent_setting_sync_id = 1_u64;
@@ -937,6 +972,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                 changed = true;
             });
         for tab in &mut tabs {
+            tui_plugins::bind(tab, &tui_plugin_catalog);
             if !Arc::ptr_eq(&tab.app.host_autocomplete_items, &hosts.autocomplete) {
                 tab.app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
             }
@@ -1086,6 +1122,10 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                     &tabs[active_tab].app,
                     &last_rows.transcript,
                 );
+            tui_plugins::bind(&mut tabs[active_tab], &tui_plugin_catalog);
+            if tui_plugins::dispatch(&mut tabs[active_tab].app, &terminal_event) {
+                continue;
+            }
             // Hit rows are the ones the terminal is currently showing.
             let tool_detail_rows = &last_rows.tool_details;
             let thinking_run_rows = &last_rows.thinking_runs;
@@ -1162,6 +1202,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                             &tabs[active_tab].app.prompt,
                             tabs[active_tab].app.prompt_cursor_byte(),
                             CommandAccess::from(&tabs[active_tab].app),
+                            Some(&tabs[active_tab].app),
                         )
                         .is_some_and(|key| {
                             !matches!(
@@ -1259,6 +1300,16 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                                 tabs[active_tab].app.cursor = 0;
                                 continue;
                             }
+                            if tui_plugins::execute(
+                                &mut tabs[active_tab],
+                                mode,
+                                submitted,
+                                &event_tx,
+                            ) {
+                                continue;
+                            }
+                            let reload_plugins = submitted.trim() == "/reload"
+                                && reload_block_reason(&tabs[active_tab].app).is_none();
                             let outcome = submission.dispatch(CommandContext {
                                 tabs: &mut tabs,
                                 active_tab,
@@ -1266,6 +1317,32 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                                 event_tx: &event_tx,
                                 next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
                             });
+                            if reload_plugins
+                                && outcome == SubmissionOutcome::Handled
+                                && tui_plugin_config_dir.is_some()
+                            {
+                                for tab in &mut tabs {
+                                    tui_plugins::unload(&mut tab.app);
+                                }
+                                let (catalog, warnings) = load_tui_plugins();
+                                tui_plugin_catalog = catalog;
+                                tui_plugins::bind(&mut tabs[active_tab], &tui_plugin_catalog);
+                                if !warnings.is_empty() {
+                                    let app = &mut tabs[active_tab].app;
+                                    let warning = format!(
+                                        " · {}",
+                                        sanitize_single_line(&warnings.join(" · "))
+                                    );
+                                    app.set_flash(
+                                        sanitize_single_line(&warnings[0]),
+                                        Duration::from_secs(8),
+                                    );
+                                    app.status.push_str(&warning);
+                                    if let Some(status) = &mut app.reload_status_pending {
+                                        status.push_str(&warning);
+                                    }
+                                }
+                            }
                             let prompt = match outcome {
                                 SubmissionOutcome::PreparedPrompt(prompt) => prompt,
                                 _ => submitted,
@@ -3063,7 +3140,14 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                     ));
                     sequences
                 },
-                |frame| draw(app, &tabs, active_tab, frame, image_protocol),
+                |frame| {
+                    let mut rows = draw(app, &tabs, active_tab, frame, image_protocol);
+                    if tui_plugins::is_open(app) {
+                        tui_plugins::draw(app, frame);
+                        rows.images.clear();
+                    }
+                    rows
+                },
                 |rows| image_painter.frame(&rows.images),
             )? {
                 last_rows = frame_rows;

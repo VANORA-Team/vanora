@@ -1348,6 +1348,7 @@ fn extract_prompt_slash_key(
     prompt: &str,
     cursor_byte: usize,
     access: CommandAccess,
+    app: Option<&App>,
 ) -> Option<PromptAutocompleteKey> {
     let before_cursor = prompt.get(..cursor_byte)?;
     let (name, name_end) = slash_input(before_cursor)?;
@@ -1360,10 +1361,6 @@ fn extract_prompt_slash_key(
         });
     }
 
-    let command = find_command(name)?;
-    if !command.is_suggested(access) {
-        return None;
-    }
     let arguments = &before_cursor[name_end..];
     let prefix = arguments
         .rsplit(char::is_whitespace)
@@ -1371,13 +1368,24 @@ fn extract_prompt_slash_key(
         .unwrap_or_default();
     let replacement_start = cursor_byte - prefix.len();
     let preceding = before_cursor[name_end..replacement_start].trim();
-    command.completion_for(preceding)?;
+    let command = if let Some(command) = find_command(name) {
+        if !command.is_suggested(access) {
+            return None;
+        }
+        command.completion_for(preceding)?;
+        command.name
+    } else {
+        if !access.allows_prompt_resources() || !tui_plugins::has_completion(app?, name) {
+            return None;
+        }
+        name
+    };
     Some(PromptAutocompleteKey {
         prefix: prefix.to_owned(),
         replacement_start,
         cursor_byte,
         context: PromptAutocompleteContext::CommandArgument {
-            command: command.name.to_owned(),
+            command: command.to_owned(),
             preceding: preceding.to_owned(),
         },
     })
@@ -1387,8 +1395,9 @@ fn extract_prompt_autocomplete_key(
     prompt: &str,
     cursor_byte: usize,
     access: CommandAccess,
+    app: Option<&App>,
 ) -> Option<PromptAutocompleteKey> {
-    extract_prompt_slash_key(prompt, cursor_byte, access)
+    extract_prompt_slash_key(prompt, cursor_byte, access, app)
         .or_else(|| extract_prompt_at_prefix(prompt, cursor_byte))
 }
 
@@ -1396,8 +1405,9 @@ pub(crate) fn extract_prompt_tab_autocomplete_key(
     prompt: &str,
     cursor_byte: usize,
     access: impl Into<CommandAccess>,
+    app: Option<&App>,
 ) -> Option<PromptAutocompleteKey> {
-    if let Some(key) = extract_prompt_autocomplete_key(prompt, cursor_byte, access.into()) {
+    if let Some(key) = extract_prompt_autocomplete_key(prompt, cursor_byte, access.into(), app) {
         return Some(key);
     }
 
@@ -1491,12 +1501,26 @@ pub(crate) fn rank_prompt_autocomplete_items(
     matches.into_iter().map(|(_, _, item)| item).collect()
 }
 
+#[cfg(test)]
 pub(crate) fn prompt_command_suggestions(
     prefix: &str,
     access: impl Into<CommandAccess>,
     resource_items: &[PromptAutocompleteItem],
 ) -> Vec<PromptAutocompleteItem> {
-    let access = access.into();
+    prompt_command_suggestions_with_plugins(
+        prefix,
+        access.into(),
+        resource_items,
+        std::iter::empty(),
+    )
+}
+
+fn prompt_command_suggestions_with_plugins(
+    prefix: &str,
+    access: CommandAccess,
+    resource_items: &[PromptAutocompleteItem],
+    plugins: impl Iterator<Item = PromptAutocompleteItem>,
+) -> Vec<PromptAutocompleteItem> {
     let builtin_values = COMMANDS
         .iter()
         .flat_map(|command| command.names())
@@ -1533,14 +1557,14 @@ pub(crate) fn prompt_command_suggestions(
                 })
                 .cloned(),
         );
-    rank_prompt_autocomplete_items(prefix, items)
+    rank_prompt_autocomplete_items(prefix, items.chain(plugins))
 }
 
 fn prompt_command_argument_suggestions(
     command: &str,
     preceding: &str,
     prefix: &str,
-    app: &App,
+    app: &mut App,
 ) -> Vec<PromptAutocompleteItem> {
     match find_command(command).and_then(|command| command.completion_for(preceding)) {
         Some(ArgumentCompletion::Dynamic(complete)) => complete(
@@ -1560,7 +1584,7 @@ fn prompt_command_argument_suggestions(
                 is_directory: false,
             }),
         ),
-        None => Vec::new(),
+        None => tui_plugins::complete(app, command, preceding, prefix),
     }
 }
 
@@ -1572,15 +1596,26 @@ pub(crate) fn schedule_prompt_autocomplete(
     explicit_tab: bool,
 ) {
     let access = CommandAccess::from(&*app);
-    let key = if prompt_editor_active(app) && app.theme_picker.is_none() {
-        if explicit_tab {
-            extract_prompt_tab_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), access)
+    let key =
+        if prompt_editor_active(app) && app.theme_picker.is_none() && !tui_plugins::is_open(app) {
+            if explicit_tab {
+                extract_prompt_tab_autocomplete_key(
+                    &app.prompt,
+                    app.prompt_cursor_byte(),
+                    access,
+                    Some(app),
+                )
+            } else {
+                extract_prompt_autocomplete_key(
+                    &app.prompt,
+                    app.prompt_cursor_byte(),
+                    access,
+                    Some(app),
+                )
+            }
         } else {
-            extract_prompt_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), access)
-        }
-    } else {
-        None
-    };
+            None
+        };
     let Some(key) = key else {
         if app.prompt_autocomplete_request.is_some()
             || app.prompt_autocomplete_task.is_some()
@@ -1597,7 +1632,19 @@ pub(crate) fn schedule_prompt_autocomplete(
     app.cancel_prompt_autocomplete();
     let items = match &key.context {
         PromptAutocompleteContext::SlashCommand => {
-            prompt_command_suggestions(&key.prefix, access, &app.prompt_resource_items)
+            let plugins =
+                tui_plugins::available_commands(app).map(|command| PromptAutocompleteItem {
+                    value: command.name.clone(),
+                    label: format!("/{}", command.name),
+                    description: tui_plugins::description(command),
+                    is_directory: false,
+                });
+            prompt_command_suggestions_with_plugins(
+                &key.prefix,
+                access,
+                &app.prompt_resource_items,
+                plugins,
+            )
         }
         PromptAutocompleteContext::CommandArgument { command, preceding } => {
             prompt_command_argument_suggestions(command, preceding, &key.prefix, app)
