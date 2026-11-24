@@ -3,14 +3,13 @@
 
 use std::{
     collections::BTreeSet,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     style::Modifier,
@@ -1394,79 +1393,20 @@ pub(super) fn provider_argument_suggestions(prefix: &str) -> Vec<PromptAutocompl
 }
 
 fn get_or_create_device_id() -> Result<String> {
-    get_or_create_device_id_at(&settings_path()?)
+    get_or_create_device_id_at(&vanora_core::user_settings_path()?)
 }
 
 fn get_or_create_device_id_at(path: &std::path::Path) -> Result<String> {
-    let mut data = match std::fs::read_to_string(path) {
-        Ok(contents) => {
-            let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-            let contents = vanora_core::strip_json_comments(contents);
-            serde_json::from_str::<Value>(&contents)
-                .with_context(|| format!("parse {}", path.display()))?
+    vanora_core::edit_settings_value_at(path, "deviceId", |current| {
+        if let Some(device_id) = current.as_ref().and_then(Value::as_str)
+            && uuid::Uuid::parse_str(device_id).is_ok()
+        {
+            return Ok(device_id.to_owned());
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Value::Object(serde_json::Map::new())
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("read {}", path.display()));
-        }
-    };
-    anyhow::ensure!(
-        data.is_object(),
-        "{} must contain a JSON object",
-        path.display()
-    );
-    if let Some(device_id) = data
-        .get("deviceId")
-        .and_then(Value::as_str)
-        .filter(|value| uuid::Uuid::parse_str(value).is_ok())
-    {
-        return Ok(device_id.to_owned());
-    }
-    let device_id = uuid::Uuid::new_v4().to_string();
-    data.as_object_mut()
-        .expect("settings object was checked above")
-        .insert("deviceId".to_owned(), Value::String(device_id.clone()));
-    write_settings(path, &data)?;
-    Ok(device_id)
-}
-
-fn settings_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .context("cannot locate ~/.vanora/settings.json: HOME is unset")?;
-    Ok(PathBuf::from(home).join(".vanora").join("settings.json"))
-}
-
-fn write_settings(path: &std::path::Path, data: &Value) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("~/.vanora/settings.json has no parent directory")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let serialized = serde_json::to_vec_pretty(data).context("serialize settings")?;
-    let temporary = parent.join(format!(
-        ".settings.json.vanora-{}-{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .with_context(|| format!("create {}", temporary.display()))?;
-    use std::io::Write as _;
-    file.write_all(&serialized)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("write {}", temporary.display()))?;
-    drop(file);
-    std::fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))?;
-    Ok(())
+        let device_id = uuid::Uuid::new_v4().to_string();
+        *current = Some(Value::String(device_id.clone()));
+        Ok(device_id)
+    })
 }
 
 /// Opens a login panel with a fixed set of auth options, so a test can cover the panel without
@@ -1666,8 +1606,12 @@ mod tests {
         .expect("write settings");
         let first = get_or_create_device_id_at(&path).expect("create device id");
         assert!(uuid::Uuid::parse_str(&first).is_ok());
-        let data: Value = serde_json::from_slice(&std::fs::read(&path).expect("read settings"))
-            .expect("parse settings");
+        let data = vanora_core::read_settings_value_at(&path).expect("parse settings");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("// comment")
+        );
         assert_eq!(data["deviceId"], first);
         assert_eq!(data["defaultProvider"], "anthropic");
         assert_eq!(data["compaction"]["enabled"], false);

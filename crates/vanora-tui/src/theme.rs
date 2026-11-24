@@ -10,7 +10,6 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::{
         OnceLock, RwLock,
@@ -442,62 +441,6 @@ pub(crate) fn settings_path() -> PathBuf {
     manager_read().settings_path.clone()
 }
 
-/// Merge one top-level settings key into the user settings file.
-pub(crate) fn persist_settings_value(settings_path: &Path, key: &str, value: Value) -> Result<()> {
-    let mut settings = if settings_path.exists() {
-        let metadata = fs::metadata(settings_path)
-            .with_context(|| format!("read {}", settings_path.display()))?;
-        if metadata.len() > MAX_THEME_FILE_BYTES {
-            bail!(
-                "{} exceeds the 1 MiB settings limit",
-                settings_path.display()
-            );
-        }
-        let content = fs::read_to_string(settings_path)
-            .with_context(|| format!("read {}", settings_path.display()))?;
-        serde_json::from_str::<Value>(&content)
-            .with_context(|| format!("parse {}", settings_path.display()))?
-    } else {
-        json!({})
-    };
-    let object = settings
-        .as_object_mut()
-        .context("Vanora settings must contain a JSON object")?;
-    object.insert(key.to_owned(), value);
-    let encoded = serde_json::to_vec_pretty(&settings).context("serialize Vanora settings")?;
-    let parent = settings_path
-        .parent()
-        .context("Vanora settings path has no parent directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-
-    let sequence = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let staged_path = parent.join(format!(
-        ".settings.json-{}-{sequence}.pending",
-        std::process::id()
-    ));
-    let mut staged = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged_path)
-        .with_context(|| format!("create staged settings file {}", staged_path.display()))?;
-    let result = (|| -> Result<()> {
-        staged
-            .write_all(&encoded)
-            .context("write staged Vanora settings")?;
-        staged.sync_all().context("sync staged Vanora settings")?;
-        drop(staged);
-        replace_settings_file(&staged_path, settings_path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(staged_path);
-    }
-    result
-}
-
 pub fn active_name() -> String {
     manager_read().active.name.clone()
 }
@@ -798,21 +741,7 @@ fn manager_write() -> std::sync::RwLockWriteGuard<'static, ThemeManager> {
 }
 
 fn load_saved_setting(settings_path: &Path) -> Result<String> {
-    if !settings_path.exists() {
-        return Ok(SYSTEM_THEME_NAME.to_owned());
-    }
-    let metadata =
-        fs::metadata(settings_path).with_context(|| format!("read {}", settings_path.display()))?;
-    if metadata.len() > MAX_THEME_FILE_BYTES {
-        bail!(
-            "{} exceeds the 1 MiB settings limit",
-            settings_path.display()
-        );
-    }
-    let content = fs::read_to_string(settings_path)
-        .with_context(|| format!("read {}", settings_path.display()))?;
-    let value: Value = serde_json::from_str(&content)
-        .with_context(|| format!("parse {}", settings_path.display()))?;
+    let value = vanora_core::read_settings_value_at(settings_path)?;
     Ok(value
         .get("theme")
         .and_then(Value::as_str)
@@ -821,44 +750,7 @@ fn load_saved_setting(settings_path: &Path) -> Result<String> {
 }
 
 fn persist_theme_setting(settings_path: &Path, setting: &str) -> Result<()> {
-    persist_settings_value(settings_path, "theme", json!(setting))
-}
-
-fn replace_settings_file(source: &Path, destination: &Path) -> Result<()> {
-    // Unix rename replaces atomically. Windows cannot replace an existing
-    // destination with std::fs::rename, so remove the conflicting file and
-    // retry there; the cfg! guard keeps the Unix path strictly atomic.
-    match fs::rename(source, destination) {
-        Ok(()) => return Ok(()),
-        Err(error)
-            if cfg!(windows)
-                && matches!(
-                    error.kind(),
-                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-                ) =>
-        {
-            fs::remove_file(destination).with_context(|| {
-                format!(
-                    "remove previous settings file {} before replacement",
-                    destination.display()
-                )
-            })?;
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "replace settings file {} without removing the previous file",
-                    destination.display()
-                )
-            });
-        }
-    }
-    fs::rename(source, destination).with_context(|| {
-        format!(
-            "replace settings file {} without removing the previous file",
-            destination.display()
-        )
-    })
+    vanora_core::set_settings_value_at(settings_path, "theme", Some(json!(setting)))
 }
 
 fn load_custom_themes(
@@ -3183,30 +3075,16 @@ mod tests {
     }
 
     #[test]
-    fn replacing_settings_file_overwrites_an_existing_destination() {
-        // On Windows this exercises the remove-then-rename fallback because
-        // std::fs::rename cannot replace an existing file there.
-        let sequence = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "vanora-theme-replace-{}-{sequence}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&directory).unwrap();
-        let source = directory.join("settings.pending");
-        let destination = directory.join("settings.json");
-        fs::write(&source, br#"{"theme":"dark"}"#).unwrap();
-        fs::write(&destination, br#"{"theme":"light"}"#).unwrap();
-
-        replace_settings_file(&source, &destination).unwrap();
-
+    fn theme_settings_preserve_bom_and_unrelated_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = "\u{feff}{\n  \"theme\": \"light\",\n  \"editorPaddingX\": 2\n}\n";
+        fs::write(&path, original).unwrap();
+        persist_theme_setting(&path, "dark").unwrap();
+        assert_eq!(load_saved_setting(&path).unwrap(), "dark");
         assert_eq!(
-            fs::read_to_string(&destination).unwrap(),
-            r#"{"theme":"dark"}"#
+            fs::read_to_string(&path).unwrap(),
+            original.replace("\"light\"", "\"dark\""),
         );
-        assert!(!source.exists(), "staged settings file should be moved");
-        let _ = fs::remove_dir_all(directory);
     }
 }

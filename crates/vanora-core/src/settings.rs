@@ -6,7 +6,6 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,8 +22,6 @@ const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const SETTINGS_BOM: &str = "\u{feff}";
 /// Pi's default HTTP header or body idle timeout.
 pub const DEFAULT_HTTP_IDLE_TIMEOUT_MS: u64 = 300_000;
-const TEMP_FILE_ATTEMPTS: usize = 16;
-static SETTINGS_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Provider HTTP retry and timeout overrides from `retry.provider`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -820,12 +817,7 @@ fn read_settings(path: &Path, workspace: Option<&Path>) -> Result<Option<Map<Str
         text.len() as u64 <= MAX_SETTINGS_BYTES,
         "settings file exceeds 1 MiB"
     );
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let value = serde_json::from_str(text).context("parse settings JSON")?;
-    let Value::Object(fields) = value else {
-        anyhow::bail!("expected a JSON object");
-    };
-    Ok(Some(fields))
+    parse_settings_object(split_settings_bom(&text).1, path).map(Some)
 }
 
 fn read_setting<'a, T>(
@@ -1029,35 +1021,11 @@ pub fn http_idle_timeout_at(path: &Path) -> Result<Option<u64>> {
 }
 
 fn edit_http_idle_timeout(path: &Path, timeout_ms: Option<u64>) -> Result<()> {
-    let existing = read_settings_text(path)?;
-    let (bom, body) = match existing.as_deref() {
-        Some(text) => split_settings_bom(text),
-        None => {
-            if timeout_ms.is_none() {
-                return Ok(());
-            }
-            ("", "{\n}\n")
-        }
-    };
-    validate_settings_object(body, path)?;
-
-    let edited = match timeout_ms {
-        Some(timeout_ms) => Some(set_top_level_member(
-            body,
-            "httpIdleTimeoutMs",
-            &timeout_ms.to_string(),
-        )?),
-        None => remove_top_level_member(body, "httpIdleTimeoutMs")?,
-    };
-    let Some(edited) = edited else {
-        return Ok(());
-    };
-    validate_settings_object(&edited, path).context("validate updated settings")?;
-
-    let mut content = String::with_capacity(bom.len() + edited.len());
-    content.push_str(bom);
-    content.push_str(&edited);
-    write_settings_file(path, &content)
+    set_settings_value_at(
+        path,
+        "httpIdleTimeoutMs",
+        timeout_ms.map(serde_json::to_value).transpose()?,
+    )
 }
 
 /// Persist `enableInstallTelemetry` in an explicit settings file. `None` removes
@@ -1090,35 +1058,11 @@ pub fn read_install_telemetry_at(path: &Path) -> Result<Option<bool>> {
 }
 
 fn edit_install_telemetry(path: &Path, enabled: Option<bool>) -> Result<()> {
-    let existing = read_settings_text(path)?;
-    let (bom, body) = match existing.as_deref() {
-        Some(text) => split_settings_bom(text),
-        None => {
-            if enabled.is_none() {
-                return Ok(());
-            }
-            ("", "{\n}\n")
-        }
-    };
-    validate_settings_object(body, path)?;
-
-    let edited = match enabled {
-        Some(enabled) => Some(set_top_level_member(
-            body,
-            "enableInstallTelemetry",
-            if enabled { "true" } else { "false" },
-        )?),
-        None => remove_top_level_member(body, "enableInstallTelemetry")?,
-    };
-    let Some(edited) = edited else {
-        return Ok(());
-    };
-    validate_settings_object(&edited, path).context("validate updated settings")?;
-
-    let mut content = String::with_capacity(bom.len() + edited.len());
-    content.push_str(bom);
-    content.push_str(&edited);
-    write_settings_file(path, &content)
+    set_settings_value_at(
+        path,
+        "enableInstallTelemetry",
+        enabled.map(serde_json::to_value).transpose()?,
+    )
 }
 
 /// Persist `transport` in an explicit settings file. `None` removes the key.
@@ -1154,35 +1098,11 @@ pub fn read_preferred_transport_at(path: &Path) -> Result<Option<PreferredTransp
 }
 
 fn edit_preferred_transport(path: &Path, transport: Option<PreferredTransport>) -> Result<()> {
-    let existing = read_settings_text(path)?;
-    let (bom, body) = match existing.as_deref() {
-        Some(text) => split_settings_bom(text),
-        None => {
-            if transport.is_none() {
-                return Ok(());
-            }
-            ("", "{\n}\n")
-        }
-    };
-    validate_settings_object(body, path)?;
-
-    let edited = match transport {
-        Some(transport) => Some(set_top_level_member(
-            body,
-            "transport",
-            &serde_json::to_string(&transport).context("serialize transport")?,
-        )?),
-        None => remove_top_level_member(body, "transport")?,
-    };
-    let Some(edited) = edited else {
-        return Ok(());
-    };
-    validate_settings_object(&edited, path).context("validate updated settings")?;
-
-    let mut content = String::with_capacity(bom.len() + edited.len());
-    content.push_str(bom);
-    content.push_str(&edited);
-    write_settings_file(path, &content)
+    set_settings_value_at(
+        path,
+        "transport",
+        transport.map(serde_json::to_value).transpose()?,
+    )
 }
 
 /// Persist `warnings.anthropicExtraUsage` in an explicit settings file. `None`
@@ -1218,56 +1138,12 @@ pub fn read_anthropic_extra_usage_warning_at(path: &Path) -> Result<Option<bool>
 }
 
 fn edit_anthropic_extra_usage_warning(path: &Path, enabled: Option<bool>) -> Result<()> {
-    let existing = read_settings_text(path)?;
-    let (bom, body) = match existing.as_deref() {
-        Some(text) => split_settings_bom(text),
-        None => {
-            if enabled.is_none() {
-                return Ok(());
-            }
-            ("", "{\n}\n")
-        }
-    };
-    validate_settings_object(body, path)?;
-
-    let object = scan_top_level_object(body)?;
-    let mut warnings = object
-        .members
-        .iter()
-        .rev()
-        .find(|member| member.key == "warnings")
-        .and_then(|member| {
-            serde_json::from_str::<Value>(&body[member.value_start..member.value_end]).ok()
-        })
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    match enabled {
-        Some(enabled) => {
-            warnings.insert("anthropicExtraUsage".to_owned(), Value::Bool(enabled));
-        }
-        None => {
-            if warnings.remove("anthropicExtraUsage").is_none() {
-                return Ok(());
-            }
-        }
-    }
-
-    let edited = if warnings.is_empty() {
-        remove_top_level_member(body, "warnings")?
-    } else {
-        let encoded =
-            serde_json::to_string(&Value::Object(warnings)).context("serialize warnings")?;
-        Some(set_top_level_member(body, "warnings", &encoded)?)
-    };
-    let Some(edited) = edited else {
-        return Ok(());
-    };
-    validate_settings_object(&edited, path).context("validate updated settings")?;
-
-    let mut content = String::with_capacity(bom.len() + edited.len());
-    content.push_str(bom);
-    content.push_str(&edited);
-    write_settings_file(path, &content)
+    edit_settings_member(
+        path,
+        "warnings",
+        "anthropicExtraUsage",
+        enabled.map(serde_json::to_value).transpose()?,
+    )
 }
 
 /// Read the per-model thinking overrides from an explicit settings file.
@@ -1320,56 +1196,12 @@ pub fn persist_model_thinking_level_at(
 }
 
 fn edit_model_thinking_level(path: &Path, model: &str, encoded: Option<&str>) -> Result<()> {
-    let existing = read_settings_text(path)?;
-    let (bom, body) = match existing.as_deref() {
-        Some(text) => split_settings_bom(text),
-        None => {
-            if encoded.is_none() {
-                return Ok(());
-            }
-            ("", "{\n}\n")
-        }
-    };
-    validate_settings_object(body, path)?;
-
-    let object = scan_top_level_object(body)?;
-    let mut levels = object
-        .members
-        .iter()
-        .rev()
-        .find(|member| member.key == "modelThinkingLevels")
-        .and_then(|member| {
-            serde_json::from_str::<Value>(&body[member.value_start..member.value_end]).ok()
-        })
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    match encoded {
-        Some(encoded) => {
-            levels.insert(model.to_owned(), Value::String(encoded.to_owned()));
-        }
-        None => {
-            if levels.shift_remove(model).is_none() {
-                return Ok(());
-            }
-        }
-    }
-
-    let edited = if levels.is_empty() {
-        remove_top_level_member(body, "modelThinkingLevels")?
-    } else {
-        let encoded = serde_json::to_string(&Value::Object(levels))
-            .context("serialize modelThinkingLevels")?;
-        Some(set_top_level_member(body, "modelThinkingLevels", &encoded)?)
-    };
-    let Some(edited) = edited else {
-        return Ok(());
-    };
-    validate_settings_object(&edited, path).context("validate updated settings")?;
-
-    let mut content = String::with_capacity(bom.len() + edited.len());
-    content.push_str(bom);
-    content.push_str(&edited);
-    write_settings_file(path, &content)
+    edit_settings_member(
+        path,
+        "modelThinkingLevels",
+        model,
+        encoded.map(serde_json::to_value).transpose()?,
+    )
 }
 
 fn thinking_selection_setting_value(selection: ThinkingSelection) -> Result<String> {
@@ -1388,34 +1220,115 @@ fn thinking_selection_setting_value(selection: ThinkingSelection) -> Result<Stri
 }
 
 fn edit_enabled_models(path: &Path, models: Option<&[String]>) -> Result<()> {
+    set_settings_value_at(
+        path,
+        "enabledModels",
+        models.map(serde_json::to_value).transpose()?,
+    )
+}
+
+/// Read a settings object, treating a missing file as empty.
+pub fn read_settings_value_at(path: &Path) -> Result<Value> {
+    let Some(text) = read_settings_text(path)? else {
+        return Ok(Value::Object(Map::new()));
+    };
+    parse_settings_object(split_settings_bom(&text).1, path).map(Value::Object)
+}
+
+/// Read, edit, and atomically persist a top-level settings member under one file lock.
+/// Assigning None removes that member. Other top-level values are preserved.
+pub fn edit_settings_value_at<T>(
+    path: &Path,
+    key: &str,
+    edit: impl FnOnce(&mut Option<Value>) -> Result<T>,
+) -> Result<T> {
+    let _lock = lock_settings_file(path)?;
     let existing = read_settings_text(path)?;
-    let (bom, body) = match existing.as_deref() {
-        Some(text) => split_settings_bom(text),
+    let (bom, body) = split_settings_bom(existing.as_deref().unwrap_or("{\n}\n"));
+    let json = crate::strip_json_comments(body);
+    let mut fields = parse_settings_object(&json, path)?;
+    let original = fields.remove(key);
+    let mut value = original.clone();
+    let result = edit(&mut value)?;
+    if value == original {
+        return Ok(result);
+    }
+    let edited = match value {
+        Some(value) => set_top_level_member(body, &json, key, &serde_json::to_string(&value)?)?,
         None => {
-            if models.is_none() {
-                return Ok(());
-            }
-            ("", "{\n}\n")
+            remove_top_level_member(body, &json, key)?.context("find settings member to remove")?
         }
     };
-    validate_settings_object(body, path)?;
+    parse_settings_object(&edited, path).context("validate updated settings")?;
+    ensure!(
+        (bom.len() + edited.len()) as u64 <= MAX_SETTINGS_BYTES,
+        "{} exceeds the 1 MiB settings limit",
+        path.display()
+    );
+    write_settings_file(path, &(bom.to_owned() + &edited))?;
+    Ok(result)
+}
 
-    let edited = match models {
-        Some(models) => {
-            let encoded = serde_json::to_string(models).context("serialize enabledModels")?;
-            Some(set_enabled_models(body, &encoded)?)
-        }
-        None => remove_enabled_models(body)?,
-    };
-    let Some(edited) = edited else {
+/// Set or remove a top-level settings member under the shared settings lock.
+pub fn set_settings_value_at(path: &Path, key: &str, value: Option<Value>) -> Result<()> {
+    if value.is_none() && !settings_parent(path).try_exists()? {
         return Ok(());
-    };
-    validate_settings_object(&edited, path).context("validate updated settings")?;
+    }
+    edit_settings_value_at(path, key, |current| {
+        *current = value;
+        Ok(())
+    })
+}
 
-    let mut content = String::with_capacity(bom.len() + edited.len());
-    content.push_str(bom);
-    content.push_str(&edited);
-    write_settings_file(path, &content)
+fn edit_settings_member(path: &Path, section: &str, key: &str, value: Option<Value>) -> Result<()> {
+    if value.is_none() && !settings_parent(path).try_exists()? {
+        return Ok(());
+    }
+    edit_settings_value_at(path, section, |current| {
+        let mut fields = current
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        match value {
+            Some(value) => {
+                fields.insert(key.to_owned(), value);
+            }
+            None if fields.shift_remove(key).is_none() => return Ok(()),
+            None => {}
+        }
+        *current = (!fields.is_empty()).then_some(Value::Object(fields));
+        Ok(())
+    })
+}
+
+fn settings_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn lock_settings_file(path: &Path) -> Result<File> {
+    let parent = settings_parent(path);
+    create_settings_directory(parent)?;
+    let mut name = OsString::from(".");
+    name.push(path.file_name().context("settings path has no file name")?);
+    name.push(".lock");
+    let lock_path = parent.join(name);
+    // Lock a separate file so an atomic replacement keeps all writers on the same lock.
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+    Ok(lock)
 }
 
 fn split_settings_bom(text: &str) -> (&str, &str) {
@@ -1458,25 +1371,18 @@ fn read_settings_text(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-fn validate_settings_object(body: &str, path: &Path) -> Result<()> {
-    parse_settings_object(body, path).map(|_| ())
-}
-
 fn parse_settings_object(body: &str, path: &Path) -> Result<Map<String, Value>> {
-    let value: Value =
-        serde_json::from_str(body).with_context(|| format!("parse {} as JSON", path.display()))?;
+    let value: Value = serde_json::from_str(body)
+        .or_else(|_| serde_json::from_str(&crate::strip_json_comments(body)))
+        .with_context(|| format!("parse {} as JSON", path.display()))?;
     let Value::Object(fields) = value else {
         anyhow::bail!("{} must contain a JSON object", path.display());
     };
     Ok(fields)
 }
 
-fn set_enabled_models(body: &str, encoded: &str) -> Result<String> {
-    set_top_level_member(body, "enabledModels", encoded)
-}
-
-fn set_top_level_member(body: &str, key: &str, encoded: &str) -> Result<String> {
-    let object = scan_top_level_object(body)?;
+fn set_top_level_member(body: &str, json: &str, key: &str, encoded: &str) -> Result<String> {
+    let object = scan_top_level_object(json)?;
     if let Some(member) = object.members.iter().rev().find(|member| member.key == key) {
         let mut updated = String::with_capacity(body.len() + encoded.len());
         updated.push_str(&body[..member.value_start]);
@@ -1485,23 +1391,32 @@ fn set_top_level_member(body: &str, key: &str, encoded: &str) -> Result<String> 
         return Ok(updated);
     }
 
-    let mut updated = String::with_capacity(body.len() + encoded.len() + 32);
+    let key = serde_json::to_string(key)?;
+    let mut updated = String::with_capacity(body.len() + encoded.len() + key.len() + 16);
     if object.members.is_empty() {
         let multiline = body[..object.close_brace].contains('\n');
         updated.push_str(&body[..=object.open_brace]);
-        if multiline {
-            updated.push_str("\n  \"");
-            updated.push_str(key);
-            updated.push_str("\": ");
+        let interior = object.open_brace + 1..object.close_brace;
+        let has_comments = body[interior.clone()] != json[interior];
+        if multiline || has_comments {
+            updated.push_str("\n  ");
+            updated.push_str(&key);
+            updated.push_str(": ");
             updated.push_str(encoded);
-            updated.push('\n');
+            if !has_comments {
+                updated.push('\n');
+            }
         } else {
-            updated.push('"');
-            updated.push_str(key);
-            updated.push_str("\": ");
+            updated.push_str(&key);
+            updated.push_str(": ");
             updated.push_str(encoded);
         }
-        updated.push_str(&body[object.close_brace..]);
+        let suffix = if has_comments {
+            object.open_brace + 1
+        } else {
+            object.close_brace
+        };
+        updated.push_str(&body[suffix..]);
         return Ok(updated);
     }
 
@@ -1515,20 +1430,15 @@ fn set_top_level_member(body: &str, key: &str, encoded: &str) -> Result<String> 
     } else {
         updated.push_str(", ");
     }
-    updated.push('"');
-    updated.push_str(key);
-    updated.push_str("\": ");
+    updated.push_str(&key);
+    updated.push_str(": ");
     updated.push_str(encoded);
     updated.push_str(&body[last.value_end..]);
     Ok(updated)
 }
 
-fn remove_enabled_models(body: &str) -> Result<Option<String>> {
-    remove_top_level_member(body, "enabledModels")
-}
-
-fn remove_top_level_member(body: &str, key: &str) -> Result<Option<String>> {
-    let object = scan_top_level_object(body)?;
+fn remove_top_level_member(body: &str, json: &str, key: &str) -> Result<Option<String>> {
+    let object = scan_top_level_object(json)?;
     let targets = object
         .members
         .iter()
@@ -1538,10 +1448,20 @@ fn remove_top_level_member(body: &str, key: &str) -> Result<Option<String>> {
         return Ok(None);
     }
 
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for member in targets {
+        let (start, end) = member_removal_range(json, &object, member);
+        if let Some(previous) = ranges.last_mut()
+            && start <= previous.end
+        {
+            previous.end = previous.end.max(end);
+        } else {
+            ranges.push(start..end);
+        }
+    }
     let mut updated = body.to_owned();
-    for member in targets.into_iter().rev() {
-        let (start, end) = member_removal_range(body, &object, member);
-        updated.replace_range(start..end, "");
+    for range in ranges.into_iter().rev() {
+        updated.replace_range(range, "");
     }
     Ok(Some(updated))
 }
@@ -1779,62 +1699,20 @@ fn create_settings_directory(parent: &Path) -> Result<()> {
 }
 
 fn write_settings_file(path: &Path, content: &str) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    create_settings_directory(parent)?;
-    let file_name = path.file_name().context("settings path has no file name")?;
-
-    let mut staged = None;
-    let mut temporary_path = PathBuf::new();
-    for _ in 0..TEMP_FILE_ATTEMPTS {
-        let sequence = SETTINGS_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let mut name = OsString::from(".");
-        name.push(file_name);
-        name.push(format!(".vanora-{}-{sequence}.tmp", std::process::id()));
-        temporary_path = parent.join(name);
-
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temporary_path) {
-            Ok(file) => {
-                staged = Some(file);
-                break;
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "create temporary settings file {}",
-                        temporary_path.display()
-                    )
-                });
-            }
-        }
-    }
-    let mut staged = staged.context("could not allocate a temporary settings file")?;
-    let write_result = staged
+    let parent = settings_parent(path);
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temporary settings file in {}", parent.display()))?;
+    staged
         .write_all(content.as_bytes())
-        .and_then(|()| staged.sync_all())
-        .with_context(|| format!("write temporary settings file {}", temporary_path.display()));
-    drop(staged);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&temporary_path, path) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(error).with_context(|| format!("replace settings file {}", path.display()));
-    }
+        .and_then(|()| staged.as_file().sync_all())
+        .with_context(|| format!("write temporary settings for {}", path.display()))?;
+    staged
+        .persist(path)
+        .with_context(|| format!("replace settings file {}", path.display()))?;
     #[cfg(unix)]
-    if !parent.as_os_str().is_empty() {
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .with_context(|| format!("sync settings directory {}", parent.display()))?;
-    }
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("sync settings directory {}", parent.display()))?;
     Ok(())
 }
 
@@ -3161,6 +3039,39 @@ mod tests {
         clear_enabled_models_at(&missing)?;
         assert!(!missing.exists());
         assert!(!missing.parent().unwrap().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_settings_edits_preserve_other_keys_and_nested_members() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut writers = Vec::new();
+            for index in 0..8 {
+                let path = &path;
+                let start = &start;
+                writers.push(scope.spawn(move || -> Result<()> {
+                    start.wait();
+                    persist_model_thinking_level_at(
+                        path,
+                        &format!("example/model-{index}"),
+                        Some(ThinkingSelection::Off),
+                    )?;
+                    set_settings_value_at(path, &format!("pref-{index}"), Some(Value::Bool(true)))
+                }));
+            }
+            for writer in writers {
+                writer.join().expect("settings writer")?;
+            }
+            Ok(())
+        })?;
+        let settings = read_settings_value_at(&path)?;
+        assert_eq!(read_model_thinking_levels_at(&path)?.len(), 8);
+        for index in 0..8 {
+            assert_eq!(settings[format!("pref-{index}")], true);
+        }
         Ok(())
     }
 

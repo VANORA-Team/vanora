@@ -5,7 +5,6 @@
 //! settings picker.
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{
         OnceLock, RwLock,
@@ -15,11 +14,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use vanora_core::TaskCompletionNotificationMode;
+use vanora_core::{
+    TaskCompletionNotificationMode, edit_settings_value_at, read_settings_value_at,
+    set_settings_value_at,
+};
 
-use crate::{SessionTreeFilter, theme};
+use crate::SessionTreeFilter;
 
-const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const EDITOR_PADDING_X: &str = "editorPaddingX";
 const OUTPUT_PAD: &str = "outputPad";
 const DEFAULT_MODEL: &str = "defaultModel";
@@ -498,23 +499,8 @@ impl TuiPreferences {
     }
 
     fn load_from(path: &Path) -> Self {
-        if !path.exists() {
-            return Self::default();
-        }
-        let loaded = (|| -> Result<Self> {
-            let metadata =
-                fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
-            if metadata.len() > MAX_SETTINGS_BYTES {
-                anyhow::bail!("{} exceeds the 1 MiB settings limit", path.display());
-            }
-            let content =
-                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-            let value: Value = serde_json::from_str(&content)
-                .with_context(|| format!("parse {}", path.display()))?;
-            Ok(Self::from_json(&value))
-        })();
-        match loaded {
-            Ok(preferences) => preferences,
+        match read_settings_value_at(path) {
+            Ok(value) => Self::from_json(&value),
             Err(error) => {
                 eprintln!("Vanora TUI settings could not be read: {error:#}; using defaults");
                 Self::default()
@@ -753,19 +739,7 @@ fn persist_nested(
 }
 
 fn persist_value(path: &Path, key: &str, value: Value) -> Result<()> {
-    theme::persist_settings_value(path, key, value)
-}
-
-fn read_settings_value(path: &Path) -> Result<Value> {
-    if !path.exists() {
-        return Ok(json!({}));
-    }
-    let metadata = fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
-    if metadata.len() > MAX_SETTINGS_BYTES {
-        anyhow::bail!("{} exceeds the 1 MiB settings limit", path.display());
-    }
-    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_str(&content).with_context(|| format!("parse {}", path.display()))
+    set_settings_value_at(path, key, Some(value))
 }
 
 /// The `markdown.codeBlockIndent` setting, defaulting to two spaces.
@@ -798,7 +772,7 @@ pub(crate) fn markdown_mermaid() -> MarkdownMermaidMode {
 
 /// The top-level `defaultModel` setting, if the settings file names one.
 pub(crate) fn default_model(path: &Path) -> Option<String> {
-    read_settings_value(path)
+    read_settings_value_at(path)
         .ok()?
         .get(DEFAULT_MODEL)
         .and_then(Value::as_str)
@@ -811,7 +785,7 @@ pub(crate) fn default_model(path: &Path) -> Option<String> {
 pub(crate) fn trusted_plugin_hashes(
     path: &Path,
 ) -> Result<std::collections::BTreeMap<String, String>> {
-    let settings = read_settings_value(path)?;
+    let settings = read_settings_value_at(path)?;
     match settings.get(TRUSTED_PLUGINS) {
         None => Ok(std::collections::BTreeMap::new()),
         Some(trusted) => serde_json::from_value(trusted.clone())
@@ -822,74 +796,59 @@ pub(crate) fn trusted_plugin_hashes(
 /// Merge project plugin trust hashes into the user settings file, preserving
 /// unrelated settings and plugins trusted previously.
 pub(crate) fn merge_trusted_plugins(path: &Path, plugins: &[(String, String)]) -> Result<()> {
-    let mut settings = read_settings_value(path)?;
-    let trusted = settings
-        .as_object_mut()
-        .context("Vanora settings must contain a JSON object")?
-        .entry(TRUSTED_PLUGINS.to_owned())
-        .or_insert_with(|| json!({}));
-    let trusted = trusted
-        .as_object_mut()
-        .context("Vanora trustedPlugins setting must contain a JSON object")?;
-    for (name, hash) in plugins {
-        trusted.insert(name.clone(), Value::String(hash.clone()));
-    }
-    let trusted = settings
-        .get(TRUSTED_PLUGINS)
-        .cloned()
-        .context("Vanora trustedPlugins setting was not written")?;
-    persist_value(path, TRUSTED_PLUGINS, trusted)
+    edit_settings_value_at(path, TRUSTED_PLUGINS, |trusted| {
+        let trusted = trusted.get_or_insert_with(|| json!({}));
+        let trusted = trusted
+            .as_object_mut()
+            .context("Vanora trustedPlugins setting must contain a JSON object")?;
+        for (name, hash) in plugins {
+            trusted.insert(name.clone(), Value::String(hash.clone()));
+        }
+        Ok(())
+    })
 }
 
 /// Remove the named plugins from the saved `trustedPlugins` map, preserving
 /// unrelated settings and every other plugin's trust entry.
 pub(crate) fn remove_trusted_plugins(path: &Path, names: &[String]) -> Result<()> {
-    let mut settings = read_settings_value(path)?;
-    let Some(trusted) = settings.get_mut(TRUSTED_PLUGINS) else {
-        return Ok(());
-    };
-    let trusted = trusted
-        .as_object_mut()
-        .context("Vanora trustedPlugins setting must contain a JSON object")?;
-    let mut removed = false;
-    for name in names {
-        removed |= trusted.remove(name).is_some();
-    }
-    if !removed {
-        return Ok(());
-    }
-    let trusted = settings
-        .get(TRUSTED_PLUGINS)
-        .cloned()
-        .context("Vanora trustedPlugins setting was not updated")?;
-    persist_value(path, TRUSTED_PLUGINS, trusted)
+    edit_settings_value_at(path, TRUSTED_PLUGINS, |trusted| {
+        let Some(trusted) = trusted else {
+            return Ok(());
+        };
+        let trusted = trusted
+            .as_object_mut()
+            .context("Vanora trustedPlugins setting must contain a JSON object")?;
+        for name in names {
+            trusted.remove(name);
+        }
+        Ok(())
+    })
 }
 
 /// Merge one nested settings key path such as `compaction.enabled` into the
 /// user settings file, preserving unrelated keys at every level.
 pub(crate) fn persist_nested_value(path: &Path, keys: &[&str], value: Value) -> Result<()> {
-    let (leaf, sections) = keys
-        .split_last()
+    let (&top, remaining) = keys
+        .split_first()
         .context("Vanora settings key path is empty")?;
-    let mut settings = read_settings_value(path)?;
-    let mut current = &mut settings;
-    for section in sections {
-        current = current
+    let Some((leaf, sections)) = remaining.split_last() else {
+        return persist_value(path, top, value);
+    };
+    edit_settings_value_at(path, top, |current| {
+        let mut current = current.get_or_insert_with(|| json!({}));
+        for section in sections {
+            current = current
+                .as_object_mut()
+                .with_context(|| format!("Vanora settings {section} must contain a JSON object"))?
+                .entry((*section).to_owned())
+                .or_insert_with(|| json!({}));
+        }
+        current
             .as_object_mut()
-            .with_context(|| format!("Vanora settings {section} must contain a JSON object"))?
-            .entry((*section).to_owned())
-            .or_insert_with(|| json!({}));
-    }
-    current
-        .as_object_mut()
-        .with_context(|| format!("Vanora settings {leaf} must contain a JSON object"))?
-        .insert((*leaf).to_owned(), value);
-    let top = sections.first().copied().unwrap_or(*leaf);
-    let section = settings
-        .get(top)
-        .cloned()
-        .context("Vanora settings key path lost its top-level section")?;
-    persist_value(path, top, section)
+            .with_context(|| format!("Vanora settings {leaf} must contain a JSON object"))?
+            .insert((*leaf).to_owned(), value);
+        Ok(())
+    })
 }
 
 pub(crate) fn set_editor_padding_x(value: usize) -> Result<()> {
@@ -1088,22 +1047,19 @@ pub(crate) fn set_task_completion_notification_mode(
     }
     note_change();
     if let Some(path) = SETTINGS_PATH.get() {
-        let settings = read_settings_value(path)?;
-        let mut notifications = settings
-            .get(NOTIFICATIONS)
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let notifications_object = notifications
-            .as_object_mut()
-            .context("Vanora notifications settings must contain an object")?;
-        notifications_object.insert(TASK_COMPLETION.to_owned(), json!(value.as_str()));
-        persist_value(path, NOTIFICATIONS, notifications)?;
+        persist_nested_value(
+            path,
+            &[NOTIFICATIONS, TASK_COMPLETION],
+            json!(value.as_str()),
+        )?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn temp_settings_path(label: &str) -> PathBuf {
