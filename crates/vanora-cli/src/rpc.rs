@@ -908,7 +908,6 @@ pub async fn run(
     let mut queue_updates = QueueUpdateEmitter::new(queue.clone());
     let mut retry_control = agent.retry_control_handle();
     let mut bash_control = agent.bash_control_handle();
-    let mut bash_executor = agent.rpc_bash_execution_handle();
     let mut session_name = agent.session_name_control_handle();
     let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
@@ -929,7 +928,6 @@ pub async fn run(
                         queue_updates = QueueUpdateEmitter::new(queue.clone());
                         retry_control = agent.retry_control_handle();
                         bash_control = agent.bash_control_handle();
-                        bash_executor = agent.rpc_bash_execution_handle();
                         session_name = agent.session_name_control_handle();
                         model_snapshot.refresh(agent).await;
                     }
@@ -940,6 +938,7 @@ pub async fn run(
                     custom_instructions,
                 } = command
                 {
+                    let bash_executor = agent.rpc_bash_execution_handle();
                     if run_compact(CliRunCompactParams {
                         agent,
                         queue: &queue,
@@ -950,7 +949,7 @@ pub async fn run(
                         session_reader: session_reader.as_ref(),
                         session_name: &session_name,
                         bash_control: &bash_control,
-                        bash_executor: bash_executor.clone(),
+                        bash_executor,
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
                     })
@@ -968,7 +967,7 @@ pub async fn run(
                 } = command
                 {
                     spawn_rpc_bash(
-                        bash_executor.clone(),
+                        agent.rpc_bash_execution_handle(),
                         input_sender.clone(),
                         Arc::clone(&output),
                         id,
@@ -1044,6 +1043,7 @@ pub async fn run(
                         Arc::clone(&pending),
                     );
                 }
+                let bash_executor = agent.rpc_bash_execution_handle();
                 let turn_result = run_turn(CliRunTurnParams {
                     agent,
                     queue: queue.clone(),
@@ -1055,7 +1055,7 @@ pub async fn run(
                     retry_control: retry_control.clone(),
                     session_name: session_name.clone(),
                     bash_control: bash_control.clone(),
-                    bash_executor: bash_executor.clone(),
+                    bash_executor,
                     input_sender: input_sender.clone(),
                     input: &mut input_receiver,
                     model_snapshot: &model_snapshot,
@@ -1077,6 +1077,7 @@ pub async fn run(
                     )?;
                 }
                 if let Some(manual_compaction) = manual_compaction {
+                    let bash_executor = agent.rpc_bash_execution_handle();
                     let compact_eof = run_compact(CliRunCompactParams {
                         agent,
                         queue: &queue,
@@ -1087,7 +1088,7 @@ pub async fn run(
                         session_reader: session_reader.as_ref(),
                         session_name: &session_name,
                         bash_control: &bash_control,
-                        bash_executor: bash_executor.clone(),
+                        bash_executor,
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
                     })
@@ -1111,7 +1112,6 @@ pub async fn run(
                     queue_updates = QueueUpdateEmitter::new(queue.clone());
                     retry_control = agent.retry_control_handle();
                     bash_control = agent.bash_control_handle();
-                    bash_executor = agent.rpc_bash_execution_handle();
                     session_name = agent.session_name_control_handle();
                     model_snapshot.refresh(agent).await;
                 }

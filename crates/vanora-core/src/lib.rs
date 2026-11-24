@@ -81,8 +81,7 @@ use crate::model_selection::{
     thinking_selection_entry, thinking_selection_from_name,
 };
 use crate::permissions::{
-    Boundary, DecisionAction, PermissionCall, PermissionPreset, PermissionRules, PlanState,
-    SandboxMode, SessionPermissions, decide,
+    PermissionPreset, PermissionRules, PlanState, SandboxMode, SessionPermissions,
 };
 use crate::queue::QueueRunState;
 use crate::sandbox::{SandboxCommandExecutor, SandboxExecutorConfig};

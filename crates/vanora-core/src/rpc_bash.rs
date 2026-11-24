@@ -140,8 +140,8 @@ pub struct RpcBashExecutionHandle {
     pub(crate) tool_dir: PathBuf,
     pub(crate) command_executor: Arc<dyn ToolCommandExecutor>,
     pub(crate) control: BashControlHandle,
-    pub(crate) denied: Option<String>,
     pub(crate) permissions: SessionPermissions,
+    pub(crate) allowed_tools: std::collections::HashSet<String>,
 }
 
 impl RpcBashExecutionHandle {
@@ -159,8 +159,8 @@ impl RpcBashExecutionHandle {
             tool_dir: self.tool_dir.clone(),
             command_executor: Arc::clone(&self.command_executor),
             control: self.control.clone(),
-            denied: self.denied.clone(),
             permissions: self.permissions.clone(),
+            allowed_tools: self.allowed_tools.clone(),
             cancellation,
             _guard: BashControlGuard(self.control.clone(), id),
         }
@@ -174,8 +174,8 @@ pub struct RpcBashExecutionTask {
     pub(crate) tool_dir: PathBuf,
     pub(crate) command_executor: Arc<dyn ToolCommandExecutor>,
     pub(crate) control: BashControlHandle,
-    pub(crate) denied: Option<String>,
     pub(crate) permissions: SessionPermissions,
+    pub(crate) allowed_tools: std::collections::HashSet<String>,
     pub(crate) cancellation: CancellationToken,
     pub(crate) _guard: BashControlGuard,
 }
@@ -185,35 +185,41 @@ impl RpcBashExecutionTask {
     where
         F: FnMut(&str) -> Result<()> + Send,
     {
-        if let Some(reason) = &self.denied {
-            bail!("direct bash is not permitted: {reason}");
-        }
         let call = crate::model::ToolCall {
             id: "rpc-bash".to_owned(),
             name: "bash".to_owned(),
             input: serde_json::json!({"command": self.command}),
             arguments_error: None,
         };
-        let boundary = if self.permissions.sandbox_active {
-            Boundary::InsideSandbox
-        } else {
-            Boundary::SandboxUnavailable
-        };
-        let decision = decide(
-            &PermissionCall::new(&call.name, &call.input),
-            &self.permissions.context(boundary),
-        );
-        if decision.action != DecisionAction::Allow {
-            bail!("direct bash is not permitted: {}", decision.reason);
-        }
-        tools::run_rpc_bash(
-            &self.command,
+        let mut permissions = self.permissions.clone();
+        let mut allowed_tools = self.allowed_tools.clone();
+        // Direct Bash has no interactive approval exchange. Use the shared
+        // rules and grants without silently accepting any new approval.
+        tools::authorize(
+            &call,
             &self.tool_dir,
-            self.command_executor.as_ref(),
+            &mut permissions,
+            None,
+            &mut allowed_tools,
             &self.cancellation,
-            on_output,
+            None,
         )
         .await
+        .map_err(|error| anyhow::anyhow!("direct bash is not permitted: {error:#}"))?;
+
+        tokio::select! {
+            biased;
+            _ = permissions.approval_lifetime.cancelled() => {
+                bail!("the session's permission settings changed")
+            }
+            result = tools::run_rpc_bash(
+                &self.command,
+                &self.tool_dir,
+                self.command_executor.as_ref(),
+                &self.cancellation,
+                on_output,
+            ) => result,
+        }
     }
 
     /// Execute a command, stream each observed output delta, and queue its
@@ -345,31 +351,12 @@ impl AgentSession {
     /// Return a cloneable executor for direct RPC bash commands. Unlike the
     /// session methods, this handle can run while a prompt owns `&mut self`.
     pub fn rpc_bash_execution_handle(&self) -> RpcBashExecutionHandle {
-        let call = crate::model::ToolCall {
-            id: "rpc-bash".to_owned(),
-            name: "bash".to_owned(),
-            input: serde_json::json!({"command": ""}),
-            arguments_error: None,
-        };
-        let boundary = if self.permission.sandbox_active {
-            Boundary::InsideSandbox
-        } else {
-            Boundary::SandboxUnavailable
-        };
-        let permission_call = PermissionCall::new(&call.name, &call.input);
-        let decision = decide(&permission_call, &self.permission.context(boundary));
-        let denied = (decision.action != DecisionAction::Allow).then(|| {
-            format!(
-                "{}; use the bash tool when an approval is required",
-                decision.reason
-            )
-        });
         RpcBashExecutionHandle {
             tool_dir: self.tool_dir.clone(),
             command_executor: Arc::clone(&self.command_executor),
             control: self.bash_control.clone(),
-            denied,
             permissions: self.permission.clone(),
+            allowed_tools: self.session_allowed_tools.clone(),
         }
     }
 

@@ -845,6 +845,47 @@ module.exports = function (vanora) {
         );
     }
 
+    #[tokio::test]
+    async fn direct_rpc_bash_honors_standing_rules_and_rejects_retired_permission_handles() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::AskForApproval);
+        let mut session = AgentSession::new(config).unwrap();
+        session.set_tool_command_executor(Arc::new(LocalToolCommandExecutor::default()));
+        session.permission.rules =
+            PermissionRules::from_json(r#"{"allow":["Bash(echo allowed:*)"]}"#).unwrap();
+
+        let handle = session.rpc_bash_execution_handle();
+        let good = handle
+            .start("echo allowed", false)
+            .execute_and_record(&mut |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(good.output.trim(), "allowed");
+        let denied = handle
+            .start("echo other", false)
+            .execute_and_record(&mut |_| Ok(()))
+            .await
+            .expect_err("an unmatched command still needs approval");
+        assert!(
+            denied.to_string().contains("requires permission"),
+            "{denied:#}"
+        );
+
+        session
+            .set_permission_axes(PermissionPreset::ReadOnly.axes())
+            .unwrap();
+        let retired = handle
+            .start("echo allowed", false)
+            .execute_and_record(&mut |_| Ok(()))
+            .await
+            .expect_err("an old direct shell handle cannot reuse the previous boundary");
+        assert!(
+            retired.to_string().contains("permission settings changed"),
+            "{retired:#}"
+        );
+    }
+
     #[test]
     fn in_memory_sessions_keep_a_stable_provider_routing_id() {
         let directory = tempfile::tempdir().unwrap();
