@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::Value;
 
 use crate::CancellationToken;
@@ -63,19 +64,21 @@ pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Re
         .and_then(Value::as_str)
         .context("web_fetch requires a string `url`")?;
     let url = reqwest::Url::parse(raw).with_context(|| format!("invalid URL {raw:?}"))?;
-    validate_url(&url).await?;
+    validate_url(&url)?;
     if let Some(text) = cached(url.as_str()) {
         return Ok(text);
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
+        // Proxies may resolve the host themselves, bypassing our resolver.
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicDns))
         .build()
         .context("build web_fetch client")?;
     let mut current = url.clone();
     let mut redirects = 0;
     let response = loop {
-        validate_url(&current).await?;
         let request = client.get(current.clone()).send();
         let response = tokio::select! {
             _ = cancellation.cancelled() => bail!("web_fetch cancelled"),
@@ -96,6 +99,7 @@ pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Re
         current = current
             .join(location)
             .with_context(|| format!("invalid web_fetch redirect {location:?}"))?;
+        validate_url(&current)?;
     };
     if !response.status().is_success() {
         bail!("web_fetch returned HTTP {}", response.status());
@@ -138,37 +142,57 @@ pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Re
     Ok(text)
 }
 
-async fn validate_url(url: &reqwest::Url) -> Result<()> {
+fn validate_url(url: &reqwest::Url) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https") {
         bail!("web_fetch only supports http and https");
     }
-    let host = url.host_str().context("web_fetch URL has no host")?;
-    if host.eq_ignore_ascii_case("localhost") {
-        bail!("web_fetch refuses localhost");
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        ensure_public_ip(ip)?;
+    if let Some(domain) = url.domain() {
+        if domain
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost")
+        {
+            bail!("web_fetch refuses localhost");
+        }
         return Ok(());
     }
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addresses = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("resolve web_fetch host {host:?}"))?;
-    let mut any = false;
-    for address in addresses {
-        any = true;
-        ensure_public_ip(address.ip())?;
+    // The connector bypasses DNS for IP literals. The URL serializes IPv6 in brackets.
+    let ip = url
+        .host_str()
+        .context("web_fetch URL has no host")?
+        .trim_matches(['[', ']'])
+        .parse()
+        .context("invalid web_fetch IP address")?;
+    ensure_public_ip(ip)
+}
+
+struct PublicDns;
+
+impl Resolve for PublicDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let host = name.as_str();
+            let addresses: Vec<_> = tokio::net::lookup_host((host, 0))
+                .await
+                .with_context(|| format!("resolve web_fetch host {host:?}"))?
+                .collect();
+            if addresses.is_empty() {
+                return Err(anyhow::anyhow!("web_fetch host {host:?} did not resolve").into());
+            }
+            for address in &addresses {
+                ensure_public_ip(address.ip())?;
+            }
+            // Give the connector the exact addresses checked above. It applies the URL port.
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
     }
-    if !any {
-        bail!("web_fetch host {host:?} did not resolve");
-    }
-    Ok(())
 }
 
 fn ensure_public_ip(ip: IpAddr) -> Result<()> {
     let private = match ip {
         IpAddr::V4(ip) => is_private_v4(ip),
-        IpAddr::V6(ip) => is_private_v6(ip),
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map_or_else(|| is_private_v6(ip), is_private_v4),
     };
     if private {
         bail!("web_fetch refuses private or local address {ip}");
@@ -318,11 +342,34 @@ mod tests {
 
     #[test]
     fn rejects_private_addresses() {
-        for host in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "::1", "fd00::1"] {
+        for host in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+        ] {
             let ip: IpAddr = host.parse().expect("ip");
             assert!(ensure_public_ip(ip).is_err(), "{host}");
         }
         assert!(ensure_public_ip("93.184.216.34".parse().expect("ip")).is_ok());
+    }
+
+    #[test]
+    fn validates_url_literals_before_connecting() {
+        for target in ["http://[::1]/", "http://127.0.0.1/", "http://localhost./"] {
+            let url = reqwest::Url::parse(target).unwrap();
+            assert!(validate_url(&url).is_err(), "{target}");
+        }
+        let url = reqwest::Url::parse("https://[2606:4700:4700::1111]/").unwrap();
+        assert!(validate_url(&url).is_ok());
+    }
+
+    #[tokio::test]
+    async fn web_resolver_rejects_local_addresses() {
+        let result = PublicDns.resolve("localhost".parse().unwrap()).await;
+        assert!(result.is_err());
     }
 
     #[test]

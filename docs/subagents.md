@@ -132,8 +132,10 @@ receive `args`. The script `agent()` helper waits for the child result so
 starts background runs by default. Runs appear in `/workflows` and use the
 same cell registry as codemode.
 
-`web_fetch` fetches an http(s) URL, rejects localhost and private/link-local
-addresses, limits the response to 2 MiB, and converts HTML to text.
+`web_fetch` fetches an HTTP(S) URL without a system proxy. It checks the addresses
+used for each connection, including after redirects, and rejects localhost and
+private or link-local addresses. It limits the response to 2 MiB and converts
+HTML to text.
 `web_search` posts `{"query", "limit"}` to `VANORA_SEARCH_URL` and reads
 `{"results":[{"title","url","snippet"}]}`; `VANORA_SEARCH_API_KEY` is sent as a
 bearer token. Without `VANORA_SEARCH_URL`, `web_search` reports that the
