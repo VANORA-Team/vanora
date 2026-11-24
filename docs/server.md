@@ -42,9 +42,11 @@ vanora relay --workspace /path/to/project \
 
 The adapter can also be installed on `PATH`. Set `VANORA_RELAY_SELF_SIGNAL_URL`
 to reuse a URL across invocations. Public endpoints use `wss`; loopback testing
-can use `ws`. The command connects outbound to the relay. Mobile sessions run
-on the Vanora host with its configured providers and credentials, and use
-WebRTC between the adapter and the mobile device.
+can use `ws`. The adapter connects outbound to the relay for signaling, and
+the mobile device exchanges session data with the adapter over WebRTC. The
+adapter launches a local Vanora JSONL RPC worker for each mobile run. That
+worker executes the shared `AgentSession` runtime with the host's configured
+providers and credentials.
 
 Open the one-time pairing link printed by the command in the mobile app and
 supply the relay token separately. `--include-token` embeds it in the link.
@@ -1281,10 +1283,11 @@ message continue to load unchanged.
 
 Remote listeners terminate TLS directly in Vanora using the configured
 certificate and key. The owner remains a bearer token, and session grants are
-also bearer tokens. The server protocol supports external desktop clients; the
-mobile App reaches the terminal server through an external Relay. This
-repository provides neither the App nor Relay implementation. The server does
-not provide user accounts or trusted-proxy identity headers. Multiple sessions
+also bearer tokens. External desktop clients can use the server protocol.
+Mobile clients use the [self-hosted Relay entry point](#connect-a-self-hosted-vanora-relay),
+which has its own session store and local JSONL RPC workers. The App and Relay
+network service are maintained upstream. The server does not provide user
+accounts or trusted-proxy identity headers. Multiple sessions
 can run in one server process, but they share the server's startup
 configuration and owner credential; session grants provide per-session `view`
 or `full` bearer access without creating user accounts.
