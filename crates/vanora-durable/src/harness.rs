@@ -691,10 +691,19 @@ impl Harness {
         workers: &mut JoinSet<Result<TaskRecord>>,
     ) -> Result<usize> {
         let mut started = 0;
+        let mut after = None;
         while workers.len() < max_parallelism {
-            let pending = self.store.blocking(|store| store.pending_tasks()).await?;
-            let mut claimed = false;
+            let free = max_parallelism - workers.len();
+            // Look ahead after skipping blocked or changed tasks without
+            // rescanning the same prefix for each open slot.
+            let limit = free.min(32);
+            let pending = self
+                .store
+                .blocking(move |store| store.pending_tasks(after, limit))
+                .await?;
+            let reached_end = pending.len() < limit;
             for candidate in pending {
+                after = Some(candidate.id);
                 if blocked.contains_key(&candidate.id) && !candidate.abort_requested {
                     continue;
                 }
@@ -737,10 +746,8 @@ impl Harness {
                 let harness = self.clone();
                 workers.spawn(async move { harness.run_claimed(task).await });
                 started += 1;
-                claimed = true;
-                break;
             }
-            if !claimed {
+            if reached_end {
                 break;
             }
         }

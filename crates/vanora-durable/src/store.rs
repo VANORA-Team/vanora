@@ -966,16 +966,20 @@ impl DurableStore {
         Ok(tasks)
     }
 
-    /// Pending tasks in creation order, read through the status index.
+    /// A page of pending tasks in creation order, read through the status index.
     ///
     /// The records omit memos: the scheduler only claims them, and a claim
     /// compares against a record loaded the same way.
-    pub(crate) fn pending_tasks(&self) -> Result<Vec<TaskRecord>> {
+    pub(crate) fn pending_tasks(
+        &self,
+        after: Option<DurableTaskId>,
+        limit: usize,
+    ) -> Result<Vec<TaskRecord>> {
         let db = self.db()?;
         load_tasks(
             &db.connection,
-            "SELECT record FROM tasks WHERE status = 'pending' ORDER BY id",
-            [],
+            "SELECT record FROM tasks WHERE status = 'pending' AND id > ?1 ORDER BY id LIMIT ?2",
+            params![after.map_or(0, DurableTaskId::get), sql_limit(limit)],
         )
     }
 
@@ -2465,12 +2469,7 @@ mod tests {
     }
 
     fn claim(store: &DurableStore, id: DurableTaskId) -> TaskRecord {
-        let pending = store
-            .pending_tasks()
-            .expect("read pending tasks")
-            .into_iter()
-            .find(|task| task.id == id)
-            .expect("task is pending");
+        let pending = load_task(&store.db().unwrap().connection, id).expect("read task to claim");
         let checkpoint = pending
             .state
             .checkpoint()
@@ -2480,6 +2479,31 @@ mod tests {
             .claim_task(&pending, pending.version, pending.input.clone(), checkpoint)
             .expect("claim task")
             .expect("pending task was claimed")
+    }
+
+    #[test]
+    fn pending_tasks_limit_the_page_and_skip_claimed_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DurableStore::open(directory.path().join("durable.sqlite")).unwrap();
+        let create = || {
+            store
+                .create_task(task_create(crate::ROOT_CONVERSATION_ID, "test"))
+                .unwrap()
+        };
+        let first = create();
+        let second = create();
+        let third = create();
+        claim(&store, second.id);
+
+        assert_eq!(
+            store.pending_tasks(None, 1).unwrap(),
+            std::slice::from_ref(&first)
+        );
+        assert_eq!(
+            store.pending_tasks(Some(first.id), 1).unwrap(),
+            std::slice::from_ref(&third)
+        );
+        assert!(store.pending_tasks(Some(third.id), 1).unwrap().is_empty());
     }
 
     fn child(store: &DurableStore, owner: &TaskRecord, background: bool) -> TaskRecord {
