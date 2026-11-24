@@ -1543,6 +1543,121 @@ fn a_loaded_resume_becomes_one_active_tab_with_the_next_id() {
     );
 }
 
+#[tokio::test]
+async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
+    let workspace = tempfile::tempdir().unwrap();
+    let previous = tempfile::tempdir().unwrap();
+    let store = SessionStore::project(workspace.path());
+    let session = store
+        .create(vanora_core::SessionMetadata::new(json!({
+            "provider": "openai",
+            "api": "openai-responses",
+            "model": "gpt-4o-mini",
+            "cwd": previous.path(),
+        })))
+        .unwrap();
+    let template_dir = previous.path().join(".vanora/prompts");
+    std::fs::create_dir_all(&template_dir).unwrap();
+    std::fs::write(
+        template_dir.join("resumed-project.md"),
+        "Use the old project",
+    )
+    .unwrap();
+    let provider = "openai".parse::<ProviderKind>().unwrap();
+    let mode = SessionMode::Local(Box::new(LocalSessionMode {
+        provider: provider.clone(),
+        api: Some(ProviderApi::OpenAiResponses),
+        model: "gpt-4.1-mini".to_owned(),
+        model_autocomplete_items: Vec::new(),
+        thinking_autocomplete_items: Vec::new(),
+        scoped_model_options: Vec::new(),
+        keymap: keymap::KeymapCell::new(None),
+        signed_out: false,
+        login_model: None,
+        cli_plugins: None,
+        settings: SessionSettings {
+            provider,
+            api: Some(ProviderApi::OpenAiResponses),
+            model: "gpt-4.1-mini".to_owned(),
+            api_key: "test-key".to_owned(),
+            api_key_override: Some("test-key".to_owned()),
+            base_url_override: Some("http://127.0.0.1:1".to_owned()),
+            request_options: Default::default(),
+            thinking_selection: ThinkingSelection::Unspecified,
+            base_url: Some("http://127.0.0.1:1".to_owned()),
+            google_cloud_project: None,
+            google_cloud_location: None,
+            tool_dir: workspace.path().to_path_buf(),
+            agent_user_dir: workspace.path().join("user-agents"),
+            agent_project_dir: workspace.path().join(".vanora/agents"),
+            settings_skill_paths: Vec::new(),
+            settings_prompt_paths: Vec::new(),
+            store: store.clone(),
+            permission_mode: PermissionModeArg::default(),
+            permission_preset: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            auto_review: None,
+            mcp: Default::default(),
+            prompt_templates: Arc::new(PromptTemplates::default()),
+            skills: Arc::new(SkillCatalog::default()),
+            scoped_models: Vec::new(),
+            session_defaults: SessionDefaults::default(),
+            task_completion_notification_mode: TaskCompletionNotificationMode::default(),
+            settings: Arc::new(VanoraSettings::default()),
+        },
+    }));
+    let loaded = mode
+        .load_resumed_session(SessionResumeTarget::Id(session.id))
+        .await
+        .unwrap();
+    assert_eq!(loaded.session.model_info().unwrap()["id"], "gpt-4o-mini");
+    assert_eq!(loaded.settings.tool_dir, previous.path());
+    assert!(
+        loaded
+            .settings
+            .prompt_templates
+            .commands()
+            .any(|command| command.name == "resumed-project")
+    );
+
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let mut tabs = vec![test_tab(1)];
+    let (mut active, mut next) = (0, 2);
+    place_loaded_resume(
+        &mut tabs,
+        &mut active,
+        &mut next,
+        &mode,
+        &event_tx,
+        1,
+        Ok(loaded),
+    );
+    assert_eq!(
+        tabs[active].autocomplete_root.as_deref(),
+        Some(previous.path())
+    );
+    assert_eq!(tabs[active].app.model_label, "gpt-4o-mini");
+
+    let loaded_again = mode
+        .load_resumed_session(SessionResumeTarget::Id(session.id))
+        .await
+        .unwrap();
+    active = 0;
+    place_loaded_resume(
+        &mut tabs,
+        &mut active,
+        &mut next,
+        &mode,
+        &event_tx,
+        1,
+        Ok(loaded_again),
+    );
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(active, 1);
+    assert_eq!(next, 3);
+}
+
 #[test]
 fn a_failed_resume_reports_on_the_requesting_tab_and_pushes_nothing() {
     let mut tabs = vec![test_tab(3), test_tab(7)];
