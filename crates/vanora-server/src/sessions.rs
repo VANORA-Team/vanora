@@ -5,12 +5,12 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::HashMap, collections::HashSet, collections::VecDeque, num::NonZeroUsize,
-    path::PathBuf, sync::Arc, sync::Mutex, sync::RwLock, sync::atomic::AtomicBool,
+    path::PathBuf, sync::Arc, sync::Mutex, sync::RwLock, sync::Weak, sync::atomic::AtomicBool,
     sync::atomic::Ordering,
 };
 use tokio::{
     sync::Mutex as AsyncMutex, sync::Semaphore, sync::broadcast, sync::mpsc, sync::oneshot,
-    sync::watch,
+    sync::watch, time::Instant,
 };
 use uuid::Uuid;
 use vanora_core::{
@@ -46,6 +46,8 @@ const EVENT_JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const EVENT_JOURNAL_MAX_RECORD_BYTES: usize = 256 * 1024;
 const COMMAND_CAPACITY: usize = 128;
 const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+const SESSION_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const SESSION_WORKER_IDLE_CHECK: Duration = Duration::from_secs(30);
 
 pub(crate) type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 pub(crate) type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
@@ -87,6 +89,7 @@ pub(crate) struct SessionWorker {
     bash_control: BashControlHandle,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    idle_since: Option<Instant>,
 }
 
 impl SessionWorker {
@@ -95,6 +98,49 @@ impl SessionWorker {
         self.queue.clear_queue();
         self.queue.abort();
         self.bash_control.abort_bash();
+    }
+}
+
+pub(crate) struct SessionWorkerRetirement {
+    session_id: SessionId,
+    sessions: Weak<RwLock<HashMap<SessionId, SessionWorker>>>,
+    attach_gate: Arc<AsyncMutex<()>>,
+}
+
+impl SessionWorkerRetirement {
+    pub(crate) fn begin(
+        &self,
+        commands: &mut mpsc::Receiver<WorkerRequest>,
+        can_restore: bool,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let attach = self.attach_gate.try_lock().ok()?;
+        let sessions = self.sessions.upgrade()?;
+        let mut sessions = write_lock(&sessions);
+        let worker = sessions.get_mut(&self.session_id)?;
+        // get() takes this same lock before handing out a sender. A detached
+        // event subscriber also counts as a client even after its handle drops.
+        if !can_restore
+            || *worker.shutdown.borrow()
+            || worker.commands.strong_count() != 1
+            || !commands.is_empty()
+            || worker.events.events.receiver_count() != 0
+        {
+            worker.idle_since = None;
+            return None;
+        }
+
+        let now = Instant::now();
+        if now.duration_since(*worker.idle_since.get_or_insert(now)) < SESSION_WORKER_IDLE_TIMEOUT {
+            return None;
+        }
+        commands.close();
+        Some(attach)
+    }
+
+    pub(crate) fn finish(&self) {
+        if let Some(sessions) = self.sessions.upgrade() {
+            write_lock(&sessions).remove(&self.session_id);
+        }
     }
 }
 
@@ -367,6 +413,10 @@ impl SessionSupervisor {
 
     /// Register a persisted session and start its dedicated worker task.
     pub fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
+        self.register_worker(agent, false)
+    }
+
+    fn register_worker(&self, agent: AgentSession, reclaim_idle: bool) -> Result<SessionHandle> {
         let session_id = agent
             .session_id()
             .context("server sessions must be persisted")?;
@@ -395,6 +445,11 @@ impl SessionSupervisor {
         let operation_gate = self.operation_gate(session_id);
         let runtime = tokio::runtime::Handle::try_current()
             .context("session workers must be registered inside a Tokio runtime")?;
+        let retirement = reclaim_idle.then(|| SessionWorkerRetirement {
+            session_id,
+            sessions: Arc::downgrade(&self.sessions),
+            attach_gate: self.attach_gate(session_id),
+        });
         let mut sessions = write_lock(&self.sessions);
         if self.shutting_down.load(Ordering::SeqCst) {
             bail!("server session supervisor is shutting down");
@@ -424,7 +479,8 @@ impl SessionSupervisor {
             event_tx,
             pending.clone(),
             shutdown_receiver,
-            Arc::clone(&operation_gate),
+            operation_gate,
+            retirement,
         ));
         sessions.insert(
             session_id,
@@ -438,6 +494,7 @@ impl SessionSupervisor {
                 bash_control,
                 shutdown,
                 task,
+                idle_since: None,
             },
         );
         Ok(handle)
@@ -447,7 +504,12 @@ impl SessionSupervisor {
     pub fn get(&self, session_id: SessionId) -> Option<SessionHandle> {
         let mut sessions = write_lock(&self.sessions);
         self.retire_finished_worker(&mut sessions, session_id);
-        sessions.get(&session_id).map(|worker| SessionHandle {
+        let worker = sessions.get_mut(&session_id)?;
+        if worker.commands.is_closed() {
+            return None;
+        }
+        worker.idle_since = None;
+        Some(SessionHandle {
             session_id,
             commands: worker.commands.clone(),
             events: worker.events.clone(),
@@ -970,11 +1032,19 @@ impl SessionManager {
             .with_session_defaults(self.session_defaults)
     }
 
-    pub(crate) fn register(&self, mut agent: AgentSession) -> Result<SessionHandle> {
+    pub(crate) fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
+        self.register_worker(agent, true)
+    }
+
+    fn register_worker(
+        &self,
+        mut agent: AgentSession,
+        reclaim_idle: bool,
+    ) -> Result<SessionHandle> {
         agent.set_settings(Arc::clone(&self.settings));
         agent.set_prompt_templates(Arc::clone(&self.prompt_templates));
         agent.set_skill_catalog(Arc::clone(&self.skills));
-        self.supervisor.register(agent)
+        self.supervisor.register_worker(agent, reclaim_idle)
     }
 
     /// Stop all in-process session workers before shutting down the server.
@@ -1280,6 +1350,7 @@ impl SessionManager {
         // the worker's first reads reuse it instead of parsing the file again.
         let snapshot = self.store.load_shared(session_id)?;
 
+        let reclaim_idle = config_override.is_none();
         let config = match config_override {
             Some(config) => config,
             None => {
@@ -1295,7 +1366,7 @@ impl SessionManager {
         };
         let agent = AgentSession::resume(config, self.store.clone(), session_id)
             .map_err(SessionAccessError::Failed)?;
-        match self.register(agent) {
+        match self.register_worker(agent, reclaim_idle) {
             Ok(session) => Ok(session),
             Err(error) => self
                 .supervisor
@@ -1780,5 +1851,125 @@ impl SessionHandle {
         snapshot
             .await
             .context("session worker dropped the snapshot request")?
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/integration/common/mod.rs"]
+mod test_config;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn advance_past_idle_timeout() {
+        let checks = SESSION_WORKER_IDLE_TIMEOUT.as_secs() / SESSION_WORKER_IDLE_CHECK.as_secs();
+        for _ in 0..=checks + 1 {
+            tokio::time::advance(SESSION_WORKER_IDLE_CHECK).await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_worker_retires_after_the_last_subscription_and_reopens_from_disk() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(directory.path()),
+            directory.path().to_path_buf(),
+            test_config::test_config(
+                directory.path(),
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let session = manager.create_session().expect("create session");
+        let id = session.session_id();
+        session
+            .set_session_name("idle probe")
+            .await
+            .expect("set name");
+
+        advance_past_idle_timeout().await;
+        assert_eq!(manager.supervisor.session_ids(), vec![id]);
+
+        let subscription = session.subscribe();
+        drop(session);
+        advance_past_idle_timeout().await;
+        assert_eq!(manager.supervisor.session_ids(), vec![id]);
+
+        drop(subscription);
+        advance_past_idle_timeout().await;
+        assert!(manager.supervisor.session_ids().is_empty());
+
+        let resumed = manager
+            .resume_session(id)
+            .await
+            .expect("reopen idle session");
+        let snapshot = resumed.snapshot().await.expect("read stored session");
+        assert_eq!(snapshot.state.session_name.as_deref(), Some("idle probe"));
+        manager.shutdown_workers().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn detached_worker_does_not_retire_during_a_model_run() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind model stub");
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let model = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept model request");
+            std::future::pending::<()>().await;
+            drop(stream);
+        });
+        let mut config = test_config::test_config(
+            directory.path(),
+            "deepseek-chat",
+            ThinkingSelection::Unspecified,
+        );
+        config.provider = "deepseek".parse().expect("DeepSeek provider");
+        config.base_url = Some(model_url.clone());
+        config.base_url_override = Some(model_url);
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(directory.path()),
+            directory.path().to_path_buf(),
+            config,
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let session = manager.create_session().expect("create session");
+        let id = session.session_id();
+        let reply = session
+            .request(RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some("idle-run".to_owned()),
+                message: "hold the worker open".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+            }))
+            .await
+            .expect("start run");
+        assert!(matches!(reply, Some(RpcOutputRecord::Response(reply)) if reply.success));
+        drop(session);
+
+        // Simulate a worker whose idle deadline has already passed. Checking
+        // for expiry while its command loop is inside the run would stop it.
+        write_lock(&manager.supervisor.sessions)
+            .get_mut(&id)
+            .unwrap()
+            .idle_since = Some(Instant::now() - SESSION_WORKER_IDLE_TIMEOUT);
+        tokio::time::pause();
+        tokio::time::advance(SESSION_WORKER_IDLE_CHECK).await;
+        tokio::time::resume();
+
+        let active = manager
+            .supervisor
+            .get(id)
+            .expect("worker is still attached");
+        let snapshot = active.snapshot().await.expect("read active run");
+        assert!(snapshot.active_run.is_some());
+        manager.shutdown_workers().await.expect("shutdown");
+        model.abort();
     }
 }

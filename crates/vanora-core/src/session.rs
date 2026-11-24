@@ -1234,6 +1234,16 @@ impl AgentSession {
         &self.todos
     }
 
+    /// Whether dropping and reopening an idle persisted agent would lose
+    /// live work, session tool approvals, or runtime-only provider options.
+    pub fn has_nonpersistent_runtime_state(&self) -> bool {
+        !self.session_allowed_tools.is_empty()
+            || self.background_subagents.active_count() != 0
+            || self.request_options.model_speed == Some(ModelSpeed::Fast)
+            || self.mcp.has_live_connections()
+            || (self.plugins_started && !self.plugins.is_empty())
+    }
+
     /// Return cloneable queue, cancellation, and idle controls for this
     /// session. A frontend can retain this handle while another task owns the
     /// mutable `AgentSession` and runs prompts.

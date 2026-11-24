@@ -30,7 +30,8 @@ use vanora_protocol::{
 use crate::compaction_activity::CompactionEvents;
 use crate::sessions::{
     AbortResponses, ActivityUpdate, PendingInteraction, PendingInteractionRouter,
-    PendingInteractionState, PendingInteractions, SessionEventHub, WorkerRequest, WorkerRpcRequest,
+    PendingInteractionState, PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub,
+    SessionWorkerRetirement, WorkerRequest, WorkerRpcRequest,
 };
 use crate::sync::{mutex_lock, read_lock, write_lock};
 
@@ -469,10 +470,12 @@ pub(crate) async fn run_worker(
     pending: PendingInteractionRouter,
     mut shutdown: watch::Receiver<bool>,
     operation_gate: Arc<Semaphore>,
+    retirement: Option<SessionWorkerRetirement>,
 ) {
     let mut model_snapshot = RpcModelSnapshot::default();
     model_snapshot.refresh(&agent).await;
     let queue = agent.queue_handle();
+    let initial_queue = queue.status();
     let retry_control = agent.retry_control_handle();
     let bash_control = agent.bash_control_handle();
     let session_name = agent.session_name_control_handle();
@@ -499,6 +502,22 @@ pub(crate) async fn run_worker(
                     break;
                 };
                 request
+            }
+            _ = tokio::time::sleep(SESSION_WORKER_IDLE_CHECK), if retirement.is_some() => {
+                let retirement = retirement.as_ref().expect("idle reclamation is enabled");
+                let status = queue.status();
+                let can_restore = !session_is_busy(status, events.is_bash_running(), events.is_compacting())
+                    && status.steering_mode == initial_queue.steering_mode
+                    && status.follow_up_mode == initial_queue.follow_up_mode
+                    && !agent.has_nonpersistent_runtime_state();
+                if let Some(_attach) = retirement.begin(&mut commands, can_restore) {
+                    // The command loop is between requests. Dispose of the
+                    // old agent before allowing another attachment to open it.
+                    drop(agent);
+                    retirement.finish();
+                    return;
+                }
+                continue;
             }
         };
         let Some(request) = request.handle_snapshot(session_reader.as_ref(), &queue, &events)

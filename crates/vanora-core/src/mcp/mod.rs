@@ -507,6 +507,15 @@ impl McpClientManager {
         Self::new(McpConfig::default(), working_directory)
     }
 
+    pub(crate) fn has_live_connections(&self) -> bool {
+        !self.clients.is_empty()
+            || !self
+                .background_connects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+    }
+
     pub(crate) async fn connect(
         &mut self,
         permission_mode: PermissionMode,
