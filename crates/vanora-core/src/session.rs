@@ -899,6 +899,10 @@ impl AgentSession {
             .unwrap_or_else(|| SessionReadSource::Memory {
                 snapshot: Arc::clone(&self.read_snapshot),
                 id: self.persistence.as_ref().map(|persistence| persistence.id),
+                store: self
+                    .persistence
+                    .as_ref()
+                    .map(|persistence| persistence.store.clone()),
             });
         Some(SessionReadHandle {
             source,

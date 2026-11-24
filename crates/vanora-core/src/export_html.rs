@@ -30,30 +30,7 @@ pub fn export_saved_session_html(
     let snapshot = store
         .load(id)
         .with_context(|| format!("load session {id} for HTML export"))?;
-    let path = resolve_session_export_path(working_directory, id, output_path)?;
-    let store_dir = store
-        .sessions_dir()
-        .canonicalize()
-        .context("resolve session store for HTML export")?;
-    if path.starts_with(store_dir)
-        && path.extension().is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("jsonl") || extension.eq_ignore_ascii_case("lock")
-        })
-    {
-        anyhow::bail!(
-            "HTML export would overwrite session storage at {}",
-            path.display()
-        );
-    }
-
-    let context = || format!("write HTML session export at {}", path.display());
-    let directory = path
-        .parent()
-        .context("HTML export path has no parent directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(directory).with_context(context)?;
-    write_html(&snapshot, file.as_file_mut()).with_context(context)?;
-    file.persist(&path).with_context(context)?;
-    Ok(path)
+    export_session_html(&snapshot, working_directory, output_path, Some(store))
 }
 
 /// Export a complete session snapshot as a standalone HTML file.
@@ -65,12 +42,45 @@ pub(super) fn export_session_html(
     snapshot: &SessionSnapshot,
     working_directory: &Path,
     output_path: Option<&Path>,
+    store: Option<&SessionStore>,
 ) -> Result<PathBuf> {
     let path = resolve_session_export_path(working_directory, snapshot.id, output_path)?;
+    if let Some(store) = store {
+        check_export_destination(&path, store, "HTML")?;
+    }
     let context = || format!("write HTML session export at {}", path.display());
-    let mut file = File::create(&path).with_context(context)?;
-    write_html(snapshot, &mut file).with_context(context)?;
+    let directory = path
+        .parent()
+        .context("HTML export path has no parent directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(directory).with_context(context)?;
+    write_html(snapshot, file.as_file_mut()).with_context(context)?;
+    file.persist(&path).with_context(context)?;
     Ok(path)
+}
+
+/// The destination parent has already been canonicalized by the export path resolver.
+pub(super) fn check_export_destination(
+    path: &Path,
+    store: &SessionStore,
+    format: &str,
+) -> Result<()> {
+    if !path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("jsonl") || extension.eq_ignore_ascii_case("lock")
+    }) {
+        return Ok(());
+    }
+    match store.sessions_dir().canonicalize() {
+        Ok(directory) if path.starts_with(&directory) => {
+            anyhow::bail!(
+                "{format} export would overwrite session storage at {}",
+                path.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        // A lazy session may not have created the store directory yet.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("resolve session storage for export"),
+    }
 }
 
 fn write_html(snapshot: &SessionSnapshot, file: &mut File) -> io::Result<()> {
@@ -1597,7 +1607,8 @@ mod tests {
             active_leaf: None,
         };
 
-        let path = export_session_html(&snapshot, directory.path(), Some(destination)).unwrap();
+        let path =
+            export_session_html(&snapshot, directory.path(), Some(destination), None).unwrap();
 
         assert_eq!(
             path,

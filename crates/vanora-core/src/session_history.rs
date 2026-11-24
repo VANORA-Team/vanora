@@ -212,6 +212,7 @@ mod tests {
             source: SessionReadSource::Memory {
                 snapshot: Arc::new(Mutex::new(snapshot)),
                 id: None,
+                store: None,
             },
             working_directory: PathBuf::new(),
             compaction_active: Arc::new(false.into()),

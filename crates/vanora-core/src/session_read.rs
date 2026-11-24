@@ -64,6 +64,7 @@ pub(crate) enum SessionReadSource {
         snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
         /// The id the session will be stored under, absent when no session file will exist.
         id: Option<SessionId>,
+        store: Option<SessionStore>,
     },
 }
 
@@ -600,10 +601,15 @@ impl SessionReadHandle {
     /// A relative output path is resolved from the session working directory.
     pub fn export_html(&self, output_path: Option<&str>) -> Result<PathBuf> {
         let snapshot = self.load_session_snapshot()?;
+        let store = match &self.source {
+            SessionReadSource::Persistent { store, .. } => Some(store),
+            SessionReadSource::Memory { store, .. } => store.as_ref(),
+        };
         export_html::export_session_html(
             &snapshot,
             &self.working_directory,
             output_path.map(Path::new),
+            store,
         )
     }
 
@@ -616,17 +622,7 @@ impl SessionReadHandle {
         };
         let path =
             resolve_jsonl_export_path(&self.working_directory, *id, output_path.map(Path::new))?;
-        if let Ok(store_dir) = store.sessions_dir().canonicalize()
-            && path.starts_with(&store_dir)
-            && path.extension().is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("jsonl") || extension.eq_ignore_ascii_case("lock")
-            })
-        {
-            anyhow::bail!(
-                "JSONL export would overwrite session storage at {}",
-                path.display()
-            );
-        }
+        export_html::check_export_destination(&path, store, "JSONL")?;
 
         let context = || format!("write JSONL session export at {}", path.display());
         let directory = path
@@ -1155,6 +1151,48 @@ mod tests {
     use crate::SessionMetadata;
 
     #[test]
+    fn html_export_protects_session_storage_for_saved_and_lazy_readers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let session_path = store.session_path(session.id);
+        let original = std::fs::read(&session_path).unwrap();
+        let sources = [
+            SessionReadSource::Persistent {
+                store: store.clone(),
+                id: session.id,
+            },
+            SessionReadSource::Memory {
+                snapshot: Arc::new(Mutex::new(session)),
+                id: Some(SessionId::new()),
+                store: Some(store.clone()),
+            },
+        ];
+        for source in sources {
+            let reader = SessionReadHandle {
+                source,
+                working_directory: directory.path().to_path_buf(),
+                compaction_active: Arc::new(AtomicBool::new(false)),
+            };
+            for path in [&session_path, &session_path.with_extension("lock")] {
+                let error = reader.export_html(path.to_str()).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("would overwrite session storage")
+                );
+            }
+            assert_eq!(std::fs::read(&session_path).unwrap(), original);
+            let export = reader.export_html(Some("session.html")).unwrap();
+            assert!(
+                std::fs::read_to_string(export)
+                    .unwrap()
+                    .starts_with("<!doctype html>")
+            );
+        }
+    }
+
+    #[test]
     fn export_jsonl_writes_a_resumable_file_relative_to_the_working_directory() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
@@ -1210,6 +1248,7 @@ mod tests {
                     active_leaf: None,
                 })),
                 id: None,
+                store: None,
             },
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
@@ -1274,6 +1313,7 @@ mod tests {
                     active_leaf: Some(leaf),
                 })),
                 id: None,
+                store: None,
             },
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
