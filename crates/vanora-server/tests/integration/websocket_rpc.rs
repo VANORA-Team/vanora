@@ -815,6 +815,35 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
         .await
         .expect("send participant command");
     next_success(&mut full_reader).await;
+    for command in [
+        RpcCommand::SetPermissionPreset {
+            id: Some("host-preset".to_owned()),
+            preset: vanora_protocol::PermissionPreset::FullAccess,
+        },
+        RpcCommand::SetPermissions {
+            id: Some("host-permissions".to_owned()),
+            preset: None,
+            sandbox_mode: Some(vanora_protocol::SandboxMode::DangerFullAccess),
+            approval_policy: None,
+            auto_review: None,
+        },
+    ] {
+        let expected_id = command.id().unwrap().to_owned();
+        full_writer
+            .send_record(RpcInputRecord::Command(command))
+            .await
+            .expect("send participant permission change");
+        let denied = next_response(&mut full_reader).await;
+        assert_eq!(denied.id.as_deref(), Some(expected_id.as_str()));
+        assert!(!denied.success);
+        assert!(
+            denied
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("permission denied")),
+            "{denied:?}"
+        );
+    }
     let live_owner = next_name_event(&mut owner_reader, "shared-name").await;
     let live_viewer = next_name_event(&mut view_reader, "shared-name").await;
     assert_eq!(live_owner.cursor, live_viewer.cursor);

@@ -223,8 +223,8 @@ pub(crate) fn handle_tui_permissions_command(
         clear_submitted_command(app, prompt);
         return true;
     }
-    if app.is_view_only() {
-        app.status = "View-only guest · permission changes are disabled".to_owned();
+    if matches!(app.remote_access, Some(RemoteAccess::Grant { .. })) {
+        app.status = "Permission changes require a host or paired device connection".to_owned();
         clear_submitted_command(app, prompt);
         return true;
     }

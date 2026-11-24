@@ -732,6 +732,7 @@ account.
 | Download a saved session as HTML | Yes | Yes | Yes |
 | Prompt, steer, queue follow-up, abort, clear queue | Yes | No | Yes |
 | Answer `ask` questions or tool permission requests | Yes | No | Yes |
+| Change the session sandbox or approval policy | Yes | No | No |
 | Create or list grants; create sessions; fork over HTTP | Yes | No | No |
 | Switch to a new session; fork or clone over WebSocket | Yes | No | No |
 | Export a session to a host file | Yes | No | No |
@@ -744,7 +745,8 @@ the `view` allowance: they expose the server-wide model catalog and require the
 owner or a `full` grant, matching the access rule for `GET /v2/models`. `full`
 also allows the normal session control commands and interaction replies, but it
 does not allow a grant holder to create grants or change which session the
-connection is attached to.
+connection is attached to. Changing the permission preset or axes requires an
+owner or paired device connection.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
 `model`, `thinkingLevel`, `autoCompactionEnabled`, `autoRetryEnabled`, `goal`,

@@ -238,6 +238,8 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::Fork { .. }
             | RpcCommand::Clone { .. }
             | RpcCommand::SwitchSession { .. }
+            | RpcCommand::SetPermissionPreset { .. }
+            | RpcCommand::SetPermissions { .. }
     ) {
         return Ok(RpcAccess::Forbidden);
     }
