@@ -79,6 +79,28 @@ session history, approvals, and sharing use the host shown on the active tab.
 Each host keeps its own workspace, provider credentials, tools, and session
 history. Host URLs use HTTPS, with HTTP available for loopback endpoints.
 
+### Keep a host online in the background
+
+Run `vanora remote-control start` or `vanora remote-control enable` on the host.
+Both start the same user-level Core daemon that `vanora --daemon` attaches to.
+The process survives closing the TUI and the terminal that started it. Use
+`vanora remote-control status` to read its published URL and PID, and
+`vanora remote-control stop` to shut it down.
+
+For a remote listener, set `VANORA_SERVER_TOKEN` and configure TLS.
+
+```sh
+vanora remote-control start --tool-dir /srv/vanora \
+  --listen 0.0.0.0:7717 --url https://build.example.com:7717 \
+  --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem
+```
+
+Use the URL published by the daemon in the client's host profile and set the
+profile's token environment variable to the same bearer token. A local default
+launch listens on `127.0.0.1:7717`. The command reuses a running daemon with the
+same endpoint. Stop it before changing its startup options. The daemon runs for
+the lifetime of its process. An OS service manager can start it after a reboot.
+
 ## Start the server
 
 For a Linux CI download, unpack the `vanora-<target>.tar.gz` file inside

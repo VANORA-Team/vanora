@@ -29,6 +29,7 @@ use vanora_core::{
 
 mod json_events;
 mod relay;
+mod remote_control;
 mod rpc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -209,7 +210,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -294,6 +295,10 @@ struct ServeArgs {
     /// `vanora daemon` and the TUI's `--daemon`. The file is removed on exit.
     #[arg(long, value_name = "FILE")]
     daemon_file: Option<PathBuf>,
+
+    /// Override the client URL written to the daemon discovery file.
+    #[arg(long, requires = "daemon_file", hide = true)]
+    daemon_url: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -670,6 +675,14 @@ async fn run_cli() -> Result<ExitCode> {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = DaemonArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
         return run_daemon(args.command).await;
+    }
+
+    if argv
+        .get(1)
+        .is_some_and(|argument| argument == "remote-control")
+    {
+        let args = remote_control::RemoteControlArgs::parse_from(argv.into_iter().skip(1));
+        return remote_control::run(args).await;
     }
 
     if argv.get(1).is_some_and(|argument| argument == "relay") {
@@ -1266,7 +1279,10 @@ const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
 async fn run_daemon(command: DaemonCommand) -> Result<ExitCode> {
     let path = vanora_core::daemon::daemon_file_path()?;
     match command {
-        DaemonCommand::Start => start_daemon(&path).await,
+        DaemonCommand::Start => {
+            start_daemon(&path, &["--listen".into(), "127.0.0.1:0".into()], None).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         DaemonCommand::Stop => stop_daemon(&path).await,
         DaemonCommand::Status => daemon_status(&path),
     }
@@ -1276,9 +1292,24 @@ async fn run_daemon(command: DaemonCommand) -> Result<ExitCode> {
 ///
 /// Its output goes to a log file instead of this terminal, because the server
 /// prints a generated owner token to stderr.
-async fn start_daemon(path: &Path) -> Result<ExitCode> {
-    if live_daemon_endpoint(path)?.is_some() {
-        return Ok(ExitCode::SUCCESS);
+async fn start_daemon(path: &Path, args: &[OsString], expected: Option<&str>) -> Result<()> {
+    let _lifecycle = lock_daemon_lifecycle(path).await?;
+    if let Some(endpoint) = live_daemon_endpoint(path)? {
+        if let Some(expected) = expected {
+            let actual = url::Url::parse(&endpoint.url)?;
+            let requested = url::Url::parse(expected)?;
+            let same = if requested.port() == Some(0) {
+                requested.scheme() == actual.scheme() && requested.host() == actual.host()
+            } else {
+                requested == actual
+            };
+            anyhow::ensure!(
+                same,
+                "Vanora is already running at {}; use `vanora remote-control stop` before changing its endpoint",
+                endpoint.url
+            );
+        }
+        return Ok(());
     }
     vanora_core::daemon::remove_daemon_endpoint(path)?;
     let log_path = daemon_log_path(path);
@@ -1293,8 +1324,7 @@ async fn start_daemon(path: &Path) -> Result<ExitCode> {
     let mut command = Command::new(executable);
     command
         .arg("serve")
-        .arg("--listen")
-        .arg("127.0.0.1:0")
+        .args(args)
         .arg("--daemon-file")
         .arg(path)
         .stdin(Stdio::null())
@@ -1307,9 +1337,8 @@ async fn start_daemon(path: &Path) -> Result<ExitCode> {
 
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
     loop {
-        if let Some(endpoint) = live_daemon_endpoint(path)? {
-            let _ = endpoint;
-            return Ok(ExitCode::SUCCESS);
+        if live_daemon_endpoint(path)?.is_some_and(|endpoint| endpoint.pid == child.id()) {
+            return Ok(());
         }
         if let Some(status) = child
             .try_wait()
@@ -1322,6 +1351,13 @@ async fn start_daemon(path: &Path) -> Result<ExitCode> {
             );
         }
         if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if vanora_core::daemon::read_daemon_endpoint(path)?
+                .is_some_and(|endpoint| endpoint.pid == child.id())
+            {
+                vanora_core::daemon::remove_daemon_endpoint(path)?;
+            }
             bail!(
                 "the Vanora daemon did not publish {} within {}s; see {}",
                 path.display(),
@@ -1335,6 +1371,7 @@ async fn start_daemon(path: &Path) -> Result<ExitCode> {
 
 /// Asks the running daemon to shut down and waits for it to exit.
 async fn stop_daemon(path: &Path) -> Result<ExitCode> {
+    let _lifecycle = lock_daemon_lifecycle(path).await?;
     let Some(endpoint) = live_daemon_endpoint(path)? else {
         vanora_core::daemon::remove_daemon_endpoint(path)?;
         eprintln!("Vanora daemon is not running");
@@ -1342,7 +1379,7 @@ async fn stop_daemon(path: &Path) -> Result<ExitCode> {
     };
     vanora_core::daemon::terminate_process(endpoint.pid)?;
     let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
-    while vanora_core::daemon::endpoint_is_live(endpoint.pid) {
+    while vanora_core::daemon::endpoint_is_live(endpoint.pid) && path.try_exists()? {
         if Instant::now() >= deadline {
             bail!(
                 "the Vanora daemon (pid {}) did not exit within {}s of the stop request",
@@ -1355,6 +1392,28 @@ async fn stop_daemon(path: &Path) -> Result<ExitCode> {
     vanora_core::daemon::remove_daemon_endpoint(path)?;
     eprintln!("Stopped the Vanora daemon (pid {})", endpoint.pid);
     Ok(ExitCode::SUCCESS)
+}
+
+async fn lock_daemon_lifecycle(path: &Path) -> Result<File> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    tokio::task::spawn_blocking(move || {
+        let parent = lock_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        lock.lock()
+            .with_context(|| format!("lock daemon lifecycle at {}", lock_path.display()))?;
+        Ok(lock)
+    })
+    .await?
 }
 
 /// Reports the daemon's URL and PID without printing its owner token.
@@ -1449,6 +1508,11 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     if !args.listen.ip().is_loopback() && args.tls_cert.is_none() {
         bail!("non-loopback server listeners require --tls-cert and --tls-key");
     }
+    let daemon_url = args
+        .daemon_url
+        .as_deref()
+        .map(remote_control::advertised_url)
+        .transpose()?;
 
     let (owner_token, generated_token) = match env::var("VANORA_SERVER_TOKEN") {
         Ok(token) => (token, false),
@@ -1626,7 +1690,11 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         .daemon_file
         .as_deref()
         .map(|path| {
-            DaemonEndpointFile::publish(path, format!("{scheme}://{address}"), &owner_token)
+            DaemonEndpointFile::publish(
+                path,
+                daemon_url.unwrap_or_else(|| format!("{scheme}://{address}")),
+                &owner_token,
+            )
         })
         .transpose()?;
 
