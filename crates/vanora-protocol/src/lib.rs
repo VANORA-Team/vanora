@@ -160,7 +160,18 @@ pub enum ApprovalPolicy {
     OnRequest,
     #[serde(rename = "untrusted")]
     UnlessTrusted,
+    Granular(GranularApprovalPolicy),
     Never,
+}
+
+/// Which approval requests a granular policy may offer to the user.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct GranularApprovalPolicy {
+    pub sandbox_approval: bool,
+    pub rules: bool,
+    pub project_mcp: bool,
+    pub project_agents: bool,
 }
 
 /// The independent permission axes a session runs with.
@@ -1670,6 +1681,27 @@ mod tests {
             assert_eq!(command.command_name(), COMMAND_SET_PERMISSION_PRESET);
             assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
         }
+    }
+
+    #[test]
+    fn granular_approval_policy_round_trips_in_set_permissions() {
+        let wire = serde_json::json!({
+            "type": "set_permissions",
+            "approvalPolicy": {
+                "granular": {"sandboxApproval": false, "rules": true, "projectMcp": false, "projectAgents": true}
+            }
+        });
+        let command: RpcCommand = serde_json::from_value(wire.clone()).unwrap();
+        let RpcCommand::SetPermissions {
+            approval_policy: Some(ApprovalPolicy::Granular(policy)),
+            ..
+        } = &command
+        else {
+            panic!("expected the granular payload");
+        };
+        assert!(policy.rules && policy.project_agents);
+        assert!(!policy.sandbox_approval && !policy.project_mcp);
+        assert_eq!(serde_json::to_value(command).unwrap(), wire);
     }
 
     #[test]

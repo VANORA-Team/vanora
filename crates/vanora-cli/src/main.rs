@@ -127,10 +127,11 @@ struct RuntimeArgs {
     )]
     sandbox_mode: Option<String>,
 
-    /// Approval policy: on-request, untrusted, or never. An explicit value
-    /// overrides --permission-preset.
-    #[arg(long, value_name = "POLICY", value_parser = ["on-request", "untrusted", "never"])]
-    approval_policy: Option<String>,
+    /// Approval policy: on-request, untrusted, never, or granular:CATEGORY,...
+    /// Categories: sandbox-approval, rules, project-mcp, project-agents.
+    /// An explicit value overrides --permission-preset.
+    #[arg(long, value_name = "POLICY")]
+    approval_policy: Option<vanora_core::permissions::ApprovalPolicy>,
 
     /// Send calls that leave the sandbox to automatic review before asking.
     #[arg(long)]
@@ -2088,12 +2089,7 @@ async fn build_run_config(
             .map(str::parse)
             .transpose()
             .map_err(|error| anyhow::anyhow!("{error}"))?,
-        approval_policy: args
-            .approval_policy
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .map_err(|error| anyhow::anyhow!("{error}"))?,
+        approval_policy: args.approval_policy,
         auto_review: args.auto_review.then_some(true),
         tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: if load_mcp {

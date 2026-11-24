@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     interaction::InteractionEvent,
-    permissions::{ApprovalPolicy, PermissionAxes, PermissionRules},
+    permissions::{ApprovalPolicy, GranularApprovalPolicy, PermissionAxes, PermissionRules},
 };
 
 fn server_config(
@@ -244,6 +244,16 @@ async fn project_mcp_startup_honors_hard_bounds_before_prompting() {
     plan.enter_plan();
     for (permissions, expected) in [
         (never, "`never`"),
+        (
+            project_mcp_permissions(
+                SandboxMode::WorkspaceWrite,
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    sandbox_approval: true,
+                    ..Default::default()
+                }),
+            ),
+            "project MCP approval is disabled",
+        ),
         (read_only, "read-only"),
         (plan, "read-only"),
     ] {
@@ -274,39 +284,50 @@ async fn project_mcp_startup_honors_hard_bounds_before_prompting() {
 }
 
 #[tokio::test]
-async fn project_mcp_on_request_uses_explicit_session_consent() {
-    let permissions = SessionPermissions::from_axes(
-        PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
-        PermissionRules::empty(),
-        true,
-    );
-    let mut manager = McpClientManager::empty(PathBuf::from("."));
-    let (interaction, mut receiver) = InteractionClient::channel();
-    {
-        let apply =
-            manager.apply_project_config(project_mcp_overlay(), &permissions, Some(&interaction));
-        tokio::pin!(apply);
-        let event = tokio::select! {
-            _ = &mut apply => panic!("MCP configuration returned without asking for consent"),
-            event = receiver.recv() => event,
-        };
-        let Some(InteractionEvent::Request(request)) = event else {
-            panic!("expected a project MCP approval");
-        };
-        assert!(matches!(
-            request.kind(),
-            InteractionKind::Permission { tool_name, prefix_rule: None, .. }
-                if tool_name == "project MCP configuration"
-        ));
-        request
-            .respond(InteractionResponse::Permission(
-                PermissionDecision::AllowOnce,
-            ))
-            .unwrap();
-        apply.await.unwrap();
+async fn granular_project_mcp_uses_explicit_session_consent_without_sandbox_approvals() {
+    for approval in [
+        ApprovalPolicy::OnRequest,
+        ApprovalPolicy::Granular(GranularApprovalPolicy {
+            project_mcp: true,
+            ..Default::default()
+        }),
+    ] {
+        let permissions = SessionPermissions::from_axes(
+            PermissionAxes::new(SandboxMode::WorkspaceWrite, approval),
+            PermissionRules::empty(),
+            true,
+        );
+        let mut manager = McpClientManager::empty(PathBuf::from("."));
+        let (interaction, mut receiver) = InteractionClient::channel();
+        {
+            let apply = manager.apply_project_config(
+                project_mcp_overlay(),
+                &permissions,
+                Some(&interaction),
+            );
+            tokio::pin!(apply);
+            let event = tokio::select! {
+                _ = &mut apply => panic!("MCP configuration returned without asking for consent"),
+                event = receiver.recv() => event,
+            };
+            let Some(InteractionEvent::Request(request)) = event else {
+                panic!("expected a project MCP approval");
+            };
+            assert!(matches!(
+                request.kind(),
+                InteractionKind::Permission { tool_name, prefix_rule: None, .. }
+                    if tool_name == "project MCP configuration"
+            ));
+            request
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowOnce,
+                ))
+                .unwrap();
+            apply.await.unwrap();
+        }
+        assert!(manager.config.servers.contains_key("fixture"));
+        assert!(!manager.has_live_connections());
     }
-    assert!(manager.config.servers.contains_key("fixture"));
-    assert!(!manager.has_live_connections());
 }
 
 #[tokio::test]

@@ -24,14 +24,14 @@ permission preset or explicit overrides.
 A session has two independent axes:
 
 - `sandbox_mode`: `read-only`, `workspace-write`, or `danger-full-access`.
-- `approval_policy`: `on-request` or `never`.
+- `approval_policy`: `on-request`, `untrusted`, `never`, or `granular`.
 
-The approval policy answers only one question: may a call that would leave the
-sandbox run outside it? A call that stays inside the confinement never asks.
-With `on-request`, a call that leaves the sandbox asks for approval, or goes to
-automatic review when automatic review is enabled; with `never`, it is refused
-instead of approved. `danger-full-access` has no confinement to leave, so
-every call is allowed except protected paths and deny rules.
+With `on-request`, explicit ask rules and calls outside confinement require
+approval. Automatic review can assess calls outside confinement when enabled.
+`untrusted` also asks before shell commands without a matching trusted rule
+or grant. `never` denies calls that need approval. `danger-full-access`
+disables sandbox confinement. Protected paths and explicit permission rules
+still apply.
 
 When approval is needed, the Core sends its policy reason to the frontend.
 The approval panel also shows the justification requested by the tool when
@@ -66,6 +66,28 @@ operators, and command launchers still follow the ordinary permission
 policy. Protected paths, hard sandbox limits, and explicit `ask` or
 `deny` rules take precedence. Approval buttons only affect the current call
 or session.
+
+A granular policy lists the approval routes the session may use. For example,
+`--approval-policy granular:rules,project-mcp` enables prompts for explicit
+ask rules and project MCP configuration. The available categories are
+`sandbox-approval`, `rules`, `project-mcp`, and `project-agents`. Bare
+`granular` disables all four. Changing the approval policy leaves the
+sandbox mode independent.
+
+An explicit ask rule takes precedence over an ordinary sandbox approval.
+Protected paths, deny rules, and plan or read-only restrictions still apply.
+Project trust that requires a prompt remains a human decision. An explicit
+ask rule for project MCP needs both `rules` and `project-mcp`. Regular MCP
+tool calls continue to use the existing tool permission rules.
+
+RPC clients can send a granular `approvalPolicy` in `set_permissions`:
+
+```json
+{"type":"set_permissions","approvalPolicy":{"granular":{"rules":true,"projectMcp":true}}}
+```
+
+Omitted categories are disabled. The TUI's `/permissions` picker shows the
+approval routes in force for the active Core session.
 
 The `/permissions` presets expand into both axes and the automatic-review flag:
 

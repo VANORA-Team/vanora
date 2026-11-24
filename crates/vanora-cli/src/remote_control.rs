@@ -77,6 +77,9 @@ struct StartArgs {
     /// Model for new host sessions.
     #[arg(long)]
     model: Option<String>,
+    /// Set the host approval policy for new sessions.
+    #[arg(long, value_name = "POLICY")]
+    approval_policy: Option<vanora_core::permissions::ApprovalPolicy>,
 }
 
 pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
@@ -174,6 +177,11 @@ async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
         ("--tool-dir", args.tool_dir.map(PathBuf::into_os_string)),
         ("--provider", args.provider.map(OsString::from)),
         ("--model", args.model.map(OsString::from)),
+        (
+            "--approval-policy",
+            args.approval_policy
+                .map(|policy| OsString::from(policy.to_string())),
+        ),
     ] {
         if let Some(value) = value {
             forwarded.extend([flag.into(), value]);

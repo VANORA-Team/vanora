@@ -735,12 +735,7 @@ async fn run_with_args(
                 .map(str::parse)
                 .transpose()
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
-            approval_policy: args
-                .approval_policy
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| anyhow::anyhow!("{error}"))?,
+            approval_policy: args.approval_policy,
             auto_review: args.auto_review.then_some(true),
             mcp,
             prompt_templates,

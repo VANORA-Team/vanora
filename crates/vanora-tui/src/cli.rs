@@ -81,10 +81,11 @@ pub(crate) struct Args {
     )]
     pub(crate) sandbox_mode: Option<String>,
 
-    /// Approval policy: on-request, untrusted, or never. An explicit value
-    /// overrides --permission-preset.
-    #[arg(long, value_name = "POLICY", value_parser = ["on-request", "untrusted", "never"])]
-    pub(crate) approval_policy: Option<String>,
+    /// Approval policy: on-request, untrusted, never, or granular:CATEGORY,...
+    /// Categories: sandbox-approval, rules, project-mcp, project-agents.
+    /// An explicit value overrides --permission-preset.
+    #[arg(long, value_name = "POLICY")]
+    pub(crate) approval_policy: Option<vanora_core::permissions::ApprovalPolicy>,
 
     /// Send calls that leave the sandbox to automatic review before asking.
     #[arg(long)]

@@ -227,7 +227,7 @@ impl SessionToolRuntime {
             rules,
             command_executor.confinement().is_sandboxed(),
         );
-        let access = permissions.file_access();
+        let access = permissions.tool_file_access();
         workspace.set_file_access(access.read_outside, access.write_outside);
         Ok(Self {
             workspace,
@@ -1109,7 +1109,7 @@ impl AgentSession {
         if self.command_executor_sandbox_mode != self.permission.effective_sandbox_mode() {
             self.rebuild_command_executor();
         }
-        let access = self.permission.file_access();
+        let access = self.permission.tool_file_access();
         self.tool_workspace
             .set_file_access(access.read_outside, access.write_outside);
     }

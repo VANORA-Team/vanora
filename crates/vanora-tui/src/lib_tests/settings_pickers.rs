@@ -3,6 +3,20 @@
 use super::*;
 
 #[test]
+fn permissions_picker_shows_the_active_granular_approval_categories() {
+    let approval = "granular:rules,project-mcp".parse().unwrap();
+    let axes = vanora_core::permissions::PermissionAxes::new(
+        vanora_core::permissions::SandboxMode::WorkspaceWrite,
+        approval,
+    );
+    let description = permission_settings_description(&permission_settings(axes));
+    assert_eq!(
+        description,
+        "sandbox workspace-write · approval granular:rules,project-mcp · auto-review off"
+    );
+}
+
+#[test]
 fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();

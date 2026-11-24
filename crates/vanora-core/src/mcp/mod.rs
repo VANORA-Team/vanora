@@ -44,9 +44,7 @@ use crate::{
     CancellationToken, ConstrainedSampling, InteractionClient, InteractionKind,
     InteractionResponse, PermissionDecision,
     model::ToolSpec,
-    permissions::{
-        Boundary, DecisionAction, PermissionCall, SandboxMode, SessionPermissions, decide,
-    },
+    permissions::{Boundary, DecisionAction, PermissionCall, SandboxMode, SessionPermissions},
     tools::ToolResult,
 };
 
@@ -957,7 +955,11 @@ impl McpClientManager {
             "message": "Allow this project MCP configuration to change MCP tools and start its configured servers for this session?",
         });
         let call = PermissionCall::new("project_mcp_configuration", &input);
-        let decision = decide(&call, &permissions.context(Boundary::OutsideSandbox));
+        let decision = crate::permissions::decide_with_approval_kind(
+            &call,
+            &permissions.context(Boundary::OutsideSandbox),
+            crate::permissions::ApprovalKind::ProjectMcp,
+        );
         match decision.action {
             DecisionAction::Allow => return Ok(()),
             DecisionAction::Deny => bail!(

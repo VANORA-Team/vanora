@@ -1902,8 +1902,12 @@ async fn authorize_current(
             bail!("denied by permission rule {rule}");
         }
         if permissions.rules.ask_match(&permission_call).is_some() {
-            if !permissions.effective_axes().approval.asks_for_approval() {
-                bail!("an ask rule matches this tool; the approval policy is `never`");
+            if let Some(denial) = permissions
+                .effective_axes()
+                .approval
+                .approval_denial(crate::permissions::ApprovalKind::Rule)
+            {
+                bail!("an ask rule matches this tool ({denial})");
             }
             let key = session_permission_key(call, root, permissions, Boundary::InsideSandbox);
             return request_permission(
@@ -3377,8 +3381,12 @@ async fn confirm_project_agents(
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
-    if !permission.axes.approval.asks_for_approval() {
-        bail!("project-defined subagents require confirmation, and the approval policy is `never`");
+    if let Some(denial) = permission
+        .axes
+        .approval
+        .approval_denial(crate::permissions::ApprovalKind::ProjectAgents)
+    {
+        bail!("project-defined subagents require confirmation ({denial})");
     }
     let ungranted_names = names
         .iter()
@@ -3668,7 +3676,7 @@ async fn run_one_subagent(
         }
         Ok(())
     };
-    let child_access = child_permissions.file_access();
+    let child_access = child_permissions.tool_file_access();
     child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
     let result = crate::agent::run_prompt(
         &provider,
@@ -5787,6 +5795,10 @@ mod subagent_list_tests {
     #[tokio::test]
     async fn project_subagent_approval_uses_discovered_definitions_and_effective_policy()
     -> Result<()> {
+        use crate::permissions::{
+            ApprovalPolicy, GranularApprovalPolicy, PermissionAxes, SandboxMode,
+        };
+
         let directory = tempfile::tempdir()?;
         let config = test_config(directory.path());
         let discover = || {
@@ -5814,30 +5826,46 @@ mod subagent_list_tests {
             project_subagent_grant_key(&updated)
         );
 
-        let permissions = SessionPermissions::from_axes(
-            crate::permissions::PermissionAxes::new(
-                crate::permissions::SandboxMode::WorkspaceWrite,
-                crate::permissions::ApprovalPolicy::Never,
+        for (approval, expected) in [
+            (ApprovalPolicy::Never, Some("approval policy is `never`")),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    project_mcp: true,
+                    ..Default::default()
+                }),
+                Some("project agent approval is disabled"),
             ),
-            PermissionRules::empty(),
-            true,
-        );
-        let mut grants = HashSet::from([project_subagent_grant_key(definition)]);
-        let error = confirm_project_agents(
-            &std::collections::BTreeSet::from(["worker".to_owned()]),
-            &definitions,
-            &json!({"agent": "worker"}),
-            &ChildPermission::inherit(&permissions),
-            None,
-            &mut grants,
-            &CancellationToken::new(),
-        )
-        .await
-        .expect_err("never denies project trust even if given an old grant");
-        assert!(
-            error.to_string().contains("approval policy is `never`"),
-            "{error:#}"
-        );
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    project_agents: true,
+                    ..Default::default()
+                }),
+                None,
+            ),
+        ] {
+            let permissions = SessionPermissions::from_axes(
+                PermissionAxes::new(SandboxMode::WorkspaceWrite, approval),
+                PermissionRules::empty(),
+                true,
+            );
+            let mut grants = HashSet::from([project_subagent_grant_key(definition)]);
+            let result = confirm_project_agents(
+                &std::collections::BTreeSet::from(["worker".to_owned()]),
+                &definitions,
+                &json!({"agent": "worker"}),
+                &ChildPermission::inherit(&permissions),
+                None,
+                &mut grants,
+                &CancellationToken::new(),
+            )
+            .await;
+            if let Some(expected) = expected {
+                let error = result.expect_err("disabled approval cannot reuse a grant");
+                assert!(error.to_string().contains(expected), "{error:#}");
+            } else {
+                result?;
+            }
+        }
         Ok(())
     }
 

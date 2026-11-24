@@ -75,6 +75,27 @@ fn normalize_name(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace('_', "-")
 }
 
+pub use vanora_protocol::GranularApprovalPolicy;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalKind {
+    Sandbox,
+    Rule,
+    ProjectMcp,
+    ProjectAgents,
+}
+
+impl ApprovalKind {
+    fn disabled_reason(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox approvals are disabled",
+            Self::Rule => "approval from ask rules is disabled",
+            Self::ProjectMcp => "project MCP approval is disabled",
+            Self::ProjectAgents => "project agent approval is disabled",
+        }
+    }
+}
+
 /// When a tool call needs approval. The sandbox limits what a call can touch
 /// and this policy controls when user consent is required or can be requested.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -85,30 +106,65 @@ pub enum ApprovalPolicy {
     /// Ask before shell commands outside the user's standing allow rules.
     #[serde(rename = "untrusted")]
     UnlessTrusted,
+    /// Configure each available approval flow independently.
+    Granular(GranularApprovalPolicy),
     /// Never ask; a call that cannot run confined is refused instead.
     Never,
 }
 
 impl ApprovalPolicy {
+    /// Approval policies with fixed categories.
     pub const ALL: [Self; 3] = [Self::OnRequest, Self::UnlessTrusted, Self::Never];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OnRequest => "on-request",
             Self::UnlessTrusted => "untrusted",
+            Self::Granular(_) => "granular",
             Self::Never => "never",
         }
     }
 
-    /// Whether this policy can approve a call that leaves the confinement.
+    /// Whether this policy enables ordinary sandbox approval requests.
     pub fn asks_for_approval(self) -> bool {
-        self != Self::Never
+        self.approval_denial(ApprovalKind::Sandbox).is_none()
+    }
+
+    pub(crate) fn approval_denial(self, kind: ApprovalKind) -> Option<&'static str> {
+        match self {
+            Self::OnRequest | Self::UnlessTrusted => None,
+            Self::Never => Some("the approval policy is `never`"),
+            Self::Granular(policy) => {
+                let enabled = match kind {
+                    ApprovalKind::Sandbox => policy.sandbox_approval,
+                    ApprovalKind::Rule => policy.rules,
+                    ApprovalKind::ProjectMcp => policy.project_mcp,
+                    ApprovalKind::ProjectAgents => policy.project_agents,
+                };
+                (!enabled).then(|| kind.disabled_reason())
+            }
+        }
     }
 }
 
 impl fmt::Display for ApprovalPolicy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+        formatter.write_str(self.as_str())?;
+        if let Self::Granular(policy) = self {
+            let mut separator = ":";
+            for (enabled, name) in [
+                (policy.sandbox_approval, "sandbox-approval"),
+                (policy.rules, "rules"),
+                (policy.project_mcp, "project-mcp"),
+                (policy.project_agents, "project-agents"),
+            ] {
+                if enabled {
+                    write!(formatter, "{separator}{name}")?;
+                    separator = ",";
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -116,12 +172,32 @@ impl FromStr for ApprovalPolicy {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (name, categories) = value.split_once(':').unwrap_or((value, ""));
+        if normalize_name(name) == "granular" {
+            let mut policy = GranularApprovalPolicy::default();
+            if !categories.trim().is_empty() {
+                for category in categories.split(',') {
+                    match normalize_name(category).as_str() {
+                        "sandbox-approval" => policy.sandbox_approval = true,
+                        "rules" => policy.rules = true,
+                        "project-mcp" => policy.project_mcp = true,
+                        "project-agents" => policy.project_agents = true,
+                        _ => {
+                            return Err(format!(
+                                "unknown granular approval category {category:?}; expected sandbox-approval, rules, project-mcp, or project-agents"
+                            ));
+                        }
+                    }
+                }
+            }
+            return Ok(Self::Granular(policy));
+        }
         match normalize_name(value).as_str() {
             "on-request" | "onrequest" => Ok(Self::OnRequest),
             "untrusted" => Ok(Self::UnlessTrusted),
             "never" => Ok(Self::Never),
             _ => Err(format!(
-                "unknown approval policy {value:?}; expected on-request, untrusted, or never"
+                "unknown approval policy {value:?}; expected on-request, untrusted, never, or granular[:CATEGORY,...]"
             )),
         }
     }
@@ -132,6 +208,7 @@ impl From<vanora_protocol::ApprovalPolicy> for ApprovalPolicy {
         match value {
             vanora_protocol::ApprovalPolicy::OnRequest => Self::OnRequest,
             vanora_protocol::ApprovalPolicy::UnlessTrusted => Self::UnlessTrusted,
+            vanora_protocol::ApprovalPolicy::Granular(policy) => Self::Granular(policy),
             vanora_protocol::ApprovalPolicy::Never => Self::Never,
         }
     }
@@ -142,6 +219,7 @@ impl From<ApprovalPolicy> for vanora_protocol::ApprovalPolicy {
         match value {
             ApprovalPolicy::OnRequest => Self::OnRequest,
             ApprovalPolicy::UnlessTrusted => Self::UnlessTrusted,
+            ApprovalPolicy::Granular(policy) => Self::Granular(policy),
             ApprovalPolicy::Never => Self::Never,
         }
     }
@@ -1117,11 +1195,23 @@ impl SessionPermissions {
             write_outside: match self.effective_sandbox_mode() {
                 SandboxMode::DangerFullAccess => true,
                 SandboxMode::ReadOnly => false,
-                // On-request can grant an outside write when the user approves
-                // it; `never` has no mechanism to.
                 SandboxMode::WorkspaceWrite => self.axes.approval.asks_for_approval(),
             },
         }
+    }
+
+    /// Path resolution for tools that separately authorize every call before writing.
+    pub(crate) fn tool_file_access(&self) -> FileAccess {
+        let mut access = self.file_access();
+        // Explicit ask rules can authorize a write even if the ordinary sandbox
+        // approval route is disabled. Direct operations retain file_access().
+        access.write_outside |= self.effective_sandbox_mode() == SandboxMode::WorkspaceWrite
+            && self
+                .axes
+                .approval
+                .approval_denial(ApprovalKind::Rule)
+                .is_none();
+        access
     }
 
     /// Build a decision input from this session for one tool call.
@@ -1184,7 +1274,7 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         if context.boundary == Boundary::InsideSandbox && approval != ApprovalPolicy::UnlessTrusted
         {
             text.push_str(
-                "Shell commands (bash, process start/write/terminate) run inside this sandbox without an approval prompt.\n",
+                "Shell commands (bash, process start/write/terminate) run inside this sandbox. Matching permission rules still apply.\n",
             );
         } else if context.boundary != Boundary::InsideSandbox {
             text.push_str(
@@ -1194,25 +1284,23 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         text.push_str("</permission_profile>\n");
     }
     text.push_str("\n# Escalation Requests\n\n");
-    match (context.sandbox_active, approval) {
-        (true, ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted) => text.push_str(
+    match (context.sandbox_active, approval.asks_for_approval()) {
+        (true, true) => text.push_str(
             "To run one command outside the sandbox, set `sandboxPermissions` to `\"require_escalated\"` \
              and pass a non-empty `justification` explaining why the command must leave the sandbox. \
              Escalating without a justification is rejected. Do not escalate a command that works inside \
              the sandbox; continue with the sandboxed result instead.\n",
         ),
-        (true, ApprovalPolicy::Never) => text.push_str(
-            "The approval policy is `never`: commands run in the sandbox, and a command that asks to leave it \
-             is refused. Do not pass `sandboxPermissions: \"require_escalated\"`.\n",
+        (true, false) => text.push_str(
+            "Sandbox approvals are disabled. Run commands inside the sandbox and do not pass `sandboxPermissions: \"require_escalated\"` to request an exception.\n",
         ),
-        (false, ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted) => text.push_str(
+        (false, true) => text.push_str(
             "There is no sandbox to escalate out of. Run the command directly; permission policy either \
              allows it or asks the user. Do not pass `sandboxPermissions: \"require_escalated\"` just to \
              get attention.\n",
         ),
-        (false, ApprovalPolicy::Never) => text.push_str(
-            "There is no sandbox to escalate out of, and the approval policy is `never`: a command that \
-             cannot run confined is refused rather than approved.\n",
+        (false, false) => text.push_str(
+            "There is no sandbox to escalate out of. Sandbox approvals are disabled.\n",
         ),
     }
     text.push_str(
@@ -1237,6 +1325,9 @@ fn approval_sentence(approval: ApprovalPolicy, sandbox_active: bool) -> &'static
         }
         (ApprovalPolicy::Never, _) => {
             "Nothing asks for approval. A call that cannot run confined is refused."
+        }
+        (ApprovalPolicy::Granular(_), _) => {
+            "Only the listed approval categories can ask for confirmation. Explicit ask rules take precedence over ordinary sandbox requests."
         }
     }
 }
@@ -1303,16 +1394,24 @@ pub trait AutoReviewer: Send + Sync {
 /// The checks run in this order:
 ///
 /// 1. Protected paths and deny rules always win.
-/// 2. Plan mode, read-only filesystem, and the never-ask policy block calls
-///    that would exceed their bounds before an ask or allow rule is considered.
-/// 3. Ask rules require approval where the current policy permits asking.
+/// 2. Plan mode and read-only filesystem deny calls outside their bounds.
+/// 3. Ask rules use the rule approval category before the ordinary sandbox gate.
+///    Project MCP trust still requires its own approval category.
 /// 4. Untrusted mode asks for commands without a matching trusted rule.
 ///    Plan mode permits its other read-only and state operations.
 /// 5. Read-only tools, state tools, and tools in full-access mode are allowed.
-/// 6. Allow rules may authorize calls inside the current policy.
-/// 7. The sandbox boundary decides whether other calls are allowed, reviewed,
-///    or presented to the user.
+/// 6. Disabled approval categories block unconfined calls that require approval.
+/// 7. Allow rules may authorize calls inside the remaining policy. The sandbox
+///    boundary determines whether other calls are allowed, reviewed, or offered.
 pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Decision {
+    decide_with_approval_kind(call, context, ApprovalKind::Sandbox)
+}
+
+pub(crate) fn decide_with_approval_kind(
+    call: &PermissionCall<'_>,
+    context: &PermissionContext<'_>,
+    approval_kind: ApprovalKind,
+) -> Decision {
     let capability = classify_tool(call.name, call.input);
 
     if context.boundary == Boundary::ProtectedPath {
@@ -1360,11 +1459,17 @@ pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Dec
 
     if let Some(rule) = context.rules.ask_match(call) {
         let reason = format!("permission rule {rule} requires approval");
-        return match context.axes.approval {
-            ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted => Decision::ask(reason),
-            ApprovalPolicy::Never => {
-                Decision::deny(format!("{reason}; the approval policy is `never`"))
+        let approval = context.axes.approval;
+        let denial = approval.approval_denial(ApprovalKind::Rule).or_else(|| {
+            if approval_kind == ApprovalKind::ProjectMcp {
+                approval.approval_denial(approval_kind)
+            } else {
+                None
             }
+        });
+        return match denial {
+            Some(denial) => Decision::deny(format!("{reason} ({denial})")),
+            None => Decision::ask(reason),
         };
     }
 
@@ -1390,10 +1495,11 @@ pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Dec
         return Decision::allow("full access");
     }
 
-    if context.axes.approval == ApprovalPolicy::Never && context.boundary != Boundary::InsideSandbox
+    if context.boundary != Boundary::InsideSandbox
+        && let Some(denial) = context.axes.approval.approval_denial(approval_kind)
     {
         return Decision::deny(format!(
-            "{}; the approval policy is `never`",
+            "{} ({denial})",
             unconfined_reason(context.boundary)
         ));
     }
@@ -1421,14 +1527,10 @@ fn approval_decision(context: &PermissionContext<'_>) -> Decision {
         return Decision::allow("inside the session's confinement");
     }
     let reason = unconfined_reason(context.boundary);
-    match context.axes.approval {
-        ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted if context.axes.auto_review => {
-            Decision::review(reason)
-        }
-        ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted => Decision::ask(reason),
-        ApprovalPolicy::Never => {
-            Decision::deny(format!("{reason}; the approval policy is `never`"))
-        }
+    if context.axes.auto_review {
+        Decision::review(reason)
+    } else {
+        Decision::ask(reason)
     }
 }
 
@@ -1436,6 +1538,83 @@ fn approval_decision(context: &PermissionContext<'_>) -> Decision {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn granular_rules_take_precedence_over_sandbox_prompts() {
+        let rules = rules(r#"{"ask":["Bash(echo guarded:*)"]}"#);
+        let guarded = json!({"command": "echo guarded"});
+        let ordinary = json!({"command": "echo ordinary"});
+        let guarded = PermissionCall::new("bash", &guarded);
+        let ordinary = PermissionCall::new("bash", &ordinary);
+
+        let decide_with_policy = |flags: GranularApprovalPolicy, call: &PermissionCall<'_>| {
+            let axes = PermissionAxes {
+                approval: ApprovalPolicy::Granular(flags),
+                sandbox_mode: SandboxMode::WorkspaceWrite,
+                auto_review: true,
+            };
+            decide(
+                call,
+                &PermissionContext::new(axes, Boundary::OutsideSandbox, &rules),
+            )
+        };
+        let rules_only = GranularApprovalPolicy {
+            rules: true,
+            ..GranularApprovalPolicy::default()
+        };
+        assert_eq!(
+            decide_with_policy(rules_only, &guarded).action,
+            DecisionAction::Ask
+        );
+        assert_eq!(
+            decide_with_policy(rules_only, &ordinary).action,
+            DecisionAction::Deny
+        );
+
+        let permissions = SessionPermissions::from_axes(
+            PermissionAxes::new(
+                SandboxMode::WorkspaceWrite,
+                ApprovalPolicy::Granular(rules_only),
+            ),
+            rules.clone(),
+            true,
+        );
+        assert!(!permissions.file_access().write_outside);
+        assert!(permissions.tool_file_access().write_outside);
+
+        let sandbox_only = GranularApprovalPolicy {
+            sandbox_approval: true,
+            ..GranularApprovalPolicy::default()
+        };
+        assert_eq!(
+            decide_with_policy(sandbox_only, &guarded).action,
+            DecisionAction::Deny
+        );
+        assert_eq!(
+            decide_with_policy(sandbox_only, &ordinary).action,
+            DecisionAction::Review
+        );
+    }
+
+    #[test]
+    fn granular_approval_policy_cli_format_preserves_enabled_categories() {
+        let policy: ApprovalPolicy = "granular:project-mcp, rules".parse().unwrap();
+        assert_eq!(
+            policy,
+            ApprovalPolicy::Granular(GranularApprovalPolicy {
+                project_mcp: true,
+                rules: true,
+                ..GranularApprovalPolicy::default()
+            })
+        );
+        assert_eq!(policy.to_string(), "granular:rules,project-mcp");
+        assert_eq!(policy.to_string().parse(), Ok(policy));
+        assert!(
+            "granular:request-permissions"
+                .parse::<ApprovalPolicy>()
+                .is_err()
+        );
+    }
 
     #[test]
     fn untrusted_approval_applies_to_confined_commands_and_honors_standing_rules() {
