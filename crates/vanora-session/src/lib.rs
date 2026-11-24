@@ -1337,23 +1337,22 @@ impl SessionStore {
     ///
     /// The session is held under an exclusive lock while `<id>.jsonl` is
     /// removed. Only that file is deleted; other sessions and the session
-    /// directory are untouched. The matching lock file is removed after the
-    /// lock is released.
+    /// directory are untouched. The lock file remains so concurrent callers
+    /// that opened it before the deletion still synchronize with new callers.
     pub fn delete_session(&self, id: SessionId) -> Result<(), SessionError> {
-        let result = {
-            let _lock = self.lock(id, LockKind::Exclusive)?;
-            let path = self.session_path(id);
-            match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                    Err(SessionError::SessionNotFound(id))
-                }
-                Err(source) => Err(SessionError::io(path, source)),
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let path = self.session_path(id);
+        let result = match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                Err(SessionError::SessionNotFound(id))
             }
+            Err(source) => Err(SessionError::io(path, source)),
         };
-        // The lock file is disposable: leaving a stale one is harmless, so a
-        // cleanup failure must not turn a successful deletion into an error.
-        let _ = fs::remove_file(self.sessions_dir.join(format!("{id}.lock")));
+        self.appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
         let removed = self
             .parsed
             .lock()
@@ -3049,11 +3048,11 @@ mod tests {
 
         store.delete_session(remove.id).unwrap();
         assert!(
-            !store
+            store
                 .sessions_dir()
                 .join(format!("{}.lock", remove.id))
                 .exists(),
-            "the lock file is cleaned up"
+            "the lock file remains available to concurrent callers"
         );
 
         assert!(matches!(
