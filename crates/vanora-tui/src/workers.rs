@@ -2389,7 +2389,7 @@ pub(crate) async fn run_remote_session_connection(
                             && matches!(pending_settings.remove(id), Some(SessionSettingRequest::CopyLastAssistant))
                         {
                             let result = remote_response_data::<vanora_protocol::GetLastAssistantTextResult>(response);
-                            finish_last_assistant_copy(&event_tx, tab_id, result.map(|reply| reply.text));
+                            finish_last_assistant_copy(event_tx, tab_id, result.map(|reply| reply.text));
                         }
                     }
                     RpcOutputRecord::Response(response)
