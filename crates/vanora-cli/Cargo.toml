@@ -40,7 +40,7 @@ bedrock = ["vanora-core/bedrock"]
 vertex = ["vanora-core/vertex"]
 
 [dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox" }
+agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox" }
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
@@ -66,10 +66,10 @@ vanora-tui = { path = "../vanora-tui" }
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox", features = ["windows-programs"] }
+agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["windows-programs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox", features = ["linux-programs"] }
+agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["linux-programs"] }
 
 [dev-dependencies]
 portable-pty.workspace = true

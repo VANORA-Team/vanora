@@ -2,9 +2,9 @@
 
 Vanora runs the agent's shell commands, and the `!` commands you type, in a
 host-level sandbox on Windows and Linux. The sandbox itself lives in the
-separate Sandbox repository, vendored as `vendor/vanora-sandbox` and linked as
-the `agent-sandbox` library; both platforms enforce the same policy with the
-mechanisms each operating system offers:
+separate Sandbox repository. Vanora checks it out as a Git submodule at
+`crates/vanora-sandbox` and links the `agent-sandbox` library. Both platforms
+enforce the same policy using their operating system’s mechanisms.
 
 | Platform | How commands are confined | Installation |
 | --- | --- | --- |

@@ -1297,8 +1297,8 @@ fn find_test_runner() -> Option<PathBuf> {
     }
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
     [
-        workspace_root.join("vendor/vanora-sandbox/target/debug/linux-sandbox-runner"),
-        workspace_root.join("vendor/vanora-sandbox/target/release/linux-sandbox-runner"),
+        workspace_root.join("crates/vanora-sandbox/target/debug/linux-sandbox-runner"),
+        workspace_root.join("crates/vanora-sandbox/target/release/linux-sandbox-runner"),
         workspace_root.join("target/debug/linux-sandbox-runner"),
         workspace_root.join("target/release/linux-sandbox-runner"),
     ]

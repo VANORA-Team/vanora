@@ -14,7 +14,7 @@ server mode, an IM bridge, and a sandboxed shell.
 - TLS is `ring`-only. The AWS and Google SDKs are configured with default features
   off so they do not pull in their own TLS stacks. Preserve that when touching
   provider dependencies.
-- `vendor/vanora-sandbox` is a Git submodule (crate `agent-sandbox`). It must be
+- `crates/vanora-sandbox` is a Git submodule (crate `agent-sandbox`). It must be
   checked out for the workspace to build; CI does so with
   `.github/actions/checkout-sandbox`.
 
@@ -33,9 +33,9 @@ server mode, an IM bridge, and a sandboxed shell.
 | `crates/vanora-im` | IM bridge that binds chat sessions to server sessions |
 | `crates/vanora-channel` | Channel adapter SDK and the line protocol |
 | `crates/vanora-channel-{telegram,discord,feishu,wecom}` | Per-platform adapters (each builds its own binary) |
+| `crates/vanora-sandbox` | Sandbox submodule |
 | `docs/` | User and architecture documentation per feature |
 | `examples/` | Example plugins and prompts |
-| `vendor/vanora-sandbox` | Sandbox submodule |
 
 Docs in `docs/` are feature-scoped (`server.md`, `mcp.md`, `sandbox.md`,
 `subagents.md`, `im.md`, ...). When a change alters behavior a doc describes,

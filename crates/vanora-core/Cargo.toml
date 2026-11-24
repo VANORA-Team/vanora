@@ -12,7 +12,7 @@ bedrock = ["dep:aws-config", "dep:aws-sdk-bedrockruntime", "dep:aws-smithy-http-
 vertex = ["dep:google-cloud-auth"]
 
 [dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox" }
+agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox" }
 base64.workspace = true
 dunce = "=1.0.5"
 image.workspace = true
