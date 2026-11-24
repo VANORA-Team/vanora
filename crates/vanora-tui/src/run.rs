@@ -1239,15 +1239,15 @@ pub async fn run() -> Result<()> {
                     match action {
                         Action::Quit => break 'session,
                         Action::Submit(submission) => {
-                            let prompt = &submission.text;
+                            let submitted = &submission.text;
                             // Pi records every submitted text, commands included, before it
                             // dispatches it. Up/Down then steps through the sent messages.
-                            tabs[active_tab].app.add_prompt_history(prompt);
+                            tabs[active_tab].app.add_prompt_history(submitted);
                             if let Some(task_id) = tabs[active_tab].app.subagent_steer.take() {
                                 let _ = tabs[active_tab].setting_tx.send(
                                     SessionSettingRequest::SubagentMessage {
                                         task_id,
-                                        message: prompt.clone(),
+                                        message: submitted.clone(),
                                     },
                                 );
                                 tabs[active_tab].app.status = "Steering subagent…".to_owned();
@@ -1262,10 +1262,14 @@ pub async fn run() -> Result<()> {
                                 event_tx: &event_tx,
                                 next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
                             });
+                            let prompt = match outcome {
+                                SubmissionOutcome::PreparedPrompt(prompt) => prompt,
+                                _ => submitted,
+                            };
                             if outcome == SubmissionOutcome::Handled {
                                 tabs[active_tab].app.follow_output();
                             } else if outcome == SubmissionOutcome::Blocked {
-                                clear_submitted_command(&mut tabs[active_tab].app, prompt);
+                                clear_submitted_command(&mut tabs[active_tab].app, submitted);
                             } else if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
                                     "Wait for the current session operation to finish before submitting"
@@ -1289,19 +1293,20 @@ pub async fn run() -> Result<()> {
                             } else {
                                 let pending_images = tabs[active_tab].app.pending_images.clone();
                                 let prompt_request = TuiPrompt {
-                                    text: prompt.clone(),
+                                    text: prompt.to_owned(),
                                     images: pending_images.clone(),
                                 };
                                 let remote = matches!(&mode, SessionMode::Remote(_));
                                 let sent = send_prompt(&tabs[active_tab], remote, prompt_request);
                                 if sent {
-                                    tabs[active_tab].app.notification_prompt = Some(prompt.clone());
+                                    tabs[active_tab].app.notification_prompt =
+                                        Some(prompt.to_owned());
                                     tabs[active_tab].app.notification_assistant_text = None;
                                     tabs[active_tab].app.uncertain_queue_drafts.clear();
                                     if matches!(&mode, SessionMode::Remote(_)) {
                                         tabs[active_tab].app.pending_remote_prompt =
                                             Some(PendingRemotePrompt {
-                                                text: prompt.clone(),
+                                                text: prompt.to_owned(),
                                                 image_count: pending_images.len(),
                                             });
                                     }
@@ -1347,8 +1352,8 @@ pub async fn run() -> Result<()> {
                             // editor leave the submitted text in place; clear it
                             // unless the handler replaced it, e.g. `/goal edit`
                             // prefills the objective into the prompt.
-                            if prompt.starts_with('/') && !tabs[active_tab].app.rename_prefill {
-                                clear_submitted_command(&mut tabs[active_tab].app, prompt);
+                            if submitted.starts_with('/') && !tabs[active_tab].app.rename_prefill {
+                                clear_submitted_command(&mut tabs[active_tab].app, submitted);
                             }
                             if let Some(target) = tabs[active_tab].app.pending_resume_session.take()
                             {

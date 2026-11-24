@@ -13,6 +13,7 @@ enum Handler {
     Settings(fn(&mut App, &SettingSender, &str) -> bool),
     OptionalSettings(fn(&mut App, Option<&SettingSender>, &str) -> bool),
     Session(CommandHandler),
+    Prompt(fn(&mut Tab) -> Option<&'static str>),
 }
 
 #[derive(Clone, Copy)]
@@ -199,6 +200,7 @@ impl From<&App> for CommandAccess {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum SubmissionOutcome {
     Prompt,
+    PreparedPrompt(&'static str),
     Blocked,
     Handled,
 }
@@ -262,6 +264,15 @@ impl PromptSubmission {
                 handle(&mut tab.app, Some(&tab.setting_tx), &self.text)
             }
             Handler::Session(handle) => handle(&mut context, &self.text, self.arguments()),
+            Handler::Prompt(prepare) => {
+                if self.arguments().trim().is_empty() {
+                    return prepare(tab).map_or(
+                        SubmissionOutcome::Blocked,
+                        SubmissionOutcome::PreparedPrompt,
+                    );
+                }
+                false
+            }
         };
         if handled {
             return SubmissionOutcome::Handled;
@@ -452,6 +463,13 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     )
     .local_only(),
+    Command::new(
+        "init",
+        "Create an AGENTS.md guide for the current workspace",
+        "",
+        Handler::Prompt(prepare_init_prompt),
+    )
+    .requires_settled_session(),
     Command::new(
         "login",
         "Sign in to a provider",

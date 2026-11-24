@@ -4664,6 +4664,26 @@ pub(crate) fn parse_tui_session_name_command(prompt: &str) -> Option<SessionName
     })
 }
 
+pub(crate) fn prepare_init_prompt(tab: &mut Tab) -> Option<&'static str> {
+    if let Some(resources) = &tab.local_resources {
+        match std::fs::symlink_metadata(resources.directory.join("AGENTS.md")) {
+            Ok(_) => {
+                tab.app.status = "AGENTS.md already exists in the working directory".to_owned();
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tab.app.status = format!("Could not check for AGENTS.md: {error}");
+                return None;
+            }
+        }
+    }
+    Some(
+        "Create AGENTS.md in the current working directory with concise, repository-specific guidance for coding agents. Check whether AGENTS.md already exists before doing anything else. If it exists, leave it unchanged and report that it is already initialized.\n\n\
+        Inspect the repository's README, project configuration, and source layout. Include the main directories, verified commands for building, testing, and linting, and conventions that contributors need to follow. Include only guidance supported by the repository. Write AGENTS.md as Markdown and leave other files unchanged.",
+    )
+}
+
 pub(crate) fn open_session_rename(app: &mut App) {
     let name = app.session_name.as_deref().unwrap_or_default();
     let (name, _) = normalize_session_name(name);

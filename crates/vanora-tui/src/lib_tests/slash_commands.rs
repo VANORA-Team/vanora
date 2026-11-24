@@ -117,6 +117,34 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     ));
     assert!(!tabs[0].app.rename_prefill);
     tabs[0].app.session_name_pending = false;
+
+    let directory = tempfile::tempdir().unwrap();
+    tabs[0].local_resources = Some(LocalTabResources {
+        directory: directory.path().to_owned(),
+        agent_user_dir: directory.path().to_owned(),
+        prompt_paths: Vec::new(),
+        skill_paths: Vec::new(),
+        templates: Arc::new(PromptTemplates::default()),
+        skills: Arc::new(SkillCatalog::default()),
+        plugin_commands: Vec::new(),
+    });
+    assert_eq!(
+        dispatch(&mut tabs, "/init extra"),
+        SubmissionOutcome::Blocked
+    );
+    assert!(matches!(
+        dispatch(&mut tabs, "/init"),
+        SubmissionOutcome::PreparedPrompt(prompt) if prompt.starts_with("Create AGENTS.md")
+    ));
+    let agents = directory.path().join("AGENTS.md");
+    std::fs::write(&agents, "Existing project guidance").unwrap();
+    assert_eq!(dispatch(&mut tabs, "/init"), SubmissionOutcome::Blocked);
+    assert!(tabs[0].app.status.contains("AGENTS.md already exists"));
+    assert_eq!(
+        std::fs::read_to_string(agents).unwrap(),
+        "Existing project guidance"
+    );
+
     assert_eq!(dispatch(&mut tabs, "/copy"), SubmissionOutcome::Handled);
     assert_eq!(tabs[0].app.status, "No assistant message to copy");
     assert_eq!(
