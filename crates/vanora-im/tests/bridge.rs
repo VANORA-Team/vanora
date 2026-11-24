@@ -179,6 +179,13 @@ async fn a_permission_interaction_becomes_buttons_and_writes_the_file() {
             std::fs::read_to_string(&file).is_ok_and(|contents| contents == "spring")
         })
         .await;
+    harness
+        .wait_for("the completion text", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "edit" && action["document"]["markdown"] == "The file is written."
+            })
+        })
+        .await;
     let actions = harness.actions();
     assert!(
         actions
@@ -213,13 +220,6 @@ async fn a_permission_interaction_becomes_buttons_and_writes_the_file() {
         );
     }
 
-    harness
-        .wait_for("the completion text", |actions| {
-            actions.iter().any(|action| {
-                action["type"] == "edit" && action["document"]["markdown"] == "The file is written."
-            })
-        })
-        .await;
     harness.stop().await;
 }
 
