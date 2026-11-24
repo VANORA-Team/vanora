@@ -33,7 +33,7 @@ await tools.codemode_terminate({ cell_id: running.cell_id });
 `codemode_wait` waits up to `yield_time_ms` (default 10000) and returns the
 final result or another running result. `codemode_terminate` cancels the
 script and aborts its cell worker, returning `Script terminated` with the
-partial output. Unknown, pruned, and terminated cell ids return a clear error. The registry keeps at most 64 cells and prunes finished ones.
+partial output. Unknown, pruned, and terminated cell ids return a clear error. Each live session keeps up to 64 cells and prunes finished ones. Cell IDs belong to the session that started them.
 
 `ALL_TOOLS` lists callable tools and their descriptions. Tool names that are
 not JavaScript identifiers are available with underscores, and the original
@@ -94,7 +94,9 @@ store writes, session permission grants, and buffered events are applied when
 the cell result is consumed by `codemode`, `codemode_wait`, or
 `codemode_terminate`; nested tool side effects other than that state still
 happen while the cell runs. A terminated cell's unapplied goal/TODO/store
-changes are discarded.
+changes are discarded. A completed cell applies its Goal and TODO changes only
+if the corresponding contracts still match its starting state. Runtime usage
+accounting is preserved.
 
 ## Current scope
 
@@ -121,3 +123,6 @@ variables and only the final value and output reach the parent conversation.
 The separate `workflow` tool exposes `agent` and the read-only file tools
 (`read`, `grep`, `find`, `ls`) and read-only web tools. Workflow scripts cannot edit files or run shell
 commands; the child agents do the writes in their own worktrees.
+
+If a workflow yields, it returns a `run_id`. Use `workflow` with `status`,
+`result`, or `cancel` and that ID.

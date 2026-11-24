@@ -107,6 +107,7 @@ struct ConversationState {
     goal: GoalState,
     todos: TodoState,
     codemode_store: codemode::CodeModeStore,
+    codemode_cells: codemode::CellRegistry,
     session_allowed_tools: HashSet<String>,
     permission: SessionPermissions,
 }
@@ -207,6 +208,7 @@ impl Runtime {
             goal: GoalState::default(),
             todos: TodoState::default(),
             codemode_store: codemode::CodeModeStore::default(),
+            codemode_cells: codemode::CellRegistry::default(),
             session_allowed_tools: HashSet::new(),
             permission: self.permission.clone(),
         }));
@@ -416,6 +418,7 @@ impl Runtime {
                 persist_plan: &mut persist_plan,
                 emit_event: &mut emit_event,
                 codemode_store: &mut state.codemode_store,
+                codemode_cells: &mut state.codemode_cells,
                 persist_codemode_store: &mut persist_codemode_store,
                 subagent_config: &self.subagent_config,
                 background_subagents: None,

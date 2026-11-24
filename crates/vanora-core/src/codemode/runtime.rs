@@ -201,8 +201,8 @@ fn release_worker() {
 struct CellOutcome {
     result: ToolResult,
     store_writes: StoreWrites,
-    goal: GoalState,
-    todos: TodoState,
+    goal_update: Option<(GoalState, GoalState)>,
+    todo_update: Option<(TodoState, TodoState)>,
     session_allowed_tools: HashSet<String>,
     permissions: SessionPermissions,
     cancellation: CancellationToken,
@@ -214,10 +214,27 @@ struct CellShared {
     partial_output: String,
     outcome: Option<Arc<CellOutcome>>,
     effects_applied: bool,
+    delivered: Option<ToolResult>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptKind {
+    CodeMode,
+    Workflow,
+}
+
+impl ScriptKind {
+    fn id_field(self) -> &'static str {
+        match self {
+            Self::CodeMode => "cell_id",
+            Self::Workflow => "run_id",
+        }
+    }
 }
 
 struct CellRecord {
     id: String,
+    kind: ScriptKind,
     cancellation: CancellationToken,
     abort: tokio::task::AbortHandle,
     shared: Arc<Mutex<CellShared>>,
@@ -226,15 +243,32 @@ struct CellRecord {
 }
 
 #[derive(Default)]
-struct CellRegistry {
-    next_id: u64,
+pub(crate) struct CellRegistry {
     cells: HashMap<String, Arc<CellRecord>>,
 }
 
-static CELL_REGISTRY: OnceLock<Mutex<CellRegistry>> = OnceLock::new();
+static NEXT_CELL_ID: AtomicU64 = AtomicU64::new(1);
 
-fn cell_registry() -> &'static Mutex<CellRegistry> {
-    CELL_REGISTRY.get_or_init(|| Mutex::new(CellRegistry::default()))
+impl Drop for CellRegistry {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl CellRegistry {
+    pub(crate) fn clear(&mut self) {
+        for (_, cell) in self.cells.drain() {
+            cell.cancellation.cancel();
+            cell.abort.abort();
+        }
+    }
+
+    fn get(&self, kind: ScriptKind, id: &str) -> Option<&CellRecord> {
+        self.cells
+            .get(id)
+            .filter(|record| record.kind == kind)
+            .map(AsRef::as_ref)
+    }
 }
 
 /// One running or finished background codemode cell, for `/workflows`.
@@ -246,13 +280,11 @@ pub struct WorkflowCellSnapshot {
     pub output: String,
 }
 
-pub(crate) fn workflow_cells() -> Vec<WorkflowCellSnapshot> {
-    let registry = cell_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+pub(crate) fn workflow_cells(registry: &CellRegistry) -> Vec<WorkflowCellSnapshot> {
     let mut cells = registry
         .cells
         .values()
+        .filter(|record| record.kind == ScriptKind::Workflow)
         .map(|record| {
             let shared = record
                 .shared
@@ -273,31 +305,6 @@ pub(crate) fn workflow_cells() -> Vec<WorkflowCellSnapshot> {
         .collect::<Vec<_>>();
     cells.sort_by(|left, right| left.id.cmp(&right.id));
     cells
-}
-
-fn register_cell(
-    cancellation: CancellationToken,
-    abort: tokio::task::AbortHandle,
-    shared: Arc<Mutex<CellShared>>,
-    notify: Arc<tokio::sync::Notify>,
-    started_at: StdInstant,
-) -> Arc<CellRecord> {
-    let mut registry = cell_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    prune_finished_cells(&mut registry);
-    registry.next_id = registry.next_id.saturating_add(1);
-    let id = format!("cell-{}", registry.next_id);
-    let record = Arc::new(CellRecord {
-        id: id.clone(),
-        cancellation,
-        abort,
-        shared,
-        notify,
-        started_at,
-    });
-    registry.cells.insert(id, Arc::clone(&record));
-    record
 }
 
 fn prune_finished_cells(registry: &mut CellRegistry) {
@@ -321,32 +328,29 @@ fn prune_finished_cells(registry: &mut CellRegistry) {
     }
 }
 
-fn lookup_cell(id: &str) -> Option<Arc<CellRecord>> {
-    cell_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .cells
-        .get(id)
-        .cloned()
-}
-
-fn remove_cell(id: &str) -> Option<Arc<CellRecord>> {
-    cell_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .cells
-        .remove(id)
-}
-
 fn claim_cell_outcome(record: &CellRecord) -> Option<(CellOutcome, bool)> {
     let mut shared = record
         .shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let outcome = shared.outcome.as_ref()?.as_ref().clone();
+    let mut outcome = shared.outcome.as_ref()?.as_ref().clone();
     let apply_effects = !shared.effects_applied;
+    if let Some(delivered) = &shared.delivered {
+        outcome.result = delivered.clone();
+    }
     shared.effects_applied = true;
     Some((outcome, apply_effects))
+}
+
+fn remember_cell_result(record: &CellRecord, result: ToolResult, applied: bool) -> ToolResult {
+    if applied {
+        record
+            .shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .delivered = Some(result.clone());
+    }
+    result
 }
 
 async fn wait_for_cell(record: &CellRecord, timeout: Duration) -> Option<(CellOutcome, bool)> {
@@ -511,6 +515,8 @@ async fn authorize_store_writes(
 /// final result or a running result with a stable cell id.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
+    cells: &mut CellRegistry,
+    kind: ScriptKind,
     call_id: &str,
     input: &Value,
     root: &std::path::Path,
@@ -547,15 +553,11 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("{error:#}")),
     };
 
-    let workflow = input
-        .get("workflow")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let mut definitions = match tools::definitions_for(allowed_tools) {
         Ok(definitions) => definitions,
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
-    if workflow {
+    if kind == ScriptKind::Workflow {
         const WORKFLOW_TOOLS: &[&str] = &[
             "agent",
             "read",
@@ -610,9 +612,12 @@ pub(crate) async fn execute(
         permissions: permissions.clone(),
         interaction: interaction.cloned(),
         session_allowed_tools: session_allowed_tools.clone(),
+        initial_grants: session_allowed_tools.clone(),
         mcp: mcp.clone(),
         goal: goal.clone(),
+        initial_goal: goal.clone(),
         todos: todos.clone(),
+        initial_todos: todos.clone(),
         codemode_store_json,
         subagent_config: subagent_config.clone(),
         background_subagents: background_subagents.cloned(),
@@ -623,10 +628,16 @@ pub(crate) async fn execute(
     };
 
     if let Some(yield_time) = yield_time {
-        let record = start_cell(job);
+        prune_finished_cells(cells);
+        if cells.cells.len() >= MAX_CELLS {
+            return error_result(
+                "Too many running scripts in this session. Collect or cancel a run first.",
+            );
+        }
+        let record = start_cell(cells, kind, job);
         match wait_for_cell(&record, yield_time).await {
             Some((outcome, apply_effects)) => {
-                consume_cell_outcome(
+                let result = consume_cell_outcome(
                     outcome,
                     apply_effects,
                     crate::tools::permission_mode_for(permissions),
@@ -640,7 +651,8 @@ pub(crate) async fn execute(
                     codemode_store,
                     persist_codemode_store,
                 )
-                .await
+                .await;
+                remember_cell_result(&record, result, apply_effects)
             }
             None => running_cell_result(&record),
         }
@@ -668,6 +680,8 @@ pub(crate) async fn execute(
 /// Wait for a background CodeMode cell to finish, up to `yield_time_ms`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_wait(
+    cells: &CellRegistry,
+    kind: ScriptKind,
     input: &Value,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
@@ -680,23 +694,30 @@ pub(crate) async fn execute_wait(
     codemode_store: &mut CodeModeStore,
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
 ) -> ToolResult {
-    let Some(cell_id) = input.get("cell_id").and_then(Value::as_str) else {
-        return error_result("codemode_wait requires a string field `cell_id`");
+    let key = kind.id_field();
+    let Some(cell_id) = input.get(key).and_then(Value::as_str) else {
+        return error_result(format!(
+            "Waiting for a script requires a string field `{key}`"
+        ));
+    };
+    let default_wait = match kind {
+        ScriptKind::CodeMode => DEFAULT_CODEMODE_WAIT_MS,
+        ScriptKind::Workflow => MAX_YIELD_MS,
     };
     let yield_time = match parse_yield_time(
         input,
         "yield_time_ms",
-        Some(Duration::from_millis(DEFAULT_CODEMODE_WAIT_MS)),
+        Some(Duration::from_millis(default_wait)),
     ) {
         Ok(yield_time) => yield_time.unwrap_or_default(),
         Err(error) => return error_result(format!("{error:#}")),
     };
-    let Some(record) = lookup_cell(cell_id) else {
-        return unknown_cell_result(cell_id);
+    let Some(record) = cells.get(kind, cell_id) else {
+        return unknown_cell_result(kind, cell_id);
     };
-    match wait_for_cell(&record, yield_time).await {
+    match wait_for_cell(record, yield_time).await {
         Some((outcome, apply_effects)) => {
-            consume_cell_outcome(
+            let result = consume_cell_outcome(
                 outcome,
                 apply_effects,
                 permission_mode,
@@ -710,15 +731,18 @@ pub(crate) async fn execute_wait(
                 codemode_store,
                 persist_codemode_store,
             )
-            .await
+            .await;
+            remember_cell_result(record, result, apply_effects)
         }
-        None => running_cell_result(&record),
+        None => running_cell_result(record),
     }
 }
 
 /// Cancel a background CodeMode cell and return its partial output.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_terminate(
+    cells: &mut CellRegistry,
+    kind: ScriptKind,
     input: &Value,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
@@ -731,14 +755,17 @@ pub(crate) async fn execute_terminate(
     codemode_store: &mut CodeModeStore,
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
 ) -> ToolResult {
-    let Some(cell_id) = input.get("cell_id").and_then(Value::as_str) else {
-        return error_result("codemode_terminate requires a string field `cell_id`");
+    let key = kind.id_field();
+    let Some(cell_id) = input.get(key).and_then(Value::as_str) else {
+        return error_result(format!(
+            "Cancelling a script requires a string field `{key}`"
+        ));
     };
-    let Some(record) = lookup_cell(cell_id) else {
-        return unknown_cell_result(cell_id);
+    let Some(record) = cells.get(kind, cell_id) else {
+        return unknown_cell_result(kind, cell_id);
     };
-    if let Some((outcome, apply_effects)) = claim_cell_outcome(&record) {
-        return consume_cell_outcome(
+    if let Some((outcome, apply_effects)) = claim_cell_outcome(record) {
+        let result = consume_cell_outcome(
             outcome,
             apply_effects,
             permission_mode,
@@ -753,11 +780,13 @@ pub(crate) async fn execute_terminate(
             persist_codemode_store,
         )
         .await;
+        return remember_cell_result(record, result, apply_effects);
     }
     record.cancellation.cancel();
     record.abort.abort();
-    remove_cell(&record.id);
-    terminated_cell_result(&record)
+    let result = terminated_cell_result(record);
+    cells.cells.remove(cell_id);
+    result
 }
 
 struct CellJob {
@@ -771,9 +800,12 @@ struct CellJob {
     permissions: SessionPermissions,
     interaction: Option<InteractionClient>,
     session_allowed_tools: HashSet<String>,
+    initial_grants: HashSet<String>,
     mcp: McpClientManager,
     goal: GoalState,
+    initial_goal: GoalState,
     todos: TodoState,
+    initial_todos: TodoState,
     codemode_store_json: String,
     subagent_config: SubagentConfig,
     background_subagents: Option<BackgroundSubagentManager>,
@@ -793,9 +825,14 @@ impl CellJob {
         CellOutcome {
             result,
             store_writes,
-            goal: self.goal,
-            todos: self.todos,
-            session_allowed_tools: self.session_allowed_tools,
+            goal_update: (self.goal != self.initial_goal).then_some((self.initial_goal, self.goal)),
+            todo_update: (self.todos != self.initial_todos)
+                .then_some((self.initial_todos, self.todos)),
+            session_allowed_tools: self
+                .session_allowed_tools
+                .difference(&self.initial_grants)
+                .cloned()
+                .collect(),
             permissions: self.permissions,
             cancellation: self.cancellation,
             events,
@@ -838,9 +875,11 @@ impl<F: FnMut(AgentEvent) -> Result<()>> CellEventSink for LiveCellEvents<'_, F>
     }
 }
 
-fn start_cell(job: CellJob) -> Arc<CellRecord> {
+fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> Arc<CellRecord> {
     let started_at = job.started_at;
-    let cancellation = job.cancellation.clone();
+    let cancellation = CancellationToken::new();
+    let parent_cancellation = std::mem::replace(&mut job.cancellation, cancellation.clone());
+    let task_cancellation = cancellation.clone();
     let shared = Arc::new(Mutex::new(CellShared::default()));
     let notify = Arc::new(tokio::sync::Notify::new());
     let task_shared = Arc::clone(&shared);
@@ -849,13 +888,20 @@ fn start_cell(job: CellJob) -> Arc<CellRecord> {
         // A background cell task is `'static` and cannot borrow the session's
         // reviewer. Review requests in a background cell therefore fall back to
         // human approval (and fail closed when no frontend is connected).
-        let outcome = run_cell(
+        let run = run_cell(
             job,
             Arc::clone(&task_shared),
             BufferedCellEvents::default(),
             None,
-        )
-        .await;
+        );
+        tokio::pin!(run);
+        let outcome = tokio::select! {
+            result = &mut run => result,
+            _ = parent_cancellation.cancelled() => {
+                task_cancellation.cancel();
+                run.await
+            }
+        };
         let mut state = task_shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -863,13 +909,18 @@ fn start_cell(job: CellJob) -> Arc<CellRecord> {
         drop(state);
         task_notify.notify_one();
     });
-    register_cell(
+    let id = format!("cell-{}", NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed));
+    let record = Arc::new(CellRecord {
+        id: id.clone(),
+        kind,
         cancellation,
-        handle.abort_handle(),
+        abort: handle.abort_handle(),
         shared,
         notify,
         started_at,
-    )
+    });
+    cells.cells.insert(id, Arc::clone(&record));
+    record
 }
 
 fn parse_yield_time(
@@ -889,19 +940,24 @@ fn parse_yield_time(
     Ok(Some(Duration::from_millis(milliseconds)))
 }
 
-fn unknown_cell_result(cell_id: &str) -> ToolResult {
+fn unknown_cell_result(kind: ScriptKind, cell_id: &str) -> ToolResult {
+    let target = match kind {
+        ScriptKind::CodeMode => "CodeMode cell",
+        ScriptKind::Workflow => "workflow run",
+    };
     error_result(format!(
-        "tool error: unknown or expired CodeMode cell {cell_id:?}; it may have finished and been pruned, or it was terminated"
+        "tool error: unknown or expired {target} {cell_id:?} in this session."
     ))
 }
 
 /// Read a cell's status without claiming its outcome or applying effects.
-pub(crate) fn cell_status(input: &Value) -> ToolResult {
-    let Some(cell_id) = input.get("cell_id").and_then(Value::as_str) else {
+pub(crate) fn workflow_status(cells: &CellRegistry, input: &Value) -> ToolResult {
+    let kind = ScriptKind::Workflow;
+    let Some(cell_id) = input.get(kind.id_field()).and_then(Value::as_str) else {
         return error_result("workflow status requires a string field `run_id`");
     };
-    let Some(record) = lookup_cell(cell_id) else {
-        return unknown_cell_result(cell_id);
+    let Some(record) = cells.get(kind, cell_id) else {
+        return unknown_cell_result(kind, cell_id);
     };
     let outcome = record
         .shared
@@ -911,7 +967,7 @@ pub(crate) fn cell_status(input: &Value) -> ToolResult {
         .clone();
     match outcome {
         Some(outcome) => outcome.result.clone(),
-        None => running_cell_result(&record),
+        None => running_cell_result(record),
     }
 }
 
@@ -924,19 +980,28 @@ fn running_cell_result(record: &CellRecord) -> ToolResult {
         .clone();
     let wall_time = record.started_at.elapsed().as_secs_f64();
     let id = &record.id;
+    let key = record.kind.id_field();
     let mut output = output;
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
     }
+    let next_step = match record.kind {
+        ScriptKind::CodeMode => {
+            "Use codemode_wait to collect the result, or codemode_terminate to stop the script."
+        }
+        ScriptKind::Workflow => {
+            "Use workflow status to check progress, result to collect the result, or cancel to stop the run."
+        }
+    };
     ToolResult {
         content: format!(
-            "Script running\nCell ID: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}The script is still running. Use codemode_wait with cell_id \"{id}\" to wait, or codemode_terminate to stop it.\n"
+            "Script running\n{key}: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}{next_step}\n"
         ),
         is_error: false,
         content_blocks: Vec::new(),
         details: Some(serde_json::json!({
             "status": "running",
-            "cell_id": id,
+            key: id,
             "calls": [],
         })),
         usage: None,
@@ -954,19 +1019,20 @@ fn terminated_cell_result(record: &CellRecord) -> ToolResult {
         .clone();
     let wall_time = record.started_at.elapsed().as_secs_f64();
     let id = &record.id;
+    let key = record.kind.id_field();
     let mut output = output;
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
     }
     ToolResult {
         content: format!(
-            "Script terminated\nCell ID: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}"
+            "Script terminated\n{key}: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}"
         ),
         is_error: true,
         content_blocks: Vec::new(),
         details: Some(serde_json::json!({
             "status": "terminated",
-            "cell_id": id,
+            key: id,
             "calls": [],
         })),
         usage: None,
@@ -993,8 +1059,8 @@ async fn consume_cell_outcome(
     let CellOutcome {
         result,
         store_writes,
-        goal: next_goal,
-        todos: next_todos,
+        goal_update,
+        todo_update,
         session_allowed_tools: grants,
         permissions,
         cancellation,
@@ -1011,8 +1077,28 @@ async fn consume_cell_outcome(
     }
     session_allowed_tools.extend(grants);
 
+    let next_goal = match goal_update {
+        Some((original, updated)) => match goal.reconcile_script_update(&original, updated) {
+            Ok(updated) => Some(updated),
+            Err(error) => {
+                return error_result(format!(
+                    "Script finished, but its Goal/TODO updates were discarded: {error:#}."
+                ));
+            }
+        },
+        None => None,
+    };
+    let next_todos = match todo_update {
+        Some((original, updated)) if original == *todos => Some(updated),
+        Some(_) => {
+            return error_result(
+                "Script finished, but its Goal/TODO updates were discarded because the checklist changed.",
+            );
+        }
+        None => None,
+    };
     let mut persisted_state_changed = false;
-    if next_goal != *goal {
+    if let Some(next_goal) = next_goal {
         if let Err(error) = persist_goal(&next_goal) {
             return error_result(format!(
                 "tool error: could not persist goal state: {error:#}"
@@ -1021,7 +1107,7 @@ async fn consume_cell_outcome(
         *goal = next_goal;
         persisted_state_changed = true;
     }
-    if next_todos != *todos {
+    if let Some(next_todos) = next_todos {
         if let Err(error) = persist_todos(&next_todos) {
             return error_result(format!(
                 "tool error: could not persist TODO state: {error:#}"

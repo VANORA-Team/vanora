@@ -768,6 +768,7 @@ pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
     pub persist_plan: &'a mut PP,
     pub emit_event: &'a mut EE,
     pub codemode_store: &'a mut crate::codemode::CodeModeStore,
+    pub codemode_cells: &'a mut crate::codemode::CellRegistry,
     pub persist_codemode_store: &'a mut PC,
     pub subagent_config: &'a SubagentConfig,
     pub background_subagents: Option<&'a BackgroundSubagentManager>,
@@ -807,6 +808,7 @@ where
         persist_plan,
         emit_event,
         codemode_store,
+        codemode_cells,
         persist_codemode_store,
         subagent_config,
         background_subagents,
@@ -997,6 +999,8 @@ where
         "todo" => todos.execute(&call.input),
         "codemode_wait" => {
             return Box::pin(crate::codemode::execute_wait(
+                codemode_cells,
+                crate::codemode::ScriptKind::CodeMode,
                 &call.input,
                 permission_mode_for(permissions),
                 interaction,
@@ -1013,6 +1017,8 @@ where
         }
         "codemode_terminate" => {
             return Box::pin(crate::codemode::execute_terminate(
+                codemode_cells,
+                crate::codemode::ScriptKind::CodeMode,
                 &call.input,
                 permission_mode_for(permissions),
                 interaction,
@@ -1042,11 +1048,13 @@ where
                     };
                     let args = call.input.get("args").cloned().unwrap_or_else(|| json!({}));
                     let code = format!("const args = {args};\n{script}");
-                    let mut input = json!({"code": code, "workflow": true, "yield_time_ms": 0});
+                    let mut input = json!({"code": code, "yield_time_ms": 0});
                     if let Some(yield_time) = call.input.get("yield_time_ms") {
                         input["yield_time_ms"] = yield_time.clone();
                     }
                     return Box::pin(crate::codemode::execute(
+                        codemode_cells,
+                        crate::codemode::ScriptKind::Workflow,
                         &call.id,
                         &input,
                         root,
@@ -1073,26 +1081,12 @@ where
                     ))
                     .await;
                 }
-                "status" | "result" => {
-                    let Some(run_id) = call.input.get("run_id").and_then(Value::as_str) else {
-                        return error_result(format!(
-                            "workflow {action} requires a string field `run_id`"
-                        ));
-                    };
-                    let yield_time = if action == "status" {
-                        0
-                    } else {
-                        call.input
-                            .get("yield_time_ms")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(120_000)
-                    };
-                    let input = json!({"cell_id": run_id, "yield_time_ms": yield_time});
-                    if action == "status" {
-                        return crate::codemode::cell_status(&input);
-                    }
+                "status" => return crate::codemode::workflow_status(codemode_cells, &call.input),
+                "result" => {
                     return Box::pin(crate::codemode::execute_wait(
-                        &input,
+                        codemode_cells,
+                        crate::codemode::ScriptKind::Workflow,
+                        &call.input,
                         permission_mode_for(permissions),
                         interaction,
                         session_allowed_tools,
@@ -1107,14 +1101,10 @@ where
                     .await;
                 }
                 "cancel" => {
-                    let Some(run_id) = call.input.get("run_id").and_then(Value::as_str) else {
-                        return error_result(
-                            "workflow cancel requires a string field `run_id`".to_owned(),
-                        );
-                    };
-                    let input = json!({"cell_id": run_id});
                     return Box::pin(crate::codemode::execute_terminate(
-                        &input,
+                        codemode_cells,
+                        crate::codemode::ScriptKind::Workflow,
+                        &call.input,
                         permission_mode_for(permissions),
                         interaction,
                         session_allowed_tools,
@@ -1133,6 +1123,8 @@ where
         }
         "codemode" => {
             let result = Box::pin(crate::codemode::execute(
+                codemode_cells,
+                crate::codemode::ScriptKind::CodeMode,
                 &call.id,
                 &call.input,
                 root,

@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::Value;
 
-use crate::codemode::{CodeModeStore, StoreWrites};
+use crate::codemode::{CellRegistry, CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, CodeModeMode, GoalState,
     InteractionClient, PendingSwitchHandle, ProviderRequestOptions, ProviderResponse,
@@ -843,6 +843,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) system_prompt: &'a str,
     pub(crate) allowed_tools: Option<&'a HashSet<String>>,
     pub(crate) codemode_store: &'a mut CodeModeStore,
+    pub(crate) codemode_cells: &'a mut CellRegistry,
     pub(crate) queue: Option<&'a AgentQueueHandle>,
     pub(crate) request_options: &'a ProviderRequestOptions,
     /// `None` keeps the pre-existing subagent image behavior.
@@ -916,6 +917,7 @@ pub(crate) async fn run_prompt(
     sink: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
 ) -> Result<bool> {
     let mut codemode_store = CodeModeStore::default();
+    let mut codemode_cells = CellRegistry::default();
     let mut retry_excluded_messages = HashSet::new();
     let retry_control = RetryControlHandle::default();
     let compaction_active = AtomicBool::new(false);
@@ -948,6 +950,7 @@ pub(crate) async fn run_prompt(
         system_prompt,
         allowed_tools,
         codemode_store: &mut codemode_store,
+        codemode_cells: &mut codemode_cells,
         queue,
         request_options,
         auto_resize_images: None,
@@ -1040,6 +1043,7 @@ async fn run_prompt_inner(
         system_prompt,
         allowed_tools,
         codemode_store,
+        codemode_cells,
         queue,
         request_options,
         auto_resize_images,
@@ -2103,6 +2107,7 @@ async fn run_prompt_inner(
                         persist_plan: &mut persist_plan,
                         emit_event: &mut sink,
                         codemode_store,
+                        codemode_cells,
                         persist_codemode_store: &mut persist_codemode_store,
                         subagent_config,
                         background_subagents,

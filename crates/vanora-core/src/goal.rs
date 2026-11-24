@@ -101,6 +101,14 @@ pub struct Goal {
     pub automatic_turns: u32,
 }
 
+impl Goal {
+    fn copy_usage_from(&mut self, source: &Self) {
+        self.tokens_used = source.tokens_used;
+        self.time_used_seconds = source.time_used_seconds;
+        self.automatic_turns = source.automatic_turns;
+    }
+}
+
 /// Lifecycle state of a goal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,6 +189,34 @@ impl GoalState {
     /// Return the current goal even when it is paused, blocked, or completed.
     pub fn current(&self) -> Option<&Goal> {
         self.goal.as_ref()
+    }
+
+    /// Accept a script's update only if the goal contract is still current.
+    /// Runtime accounting can advance while the script is running.
+    pub(crate) fn reconcile_script_update(
+        &self,
+        original: &Self,
+        mut updated: Self,
+    ) -> Result<Self> {
+        let mut comparable = self.clone();
+        comparable.empty_turns = original.empty_turns;
+        comparable.persisted.clone_from(&original.persisted);
+        if let (Some(current), Some(original)) = (&mut comparable.goal, &original.goal) {
+            current.copy_usage_from(original);
+        }
+        if &comparable != original {
+            bail!("the goal changed while the script was running");
+        }
+        if let (Some(current), Some(next)) = (&self.goal, &mut updated.goal)
+            && current.id == next.id
+        {
+            next.copy_usage_from(current);
+        }
+        if updated.empty_turns == original.empty_turns {
+            updated.empty_turns = self.empty_turns;
+        }
+        updated.persisted.clone_from(&self.persisted);
+        Ok(updated)
     }
 
     /// Record provider usage for the active goal.

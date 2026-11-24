@@ -44,6 +44,7 @@ pub struct AgentSession {
     pub(crate) goal: GoalState,
     pub(crate) todos: TodoState,
     pub(crate) codemode_store: codemode::CodeModeStore,
+    pub(crate) codemode_cells: codemode::CellRegistry,
     pub(crate) session_name: Arc<Mutex<SessionNameState>>,
     pub(crate) session_allowed_tools: std::collections::HashSet<String>,
     pub(crate) tool_allowlist: Option<std::collections::HashSet<String>>,
@@ -332,6 +333,7 @@ impl AgentSession {
             goal: GoalState::default(),
             todos: TodoState::default(),
             codemode_store: codemode::CodeModeStore::default(),
+            codemode_cells: codemode::CellRegistry::default(),
             session_name: Arc::new(Mutex::new(SessionNameState::default())),
             session_allowed_tools: std::collections::HashSet::new(),
             tool_allowlist: None,
@@ -1342,9 +1344,9 @@ impl AgentSession {
             .unwrap_or_default()
     }
 
-    /// Return the live codemode cells for the `/workflows` view.
+    /// Return the current session's workflow runs for the `/workflows` view.
     pub fn workflow_cells(&self) -> Vec<crate::codemode::WorkflowCellSnapshot> {
-        crate::codemode::workflow_cells()
+        crate::codemode::workflow_cells(&self.codemode_cells)
     }
 
     /// Whether settled background runs should be reported to the parent queue.

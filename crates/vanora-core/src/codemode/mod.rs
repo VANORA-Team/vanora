@@ -21,8 +21,8 @@ pub use self::runtime::WorkflowCellSnapshot;
 pub(crate) use self::{
     declarations::{apply_model_tool_descriptions, create_description, search_tool_specs},
     runtime::{
-        cell_status, execute, execute_terminate, execute_wait, normalize_codemode_workers,
-        set_codemode_worker_limit, workflow_cells,
+        CellRegistry, ScriptKind, execute, execute_terminate, execute_wait,
+        normalize_codemode_workers, set_codemode_worker_limit, workflow_cells, workflow_status,
     },
 };
 
@@ -156,6 +156,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestSession {
+        cells: super::CellRegistry,
         goal: GoalState,
         todos: TodoState,
         allowed: HashSet<String>,
@@ -181,7 +182,14 @@ mod tests {
         let mut persist_plan = |_plan: &crate::permissions::PlanState| Ok(());
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_store = |_writes: &StoreWrites| Ok(());
+        let kind = if input.get("workflow").and_then(Value::as_bool) == Some(true) {
+            super::ScriptKind::Workflow
+        } else {
+            super::ScriptKind::CodeMode
+        };
         crate::codemode::execute(
+            &mut session.cells,
+            kind,
             "test-codemode",
             &input,
             &host.root,
@@ -221,6 +229,8 @@ mod tests {
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_store = |_writes: &StoreWrites| Ok(());
         crate::codemode::execute_wait(
+            &session.cells,
+            super::ScriptKind::CodeMode,
             &json!({"cell_id": cell_id, "yield_time_ms": yield_ms}),
             permission_mode,
             interaction,
@@ -247,6 +257,8 @@ mod tests {
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_store = |_writes: &StoreWrites| Ok(());
         crate::codemode::execute_terminate(
+            &mut session.cells,
+            super::ScriptKind::CodeMode,
             &json!({"cell_id": cell_id}),
             permission_mode,
             interaction,
@@ -500,6 +512,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_finished_script_preserves_todos_changed_while_it_was_running() {
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let (interaction, mut receiver) = InteractionClient::channel();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "code": "await tools.todo({todos: [{title: 'from script', status: 'pending'}]}); await tools.ask({question: 'Continue?'});",
+                "yield_time_ms": 0,
+            }),
+            Some(&interaction),
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        ).await;
+        let cell_id = result_cell_id(&started);
+        let Some(InteractionEvent::Request(request)) =
+            timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected an interaction request");
+        };
+        session
+            .todos
+            .execute(&json!({"todos": [{"title": "new user task", "status": "pending"}]}))
+            .unwrap();
+        request
+            .respond(InteractionResponse::Answer("yes".to_owned()))
+            .unwrap();
+        let finished = run_codemode_wait(
+            &mut session,
+            &cell_id,
+            5000,
+            Some(&interaction),
+            PermissionMode::Allow,
+        )
+        .await;
+        assert!(finished.is_error);
+        assert!(
+            finished.content.contains("checklist changed"),
+            "{}",
+            finished.content
+        );
+        assert_eq!(session.todos.items().len(), 1);
+        assert_eq!(session.todos.items()[0].title, "new user task");
+    }
+
+    #[tokio::test]
     async fn start_yields_then_wait_completes() {
         set_codemode_worker_limit(16);
         let mut host = TestHost::new();
@@ -524,6 +585,13 @@ mod tests {
             started.content
         );
         let cell_id = result_cell_id(&started);
+        let mut unrelated = TestSession::default();
+        let foreign_wait =
+            run_codemode_wait(&mut unrelated, &cell_id, 0, None, PermissionMode::Allow).await;
+        let foreign_cancel =
+            run_codemode_terminate(&mut unrelated, &cell_id, None, PermissionMode::Allow).await;
+        assert!(foreign_wait.content.contains("unknown or expired"));
+        assert!(foreign_cancel.content.contains("unknown or expired"));
 
         let event = timeout(Duration::from_secs(5), receiver.recv())
             .await
