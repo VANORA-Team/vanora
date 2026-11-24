@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use axum::{Router, routing::post};
 use common::test_config;
 use serde_json::json;
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
@@ -17,7 +18,9 @@ use vanora_client::{
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionReader, RemoteSessionUpdate,
 };
-use vanora_core::{EntryId, SessionId, SessionMetadata, SessionStore, ThinkingSelection};
+use vanora_core::{
+    EntryId, ProviderApi, RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingSelection,
+};
 use vanora_protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionEventEnvelope,
 };
@@ -35,14 +38,17 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with_config(|directory| {
+            test_config(directory, "chat-latest", ThinkingSelection::Unspecified)
+        })
+        .await
+    }
+
+    async fn start_with_config(config: impl FnOnce(&std::path::Path) -> RunConfig) -> Self {
         let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
         let sessions = SessionManager::new(
             SessionStore::project(directory.path()),
-            test_config(
-                directory.path(),
-                "chat-latest",
-                ThinkingSelection::Unspecified,
-            ),
+            config(directory.path()),
         );
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -727,7 +733,26 @@ async fn deep_history_supports_flat_reads_and_replay_after_a_tree_query() {
 
 #[tokio::test]
 async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
-    let server = TestServer::start().await;
+    // Hold the automatic turn open so the state and abort requests must be
+    // handled by the running session path, rather than waiting for a provider error.
+    let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind model stub");
+    let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let model_routes = Router::new().route(
+        "/v1/chat/completions",
+        post(|| std::future::pending::<axum::http::StatusCode>()),
+    );
+    let model = tokio::spawn(async move { axum::serve(model_listener, model_routes).await });
+    let server = TestServer::start_with_config(|directory| {
+        let mut config = test_config(directory, "deepseek-chat", ThinkingSelection::Unspecified);
+        config.provider = "deepseek".parse().expect("DeepSeek provider");
+        config.api = Some(ProviderApi::OpenAiCompletions);
+        config.base_url = Some(model_url.clone());
+        config.base_url_override = Some(model_url);
+        config
+    })
+    .await;
     let client = server.client(OWNER_TOKEN);
     let session_id = client.create_session().await.expect("create session");
     let (mut writer, mut reader) = client
@@ -785,6 +810,16 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
     let state = state.data.expect("state data");
     assert_eq!(state["goal"]["goal"]["title"], "Align /goal with Codex");
     assert_eq!(state["goal"]["goal"]["status"], "active");
+    assert_eq!(state["isBusy"], true);
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Abort {
+            id: Some("abort-goal".to_owned()),
+        }))
+        .await
+        .expect("abort the automatic goal turn");
+    let aborted = next_success(&mut reader).await;
+    assert_eq!(aborted.id.as_deref(), Some("abort-goal"));
 
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
@@ -808,4 +843,6 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
 
     writer.close().await.expect("close client");
     server.stop().await;
+    model.abort();
+    let _ = model.await;
 }
