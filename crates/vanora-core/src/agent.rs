@@ -1272,6 +1272,9 @@ async fn run_prompt_inner(
             .collect::<HashSet<_>>();
         let (provider_id, api, model_id) = provider.history_identity();
         let assistant_timestamp = unix_timestamp_ms();
+        // A plan quota read from the provider's own endpoint is fetched while the response
+        // streams, so it is in by the time the turn ends.
+        provider.refresh_plan_quota();
         let provider_thinking_level = provider.provider_thinking_level(request_options);
         // Pi emits the assistant start when the provider stream starts, not
         // before the request, so the snapshot carries the provider's effort.
@@ -1287,6 +1290,10 @@ async fn run_prompt_inner(
         let sink_error = Mutex::new(None::<String>);
         let stream_started = AtomicBool::new(false);
         let stream_terminal = AtomicBool::new(false);
+        // When the first token arrived: the saved response keeps it, so the time the model spent
+        // writing (and its token speed) can be read back from the session.
+        let first_token_at = Mutex::new(None::<Instant>);
+        let request_started = Instant::now();
         let retry_response = RetryResponseObserver::default();
         if pending_mid_convo.is_none() {
             pending_mid_convo = mid_convo_updates(mid_convo_state, system_prompt, &tool_specs);
@@ -1296,6 +1303,10 @@ async fn run_prompt_inner(
         observed_request_options.mid_convo = pending_mid_convo.clone();
         let completion = {
             let mut on_text = |text: &str| {
+                first_token_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert_with(Instant::now);
                 streamed_text.push_str(text);
                 if sink_error
                     .lock()
@@ -1351,7 +1362,12 @@ async fn run_prompt_inner(
                     AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
                         stream_terminal.store(true, Ordering::Relaxed)
                     }
-                    _ => {}
+                    _ => {
+                        first_token_at
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get_or_insert_with(Instant::now);
+                    }
                 }
                 if sink_error
                     .lock()
@@ -1374,7 +1390,6 @@ async fn run_prompt_inner(
                 }
                 Ok(())
             };
-            let request_started = Instant::now();
             let completion_future = provider.complete_with_stream_events(
                 &context_messages,
                 system_prompt,
@@ -1479,7 +1494,7 @@ async fn run_prompt_inner(
         let thinking_level = request_options
             .reasoning
             .map(|level| format!("{level:?}").to_ascii_lowercase());
-        let (assistant_message, tool_calls) = assistant_message_from_completion(
+        let (mut assistant_message, tool_calls) = assistant_message_from_completion(
             &completion,
             provider_id,
             api,
@@ -1489,6 +1504,23 @@ async fn run_prompt_inner(
             assistant_timestamp,
             Some(duration.as_millis().min(u128::from(u64::MAX)) as u64),
         );
+        if let (
+            Message::Assistant {
+                replay: Some(replay),
+                ..
+            },
+            Some(first_token),
+        ) = (
+            &mut assistant_message,
+            first_token_at
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ) {
+            let first_token_ms = first_token
+                .saturating_duration_since(request_started)
+                .as_millis();
+            replay.first_token_ms = Some(first_token_ms.min(u128::from(u64::MAX)) as u64);
+        }
         let call_count = tool_calls.len();
         let recoverable_length = is_recoverable_length(
             provider,
@@ -1525,6 +1557,16 @@ async fn run_prompt_inner(
         sink(AgentEvent::MessageEnd {
             message: assistant_event_value.clone(),
         })?;
+        // What the account's plan has left: the headers this response came with, or what the
+        // provider last read from its own endpoint.
+        if let Some(quota) = retry_observation
+            .response
+            .as_ref()
+            .and_then(|response| crate::plan_quota_from_headers(&response.headers))
+            .or_else(|| provider.plan_quota())
+        {
+            sink(AgentEvent::PlanQuota { quota })?;
+        }
         if let Some(usage) = usage.as_ref() {
             goal.record_usage(usage.total_tokens, 0);
         }

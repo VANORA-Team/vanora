@@ -148,6 +148,11 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
     },
+    /// How much of the account's plan quota is left, after a response from a provider that
+    /// reports it. Providers billed per token send none; frontends then show the cost.
+    PlanQuota {
+        quota: crate::PlanQuota,
+    },
     /// The durable session goal or TODO state changed during tool execution.
     /// Frontends can update state panels before the current agent turn ends.
     GoalTodoStateChanged {

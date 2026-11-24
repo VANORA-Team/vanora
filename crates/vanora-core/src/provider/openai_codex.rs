@@ -149,6 +149,59 @@ static CODEX_SESSION_STATES: OnceLock<
 static CODEX_SSE_FALLBACK_SESSIONS: OnceLock<StdMutex<BTreeSet<String>>> = OnceLock::new();
 static NEXT_CODEX_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// How long a fetched plan quota serves before a request fetches it again.
+const CODEX_PLAN_QUOTA_TTL: Duration = Duration::from_secs(60);
+/// How long one plan quota fetch may take before it gives up.
+const CODEX_PLAN_QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The last plan quota fetched for one ChatGPT account, and whether a fetch is under way.
+#[derive(Default)]
+struct CodexPlanQuotaEntry {
+    fetched_at: Option<Instant>,
+    fetching: bool,
+    quota: Option<crate::PlanQuota>,
+}
+
+/// Plan quotas by ChatGPT account. The quota belongs to the account, not to one session, so the
+/// tabs signed in to the same account share one fetch.
+static CODEX_PLAN_QUOTAS: OnceLock<StdMutex<HashMap<String, CodexPlanQuotaEntry>>> =
+    OnceLock::new();
+
+fn codex_plan_quotas() -> std::sync::MutexGuard<'static, HashMap<String, CodexPlanQuotaEntry>> {
+    CODEX_PLAN_QUOTAS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The plan quota the ChatGPT backend reports for `account_id`, from its `wham/usage` endpoint:
+/// `None` when it answers without one.
+async fn fetch_codex_plan_quota(
+    client: &Client,
+    token: &str,
+    account_id: &str,
+) -> Result<Option<crate::PlanQuota>> {
+    let request = client
+        .get(format!("{DEFAULT_CODEX_BASE_URL}/wham/usage"))
+        .bearer_auth(token)
+        .header("chatgpt-account-id", account_id)
+        .header("originator", "pi")
+        .header("user-agent", codex_user_agent(None))
+        .send();
+    let response = timeout(CODEX_PLAN_QUOTA_TIMEOUT, request)
+        .await
+        .context("Codex plan quota request timed out")?
+        .context("send Codex plan quota request")?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let body: Value = response
+        .json()
+        .await
+        .context("read Codex plan quota reply")?;
+    Ok(crate::plan_quota_from_codex_usage(&body))
+}
+
 /// Responses adapter for the ChatGPT Codex backend.
 ///
 /// `api_key` is the explicit ChatGPT/Codex access token. This adapter consumes
@@ -217,6 +270,99 @@ struct RequestSseParams<'a> {
 }
 
 impl OpenAiCodexResponsesProvider {
+    /// The ChatGPT account whose plan quota this adapter can read: only the ChatGPT backend
+    /// answers `wham/usage`, so an adapter pointed at another base URL reads none.
+    fn plan_quota_account(&self) -> Option<String> {
+        let default_backend = self
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .is_none_or(|base| base.trim_end_matches('/') == DEFAULT_CODEX_BASE_URL);
+        default_backend
+            .then(|| extract_account_id(&self.api_key).ok())
+            .flatten()
+    }
+
+    /// The account's plan quota as last fetched, when one has been.
+    pub(crate) fn plan_quota(&self) -> Option<crate::PlanQuota> {
+        let account = self.plan_quota_account()?;
+        codex_plan_quotas().get(&account)?.quota.clone()
+    }
+
+    /// A future that reads the account's plan quota now, for a frontend that shows it before the
+    /// first request: the quota fetched in the last minute when there is one, else a fresh fetch.
+    pub(crate) fn plan_quota_fetch(
+        &self,
+    ) -> Option<futures_util::future::BoxFuture<'static, Option<crate::PlanQuota>>> {
+        let account = self.plan_quota_account()?;
+        let client = self.client.clone();
+        let token = self.api_key.clone();
+        Some(Box::pin(async move {
+            {
+                let quotas = codex_plan_quotas();
+                if let Some(entry) = quotas.get(&account)
+                    && entry
+                        .fetched_at
+                        .is_some_and(|fetched| fetched.elapsed() < CODEX_PLAN_QUOTA_TTL)
+                {
+                    return entry.quota.clone();
+                }
+            }
+            let quota = fetch_codex_plan_quota(&client, &token, &account)
+                .await
+                .ok()
+                .flatten();
+            let mut quotas = codex_plan_quotas();
+            let entry = quotas.entry(account).or_default();
+            entry.fetched_at = Some(Instant::now());
+            if quota.is_some() {
+                entry.quota = quota;
+            }
+            entry.quota.clone()
+        }))
+    }
+
+    /// Fetches the account's plan quota in the background when the last fetch is older than a
+    /// minute. A request calls it as it starts, so the quota is in by the time the response ends
+    /// and no request waits on it.
+    pub(crate) fn refresh_plan_quota(&self) {
+        let Some(account) = self.plan_quota_account() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut quotas = codex_plan_quotas();
+            let entry = quotas.entry(account.clone()).or_default();
+            if entry.fetching
+                || entry
+                    .fetched_at
+                    .is_some_and(|fetched| fetched.elapsed() < CODEX_PLAN_QUOTA_TTL)
+            {
+                return;
+            }
+            entry.fetching = true;
+        }
+        let client = self.client.clone();
+        let token = self.api_key.clone();
+        runtime.spawn(async move {
+            // A failed fetch keeps the last quota and waits out the same minute before retrying.
+            let quota = fetch_codex_plan_quota(&client, &token, &account)
+                .await
+                .ok()
+                .flatten();
+            let mut quotas = codex_plan_quotas();
+            let entry = quotas.entry(account).or_default();
+            entry.fetching = false;
+            entry.fetched_at = Some(Instant::now());
+            if quota.is_some() {
+                entry.quota = quota;
+            }
+        });
+    }
+
     /// Effort carried by configuration_update items, or `None` when the model
     /// does not accept them. Used for the request body and the start snapshot.
     pub(crate) fn configuration_update_effort(

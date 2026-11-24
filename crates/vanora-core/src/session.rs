@@ -780,6 +780,15 @@ impl AgentSession {
         Ok(())
     }
 
+    /// A future that reads what the account's plan has left, so a frontend can show it as soon as
+    /// the session opens. `None` when the session's provider reports its quota only with its
+    /// responses, or not at all. The future owns what it needs and can run on its own task.
+    pub fn plan_quota_fetch(
+        &self,
+    ) -> Option<futures_util::future::BoxFuture<'static, Option<PlanQuota>>> {
+        self.provider.plan_quota_fetch()
+    }
+
     /// Session statistics with the current context estimate attached.
     pub fn session_stats(&self) -> SessionStatsSnapshot {
         let (snapshot, session_id) = match &self.persistence {

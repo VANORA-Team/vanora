@@ -1458,6 +1458,49 @@ module.exports = function (vanora) {
     }
 
     #[test]
+    fn saved_responses_give_the_last_cache_rate_and_the_writing_speed() {
+        let assistant = |usage: serde_json::Value, replay: serde_json::Value| SessionEntry {
+            id: EntryId::new(),
+            parent_id: None,
+            created_at_ms: 0,
+            kind: "message".to_owned(),
+            data: json!({
+                "type": "assistant",
+                "payload": {"text": "", "tool_calls": [], "usage": usage, "replay": replay}
+            }),
+        };
+        let entries = vec![
+            // Saved before the first token's time was kept: its whole duration counts.
+            assistant(
+                json!({"input_tokens": 100, "output_tokens": 300, "cache_read_tokens": 100}),
+                json!({"durationMs": 10_000}),
+            ),
+            // 400 tokens written in the 4 s after its first token.
+            assistant(
+                json!({"input_tokens": 200, "output_tokens": 400, "cache_read_tokens": 800}),
+                json!({"durationMs": 5_000, "firstTokenMs": 1_000}),
+            ),
+            // A failed request reported no usage: the rate and speed above stand.
+            assistant(json!(null), json!({"durationMs": 300})),
+        ];
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            entries,
+            active_leaf: None,
+        };
+
+        let stats = compute_session_stats(&snapshot, None);
+
+        assert_eq!(stats.last_cache_hit_rate, Some(80.0));
+        assert_eq!(stats.token_speed.last, Some(100.0));
+        assert_eq!(stats.token_speed.responses, 2);
+        assert_eq!(stats.token_speed.tokens, 700);
+        assert!((stats.token_speed.seconds - 14.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn session_cost_groups_every_usage_kind_under_the_header_model() {
         let entries = vec![
             SessionEntry {

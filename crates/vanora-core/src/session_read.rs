@@ -181,6 +181,67 @@ pub struct SessionStatsSnapshot {
     /// info omits the row.
     pub cache_rebilled: f64,
     pub context_usage: Option<Value>,
+    /// The share of the last response's prompt read from the cache, 0 to 100, from the last
+    /// response that reported its usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cache_hit_rate: Option<f64>,
+    /// How fast the session's responses were written.
+    #[serde(default)]
+    pub token_speed: SessionTokenSpeed,
+}
+
+/// How fast a session's responses were written, from the timing saved with each of them: the
+/// output tokens over the time from the first token to the end of the response. A response saved
+/// before its first token's time was recorded counts its whole duration, latency included.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTokenSpeed {
+    /// The last timed response's speed, in output tokens per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<f64>,
+    /// The output tokens of every timed response.
+    pub tokens: u64,
+    /// The writing time of every timed response, in seconds.
+    pub seconds: f64,
+    /// How many responses were timed.
+    pub responses: usize,
+}
+
+/// A response that was written in less than this is too short to time.
+const MIN_TIMED_RESPONSE_MS: u64 = 200;
+
+impl SessionTokenSpeed {
+    /// Adds one saved response: its output tokens, its whole duration, and when its first token
+    /// arrived, both in milliseconds after the request.
+    fn add(&mut self, output_tokens: u64, duration_ms: u64, first_token_ms: Option<u64>) {
+        let writing_ms = duration_ms.saturating_sub(first_token_ms.unwrap_or(0));
+        if output_tokens == 0 || writing_ms < MIN_TIMED_RESPONSE_MS {
+            return;
+        }
+        let seconds = writing_ms as f64 / 1_000.0;
+        self.last = Some(output_tokens as f64 / seconds);
+        self.tokens = self.tokens.saturating_add(output_tokens);
+        self.seconds += seconds;
+        self.responses += 1;
+    }
+}
+
+/// The cache hit rate and output tokens of one saved usage, which a message keeps either in the
+/// provider's own keys or in Pi's.
+fn usage_cache_and_output(usage: &Value) -> (Option<f64>, u64) {
+    let count = |snake_case: &str, camel_case: &str| {
+        usage
+            .get(snake_case)
+            .or_else(|| usage.get(camel_case))
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    };
+    let cache_read = count("cache_read_tokens", "cacheRead");
+    let prompt = count("input_tokens", "input")
+        .saturating_add(cache_read)
+        .saturating_add(count("cache_write_tokens", "cacheWrite"));
+    let rate = (prompt > 0).then(|| cache_read as f64 / prompt as f64 * 100.0);
+    (rate, count("output_tokens", "output"))
 }
 
 /// Token totals included in [`SessionStatsSnapshot`].
@@ -326,6 +387,23 @@ pub(crate) fn compute_session_stats(
                         usage,
                         replay_label.as_deref().or(model_label.as_deref()),
                     );
+                    // The last response that reported its usage sets the cache rate and speed a
+                    // resumed session opens with.
+                    let (rate, output_tokens) = usage_cache_and_output(usage);
+                    if let Some(rate) = rate {
+                        stats.last_cache_hit_rate = Some(rate);
+                    }
+                    let replay = payload.and_then(|payload| payload.get("replay"));
+                    let timing = |key: &str| {
+                        replay
+                            .and_then(|replay| replay.get(key))
+                            .and_then(Value::as_u64)
+                    };
+                    if let Some(duration_ms) = timing("durationMs") {
+                        stats
+                            .token_speed
+                            .add(output_tokens, duration_ms, timing("firstTokenMs"));
+                    }
                 }
             }
             Some("tool_result") => {

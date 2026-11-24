@@ -30,6 +30,7 @@ pub mod notification;
 pub mod permissions;
 mod persistence;
 pub mod pi_events;
+mod plan_quota;
 pub mod plugins;
 mod prompt_templates;
 mod provider;
@@ -109,6 +110,9 @@ pub use interaction::{
     InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
 };
 pub use mcp::{McpAuthConfig, McpConfig, McpServerConfig, McpToolExposure};
+pub use plan_quota::{
+    PlanQuota, PlanQuotaWindow, plan_quota_from_codex_usage, plan_quota_from_headers,
+};
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
 pub use model::{ImageContent, RawImageContent};
@@ -169,7 +173,7 @@ pub use session_prompt::*;
 pub(crate) use session_read::{CompactionActivityGuard, SessionReadSource};
 pub use session_read::{
     SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionStatsSnapshot,
-    SessionStatsTokens, SessionTreeOrder,
+    SessionStatsTokens, SessionTokenSpeed, SessionTreeOrder,
 };
 pub use session_tree::*;
 pub use settings::{

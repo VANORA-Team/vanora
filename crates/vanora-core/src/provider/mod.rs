@@ -922,6 +922,36 @@ impl ProviderClient {
         }
     }
 
+    /// Starts fetching the account's plan quota when the provider reads one from an endpoint of
+    /// its own and the last fetch has gone stale; the fetch runs in the background.
+    pub(crate) fn refresh_plan_quota(&self) {
+        if let ProviderAdapter::OpenAiCodexResponses(provider) = &self.adapter {
+            provider.refresh_plan_quota();
+        }
+    }
+
+    /// A future that reads the account's plan quota without a request, when the provider reads
+    /// it from an endpoint of its own; `None` for providers that report it only with responses or
+    /// not at all.
+    pub(crate) fn plan_quota_fetch(
+        &self,
+    ) -> Option<futures_util::future::BoxFuture<'static, Option<crate::PlanQuota>>> {
+        match &self.adapter {
+            ProviderAdapter::OpenAiCodexResponses(provider) => provider.plan_quota_fetch(),
+            _ => None,
+        }
+    }
+
+    /// The account's plan quota as the provider last read it from its own endpoint, when it can
+    /// read one. Providers that report the quota in their response headers are read by the
+    /// agent from those instead.
+    pub(crate) fn plan_quota(&self) -> Option<crate::PlanQuota> {
+        match &self.adapter {
+            ProviderAdapter::OpenAiCodexResponses(provider) => provider.plan_quota(),
+            _ => None,
+        }
+    }
+
     /// Identity of the request model used to decide which provider-specific
     /// signatures and replay metadata can be sent back on a later turn.
     pub(crate) fn history_identity(&self) -> (&str, &str, &str) {

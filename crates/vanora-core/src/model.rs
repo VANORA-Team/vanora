@@ -445,6 +445,7 @@ pub(crate) fn pending_pi_assistant_event_value(
             end_turn: None,
             timestamp,
             duration_ms: None,
+            first_token_ms: None,
         },
     ))?)
 }
@@ -644,6 +645,11 @@ pub(crate) struct PiAssistantMessage {
     pub timestamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// When the first token of the response arrived, in milliseconds after the request was sent.
+    /// The rest of `duration_ms` is the time the model spent writing, which is what its token
+    /// speed is measured over. Older sessions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1608,6 +1614,7 @@ impl Completion {
             end_turn: self.end_turn,
             timestamp,
             duration_ms,
+            first_token_ms: None,
         }
     }
 }
