@@ -3818,16 +3818,8 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .send((tab_id, UiEvent::ContextReloadFinished { changed, error }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::ReloadWorkspaceResources => {}
-                        SessionSettingRequest::ImageAutoResize { enabled, .. } => {
-                            session.set_auto_resize_images(enabled);
-                            event_tx
-                                .send((tab_id, UiEvent::ImageAutoResizeFinished {
-                                    enabled: Some(enabled),
-                                    error: None,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
+                        SessionSettingRequest::ReloadWorkspaceResources
+                        | SessionSettingRequest::ImageAutoResize { .. } => {}
                         SessionSettingRequest::Transport(transport) => {
                             session.set_preferred_transport(transport);
                             event_tx

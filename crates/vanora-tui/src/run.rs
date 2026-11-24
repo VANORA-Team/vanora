@@ -2334,7 +2334,8 @@ async fn run_with_args(
                                     };
                                 }
                                 SettingsRow::AutoResizeImages => {
-                                    let app = &mut tabs[active_tab].app;
+                                    let tab = &mut tabs[active_tab];
+                                    let app = &mut tab.app;
                                     let value = app_tui_preferences(app).next_auto_resize_images();
                                     if let Some(access) = &app.remote_access {
                                         app.status = if access.is_view_only()
@@ -2353,12 +2354,11 @@ async fn run_with_args(
                                     } else {
                                         app.auto_resize_images = value;
                                         let saved = preferences::set_auto_resize_images(value);
-                                        let sent = send_image_auto_resize_request(
-                                            &setting_tx,
-                                            value,
-                                            false,
-                                        );
-                                        app.status = match (saved, sent) {
+                                        let applied =
+                                            tab.session_reader.as_ref().is_some_and(|reader| {
+                                                reader.image_auto_resize().set(value, false).is_ok()
+                                            });
+                                        app.status = match (saved, applied) {
                                             (Ok(()), true) => {
                                                 format!("Auto-resize images: {}", bool_value(value))
                                             }
