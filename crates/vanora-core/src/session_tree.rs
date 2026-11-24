@@ -11,6 +11,90 @@ pub enum SessionForkPosition {
     At,
 }
 
+/// A selected branch endpoint and the prompt to restore in the new session.
+pub struct SessionForkTarget {
+    pub entry: Option<EntryId>,
+    pub selected_text: Option<String>,
+    pub selected_images: Vec<ImageContent>,
+}
+
+/// A selection that cannot be used to fork a session.
+#[derive(Debug)]
+pub enum SessionForkSelectionError {
+    EntryNotFound(EntryId),
+    MissingActiveEntry,
+    ExpectedUserMessage,
+    InvalidImages(serde_json::Error),
+}
+
+impl std::fmt::Display for SessionForkSelectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EntryNotFound(entry) => write!(formatter, "session entry {entry} was not found"),
+            Self::MissingActiveEntry => formatter.write_str("session has no active entry to clone"),
+            Self::ExpectedUserMessage => {
+                formatter.write_str("fork-before requires a user message entry")
+            }
+            Self::InvalidImages(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for SessionForkSelectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidImages(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve an entry and recover its input for a fork immediately before it.
+pub fn select_session_fork_target(
+    source: &vanora_session::SessionSnapshot,
+    entry_id: Option<EntryId>,
+    position: SessionForkPosition,
+) -> std::result::Result<SessionForkTarget, SessionForkSelectionError> {
+    use SessionForkSelectionError as Error;
+
+    let target = match (entry_id, position) {
+        (entry_id, SessionForkPosition::At) => {
+            let entry = match entry_id {
+                Some(id) => source.entry(id).ok_or(Error::EntryNotFound(id))?.id,
+                None => source.active_leaf.ok_or(Error::MissingActiveEntry)?,
+            };
+            SessionForkTarget {
+                entry: Some(entry),
+                selected_text: None,
+                selected_images: Vec::new(),
+            }
+        }
+        (Some(id), SessionForkPosition::Before) => {
+            let entry = source.entry(id).ok_or(Error::EntryNotFound(id))?;
+            if entry.kind != "message" {
+                return Err(Error::ExpectedUserMessage);
+            }
+            let user = model::user_entry_content(&entry.data)
+                .filter(|user| !user.rpc_bash)
+                .ok_or(Error::ExpectedUserMessage)?;
+            let images = user
+                .images
+                .iter()
+                .cloned()
+                .map(serde_json::from_value::<ImageContent>)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Error::InvalidImages)?;
+            SessionForkTarget {
+                entry: entry.parent_id,
+                selected_text: user.text.map(str::to_owned),
+                selected_images: images,
+            }
+        }
+        (None, SessionForkPosition::Before) => return Err(Error::ExpectedUserMessage),
+    };
+    Ok(target)
+}
+
 /// Result of forking a persisted session at a conversation entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionForkResult {
@@ -461,50 +545,11 @@ impl AgentSession {
             anyhow::bail!("fork requires a session with a saved message");
         }
         let source = store.load(source_id)?;
-        let (fork_at, selected_text, selected_images) = match (entry_id, position) {
-            (Some(entry_id), SessionForkPosition::At) => {
-                if source.entry(entry_id).is_none() {
-                    anyhow::bail!("session entry {entry_id} was not found");
-                }
-                (Some(entry_id), None, Vec::new())
-            }
-            (Some(entry_id), SessionForkPosition::Before) => {
-                let entry = source
-                    .entry(entry_id)
-                    .ok_or_else(|| anyhow::anyhow!("session entry {entry_id} was not found"))?;
-                if entry.kind != "message" {
-                    anyhow::bail!("fork-before requires a user message entry");
-                }
-                let user = model::user_entry_content(&entry.data)
-                    .filter(|user| !user.rpc_bash)
-                    .ok_or_else(|| anyhow::anyhow!("fork-before requires a user message entry"))?;
-                let selected_images = user
-                    .images
-                    .iter()
-                    .cloned()
-                    .map(|image| {
-                        serde_json::from_value::<ImageContent>(image).map_err(anyhow::Error::from)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                (
-                    entry.parent_id,
-                    user.text.map(str::to_owned),
-                    selected_images,
-                )
-            }
-            (None, SessionForkPosition::At) => (
-                Some(
-                    source
-                        .active_leaf
-                        .ok_or_else(|| anyhow::anyhow!("session has no active entry to clone"))?,
-                ),
-                None,
-                Vec::new(),
-            ),
-            (None, SessionForkPosition::Before) => {
-                anyhow::bail!("fork-before requires a user message entry")
-            }
-        };
+        let SessionForkTarget {
+            entry: fork_at,
+            selected_text,
+            selected_images,
+        } = select_session_fork_target(&source, entry_id, position)?;
         let branch = store.prepare_branch(source_id, fork_at, SessionId::new(), None)?;
         let save_now = branch.last_message_at_ms().is_some();
         let branch_name = branch.display_name().map(str::to_owned);

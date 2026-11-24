@@ -17,9 +17,10 @@ use vanora_core::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessio
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,
     ImageContent, InteractionRequest, ModelConfig, ModelRecord, ModelSpeed, PromptTemplates,
-    RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId, SessionReadHandle,
-    SessionSnapshot, SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection,
-    VanoraSettings, configured_chat_models_with_config,
+    RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionForkSelectionError,
+    SessionForkTarget, SessionId, SessionReadHandle, SessionSnapshot, SessionStartConfig,
+    SessionStore, SkillCatalog, ThinkingSelection, VanoraSettings,
+    configured_chat_models_with_config, select_session_fork_target,
 };
 use vanora_protocol::{
     InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
@@ -1547,74 +1548,21 @@ impl std::error::Error for ForkSessionError {
     }
 }
 
-pub(crate) struct SessionForkTarget {
-    pub(crate) entry: Option<EntryId>,
-    pub(crate) selected_text: Option<String>,
-    pub(crate) selected_images: Vec<ImageContent>,
-}
-
 pub(crate) fn select_fork_target(
     source: &SessionSnapshot,
     entry_id: Option<EntryId>,
     position: Option<SessionForkPosition>,
 ) -> std::result::Result<SessionForkTarget, ForkSessionError> {
-    let (entry, selected_text, selected_images) = match entry_id {
-        Some(entry_id) => {
-            let entry = source.entry(entry_id).ok_or(ForkSessionError::NotFound)?;
-            match position.unwrap_or(SessionForkPosition::Before) {
-                SessionForkPosition::At => (Some(entry_id), None, Vec::new()),
-                SessionForkPosition::Before => {
-                    if entry.kind != "message" {
-                        return Err(ForkSessionError::InvalidTarget);
-                    }
-                    let message_type = entry.data.get("type").and_then(serde_json::Value::as_str);
-                    let payload = entry.data.get("payload");
-                    match message_type {
-                        Some("user") => (
-                            entry.parent_id,
-                            payload
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned),
-                            Vec::new(),
-                        ),
-                        Some("user_with_images") => {
-                            let payload = payload.ok_or(ForkSessionError::InvalidTarget)?;
-                            let text = payload
-                                .get("text")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned);
-                            let images = payload
-                                .get("images")
-                                .and_then(serde_json::Value::as_array)
-                                .map_or(&[][..], Vec::as_slice);
-                            let images = images
-                                .iter()
-                                .cloned()
-                                .map(serde_json::from_value::<ImageContent>)
-                                .collect::<std::result::Result<Vec<_>, _>>()
-                                .map_err(|error| ForkSessionError::Failed(error.into()))?;
-                            (entry.parent_id, text, images)
-                        }
-                        _ => return Err(ForkSessionError::InvalidTarget),
-                    }
-                }
-            }
-        }
-        None => {
-            if position == Some(SessionForkPosition::Before) {
-                return Err(ForkSessionError::InvalidTarget);
-            }
-            (
-                Some(source.active_leaf.ok_or(ForkSessionError::InvalidTarget)?),
-                None,
-                Vec::new(),
-            )
-        }
-    };
-    Ok(SessionForkTarget {
-        entry,
-        selected_text,
-        selected_images,
+    let position = position.unwrap_or(if entry_id.is_some() {
+        SessionForkPosition::Before
+    } else {
+        SessionForkPosition::At
+    });
+    select_session_fork_target(source, entry_id, position).map_err(|error| match error {
+        SessionForkSelectionError::EntryNotFound(_) => ForkSessionError::NotFound,
+        SessionForkSelectionError::MissingActiveEntry
+        | SessionForkSelectionError::ExpectedUserMessage => ForkSessionError::InvalidTarget,
+        SessionForkSelectionError::InvalidImages(error) => ForkSessionError::Failed(error.into()),
     })
 }
 

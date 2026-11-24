@@ -163,6 +163,47 @@ async fn restored_and_forked_sessions_use_their_own_workspace_commands() {
     manager.shutdown_workers().await.expect("shutdown workers");
 }
 
+#[tokio::test]
+async fn fork_before_a_timestamped_user_message_prefills_the_prompt() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = SessionStore::project(directory.path());
+    let manager = SessionManager::new(
+        store.clone(),
+        test_config(
+            directory.path(),
+            "chat-latest",
+            ThinkingSelection::Unspecified,
+        ),
+    );
+    let id = common::saved_session(&store, directory.path(), "chat-latest");
+    let selected = store
+        .append(
+            id,
+            "message",
+            serde_json::json!({
+                "type": "user_at",
+                "payload": { "text": "edit this prompt", "timestamp": 123 }
+            }),
+        )
+        .expect("append timestamped prompt");
+    let (forked, text, images) = manager
+        .fork_session(id, Some(selected.id), None)
+        .await
+        .expect("fork before the timestamped prompt");
+
+    assert_eq!(text.as_deref(), Some("edit this prompt"));
+    assert!(images.is_empty());
+    let fork = store.load(forked.session_id()).expect("load fork");
+    let history = fork.active_branch().expect("read fork history");
+    let messages: Vec<_> = history
+        .iter()
+        .filter(|entry| entry.kind == "message")
+        .map(|entry| &entry.data["payload"])
+        .collect();
+    assert_eq!(messages, [&serde_json::json!("Saved test history")]);
+    manager.shutdown_workers().await.expect("shutdown workers");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_attaches_share_one_worker() {
     let directory = tempfile::tempdir().expect("temp directory");
