@@ -124,7 +124,9 @@ pub(crate) async fn execute_navigation(
     }
     let (path, text) = prepare_file(workspace, &input.path).await?;
     let server = lsp.server_for(&path, timeout, cancellation).await?;
-    let (uri, _version) = server.ensure_document(&path, &text).await?;
+    let (uri, _version) = server
+        .ensure_document(&path, &text, timeout, cancellation)
+        .await?;
     server.wait_until_ready(timeout, cancellation).await?;
 
     match operation {
@@ -270,7 +272,10 @@ pub(crate) async fn execute_diagnostics(
                 continue;
             }
         };
-        if let Err(error) = server.ensure_document(&path, &text).await {
+        if let Err(error) = server
+            .ensure_document(&path, &text, timeout, cancellation)
+            .await
+        {
             sections.push(format!(
                 "{}: error: {error:#}",
                 display_file(workspace, &path)

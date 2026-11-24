@@ -1,6 +1,7 @@
 //! A single language server process and its JSON-RPC client state.
 
 use std::collections::HashMap;
+use std::future::{Future, pending};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -26,6 +27,27 @@ use crate::lsp::uri::path_to_uri;
 
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const DIAGNOSTIC_QUIET: Duration = Duration::from_millis(250);
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
+async fn wait_for_io<T>(
+    deadline: Instant,
+    cancellation: Option<&CancellationToken>,
+    operation: impl Future<Output = T>,
+) -> Result<T> {
+    let cancelled = async {
+        match cancellation {
+            Some(cancellation) => cancellation.cancelled().await,
+            None => pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => bail!("Operation aborted"),
+        result = tokio::time::timeout_at(deadline.into(), operation) => {
+            result.context("LSP I/O timed out")
+        }
+    }
+}
 
 #[derive(Clone)]
 struct DocumentState {
@@ -297,12 +319,16 @@ impl ServerHandle {
         let encoding = PositionEncoding::from_lsp(capabilities.position_encoding.as_deref());
         let _ = self.capabilities.set(capabilities);
         let _ = self.encoding.set(encoding);
-        self.notify("initialized", json!({})).await?;
+        let deadline = Instant::now() + initialize_timeout;
+        self.notify("initialized", json!({}), deadline, Some(cancellation))
+            .await?;
         if let Some(settings) = &self.config.settings
             && let Err(error) = self
                 .notify(
                     "workspace/didChangeConfiguration",
                     json!({"settings": settings}),
+                    deadline,
+                    Some(cancellation),
                 )
                 .await
         {
@@ -326,12 +352,12 @@ impl ServerHandle {
             );
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + timeout;
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, sender);
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(error) = self.send_value(message).await {
+        if let Err(error) = self.send_value(message, deadline, Some(cancellation)).await {
             self.pending.lock().unwrap().remove(&id);
-            self.alive.store(false, Ordering::SeqCst);
             bail!(
                 "could not send `{method}` to LSP server `{}`: {error:#}",
                 self.id
@@ -340,7 +366,7 @@ impl ServerHandle {
         let outcome = tokio::select! {
             biased;
             _ = cancellation.cancelled() => None,
-            result = tokio::time::timeout(timeout, receiver) => Some(result),
+            result = tokio::time::timeout_at(deadline.into(), receiver) => Some(result),
         };
         match outcome {
             None => {
@@ -376,26 +402,58 @@ impl ServerHandle {
 
     async fn abandon_request(&self, id: i64, method: &str) {
         self.pending.lock().unwrap().remove(&id);
-        let cancel = self.notify("$/cancelRequest", json!({"id": id}));
-        if tokio::time::timeout(Duration::from_millis(500), cancel)
+        if let Err(error) = self
+            .notify(
+                "$/cancelRequest",
+                json!({"id": id}),
+                Instant::now() + CONTROL_WRITE_TIMEOUT,
+                None,
+            )
             .await
-            .is_err()
         {
-            self.push_stderr(&format!("could not cancel `{method}` request {id}"));
+            self.push_stderr(&format!(
+                "could not cancel `{method}` request {id}: {error:#}"
+            ));
         }
     }
 
-    async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        self.send_value(json!({"jsonrpc": "2.0", "method": method, "params": params}))
-            .await
-            .inspect_err(|_| {
-                self.alive.store(false, Ordering::SeqCst);
-            })
+    async fn notify(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        self.send_value(
+            json!({"jsonrpc": "2.0", "method": method, "params": params}),
+            deadline,
+            cancellation,
+        )
+        .await
     }
 
-    async fn send_value(&self, value: Value) -> Result<()> {
-        let mut writer = self.writer.lock().await;
-        write_message(&mut *writer, &value).await
+    async fn send_value(
+        &self,
+        value: Value,
+        deadline: Instant,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        let mut writer = wait_for_io(deadline, cancellation, self.writer.lock()).await?;
+        if !self.is_alive() {
+            bail!("LSP server `{}` is not running", self.id);
+        }
+        let result = wait_for_io(deadline, cancellation, write_message(&mut *writer, &value))
+            .await
+            .and_then(|result| result);
+        if result.is_err() {
+            // A cancelled write might already have sent part of a JSON-RPC frame.
+            self.alive.store(false, Ordering::SeqCst);
+            self.fail_pending("LSP connection closed after a failed write");
+            if let Some(mut child) = self.child.lock().unwrap().take() {
+                let _ = child.start_kill();
+            }
+        }
+        result
     }
 
     fn fail_pending(&self, reason: &str) {
@@ -447,7 +505,10 @@ impl ServerHandle {
         match (id, method) {
             (Some(id), Some(method)) => {
                 let response = self.server_request_response(&method, &id, message.get("params"));
-                if let Err(error) = self.send_value(response).await {
+                if let Err(error) = self
+                    .send_value(response, Instant::now() + CONTROL_WRITE_TIMEOUT, None)
+                    .await
+                {
                     self.push_stderr(&format!("could not answer `{method}`: {error:#}"));
                 }
             }
@@ -607,25 +668,35 @@ impl ServerHandle {
         }
     }
 
-    pub(crate) async fn ensure_document(&self, path: &Path, text: &str) -> Result<(String, i64)> {
+    pub(crate) async fn ensure_document(
+        &self,
+        path: &Path,
+        text: &str,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<(String, i64)> {
         let uri = path_to_uri(path)?;
         let language_id = self.config.language_id_for(path);
-        let mut documents = self.documents.lock().await;
+        let deadline = Instant::now() + timeout;
+        let mut documents =
+            wait_for_io(deadline, Some(cancellation), self.documents.lock()).await?;
         match documents.get_mut(&uri) {
             Some(document) if document.text == text => Ok((uri, document.version)),
             Some(document) => {
-                document.version += 1;
-                document.text = text.to_owned();
-                let version = document.version;
+                let version = document.version + 1;
                 self.notify(
                     "textDocument/didChange",
                     json!({
                         "textDocument": {"uri": uri, "version": version},
                         "contentChanges": [{"text": text}]
                     }),
+                    deadline,
+                    Some(cancellation),
                 )
                 .await
                 .context("send textDocument/didChange")?;
+                document.version = version;
+                document.text = text.to_owned();
                 Ok((uri, version))
             }
             None => {
@@ -639,6 +710,8 @@ impl ServerHandle {
                             "text": text
                         }
                     }),
+                    deadline,
+                    Some(cancellation),
                 )
                 .await
                 .context("send textDocument/didOpen")?;
@@ -720,7 +793,9 @@ impl ServerHandle {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Vec<Diagnostic>> {
-        let (uri, version) = self.ensure_document(path, text).await?;
+        let (uri, version) = self
+            .ensure_document(path, text, timeout, cancellation)
+            .await?;
         if self.capabilities().pulls_diagnostics() {
             self.pull_diagnostics(&uri, timeout, cancellation).await
         } else {
@@ -1088,8 +1163,16 @@ mod tests {
         })
         .await;
         let path = root.path().join("a.rs");
-        handle.ensure_document(&path, "fn a() {}\n").await.unwrap();
-        handle.ensure_document(&path, "fn b() {}\n").await.unwrap();
+        let cancellation = CancellationToken::new();
+        let timeout = Duration::from_secs(2);
+        handle
+            .ensure_document(&path, "fn a() {}\n", timeout, &cancellation)
+            .await
+            .unwrap();
+        handle
+            .ensure_document(&path, "fn b() {}\n", timeout, &cancellation)
+            .await
+            .unwrap();
         let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
@@ -1206,6 +1289,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn times_out_while_writing_to_a_stalled_server() {
+        let root = tempfile::tempdir().unwrap();
+        let (writer, _reader) = tokio::io::duplex(32);
+        let handle = ServerHandle::new(
+            server_config(root.path()),
+            root.path().to_path_buf(),
+            Box::new(writer),
+            None,
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.request(
+                "textDocument/hover",
+                json!({"text": "x".repeat(1024)}),
+                Duration::from_millis(20),
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("the request must time out even when the writer stalls");
+        assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
+        assert!(!handle.is_alive());
+        assert!(handle.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
