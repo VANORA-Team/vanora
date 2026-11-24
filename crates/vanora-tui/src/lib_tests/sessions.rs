@@ -179,7 +179,7 @@ async fn detach_tab_returns_without_waiting_for_a_busy_worker() {
         .unwrap();
 
     let started = Instant::now();
-    detach_tab(tab, &mut event_rx, &mut deferred_events);
+    detach_tab(tab, None, &mut event_rx, &mut deferred_events);
 
     assert!(
         started.elapsed() < Duration::from_millis(100),
@@ -1575,6 +1575,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         signed_out: false,
         login_model: None,
         cli_plugins: None,
+        closing_sessions: Arc::default(),
         settings: SessionSettings {
             provider,
             api: Some(ProviderApi::OpenAiResponses),
@@ -1621,7 +1622,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
             .any(|command| command.name == "resumed-project")
     );
 
-    let (event_tx, _) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut tabs = vec![test_tab(1)];
     let (mut active, mut next) = (0, 2);
     place_loaded_resume(
@@ -1656,6 +1657,49 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     assert_eq!(tabs.len(), 2);
     assert_eq!(active, 1);
     assert_eq!(next, 3);
+
+    active = 0;
+    mode.request_resume(
+        &mut tabs,
+        &mut active,
+        SessionResumeTarget::Id(session.id),
+        &mut next,
+        &event_tx,
+    );
+    assert_eq!(active, 1);
+    assert_eq!(next, 3);
+
+    let mut closing = tabs.pop().unwrap();
+    let (finish_worker, worker_shutdown) = tokio::sync::oneshot::channel();
+    closing.worker = Some(tokio::spawn(async move {
+        worker_shutdown.await?;
+        Ok(())
+    }));
+    let worker = closing.worker.as_ref().unwrap().abort_handle();
+    detach_tab(
+        closing,
+        mode.closing_local_sessions(),
+        &mut event_rx,
+        &mut VecDeque::new(),
+    );
+    let error = mode
+        .load_resumed_session(SessionResumeTarget::Id(session.id))
+        .await
+        .err()
+        .expect("a detached worker still owns the session");
+    assert!(error.to_string().contains("still closing"));
+
+    finish_worker.send(()).unwrap();
+    time::timeout(Duration::from_secs(1), async {
+        while !worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    mode.load_resumed_session(SessionResumeTarget::Id(session.id))
+        .await
+        .unwrap();
 }
 
 #[test]

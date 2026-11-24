@@ -589,6 +589,11 @@ pub(crate) fn place_loaded_resume(
     }
 
     let placed = loaded.and_then(|loaded| {
+        if let Some(closing) = mode.closing_local_sessions()
+            && let Some(id) = loaded.session.session_id()
+        {
+            closing.check(id).map_err(|error| format!("{error:#}"))?;
+        }
         mode.create_tab_from_resumed(*next_tab_id, loaded, event_tx.clone())
             .map_err(|error| format!("{error:#}"))
     });
@@ -790,10 +795,17 @@ fn begin_tab_shutdown(tab: Tab) -> TabWorkers {
 /// loop does not wait: a worker parked in a long tool call must not hold a frame back.
 pub(crate) fn detach_tab(
     tab: Tab,
+    closing_local_sessions: Option<&ClosingLocalSessions>,
     event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
     deferred_events: &mut VecDeque<(usize, UiEvent)>,
 ) {
-    let (tab_id, worker, interaction_worker) = begin_tab_shutdown(tab);
+    let session_id = tab.session_id;
+    let (tab_id, mut worker, interaction_worker) = begin_tab_shutdown(tab);
+    if let Some((closing, id)) = closing_local_sessions.zip(session_id)
+        && let Some(worker) = worker.take()
+    {
+        closing.track(id, worker);
+    }
     tokio::spawn(async move {
         if let Some(worker) = worker {
             let _ = time::timeout(SHUTDOWN_WORKER_GRACE, worker).await;
@@ -902,17 +914,18 @@ pub(crate) async fn close_tab_at(
         return Ok(false);
     }
     *active_tab = index.min(tabs.len() - 1);
+    let closing_local_sessions = mode.closing_local_sessions();
 
     if tabs.len() == 1 {
         if matches!(&mode, SessionMode::Remote(_)) {
             let tab = tabs.remove(*active_tab);
-            detach_tab(tab, event_rx, deferred_events);
+            detach_tab(tab, closing_local_sessions, event_rx, deferred_events);
             return Ok(true);
         }
         match mode.create_tab(*next_tab_id, event_tx.clone()).await {
             Ok(replacement) => {
                 let old_tab = tabs.remove(*active_tab);
-                detach_tab(old_tab, event_rx, deferred_events);
+                detach_tab(old_tab, closing_local_sessions, event_rx, deferred_events);
                 tabs.push(replacement);
                 *next_tab_id += 1;
                 *active_tab = 0;
@@ -933,7 +946,7 @@ pub(crate) async fn close_tab_at(
             .app
             .pending_remote_agent_setting()
             .filter(|pending| pending.owner_tab_id == tab.id);
-        detach_tab(tab, event_rx, deferred_events);
+        detach_tab(tab, closing_local_sessions, event_rx, deferred_events);
         if let (Some(session_id), Some(pending)) = (remote_session_id.as_deref(), pending_setting) {
             for sibling in tabs
                 .iter_mut()

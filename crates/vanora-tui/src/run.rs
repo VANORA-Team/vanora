@@ -817,6 +817,7 @@ pub async fn run() -> Result<()> {
                 signed_out,
                 login_model: None,
                 cli_plugins: (!args.no_plugins).then(|| args.plugins.clone()),
+                closing_sessions: Arc::default(),
             })),
             tab,
             resumed_transcript,
@@ -1352,7 +1353,8 @@ pub async fn run() -> Result<()> {
                             if let Some(target) = tabs[active_tab].app.pending_resume_session.take()
                             {
                                 mode.request_resume(
-                                    &mut tabs[active_tab],
+                                    &mut tabs,
+                                    &mut active_tab,
                                     target,
                                     &mut next_tab_id,
                                     &event_tx,
@@ -1450,7 +1452,8 @@ pub async fn run() -> Result<()> {
                             next_tab_id += 1;
                         }
                         Action::ResumeTab(session_id) => mode.request_resume(
-                            &mut tabs[active_tab],
+                            &mut tabs,
+                            &mut active_tab,
                             SessionResumeTarget::Id(session_id),
                             &mut next_tab_id,
                             &event_tx,

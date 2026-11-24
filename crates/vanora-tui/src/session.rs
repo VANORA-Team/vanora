@@ -106,6 +106,34 @@ pub(crate) struct LocalSessionMode {
     /// to it instead of asking to sign in again.
     pub(crate) login_model: Option<String>,
     pub(crate) cli_plugins: Option<Vec<PathBuf>>,
+    pub(crate) closing_sessions: Arc<ClosingLocalSessions>,
+}
+
+/// A detached local worker can still persist until its shutdown finishes.
+#[derive(Default)]
+pub(crate) struct ClosingLocalSessions(Mutex<HashMap<SessionId, JoinHandle<Result<()>>>>);
+
+impl ClosingLocalSessions {
+    pub(crate) fn track(&self, id: SessionId, worker: JoinHandle<Result<()>>) {
+        let mut workers = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        workers.retain(|_, worker| !worker.is_finished());
+        workers.insert(id, worker);
+    }
+
+    pub(crate) fn check(&self, id: SessionId) -> Result<()> {
+        let mut workers = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        workers.retain(|_, worker| !worker.is_finished());
+        if workers.contains_key(&id) {
+            bail!("the previous tab is still closing. Try again after its worker stops");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -244,6 +272,13 @@ pub(crate) fn resolve_session_prefix(
 }
 
 impl SessionMode {
+    pub(crate) fn closing_local_sessions(&self) -> Option<&ClosingLocalSessions> {
+        match self {
+            Self::Local(local) => Some(&local.closing_sessions),
+            Self::Remote(_) => None,
+        }
+    }
+
     pub(crate) async fn create_tab(
         &self,
         id: usize,
@@ -297,6 +332,7 @@ impl SessionMode {
             bail!("resume is not available for remote tabs");
         };
         let store = local.settings.store.clone();
+        let closing_sessions = Arc::clone(&local.closing_sessions);
         let snapshot = tokio::task::spawn_blocking(move || {
             let session_id = match target {
                 SessionResumeTarget::Id(id) => id,
@@ -304,6 +340,7 @@ impl SessionMode {
                     resolve_session_prefix(&prefix, store.list_session_ids()?)?
                 }
             };
+            closing_sessions.check(session_id)?;
             store.load(session_id).map_err(anyhow::Error::from)
         })
         .await??;
@@ -351,11 +388,19 @@ impl SessionMode {
     /// Loads a selected history or resolves an ID prefix off the input loop.
     pub(crate) fn request_resume(
         &self,
-        requester: &mut Tab,
+        tabs: &mut [Tab],
+        active_tab: &mut usize,
         target: SessionResumeTarget,
         next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
+        if let SessionResumeTarget::Id(id) = target
+            && let Some(position) = existing_local_tab(tabs, Some(id))
+        {
+            *active_tab = position;
+            return;
+        }
+        let requester = &mut tabs[*active_tab];
         requester.app.status = RESUME_LOADING_STATUS.to_owned();
         let requester = requester.id;
         let mode = self.clone();
