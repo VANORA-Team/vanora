@@ -1728,20 +1728,49 @@ impl BindingActor {
             "im-{operation}-{}",
             sha256_hex(&format!("{}|{event_id}", self.key.instance))
         );
-        let session = self.coordinator.as_mut().context("no session is active")?;
-        session
-            .send_request(request_id, request.command)
-            .await
-            .context("send the recorded delivery")?;
         self.requests.insert(
-            command_id,
+            command_id.clone(),
             RequestKind::Inbound {
                 event_id: event_id.to_owned(),
                 interaction_id,
                 run_observed: false,
             },
         );
+        if let Err(error) = self.send_session_request(request_id, request.command).await {
+            self.requests.remove(&command_id);
+            return Err(error).context("send the recorded delivery");
+        }
         Ok(())
+    }
+
+    /// A full update queue can pause the coordinator before it handles a
+    /// command. Keep consuming updates until the command write is confirmed.
+    async fn send_session_request(
+        &mut self,
+        request_id: String,
+        command: RpcCommand,
+    ) -> Result<()> {
+        let session = self.coordinator.as_mut().context("no session is active")?;
+        let send = session.send_request(request_id, command);
+        let deadline = sleep(QUERY_TIMEOUT);
+        tokio::pin!(send, deadline);
+        loop {
+            let session = self.coordinator.as_mut().context("no session is active")?;
+            tokio::select! {
+                biased;
+                result = &mut send => return result,
+                () = &mut deadline => {
+                    bail!("timed out sending the session command; it may have reached the server");
+                }
+                update = session.next_update() => match update {
+                    Some(update) => self.apply_update(update).await,
+                    None => {
+                        self.forget_coordinator();
+                        bail!("the session stream closed");
+                    }
+                },
+            }
+        }
     }
 
     async fn ensure_session(&mut self) -> Result<String> {
@@ -1870,16 +1899,19 @@ impl BindingActor {
         };
         let request_id = format!("im-query-{id}");
         self.requests.insert(id.clone(), RequestKind::Query);
-        let Some(session) = self.coordinator.as_mut() else {
+        if let Err(error) = self.send_session_request(request_id, command).await {
             self.requests.remove(&id);
-            bail!("no session is active");
-        };
-        if let Err(error) = session.send_request(request_id, command).await {
-            self.requests.remove(&id);
+            self.responses.remove(&id);
             return Err(error).context("send the session query");
         }
         let deadline = Instant::now() + QUERY_TIMEOUT;
         loop {
+            if let Some(response) = self.responses.remove(&id) {
+                return Ok(response);
+            }
+            if !self.requests.contains_key(&id) {
+                bail!("the session query was cancelled");
+            }
             let polled = {
                 let Some(session) = self.coordinator.as_mut() else {
                     self.requests.remove(&id);
@@ -1905,12 +1937,6 @@ impl BindingActor {
                     self.forget_coordinator();
                     bail!("the session stream closed");
                 }
-            }
-            if let Some(response) = self.responses.remove(&id) {
-                return Ok(response);
-            }
-            if !self.requests.contains_key(&id) {
-                bail!("the session query was cancelled");
             }
         }
     }

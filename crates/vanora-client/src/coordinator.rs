@@ -16,6 +16,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -141,8 +142,11 @@ impl RemoteSessionCoordinator {
                 "Vanora WebSocket record is {size} bytes; limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
             );
         }
-        self.send_command(|response| ActorCommand::SendRecord { record, response })
-            .await
+        send_command(&self.commands, |response| ActorCommand::SendRecord {
+            record,
+            response,
+        })
+        .await
     }
 
     /// Send a command once through the server's stable request ID envelope.
@@ -165,26 +169,30 @@ impl RemoteSessionCoordinator {
     /// non-replayed failure.
     /// The coordinator reserves command IDs beginning with
     /// `vanora-client-internal-snapshot` for its own read requests.
-    pub async fn send_request(
+    /// The returned future owns its sender so callers can drain updates while it waits.
+    pub fn send_request<I: Into<String>>(
         &self,
-        request_id: impl Into<String>,
+        request_id: I,
         command: RpcCommand,
-    ) -> Result<()> {
+    ) -> impl Future<Output = Result<()>> + use<I> {
         let request_id = request_id.into();
-        validate_request(&request_id, &command)?;
-        let envelope = RpcRequestEnvelope::new(request_id.clone(), command.clone());
-        let size = serialized_json_size(&envelope)?;
-        if size > MAX_WEBSOCKET_MESSAGE_BYTES {
-            bail!(
-                "Vanora WebSocket request is {size} bytes; limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
-            );
+        let commands = self.commands.clone();
+        async move {
+            validate_request(&request_id, &command)?;
+            let envelope = RpcRequestEnvelope::new(request_id.clone(), command.clone());
+            let size = serialized_json_size(&envelope)?;
+            if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+                bail!(
+                    "Vanora WebSocket request is {size} bytes; limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
+                );
+            }
+            send_command(&commands, |response| ActorCommand::SendRequest {
+                request_id,
+                command,
+                response,
+            })
+            .await
         }
-        self.send_command(|response| ActorCommand::SendRequest {
-            request_id,
-            command,
-            response,
-        })
-        .await
     }
 
     /// Receive the next connection, snapshot, or server record update.
@@ -213,21 +221,21 @@ impl RemoteSessionCoordinator {
             Err(_) => Ok(()),
         }
     }
+}
 
-    async fn send_command(
-        &self,
-        make: impl FnOnce(oneshot::Sender<std::result::Result<(), String>>) -> ActorCommand,
-    ) -> Result<()> {
-        let (response, receiver) = oneshot::channel();
-        self.commands
-            .send(make(response))
-            .await
-            .context("Vanora session coordinator has stopped")?;
-        receiver
-            .await
-            .context("Vanora session coordinator dropped a command result")?
-            .map_err(anyhow::Error::msg)
-    }
+async fn send_command(
+    commands: &mpsc::Sender<ActorCommand>,
+    make: impl FnOnce(oneshot::Sender<std::result::Result<(), String>>) -> ActorCommand,
+) -> Result<()> {
+    let (response, receiver) = oneshot::channel();
+    commands
+        .send(make(response))
+        .await
+        .context("Vanora session coordinator has stopped")?;
+    receiver
+        .await
+        .context("Vanora session coordinator dropped a command result")?
+        .map_err(anyhow::Error::msg)
 }
 
 /// Updates emitted by a [`RemoteSessionCoordinator`].
@@ -837,6 +845,9 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                         }
                     }
                     ActorCommand::SendRequest { request_id, command, response } => {
+                        if response.is_closed() {
+                            continue;
+                        }
                         if !stream_ready {
                             let _ = response.send(Err("remote session is not ready; request was not queued".to_owned()));
                             continue;

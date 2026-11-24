@@ -1448,6 +1448,56 @@ async fn coordinator_drops_a_deep_flat_snapshot_and_keeps_receiving_events() {
 }
 
 #[tokio::test]
+async fn a_pending_request_can_drain_a_backpressured_update_stream() {
+    let (listener, client) = listener_and_client().await;
+    let (burst_sent, burst) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut socket = accept_websocket(&listener, Some(80)).await;
+        socket_event(&mut socket, 80, "server_event_stream_ready").await;
+        for cursor in 81..=280 {
+            socket_event(&mut socket, cursor, "streaming").await;
+        }
+        burst_sent.send(()).unwrap();
+        let command = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let command: Value = serde_json::from_str(command.as_str()).unwrap();
+        assert_eq!(command["requestId"], "during-stream");
+        assert_eq!(command["command"]["type"], "abort");
+    });
+
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, Some(80)).unwrap();
+    expect_open(&mut coordinator, Some(80)).await;
+    expect_ready(&mut coordinator, 80, RemoteSessionContinuity::SameWorker).await;
+    timeout(Duration::from_secs(5), burst)
+        .await
+        .unwrap()
+        .unwrap();
+    let command = coordinator.send_request(
+        "during-stream",
+        RpcCommand::Abort {
+            id: Some("abort".to_owned()),
+        },
+    );
+    tokio::pin!(command);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut command => {
+                    result.expect("request sent");
+                    break;
+                }
+                update = coordinator.next_update() => assert!(update.is_some()),
+            }
+        }
+    })
+    .await
+    .expect("send must complete while the client consumes updates");
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn silent_socket_reconnects_from_last_cursor_without_resending_an_unanswered_command() {
     let (listener, client) = listener_and_client().await;
     let (report_probe, probe) = oneshot::channel();
