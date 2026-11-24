@@ -993,7 +993,7 @@ async fn remote_session_import_starts_from_the_tui_file_and_requires_host_access
         host: None,
         client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
-        model_catalog: RemoteModelCatalog::default(),
+        model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
     }));
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
