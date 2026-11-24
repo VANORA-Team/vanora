@@ -72,19 +72,26 @@ fn discover_with_diagnostics(
     for path in config.cli_plugins {
         add_plugin(path, PluginSource::Cli, &mut plugins, &mut names, report);
     }
-    for path in config.settings.plugins.as_deref().unwrap_or_default() {
-        let path = resolve_setting_path(config.workspace, path);
-        add_plugin(
-            &path,
-            PluginSource::Settings,
-            &mut plugins,
-            &mut names,
-            report,
-        );
+    let paths = config.settings.plugins.as_deref().unwrap_or_default();
+    if !config.settings.plugins_from_project {
+        for path in paths {
+            let path = resolve_setting_path(config.workspace, path);
+            add_plugin(
+                &path,
+                PluginSource::Settings,
+                &mut plugins,
+                &mut names,
+                report,
+            );
+        }
     }
-    add_directory(
-        &config.workspace.join(".vanora/plugins"),
-        PluginSource::Project,
+    add_project_plugins(
+        config.workspace,
+        if config.settings.plugins_from_project {
+            paths
+        } else {
+            &[]
+        },
         &mut plugins,
         &mut names,
         report,
@@ -285,17 +292,23 @@ fn load_tui_entry(
     })
 }
 
-/// Hashes every plugin under the workspace's project plugin directory.
+/// Hashes conventionally placed and explicitly configured project plugins.
 ///
-/// Only `<workspace>/.vanora/plugins` is scanned. Invalid manifests are skipped
-/// like discovery does, duplicate names keep the first directory in sorted
-/// order, and the result is sorted by plugin name.
+/// Uses the same workspace boundary and project precedence as plugin discovery.
+/// The result is sorted by plugin name.
 pub fn project_plugin_hashes(workspace: &Path) -> PluginResult<Vec<(String, String)>> {
+    project_plugin_hashes_with(workspace, compute_plugin_hash)
+}
+
+fn project_plugin_hashes_with(
+    workspace: &Path,
+    hash: impl Fn(&Path) -> PluginResult<String>,
+) -> PluginResult<Vec<(String, String)>> {
     let mut plugins = Vec::new();
     let mut names = HashSet::new();
-    add_directory(
-        &workspace.join(".vanora/plugins"),
-        PluginSource::Project,
+    add_project_plugins(
+        workspace,
+        &VanoraSettings::project_plugin_paths(workspace),
         &mut plugins,
         &mut names,
         &mut stderr_diagnostic,
@@ -304,7 +317,7 @@ pub fn project_plugin_hashes(workspace: &Path) -> PluginResult<Vec<(String, Stri
     let mut hashes = plugins
         .into_iter()
         .map(|plugin| {
-            let hash = compute_plugin_hash(&plugin.root)?;
+            let hash = hash(&plugin.root)?;
             Ok((plugin.manifest.name, hash))
         })
         .collect::<PluginResult<Vec<_>>>()?;
@@ -328,17 +341,57 @@ fn add_directory(
     names: &mut HashSet<String>,
     report: &mut impl FnMut(PluginError),
 ) {
+    for path in plugin_directories(directory) {
+        add_plugin(&path, source, plugins, names, report);
+    }
+}
+
+fn plugin_directories(directory: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(directory) else {
-        return;
+        return Vec::new();
     };
     let mut paths = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
     paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            add_plugin(&path, source, plugins, names, report);
+    paths
+}
+
+fn add_project_plugins(
+    workspace: &Path,
+    paths: &[String],
+    plugins: &mut Vec<DiscoveredPlugin>,
+    names: &mut HashSet<String>,
+    report: &mut impl FnMut(PluginError),
+) {
+    let Ok(workspace) = workspace.canonicalize() else {
+        return;
+    };
+    let conventional = workspace.join(".vanora/plugins");
+    let directories = conventional
+        .canonicalize()
+        .ok()
+        .filter(|directory| directory.starts_with(&workspace))
+        .map(|directory| plugin_directories(&directory))
+        .unwrap_or_default();
+    let candidates = paths
+        .iter()
+        .map(|path| resolve_setting_path(&workspace, path))
+        .chain(directories);
+    for candidate in candidates {
+        match candidate.canonicalize() {
+            Ok(root) if root.starts_with(&workspace) => {
+                add_plugin(&root, PluginSource::Project, plugins, names, report);
+            }
+            _ => report(PluginError::new(
+                PluginErrorCode::PermissionDenied,
+                format!(
+                    "project plugin directory unavailable within workspace: {}",
+                    candidate.display()
+                ),
+            )),
         }
     }
 }
@@ -351,6 +404,18 @@ fn add_plugin(
     report: &mut impl FnMut(PluginError),
 ) {
     let manifest_path = root.join("plugin.json");
+    if source == PluginSource::Project
+        && !fs::symlink_metadata(&manifest_path).is_ok_and(|metadata| metadata.is_file())
+    {
+        report(PluginError::new(
+            PluginErrorCode::InvalidManifest,
+            format!(
+                "project plugin manifest must be a regular file: {}",
+                manifest_path.display()
+            ),
+        ));
+        return;
+    }
     let contents = match fs::read_to_string(&manifest_path) {
         Ok(contents) => contents,
         Err(error) => {
@@ -562,6 +627,62 @@ mod tests {
                 String::from("project"),
                 compute_plugin_hash(&project).unwrap()
             )]
+        );
+    }
+
+    #[test]
+    fn project_settings_cannot_grant_project_plugin_trust() {
+        let workspace = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        let declared = write_plugin(&workspace.path().join("extras"), "declared");
+        let conventional = write_plugin(&workspace.path().join(".vanora/plugins"), "conventional");
+        let outside = write_plugin(user.path(), "outside");
+        let declared_hash = compute_plugin_hash(&declared).unwrap();
+        let conventional_hash = compute_plugin_hash(&conventional).unwrap();
+        fs::write(
+            user.path().join("settings.json"),
+            r#"{"trustedPlugins":{"user-entry":"saved-hash"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join(".vanora/settings.json"),
+            serde_json::json!({
+                "plugins": ["extras/declared", outside],
+                "trustedPlugins": {
+                    "declared": declared_hash,
+                    "conventional": conventional_hash,
+                    "user-entry": "project-override",
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let settings = VanoraSettings::read_for_workspace(workspace.path(), user.path());
+        assert_eq!(
+            settings.trusted_plugins,
+            [("user-entry".to_owned(), "saved-hash".to_owned())].into(),
+        );
+        let config = DiscoveryConfig {
+            workspace: workspace.path(),
+            user_config_dir: user.path(),
+            settings: &settings,
+            cli_plugins: &[],
+            trust_project: false,
+        };
+        let plugins = discover(&config);
+        assert_eq!(plugins.len(), 2);
+        assert!(
+            plugins
+                .iter()
+                .all(|plugin| plugin.source == PluginSource::Project
+                    && !is_trusted(plugin, &config).unwrap())
+        );
+        assert_eq!(
+            project_plugin_hashes(workspace.path()).unwrap(),
+            [
+                ("conventional".to_owned(), conventional_hash),
+                ("declared".to_owned(), declared_hash),
+            ],
         );
     }
 

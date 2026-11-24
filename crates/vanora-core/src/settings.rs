@@ -80,6 +80,8 @@ pub struct VanoraSettings {
     pub prompts: Option<Vec<String>>,
     /// Additional plugin directories from the `plugins` settings array.
     pub plugins: Option<Vec<String>>,
+    /// Whether the effective plugin directories came from project settings.
+    pub plugins_from_project: bool,
     /// Subagent role model overrides from `subagents`.
     pub subagents: SubagentModels,
     /// Report completed background subagent runs as parent queue input.
@@ -126,6 +128,7 @@ impl Default for VanoraSettings {
             skills: None,
             prompts: None,
             plugins: None,
+            plugins_from_project: false,
             trusted_plugins: BTreeMap::new(),
             session_defaults: SessionDefaults::default(),
             provider_retry: ProviderRetrySettings::default(),
@@ -204,6 +207,12 @@ impl VanoraSettings {
         settings.load_layer(&user_config_dir.join("settings.json"), None);
         settings.load_layer(&workspace.join(".vanora/settings.json"), Some(workspace));
         settings
+    }
+
+    pub(crate) fn project_plugin_paths(workspace: &Path) -> Vec<String> {
+        let mut settings = Self::default();
+        settings.load_layer(&workspace.join(".vanora/settings.json"), Some(workspace));
+        settings.plugins.unwrap_or_default()
     }
 
     /// Resolve the thinking selection for a model. A per-model
@@ -469,6 +478,7 @@ impl VanoraSettings {
             read_string_array,
         ) {
             self.plugins = Some(paths);
+            self.plugins_from_project = workspace.is_some();
         }
         if let Some(subagents) = fields.get("subagents") {
             self.load_subagent_models(path, subagents, workspace.is_some());
@@ -534,7 +544,9 @@ impl VanoraSettings {
         if let Some(subagents) = fields.get("subagents") {
             self.load_subagent_models(path, subagents, workspace.is_some());
         }
-        if let Some(trusted) = fields.get("trustedPlugins") {
+        if workspace.is_none()
+            && let Some(trusted) = fields.get("trustedPlugins")
+        {
             match trusted.as_object() {
                 Some(trusted) => {
                     for (name, hash) in trusted {

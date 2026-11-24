@@ -6,6 +6,10 @@ directory and user plugin directory as backend plugins. A project package requir
 trust or a matching saved package hash. `--no-plugins` disables frontend discovery too. The local
 TUI loads the frontend when you connect to a remote Vanora host.
 
+Plugin directories listed in project settings must resolve inside that project.
+They follow the same hash trust check as `.vanora/plugins/`. Saved
+`trustedPlugins` hashes come from user settings.
+
 ## Try the example
 
 Start Vanora with the example package from the repository root.
