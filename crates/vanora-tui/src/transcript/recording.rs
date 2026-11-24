@@ -490,7 +490,21 @@ impl Transcript {
         self.rebuild_tool_order();
     }
 
-    pub(crate) fn merge_history_after_header(&mut self, mut history: Transcript) {
+    pub(crate) fn merge_history_after_header(&mut self, history: Transcript) {
+        self.merge_history_after_header_at(history, None);
+    }
+
+    /// [`Transcript::merge_history_after_header`], and where byte `anchor` of `history`'s text
+    /// lands in this transcript's text once merged.
+    ///
+    /// The merge renumbers the markers in the history's text, which can change its length, so
+    /// the anchor moves by the header in front of it and by the renumbering of the text before it.
+    /// `anchor` sits between two entries, so no marker straddles it.
+    pub(crate) fn merge_history_after_header_at(
+        &mut self,
+        mut history: Transcript,
+        anchor: Option<usize>,
+    ) -> Option<usize> {
         if !self.image_previews_enabled {
             history.clear_image_previews();
         }
@@ -524,6 +538,17 @@ impl Transcript {
             preview_offset,
             history_preview_count,
         );
+        let anchor = anchor
+            .filter(|anchor| history.text.is_char_boundary(*anchor))
+            .map(|anchor| {
+                let before = renumber_transcript_markers(
+                    &history.text[..anchor],
+                    &detail_ids,
+                    preview_offset,
+                    history_preview_count,
+                );
+                insert_at + before.len()
+            });
         self.image_preview_count = self
             .image_preview_count
             .saturating_add(history_image_preview_count)
@@ -532,6 +557,7 @@ impl Transcript {
         self.note_text_change();
         self.drop_render_cache();
         self.rebuild_tool_order();
+        anchor
     }
 
     pub(crate) fn replace_history(&mut self, header: String, mut history: Transcript) {

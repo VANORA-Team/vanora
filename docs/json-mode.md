@@ -55,19 +55,54 @@ or a session file path. Pass a listed ID to resume a specific session, or to
 `vanora search QUERY` searches the active branches of saved sessions whose
 recorded working directory matches `--tool-dir` (the current directory by
 default). It matches a case-insensitive literal phrase in user messages,
-assistant replies, and compaction summaries. Each JSONL result contains
-`sessionId`, `entryId`, `sessionName`, `createdAtMs`, `role`, and `snippet`.
-The query reads saved sessions on demand and returns up to 30 results, newest
-entry first. Sessions without a recorded working directory are skipped.
+assistant replies, compaction summaries, and session names. Each JSONL result
+contains `sessionId`, `entryId`, `sessionName`, `createdAtMs`, `role`, and
+`snippet`. `role` is `user`, `assistant`, `compaction`, or `title` for a
+session found by its name; a `title` result points at the session's newest
+entry and is dated by it. The query returns up to 30 results, newest entry
+first. Sessions without a recorded working directory are skipped.
+
+A search reads session files newest first. Each file is first checked as raw
+bytes for the phrase as JSON would store it, so a file that cannot hold the
+phrase is never parsed, and once 30 results are found, files last written
+before the oldest of them are not read. The one match this check can miss is
+a phrase that runs across two text blocks of a single reply. Parsing for a
+search does not take the place of the sessions the store keeps parsed for open
+tabs.
 
 `vanora search` opens the interactive history search in a terminal. In a local
-TUI session, click **Search history** next to the new-session **+** or press
-**Ctrl+Shift+H** to open the same page. Set `vanora.historySearch` to change
-the shortcut.
-Enter submits the query and opens the selected result in a read-only reader.
-Esc goes back to the results or closes the page. Press `r` in the reader to
-resume the source session. The reader preserves the source session's active
-branch.
+TUI session, type `/search [QUERY]`, click **Search history** at the right end
+of the tab strip, or press **Ctrl+Shift+H** to open the same page; `/search`
+with a query searches it as the page opens. Set `vanora.historySearch` to
+change the shortcut.
+The page searches as you type, once typing pauses for a quarter of a second,
+and keeps the previous results on screen until the new ones arrive. It keeps
+the text of the sessions it parsed while it is open, so later searches read
+only the session files that changed. Results are grouped by session under the
+title `/resume` shows: the session's name, or a preview of its first message.
+
+The page is its tab's: the tab strip stays above it and the tab reads
+**⌕ Search history**. Enter, or a click on the selected result, opens the
+match's session in a new tab, the way `/resume` does; pressed while a search is
+still waiting, Enter runs that search at once. The session's tab opens with the
+conversation search (below) on the query, moved to the selected match, so its
+next and previous keys walk the session's other matches from there. The search
+stays open in its own tab: switch back with the tab keys or the tab strip, and
+the session's tab stays open. In the session's tab, Esc at its root view — no
+search box, picker or panel left to close, no run going and an empty prompt —
+closes that tab and returns to the search's tab. A session already open in a tab
+is shown there with the conversation search on the query, and Esc keeps its
+usual meaning in it. `vanora search` opens a picked match the same way, in the
+session it resumes.
+
+In a conversation, `/find [TEXT]` or **Ctrl+F** (**Ctrl+Shift+F** outside
+Windows; `tui.altScreen.search`) opens the conversation search in the top right
+corner, on `TEXT` when given. It highlights every match on yellow and the
+current one on orange, counts them, and scrolls the current one into the middle
+of the window. Enter and Shift+Enter, or the box's ↓ and ↑ buttons, step to the
+next and previous match; Esc closes it. A click inside a highlighted match makes
+it the current one without scrolling; a drag that starts on a match selects text
+as any drag does, and a double click still selects the word.
 
 Local agents can use the read-only `session_search` tool to query other saved
 sessions from the current working directory. The tool accepts `query` and an

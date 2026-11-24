@@ -444,6 +444,17 @@ pub(crate) fn session_picker_age_label(last_message_at_ms: Option<u64>, now_ms: 
     }
 }
 
+/// A session's title wherever sessions are listed: the name the user set, else a preview of its
+/// first message, else `(unnamed)`.
+pub(crate) fn session_title(
+    display_name: Option<String>,
+    first_message_preview: Option<String>,
+) -> String {
+    display_name
+        .or(first_message_preview)
+        .unwrap_or_else(|| "(unnamed)".to_owned())
+}
+
 /// The picker row's name column. The row's state colour, not a character in the text, marks the
 /// session the tab has open, so the column stays the plain name.
 pub(crate) fn session_picker_item_label(item: &SessionPickerItem) -> String {

@@ -1,14 +1,25 @@
 //! Read-only search over the visible text of saved session branches.
+//!
+//! A search reads the project's session files newest first. Most files cannot hold the phrase, so
+//! each is first checked as raw bytes for the phrase the way JSON writes it, and only a file that
+//! passes is parsed. Once the results are full, a file last written before the oldest result is
+//! not read at all. A [`SessionSearchCache`] keeps the visible text of the sessions a search
+//! parsed, so a search that runs again on every pause in typing parses each file once.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use serde_json::Value;
-use vanora_session::{COMPACTION_ENTRY_KIND, EntryId, SessionEntry, SessionId, SessionStore};
+use vanora_session::{
+    COMPACTION_ENTRY_KIND, EntryId, SessionEntry, SessionId, SessionSnapshot, SessionStore,
+};
 
 use crate::model::user_entry_content;
 
@@ -25,6 +36,9 @@ pub enum SessionSearchRole {
     User,
     Assistant,
     Compaction,
+    /// The name the session was given. The hit points at the session's newest entry, where it
+    /// left off.
+    Title,
 }
 
 /// A bounded excerpt with the IDs needed to open its source.
@@ -34,6 +48,10 @@ pub struct SessionSearchHit {
     pub session_id: SessionId,
     pub entry_id: EntryId,
     pub session_name: Option<String>,
+    /// A preview of the session's first message, which titles an unnamed session the way the
+    /// session list does. Serialized hits name the session by `session_name` alone.
+    #[serde(skip)]
+    pub session_preview: Option<String>,
     pub created_at_ms: u64,
     pub role: SessionSearchRole,
     pub snippet: String,
@@ -53,6 +71,8 @@ pub struct SessionSearchEntry {
 pub struct SessionSearchContext {
     pub session_id: SessionId,
     pub session_name: Option<String>,
+    /// A preview of the session's first message, as on [`SessionSearchHit`].
+    pub session_preview: Option<String>,
     pub entries: Vec<SessionSearchEntry>,
     pub selected: usize,
 }
@@ -78,63 +98,351 @@ pub fn search_session_history(
         (1..=MAX_SEARCH_RESULTS).contains(&limit),
         "session search limit must be between 1 and {MAX_SEARCH_RESULTS}"
     );
+    search_session_history_cached(
+        store,
+        working_directory,
+        query,
+        limit,
+        exclude_session,
+        &mut SessionSearchCache::default(),
+    )
+}
+
+/// [`search_session_history`] that keeps the text it read in `cache` for the next search, and
+/// searches the sessions `cache` holds unchanged without opening their files.
+pub fn search_session_history_cached(
+    store: &SessionStore,
+    working_directory: &Path,
+    query: &str,
+    limit: usize,
+    exclude_session: Option<SessionId>,
+    cache: &mut SessionSearchCache,
+) -> Result<Vec<SessionSearchHit>> {
+    let query = query.trim();
+    ensure!(!query.is_empty(), "session search query is empty");
+    ensure!(
+        query.chars().count() <= MAX_QUERY_CHARS,
+        "session search query exceeds {MAX_QUERY_CHARS} characters"
+    );
+    ensure!(
+        (1..=MAX_SEARCH_RESULTS).contains(&limit),
+        "session search limit must be between 1 and {MAX_SEARCH_RESULTS}"
+    );
     let matcher = RegexBuilder::new(&regex::escape(query))
         .case_insensitive(true)
         .build()?;
+    let raw = RawFilter::new(query)?;
     let working_directory = resolve_working_directory(working_directory)?;
+    if cache.working_directory.as_deref() != Some(working_directory.as_path()) {
+        cache.sessions.clear();
+        cache.working_directory = Some(working_directory.clone());
+    }
+    // Newest files first: once the results are full, a file last written before the oldest of
+    // them holds no entry new enough to join them, and is not read.
+    let mut files = store
+        .list_session_ids()?
+        .into_iter()
+        .filter(|id| Some(*id) != exclude_session)
+        .filter_map(|id| Some((id, FileStamp::read(&store.session_path(id))?)))
+        .collect::<Vec<_>>();
+    files.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.modified));
+    let listed = files.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
+    cache.sessions.retain(|id, _| listed.contains(id));
+
     let mut hits: Vec<SessionSearchHit> = Vec::with_capacity(limit);
-    for session_id in store.list_session_ids()? {
-        if Some(session_id) == exclude_session
-            || store
-                .scan_session_metadata(session_id)
-                .is_some_and(|metadata| {
-                    !matches_working_directory(metadata.cwd(), &working_directory)
-                })
-        {
-            continue;
-        }
-        let Ok(snapshot) = store.load_shared(session_id) else {
-            continue;
+    for (session_id, stamp) in files {
+        // The oldest result while the list is full: nothing older can join it.
+        let floor = (hits.len() == limit).then(|| hits[limit - 1].created_at_ms);
+        let session = match cache.sessions.get(&session_id) {
+            Some(CachedSession::Elsewhere(cached)) if *cached == stamp => continue,
+            Some(CachedSession::Indexed(cached, session)) if *cached == stamp => {
+                Arc::clone(session)
+            }
+            _ => {
+                if floor
+                    .zip(stamp.modified_ms())
+                    .is_some_and(|(floor, at)| at < floor)
+                {
+                    continue;
+                }
+                let Some(session) =
+                    read_session(store, session_id, stamp, &working_directory, &raw, cache)
+                else {
+                    continue;
+                };
+                session
+            }
         };
-        // The file can be replaced between scanning its header and taking the snapshot.
-        if !matches_working_directory(snapshot.cwd(), &working_directory) {
+        if floor.is_some_and(|floor| session.newest_ms().is_none_or(|newest| newest < floor)) {
             continue;
         }
-        for entry in snapshot.active_branch()?.into_iter().rev() {
-            let index = hits.partition_point(|hit| {
-                hit.created_at_ms
-                    .cmp(&entry.created_at_ms)
-                    .reverse()
-                    .then_with(|| hit.session_id.to_string().cmp(&session_id.to_string()))
-                    .then_with(|| hit.entry_id.to_string().cmp(&entry.id.to_string()))
-                    == Ordering::Less
-            });
-            if index == limit {
-                continue;
-            }
-            let Some((role, text)) = visible_text(entry) else {
-                continue;
-            };
-            let Some(found) = matcher.find(&text) else {
-                continue;
-            };
-            if hits.len() == limit {
-                hits.pop();
-            }
-            hits.insert(
-                index,
-                SessionSearchHit {
-                    session_id,
+        collect_hits(session_id, &session, &matcher, limit, &mut hits);
+    }
+    Ok(hits)
+}
+
+/// The visible text of saved sessions, kept between searches.
+///
+/// Each session is keyed by its file's length and modification time, so a session that changed
+/// is read again and the rest are searched from memory. A session recorded in another directory
+/// is remembered as such, so its file is not opened again either. A session whose file could not
+/// hold the phrase is not kept: telling that took no parse.
+#[derive(Default)]
+pub struct SessionSearchCache {
+    working_directory: Option<PathBuf>,
+    sessions: HashMap<SessionId, CachedSession>,
+}
+
+/// What a session file looked like when it was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+
+    /// The file's last write in Unix milliseconds: no entry in it is newer.
+    fn modified_ms(self) -> Option<u64> {
+        let since = self.modified?.duration_since(UNIX_EPOCH).ok()?;
+        u64::try_from(since.as_millis()).ok()
+    }
+}
+
+enum CachedSession {
+    Elsewhere(FileStamp),
+    Indexed(FileStamp, Arc<IndexedSession>),
+}
+
+/// The searchable text of one session's active branch.
+struct IndexedSession {
+    name: Option<String>,
+    preview: Option<String>,
+    /// The entries with visible text, newest first.
+    entries: Vec<IndexedEntry>,
+}
+
+struct IndexedEntry {
+    entry_id: EntryId,
+    created_at_ms: u64,
+    role: SessionSearchRole,
+    text: String,
+}
+
+impl IndexedSession {
+    fn new(snapshot: &SessionSnapshot) -> Result<Self> {
+        let mut entries = snapshot
+            .active_branch()?
+            .into_iter()
+            .rev()
+            .filter_map(|entry| {
+                let (role, text) = visible_text(entry)?;
+                (!text.trim().is_empty()).then(|| IndexedEntry {
                     entry_id: entry.id,
-                    session_name: snapshot.display_name().map(str::to_owned),
                     created_at_ms: entry.created_at_ms,
                     role,
-                    snippet: snippet(&text, found.start()),
-                },
+                    text: text.into_owned(),
+                })
+            })
+            .collect::<Vec<_>>();
+        // A branch is written oldest first, so this sort only settles entries whose clocks
+        // disagree; a search can then stop at the first entry too old to join the results.
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
+        Ok(Self {
+            name: snapshot.display_name().map(str::to_owned),
+            preview: snapshot.first_message_preview(),
+            entries,
+        })
+    }
+
+    fn newest_ms(&self) -> Option<u64> {
+        self.entries.first().map(|entry| entry.created_at_ms)
+    }
+}
+
+/// A check on a session file's bytes that rules a phrase out before the file is parsed.
+///
+/// Every text a search reads is one JSON string in the file, so the phrase must appear in the
+/// file the way JSON writes it: quotes, backslashes and control characters escaped, everything
+/// else as it is. Another writer may also escape characters past ASCII as `\u` sequences, so for
+/// a phrase with such characters a file holding one of those sequences is parsed anyway. A phrase
+/// that runs across two text blocks of one reply is the one match this check can miss.
+struct RawFilter {
+    phrase: regex::bytes::Regex,
+    escaped_non_ascii: Option<regex::bytes::Regex>,
+}
+
+impl RawFilter {
+    fn new(query: &str) -> Result<Self> {
+        let encoded = serde_json::to_string(query)?;
+        let encoded = &encoded[1..encoded.len() - 1];
+        let phrase = regex::bytes::RegexBuilder::new(&regex::escape(encoded))
+            .case_insensitive(true)
+            .build()?;
+        let escaped_non_ascii = (!query.is_ascii())
+            .then(|| regex::bytes::Regex::new(r"\\u(?:00[89a-fA-F]|0[1-9a-fA-F]|[1-9a-fA-F])"))
+            .transpose()?;
+        Ok(Self {
+            phrase,
+            escaped_non_ascii,
+        })
+    }
+
+    fn may_match(&self, bytes: &[u8]) -> bool {
+        self.phrase.is_match(bytes)
+            || self
+                .escaped_non_ascii
+                .as_ref()
+                .is_some_and(|escaped| escaped.is_match(bytes))
+    }
+}
+
+/// Reads a session the cache does not hold as its file is now: the header for its directory, then
+/// the bytes against `raw`, and only then the whole session, which the cache keeps.
+fn read_session(
+    store: &SessionStore,
+    session_id: SessionId,
+    stamp: FileStamp,
+    working_directory: &Path,
+    raw: &RawFilter,
+    cache: &mut SessionSearchCache,
+) -> Option<Arc<IndexedSession>> {
+    if store
+        .scan_session_metadata(session_id)
+        .is_some_and(|metadata| !matches_working_directory(metadata.cwd(), working_directory))
+    {
+        cache
+            .sessions
+            .insert(session_id, CachedSession::Elsewhere(stamp));
+        return None;
+    }
+    let bytes = std::fs::read(store.session_path(session_id)).ok()?;
+    if !raw.may_match(&bytes) {
+        return None;
+    }
+    drop(bytes);
+    let snapshot = store.load_for_scan(session_id).ok()?;
+    // The file can be replaced between scanning its header and taking the snapshot.
+    if !matches_working_directory(snapshot.cwd(), working_directory) {
+        cache
+            .sessions
+            .insert(session_id, CachedSession::Elsewhere(stamp));
+        return None;
+    }
+    let session = Arc::new(IndexedSession::new(&snapshot).ok()?);
+    cache.sessions.insert(
+        session_id,
+        CachedSession::Indexed(stamp, Arc::clone(&session)),
+    );
+    Some(session)
+}
+
+/// Adds the session's matches to `hits`: its name, then its entries newest first until they are
+/// too old to join the results.
+fn collect_hits(
+    session_id: SessionId,
+    session: &IndexedSession,
+    matcher: &Regex,
+    limit: usize,
+    hits: &mut Vec<SessionSearchHit>,
+) {
+    let hit = |entry: &IndexedEntry, role, snippet| SessionSearchHit {
+        session_id,
+        entry_id: entry.entry_id,
+        session_name: session.name.clone(),
+        session_preview: session.preview.clone(),
+        created_at_ms: entry.created_at_ms,
+        role,
+        snippet,
+    };
+    // A name that holds the phrase finds the session itself, which opens where it left off.
+    if let (Some(name), Some(newest)) = (&session.name, session.entries.first())
+        && let Some(found) = matcher.find(name)
+    {
+        insert_hit(
+            hits,
+            limit,
+            hit(
+                newest,
+                SessionSearchRole::Title,
+                snippet(name, found.start()),
+            ),
+        );
+    }
+    for entry in &session.entries {
+        if hits.len() == limit && entry.created_at_ms < hits[limit - 1].created_at_ms {
+            break;
+        }
+        if let Some(found) = matcher.find(&entry.text) {
+            insert_hit(
+                hits,
+                limit,
+                hit(entry, entry.role, snippet(&entry.text, found.start())),
             );
         }
     }
-    Ok(hits)
+}
+
+/// Puts `hit` in its place among `hits`, newest first, keeping at most `limit` of them.
+fn insert_hit(hits: &mut Vec<SessionSearchHit>, limit: usize, hit: SessionSearchHit) {
+    let index = hits.partition_point(|kept| hit_order(kept, &hit) == Ordering::Less);
+    if index == limit {
+        return;
+    }
+    if hits.len() == limit {
+        hits.pop();
+    }
+    hits.insert(index, hit);
+}
+
+/// Newest first; within one moment by session, a session's name before its entries, then by
+/// entry.
+fn hit_order(left: &SessionSearchHit, right: &SessionSearchHit) -> Ordering {
+    right
+        .created_at_ms
+        .cmp(&left.created_at_ms)
+        .then_with(|| {
+            left.session_id
+                .to_string()
+                .cmp(&right.session_id.to_string())
+        })
+        .then_with(|| {
+            (left.role != SessionSearchRole::Title).cmp(&(right.role != SessionSearchRole::Title))
+        })
+        .then_with(|| left.entry_id.to_string().cmp(&right.entry_id.to_string()))
+}
+
+/// Loads the saved session a match came from, refused when it was recorded outside the search
+/// directory. A loaded session is not kept in the store's cache of parsed sessions.
+pub fn load_session_for_search(
+    store: &SessionStore,
+    working_directory: &Path,
+    session_id: SessionId,
+) -> Result<Arc<SessionSnapshot>> {
+    let working_directory = resolve_working_directory(working_directory)?;
+    let snapshot = store.load_for_scan(session_id)?;
+    ensure!(
+        matches_working_directory(snapshot.cwd(), &working_directory),
+        "session is outside the search working directory"
+    );
+    Ok(snapshot)
+}
+
+/// The branch of `snapshot` that holds `anchor`: the active branch, or the anchor's saved
+/// ancestry when the active branch moved away from it since the search.
+pub fn search_branch(snapshot: &SessionSnapshot, anchor: EntryId) -> Result<Vec<&SessionEntry>> {
+    let branch = snapshot.active_branch()?;
+    if branch.iter().any(|entry| entry.id == anchor) {
+        return Ok(branch);
+    }
+    Ok(snapshot.branch_to(anchor)?)
 }
 
 /// Read the saved conversation around a match without changing its branch.
@@ -145,16 +453,8 @@ pub fn read_session_history_for_search(
     session_id: SessionId,
     anchor: EntryId,
 ) -> Result<SessionSearchContext> {
-    let working_directory = resolve_working_directory(working_directory)?;
-    let snapshot = store.load_shared(session_id)?;
-    ensure!(
-        matches_working_directory(snapshot.cwd(), &working_directory),
-        "session is outside the search working directory"
-    );
-    let mut branch = snapshot.active_branch()?;
-    if !branch.iter().any(|entry| entry.id == anchor) {
-        branch = snapshot.branch_to(anchor)?;
-    }
+    let snapshot = load_session_for_search(store, working_directory, session_id)?;
+    let branch = search_branch(&snapshot, anchor)?;
     let mut entries = Vec::new();
     let mut selected = None;
     for entry in branch {
@@ -177,6 +477,7 @@ pub fn read_session_history_for_search(
     Ok(SessionSearchContext {
         session_id,
         session_name: snapshot.display_name().map(str::to_owned),
+        session_preview: snapshot.first_message_preview(),
         entries,
         selected: selected.context("the selected entry has no readable text")?,
     })
@@ -321,6 +622,12 @@ mod tests {
             .unwrap();
         assert_eq!(hit.role, SessionSearchRole::Assistant);
         assert!(hit.snippet.starts_with('…') && hit.snippet.ends_with("Visible [Β]"));
+        // An unnamed session is titled by its first message, which serialized hits leave out.
+        assert!(
+            hits.iter()
+                .all(|hit| hit.session_preview.as_deref() == Some("Trouble [β]"))
+        );
+        assert!(!serde_json::to_string(hit).unwrap().contains("Preview"));
         assert_eq!(
             search_session_history(&store, directory.path(), "[β]", 1, None).unwrap(),
             hits[..1]
@@ -334,6 +641,7 @@ mod tests {
         let context =
             read_session_history_for_search(&store, directory.path(), id, assistant.id).unwrap();
         assert_eq!(context.entries[context.selected].entry_id, assistant.id);
+        assert_eq!(context.session_preview.as_deref(), Some("Trouble [β]"));
         assert!(
             context.entries[context.selected]
                 .text
@@ -347,5 +655,291 @@ mod tests {
             store.load_shared(id).unwrap().active_leaf,
             Some(original.id)
         );
+    }
+
+    #[test]
+    fn a_named_session_is_found_by_its_name_and_opens_where_it_left_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let id = store
+            .create(SessionMetadata::new(
+                json!({"cwd": directory.path(), "name": "Footer gap cleanup"}),
+            ))
+            .unwrap()
+            .id;
+        store
+            .append(id, "message", json!({"type":"user","payload":"first"}))
+            .unwrap();
+        let newest = store
+            .append(
+                id,
+                "message",
+                json!({"type":"user","payload":"the gap again"}),
+            )
+            .unwrap();
+
+        let hits = search_session_history(&store, directory.path(), "gap", 10, None).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.role).collect::<Vec<_>>(),
+            [SessionSearchRole::Title, SessionSearchRole::User],
+            "the name comes before the entry it shares a moment with"
+        );
+        assert_eq!(hits[0].entry_id, newest.id);
+        assert_eq!(hits[0].snippet, "Footer gap cleanup");
+        assert!(
+            serde_json::to_string(&hits[0])
+                .unwrap()
+                .contains(r#""role":"title""#)
+        );
+        // An unnamed session's title is its first message, which is searched as that message.
+        let hits = search_session_history(&store, directory.path(), "first", 10, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].role, SessionSearchRole::User);
+    }
+
+    #[test]
+    fn the_raw_filter_reads_the_phrase_the_way_json_writes_it() {
+        let filter = RawFilter::new(r#"say "hi" \ bye"#).unwrap();
+        assert!(filter.may_match(br#"{"payload":"they SAY \"Hi\" \\ bye"}"#));
+        assert!(!filter.may_match(br#"{"payload":"say hi bye"}"#));
+        // Another writer may escape what is past ASCII.
+        let filter = RawFilter::new("café").unwrap();
+        assert!(filter.may_match("{\"payload\":\"CAFÉ\"}".as_bytes()));
+        let escaped = format!(r#"{{"payload":"caf{}u00e9"}}"#, '\\');
+        assert!(filter.may_match(escaped.as_bytes()));
+        assert!(!filter.may_match(br#"{"payload":"cafe \u001b[0m"}"#));
+    }
+
+    #[test]
+    fn a_kept_cache_reads_only_what_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let metadata = || SessionMetadata::new(json!({"cwd": directory.path()}));
+        let first = store.create(metadata()).unwrap().id;
+        store
+            .append(
+                first,
+                "message",
+                json!({"type":"user","payload":"alpha one"}),
+            )
+            .unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = store
+            .create(SessionMetadata::new(json!({"cwd": elsewhere.path()})))
+            .unwrap()
+            .id;
+        store
+            .append(
+                other,
+                "message",
+                json!({"type":"user","payload":"alpha two"}),
+            )
+            .unwrap();
+
+        let mut cache = SessionSearchCache::default();
+        let search = |cache: &mut SessionSearchCache, query| {
+            search_session_history_cached(&store, directory.path(), query, 10, None, cache).unwrap()
+        };
+        assert_eq!(search(&mut cache, "alpha").len(), 1);
+        assert!(matches!(
+            cache.sessions.get(&first),
+            Some(CachedSession::Indexed(..))
+        ));
+        assert!(matches!(
+            cache.sessions.get(&other),
+            Some(CachedSession::Elsewhere(_))
+        ));
+        // A session that changed is read again; the cached search finds what a fresh one does.
+        store
+            .append(
+                first,
+                "message",
+                json!({"type":"user","payload":"alpha three"}),
+            )
+            .unwrap();
+        let cached = search(&mut cache, "alpha");
+        assert_eq!(cached.len(), 2);
+        assert_eq!(
+            cached,
+            search_session_history(&store, directory.path(), "alpha", 10, None).unwrap()
+        );
+        // A deleted session leaves the cache.
+        std::fs::remove_file(store.session_path(first)).unwrap();
+        assert!(search(&mut cache, "alpha").is_empty());
+        assert!(!cache.sessions.contains_key(&first));
+    }
+
+    #[test]
+    fn full_results_skip_older_sessions_without_losing_newer_matches() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut ids = Vec::new();
+        for index in 0..4 {
+            let id = store
+                .create(SessionMetadata::new(json!({"cwd": directory.path()})))
+                .unwrap()
+                .id;
+            store
+                .append(
+                    id,
+                    "message",
+                    json!({"type":"user","payload":format!("needle {index}")}),
+                )
+                .unwrap();
+            ids.push(id);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let hits = search_session_history(&store, directory.path(), "needle", 2, None).unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.snippet.as_str())
+                .collect::<Vec<_>>(),
+            ["needle 3", "needle 2"]
+        );
+    }
+
+    /// Times searches over a generated project history of long sessions:
+    /// `cargo test -p vanora-core --lib session_search_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing harness"]
+    fn session_search_bench() {
+        const COPIES: usize = 300;
+        const TURNS: usize = 60;
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let metadata = || SessionMetadata::new(json!({"cwd": directory.path()}));
+        // One long session, written through the store, then copied under new IDs: appends sync
+        // to disk one by one, which would make a large history slow to build.
+        let template = store.create(metadata()).unwrap().id;
+        let filler = "the parser walks every function and keeps its state in a table; ";
+        for turn in 0..TURNS {
+            let message = |kind: &str, payload: Value| json!({"type": kind, "payload": payload});
+            store
+                .append(
+                    template,
+                    "message",
+                    message("user", json!(format!("turn {turn}: {}", filler.repeat(4)))),
+                )
+                .unwrap();
+            store
+                .append(
+                    template,
+                    "message",
+                    message(
+                        "assistant",
+                        json!({"text": filler.repeat(20), "tool_calls": [{"id": format!("call{turn}"), "name": "read", "input": {}}]}),
+                    ),
+                )
+                .unwrap();
+            store
+                .append(
+                    template,
+                    "message",
+                    message(
+                        "tool_result",
+                        json!({"id": format!("call{turn}"), "content": filler.repeat(120)}),
+                    ),
+                )
+                .unwrap();
+        }
+        let template_text = std::fs::read_to_string(store.session_path(template)).unwrap();
+        // Each copy took place an hour before the next, and its file was last written with its
+        // last entry, the way a history built up over time looks.
+        let stamp = Regex::new(r#""createdAtMs":(\d+)"#).unwrap();
+        for copy in 0..COPIES {
+            let id = SessionId::new();
+            let shift = u64::try_from(COPIES - copy).unwrap() * 3_600_000;
+            let mut last = 0;
+            let text = stamp.replace_all(&template_text, |captures: &regex::Captures<'_>| {
+                let at = captures[1].parse::<u64>().unwrap() - shift;
+                last = last.max(at);
+                format!(r#""createdAtMs":{at}"#)
+            });
+            let path = store.session_path(id);
+            std::fs::write(&path, text.replace(&template.to_string(), &id.to_string())).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_millis(last))
+                .unwrap();
+        }
+        // The template itself is the newest of them; it stays as a long session like the rest.
+        // A few sessions hold a rare word, and one is named after it.
+        for index in 0..3 {
+            let id = store.create(metadata()).unwrap().id;
+            store
+                .append(
+                    id,
+                    "message",
+                    json!({"type": "user", "payload": format!("where did zephyrine {index} go?")}),
+                )
+                .unwrap();
+        }
+        let bytes = std::fs::read_dir(store.session_path(template).parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum::<u64>();
+        eprintln!(
+            "{} sessions, {:.1} MB",
+            COPIES + 4,
+            bytes as f64 / 1_000_000.0
+        );
+        // What a search cost before: every session parsed and every visible text matched.
+        for query in ["zephyrine", "function", "missing phrase"] {
+            let started = std::time::Instant::now();
+            let matcher = RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(true)
+                .build()
+                .unwrap();
+            let mut found = 0;
+            for id in store.list_session_ids().unwrap() {
+                let snapshot = store.load_for_scan(id).unwrap();
+                for entry in snapshot.active_branch().unwrap() {
+                    if visible_text(entry).is_some_and(|(_, text)| matcher.is_match(&text)) {
+                        found += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "{query:>16}: {found:>4} hits in {:?} (parse everything)",
+                started.elapsed()
+            );
+        }
+        for query in ["zephyrine", "function", "missing phrase"] {
+            let started = std::time::Instant::now();
+            let hits = search_session_history(
+                &store,
+                directory.path(),
+                query,
+                DEFAULT_SESSION_SEARCH_LIMIT,
+                None,
+            )
+            .unwrap();
+            eprintln!(
+                "{query:>16}: {:>4} hits in {:?}",
+                hits.len(),
+                started.elapsed()
+            );
+        }
+        // The interactive page searches again on every pause in typing with one cache.
+        let mut cache = SessionSearchCache::default();
+        for query in ["t", "the", "the par", "the parser", "zephyrine", "missing"] {
+            let started = std::time::Instant::now();
+            let hits = search_session_history_cached(
+                &store,
+                directory.path(),
+                query,
+                DEFAULT_SESSION_SEARCH_LIMIT,
+                None,
+                &mut cache,
+            )
+            .unwrap();
+            eprintln!(
+                "{query:>16}: {:>4} hits in {:?} (typing, cached)",
+                hits.len(),
+                started.elapsed()
+            );
+        }
     }
 }

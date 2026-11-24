@@ -47,9 +47,22 @@ pub(crate) fn user_prompts_from_snapshot(
 pub(crate) fn transcript_from_snapshot(
     snapshot: &vanora_core::SessionSnapshot,
 ) -> Result<Transcript> {
+    Ok(transcript_from_entries(snapshot.active_branch()?, None).0)
+}
+
+/// The transcript of `entries`, a branch in order, laid out the way a resumed session shows it,
+/// and where `anchor` starts in its text when it is one of them.
+pub(crate) fn transcript_from_entries<'a>(
+    entries: impl IntoIterator<Item = &'a vanora_core::SessionEntry>,
+    anchor: Option<EntryId>,
+) -> (Transcript, Option<usize>) {
     let mut transcript = Transcript::default();
+    let mut anchor_at = None;
     let mut tool_names = std::collections::HashMap::new();
-    for entry in snapshot.active_branch()? {
+    for entry in entries {
+        if Some(entry.id) == anchor {
+            anchor_at = Some(transcript.text.len());
+        }
         if entry.kind == COMPACTION_ENTRY_KIND {
             append_compaction_summary(&mut transcript, entry);
             continue;
@@ -181,7 +194,7 @@ pub(crate) fn transcript_from_snapshot(
             _ => {}
         }
     }
-    Ok(transcript)
+    (transcript, anchor_at)
 }
 
 /// The `!` block a persisted user message replays: the structured payload written next to the

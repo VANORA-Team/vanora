@@ -151,10 +151,20 @@ pub(crate) fn tab_widths(tabs: &[Tab], width: usize) -> Vec<usize> {
     let title_cap = cap.saturating_sub(6).clamp(1, 18);
     tabs.iter()
         .map(|tab| {
-            let title_width = crate::display_width(&tab.title).max(1).min(title_cap);
+            let title_width = crate::display_width(shown_title(tab)).max(1).min(title_cap);
             6 + title_width
         })
         .collect()
+}
+
+/// The title a tab's label shows: the history search's name while the tab shows the search, so
+/// the tabs a picked match opened can be told from the tab they go back to.
+fn shown_title(tab: &Tab) -> &str {
+    if tab.app.history_search.is_some() {
+        "⌕ Search history"
+    } else {
+        &tab.title
+    }
 }
 
 fn compose_tab_window(
@@ -262,7 +272,7 @@ pub(crate) fn tab_strip(
         .map(|index| {
             let (glyph, glyph_token) = tab_status_glyph(&tabs[index], tick);
             render_tab_label(
-                &tabs[index].title,
+                shown_title(&tabs[index]),
                 glyph,
                 glyph_token,
                 index == selected,

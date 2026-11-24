@@ -605,6 +605,7 @@ pub(crate) fn place_loaded_resume(
     {
         finish_resume_loading(tabs, requester);
         *active_tab = position;
+        open_search_pick(tabs, requester, position, false);
         return;
     }
 
@@ -617,7 +618,36 @@ pub(crate) fn place_loaded_resume(
         mode.create_tab_from_resumed(*next_tab_id, loaded, event_tx.clone())
             .map_err(|error| format!("{error:#}"))
     });
+    let opened = placed.is_ok();
     place_resumed_tab(tabs, active_tab, next_tab_id, requester, placed);
+    if opened {
+        open_search_pick(tabs, requester, *active_tab, true);
+    } else if let Some(requesting) = tabs.iter_mut().find(|tab| tab.id == requester) {
+        requesting.app.search_open = None;
+    }
+}
+
+/// Opens the conversation search of the tab at `position` on the history search match the tab
+/// `requester` picked, when that tab is the pick's session. The search lands on the match once
+/// the tab is laid out (see `App::pending_search_anchor`). A tab opened for the pick goes back to
+/// the search on Esc at its root; a tab that was already open stays the reader's own.
+pub(crate) fn open_search_pick(tabs: &mut [Tab], requester: usize, position: usize, opened: bool) {
+    let Some(requesting) = tabs.iter_mut().find(|tab| tab.id == requester) else {
+        return;
+    };
+    let Some(pick) = requesting.app.search_open.take() else {
+        return;
+    };
+    let Some(tab) = tabs.get_mut(position) else {
+        return;
+    };
+    if tab.session_id != Some(pick.session_id) {
+        return;
+    }
+    input::open_transcript_search(&mut tab.app, &pick.query);
+    if opened {
+        tab.app.return_to_search = Some(requester);
+    }
 }
 
 pub(crate) fn existing_local_tab(tabs: &[Tab], id: Option<SessionId>) -> Option<usize> {

@@ -1032,6 +1032,17 @@ impl SessionStore {
         self.load_cached(id, true)
     }
 
+    /// Load a session for a one-off read, such as a search over every saved
+    /// session.
+    ///
+    /// A copy the parsed-snapshot cache already holds is reused, but a new
+    /// parse is not cached: the cache keeps only a few sessions, and a scan
+    /// over many would push out the snapshots that live sessions read again
+    /// and again.
+    pub fn load_for_scan(&self, id: SessionId) -> Result<Arc<SessionSnapshot>, SessionError> {
+        self.load_cached(id, false)
+    }
+
     fn load_cached(
         &self,
         id: SessionId,

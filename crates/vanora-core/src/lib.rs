@@ -178,8 +178,9 @@ pub use session_read::{
     SessionStatsTokens, SessionTokenSpeed, SessionTreeOrder,
 };
 pub use session_search::{
-    DEFAULT_SESSION_SEARCH_LIMIT, SessionSearchContext, SessionSearchEntry, SessionSearchHit,
-    SessionSearchRole, read_session_history_for_search, search_session_history,
+    DEFAULT_SESSION_SEARCH_LIMIT, SessionSearchCache, SessionSearchContext, SessionSearchEntry,
+    SessionSearchHit, SessionSearchRole, load_session_for_search, read_session_history_for_search,
+    search_branch, search_session_history, search_session_history_cached,
 };
 pub use session_tree::*;
 pub use settings::{

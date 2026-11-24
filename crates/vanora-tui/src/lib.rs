@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod commands;
+mod conversation;
 mod draw;
 mod events;
 mod history_search;
@@ -146,7 +147,7 @@ use vanora_tui_sdk::{FrameClock, main_screen};
 use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
 pub(crate) use draw::*;
-pub use history_search::run_history_search;
+pub use history_search::{HistoryPick, run_history_search};
 pub use pairing_qr::PairingQr;
 pub(crate) use pickers::{permission_settings, permission_settings_description};
 pub use run::{resume_local_session, run};

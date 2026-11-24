@@ -822,11 +822,10 @@ fn request_session_picker(
                         .filter(|summary| summary.last_message_at_ms.is_some())
                         .map(|summary| SessionPickerItem {
                             id: summary.id,
-                            name: summary
-                                .display_name
-                                .clone()
-                                .or(summary.first_message_preview)
-                                .unwrap_or_else(|| "(unnamed)".to_owned()),
+                            name: session_title(
+                                summary.display_name.clone(),
+                                summary.first_message_preview,
+                            ),
                             display_name: summary.display_name,
                             entries: summary.entry_count,
                             cwd: summary.cwd.map(PathBuf::from),
@@ -932,11 +931,10 @@ fn request_remote_session_picker(
                             .ok()
                             .map(|id| SessionPickerItem {
                                 id,
-                                name: item
-                                    .session_name
-                                    .clone()
-                                    .or(item.first_message_preview)
-                                    .unwrap_or_else(|| "(unnamed)".to_owned()),
+                                name: session_title(
+                                    item.session_name.clone(),
+                                    item.first_message_preview,
+                                ),
                                 display_name: item.session_name,
                                 entries: item.entry_count,
                                 cwd: None,
@@ -2845,6 +2843,47 @@ pub(crate) fn request_clipboard_paste(
 fn clipboard_copy_request(mut text: String, truncated: bool) -> (String, bool) {
     let clipped = truncate_clipboard_text(&mut text);
     (text, truncated || clipped)
+}
+
+/// What a finished copy of `text` reports, and whether it reached a clipboard. A copy the system
+/// clipboard refused goes to the terminal's clipboard through OSC 52 instead.
+pub(crate) fn clipboard_copy_outcome(
+    subject: &str,
+    text: &str,
+    truncated: bool,
+    system_error: Option<String>,
+) -> (String, bool) {
+    let truncation = |clipped: bool| {
+        if truncated || clipped {
+            " (truncated to 100 KB)"
+        } else {
+            ""
+        }
+    };
+    match system_error {
+        None => (
+            format!(
+                "Copied {subject} to the system clipboard{}",
+                truncation(false)
+            ),
+            true,
+        ),
+        Some(system_error) => match write_osc52_clipboard(text) {
+            Ok(osc_truncated) => (
+                format!(
+                    "Copied {subject} to the terminal clipboard (OSC 52){}",
+                    truncation(osc_truncated)
+                ),
+                true,
+            ),
+            Err(osc_error) => (
+                format!(
+                    "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}"
+                ),
+                false,
+            ),
+        },
+    }
 }
 
 pub(crate) fn spawn_clipboard_copy(

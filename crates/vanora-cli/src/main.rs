@@ -806,8 +806,8 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
         .session_store()
         .context("locate the session store")?;
     if browse {
-        if let Some(id) = vanora_tui::run_history_search(store, tool_dir.clone())? {
-            vanora_tui::resume_local_session(id, tool_dir, |directory| {
+        if let Some(pick) = vanora_tui::run_history_search(store, tool_dir.clone())? {
+            vanora_tui::resume_local_session(pick, tool_dir, |directory| {
                 Box::pin(remote_control::start_lan_and_invite(directory))
             })
             .await?;

@@ -1,6 +1,7 @@
 use super::*;
 
 mod frame_layout;
+mod history_tabs;
 mod key_dispatch;
 mod model_pickers;
 mod mouse_selection;
@@ -284,6 +285,21 @@ fn draw_frame_buffer(app: &App, tabs: &[Tab], width: u16, height: u16) -> ratatu
     let mut frame = terminal.get_frame();
     draw(app, tabs, 0, &mut frame, ImageProtocol::Off);
     frame.buffer_mut().clone()
+}
+
+/// Paints `app` as tab `active` of `tabs` and hands each frame back the way the frame loop does,
+/// until nothing is left to settle: an open search's matches, and a pending anchor's jump.
+fn settle_frames(app: &mut App, tabs: &[Tab], active: usize, width: u16, height: u16) {
+    let mut painted = conversation::PaintedScroll::default();
+    for _ in 0..4 {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("test terminal");
+        let mut frame = terminal.get_frame();
+        let mut rows = draw(app, tabs, active, &mut frame, ImageProtocol::Off);
+        if !conversation::after_frame(app, &mut rows, &mut painted) {
+            break;
+        }
+    }
 }
 
 /// An app whose transcript is long enough to scroll a 24-row window.

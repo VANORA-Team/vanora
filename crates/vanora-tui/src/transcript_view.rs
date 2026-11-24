@@ -55,6 +55,8 @@ pub(crate) struct DrawnRows {
     pub(crate) new_tab: Option<(u16, u16)>,
     /// The columns of the tab strip's local history search button.
     pub(crate) history_search: Option<(u16, u16)>,
+    /// The document row `App::pending_search_anchor` lies on, while one is pending.
+    pub(crate) anchor_row: Option<usize>,
     /// The status band's row and its click targets: the model, the path, the compaction icon,
     /// the cache rate, the token speed and the plan quota.
     pub(crate) band: Option<(u16, Vec<widgets::status_line::BandHit>)>,
@@ -185,6 +187,8 @@ pub(crate) struct TranscriptHitRows {
     pub(crate) revealed_scroll: Option<usize>,
     /// The screen rows of every tool card the window painted.
     pub(crate) tool_cards: Vec<ToolCardHit>,
+    /// The document row `App::pending_search_anchor` lies on, while one is pending.
+    pub(crate) anchor_row: Option<usize>,
 }
 
 /// The screen rows one tool card covers in a frame, so a press can focus it and the wheel can
@@ -607,7 +611,7 @@ impl TranscriptRows {
     }
 
     /// The blank columns in front of `document_row`.
-    fn pad_for(&self, document_row: usize) -> u16 {
+    pub(crate) fn pad_for(&self, document_row: usize) -> u16 {
         if document_row < self.prefix_rows {
             0
         } else {

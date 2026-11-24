@@ -383,6 +383,143 @@ fn preview_gallery() {
     let welcome = base_app();
     sections.push(("Welcome · 110×34", render(&welcome, 110, 34)));
 
+    // The history search: its results, grouped by session, and the viewer on one match.
+    {
+        use vanora_core::{EntryId, SessionId as Id, SessionSearchHit, SessionSearchRole as Role};
+        let now = crate::unix_now_ms();
+        let (retries, older) = (Id::new(), Id::new());
+        // The session the viewer opens, saved the way a conversation saves it.
+        let directory = tempfile::tempdir().unwrap();
+        let store = vanora_core::SessionStore::project(directory.path());
+        let footer = store
+            .create(vanora_core::SessionMetadata::new(serde_json::json!({
+                "cwd": directory.path(),
+                "name": "Even out the footer gap",
+            })))
+            .unwrap()
+            .id;
+        let append = |data: serde_json::Value| store.append(footer, "message", data).unwrap().id;
+        let user = |text: &str| serde_json::json!({"type": "user", "payload": text});
+        append(user("The status band looks uneven at 80 columns."));
+        append(serde_json::json!({"type": "assistant", "payload": {
+            "text": "Let me look at how the band lays out its segments.",
+            "tool_calls": [{"id": "read1", "name": "read",
+                "input": {"path": "src/widgets/status_line.rs"}}],
+        }}));
+        append(serde_json::json!({"type": "tool_result", "payload": {
+            "id": "read1",
+            "content": "pub(crate) const MIN_GAP: usize = 2;\nfn gauge_spans(app: &App) -> Vec<Span> {",
+        }}));
+        append(user("Can you make the footer gap the same on every row?"));
+        let picked = append(serde_json::json!({"type": "assistant", "payload": {"text":
+            "The **footer gap** was two columns because the band added its own padding on top \
+             of the separator's.\n\n- It now uses one `MIN_GAP` constant\n- The narrow terminal \
+             test checks every row"}}));
+        append(user("Great. Now run the whole crate's tests."));
+        append(serde_json::json!({"type": "assistant", "payload": {"text":
+            "All 909 tests pass, and the footer gap is one column on every row."}}));
+
+        // Named sessions are titled by their name, the others by their first message, as
+        // `/resume` lists them.
+        let hit = |session, title: (Option<&str>, &str), role, minutes: u64, snippet: &str| {
+            SessionSearchHit {
+                session_id: session,
+                entry_id: if session == footer {
+                    picked
+                } else {
+                    EntryId::new()
+                },
+                session_name: title.0.map(str::to_owned),
+                session_preview: Some(title.1.to_owned()),
+                created_at_ms: now - minutes * 60_000,
+                role,
+                snippet: snippet.to_owned(),
+            }
+        };
+        let footer_title = (
+            Some("Even out the footer gap"),
+            "The status band looks uneven at 80 columns.",
+        );
+        let hits = vec![
+            hit(
+                footer,
+                footer_title,
+                Role::Title,
+                12,
+                "Even out the footer gap",
+            ),
+            hit(
+                footer,
+                footer_title,
+                Role::User,
+                14,
+                "can you make the footer gap the same on every row?",
+            ),
+            hit(
+                footer,
+                footer_title,
+                Role::Assistant,
+                13,
+                "…the footer gap was two columns because the band added its own padding, so it now uses one MIN_GAP constant…",
+            ),
+            hit(
+                retries,
+                (
+                    None,
+                    "why does the Codex retry banner jump on narrow terminals?",
+                ),
+                Role::Assistant,
+                26 * 60,
+                "…kept the footer gap out of this change; the retry banner reuses the same spacing…",
+            ),
+            hit(
+                older,
+                (None, "rework the status band"),
+                Role::Compaction,
+                6 * 24 * 60,
+                "Summary: the footer gap and the status band were reworked; tests cover narrow terminals…",
+            ),
+        ];
+        let search_app = || {
+            let mut app = base_app();
+            app.history_search = Some(crate::history_search::Browser::preview(
+                "~/codes/vanora",
+                "footer gap",
+                hits.clone(),
+            ));
+            app
+        };
+        // The search's tab, and the tab the picked match opened beside it.
+        let mut session_tab = preview_tab(test_app());
+        session_tab.title = "Even out the footer gap".to_owned();
+        let tabs = vec![preview_tab(search_app()), session_tab];
+        let screen = |app: &App, active: usize| {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(110, 24)).expect("test terminal");
+            let mut frame = terminal.get_frame();
+            draw(app, &tabs, active, &mut frame, ImageProtocol::Off);
+            frame.buffer_mut().clone()
+        };
+        sections.push(("History search results · 110×24", screen(&search_app(), 0)));
+
+        // The picked match opens like a resumed session, with the conversation search open on the
+        // query and moved to the match.
+        let snapshot = store.load(footer).unwrap();
+        let (history, anchor_at) =
+            transcript_from_entries(snapshot.active_branch().unwrap(), Some(picked));
+        let mut opened = base_app();
+        opened.pending_search_anchor = opened
+            .transcript
+            .merge_history_after_header_at(history, anchor_at);
+        input::open_transcript_search(&mut opened, "footer gap");
+        opened.return_to_search = Some(tabs[0].id);
+        settle_frames(&mut opened, &tabs, 1, 110, 24);
+        sections.push((
+            "A picked match in its session's tab · 110×24",
+            screen(&opened, 1),
+        ));
+    }
+
     // Vix's poses, each caught at its moment: a blink, a glance while the agent works, and an ear
     // flick while the tab waits.
     for (title, state, at) in [

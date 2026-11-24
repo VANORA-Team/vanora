@@ -276,6 +276,9 @@ pub(crate) struct LoadedLocalSession {
     pub(crate) session: AgentSession,
     pub(crate) settings: SessionSettings,
     pub(crate) transcript: Transcript,
+    /// Where the entry the resume was asked to land on starts in `transcript`'s text, when it is
+    /// on the branch the session resumes.
+    pub(crate) anchor_at: Option<usize>,
     pub(crate) prompts: Vec<String>,
     pub(crate) provider: ProviderKind,
     pub(crate) api: Option<ProviderApi>,
@@ -299,6 +302,7 @@ impl LocalSessionMode {
         &self,
         snapshot: vanora_core::SessionSnapshot,
         new_branch: bool,
+        anchor: Option<EntryId>,
     ) -> Result<LoadedLocalSession> {
         let mut settings = self.settings.clone();
         let mut config = settings.run_config();
@@ -364,7 +368,8 @@ impl LocalSessionMode {
             }
             let (provider, api, model) =
                 (config.provider.clone(), config.api, config.model.clone());
-            let transcript = transcript_from_snapshot(&snapshot)?;
+            let (transcript, anchor_at) =
+                transcript_from_entries(snapshot.active_branch()?, anchor);
             let prompts = user_prompts_from_snapshot(&snapshot)?;
             let mut session = if new_branch {
                 AgentSession::start_branch(config, settings.store.clone(), snapshot)?
@@ -382,6 +387,7 @@ impl LocalSessionMode {
                 api,
                 model,
                 transcript,
+                anchor_at,
                 prompts,
             })
         })
@@ -453,9 +459,11 @@ impl SessionMode {
     }
 
     /// Read the branch snapshot off the input loop and restore its provider and project settings.
+    /// `anchor` names the entry the tab should land on, for [`LoadedLocalSession::anchor_at`].
     pub(crate) async fn load_resumed_session(
         &self,
         target: SessionResumeTarget,
+        anchor: Option<EntryId>,
     ) -> Result<LoadedLocalSession> {
         let Self::Local(local) = self else {
             bail!("resume is not available for remote tabs");
@@ -473,7 +481,7 @@ impl SessionMode {
             store.load(session_id).map_err(anyhow::Error::from)
         })
         .await??;
-        local.resume_snapshot(snapshot, false).await
+        local.resume_snapshot(snapshot, false, anchor).await
     }
 
     /// Loads a selected history or resolves an ID prefix off the input loop.
@@ -482,6 +490,20 @@ impl SessionMode {
         tabs: &mut [Tab],
         active_tab: &mut usize,
         target: SessionResumeTarget,
+        next_tab_id: &mut usize,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        self.request_resume_at(tabs, active_tab, target, None, next_tab_id, event_tx);
+    }
+
+    /// [`SessionMode::request_resume`] that lands the new tab on entry `anchor`: its transcript
+    /// says where the entry starts, for the conversation search to move to.
+    pub(crate) fn request_resume_at(
+        &self,
+        tabs: &mut [Tab],
+        active_tab: &mut usize,
+        target: SessionResumeTarget,
+        anchor: Option<EntryId>,
         next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
@@ -508,7 +530,7 @@ impl SessionMode {
                 let reservation = local.pending_sessions.reserve(target);
                 tokio::spawn(async move {
                     let result = mode
-                        .load_resumed_session(reservation.as_ref().clone())
+                        .load_resumed_session(reservation.as_ref().clone(), anchor)
                         .await
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send((
@@ -548,9 +570,12 @@ impl SessionMode {
                     keymap: local.keymap.clone(),
                     event_tx,
                 });
-                tab.app
+                // The entry the resume was asked to land on keeps its place through the merge,
+                // so the conversation search can move to it once the tab is laid out.
+                tab.app.pending_search_anchor = tab
+                    .app
                     .transcript
-                    .merge_history_after_header(loaded.transcript);
+                    .merge_history_after_header_at(loaded.transcript, loaded.anchor_at);
                 for prompt in loaded.prompts {
                     tab.app.add_prompt_history(&prompt);
                 }
@@ -620,7 +645,7 @@ impl SessionMode {
             store.prepare_branch(source_id, at, branch_id, None)
         })
         .await??;
-        local.resume_snapshot(branch, true).await
+        local.resume_snapshot(branch, true, None).await
     }
 }
 

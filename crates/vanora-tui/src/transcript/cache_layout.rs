@@ -579,6 +579,19 @@ impl RenderedTranscript<'_> {
         self.user_prompt_lines
     }
 
+    /// The first transcript line of the block that holds byte `offset` of the transcript text,
+    /// or of the block after it when the offset falls between blocks.
+    pub(crate) fn line_at_text(&self, offset: usize) -> usize {
+        let block = self
+            .blocks
+            .partition_point(|block| block.text_end <= offset);
+        self.line_starts
+            .get(block)
+            .or(self.line_starts.last())
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Transcript lines each thinking run occupies, in transcript order.
     pub(crate) fn thinking_hit_lines(&self) -> &[(usize, usize)] {
         self.thinking_hit_lines

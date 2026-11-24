@@ -1683,7 +1683,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         },
     }));
     let loaded = mode
-        .load_resumed_session(SessionResumeTarget::Id(session.id))
+        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
         .await
         .unwrap();
     assert_eq!(loaded.session.model_info().unwrap()["id"], "gpt-4o-mini");
@@ -1737,7 +1737,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     tabs[active].app.state = RunState::Editing;
 
     let loaded_again = mode
-        .load_resumed_session(SessionResumeTarget::Id(session.id))
+        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
         .await
         .unwrap();
     active = 0;
@@ -1785,7 +1785,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         &mut VecDeque::new(),
     );
     let error = mode
-        .load_resumed_session(SessionResumeTarget::Id(session.id))
+        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
         .await
         .err()
         .expect("a detached worker still owns the session");

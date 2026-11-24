@@ -328,6 +328,17 @@ pub(crate) struct App {
     pub(crate) history_search: Option<history_search::Browser>,
     /// Set when the search opens before the frame that reports the text it matches against.
     pub(crate) search_pending_refresh: bool,
+    /// The search match the last left press landed inside, by index, which the release makes the
+    /// current match when the press stayed a click rather than becoming a drag.
+    pub(crate) search_match_press: Option<usize>,
+    /// Where in the transcript's text the open search should land once a frame has laid it out:
+    /// the first match at or after this point becomes the current one.
+    pub(crate) pending_search_anchor: Option<usize>,
+    /// The history search match this tab asked to open, until its session's tab is placed.
+    pub(crate) search_open: Option<history_search::HistoryPick>,
+    /// The id of the tab whose history search opened this tab. Esc at this tab's root view closes
+    /// it and returns there.
+    pub(crate) return_to_search: Option<usize>,
     /// The plain text of every transcript document row the last painted frame drew from, which is
     /// what an open search matches against.
     pub(crate) last_transcript_text: TranscriptText,
@@ -646,6 +657,10 @@ impl App {
             search: None,
             history_search: None,
             search_pending_refresh: false,
+            search_match_press: None,
+            pending_search_anchor: None,
+            search_open: None,
+            return_to_search: None,
             last_transcript_text: TranscriptText::default(),
             debug_log_pending: false,
             document_rows: 0,

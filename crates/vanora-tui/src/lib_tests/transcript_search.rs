@@ -478,11 +478,15 @@ fn a_left_press_on_a_search_button_steps_the_matches() {
     };
 
     let on_next = mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 24);
-    assert!(run::search_button_press(&mut app, &hits, on_next));
+    assert!(conversation::search_button_press(&mut app, &hits, on_next));
     assert_eq!(search(&app).current, 1, "the press steps to the next match");
 
     let on_previous = mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 12);
-    assert!(run::search_button_press(&mut app, &hits, on_previous));
+    assert!(conversation::search_button_press(
+        &mut app,
+        &hits,
+        on_previous
+    ));
     assert_eq!(
         search(&app).current,
         0,
@@ -496,7 +500,7 @@ fn a_left_press_on_a_search_button_steps_the_matches() {
         mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 12),
     ] {
         assert!(
-            !run::search_button_press(&mut app, &hits, beside),
+            !conversation::search_button_press(&mut app, &hits, beside),
             "{beside:?} is no button, so the press belongs to the transcript"
         );
     }
@@ -504,7 +508,7 @@ fn a_left_press_on_a_search_button_steps_the_matches() {
 
     app.search = None;
     assert!(
-        !run::search_button_press(&mut app, &hits, on_next),
+        !conversation::search_button_press(&mut app, &hits, on_next),
         "a closed search leaves the press to whatever replaced the box"
     );
 }
@@ -995,32 +999,30 @@ fn the_open_search_highlights_only_the_matched_columns_and_the_current_one_stron
             .rows(),
         ["alpha", "beta", "alphabet"]
     );
-    let match_bg = theme::bg("searchMatchBg")
-        .bg
-        .expect("the searchMatchBg token has a background");
+    let match_bg = crate::selection::SEARCH_MATCH_BG;
     assert_eq!(
         buffer[(1, 0)].bg,
         match_bg,
-        "the first matched column is highlighted"
+        "the first matched column is on yellow"
     );
     assert_eq!(
         buffer[(3, 0)].bg,
         match_bg,
-        "the last matched column is highlighted"
+        "the last matched column is on yellow"
+    );
+    assert_eq!(
+        buffer[(1, 0)].fg,
+        crate::selection::SEARCH_MATCH_TEXT,
+        "a match's text is dark enough to read on yellow"
     );
     assert!(
-        buffer[(1, 0)].modifier.contains(Modifier::UNDERLINED)
-            && !buffer[(1, 0)].modifier.contains(Modifier::BOLD),
-        "a non-current match is underlined but not bold"
+        !buffer[(1, 0)].modifier.contains(Modifier::BOLD),
+        "a match other than the current one is not bold"
     );
     assert_ne!(
         buffer[(4, 0)].bg,
         match_bg,
         "a column past the match keeps its own style"
-    );
-    assert!(
-        !buffer[(4, 0)].modifier.contains(Modifier::UNDERLINED),
-        "a column past the match is not underlined"
     );
     assert_ne!(
         buffer[(0, 0)].bg,
@@ -1029,15 +1031,13 @@ fn the_open_search_highlights_only_the_matched_columns_and_the_current_one_stron
     );
     assert_eq!(
         buffer[(1, 2)].bg,
-        match_bg,
-        "the current match is highlighted"
+        crate::selection::SEARCH_CURRENT_BG,
+        "the current match is on orange"
     );
     assert!(
-        buffer[(1, 2)]
-            .modifier
-            .contains(Modifier::BOLD | Modifier::REVERSED)
-            && !buffer[(1, 2)].modifier.contains(Modifier::UNDERLINED),
-        "the current match is bold and inverse"
+        buffer[(1, 2)].modifier.contains(Modifier::BOLD)
+            && !buffer[(1, 2)].modifier.contains(Modifier::REVERSED),
+        "the current match is bold, and keeps its colours the right way round"
     );
     assert_ne!(
         buffer[(1, 1)].bg,

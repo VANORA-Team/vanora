@@ -814,6 +814,7 @@ impl AgentSession {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(&crate::goal::goal_context(goal));
         }
+        // The same tools a turn offers, session search included, so the prefix matches its cache.
         let tools = agent::current_model_tool_specs(
             &self.messages,
             &self.mcp,

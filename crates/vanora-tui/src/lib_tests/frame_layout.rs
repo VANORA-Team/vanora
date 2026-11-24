@@ -63,12 +63,24 @@ fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
         ImageProtocol::Off,
     );
     let (_, new_tab_end) = drawn.new_tab.unwrap();
-    let (history_start, _) = drawn.history_search.unwrap();
-    assert_eq!(history_start, new_tab_end + 1);
-    assert!(row_symbols(frame.buffer_mut(), 0).contains("+  Search history"));
+    let (history_start, history_end) = drawn.history_search.unwrap();
+    assert!(
+        history_start > new_tab_end + 1,
+        "the button stands apart from the tabs"
+    );
+    let strip = row_symbols(frame.buffer_mut(), 0);
+    assert!(
+        strip.trim_end().ends_with("⌕ Search history"),
+        "the button sits at the right end of the strip: {strip:?}"
+    );
+    assert_eq!(
+        usize::from(history_end) + 2,
+        80,
+        "the click target covers the label and leaves the last column"
+    );
 
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    history_search::open(&mut tab, &event_tx);
+    history_search::open(&mut tab, &event_tx, "");
     let mut frame = terminal.get_frame();
     let drawn = draw(
         &tab.app,
@@ -77,8 +89,12 @@ fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
         &mut frame,
         ImageProtocol::Off,
     );
+    // The page is the tab's: the tab strip stays above it, the tab is titled after the search,
+    // and the strip has no button to open the search the tab already shows.
     assert!(drawn.history_search.is_none());
-    assert!(row_symbols(frame.buffer_mut(), 0).starts_with("Session History"));
+    assert_eq!(drawn.tabs.len(), 1, "the strip's tabs still take presses");
+    assert!(row_symbols(frame.buffer_mut(), 0).contains("⌕ Search history"));
+    assert!(row_symbols(frame.buffer_mut(), 1).starts_with(" ⌕ Search history · "));
     assert_eq!(tab.app.prompt, "Keep this draft");
 }
 

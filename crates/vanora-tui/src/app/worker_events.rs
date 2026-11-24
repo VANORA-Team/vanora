@@ -1100,37 +1100,8 @@ impl App {
                     ClipboardCopySource::LanPairingCode => "LAN pairing code",
                     ClipboardCopySource::ImSetup(label) => label,
                 };
-                let truncation = |clipped: bool| {
-                    if truncated || clipped {
-                        " (truncated to 100 KB)"
-                    } else {
-                        ""
-                    }
-                };
-                let (status, copied) = match system_error {
-                    None => (
-                        format!(
-                            "Copied {subject} to the system clipboard{}",
-                            truncation(false)
-                        ),
-                        true,
-                    ),
-                    Some(system_error) => match write_osc52_clipboard(&text) {
-                        Ok(osc_truncated) => (
-                            format!(
-                                "Copied {subject} to the terminal clipboard (OSC 52){}",
-                                truncation(osc_truncated)
-                            ),
-                            true,
-                        ),
-                        Err(osc_error) => (
-                            format!(
-                                "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}"
-                            ),
-                            false,
-                        ),
-                    },
-                };
+                let (status, copied) =
+                    clipboard_copy_outcome(subject, &text, truncated, system_error);
                 self.report_clipboard_copy(status, copied);
             }
             UiEvent::RemoteHistoryLoaded(history) => {

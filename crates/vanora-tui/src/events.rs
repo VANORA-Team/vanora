@@ -712,6 +712,8 @@ pub(crate) enum Action {
     },
     Suspend,
     CloseTab,
+    /// Close a tab the history search opened and go back to the search's tab.
+    ReturnToSearch,
     NextTab,
     PreviousTab,
     CycleModel(ModelCycleDirection),

@@ -750,6 +750,12 @@ fn scroll_to_transcript_search_match(app: &mut App) {
     app.freeze_transcript_scroll();
 }
 
+/// Scrolls the transcript so document row `row` sits in the middle of the window.
+pub(crate) fn center_transcript_row(app: &mut App, row: usize) {
+    app.scroll_from_bottom = transcript_center_offset(app, row);
+    app.freeze_transcript_scroll();
+}
+
 /// The `scroll_from_bottom` that puts document row `row` in the middle of the transcript window.
 fn transcript_center_offset(app: &App, row: usize) -> usize {
     let total = app.document_rows;
@@ -796,6 +802,29 @@ fn refresh_transcript_search_if_ready(app: &mut App) {
     refresh_transcript_search(app);
 }
 
+/// Opens the transcript search on `query`.
+///
+/// The text a search matches against is reported by the frame that paints it while the search is
+/// open, so the first match set is computed right after that frame.
+pub(crate) fn open_transcript_search(app: &mut App, query: &str) {
+    let mut search = TranscriptSearch::new();
+    search.editor = LineEditor::at_end(sanitize_single_line(query.trim()));
+    app.search = Some(search);
+    app.search_pending_refresh = true;
+}
+
+/// Makes match `index` of the open search the current one and brings it to the middle of the
+/// window.
+pub(crate) fn select_transcript_search_match(app: &mut App, index: usize) {
+    if let Some(search) = app.search.as_mut() {
+        if index >= search.matches.len() {
+            return;
+        }
+        search.current = index;
+    }
+    scroll_to_transcript_search_match(app);
+}
+
 /// Moves the open search to the next match, wrapping at the ends.
 pub(crate) fn step_transcript_search(app: &mut App, forward: bool) {
     if let Some(search) = app.search.as_mut() {
@@ -831,7 +860,11 @@ pub(crate) fn insert_transcript_search_paste(app: &mut App, text: &str) {
 /// The search owns every key: it edits the query and walks the matches, and nothing types into the
 /// prompt editor. The prompt keeps its draft for when the search closes. Reopening the search
 /// closes it, so the search key toggles like pi's.
-fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &KeyEvent) -> Action {
+pub(crate) fn handle_transcript_search_key(
+    app: &mut App,
+    keymap: &keymap::Keymap,
+    key: &KeyEvent,
+) -> Action {
     if keymap.matches(key, keymap::ALT_SCREEN_SEARCH)
         || keymap.matches(key, keymap::ALT_SCREEN_SEARCH_CLOSE)
         || key.code == KeyCode::Esc
@@ -930,7 +963,11 @@ pub(crate) fn edit_query_line(
 /// The page steps use the transcript rows of the last painted frame with the four-row overlap pi
 /// keeps, and the prompt jumps the user prompt rows of that frame; the search keys run their own
 /// handler, which scrolls to the selected occurrence.
-fn alt_screen_scroll(app: &App, keymap: &keymap::Keymap, key: &KeyEvent) -> Option<usize> {
+pub(crate) fn alt_screen_scroll(
+    app: &App,
+    keymap: &keymap::Keymap,
+    key: &KeyEvent,
+) -> Option<usize> {
     let rows = app.transcript_rows.max(1);
     let page = rows.saturating_sub(4).max(1);
     let scroll = app.scroll_from_bottom;
@@ -2398,10 +2435,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // Pi opens the transcript search from the plain editor and its scroll panels, but a picker or
     // an interruption panel keeps the key for itself.
     if prompt_editor_active(app) && keymap.matches(&key, keymap::ALT_SCREEN_SEARCH) {
-        app.search = Some(TranscriptSearch::new());
-        // The text a search matches against is reported by the frame that paints it while the
-        // search is open, so the first match set is computed right after that frame.
-        app.search_pending_refresh = true;
+        open_transcript_search(app, "");
         return Action::None;
     }
     if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -4684,6 +4718,15 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         app.clear_prompt_draft();
                         app.status = "Session rename cancelled".to_owned();
                         return Action::None;
+                    }
+                    // A tab the history search opened goes back to the search from its root view:
+                    // every panel, picker and search box above it took Esc before this point, no
+                    // run is going, and there is no draft to lose.
+                    if app.return_to_search.is_some()
+                        && app.prompt.is_empty()
+                        && app.pending_images.is_empty()
+                    {
+                        return Action::ReturnToSearch;
                     }
                     if app.prompt.is_empty() && app.pending_images.is_empty() {
                         let now = Instant::now();

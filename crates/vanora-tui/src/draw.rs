@@ -248,6 +248,105 @@ pub(crate) fn overlay_rows_starts(
     (wrapped, starts)
 }
 
+/// The columns of the tab strip a press reaches.
+pub(crate) struct TabStripHits {
+    pub(crate) tabs: Vec<TabHit>,
+    /// The `+` that opens a new session.
+    pub(crate) new_tab: Option<(u16, u16)>,
+    /// The button that opens the history search.
+    pub(crate) history_search: Option<(u16, u16)>,
+}
+
+/// Paints the tab strip on row 0 and returns the columns a press reaches: each tab's, the `+`
+/// that opens a new session, and the button that opens the history search, kept apart at the
+/// right end the way a toolbar keeps its tools. A tab already showing the search has no button.
+pub(crate) fn paint_tab_strip(
+    frame: &mut Frame,
+    app: &App,
+    tabs: &[Tab],
+    active_tab: usize,
+    width: usize,
+) -> TabStripHits {
+    const HISTORY_ICON: &str = "⌕ ";
+    const HISTORY_LABEL: &str = "Search history";
+    let history_width = display_width(HISTORY_ICON) + display_width(HISTORY_LABEL) + 1;
+    let show_history = width >= history_width + 10
+        && app.history_search.is_none()
+        && tabs
+            .get(active_tab)
+            .is_some_and(|tab| tab.session_store.is_some());
+    let tab_width = if show_history {
+        width - history_width - 1
+    } else {
+        width
+    };
+    let (mut tab_strip, tab_hits, new_tab) =
+        widgets::tab_strip::tab_strip(tabs, active_tab, tab_width, app.spinner_frame);
+    let history_search = show_history.then(|| {
+        let start = width - history_width;
+        let gap = start.saturating_sub(text::line_width(&tab_strip));
+        tab_strip.spans.push(text::plain(" ".repeat(gap)));
+        tab_strip
+            .spans
+            .push(text::span(theme::fg("accent"), HISTORY_ICON));
+        tab_strip
+            .spans
+            .push(text::span(theme::fg("muted"), HISTORY_LABEL));
+        tab_strip.spans.push(text::plain(" "));
+        (start as u16, (start + history_width - 2) as u16)
+    });
+    paint_line(frame, 0, tab_strip);
+    TabStripHits {
+        tabs: tab_hits,
+        new_tab,
+        history_search,
+    }
+}
+
+/// The layout the conversation view asks of `app`'s transcript at `width` columns.
+pub(crate) fn conversation_request<'a>(
+    app: &'a App,
+    width: usize,
+    tool_details_key: &'a str,
+) -> TranscriptRenderRequest<'a> {
+    TranscriptRenderRequest {
+        expanded: &app.expanded_tool_details,
+        all_tool_details_expanded: app.all_tool_details_expanded,
+        focused: app.focused_tool_detail_id(),
+        width,
+        workspace_root: app.workspace_root.as_deref(),
+        hide_thinking: !app.show_thinking_blocks,
+        toggled_thinking: &app.toggled_thinking_runs,
+        summary_cards_expanded: app.summary_cards_expanded,
+        toggled_summary_cards: &app.toggled_summary_cards,
+        tool_details_key,
+    }
+}
+
+/// Paints `app`'s conversation into `window` the way the main view does, with `prefix` opening
+/// the document and `extra` closing it.
+pub(crate) fn draw_conversation(
+    frame: &mut Frame,
+    app: &App,
+    prefix: Vec<Line<'static>>,
+    extra: Vec<Line<'static>>,
+    width: usize,
+    window: TranscriptWindow,
+) -> TranscriptHitRows {
+    let tool_details_key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
+    let request = conversation_request(app, width, &tool_details_key);
+    app.transcript.with_rendered(&request, |rendered| {
+        let lines = TranscriptLines::with_cached(prefix, rendered, extra);
+        let mut hits = draw_transcript_lines(frame, app, &lines, Some(rendered), window);
+        // The document row a pending search anchor landed on, for the frame loop to move the
+        // search there.
+        hits.anchor_row = app
+            .pending_search_anchor
+            .map(|offset| lines.document_line(rendered.line_at_text(offset)));
+        hits
+    })
+}
+
 /// Paints one transcript line into its screen row, with the output padding in front of it.
 pub(crate) fn draw_transcript_lines(
     frame: &mut Frame,
@@ -674,8 +773,17 @@ pub(crate) fn draw(
     image_protocol: ImageProtocol,
 ) -> DrawnRows {
     if let Some(browser) = &app.history_search {
-        browser.draw(frame);
-        return DrawnRows::default();
+        // The search is the tab's page: the tab strip stays above it, so the tabs a picked match
+        // opened are a press or a tab key away.
+        let width = usize::from(frame.area().width.max(1));
+        let strip = paint_tab_strip(frame, app, tabs, active_tab, width);
+        browser.draw(frame, 1);
+        return DrawnRows {
+            tabs: strip.tabs,
+            new_tab: strip.new_tab,
+            history_search: strip.history_search,
+            ..DrawnRows::default()
+        };
     }
     if hosts::draw_invitation(app, frame) {
         return DrawnRows::default();
@@ -899,28 +1007,11 @@ pub(crate) fn draw(
     // The transcript runs down to the row above the docked panel or the queued messages; the working
     // row and the status band follow them directly.
     let chat_bottom_row = dock_overlay_start_row.saturating_sub(1);
-    let keymap = app.keymap.current();
-    const HISTORY_LABEL: &str = "  Search history";
-    let history_width = display_width(HISTORY_LABEL);
-    let show_history = safe_width >= history_width + 10
-        && tabs
-            .get(active_tab)
-            .is_some_and(|tab| tab.session_store.is_some());
-    let tab_width = if show_history {
-        safe_width - history_width
-    } else {
-        safe_width
-    };
-    let (mut tab_strip, tab_hits, new_tab) =
-        widgets::tab_strip::tab_strip(tabs, active_tab, tab_width, app.spinner_frame);
-    let history_search = show_history.then(|| {
-        let start = text::line_width(&tab_strip);
-        tab_strip
-            .spans
-            .push(text::span(theme::fg("accent"), HISTORY_LABEL));
-        (start as u16, (start + history_width - 1) as u16)
-    });
-    paint_line(frame, 0, tab_strip);
+    let TabStripHits {
+        tabs: tab_hits,
+        new_tab,
+        history_search,
+    } = paint_tab_strip(frame, app, tabs, active_tab, safe_width);
     let document_prefix = document_opening(app, output_width);
     // The transcript owns the rows between the tab strip and the dock.
     let output_rows = chat_bottom_row
@@ -1066,65 +1157,39 @@ pub(crate) fn draw(
             },
         )
     } else {
-        let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
-        let request = TranscriptRenderRequest {
-            expanded: &app.expanded_tool_details,
-            all_tool_details_expanded: app.all_tool_details_expanded,
-            focused: app.focused_tool_detail_id(),
-            width: output_width,
-            workspace_root: app.workspace_root.as_deref(),
-            hide_thinking: !app.show_thinking_blocks,
-            toggled_thinking: &app.toggled_thinking_runs,
-            summary_cards_expanded: app.summary_cards_expanded,
-            toggled_summary_cards: &app.toggled_summary_cards,
-            tool_details_key: &tool_details_key,
-        };
-        let mut rows = TranscriptHitRows::default();
-        app.transcript.with_rendered(&request, |rendered| {
-            let overlay_lines = overlay_lines(
-                &widgets::overlays::transcript_document(
-                    app,
-                    u16::try_from(output_width).unwrap_or(u16::MAX),
-                ),
-                output_width,
-            );
-            let lines = TranscriptLines::with_cached(document_prefix, rendered, overlay_lines);
-            rows = draw_transcript_lines(
-                frame,
+        let overlay_lines = overlay_lines(
+            &widgets::overlays::transcript_document(
                 app,
-                &lines,
-                Some(rendered),
-                TranscriptWindow {
-                    start_row: transcript_start,
-                    rows: output_rows,
-                    left_pad: output_padding,
-                    image_protocol,
-                    selectable: !app.transcript_overlay_blocks_selection(),
-                },
-            );
-        });
-        rows
+                u16::try_from(output_width).unwrap_or(u16::MAX),
+            ),
+            output_width,
+        );
+        draw_conversation(
+            frame,
+            app,
+            document_prefix,
+            overlay_lines,
+            output_width,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+                selectable: !app.transcript_overlay_blocks_selection(),
+            },
+        )
     };
-    let tool_detail_rows = hits.tool_details;
-    let thinking_run_rows = hits.thinking_runs;
-    let summary_card_rows = hits.summary_cards;
-    let images = hits.images;
-    let transcript_rows = hits.transcript;
-    let hyperlinks = hits.hyperlinks;
-    let transcript_text = hits.transcript_text;
-    let user_prompt_rows = hits.user_prompts;
-    let selection_expired = hits.selection_expired;
-    let revealed_scroll = hits.revealed_scroll;
-    let tool_cards = hits.tool_cards;
-    let jump_to_latest = hits
-        .jump_to_latest_row
-        .and_then(|row| paint_jump_to_latest(frame, app, row, output_padding, output_width));
-    let search_buttons = app
-        .search
-        .as_ref()
-        .map_or_else(SearchButtonHits::default, |search| {
-            paint_search_box(frame, app, search, safe_width)
-        });
+    // The jump-to-latest label and the search box sit over the window, as in every conversation
+    // view; see `conversation::finish_frame`.
+    let conversation = conversation::finish_frame(
+        frame,
+        app,
+        hits,
+        output_padding,
+        output_width,
+        safe_width,
+        output_rows,
+    );
 
     // The dock clips an open picker from the bottom: a panel taller than the rows left above the
     // editor keeps its first rows instead of painting over the footer.
@@ -1287,24 +1352,9 @@ pub(crate) fn draw(
         }
     }
     DrawnRows {
-        tool_details: tool_detail_rows,
-        thinking_runs: thinking_run_rows,
-        summary_cards: summary_card_rows,
-        images,
         tabs: tab_hits,
-        transcript: transcript_rows,
-        hyperlinks,
         picker: picker_hits,
         editor_input: prompt_input,
-        jump_to_latest,
-        search_buttons,
-        painted_rows: output_rows,
-        document_rows: hits.document_rows,
-        transcript_text,
-        user_prompt_rows,
-        selection_expired,
-        revealed_scroll,
-        tool_cards,
         autocomplete: autocomplete_hits,
         plan_rule: (plan_rows > 0).then(|| plan_start_row.min(usize::from(u16::MAX)) as u16),
         side_question: (side_question_rows > 0).then(|| {
@@ -1314,5 +1364,6 @@ pub(crate) fn draw(
         new_tab,
         history_search,
         band: band_hits,
+        ..conversation
     }
 }

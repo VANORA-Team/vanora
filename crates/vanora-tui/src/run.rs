@@ -150,27 +150,6 @@ pub(crate) fn set_install_telemetry(
     }
 }
 
-/// Steps the open search when a left press lands on one of the search box's navigation buttons,
-/// and reports whether the press was a button's, so the transcript press starts no selection.
-///
-/// The frame that painted the box reported the cells, so a press that lands there steps the same
-/// way the search's own keys do; a box the last frame painted and that has since closed leaves the
-/// press to whatever replaced it.
-pub(crate) fn search_button_press(
-    app: &mut App,
-    hits: &SearchButtonHits,
-    mouse: MouseEvent,
-) -> bool {
-    let Some(button) = hits.at(mouse) else {
-        return false;
-    };
-    if app.search.is_none() {
-        return false;
-    }
-    step_transcript_search(app, button == SearchButton::Next);
-    true
-}
-
 /// Rewrites `--daemon` into the remote path it stands for: the daemon's URL and
 /// owner token as `--server` and `--server-token`, with a new session unless the
 /// user chose one.
@@ -228,22 +207,27 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
 }
 
 pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
-    run_with_args(Args::parse(), start_lan_host).await
+    run_with_args(Args::parse(), start_lan_host, None).await
 }
 
-/// Resume a session chosen in the local history browser.
+/// Resume the session of a match picked in the local history browser, with its conversation
+/// search open on the query and moved to the match.
 pub async fn resume_local_session(
-    id: SessionId,
+    pick: history_search::HistoryPick,
     tool_dir: PathBuf,
     start_lan_host: hosts::StartLanHost,
 ) -> Result<()> {
     let mut args = Args::try_parse_from(["vanora"])?;
-    args.resume = Some(id);
+    args.resume = Some(pick.session_id);
     args.tool_dir = Some(tool_dir);
-    run_with_args(args, start_lan_host).await
+    run_with_args(args, start_lan_host, Some(pick)).await
 }
 
-async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> Result<()> {
+async fn run_with_args(
+    mut args: Args,
+    start_lan_host: hosts::StartLanHost,
+    search: Option<history_search::HistoryPick>,
+) -> Result<()> {
     if args.daemon {
         attach_to_daemon(&mut args)?;
     }
@@ -778,15 +762,20 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                 } else {
                     AgentSession::resume(config, store.clone(), id)?
                 };
+                // A session picked from the history search lands on the picked match's entry.
+                let anchor = search
+                    .as_ref()
+                    .filter(|pick| pick.session_id == id)
+                    .map(|pick| pick.entry_id);
                 let (transcript, prompts) = match &resumed_snapshot {
                     Some((snapshot_id, snapshot)) if *snapshot_id == id => (
-                        transcript_from_snapshot(snapshot)?,
+                        transcript_from_entries(snapshot.active_branch()?, anchor),
                         user_prompts_from_snapshot(snapshot)?,
                     ),
                     _ => {
                         let snapshot = store.load(id)?;
                         (
-                            transcript_from_snapshot(&snapshot)?,
+                            transcript_from_entries(snapshot.active_branch()?, anchor),
                             user_prompts_from_snapshot(&snapshot)?,
                         )
                     }
@@ -879,11 +868,19 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
     });
     let mut tabs = vec![initial_tab];
     tabs[0].app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
-    if let Some(transcript) = resumed_transcript {
-        tabs[0]
+    if let Some((transcript, anchor_at)) = resumed_transcript {
+        tabs[0].app.pending_search_anchor = tabs[0]
             .app
             .transcript
-            .merge_history_after_header(transcript);
+            .merge_history_after_header_at(transcript, anchor_at);
+        // A match picked in the history search opens its session with the conversation search on
+        // the query, moved to the match once the first frame lays the transcript out.
+        if let Some(pick) = search
+            .as_ref()
+            .filter(|pick| tabs[0].session_id == Some(pick.session_id))
+        {
+            input::open_transcript_search(&mut tabs[0].app, &pick.query);
+        }
     }
     for prompt in resumed_prompts {
         tabs[0].app.add_prompt_history(&prompt);
@@ -1132,24 +1129,53 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                     &last_rows.transcript,
                 );
             let app = &mut tabs[active_tab].app;
-            if matches!(
-                &terminal_event,
-                Event::Key(_) | Event::Mouse(_) | Event::Paste(_)
-            ) && let Some(browser) = &mut app.history_search
+            // The history search's tab keeps the tab strip: the tab keys and a press on the strip
+            // switch tabs from it the way they do from any tab.
+            let switches_tab = match &terminal_event {
+                Event::Key(key) => {
+                    let keymap = app.keymap.current();
+                    keymap.matches(key, keymap::TAB_NEXT)
+                        || keymap.matches(key, keymap::TAB_PREVIOUS)
+                }
+                Event::Mouse(mouse) => {
+                    mouse.row == 0 && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                }
+                _ => false,
+            };
+            if !switches_tab
+                && matches!(
+                    &terminal_event,
+                    Event::Key(_) | Event::Mouse(_) | Event::Paste(_)
+                )
+                && let Some(browser) = &mut app.history_search
             {
                 match browser.handle_event(terminal_event, &app.keymap.current()) {
                     history_search::BrowserAction::Continue => {}
                     history_search::BrowserAction::Close => app.history_search = None,
-                    history_search::BrowserAction::Resume(id) => {
-                        app.history_search = None;
-                        let mode = hosts.mode(&tabs[active_tab]);
-                        mode.request_resume(
-                            &mut tabs,
-                            &mut active_tab,
-                            SessionResumeTarget::Id(id),
-                            &mut next_tab_id,
-                            &event_tx,
-                        );
+                    history_search::BrowserAction::Open(pick) => {
+                        // The picked session opens in a tab of its own, with its conversation
+                        // search on the query and moved to the match; the search stays open here
+                        // for that tab to come back to. A session already open in a tab is shown
+                        // there, with the search open on the query.
+                        let search_tab = tabs[active_tab].id;
+                        if let Some(position) = existing_local_tab(&tabs, Some(pick.session_id)) {
+                            tabs[active_tab].app.search_open = Some(pick);
+                            open_search_pick(&mut tabs, search_tab, position, false);
+                            active_tab = position;
+                        } else {
+                            let entry = pick.entry_id;
+                            let session = pick.session_id;
+                            tabs[active_tab].app.search_open = Some(pick);
+                            let mode = hosts.mode(&tabs[active_tab]);
+                            mode.request_resume_at(
+                                &mut tabs,
+                                &mut active_tab,
+                                SessionResumeTarget::Id(session),
+                                Some(entry),
+                                &mut next_tab_id,
+                                &event_tx,
+                            );
+                        }
                     }
                 }
                 changed = true;
@@ -1160,14 +1186,8 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                 continue;
             }
             // Hit rows are the ones the terminal is currently showing.
-            let tool_detail_rows = &last_rows.tool_details;
-            let thinking_run_rows = &last_rows.thinking_runs;
-            let summary_card_rows = &last_rows.summary_cards;
             let tab_hits = &last_rows.tabs;
             let transcript_rows = &last_rows.transcript;
-            let hyperlink_hits = &last_rows.hyperlinks;
-            let jump_to_latest_hit = last_rows.jump_to_latest;
-            let search_buttons = &last_rows.search_buttons;
             match terminal_event {
                 Event::FocusGained => {
                     terminal_io.set_terminal_focused(true);
@@ -1201,7 +1221,7 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                             .current()
                             .matches(&key, keymap::HISTORY_SEARCH)
                     {
-                        history_search::open(tab, &event_tx);
+                        history_search::open(tab, &event_tx, "");
                         continue;
                     }
                     if !Arc::ptr_eq(
@@ -1887,6 +1907,31 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                                 break 'session;
                             }
                         }
+                        Action::ReturnToSearch => {
+                            // The tab the history search opened closes, and the search's tab,
+                            // still showing its results, comes back to the front.
+                            let search_tab = tabs[active_tab].app.return_to_search;
+                            if close_tab_at(
+                                active_tab,
+                                &mut tabs,
+                                &mut active_tab,
+                                mode,
+                                &event_tx,
+                                &mut event_rx,
+                                &mut deferred_events,
+                                &mut next_tab_id,
+                            )
+                            .await?
+                            {
+                                break 'session;
+                            }
+                            if let Some(position) =
+                                search_tab.and_then(|id| tabs.iter().position(|tab| tab.id == id))
+                            {
+                                active_tab = position;
+                                reset_double_key_timers(&mut tabs[active_tab].app);
+                            }
+                        }
                         Action::NextTab => {
                             active_tab = (active_tab + 1) % tabs.len();
                             reset_double_key_timers(&mut tabs[active_tab].app);
@@ -2481,15 +2526,7 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                             tabs[active_tab].app.toggle_all_tool_details();
                         }
                         Action::ToggleThinkingBlocks => {
-                            let app = &mut tabs[active_tab].app;
-                            app.show_thinking_blocks = !app.show_thinking_blocks;
-                            app.toggled_thinking_runs.clear();
-                            let key = app.keymap.current().display_keys(keymap::THINKING_TOGGLE);
-                            app.status = if app.show_thinking_blocks {
-                                format!("Thinking blocks shown · {key} to hide")
-                            } else {
-                                format!("Thinking blocks hidden · {key} to show")
-                            };
+                            conversation::toggle_thinking_blocks(&mut tabs[active_tab].app);
                         }
                         Action::SetThinking(selection) => {
                             tabs[active_tab].app.thinking_picker = None;
@@ -2713,14 +2750,8 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                     MouseEventKind::Down(MouseButton::Left) => {
                         // Every press drops the previous drag; a press in the transcript starts a
                         // new one, and a press without motion keeps today's click behaviour.
-                        tabs[active_tab].app.transcript_selection = None;
-                        tabs[active_tab].app.transcript_autoscroll = None;
-                        tabs[active_tab].app.transcript_scrollbar_drag = false;
-                        tabs[active_tab].app.transcript_scrollbar_grab = 0;
+                        conversation::clear_gestures(&mut tabs[active_tab].app);
                         tabs[active_tab].app.prompt_selection = None;
-                        tabs[active_tab].app.card_selection = None;
-                        tabs[active_tab].app.card_scrollbar_drag = None;
-                        tabs[active_tab].app.card_autoscroll = None;
                         tabs[active_tab].app.band_path_selection = None;
                         // A docked picker keeps a press on its own rows: the press selected the
                         // row, or it is the picker's confirm key, which runs through the key path
@@ -2778,26 +2809,12 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                             // closes it too.
                             tabs[active_tab].app.close_side_question();
                             changed = true;
-                        } else if jump_to_latest_press(
-                            &mut tabs[active_tab].app,
-                            jump_to_latest_hit,
-                            mouse,
-                        ) {
-                            // The label jumps back to the newest output, like pi's indicator: the
-                            // press is the whole gesture, so no text selection starts from it.
-                        } else if search_button_press(
-                            &mut tabs[active_tab].app,
-                            search_buttons,
-                            mouse,
-                        ) {
-                            // The press stepped the search, the way the search keys do; the box's
-                            // rule is a click target, so no text selection starts on it.
                         } else if mouse.row == 0
                             && last_rows
                                 .history_search
                                 .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
                         {
-                            history_search::open(&mut tabs[active_tab], &event_tx);
+                            history_search::open(&mut tabs[active_tab], &event_tx, "");
                         } else if mouse.row == 0
                             && last_rows
                                 .new_tab
@@ -2846,142 +2863,31 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                                 active_tab = index;
                                 reset_double_key_timers(&mut tabs[active_tab].app);
                             }
-                        } else if let Some(hit) = hit_at(hyperlink_hits, mouse.row, mouse.column) {
-                            // A link opens instead of starting a drag; a non-openable scheme is
-                            // ignored, and a failed opener reports why in the status row.
-                            if let Err(error) = open_url(&hit.url) {
-                                tabs[active_tab].app.status = error;
-                            }
                         } else if let Some(editor) = last_rows.editor_input
                             && editor.contains(mouse)
                         {
                             // A press on the prompt input places the cursor at its cell and starts
                             // the screen selection a drag extends.
                             tabs[active_tab].app.begin_prompt_selection(editor, mouse);
-                        } else {
-                            // Presses on a card: the scrollbar of an open viewport takes the thumb
-                            // (a press on its track jumps the thumb there first), the viewport's
-                            // text starts a selection held in the card body's own rows, and the
-                            // body of a collapsed card that hides content opens it into a
-                            // viewport. Each gives the card the focus; a press anywhere else takes
-                            // it away and leaves the viewport open. A card's top border still
-                            // expands it on release.
-                            let app = &mut tabs[active_tab].app;
-                            let card = last_rows
-                                .tool_cards
-                                .iter()
-                                .find(|hit| hit.contains(mouse.row))
-                                .copied();
-                            let viewport = card
-                                .and_then(|hit| hit.viewport.map(|viewport| (hit.id, viewport)));
-                            let mut card_took_press = true;
-                            if let Some((id, viewport)) = viewport
-                                && viewport.on_scrollbar(mouse.row, mouse.column)
-                            {
-                                app.focus_card_viewport(id);
-                                let window_row = viewport.window_row(mouse.row) as usize;
-                                let (thumb_start, thumb_rows) = viewport.geometry.thumb();
-                                let grab = if (thumb_start..thumb_start + thumb_rows)
-                                    .contains(&window_row)
-                                {
-                                    window_row - thumb_start
-                                } else {
-                                    let grab = thumb_rows / 2;
-                                    app.set_card_viewport_start(
-                                        id,
-                                        viewport
-                                            .geometry
-                                            .start_for_thumb(window_row.saturating_sub(grab)),
-                                    );
-                                    grab
-                                };
-                                app.card_scrollbar_drag = Some((id, grab));
-                                changed = true;
-                            } else if let Some((id, viewport)) = viewport
-                                && viewport.in_body(mouse.row)
-                            {
-                                app.focus_card_viewport(id);
-                                let start = app
-                                    .card_viewport_start(id)
-                                    .unwrap_or(viewport.geometry.start);
-                                let cell = (
-                                    start + viewport.window_row(mouse.row) as usize,
-                                    viewport.text_column_at(mouse.column),
-                                );
-                                app.card_selection = Some(CardSelection {
-                                    id,
-                                    anchor: cell,
-                                    cursor: cell,
-                                    dragged: false,
-                                });
-                                changed = true;
-                            } else if let Some(hit) = card
-                                && hit.scrollable
-                                && hit.viewport.is_none()
-                                && hit.title_row != Some(mouse.row)
-                            {
-                                // Opening the viewport moves the card's rows, so this press
-                                // starts no selection.
-                                if app.focus_card_viewport(hit.id) {
-                                    changed = true;
-                                }
-                            } else {
-                                card_took_press = false;
-                                let keeps_focus = card
-                                    .is_some_and(|hit| app.transcript.focused_card == Some(hit.id));
-                                if !keeps_focus && app.blur_card() {
-                                    changed = true;
-                                }
-                            }
-                            if card_took_press {
-                                // The card handled the press; no transcript selection starts.
-                            } else {
-                                match transcript_press(transcript_rows, mouse) {
-                                    TranscriptPress::Scrollbar => {
-                                        // The press grabbed the track: a drag scrolls the window from
-                                        // the grip it started with, and no text selection starts
-                                        // from the scrollbar column.
-                                        tabs[active_tab].app.mark_transcript_scroll(Instant::now());
-                                        if begin_transcript_scrollbar_drag(
-                                            &mut tabs[active_tab].app,
-                                            transcript_rows,
-                                            mouse,
-                                        ) {
-                                            changed = true;
-                                        }
-                                    }
-                                    TranscriptPress::Selection(cell) => {
-                                        let selection = transcript_press_selection(
-                                            &mut tabs[active_tab].app,
-                                            transcript_rows,
-                                            cell,
-                                            Instant::now(),
-                                        );
-                                        tabs[active_tab].app.transcript_selection = Some(selection);
-                                    }
-                                    TranscriptPress::Nothing => {}
-                                }
-                            }
+                        } else if conversation::press(
+                            &mut tabs[active_tab].app,
+                            &last_rows,
+                            mouse,
+                            Instant::now(),
+                        ) {
+                            // The jump-to-latest label, the search box, a link, a card, the
+                            // scrollbar or the text took the press; see `conversation::press`.
+                            changed = true;
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        // A drag on a card's scrollbar moves its thumb, and a drag that started
-                        // in a card's text extends that selection, scrolling the card while the
-                        // pointer is past its edge; neither reaches the transcript.
-                        if card_mouse_drag(&mut tabs[active_tab].app, mouse, Instant::now()) {
-                            changed = true;
-                        }
-                        // A held track stays visible while the pointer holds it, even when the
-                        // drag repeats the row it already reached.
-                        if tabs[active_tab].app.transcript_scrollbar_drag {
-                            tabs[active_tab].app.mark_transcript_scroll(Instant::now());
-                        }
                         // The repeat check above keeps a drag that paints nothing from
                         // repainting; this marks the frame the drag does change.
-                        if apply_transcript_mouse_drag(
+                        if conversation::drag(
                             &mut tabs[active_tab].app,
-                            transcript_rows,
+                            &last_rows,
                             mouse,
+                            Instant::now(),
                         ) {
                             changed = true;
                         }
@@ -2995,42 +2901,18 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                         {
                             changed = true;
                         }
-                        update_transcript_autoscroll(
-                            &mut tabs[active_tab].app,
-                            transcript_rows,
-                            mouse,
-                            Instant::now(),
-                        );
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         let released_at = Instant::now();
                         let app = &mut tabs[active_tab].app;
-                        // The release ends a scrollbar drag and leaves the selection to the copy
-                        // and click-to-toggle handling below. The track lingers for the hide delay
-                        // after the drag, the way pi keeps it for a second after a scroll.
-                        if app.transcript_scrollbar_drag {
-                            app.mark_transcript_scroll(released_at);
-                        }
-                        app.transcript_scrollbar_drag = false;
-                        app.transcript_scrollbar_grab = 0;
                         // With copy on select, the selection a drag made is copied once it settles
                         // (see `SELECTION_COPY_SETTLE`), and stays highlighted. The explicit
                         // behavior leaves it for a right click or the copy key.
-                        let card_copy =
-                            apply_card_release(app).map(|text| (text, "Copying card selection…"));
-                        let transcript_copy = apply_transcript_release(
-                            app,
-                            transcript_rows,
-                            tool_detail_rows,
-                            thinking_run_rows,
-                            summary_card_rows,
-                        )
-                        .map(|text| (text, "Copying transcript selection…"));
+                        let conversation_copy = conversation::release(app, &last_rows, released_at);
                         let prompt_copy = app
                             .apply_prompt_selection_release()
                             .map(|text| (text, "Copying prompt selection…"));
-                        if let Some((text, status)) = card_copy.or(transcript_copy).or(prompt_copy)
-                        {
+                        if let Some((text, status)) = conversation_copy.or(prompt_copy) {
                             schedule_selection_copy(app, text, status, released_at);
                         }
                     }
@@ -3040,31 +2922,9 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                         // Without one it pastes, like Ctrl+V; the paste changes the prompt, so a
                         // prompt screen selection cannot outlive it.
                         let tab_id = tabs[active_tab].id;
-                        let selected = match selection_copy_action(&tabs[active_tab].app) {
-                            Some(Action::CopyPromptSelection) => tabs[active_tab]
-                                .app
-                                .selected_prompt_text()
-                                .map(|text| (text, "Copying prompt selection…")),
-                            Some(Action::CopyCardSelection) => tabs[active_tab]
-                                .app
-                                .selected_card_text()
-                                .map(|text| (text, "Copying card selection…")),
-                            Some(Action::CopyPathSelection) => tabs[active_tab]
-                                .app
-                                .band_path_selection
-                                .clone()
-                                .map(|path| (path, "Copying path…")),
-                            Some(_) => tabs[active_tab]
-                                .app
-                                .transcript_selection
-                                .and_then(|selection| transcript_rows.selected_text(&selection))
-                                .map(|text| (text, "Copying transcript selection…")),
-                            None => None,
-                        }
-                        .filter(|(text, _)| !text.trim().is_empty());
-                        if let Some((text, status)) = selected {
-                            // The explicit copy supersedes a copy still waiting to settle.
-                            tabs[active_tab].app.pending_selection_copy = None;
+                        if let Some((text, status)) =
+                            conversation::take_selection_copy(&mut tabs[active_tab].app, &last_rows)
+                        {
                             tabs[active_tab].app.status = status.to_owned();
                             spawn_clipboard_copy(
                                 &event_tx,
@@ -3073,10 +2933,6 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                                 false,
                                 ClipboardCopySource::TranscriptSelection,
                             );
-                            tabs[active_tab].app.transcript_selection = None;
-                            tabs[active_tab].app.prompt_selection = None;
-                            tabs[active_tab].app.card_selection = None;
-                            tabs[active_tab].app.band_path_selection = None;
                         } else {
                             tabs[active_tab].app.prompt_selection = None;
                             request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
@@ -3102,12 +2958,8 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                             1
                         };
                         // The wheel over the focused card scrolls inside it.
-                        let over_card = tabs[active_tab]
-                            .app
-                            .transcript
-                            .focused_card
-                            .and_then(|id| last_rows.tool_cards.iter().find(|hit| hit.id == id))
-                            .is_some_and(|hit| hit.contains(mouse.row));
+                        let card_scroll =
+                            conversation::card_wheel(&mut tabs[active_tab].app, &last_rows, mouse);
                         // The wheel over the autocomplete menu walks its candidates.
                         let over_autocomplete = last_rows
                             .autocomplete
@@ -3120,10 +2972,8 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                         let over_side_question = last_rows
                             .side_question
                             .is_some_and(|(first, last)| (first..=last).contains(&mouse.row));
-                        if over_card {
-                            if tabs[active_tab].app.scroll_card_viewport(direction) {
-                                changed = true;
-                            }
+                        if let Some(moved) = card_scroll {
+                            changed |= moved;
                         } else if over_side_question {
                             if tabs[active_tab]
                                 .app
@@ -3154,10 +3004,9 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                                 }
                                 PickerMouseEvent::Handled => {}
                                 PickerMouseEvent::Ignored => {
-                                    let app = &mut tabs[active_tab].app;
-                                    app.scroll_with_wheel(
-                                        direction,
-                                        mouse.modifiers.contains(KeyModifiers::ALT),
+                                    conversation::transcript_wheel(
+                                        &mut tabs[active_tab].app,
+                                        mouse,
                                     );
                                 }
                             }
@@ -3188,19 +3037,14 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
         }
 
         let flash_now = Instant::now();
-        // A drag held past the transcript edge scrolls one row per interval; the loop's existing
-        // 50 ms idle tick is the timer, so no busy loop is needed.
-        if advance_transcript_autoscroll(
-            &mut tabs[active_tab].app,
-            &last_rows.transcript,
-            last_rows.document_rows,
-            flash_now,
-        ) {
+        // A drag held past the transcript's or a card's edge scrolls one row per interval; the
+        // loop's existing 50 ms idle tick is the timer, so no busy loop is needed.
+        if conversation::tick(&mut tabs[active_tab].app, &last_rows, flash_now) {
             changed = true;
         }
-        // A selection drag held past a card viewport's edge scrolls the card the same way.
-        if advance_card_autoscroll(&mut tabs[active_tab].app, flash_now) {
-            changed = true;
+        // The history search runs the edited query once typing has rested.
+        if let Some(browser) = &mut tabs[active_tab].app.history_search {
+            changed |= browser.tick(flash_now);
         }
         for tab in &mut tabs {
             if tab.app.expire_flash(flash_now) {
@@ -3219,21 +3063,11 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                 changed = true;
             }
         }
-        let scroll = (
-            tabs[active_tab].app.scroll_from_bottom,
-            tabs[active_tab].app.todos_scroll_from_bottom,
-            tabs[active_tab].app.goal_scroll_from_bottom,
-            tabs[active_tab].app.info_page_scroll_from_bottom,
-        );
-        if scroll != painted_scroll {
-            painted_scroll = scroll;
-            tabs[active_tab].app.mark_transcript_scroll(Instant::now());
-            changed = true;
-        }
-        if tabs[active_tab]
-            .app
-            .expire_transcript_scroll_activity(Instant::now())
-        {
+        if conversation::track_scroll(
+            &mut tabs[active_tab].app,
+            &mut painted_scroll,
+            Instant::now(),
+        ) {
             changed = true;
         }
         if resize_hold_until.is_some_and(|until| Instant::now() >= until) {
@@ -3287,11 +3121,6 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                 |rows| image_painter.frame(&rows.images),
             )? {
                 last_rows = frame_rows;
-                // The frame dropped a selection whose overlay took the rows away.
-                if last_rows.selection_expired {
-                    tabs[active_tab].app.transcript_selection = None;
-                    tabs[active_tab].app.transcript_autoscroll = None;
-                }
                 let mut frame_feedback_changed = false;
                 // Remember the frame's geometry so input scrolls from the position it painted.
                 if tabs[active_tab].app.history_search.is_none()
@@ -3301,46 +3130,18 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                     )
                 {
                     let app = &mut tabs[active_tab].app;
-                    app.record_transcript_geometry(last_rows.document_rows, last_rows.painted_rows);
-                    // A reveal of the focused tool card, or a card toggled in place, moved the
-                    // window once; the offset it settled on becomes the reader's, so the next
-                    // scroll starts from there.
-                    if let Some(offset) = last_rows.revealed_scroll.take() {
-                        let top = last_rows
-                            .document_rows
-                            .saturating_sub(last_rows.painted_rows);
-                        app.scroll_from_bottom = offset.min(top);
-                        app.reveal_focused_tool_detail = false;
-                        app.freeze_while_away_from_bottom();
-                    }
-                    app.card_anchor = None;
-                    app.last_tool_cards = last_rows.tool_cards.clone();
                     // The offset can grow when output arrives below a frozen window, and a reveal
                     // or a card toggled in place moves it with the frame. Neither is a scroll by
                     // the reader, so neither activates the scrollbar.
-                    painted_scroll.0 = app.scroll_from_bottom;
-                    // Replacing the rows truncates them when the document got shorter, so a
-                    // search never matches a row the last frame no longer drew. A frame that
-                    // reused the last extraction leaves the rows it reported in place.
-                    if let Some(text) = last_rows.transcript_text.take() {
-                        app.last_transcript_text = text;
-                    }
-                    if app.search.is_some() && app.search_pending_refresh {
-                        app.search_pending_refresh = false;
-                        input::refresh_transcript_search(app);
-                        frame_feedback_changed = true;
-                    } else if input::refresh_transcript_search_document(app) {
-                        frame_feedback_changed = true;
-                    }
+                    frame_feedback_changed |=
+                        conversation::after_frame(app, &mut last_rows, &mut painted_scroll);
                     if std::mem::take(&mut app.debug_log_pending) {
                         finish_tui_debug_log(app, width, height);
+                        if app.search.is_none() {
+                            app.last_transcript_text = TranscriptText::default();
+                        }
                         frame_feedback_changed = true;
                     }
-                    if app.search.is_none() {
-                        app.last_transcript_text = TranscriptText::default();
-                    }
-                    app.last_user_prompt_rows = std::mem::take(&mut last_rows.user_prompt_rows);
-                    app.last_hyperlink_hits = std::mem::take(&mut last_rows.hyperlinks);
                 }
                 clock.mark(Instant::now());
                 dirty = frame_feedback_changed;
@@ -3382,6 +3183,13 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
             widgets::mascot::on_screen(&tabs[active_tab].app, usize::from(width.max(1)))
                 .then(|| widgets::mascot::next_pose_at(&tabs[active_tab].app, Instant::now()));
         let wake_at = mascot_due.map_or(wake_at, |due| wake_at.min(due));
+        // The history search runs the edited query once typing rests, so the loop wakes for it.
+        let wake_at = tabs[active_tab]
+            .app
+            .history_search
+            .as_ref()
+            .and_then(history_search::Browser::wake_at)
+            .map_or(wake_at, |due| wake_at.min(due));
 
         tokio::select! {
             _ = time::sleep_until(wake_at.into()) => {

@@ -1617,3 +1617,100 @@ fn reload_refuses_active_runs_and_compaction() {
         " · 2 warning(s): theme bad; key bad"
     );
 }
+
+#[tokio::test]
+async fn find_opens_the_conversation_search_on_its_text() {
+    let mut tabs = [test_tab(1)];
+    tabs[0].app.state = RunState::Running;
+    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        host: None,
+        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: RemoteModelCatalog::default(),
+        keymap: keymap::KeymapCell::new(None),
+    }));
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let mut sync_id = 1;
+    tabs[0].app.set_prompt("/find  footer gap ".to_owned());
+    let outcome = PromptSubmission::new("/find  footer gap ".to_owned()).dispatch(CommandContext {
+        tabs: &mut tabs,
+        active_tab: 0,
+        mode: &mut mode,
+        event_tx: &event_tx,
+        next_agent_setting_sync_id: &mut sync_id,
+    });
+    assert_eq!(outcome, SubmissionOutcome::Handled);
+    let app = &tabs[0].app;
+    assert_eq!(
+        app.search.as_ref().map(|search| search.query.as_str()),
+        Some("footer gap")
+    );
+    assert!(
+        app.search_pending_refresh,
+        "the matches are found once a frame reports the text"
+    );
+    assert!(app.prompt.is_empty(), "the command leaves the prompt");
+}
+
+#[tokio::test]
+async fn search_opens_the_history_page_with_its_query() {
+    init_test_theme();
+    let directory = tempfile::tempdir().unwrap();
+    let mut tabs = [test_tab(1)];
+    // The agent may be working: the search reads other, saved sessions.
+    tabs[0].app.state = RunState::Running;
+    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        host: None,
+        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: RemoteModelCatalog::default(),
+        keymap: keymap::KeymapCell::new(None),
+    }));
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let mut sync_id = 1;
+    let mut dispatch = |tabs: &mut [Tab], prompt: &str| {
+        tabs[0].app.set_prompt(prompt.to_owned());
+        PromptSubmission::new(prompt.to_owned()).dispatch(CommandContext {
+            tabs,
+            active_tab: 0,
+            mode: &mut mode,
+            event_tx: &event_tx,
+            next_agent_setting_sync_id: &mut sync_id,
+        })
+    };
+
+    // A tab that keeps no saved sessions says why there is nothing to search.
+    assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Handled);
+    assert!(tabs[0].app.history_search.is_none());
+    assert!(
+        tabs[0].app.status.starts_with("History search needs"),
+        "{}",
+        tabs[0].app.status
+    );
+
+    tabs[0].app.workspace_root = Some(directory.path().to_path_buf());
+    tabs[0].session_store = Some(SessionStore::project(directory.path()));
+    assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Handled);
+    assert!(tabs[0].app.history_search.is_some());
+    assert!(
+        tabs[0].app.prompt.is_empty(),
+        "the command leaves the prompt"
+    );
+    tabs[0].app.history_search = None;
+
+    // A query is searched as the page opens.
+    assert_eq!(
+        dispatch(&mut tabs, "/search  footer gap "),
+        SubmissionOutcome::Handled
+    );
+    let browser = tabs[0].app.history_search.as_ref().expect("the page opens");
+    assert!(browser.wake_at().is_none(), "the query does not wait");
+    let (rows, _) = draw_rows(&tabs[0].app, &tabs, 80, 12);
+    assert!(rows[4].starts_with("│ ⌕ footer gap▏"), "{rows:?}");
+
+    // The search reads this computer's session files, so a remote tab has none to search.
+    tabs[0].app.history_search = None;
+    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
+    assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Blocked);
+    assert!(tabs[0].app.history_search.is_none());
+}

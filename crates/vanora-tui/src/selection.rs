@@ -139,6 +139,45 @@ pub(crate) fn transcript_press(rows: &TranscriptRows, mouse: MouseEvent) -> Tran
     }
 }
 
+/// The open search's match a left press at `mouse` landed inside, by its index among the matches.
+///
+/// The press counts only inside the columns the match is highlighted on: a press in the row's
+/// left margin, which a selection clamps onto the first text column, lands in no match.
+pub(crate) fn search_match_at(
+    app: &App,
+    rows: &TranscriptRows,
+    mouse: MouseEvent,
+) -> Option<usize> {
+    let search = app.search.as_ref()?;
+    let index = usize::from(mouse.row.checked_sub(rows.first_row)?);
+    if index >= rows.rows.len() {
+        return None;
+    }
+    let document_row = rows.first_line + index;
+    // Matches carry document columns, which start after the row's left pad.
+    let column = usize::from(mouse.column.checked_sub(rows.pad_for(document_row))?);
+    let first = search.matches.partition_point(|found| {
+        found
+            .segments
+            .last()
+            .is_none_or(|segment| segment.row < document_row)
+    });
+    search.matches[first..]
+        .iter()
+        .take_while(|found| {
+            found
+                .segments
+                .first()
+                .is_some_and(|segment| segment.row <= document_row)
+        })
+        .position(|found| {
+            found.segments.iter().any(|segment| {
+                segment.row == document_row && (segment.start..segment.end).contains(&column)
+            })
+        })
+        .map(|offset| first + offset)
+}
+
 /// Applies a left press on the jump-to-latest label and reports whether the label took it, so the
 /// transcript press below it starts no drag selection.
 pub(crate) fn jump_to_latest_press(
@@ -325,8 +364,9 @@ pub(crate) fn advance_transcript_autoscroll(
 ///
 /// Pi keeps a drag selection highlighted after copying it, so the selection survives the release
 /// and only a new press, the wheel, or a window change drops it. A release without a drag is a
-/// click: it still toggles the tool detail, thinking run, or summary card it landed on and ends the
-/// selection.
+/// click: a click that pressed inside a highlighted search match makes that match the current one
+/// where it is on screen; any other click toggles the tool detail, thinking run, or summary card it
+/// landed on. Either way it ends the selection.
 pub(crate) fn apply_transcript_release(
     app: &mut App,
     rows: &TranscriptRows,
@@ -335,6 +375,7 @@ pub(crate) fn apply_transcript_release(
     summary_card_rows: &[(EntryId, u16)],
 ) -> Option<String> {
     app.transcript_autoscroll = None;
+    let pressed_match = app.search_match_press.take();
     let selection = app.transcript_selection?;
     if selection.dragged {
         if !app.copy_on_select {
@@ -345,6 +386,14 @@ pub(crate) fn apply_transcript_release(
             .filter(|text| !text.trim().is_empty());
     }
     app.transcript_selection = None;
+    // The window stays where it is: the reader clicked a match they can already see.
+    if let Some(index) = pressed_match
+        && let Some(search) = app.search.as_mut()
+        && index < search.matches.len()
+    {
+        search.current = index;
+        return None;
+    }
     let anchor_row = rows.screen_row(selection.anchor.document_row)?;
     if let Some((detail_id, _)) = tool_detail_rows.iter().find(|(_, row)| *row == anchor_row) {
         app.toggle_tool_detail_by_id(*detail_id);
@@ -651,14 +700,23 @@ pub(crate) fn visible_search_highlights(
     highlights
 }
 
-/// The style the open search paints on a match: the `searchMatchText` foreground on the
-/// `searchMatchBg` background, underlined like pi, and bold plus inverse for the current one.
+/// The background every search match is painted on: yellow, the colour readers look for.
+pub(crate) const SEARCH_MATCH_BG: Color = Color::Rgb(0xff, 0xe0, 0x5c);
+/// The background of the current match: orange, set apart from the yellow of the others the way
+/// a browser's find bar marks the match it moved to.
+pub(crate) const SEARCH_CURRENT_BG: Color = Color::Rgb(0xff, 0x96, 0x32);
+/// The text on either background, dark enough to read on both.
+pub(crate) const SEARCH_MATCH_TEXT: Color = Color::Rgb(0x1b, 0x1b, 0x1f);
+
+/// The style a search paints on a match: dark text on yellow, and on orange in bold for the
+/// current one. The colours are fixed rather than taken from the theme, so a match reads as
+/// highlighted on every theme and terminal palette.
 pub(crate) fn search_match_style(current: bool) -> Style {
-    let style = theme::style(Some("searchMatchText"), Some("searchMatchBg"));
+    let style = Style::new().fg(SEARCH_MATCH_TEXT);
     if current {
-        style.add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        style.bg(SEARCH_CURRENT_BG).add_modifier(Modifier::BOLD)
     } else {
-        style.add_modifier(Modifier::UNDERLINED)
+        style.bg(SEARCH_MATCH_BG)
     }
 }
 

@@ -500,6 +500,22 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             )
         }),
     ),
+    // Ctrl+F opens the same search; the command names it for whoever looks for it in the list,
+    // and takes the text to look for.
+    Command::new(
+        "find",
+        "Search this conversation and step through the matches",
+        "[text]",
+        Session(|ctx, prompt, text| {
+            let app = &mut ctx.tabs[ctx.active_tab].app;
+            clear_submitted_command(app, prompt);
+            input::open_transcript_search(app, text);
+            app.status = "Find in this conversation".to_owned();
+            true
+        }),
+    )
+    .suggest_during(Both)
+    .view_only(),
     Command::new(
         "follow-up",
         "Queue a follow-up message while the agent is running",
@@ -717,6 +733,22 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         AppHandler(handle_tui_scoped_models_command),
     )
     .view_only(),
+    // The search reads saved sessions, not this one, so it is offered while the agent works.
+    Command::new(
+        "search",
+        "Search this project's saved conversations",
+        "[query]",
+        Session(|ctx, prompt, query| {
+            history_search::handle_command(
+                &mut ctx.tabs[ctx.active_tab],
+                ctx.event_tx,
+                prompt,
+                query,
+            )
+        }),
+    )
+    .suggest_during(Both)
+    .local_only(),
     Command::new(
         "session",
         "Show session details and usage",
