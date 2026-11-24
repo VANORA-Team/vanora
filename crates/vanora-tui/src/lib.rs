@@ -21,6 +21,7 @@ mod legacy_wrap;
 mod login;
 mod main_screen;
 mod paint;
+mod pairing_qr;
 mod panels;
 mod paste;
 mod pickers;
@@ -153,6 +154,7 @@ use vanora_protocol::{
 use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
 pub(crate) use draw::*;
+pub use pairing_qr::PairingQr;
 pub(crate) use pickers::{permission_settings, permission_settings_description};
 pub use run::run;
 /// Whether `grapheme` is one of the characters that keep a double-click selection in one word.

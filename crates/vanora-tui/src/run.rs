@@ -230,7 +230,7 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
         .context("the Vanora daemon did not publish its endpoint")
 }
 
-pub async fn run() -> Result<()> {
+pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
     let mut args = Args::parse();
     if args.daemon {
         attach_to_daemon(&mut args)?;
@@ -1273,6 +1273,26 @@ pub async fn run() -> Result<()> {
                     }
                     if let Action::PairHost(link) = action {
                         hosts.begin_pair(link, &mut tabs[active_tab], &event_tx);
+                        continue;
+                    }
+                    if let Action::OpenRemote = action {
+                        let app = &mut tabs[active_tab].app;
+                        app.clear_prompt_text();
+                        app.host_picker = Some(hosts::HostPicker::RemoteMenu { selected: 0 });
+                        continue;
+                    }
+                    if let Action::HostOnLan = action {
+                        hosts::begin_hosting(start_lan_host, &mut tabs[active_tab], &event_tx);
+                        continue;
+                    }
+                    if let Action::CopyLanPairingCode(code) = action {
+                        spawn_clipboard_copy(
+                            &event_tx,
+                            tab_id,
+                            code,
+                            false,
+                            ClipboardCopySource::LanPairingCode,
+                        );
                         continue;
                     }
                     let mode = hosts.mode_mut(&tabs[active_tab]);
@@ -2591,7 +2611,12 @@ pub async fn run() -> Result<()> {
                                         .to_owned();
                             }
                         },
-                        Action::OpenHost(_) | Action::PairHost(_) | Action::None => {}
+                        Action::OpenHost(_)
+                        | Action::PairHost(_)
+                        | Action::OpenRemote
+                        | Action::HostOnLan
+                        | Action::CopyLanPairingCode(_)
+                        | Action::None => {}
                     }
                     if let Some((source_id, point, prompt)) =
                         tabs[active_tab].app.pending_branch.take()
@@ -2606,6 +2631,11 @@ pub async fn run() -> Result<()> {
                         );
                     }
                 }
+                Event::Mouse(_)
+                    if matches!(
+                        tabs[active_tab].app.host_picker,
+                        Some(hosts::HostPicker::ShowInvitation(_))
+                    ) => {}
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         // Every press drops the previous drag; a press in the transcript starts a
@@ -3197,7 +3227,10 @@ pub async fn run() -> Result<()> {
                 }
                 let mut frame_feedback_changed = false;
                 // Remember the frame's geometry so input scrolls from the position it painted.
-                {
+                if !matches!(
+                    tabs[active_tab].app.host_picker,
+                    Some(hosts::HostPicker::ShowInvitation(_))
+                ) {
                     let app = &mut tabs[active_tab].app;
                     app.record_transcript_geometry(last_rows.document_rows, last_rows.painted_rows);
                     // A reveal of the focused tool card, or a card toggled in place, moved the

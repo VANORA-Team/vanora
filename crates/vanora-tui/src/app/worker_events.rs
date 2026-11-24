@@ -10,6 +10,7 @@ impl App {
             UiEvent::RemoteTabReady { .. }
             | UiEvent::HostTabOpened { .. }
             | UiEvent::LanPairingFinished { .. } => {}
+            UiEvent::LanInvitationCreated(result) => hosts::finish_hosting(self, result),
             UiEvent::BranchedTabReady { .. } => {}
             UiEvent::PromptAutocompleteResults {
                 request_id,
@@ -1083,6 +1084,7 @@ impl App {
                     ClipboardCopySource::AssistantMessage => "last assistant message",
                     ClipboardCopySource::PromptInput => "whole prompt input",
                     ClipboardCopySource::TranscriptSelection => "transcript selection",
+                    ClipboardCopySource::LanPairingCode => "LAN pairing code",
                     ClipboardCopySource::ImSetup(label) => label,
                 };
                 let truncation = |clipped: bool| {

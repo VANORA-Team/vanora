@@ -63,22 +63,37 @@ workspace has its own pairings and mobile conversation history under
 
 ### Pair on the local network
 
-On the host, start Vanora in LAN mode and create an invitation:
+On the host, open `/remote` in the TUI and choose **Host this computer on LAN**.
+This starts the background host for the current workspace and opens its pairing
+screen. It shows a 20-character pairing code and a QR code containing the
+host address and pairing code. Press **C** to copy the displayed code or
+**R** to replace it. If the running host needs an update, stop it with
+`vanora remote-control stop`, then restart it with the current version and
+your existing startup options.
+
+You can also do this from the command line:
 
 ```sh
 vanora remote-control start --lan
-vanora remote-control pair --name build
+vanora remote-control pair
 ```
 
 Vanora selects the interface and generates its TLS identity automatically.
 Use `--listen 192.168.1.20:7717` with `--lan` to select a specific interface.
 The host keeps running when the TUI and the starting terminal close.
+The invitation uses the short system hostname. Use `pair --name build` to
+choose a different label. In a terminal, the CLI shows the pairing code and QR
+code alongside the full invitation text. Redirecting stdout gives the full
+invitation text for use in scripts.
 
-On the client, open `/host`, choose **Pair a LAN host**, paste the invitation,
-and press Enter. The invitation carries the private address and public host
-certificate. It is single-use and expires after five minutes. The client saves
-its device credential and trusts that certificate for this host. Subsequent
-connections are available from `/host` or `vanora --host build`.
+On the client, open `/remote` and choose **Pair with a LAN host**. Type the code
+or paste the text obtained by scanning the QR code, then press Enter. A manual
+code uses mDNS to find the host. A QR link connects to the address in the link.
+Both retrieve an invitation encrypted with the code. When the network blocks
+mDNS, use the QR link to connect to the host directly. The invitation carries
+the private address and public host certificate. It works once and
+expires after five minutes. The client saves its device credential and trusts
+that certificate for this host. Reconnect with `/host` or `vanora --host <host-name>`.
 
 Run `vanora remote-control devices` on the host to see device IDs and
 `vanora remote-control revoke <id>` to remove a device's access. Paired devices

@@ -721,7 +721,8 @@ async fn run_cli() -> Result<ExitCode> {
     }
 
     if should_launch_tui(&argv) {
-        vanora_tui::run().await?;
+        vanora_tui::run(|directory| Box::pin(remote_control::start_lan_and_invite(directory)))
+            .await?;
         return Ok(ExitCode::SUCCESS);
     }
 

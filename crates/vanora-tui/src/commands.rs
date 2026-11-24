@@ -2259,6 +2259,7 @@ pub(crate) enum ClipboardCopySource {
     AssistantMessage,
     PromptInput,
     TranscriptSelection,
+    LanPairingCode,
     /// Text the `/im` setup panel offers to copy, named by the label.
     ImSetup(&'static str),
 }
@@ -2267,6 +2268,7 @@ pub(crate) enum ClipboardCopySource {
 pub(crate) enum ClipboardPasteTarget {
     Prompt,
     Interaction,
+    LanInvitation,
     SessionRename(SessionId),
 }
 
@@ -2565,6 +2567,10 @@ pub(crate) fn prompt_paste_target_available(app: &App) -> bool {
 }
 
 fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
+    if let Some(picker) = &app.host_picker {
+        return matches!(picker, hosts::HostPicker::Invitation { .. })
+            .then_some(ClipboardPasteTarget::LanInvitation);
+    }
     if app.is_view_only() {
         return None;
     }
@@ -2675,6 +2681,10 @@ pub(crate) fn apply_clipboard_paste(
                 return false;
             }
             match target {
+                ClipboardPasteTarget::LanInvitation => {
+                    hosts::handle_picker_paste(app, &text);
+                    false
+                }
                 ClipboardPasteTarget::SessionRename(session_id) => {
                     if let Some(rename) = app
                         .session_picker

@@ -675,6 +675,9 @@ pub(crate) fn draw(
     frame: &mut Frame,
     image_protocol: ImageProtocol,
 ) -> DrawnRows {
+    if hosts::draw_invitation(app, frame) {
+        return DrawnRows::default();
+    }
     let area = frame.area();
     let (width, height) = (area.width, area.height);
     let content_width = main_column_width(app, width);

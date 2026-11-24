@@ -325,6 +325,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .suggest_during(Both)
     .view_only(),
     Command::new(
+        "remote",
+        "Host this computer or pair with a LAN host",
+        "",
+        Immediate(|| Action::OpenRemote),
+    )
+    .suggest_during(Both)
+    .view_only(),
+    Command::new(
         "auto-compact",
         "Show or change automatic compaction",
         "on|off",

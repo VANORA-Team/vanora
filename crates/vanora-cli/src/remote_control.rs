@@ -3,7 +3,7 @@
 use std::{
     ffi::OsString,
     fs,
-    io::Write,
+    io::{self, IsTerminal, Write},
     net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -11,8 +11,13 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use crossterm::{
+    queue,
+    style::{Color, ResetColor, SetBackgroundColor, SetForegroundColor},
+    terminal,
+};
 use url::{Host, Url};
-use vanora_client::{LanInvitation, RemoteServerClient};
+use vanora_client::{LanPairingInvitation, RemoteServerClient};
 use vanora_protocol::lan::{INVITE_TTL_SECONDS, is_lan_ip};
 
 #[derive(Debug, Parser)]
@@ -34,6 +39,7 @@ enum Command {
     Status,
     /// Print an invitation for a device on the local network.
     Pair {
+        /// Host name shown to the paired device. Defaults to the system hostname.
         #[arg(long)]
         name: Option<String>,
     },
@@ -45,7 +51,7 @@ enum Command {
     Stop,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 struct StartArgs {
     /// Enable automatic TLS and device pairing on a private network.
     #[arg(long, conflicts_with_all = ["tls_cert", "tls_key", "url"])]
@@ -76,88 +82,15 @@ struct StartArgs {
 pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
     let path = vanora_core::daemon::daemon_file_path()?;
     match args.command {
-        Command::Start(mut args) => {
-            let listen = match args.listen {
-                Some(listen) => listen,
-                None if args.lan => SocketAddr::new(default_lan_ip()?, 7717),
-                None => "127.0.0.1:7717".parse()?,
-            };
-            if args.lan {
-                ensure!(
-                    is_lan_ip(listen.ip()),
-                    "--lan needs a private IP address in --listen"
-                );
-                let identity = lan_identity(&path, listen.ip())?;
-                args.tls_cert = Some(identity.clone());
-                args.tls_key = Some(identity);
-            }
-            ensure!(
-                listen.port() != 0 || args.url.is_none(),
-                "--url requires a fixed --listen port"
-            );
-            ensure!(
-                listen.ip().is_loopback() || args.tls_cert.is_some(),
-                "non-loopback listeners require --tls-cert and --tls-key"
-            );
-            ensure!(
-                !listen.ip().is_unspecified() || args.url.is_some(),
-                "a wildcard listener requires --url for client connections"
-            );
-            let scheme = if args.tls_cert.is_some() {
-                "https"
-            } else {
-                "http"
-            };
-            let url = args.url.map(|raw| advertised_url(&raw)).transpose()?;
-            let expected = url
-                .clone()
-                .unwrap_or_else(|| format!("{scheme}://{listen}"));
-            let mut forwarded = vec![OsString::from("--listen"), listen.to_string().into()];
-            if args.lan {
-                forwarded.push("--lan-pairing".into());
-            }
-            for (flag, value) in [
-                ("--tls-cert", args.tls_cert.map(PathBuf::into_os_string)),
-                ("--tls-key", args.tls_key.map(PathBuf::into_os_string)),
-                ("--daemon-url", url.map(OsString::from)),
-                ("--tool-dir", args.tool_dir.map(PathBuf::into_os_string)),
-                ("--provider", args.provider.map(OsString::from)),
-                ("--model", args.model.map(OsString::from)),
-            ] {
-                if let Some(value) = value {
-                    forwarded.extend([flag.into(), value]);
-                }
-            }
-            super::start_daemon(&path, &forwarded, Some(&expected)).await?;
-            if args.lan {
-                let (_, _, client) = lan_admin(&path)?;
-                client
-                    .list_lan_devices()
-                    .await
-                    .context("check the running LAN pairing listener")?;
-            }
+        Command::Start(args) => {
+            start(&path, args).await?;
             super::daemon_status(&path)
         }
         Command::Status => super::daemon_status(&path),
         Command::Stop => super::stop_daemon(&path).await,
         Command::Pair { name } => {
-            let (url, certificate, client) = lan_admin(&path)?;
-            let ip = host_ip(&Url::parse(&url)?)?;
-            let name =
-                name.unwrap_or_else(|| format!("lan-{}", ip.to_string().replace([':', '.'], "-")));
-            let mut invite = LanInvitation {
-                name,
-                url,
-                certificate,
-                code: "0".repeat(64),
-            };
-            invite.encode()?;
-            invite.code = client.create_lan_invitation().await?.code;
-            println!("{}", invite.encode()?);
-            eprintln!(
-                "Open /host in the client TUI and choose Pair a LAN host. This invitation expires in {} minutes.",
-                INVITE_TTL_SECONDS / 60
-            );
+            let invite = create_invitation(&path, name).await?;
+            print_invitation(&invite)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Devices => {
@@ -172,6 +105,159 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             client.revoke_lan_device(&device).await?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+/// Start the same detached LAN host used by the CLI, or invite to the one already running.
+pub(super) async fn start_lan_and_invite(
+    tool_dir: Option<PathBuf>,
+) -> Result<LanPairingInvitation> {
+    let path = vanora_core::daemon::daemon_file_path()?;
+    if super::live_daemon_endpoint(&path)?.is_none() {
+        start(
+            &path,
+            StartArgs {
+                lan: true,
+                tool_dir,
+                ..StartArgs::default()
+            },
+        )
+        .await?;
+    }
+    create_invitation(&path, None).await
+}
+
+async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
+    let listen = match args.listen {
+        Some(listen) => listen,
+        None if args.lan => SocketAddr::new(default_lan_ip()?, 7717),
+        None => "127.0.0.1:7717".parse()?,
+    };
+    if args.lan {
+        ensure!(
+            is_lan_ip(listen.ip()),
+            "--lan needs a private IP address in --listen"
+        );
+        let identity = lan_identity(path, listen.ip())?;
+        args.tls_cert = Some(identity.clone());
+        args.tls_key = Some(identity);
+    }
+    ensure!(
+        listen.port() != 0 || args.url.is_none(),
+        "--url requires a fixed --listen port"
+    );
+    ensure!(
+        listen.ip().is_loopback() || args.tls_cert.is_some(),
+        "non-loopback listeners require --tls-cert and --tls-key"
+    );
+    ensure!(
+        !listen.ip().is_unspecified() || args.url.is_some(),
+        "a wildcard listener requires --url for client connections"
+    );
+    let scheme = if args.tls_cert.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let url = args.url.map(|raw| advertised_url(&raw)).transpose()?;
+    let expected = url
+        .clone()
+        .unwrap_or_else(|| format!("{scheme}://{listen}"));
+    let mut forwarded = vec![OsString::from("--listen"), listen.to_string().into()];
+    if args.lan {
+        forwarded.push("--lan-pairing".into());
+    }
+    for (flag, value) in [
+        ("--tls-cert", args.tls_cert.map(PathBuf::into_os_string)),
+        ("--tls-key", args.tls_key.map(PathBuf::into_os_string)),
+        ("--daemon-url", url.map(OsString::from)),
+        ("--tool-dir", args.tool_dir.map(PathBuf::into_os_string)),
+        ("--provider", args.provider.map(OsString::from)),
+        ("--model", args.model.map(OsString::from)),
+    ] {
+        if let Some(value) = value {
+            forwarded.extend([flag.into(), value]);
+        }
+    }
+    super::start_daemon(path, &forwarded, Some(&expected)).await?;
+    if args.lan {
+        let (_, _, client) = lan_admin(path)?;
+        client
+            .list_lan_devices()
+            .await
+            .context("check the running LAN pairing listener")?;
+    }
+    Ok(())
+}
+
+async fn create_invitation(path: &Path, name: Option<String>) -> Result<LanPairingInvitation> {
+    let (url, certificate, client) = lan_admin(path)?;
+    let name = match name {
+        Some(name) => name,
+        None => default_pair_name(host_ip(&Url::parse(&url)?)?),
+    };
+    client
+        .create_lan_pairing_invitation(name, url, certificate)
+        .await
+}
+
+fn print_invitation(pairing: &LanPairingInvitation) -> Result<()> {
+    let invitation = pairing.invitation.encode()?;
+    let mut output = io::stdout().lock();
+    let interactive = output.is_terminal();
+    let qr = if interactive {
+        let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+        vanora_tui::PairingQr::new(&pairing.qr_text()?).and_then(|qr| qr.rows(columns))
+    } else {
+        None
+    };
+    eprintln!(
+        "Open /remote > Pair with a LAN host on the client. The pairing invitation expires in {} minutes.",
+        INVITE_TTL_SECONDS / 60
+    );
+    writeln!(output, "{invitation}")?;
+    if interactive {
+        writeln!(output, "\nPairing code {}", pairing.pairing_code)?;
+    }
+    if let Some(rows) = qr {
+        writeln!(output)?;
+        for row in rows {
+            queue!(
+                output,
+                SetForegroundColor(Color::Black),
+                SetBackgroundColor(Color::White)
+            )?;
+            write!(output, "{row}")?;
+            queue!(output, ResetColor)?;
+            writeln!(output)?;
+        }
+    }
+    Ok(output.flush()?)
+}
+
+fn default_pair_name(ip: IpAddr) -> String {
+    let hostname = gethostname::gethostname();
+    let short_name = hostname
+        .to_string_lossy()
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(48)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let name = short_name.trim_matches('-');
+    if name.eq_ignore_ascii_case("local") || !name.bytes().any(|byte| byte.is_ascii_alphanumeric())
+    {
+        format!("lan-{}", ip.to_string().replace([':', '.'], "-"))
+    } else {
+        name.to_owned()
     }
 }
 

@@ -43,6 +43,8 @@ vertex = ["vanora-core/vertex"]
 agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox" }
 anyhow.workspace = true
 clap.workspace = true
+crossterm.workspace = true
+gethostname.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
 if-addrs.workspace = true

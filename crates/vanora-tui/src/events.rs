@@ -37,6 +37,7 @@ pub(crate) enum UiEvent {
     LanPairingFinished {
         result: std::result::Result<(String, vanora_client::LanHostCredentials), String>,
     },
+    LanInvitationCreated(std::result::Result<vanora_client::LanPairingInvitation, String>),
     /// A branch created and loaded off the event loop, ready to become a tab.
     BranchedTabReady {
         result: Box<ResumedSessionResult>,
@@ -652,7 +653,10 @@ pub(crate) enum Action {
     Respond(InteractionResponse),
     NewTab,
     OpenHost(String),
+    OpenRemote,
     PairHost(String),
+    HostOnLan,
+    CopyLanPairingCode(String),
     ResumeTab(SessionId),
     OpenTree,
     OpenFork,
