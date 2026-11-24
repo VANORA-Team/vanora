@@ -253,6 +253,10 @@ pub(crate) fn authorize_rpc_input(
                 save_default: true,
                 ..
             }
+            | RpcCommand::SetScopedModels {
+                save_default: true,
+                ..
+            }
     ) {
         return Ok(RpcAccess::Forbidden);
     }
