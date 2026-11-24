@@ -75,34 +75,34 @@ fn normalize_name(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-/// When a tool call that cannot run inside the session's confinement needs
-/// approval.
-///
-/// This is the second, independent axis: the sandbox decides what a call may
-/// touch, and the approval policy decides whether a call that would leave it
-/// can ask for consent.
+/// When a tool call needs approval. The sandbox limits what a call can touch
+/// and this policy controls when user consent is required or can be requested.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalPolicy {
     /// Ask (or send to automatic review) when a call cannot run confined.
     OnRequest,
+    /// Ask before shell commands outside the user's standing allow rules.
+    #[serde(rename = "untrusted")]
+    UnlessTrusted,
     /// Never ask; a call that cannot run confined is refused instead.
     Never,
 }
 
 impl ApprovalPolicy {
-    pub const ALL: [Self; 2] = [Self::OnRequest, Self::Never];
+    pub const ALL: [Self; 3] = [Self::OnRequest, Self::UnlessTrusted, Self::Never];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OnRequest => "on-request",
+            Self::UnlessTrusted => "untrusted",
             Self::Never => "never",
         }
     }
 
     /// Whether this policy can approve a call that leaves the confinement.
     pub fn asks_for_approval(self) -> bool {
-        matches!(self, Self::OnRequest)
+        self != Self::Never
     }
 }
 
@@ -118,10 +118,31 @@ impl FromStr for ApprovalPolicy {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match normalize_name(value).as_str() {
             "on-request" | "onrequest" => Ok(Self::OnRequest),
+            "untrusted" => Ok(Self::UnlessTrusted),
             "never" => Ok(Self::Never),
             _ => Err(format!(
-                "unknown approval policy {value:?}; expected on-request or never"
+                "unknown approval policy {value:?}; expected on-request, untrusted, or never"
             )),
+        }
+    }
+}
+
+impl From<vanora_protocol::ApprovalPolicy> for ApprovalPolicy {
+    fn from(value: vanora_protocol::ApprovalPolicy) -> Self {
+        match value {
+            vanora_protocol::ApprovalPolicy::OnRequest => Self::OnRequest,
+            vanora_protocol::ApprovalPolicy::UnlessTrusted => Self::UnlessTrusted,
+            vanora_protocol::ApprovalPolicy::Never => Self::Never,
+        }
+    }
+}
+
+impl From<ApprovalPolicy> for vanora_protocol::ApprovalPolicy {
+    fn from(value: ApprovalPolicy) -> Self {
+        match value {
+            ApprovalPolicy::OnRequest => Self::OnRequest,
+            ApprovalPolicy::UnlessTrusted => Self::UnlessTrusted,
+            ApprovalPolicy::Never => Self::Never,
         }
     }
 }
@@ -1160,11 +1181,12 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         text.push_str(&format!("The approval policy is `{approval}`. "));
         text.push_str(approval_sentence(approval, true));
         text.push('\n');
-        if context.boundary == Boundary::InsideSandbox {
+        if context.boundary == Boundary::InsideSandbox && approval != ApprovalPolicy::UnlessTrusted
+        {
             text.push_str(
                 "Shell commands (bash, process start/write/terminate) run inside this sandbox without an approval prompt.\n",
             );
-        } else {
+        } else if context.boundary != Boundary::InsideSandbox {
             text.push_str(
                 "This call leaves the sandbox, so it is subject to the approval policy above.\n",
             );
@@ -1173,7 +1195,7 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
     }
     text.push_str("\n# Escalation Requests\n\n");
     match (context.sandbox_active, approval) {
-        (true, ApprovalPolicy::OnRequest) => text.push_str(
+        (true, ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted) => text.push_str(
             "To run one command outside the sandbox, set `sandboxPermissions` to `\"require_escalated\"` \
              and pass a non-empty `justification` explaining why the command must leave the sandbox. \
              Escalating without a justification is rejected. Do not escalate a command that works inside \
@@ -1183,7 +1205,7 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
             "The approval policy is `never`: commands run in the sandbox, and a command that asks to leave it \
              is refused. Do not pass `sandboxPermissions: \"require_escalated\"`.\n",
         ),
-        (false, ApprovalPolicy::OnRequest) => text.push_str(
+        (false, ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted) => text.push_str(
             "There is no sandbox to escalate out of. Run the command directly; permission policy either \
              allows it or asks the user. Do not pass `sandboxPermissions: \"require_escalated\"` just to \
              get attention.\n",
@@ -1202,6 +1224,9 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
 
 fn approval_sentence(approval: ApprovalPolicy, sandbox_active: bool) -> &'static str {
     match (approval, sandbox_active) {
+        (ApprovalPolicy::UnlessTrusted, _) => {
+            "Shell commands require approval unless a trusted permission rule or a session grant matches. Other calls that leave their confinement require approval."
+        }
         (ApprovalPolicy::OnRequest, true) => {
             "Calls that stay inside the sandbox run without asking; a call that needs to leave it asks for \
              approval, or goes to automatic review when automatic review is enabled."
@@ -1281,7 +1306,8 @@ pub trait AutoReviewer: Send + Sync {
 /// 2. Plan mode, read-only filesystem, and the never-ask policy block calls
 ///    that would exceed their bounds before an ask or allow rule is considered.
 /// 3. Ask rules require approval where the current policy permits asking.
-/// 4. Plan mode permits its remaining read-only and state operations.
+/// 4. Untrusted mode asks for commands without a matching trusted rule.
+///    Plan mode permits its other read-only and state operations.
 /// 5. Read-only tools, state tools, and tools in full-access mode are allowed.
 /// 6. Allow rules may authorize calls inside the current policy.
 /// 7. The sandbox boundary decides whether other calls are allowed, reviewed,
@@ -1335,10 +1361,20 @@ pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Dec
     if let Some(rule) = context.rules.ask_match(call) {
         let reason = format!("permission rule {rule} requires approval");
         return match context.axes.approval {
-            ApprovalPolicy::OnRequest => Decision::ask(reason),
+            ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted => Decision::ask(reason),
             ApprovalPolicy::Never => {
                 Decision::deny(format!("{reason}; the approval policy is `never`"))
             }
+        };
+    }
+
+    if context.axes.approval == ApprovalPolicy::UnlessTrusted && capability == ToolCapability::Shell
+    {
+        return match context.rules.allow_match(call) {
+            Some(rule) => Decision::allow(format!("allowed by trusted rule {rule}")),
+            None => Decision::ask(
+                "the untrusted approval policy requires confirmation for this shell command",
+            ),
         };
     }
 
@@ -1386,8 +1422,10 @@ fn approval_decision(context: &PermissionContext<'_>) -> Decision {
     }
     let reason = unconfined_reason(context.boundary);
     match context.axes.approval {
-        ApprovalPolicy::OnRequest if context.axes.auto_review => Decision::review(reason),
-        ApprovalPolicy::OnRequest => Decision::ask(reason),
+        ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted if context.axes.auto_review => {
+            Decision::review(reason)
+        }
+        ApprovalPolicy::OnRequest | ApprovalPolicy::UnlessTrusted => Decision::ask(reason),
         ApprovalPolicy::Never => {
             Decision::deny(format!("{reason}; the approval policy is `never`"))
         }
@@ -1398,6 +1436,38 @@ fn approval_decision(context: &PermissionContext<'_>) -> Decision {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn untrusted_approval_applies_to_confined_commands_and_honors_standing_rules() {
+        let rules =
+            rules(r#"{"allow":["Bash(git status:*)"],"ask":["Bash(git status --porcelain:*)"]}"#);
+        let axes = PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::UnlessTrusted);
+        let context =
+            PermissionContext::new(axes, Boundary::InsideSandbox, &rules).with_sandbox_active(true);
+        for (command, expected) in [
+            ("git status", DecisionAction::Allow),
+            ("git status --porcelain", DecisionAction::Ask),
+            ("git status && git diff", DecisionAction::Ask),
+            ("git diff", DecisionAction::Ask),
+        ] {
+            let input = json!({"command": command});
+            let result = decide(&PermissionCall::new("bash", &input), &context);
+            assert_eq!(result.action, expected, "{command}: {}", result.reason);
+        }
+        let read = json!({"path": "source.txt"});
+        assert_eq!(
+            decide(&PermissionCall::new("read", &read), &context).action,
+            DecisionAction::Allow
+        );
+        assert_eq!(
+            serde_json::to_value(vanora_protocol::ApprovalPolicy::from(axes.approval)).unwrap(),
+            "untrusted"
+        );
+        assert_eq!(
+            "untrusted".parse::<ApprovalPolicy>().unwrap(),
+            axes.approval
+        );
+    }
 
     fn render_for(preset: PermissionPreset, sandbox_active: bool, boundary: Boundary) -> String {
         let rules = PermissionRules::empty();

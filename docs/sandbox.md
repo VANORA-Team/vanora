@@ -83,6 +83,9 @@ sandbox mode to `read-only` and restores the saved mode when it ends; the
 approval policy is unchanged. Explicit ask rules can restrict an otherwise
 allowed operation. Plan mode and read-only restrictions still deny mutations,
 and a `never` policy denies a call if a rule requires approval.
+With `--approval-policy untrusted`, shell commands need approval even inside
+the sandbox. A matching user allow rule or an existing session grant can
+approve the command. Deny rules and the plan-mode sandbox still apply.
 
 ## Commands
 

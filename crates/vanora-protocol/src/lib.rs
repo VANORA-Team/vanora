@@ -158,6 +158,8 @@ pub enum SandboxMode {
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalPolicy {
     OnRequest,
+    #[serde(rename = "untrusted")]
+    UnlessTrusted,
     Never,
 }
 

@@ -1170,34 +1170,12 @@ fn rpc_sandbox_mode(mode: vanora_core::permissions::SandboxMode) -> vanora_proto
     }
 }
 
-fn core_approval_policy(
-    policy: vanora_protocol::ApprovalPolicy,
-) -> vanora_core::permissions::ApprovalPolicy {
-    match policy {
-        vanora_protocol::ApprovalPolicy::OnRequest => {
-            vanora_core::permissions::ApprovalPolicy::OnRequest
-        }
-        vanora_protocol::ApprovalPolicy::Never => vanora_core::permissions::ApprovalPolicy::Never,
-    }
-}
-
-fn rpc_approval_policy(
-    policy: vanora_core::permissions::ApprovalPolicy,
-) -> vanora_protocol::ApprovalPolicy {
-    match policy {
-        vanora_core::permissions::ApprovalPolicy::OnRequest => {
-            vanora_protocol::ApprovalPolicy::OnRequest
-        }
-        vanora_core::permissions::ApprovalPolicy::Never => vanora_protocol::ApprovalPolicy::Never,
-    }
-}
-
 fn rpc_permission_settings(
     axes: vanora_core::permissions::PermissionAxes,
 ) -> vanora_protocol::PermissionSettings {
     vanora_protocol::PermissionSettings {
         sandbox_mode: rpc_sandbox_mode(axes.sandbox_mode),
-        approval_policy: rpc_approval_policy(axes.approval),
+        approval_policy: axes.approval.into(),
         auto_review: axes.auto_review,
     }
 }
@@ -1219,7 +1197,7 @@ fn apply_permission_settings(
         axes.sandbox_mode = core_sandbox_mode(mode);
     }
     if let Some(policy) = approval_policy {
-        axes.approval = core_approval_policy(policy);
+        axes.approval = policy.into();
     }
     if let Some(auto_review) = auto_review {
         axes.auto_review = auto_review;

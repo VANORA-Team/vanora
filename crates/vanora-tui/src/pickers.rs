@@ -206,14 +206,7 @@ pub(crate) fn permission_settings(
                 vanora_protocol::SandboxMode::DangerFullAccess
             }
         },
-        approval_policy: match axes.approval {
-            vanora_core::permissions::ApprovalPolicy::OnRequest => {
-                vanora_protocol::ApprovalPolicy::OnRequest
-            }
-            vanora_core::permissions::ApprovalPolicy::Never => {
-                vanora_protocol::ApprovalPolicy::Never
-            }
-        },
+        approval_policy: axes.approval.into(),
         auto_review: axes.auto_review,
     }
 }
@@ -225,10 +218,7 @@ pub(crate) fn permission_settings_description(settings: &RpcPermissionSettings) 
         vanora_protocol::SandboxMode::WorkspaceWrite => "workspace-write",
         vanora_protocol::SandboxMode::DangerFullAccess => "danger-full-access",
     };
-    let approval = match settings.approval_policy {
-        vanora_protocol::ApprovalPolicy::OnRequest => "on-request",
-        vanora_protocol::ApprovalPolicy::Never => "never",
-    };
+    let approval = vanora_core::permissions::ApprovalPolicy::from(settings.approval_policy);
     let review = if settings.auto_review { "on" } else { "off" };
     format!("sandbox {sandbox} · approval {approval} · auto-review {review}")
 }

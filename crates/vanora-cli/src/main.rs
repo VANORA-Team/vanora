@@ -127,9 +127,9 @@ struct RuntimeArgs {
     )]
     sandbox_mode: Option<String>,
 
-    /// Approval policy: on-request or never. It only decides whether a call that
-    /// leaves the sandbox may ask; explicit values override --permission-preset.
-    #[arg(long, value_name = "POLICY", value_parser = ["on-request", "never"])]
+    /// Approval policy: on-request, untrusted, or never. An explicit value
+    /// overrides --permission-preset.
+    #[arg(long, value_name = "POLICY", value_parser = ["on-request", "untrusted", "never"])]
     approval_policy: Option<String>,
 
     /// Send calls that leave the sandbox to automatic review before asking.
