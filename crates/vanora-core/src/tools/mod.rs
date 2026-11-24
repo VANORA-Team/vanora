@@ -184,7 +184,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "read".to_owned(),
-            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files. Paths must stay inside the workspace.".to_owned(),
+            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files. Paths are subject to the current file access policy.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)."},"limit":{"type":"number","description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -278,6 +278,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000, "description": "Request timeout in milliseconds; defaults to the configured timeout."}
                 },
                 "required": ["operation", "path"],
+                "oneOf": [
+                    {"properties": {"operation": {"enum": ["definition", "references", "hover"]}}, "required": ["line", "character"]},
+                    {"properties": {"operation": {"const": "document_symbols"}}},
+                    {"properties": {"operation": {"const": "workspace_symbols"}, "query": {"minLength": 1}}, "required": ["query"]}
+                ],
                 "additionalProperties": false
             }),
             constrained_sampling: None,
@@ -290,10 +295,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "File to check; provide either path or paths."},
-                    "paths": {"type": "array", "items": {"type": "string"}, "maxItems": 50, "description": "Files to check; provide either path or paths."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "description": "Files to check; provide either path or paths."},
                     "severity": {"type": "string", "enum": ["errors", "warnings", "all"], "description": "Diagnostics to include; defaults to warnings (errors and warnings)."},
                     "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000, "description": "Timeout per file in milliseconds; defaults to the configured timeout."}
                 },
+                "oneOf": [{"required": ["path"]}, {"required": ["paths"]}],
                 "additionalProperties": false
             }),
             constrained_sampling: None,
@@ -301,7 +307,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit".to_owned(),
-            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap. Paths must stay inside the workspace.".to_owned(),
+            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap. Paths are subject to the current file access policy.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -390,7 +396,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write".to_owned(),
-            description: "Create or overwrite a text file in the working directory. Automatically creates missing parent directories. Paths must stay inside the workspace.".to_owned(),
+            description: "Create or overwrite a text file. Relative paths are resolved from the working directory. Automatically creates missing parent directories. Paths are subject to the current file access policy.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -438,24 +444,26 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "todo".to_owned(),
-            description: "Manage the session's persistent TODO checklist. Add items with a title and optional details, list all items, update an item's title/details/status, remove an item, or clear the list. Status values are pending, in_progress, completed, and blocked. Keep this checklist for actionable steps; use goal for the overall objective.".to_owned(),
+            description: "Replace the session's TODO checklist with the full list of concrete steps. Include completed and pending steps along with the current step. Use at most one in_progress item. Pass an empty list to clear the checklist.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["add", "list", "update", "remove", "clear"]},
-                    "id": {"type": "integer", "minimum": 1},
-                    "title": {"type": "string"},
-                    "details": {"type": ["string", "null"]},
-                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked"]}
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "minLength": 1},
+                                "activeForm": {"type": ["string", "null"], "description": "Optional text to show while this step is active."},
+                                "details": {"type": ["string", "null"]},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked"]}
+                            },
+                            "required": ["title", "status"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
-                "required": ["action"],
-                "oneOf": [
-                    {"properties": {"action": {"const": "add"}}, "required": ["title"], "not": {"anyOf": [{"required": ["id"]}, {"required": ["status"]}]}},
-                    {"properties": {"action": {"const": "list"}}, "not": {"anyOf": [{"required": ["id"]}, {"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}},
-                    {"properties": {"action": {"const": "update"}}, "required": ["id"], "anyOf": [{"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]},
-                    {"properties": {"action": {"const": "remove"}}, "required": ["id"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}},
-                    {"properties": {"action": {"const": "clear"}}, "not": {"anyOf": [{"required": ["id"]}, {"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}}
-                ],
+                "required": ["todos"],
                 "additionalProperties": false
             }),
             constrained_sampling: None,
@@ -483,6 +491,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "cwd":{"type":"string"},
+                    "owns":{"type":"array","items":{"type":"string","minLength":1}},
                     "context":{"type":"string","enum":["fresh","fork"]},
                     "schema":{"type":"object"},
                     "agentScope":{"type":"string","enum":["user","project","both"]},
@@ -490,8 +499,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 },
                 "oneOf":[
                     {"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},
-                    {"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["chain"]}]}},
-                    {"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]}]}}
+                    {"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["cwd"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
+                    {"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["cwd"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}}
                 ],
                 "additionalProperties":false
             }),
@@ -608,6 +617,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "run_id":{"type":"string","minLength":1},
                     "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000}
                 },
+                "oneOf":[
+                    {"properties":{"action":{"const":"start"}},"required":["script"],"not":{"required":["run_id"]}},
+                    {"properties":{"action":{"const":"result"}},"required":["action","run_id"],"not":{"anyOf":[{"required":["script"]},{"required":["args"]}]}},
+                    {"properties":{"action":{"enum":["status","cancel"]}},"required":["action","run_id"],"not":{"anyOf":[{"required":["script"]},{"required":["args"]},{"required":["yield_time_ms"]}]}}
+                ],
                 "additionalProperties":false
             }),
             constrained_sampling: None,
