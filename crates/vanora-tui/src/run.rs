@@ -1347,7 +1347,7 @@ pub async fn run() -> Result<()> {
                             // editor leave the submitted text in place; clear it
                             // unless the handler replaced it, e.g. `/goal edit`
                             // prefills the objective into the prompt.
-                            if prompt.starts_with('/') {
+                            if prompt.starts_with('/') && !tabs[active_tab].app.rename_prefill {
                                 clear_submitted_command(&mut tabs[active_tab].app, prompt);
                             }
                             if let Some(target) = tabs[active_tab].app.pending_resume_session.take()

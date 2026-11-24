@@ -4652,17 +4652,24 @@ pub(crate) fn handle_tui_reload_command(
 
 pub(crate) fn parse_tui_session_name_command(prompt: &str) -> Option<SessionNameRequest> {
     let command = prompt.trim();
-    let argument = command.strip_prefix("/name")?;
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+    let (name, end) = crate::slash_commands::slash_input(command)?;
+    if !matches!(name, "name" | "rename") {
         return None;
     }
-    let name = argument.trim();
-    let (name, normalized) = normalize_session_name(name);
+    let (name, normalized) = normalize_session_name(command[end..].trim());
     Some(SessionNameRequest {
         command: command.to_owned(),
         name: (!name.is_empty()).then_some(name),
         normalized,
     })
+}
+
+pub(crate) fn open_session_rename(app: &mut App) {
+    let name = app.session_name.as_deref().unwrap_or_default();
+    let (name, _) = normalize_session_name(name);
+    app.set_prompt(format!("/rename {name}"));
+    app.rename_prefill = true;
+    app.status = "Rename session · Enter save · Esc cancel".to_owned();
 }
 
 fn normalize_session_name(name: &str) -> (String, bool) {
@@ -4760,7 +4767,9 @@ pub(crate) fn handle_tui_session_name_command(
     let Some(request) = parse_tui_session_name_command(prompt) else {
         return false;
     };
-    if request.name.is_some() && app.is_view_only() {
+    let rename =
+        crate::slash_commands::slash_input(prompt).is_some_and(|(name, _)| name == "rename");
+    if (rename || request.name.is_some()) && app.is_view_only() {
         app.status = "View-only guest · session name changes are disabled".to_owned();
         return true;
     }
@@ -4772,6 +4781,14 @@ pub(crate) fn handle_tui_session_name_command(
     if app.state != RunState::Editing || app.current_interaction().is_some() {
         app.status =
             "Session names can be queried or changed after the current turn settles".to_owned();
+        return true;
+    }
+    if rename && request.name.is_none() {
+        if app.rename_prefill {
+            app.status = "Session name cannot be empty · Esc cancels".to_owned();
+        } else {
+            open_session_rename(app);
+        }
         return true;
     }
     match setting_tx.send(SessionSettingRequest::Name(request.clone())) {

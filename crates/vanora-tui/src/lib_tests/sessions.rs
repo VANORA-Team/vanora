@@ -1161,7 +1161,7 @@ fn session_rename_shortcut_prefills_name_and_esc_cancels() {
         ),
         Action::None
     ));
-    assert_eq!(app.prompt, "/name ");
+    assert_eq!(app.prompt, "/rename ");
     assert!(app.rename_prefill);
     assert!(matches!(
         handle_key(

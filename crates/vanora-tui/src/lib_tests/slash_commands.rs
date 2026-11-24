@@ -102,6 +102,21 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
 
     tabs[0].app.model_switch_pending = false;
     tabs[0].app.state = RunState::Editing;
+    tabs[0].app.session_name = Some("Current title".to_owned());
+    assert_eq!(dispatch(&mut tabs, "/rename"), SubmissionOutcome::Handled);
+    assert_eq!(tabs[0].app.prompt, "/rename Current title");
+    assert!(tabs[0].app.rename_prefill);
+    assert!(setting_rx.try_recv().is_err());
+    assert_eq!(
+        dispatch(&mut tabs, "/rename New project title"),
+        SubmissionOutcome::Handled
+    );
+    assert!(matches!(
+        setting_rx.try_recv().unwrap(),
+        SessionSettingRequest::Name(request) if request.name.as_deref() == Some("New project title")
+    ));
+    assert!(!tabs[0].app.rename_prefill);
+    tabs[0].app.session_name_pending = false;
     assert_eq!(dispatch(&mut tabs, "/copy"), SubmissionOutcome::Handled);
     assert_eq!(tabs[0].app.status, "No assistant message to copy");
     assert_eq!(
@@ -137,6 +152,10 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     });
     assert_eq!(
         dispatch(&mut tabs, "/team message worker denied"),
+        SubmissionOutcome::Blocked
+    );
+    assert_eq!(
+        dispatch(&mut tabs, "/rename denied"),
         SubmissionOutcome::Blocked
     );
     assert!(setting_rx.try_recv().is_err());

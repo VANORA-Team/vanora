@@ -516,6 +516,13 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     ),
     Command::new(
+        "rename",
+        "Rename the current session",
+        "[name]",
+        Settings(handle_tui_session_name_command),
+    )
+    .requires_settled_session(),
+    Command::new(
         "resume",
         "Resume a saved session",
         "[session-id]",

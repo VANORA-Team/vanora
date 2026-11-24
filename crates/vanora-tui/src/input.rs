@@ -2018,7 +2018,7 @@ fn submit_prompt_action(app: &mut App) -> Action {
         return Action::None;
     }
     let prompt = app.expanded_prompt().trim().to_owned();
-    if !prompt.starts_with("/name") {
+    if !matches!(slash_input(&prompt), Some(("rename", _))) {
         app.rename_prefill = false;
     }
     if app.state == RunState::Editing
@@ -4194,10 +4194,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::OpenResume;
         }
         if keymap.matches(&key, keymap::SESSION_RENAME) {
-            app.set_prompt("/name ".to_owned());
-            app.rename_prefill = true;
-            app.status =
-                "Rename session · type a name after /name · Enter save · Esc cancel".to_owned();
+            open_session_rename(app);
             return Action::None;
         }
     }
@@ -4545,8 +4542,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     if app.state == RunState::Running || app.bash_running {
                         return Action::None;
                     }
-                    if app.rename_prefill && app.prompt.trim_start().starts_with("/name") {
-                        app.rename_prefill = false;
+                    if app.rename_prefill {
                         app.clear_prompt_draft();
                         app.status = "Session rename cancelled".to_owned();
                         return Action::None;
