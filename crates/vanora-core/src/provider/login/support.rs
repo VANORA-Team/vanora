@@ -422,7 +422,7 @@ async fn run_callback_server(
         let _ = write_callback_page(
             &mut stream,
             200,
-            "Sign-in complete. You may now close this page.",
+            "Vanora received the authorization from your browser.",
         )
         .await;
         if let Some(sender) = sender.take() {
@@ -437,10 +437,30 @@ async fn write_callback_page(
     status: u16,
     message: &str,
 ) -> std::io::Result<()> {
-    let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Vanora sign-in</title></head>\
-         <body style=\"font-family:sans-serif;max-width:32rem;margin:4rem auto\"><p>{message}</p></body></html>"
-    );
+    let (state, heading, hint) = if status == 200 {
+        (
+            "success",
+            "Authentication successful",
+            "You can close this tab and return to your terminal.",
+        )
+    } else {
+        (
+            "error",
+            "Authentication failed",
+            "Return to your terminal and try signing in again.",
+        )
+    };
+    let logo = STANDARD.encode(include_bytes!("oauth-logo.webp"));
+    let message = message
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let body = include_str!("oauth-callback.html")
+        .replace("{{logo}}", &logo)
+        .replace("{{state}}", state)
+        .replace("{{heading}}", heading)
+        .replace("{{hint}}", hint)
+        .replace("{{message}}", &message);
     let response = format!(
         "HTTP/1.1 {status} {}\r\ncontent-type: text/html; charset=utf-8\r\n\
          cache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",

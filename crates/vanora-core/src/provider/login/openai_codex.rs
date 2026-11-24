@@ -100,7 +100,7 @@ fn authorization_url(challenge: &str, state: &str) -> String {
         .append_pair("state", state)
         .append_pair("id_token_add_organizations", "true")
         .append_pair("codex_cli_simplified_flow", "true")
-        .append_pair("originator", "pi");
+        .append_pair("originator", "vanora");
     url.to_string()
 }
 

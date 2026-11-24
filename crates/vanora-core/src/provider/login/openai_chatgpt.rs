@@ -11,7 +11,7 @@ use super::support::{
 use super::{LoginInteraction, LoginNotice, LoginOptions};
 
 const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
-const AGENT_NAME_HINT: &str = "Pi";
+const AGENT_NAME_HINT: &str = "Vanora";
 const AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
 const RESOURCE: &str = "https://api.openai.com/v1";

@@ -295,7 +295,12 @@ async fn callback_server_accepts_matching_state_and_rejects_mismatches() {
         .next()
         .expect("redirect URI has an authority")
         .to_owned();
-    send_callback_request(&address, "/callback?code=right&state=expected-state").await;
+    let response =
+        send_callback_request(&address, "/callback?code=right&state=expected-state").await;
+    assert!(response.starts_with("HTTP/1.1 200 "));
+    assert!(response.contains("<title>Authentication successful · Vanora</title>"));
+    assert!(response.contains("data:image/webp;base64,"));
+    assert!(!response.contains("expected-state"));
     let code = server.wait().await.expect("matching callback completes");
     assert_eq!(code.code, "right");
 
@@ -317,12 +322,15 @@ async fn callback_server_accepts_matching_state_and_rejects_mismatches() {
         .next()
         .expect("redirect URI has an authority")
         .to_owned();
-    send_callback_request(&address, "/callback?code=wrong&state=other").await;
+    let response = send_callback_request(&address, "/callback?code=wrong&state=other").await;
+    assert!(response.starts_with("HTTP/1.1 400 "));
+    assert!(response.contains("<title>Authentication failed · Vanora</title>"));
+    assert!(response.contains("OAuth state mismatch."));
     let error = server.wait().await.expect_err("mismatched state times out");
     assert!(error.to_string().contains("timed out"));
 }
 
-async fn send_callback_request(address: &str, target: &str) {
+async fn send_callback_request(address: &str, target: &str) -> String {
     let mut stream = TcpStream::connect(address)
         .await
         .expect("connect to callback server");
@@ -336,7 +344,7 @@ async fn send_callback_request(address: &str, target: &str) {
         .read_to_end(&mut response)
         .await
         .expect("read callback response");
-    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 "));
+    String::from_utf8(response).expect("callback response is UTF-8")
 }
 
 async fn one_shot_json_server(status: u16, body: String) -> (String, JoinHandle<String>) {

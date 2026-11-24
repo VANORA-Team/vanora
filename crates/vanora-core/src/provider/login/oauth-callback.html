@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{heading}} · Vanora</title>
+  <link rel="icon" href="data:image/webp;base64,{{logo}}">
+  <style>
+    * { box-sizing: border-box; }
+    html { color-scheme: light; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px 16px;
+      font: 15px/1.6 system-ui, sans-serif;
+      color: #5b6478;
+      background:
+        radial-gradient(1000px 520px at 50% -10%, #e3edff, transparent 70%),
+        radial-gradient(700px 400px at 50% 110%, #f3f7ff, transparent 70%),
+        #fff;
+    }
+    main {
+      width: min(100%, 440px);
+      padding: 44px 36px 32px;
+      text-align: center;
+      background: rgba(255, 255, 255, .86);
+      border: 1px solid #e4eaf5;
+      border-radius: 20px;
+      box-shadow: 0 18px 48px -16px rgba(42, 86, 224, .18);
+    }
+    .mark {
+      position: relative;
+      width: 88px;
+      margin: 0 auto 28px;
+    }
+    .mark img { display: block; }
+    .badge {
+      position: absolute;
+      right: -4px;
+      bottom: -4px;
+      width: 30px;
+      height: 30px;
+      display: grid;
+      place-items: center;
+      border: 3px solid #fff;
+      border-radius: 50%;
+      background: #3b6cf6;
+    }
+    .error .badge { background: #d64545; }
+    .badge svg {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: #fff;
+      stroke-width: 3;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .success .cross, .error .check { display: none; }
+    .brand {
+      color: #2a56e0;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+    }
+    h1 { margin: 8px 0 10px; font-size: 24px; line-height: 1.25; color: #0f1f4d; }
+    p { margin: 0; }
+    .hint { margin-top: 28px; padding-top: 20px; border-top: 1px solid #e4eaf5; font-size: 13px; }
+    @media (max-width: 420px) {
+      main { padding: 36px 22px 26px; }
+      h1 { font-size: 21px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="{{state}}">
+    <div class="mark">
+      <img src="data:image/webp;base64,{{logo}}" alt="" width="88" height="88">
+      <span class="badge" aria-hidden="true">
+        <svg class="check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"></path></svg>
+        <svg class="cross" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"></path></svg>
+      </span>
+    </div>
+    <p class="brand">Vanora</p>
+    <h1>{{heading}}</h1>
+    <p>{{message}}</p>
+    <p class="hint">{{hint}}</p>
+  </main>
+</body>
+</html>
