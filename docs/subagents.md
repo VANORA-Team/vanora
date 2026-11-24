@@ -65,6 +65,18 @@ Use Team tasks when active independent sessions need to share ownership,
 dependencies, and updates over multiple turns. The top-level agent reviews
 and integrates the results from the lanes it starts.
 
+## Team sessions
+
+`team_session_list` shows independent sessions registered in the shared Team
+mailbox. Use their session IDs with `send_message` and its `session` field.
+Both Team messages and subagent messages default to `steer`. Set `follow_up`
+when the target should finish its current work first. A Team message waits in
+the mailbox until the target can process another turn.
+
+Team sessions stay registered while running and remain discoverable for five
+minutes after their last refresh. `list_agents` lists subagent definitions.
+`agent_workspaces` lists their worktrees.
+
 ## Background tasks
 
 `agent` returns a `task_id` for background work. At most eight background

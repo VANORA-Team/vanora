@@ -1079,9 +1079,9 @@ async fn run_prompt_inner(
                 .map(|parent| parent.join("team"))
         })
         .flatten();
-    if let Some(root) = &team_root {
-        let _ = crate::team::register(root, session_id);
-    }
+    let _team_heartbeat = team_root
+        .as_deref()
+        .map(|root| crate::team::begin_session_run(root, session_id));
     let mut tool_specs = current_model_tool_specs(
         messages,
         mcp,
@@ -1110,21 +1110,6 @@ async fn run_prompt_inner(
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = start_turn;
     loop {
-        if let Some(queue) = queue
-            && let Some(root) = &team_root
-        {
-            for message in crate::team::drain(root, session_id).unwrap_or_default() {
-                match message.mode.as_str() {
-                    "steer" => {
-                        queue.steer(message.text);
-                    }
-                    "stop" => cancellation.cancel(),
-                    _ => {
-                        queue.follow_up(message.text);
-                    }
-                }
-            }
-        }
         if let Some(queue) = queue
             && let Some(root) = &team_root
         {

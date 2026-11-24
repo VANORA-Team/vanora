@@ -9,7 +9,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -64,7 +64,35 @@ fn inboxes_dir(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn register(root: &Path, id: &str) -> Result<()> {
-    register_named(root, id, None)
+    validate_id(id)?;
+    let name = fs::read(sessions_dir(root).join(format!("{id}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<TeamSession>(&bytes).ok())
+        .and_then(|session| session.name);
+    register_named(root, id, name.as_deref())
+}
+
+pub(crate) struct SessionHeartbeat(tokio::task::JoinHandle<()>);
+
+impl Drop for SessionHeartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) fn begin_session_run(root: &Path, id: &str) -> SessionHeartbeat {
+    let _ = register(root, id);
+    let root = root.to_path_buf();
+    let id = id.to_owned();
+    SessionHeartbeat(tokio::spawn(async move {
+        let refresh_every = Duration::from_secs(SESSION_TTL_SECS / 3);
+        let mut refresh =
+            tokio::time::interval_at(tokio::time::Instant::now() + refresh_every, refresh_every);
+        loop {
+            refresh.tick().await;
+            let _ = register(&root, &id);
+        }
+    }))
 }
 
 pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Result<()> {
@@ -73,15 +101,17 @@ pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Resul
     fs::create_dir_all(&directory)
         .with_context(|| format!("create team sessions {}", directory.display()))?;
     let path = directory.join(format!("{id}.json"));
-    let temporary = directory.join(format!("{id}.json.tmp"));
+    let mut temporary = tempfile::NamedTempFile::new_in(&directory)
+        .with_context(|| format!("create a registration in {}", directory.display()))?;
     let session = TeamSession {
         id: id.to_owned(),
         name: name.map(str::to_owned),
         updated_at: now(),
     };
-    fs::write(&temporary, serde_json::to_vec(&session)?)
-        .with_context(|| format!("write team session {}", temporary.display()))?;
-    fs::rename(&temporary, &path)
+    serde_json::to_writer(temporary.as_file_mut(), &session)
+        .with_context(|| format!("write team session {}", temporary.path().display()))?;
+    temporary
+        .persist(&path)
         .with_context(|| format!("publish team session {}", path.display()))?;
     Ok(())
 }
@@ -182,8 +212,11 @@ mod tests {
     fn register_list_send_and_drain() -> Result<()> {
         let directory = tempfile::tempdir()?;
         register(directory.path(), "session-a")?;
+        register_named(directory.path(), "session-b", Some("Reviewer"))?;
         register(directory.path(), "session-b")?;
-        assert_eq!(list(directory.path())?.len(), 2);
+        let sessions = list(directory.path())?;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[1].name.as_deref(), Some("Reviewer"));
         send(
             directory.path(),
             "session-a",

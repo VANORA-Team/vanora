@@ -521,8 +521,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_message".to_owned(),
-            description: "Queue steering or follow-up input for a running subagent task, or for another independent session by session id.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"session":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["message"],"oneOf":[{"required":["taskId"]},{"required":["session"]}],"additionalProperties":false}),
+            description: "Queue steering or follow-up input. Use taskId for a running subagent, or session for an independent Team session. Defaults to steer for either target.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"session":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"],"default":"steer"}},"required":["message"],"oneOf":[{"required":["taskId"]},{"required":["session"]}],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
@@ -562,8 +562,15 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
+            name: "team_session_list".to_owned(),
+            description: "List the registered independent sessions in the local Team mailbox, including their session IDs and names.".to_owned(),
+            input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
             name: "team_task_create".to_owned(),
-            description: "Create a shared task for multi-turn work across active independent Team sessions. Record dependencies with depends_on, use list_agents to find teammates, and coordinate with send_message(session). Track ownership and completion with team_task_* tools. Use agent or workflow for bounded work inside one session.".to_owned(),
+            description: "Create a shared task for multi-turn work across active independent Team sessions. Record dependencies with depends_on, use team_session_list to find teammates, and coordinate with send_message(session). Track ownership and completion with team_task_* tools. Use agent or workflow for bounded work inside one session.".to_owned(),
             input_schema: json!({"type":"object","properties":{"title":{"type":"string","minLength":1},"details":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -676,6 +683,7 @@ pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
     "agent_workspaces",
     "workflow",
     "subagent",
+    "team_session_list",
     "team_task_create",
     "team_task_update",
     "team_task_claim",
@@ -1248,14 +1256,29 @@ where
                 else {
                     return error_result("team messaging has no data directory".to_owned());
                 };
-                let Some(message) = call.input.get("message").and_then(Value::as_str) else {
-                    return error_result("send_message requires a message".to_owned());
-                };
-                let mode = call
+                if session_id.is_empty() {
+                    return error_result(
+                        "Team messaging requires an identified session.".to_owned(),
+                    );
+                }
+                if call.input.get("taskId").is_some() {
+                    return error_result(
+                        "send_message accepts either taskId or session.".to_owned(),
+                    );
+                }
+                let Some(message) = call
                     .input
-                    .get("mode")
+                    .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("follow_up");
+                    .filter(|message| !message.trim().is_empty())
+                else {
+                    return error_result("send_message requires a non-empty message".to_owned());
+                };
+                let mode = match background_message_behavior(&call.input) {
+                    Ok(PromptBehavior::Steer) => "steer",
+                    Ok(PromptBehavior::FollowUp) => "follow_up",
+                    Err(error) => return error_result(format!("team message failed: {error:#}")),
+                };
                 return match crate::team::send(&root, session_id, target, message, mode) {
                     Ok(()) => finalize_tool_result(ToolResult::text(
                         format!("Queued a message for team session {target}."),
@@ -1307,21 +1330,7 @@ where
             ))
             .await
             {
-                Ok((mut content, is_error)) => {
-                    if let Some(root) = subagent_config
-                        .agent_user_dir
-                        .parent()
-                        .map(|parent| parent.join("team"))
-                        && let Ok(sessions) = crate::team::list(&root)
-                    {
-                        content.push_str("\n\nTeam sessions:");
-                        if sessions.is_empty() {
-                            content.push_str("\n- (none)");
-                        }
-                        for session in sessions {
-                            content.push_str(&format!("\n- {}", session.id));
-                        }
-                    }
+                Ok((content, is_error)) => {
                     finalize_tool_result(ToolResult::text(content, is_error))
                 }
                 Err(error) => error_result(format!("tool error: {error:#}")),
@@ -1346,25 +1355,31 @@ where
             ))
             .await
             {
-                Ok((mut content, is_error)) => {
-                    if let Some(root) = subagent_config
-                        .agent_user_dir
-                        .parent()
-                        .map(|parent| parent.join("team"))
-                        && let Ok(sessions) = crate::team::list(&root)
-                    {
-                        content.push_str("\n\nTeam sessions:");
-                        if sessions.is_empty() {
-                            content.push_str("\n- (none)");
-                        }
-                        for session in sessions {
-                            content.push_str(&format!("\n- {}", session.id));
-                        }
-                    }
+                Ok((content, is_error)) => {
                     finalize_tool_result(ToolResult::text(content, is_error))
                 }
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
+        }
+        "team_session_list" => {
+            let Some(root) = subagent_config
+                .agent_user_dir
+                .parent()
+                .map(|parent| parent.join("team"))
+            else {
+                return error_result("team messaging has no data directory".to_owned());
+            };
+            crate::team::list(&root).map(|sessions| {
+                let mut output = format!("Team sessions ({})", sessions.len());
+                for session in sessions {
+                    output.push_str(&format!(
+                        "\n- {}  {}",
+                        session.id,
+                        session.name.as_deref().unwrap_or("(unnamed)")
+                    ));
+                }
+                output
+            })
         }
         "team_task_create" | "team_task_update" | "team_task_claim" | "team_task_list" => {
             let Some(root) = subagent_config
@@ -2439,7 +2454,7 @@ async fn run_subagents(
             let outcome = manager.message(task_id, message, behavior)?;
             return Ok((
                 format_background_message_outcome(task_id, behavior, outcome),
-                false,
+                outcome != BackgroundSubagentMessageOutcome::Accepted,
             ));
         }
         Some("wait") => {
