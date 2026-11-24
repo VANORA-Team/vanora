@@ -1335,11 +1335,13 @@ pub(crate) struct ServerModelInfo {
     context_window: u64,
     #[serde(rename = "maxTokens")]
     max_tokens: u64,
+    supports_fast: bool,
 }
 
 impl From<ModelRecord> for ServerModelInfo {
     fn from(model: ModelRecord) -> Self {
         Self {
+            supports_fast: model.supports_fast(),
             provider: model.provider,
             id: model.id,
             name: model.name,

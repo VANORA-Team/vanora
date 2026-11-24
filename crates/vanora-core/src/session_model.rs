@@ -62,13 +62,18 @@ pub fn codex_model_supports_fast(provider_id: &str, model_id: &str) -> bool {
         )
 }
 
+impl ModelRecord {
+    /// Whether this model accepts the Fast serving tier on its configured API.
+    pub fn supports_fast(&self) -> bool {
+        self.api == "openai-codex-responses" && codex_model_supports_fast(&self.provider, &self.id)
+    }
+}
+
 pub(crate) fn selected_model_speed(
     model: &ModelRecord,
     speed: ModelSpeed,
 ) -> Result<Option<ModelSpeed>> {
-    if model.api == "openai-codex-responses"
-        && codex_model_supports_fast(&model.provider, &model.id)
-    {
+    if model.supports_fast() {
         Ok(Some(speed))
     } else if speed == ModelSpeed::Fast {
         bail!(
@@ -248,7 +253,11 @@ impl AgentSession {
             .await?
             .into_iter()
             .flat_map(|provider| provider.models)
-            .map(|model| model.to_pi_model_value().map_err(anyhow::Error::from))
+            .map(|model| {
+                let mut value = model.to_pi_model_value()?;
+                value["supportsFast"] = Value::Bool(model.supports_fast());
+                Ok(value)
+            })
             .collect()
     }
 

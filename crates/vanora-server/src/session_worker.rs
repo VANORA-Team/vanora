@@ -229,6 +229,7 @@ fn public_model_info(model: serde_json::Value) -> serde_json::Value {
         "name",
         "api",
         "modelSpeed",
+        "supportsFast",
         "reasoning",
         "thinkingLevelMap",
         "input",

@@ -967,6 +967,9 @@ pub struct RemoteModel {
     pub input: Vec<String>,
     pub context_window: u64,
     pub max_tokens: u64,
+    /// Whether the server accepts the Fast serving tier for this model.
+    #[serde(default)]
+    pub supports_fast: bool,
 }
 
 /// Health status returned by a Vanora server compatible with this client.
