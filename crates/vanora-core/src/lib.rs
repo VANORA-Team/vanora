@@ -43,6 +43,7 @@ mod session_history;
 mod session_model;
 mod session_prompt;
 mod session_read;
+pub mod session_rpc;
 mod session_tree;
 mod settings;
 mod skills;

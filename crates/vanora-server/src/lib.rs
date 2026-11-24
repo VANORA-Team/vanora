@@ -59,8 +59,9 @@ mod tests {
         SocketOutput, WEBSOCKET_IDLE_TIMEOUT, WEBSOCKET_PING_AFTER, parse_websocket_input,
         wait_for_websocket_idle,
     };
-    use crate::session_worker::{compact_result_value, pi_compatible_session_entry};
+    use crate::session_worker::compact_result_value;
     use crate::sessions::SessionAccessError;
+    use vanora_core::session_rpc::SessionHistoryFormat;
 
     #[test]
     fn websocket_unknown_command_keeps_its_request_id_and_name() {
@@ -230,7 +231,7 @@ mod tests {
             "data": {"targetId": target.to_string(), "label": "checkpoint"},
         });
 
-        let mapped = pi_compatible_session_entry(&entry);
+        let mapped = SessionHistoryFormat::VanoraWebSocket.encode_entry(entry);
         assert_eq!(mapped["kind"], json!("label"));
         assert_eq!(mapped["type"], json!("label"));
         assert_eq!(mapped["id"], json!(id.to_string()));
@@ -246,7 +247,7 @@ mod tests {
             "kind": "label",
             "data": {"targetId": target.to_string()},
         });
-        let mapped = pi_compatible_session_entry(&cleared);
+        let mapped = SessionHistoryFormat::VanoraWebSocket.encode_entry(cleared);
         assert_eq!(mapped["type"], json!("label"));
         assert!(mapped.get("label").is_none());
         assert!(mapped.get("parentId").is_none());
@@ -276,7 +277,7 @@ mod tests {
             },
         });
 
-        let mapped = pi_compatible_session_entry(&entry);
+        let mapped = SessionHistoryFormat::VanoraWebSocket.encode_entry(entry);
         assert_eq!(mapped["kind"], json!("branch_summary"));
         assert_eq!(mapped["type"], json!("branch_summary"));
         assert_eq!(mapped["id"], json!(id.to_string()));
@@ -315,7 +316,7 @@ mod tests {
             },
         });
 
-        let mapped = pi_compatible_session_entry(&entry);
+        let mapped = SessionHistoryFormat::VanoraWebSocket.encode_entry(entry);
         assert_eq!(mapped["kind"], json!("compaction"));
         assert_eq!(mapped["type"], json!("compaction"));
         assert_eq!(mapped["id"], json!(id.to_string()));

@@ -6,25 +6,24 @@ use serde_json::json;
 use std::{collections::hash_map::Entry, num::NonZeroUsize, sync::Arc, sync::Mutex};
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
+use vanora_core::session_rpc::{SessionHistoryFormat, session_history_response};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
     BashControlHandle, CancellationToken, InteractionClient, InteractionEvent,
     InteractionIdAllocator, InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelCycleDirection,
     PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, SessionNameHandle,
-    SessionReadHandle, SessionReadSnapshot, SessionTreeOrder, ThinkingLevel, ThinkingSelection,
-    parse_image_contents, pi_events::PiJsonEventMapper, pi_iso_timestamp,
+    SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    pi_events::PiJsonEventMapper,
 };
 use vanora_protocol::{
-    CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
-    GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
-    InteractionKind as ProtocolInteractionKind, InteractionReplyStatus, InteractionRequestMessage,
-    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
-    InteractionResponse as ProtocolInteractionResponse, MAX_RPC_TREE_JSON_DEPTH,
-    MAX_SESSION_HISTORY_PAGE_ENTRIES, PROTOCOL_VERSION, RpcCommand, RpcCycleDirection,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
-    SessionBashSummary, SessionRecentHistory, SessionRunOutcome, SessionRunSummary,
-    SessionSettingChange, SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior,
+    CompactResult, GetEntriesResult, InteractionKind as ProtocolInteractionKind,
+    InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
+    InteractionResolvedMessage, InteractionResolvedType,
+    InteractionResponse as ProtocolInteractionResponse, PROTOCOL_VERSION, RpcCommand,
+    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
+    RpcThinkingLevel, SessionBashSummary, SessionRecentHistory, SessionRunOutcome,
+    SessionRunSummary, SessionSettingChange, SessionSnapshotResponse, StreamingBehavior,
 };
 
 use crate::compaction_activity::CompactionEvents;
@@ -2315,7 +2314,7 @@ pub(crate) fn capture_session_snapshot(
             entries: snapshot
                 .entries
                 .into_iter()
-                .map(into_pi_compatible_session_entry)
+                .map(|entry| SessionHistoryFormat::VanoraWebSocket.encode_entry(entry))
                 .collect(),
             leaf_id: snapshot.active_leaf,
         },
@@ -2423,124 +2422,19 @@ fn session_read_response(
                 ))?)
             }),
         ),
-        RpcCommand::GetMessages { id, limit } => (
-            id.clone(),
-            "get_messages",
-            session_read_with_handle(reader, |reader| {
-                let limit = *limit;
-                let (messages, older_before) = match limit {
-                    Some(limit) => {
-                        let limit = NonZeroUsize::new(limit)
-                            .filter(|limit| limit.get() <= MAX_SESSION_HISTORY_PAGE_ENTRIES)
-                            .with_context(|| {
-                                format!(
-                                    "get_messages limit must be between 1 and {MAX_SESSION_HISTORY_PAGE_ENTRIES}"
-                                )
-                            })?;
-                        let (snapshot, older_before) =
-                            reader.load_recent_active(limit, session_history::TARGET_PAGE_BYTES)?;
-                        (snapshot.messages, older_before.map(|id| id.to_string()))
-                    }
-                    None => (reader.load_flat()?.messages, None),
-                };
-                Ok(serde_json::to_value(GetMessagesResult {
-                    messages,
-                    older_before,
-                })?)
-            }),
-        ),
-        RpcCommand::GetForkMessages { id } => (
-            id.clone(),
-            "get_fork_messages",
-            session_read_with_handle(reader, |reader| {
-                let messages = reader
-                    .load_fork_messages()?
-                    .into_iter()
-                    .map(serde_json::from_value::<ForkMessage>)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(serde_json::to_value(GetForkMessagesResult { messages })?)
-            }),
-        ),
-        RpcCommand::GetEntries { id, since } => (
-            id.clone(),
-            "get_entries",
-            session_read_with_handle(reader, |reader| {
-                let snapshot = reader.load_state_with_entries()?;
-                let leaf_id = snapshot.active_leaf.clone();
-                let entries = snapshot
-                    .into_entries_since(since.as_deref())?
-                    .into_iter()
-                    .map(into_pi_compatible_session_entry)
-                    .collect();
-                Ok(serde_json::to_value(GetEntriesResult { entries, leaf_id })?)
-            }),
-        ),
-        RpcCommand::GetTree { id } => (
-            id.clone(),
-            "get_tree",
-            session_read_value(reader, |snapshot| {
-                Ok(serde_json::to_value(GetTreeResult {
-                    tree: snapshot.nested_tree(
-                        SessionTreeOrder::Append,
-                        MAX_RPC_TREE_JSON_DEPTH,
-                        pi_compatible_session_entry,
-                    )?,
-                    leaf_id: snapshot.active_leaf,
-                })?)
-            }),
-        ),
-        RpcCommand::GetLastAssistantText { id } => (
-            id.clone(),
-            "get_last_assistant_text",
-            session_read_with_handle(reader, |reader| {
-                Ok(serde_json::to_value(GetLastAssistantTextResult {
-                    text: reader.load_last_assistant_text()?,
-                })?)
-            }),
-        ),
-        RpcCommand::GetSessionStats { id } => (
-            id.clone(),
-            "get_session_stats",
-            session_read_with_handle(reader, |reader| {
-                let mut stats = reader.load_stats()?;
-                if context_usage.is_some() {
-                    stats.context_usage = context_usage;
-                }
-                Ok(serde_json::to_value(GetSessionStatsResult {
-                    session_file: stats.session_file,
-                    session_id: stats.session_id,
-                    user_messages: stats.user_messages,
-                    assistant_messages: stats.assistant_messages,
-                    tool_calls: stats.tool_calls,
-                    tool_results: stats.tool_results,
-                    total_messages: stats.total_messages,
-                    tokens: SessionStatsTokens {
-                        input: stats.tokens.input,
-                        output: stats.tokens.output,
-                        cache_read: stats.tokens.cache_read,
-                        cache_write: stats.tokens.cache_write,
-                        total: stats.tokens.total,
-                    },
-                    cost: stats.cost,
-                    context_usage: stats.context_usage,
-                })?)
-            }),
-        ),
-        _ => return None,
+        _ => {
+            return session_history_response(
+                command,
+                reader,
+                context_usage,
+                SessionHistoryFormat::VanoraWebSocket,
+            );
+        }
     };
     Some(match result {
         Ok(data) => RpcResponse::success(id, command_name, Some(data)),
         Err(error) => RpcResponse::failure(id, command_name, format!("{error:#}")),
     })
-}
-
-fn session_read_value(
-    reader: Option<&SessionReadHandle>,
-    build: impl FnOnce(SessionReadSnapshot) -> Result<serde_json::Value>,
-) -> Result<serde_json::Value> {
-    let reader =
-        reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
-    build(reader.load_flat()?)
 }
 
 fn session_read_with_handle(
@@ -2550,45 +2444,6 @@ fn session_read_with_handle(
     let reader =
         reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
     build(reader)
-}
-
-/// Add Pi's entry discriminator and fields to the server's otherwise
-/// Vanora-shaped entry. Existing `kind`/`data` fields remain so protocol v4
-/// clients can keep projecting the slot and tree.
-pub(crate) fn pi_compatible_session_entry(entry: &serde_json::Value) -> serde_json::Value {
-    into_pi_compatible_session_entry(entry.clone())
-}
-
-/// [`pi_compatible_session_entry`] for an entry the caller owns, which is
-/// extended in place instead of being copied.
-fn into_pi_compatible_session_entry(mut entry: serde_json::Value) -> serde_json::Value {
-    // Only label, branch-summary, and compaction entries have Pi fields, and
-    // every check happens before the entry is changed.
-    let Some((entry_type, fields)) = SessionReadSnapshot::pi_entry_fields(&entry) else {
-        return entry;
-    };
-    let Some(timestamp) = entry
-        .get("created_at_ms")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(pi_iso_timestamp)
-    else {
-        return entry;
-    };
-    let parent_id = entry
-        .get("parent_id")
-        .filter(|parent| !parent.is_null())
-        .cloned();
-    if let Some(object) = entry.as_object_mut() {
-        object.insert("type".to_owned(), json!(entry_type));
-        if let Some(parent_id) = parent_id {
-            object.insert("parentId".to_owned(), parent_id);
-        }
-        object.insert("timestamp".to_owned(), json!(timestamp));
-        for (key, value) in fields {
-            object.insert(key.to_owned(), value);
-        }
-    }
-    entry
 }
 
 #[cfg(test)]

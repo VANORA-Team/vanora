@@ -1228,7 +1228,8 @@ with `GET /v2/sessions/{session_id}/history?before={olderBefore}`. Without
 `limit` the full branch is returned, so an older v4 client keeps its existing
 behavior. `get_fork_messages` returns non-empty user entries with entry IDs,
 `get_entries` returns entries in append order, and `get_tree` returns the
-parent-linked entry tree and active leaf. If the tree exceeds the JSON nesting
+parent-linked entry tree and active leaf, with sibling entries ordered by their
+timestamps. If the tree exceeds the JSON nesting
 limit, `get_tree` returns a failed RPC response and the connection stays open.
 Use `get_entries` with `since` for incremental reads, or the HTTP snapshot for
 full flat history at an event cursor. These queries expose persisted state. The

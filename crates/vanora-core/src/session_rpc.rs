@@ -1,0 +1,769 @@
+//! Shared session-history reads for the JSONL and WebSocket RPC frontends.
+
+use std::num::NonZeroUsize;
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use vanora_protocol::{
+    ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
+    GetMessagesResult, GetSessionStatsResult, GetTreeResult, MAX_RPC_TREE_JSON_DEPTH,
+    MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcResponse, SessionStatsTokens,
+    TARGET_SESSION_HISTORY_PAGE_BYTES,
+};
+
+use crate::pi_events::pi_usage;
+use crate::{
+    ProviderUsage, SessionReadHandle, SessionReadSnapshot, SessionTreeOrder, pi_iso_timestamp,
+};
+
+/// The wire representation of messages, entries, and absent fields on each transport.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum SessionHistoryFormat {
+    PiJsonl,
+    VanoraWebSocket,
+}
+
+impl SessionHistoryFormat {
+    /// Encode one owned session entry for this transport.
+    pub fn encode_entry(self, entry: Value) -> Value {
+        match self {
+            Self::PiJsonl => pi_session_entry(&entry),
+            Self::VanoraWebSocket => vanora_websocket_entry(entry),
+        }
+    }
+
+    fn encode_tree_entry(self, entry: &Value) -> Value {
+        match self {
+            Self::PiJsonl => pi_session_entry(entry),
+            Self::VanoraWebSocket => vanora_websocket_entry(entry.clone()),
+        }
+    }
+
+    fn reader(self, reader: Option<&SessionReadHandle>) -> Result<&SessionReadHandle> {
+        reader.ok_or_else(|| {
+            anyhow::anyhow!(match self {
+                Self::PiJsonl => "session history is unavailable",
+                Self::VanoraWebSocket => "session history requires a persistent session",
+            })
+        })
+    }
+}
+
+/// Answer history queries that use the same session projection on both transports.
+pub fn session_history_response(
+    command: &RpcCommand,
+    reader: Option<&SessionReadHandle>,
+    context_usage: Option<Value>,
+    format: SessionHistoryFormat,
+) -> Option<RpcResponse> {
+    let result = match command {
+        RpcCommand::GetMessages { limit, .. } => format
+            .reader(reader)
+            .and_then(|reader| messages(reader, *limit, format)),
+        RpcCommand::GetForkMessages { .. } => format.reader(reader).and_then(|reader| {
+            let messages = reader
+                .load_fork_messages()?
+                .into_iter()
+                .map(serde_json::from_value::<ForkMessage>)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(serde_json::to_value(GetForkMessagesResult { messages })?)
+        }),
+        RpcCommand::GetEntries { since, .. } => format.reader(reader).and_then(|reader| {
+            let snapshot = reader.load_state_with_entries()?;
+            let leaf_id = snapshot.active_leaf.clone();
+            let entries = snapshot
+                .into_entries_since(since.as_deref())?
+                .into_iter()
+                .map(|entry| format.encode_entry(entry))
+                .collect::<Vec<_>>();
+            if format == SessionHistoryFormat::PiJsonl {
+                Ok(json!({ "entries": entries, "leafId": leaf_id }))
+            } else {
+                Ok(serde_json::to_value(GetEntriesResult { entries, leaf_id })?)
+            }
+        }),
+        RpcCommand::GetTree { .. } => format.reader(reader).and_then(|reader| {
+            let snapshot = reader.load_flat()?;
+            let tree = snapshot.nested_tree(
+                SessionTreeOrder::Timestamp,
+                MAX_RPC_TREE_JSON_DEPTH,
+                |entry| format.encode_tree_entry(entry),
+            )?;
+            let leaf_id = snapshot.active_leaf;
+            if format == SessionHistoryFormat::PiJsonl {
+                Ok(json!({ "tree": tree, "leafId": leaf_id }))
+            } else {
+                Ok(serde_json::to_value(GetTreeResult { tree, leaf_id })?)
+            }
+        }),
+        RpcCommand::GetLastAssistantText { .. } => format.reader(reader).and_then(|reader| {
+            Ok(serde_json::to_value(GetLastAssistantTextResult {
+                text: reader.load_last_assistant_text()?,
+            })?)
+        }),
+        RpcCommand::GetSessionStats { .. } => format
+            .reader(reader)
+            .and_then(|reader| stats(reader, context_usage, format)),
+        _ => return None,
+    };
+    let id = command.id().map(str::to_owned);
+    let name = command.command_name();
+    Some(match result {
+        Ok(data) => RpcResponse::success(id, name, Some(data)),
+        Err(error) => RpcResponse::failure(id, name, format!("{error:#}")),
+    })
+}
+
+fn messages(
+    reader: &SessionReadHandle,
+    limit: Option<usize>,
+    format: SessionHistoryFormat,
+) -> Result<Value> {
+    let (messages, older_before) = match limit {
+        Some(limit) => {
+            let limit = NonZeroUsize::new(limit)
+                .filter(|limit| limit.get() <= MAX_SESSION_HISTORY_PAGE_ENTRIES)
+                .with_context(|| {
+                    format!(
+                        "get_messages limit must be between 1 and {MAX_SESSION_HISTORY_PAGE_ENTRIES}"
+                    )
+                })?;
+            let (snapshot, older_before) =
+                reader.load_recent_active(limit, TARGET_SESSION_HISTORY_PAGE_BYTES)?;
+            (snapshot.messages, older_before.map(|id| id.to_string()))
+        }
+        None => (reader.load_flat()?.messages, None),
+    };
+    let messages = match format {
+        SessionHistoryFormat::PiJsonl => pi_agent_messages(messages)?,
+        SessionHistoryFormat::VanoraWebSocket => messages,
+    };
+    Ok(serde_json::to_value(GetMessagesResult {
+        messages,
+        older_before,
+    })?)
+}
+
+fn stats(
+    reader: &SessionReadHandle,
+    context_usage: Option<Value>,
+    format: SessionHistoryFormat,
+) -> Result<Value> {
+    let stats = reader.load_stats()?;
+    let result = GetSessionStatsResult {
+        session_file: stats.session_file,
+        session_id: stats.session_id,
+        user_messages: stats.user_messages,
+        assistant_messages: stats.assistant_messages,
+        tool_calls: stats.tool_calls,
+        tool_results: stats.tool_results,
+        total_messages: stats.total_messages,
+        tokens: SessionStatsTokens {
+            input: stats.tokens.input,
+            output: stats.tokens.output,
+            cache_read: stats.tokens.cache_read,
+            cache_write: stats.tokens.cache_write,
+            total: stats.tokens.total,
+        },
+        cost: stats.cost,
+        context_usage: context_usage.or(stats.context_usage),
+    };
+    let mut data = serde_json::to_value(result)?;
+    if format == SessionHistoryFormat::PiJsonl {
+        let fields = data
+            .as_object_mut()
+            .context("session stats result must be a JSON object")?;
+        for key in ["sessionFile", "contextUsage"] {
+            if fields.get(key).is_some_and(Value::is_null) {
+                fields.remove(key);
+            }
+        }
+    }
+    Ok(data)
+}
+
+/// Retain the Vanora record envelope while exposing Pi's projected fields
+/// for compatible entries.
+fn vanora_websocket_entry(mut entry: Value) -> Value {
+    // Only label, branch-summary, and compaction entries have Pi fields, and
+    // every check happens before the entry is changed.
+    let Some((entry_type, fields)) = SessionReadSnapshot::pi_entry_fields(&entry) else {
+        return entry;
+    };
+    let Some(timestamp) = entry
+        .get("created_at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(pi_iso_timestamp)
+    else {
+        return entry;
+    };
+    let parent_id = entry
+        .get("parent_id")
+        .filter(|parent| !parent.is_null())
+        .cloned();
+    if let Some(object) = entry.as_object_mut() {
+        object.insert("type".to_owned(), json!(entry_type));
+        if let Some(parent_id) = parent_id {
+            object.insert("parentId".to_owned(), parent_id);
+        }
+        object.insert("timestamp".to_owned(), json!(timestamp));
+        for (key, value) in fields {
+            object.insert(key.to_owned(), value);
+        }
+    }
+    entry
+}
+
+/// Translate the Vanora entries that have a lossless Pi session-entry shape.
+/// Other entries are returned in their original Vanora storage shape so their
+/// kind and payload remain explicit instead of being mislabeled as Pi entries.
+fn pi_session_entry(entry: &serde_json::Value) -> serde_json::Value {
+    let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+        return entry.clone();
+    };
+    let Some(parent_id) = entry.get("parent_id") else {
+        return entry.clone();
+    };
+    if !parent_id.is_null() && parent_id.as_str().is_none() {
+        return entry.clone();
+    }
+    let Some(created_at_ms) = entry
+        .get("created_at_ms")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return entry.clone();
+    };
+    let Some(timestamp) = pi_iso_timestamp(created_at_ms) else {
+        return entry.clone();
+    };
+    let Some(kind) = entry.get("kind").and_then(serde_json::Value::as_str) else {
+        return entry.clone();
+    };
+    let Some(data) = entry.get("data") else {
+        return entry.clone();
+    };
+
+    let base = || {
+        json!({
+            "id": id,
+            "parentId": parent_id,
+            "timestamp": timestamp,
+        })
+    };
+    match kind {
+        "message" => {
+            let Some(message) = pi_session_message(data, created_at_ms) else {
+                return entry.clone();
+            };
+            let mut mapped = base();
+            mapped["type"] = json!("message");
+            mapped["message"] = message;
+            mapped
+        }
+        "thinking_level_change" => {
+            let Some(thinking_level) = data.get("thinkingLevel").and_then(|v| v.as_str()) else {
+                return entry.clone();
+            };
+            let mut mapped = base();
+            mapped["type"] = json!("thinking_level_change");
+            mapped["thinkingLevel"] = json!(thinking_level);
+            mapped
+        }
+        "model_change" => {
+            let Some(provider) = data.get("provider").and_then(|v| v.as_str()) else {
+                return entry.clone();
+            };
+            let Some(model_id) = data.get("modelId").and_then(|v| v.as_str()) else {
+                return entry.clone();
+            };
+            let mut mapped = base();
+            mapped["type"] = json!("model_change");
+            mapped["provider"] = json!(provider);
+            mapped["modelId"] = json!(model_id);
+            mapped
+        }
+        // The server adds the same Pi fields to its Vanora-shaped entries;
+        // only the envelope around them differs.
+        "label" | "branch_summary" | "compaction" => {
+            let Some((entry_type, fields)) = SessionReadSnapshot::pi_entry_fields(entry) else {
+                return entry.clone();
+            };
+            let mut mapped = base();
+            mapped["type"] = json!(entry_type);
+            for (key, value) in fields {
+                mapped[key] = value;
+            }
+            mapped
+        }
+        _ => entry.clone(),
+    }
+}
+
+/// Map Vanora's stored conversation envelope to Pi's AgentMessage.
+///
+/// Newer transcripts carry a Pi replay record for assistant and tool-result
+/// messages. Older records fall back to the legacy projections so RPC clients
+/// still receive a valid message shape instead of the internal envelope.
+fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_json::Value> {
+    let kind = data.get("type")?.as_str()?;
+    let payload = data.get("payload")?;
+    match kind {
+        "user" => Some(json!({
+            "role": "user",
+            "content": payload.as_str()?,
+            "timestamp": timestamp,
+        })),
+        "user_at" => {
+            let payload = payload.as_object()?;
+            Some(json!({
+                "role": "user",
+                "content": payload.get("text")?.as_str()?,
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            }))
+        }
+        "user_with_images" => {
+            let payload = payload.as_object()?;
+            let text = payload.get("text")?.as_str()?;
+            let images = payload.get("images")?.as_array()?;
+            let text_block_count = if text.is_empty() { 0 } else { 1 };
+            let mut content = Vec::with_capacity(images.len() + text_block_count);
+            if !text.is_empty() {
+                content.push(json!({ "type": "text", "text": text }));
+            }
+            for image in images {
+                if image.get("type").and_then(serde_json::Value::as_str) != Some("image") {
+                    return None;
+                }
+                let mime_type = image
+                    .get("mimeType")
+                    .or_else(|| image.get("mime_type"))?
+                    .as_str()?;
+                content.push(json!({
+                    "type": "image",
+                    "data": image.get("data")?.as_str()?,
+                    "mimeType": mime_type,
+                }));
+            }
+            Some(json!({
+                "role": "user",
+                "content": content,
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            }))
+        }
+        "assistant" => {
+            if let Some(replay) = payload.get("replay") {
+                return pi_message_with_role(replay, "assistant");
+            }
+            let mut message = json!({
+                "role": "assistant",
+                "content": [],
+                "api": "",
+                "provider": "",
+                "model": "",
+                "usage": pi_usage(&ProviderUsage::default()),
+                "stopReason": "stop",
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            });
+            let content = message.get_mut("content")?.as_array_mut()?;
+            if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str)
+                && !text.is_empty()
+            {
+                content.push(json!({"type": "text", "text": text}));
+            }
+            if let Some(tool_calls) = payload
+                .get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+            {
+                for call in tool_calls {
+                    content.push(json!({
+                        "type": "toolCall",
+                        "id": call.get("id")?.as_str()?,
+                        "name": call.get("name")?.as_str()?,
+                        "arguments": call.get("input").cloned().unwrap_or_else(|| json!({})),
+                    }));
+                }
+            }
+            if let Some(stop_reason) = payload
+                .get("stop_reason")
+                .and_then(serde_json::Value::as_str)
+            {
+                message["stopReason"] = json!(pi_stop_reason(stop_reason));
+            }
+            if let Some(response_id) = payload
+                .get("response_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                message["responseId"] = json!(response_id);
+            }
+            if let Some(usage) = payload.get("usage")
+                && let Ok(usage) = serde_json::from_value::<ProviderUsage>(usage.clone())
+            {
+                message["usage"] = pi_usage(&usage);
+            }
+            Some(message)
+        }
+        "branch_summary" => {
+            let from_id = payload.get("fromId")?.as_str()?;
+            let summary = payload.get("summary")?.as_str()?;
+            Some(json!({
+                "role": "branchSummary",
+                "summary": summary,
+                "fromId": from_id,
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            }))
+        }
+        "tool_result" => {
+            if let Some(replay) = payload.get("replay") {
+                return pi_message_with_role(replay, "toolResult");
+            }
+            Some(json!({
+                "role": "toolResult",
+                "toolCallId": payload.get("id")?.as_str()?,
+                "toolName": payload
+                    .get("tool_name")
+                    .or_else(|| payload.get("toolName"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                "content": [{
+                    "type": "text",
+                    "text": payload.get("content")?.as_str()?,
+                }],
+                "isError": payload
+                    .get("is_error")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn pi_stop_reason(reason: &str) -> &str {
+    match reason {
+        "tool_use" => "toolUse",
+        "pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred" => reason,
+        _ => reason,
+    }
+}
+
+/// Translate every internal message from `get_messages` into Pi's AgentMessage
+/// wire shape. A malformed internal envelope is reported instead of leaking it.
+fn pi_agent_messages(messages: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>> {
+    messages
+        .into_iter()
+        .map(|message| {
+            if message.get("role").is_some() {
+                return Ok(message);
+            }
+            let kind = message
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            pi_session_message(&message, 0)
+                .with_context(|| format!("decode persisted {kind} message for RPC output"))
+        })
+        .collect()
+}
+
+fn pi_message_with_role(message: &serde_json::Value, role: &str) -> Option<serde_json::Value> {
+    let mut message = message.as_object()?.clone();
+    message.insert("role".to_owned(), json!(role));
+    Some(serde_json::Value::Object(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_read::SessionReadSource;
+    use crate::{EntryId, SessionId, SessionMetadata, SessionSnapshot};
+    use std::sync::{Arc, Mutex};
+    use vanora_session::SessionEntry;
+
+    #[test]
+    fn rpc_trees_share_sibling_order_and_keep_their_transport_entry_shape() {
+        let entry = |parent_id, created_at_ms| SessionEntry {
+            id: EntryId::new(),
+            parent_id,
+            created_at_ms,
+            kind: "message".to_owned(),
+            data: json!({"type": "user", "payload": "hello"}),
+        };
+        let root = entry(None, 0);
+        let later = entry(Some(root.id), 2);
+        let earlier = entry(Some(root.id), 1);
+        let later_id = later.id.to_string();
+        let earlier_id = earlier.id.to_string();
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::new(json!({})),
+            active_leaf: Some(earlier.id),
+            entries: vec![root, later, earlier],
+        };
+        let reader = SessionReadHandle {
+            source: SessionReadSource::Memory {
+                snapshot: Arc::new(Mutex::new(snapshot)),
+                id: None,
+                store: None,
+            },
+            working_directory: Default::default(),
+            compaction_active: Default::default(),
+        };
+        let command = RpcCommand::GetTree {
+            id: Some("tree-request".to_owned()),
+        };
+        for (format, entry_type_field) in [
+            (SessionHistoryFormat::PiJsonl, "type"),
+            (SessionHistoryFormat::VanoraWebSocket, "kind"),
+        ] {
+            let response = session_history_response(&command, Some(&reader), None, format).unwrap();
+            assert!(response.success, "{:?}", response.error);
+            assert_eq!(response.id.as_deref(), Some("tree-request"));
+            let data = response.data.unwrap();
+            let siblings = &data["tree"][0]["children"];
+            assert_eq!(siblings[0]["entry"]["id"], earlier_id);
+            assert_eq!(siblings[1]["entry"]["id"], later_id);
+            assert_eq!(siblings[0]["entry"][entry_type_field], "message");
+            assert_eq!(data["leafId"], earlier_id);
+        }
+    }
+
+    #[test]
+    fn get_messages_converts_every_internal_message_kind() {
+        let messages = vec![
+            json!({"type": "user", "payload": "plain"}),
+            json!({
+                "type": "user_at",
+                "payload": {"text": "timestamped", "timestamp": 101},
+            }),
+            json!({
+                "type": "user_with_images",
+                "payload": {
+                    "text": "look",
+                    "images": [{
+                        "type": "image",
+                        "data": "YWJj",
+                        "mime_type": "image/png",
+                    }],
+                    "timestamp": 102,
+                },
+            }),
+            json!({
+                "type": "assistant",
+                "payload": {
+                    "text": "answer",
+                    "tool_calls": [],
+                    "replay": {
+                        "content": [{"type": "text", "text": "answer"}],
+                        "api": "openai-responses",
+                        "provider": "openai",
+                        "model": "fixture",
+                        "usage": {
+                            "input": 10,
+                            "output": 2,
+                            "cacheRead": 0,
+                            "cacheWrite": 0,
+                            "totalTokens": 12,
+                            "cost": {
+                                "input": 0.0,
+                                "output": 0.0,
+                                "cacheRead": 0.0,
+                                "cacheWrite": 0.0,
+                                "total": 0.0,
+                            },
+                        },
+                        "stopReason": "stop",
+                        "timestamp": 103,
+                    },
+                },
+            }),
+            json!({
+                "type": "tool_result",
+                "payload": {
+                    "id": "call-1",
+                    "content": "ok",
+                    "is_error": false,
+                    "replay": {
+                        "toolCallId": "call-1",
+                        "toolName": "read",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "isError": false,
+                        "timestamp": 104,
+                    },
+                },
+            }),
+            json!({
+                "type": "branch_summary",
+                "payload": {
+                    "fromId": "old-leaf",
+                    "summary": "abandoned branch",
+                    "details": {"readFiles": ["src/lib.rs"]},
+                },
+            }),
+        ];
+        let converted = pi_agent_messages(messages).unwrap();
+        assert_eq!(converted.len(), 6);
+        for message in &converted {
+            assert!(message.get("role").is_some());
+            assert!(message.get("type").is_none());
+            assert!(message.get("payload").is_none());
+        }
+        assert_eq!(converted[0]["role"], "user");
+        assert_eq!(converted[0]["content"], "plain");
+        assert_eq!(converted[1]["content"], "timestamped");
+        assert_eq!(converted[1]["timestamp"], 101);
+        assert_eq!(converted[2]["content"][1]["mimeType"], "image/png");
+        assert_eq!(converted[3]["role"], "assistant");
+        assert_eq!(converted[3]["content"][0]["text"], "answer");
+        assert_eq!(converted[4]["role"], "toolResult");
+        assert_eq!(converted[4]["toolCallId"], "call-1");
+        assert_eq!(converted[5]["role"], "branchSummary");
+        assert_eq!(converted[5]["fromId"], "old-leaf");
+        assert_eq!(converted[5]["summary"], "abandoned branch");
+        assert_eq!(converted[5]["timestamp"], 0);
+    }
+
+    #[test]
+    fn session_entries_map_pi_label_entries() {
+        let id = crate::EntryId::new();
+        let target = crate::EntryId::new();
+        let entry = json!({
+            "id": id.to_string(),
+            "parent_id": target.to_string(),
+            "created_at_ms": 0,
+            "kind": "label",
+            "data": {"targetId": target.to_string(), "label": "checkpoint"},
+        });
+
+        let mapped = pi_session_entry(&entry);
+        assert_eq!(mapped["type"], json!("label"));
+        assert_eq!(mapped["id"], json!(id.to_string()));
+        assert_eq!(mapped["parentId"], json!(target.to_string()));
+        assert_eq!(mapped["targetId"], json!(target.to_string()));
+        assert_eq!(mapped["label"], json!("checkpoint"));
+        assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+        assert!(mapped.get("kind").is_none());
+        assert!(mapped.get("data").is_none());
+
+        let cleared = json!({
+            "id": id.to_string(),
+            "parent_id": target.to_string(),
+            "created_at_ms": 0,
+            "kind": "label",
+            "data": {"targetId": target.to_string()},
+        });
+        let mapped = pi_session_entry(&cleared);
+        assert_eq!(mapped["type"], json!("label"));
+        assert!(mapped.get("label").is_none());
+    }
+
+    #[test]
+    fn session_entries_map_pi_branch_summary_entries() {
+        let id = crate::EntryId::new();
+        let target = crate::EntryId::new();
+        let entry = json!({
+            "id": id.to_string(),
+            "parent_id": target.to_string(),
+            "created_at_ms": 0,
+            "kind": "branch_summary",
+            "data": {
+                "fromId": "old-leaf",
+                "summary": "branch context",
+                "details": {"readFiles": ["src/lib.rs"], "modifiedFiles": []},
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 120,
+                },
+                "fromHook": true,
+            },
+        });
+
+        let mapped = pi_session_entry(&entry);
+        assert_eq!(mapped["type"], json!("branch_summary"));
+        assert_eq!(mapped["id"], json!(id.to_string()));
+        assert_eq!(mapped["parentId"], json!(target.to_string()));
+        assert_eq!(mapped["fromId"], json!("old-leaf"));
+        assert_eq!(mapped["summary"], json!("branch context"));
+        assert_eq!(mapped["details"]["readFiles"], json!(["src/lib.rs"]));
+        assert_eq!(mapped["usage"]["input"], json!(100));
+        assert_eq!(mapped["usage"]["totalTokens"], json!(120));
+        assert_eq!(mapped["fromHook"], json!(true));
+        assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+        assert!(mapped.get("kind").is_none());
+        assert!(mapped.get("data").is_none());
+    }
+
+    #[test]
+    fn session_entries_map_pi_compaction_entries() {
+        let id = crate::EntryId::new();
+        let first_kept = crate::EntryId::new();
+        let entry = json!({
+            "id": id.to_string(),
+            "parent_id": first_kept.to_string(),
+            "created_at_ms": 0,
+            "kind": "compaction",
+            "data": {
+                "summary": "compacted context",
+                "firstKeptEntryId": first_kept.to_string(),
+                "tokensBefore": 50_000,
+                "details": {"kind": "vanora_compaction_checkpoint"},
+                "fromHook": false,
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 120,
+                },
+            },
+        });
+
+        let mapped = pi_session_entry(&entry);
+        assert_eq!(mapped["type"], json!("compaction"));
+        assert_eq!(mapped["id"], json!(id.to_string()));
+        assert_eq!(mapped["parentId"], json!(first_kept.to_string()));
+        assert_eq!(mapped["summary"], json!("compacted context"));
+        assert_eq!(mapped["firstKeptEntryId"], json!(first_kept.to_string()));
+        assert_eq!(mapped["tokensBefore"], json!(50_000));
+        assert_eq!(
+            mapped["details"]["kind"],
+            json!("vanora_compaction_checkpoint")
+        );
+        assert_eq!(mapped["usage"]["input"], json!(100));
+        assert_eq!(mapped["usage"]["totalTokens"], json!(120));
+        assert_eq!(mapped["fromHook"], json!(false));
+        assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+        assert!(mapped.get("kind").is_none());
+        assert!(mapped.get("data").is_none());
+
+        let without_boundary = json!({
+            "id": id.to_string(),
+            "parent_id": null,
+            "created_at_ms": 0,
+            "kind": "compaction",
+            "data": {"summary": "", "tokensBefore": 7, "fromHook": false},
+        });
+        let mapped = pi_session_entry(&without_boundary);
+        assert_eq!(mapped["type"], json!("compaction"));
+        assert_eq!(mapped["firstKeptEntryId"], json!(id.to_string()));
+    }
+}
