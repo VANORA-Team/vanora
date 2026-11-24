@@ -209,7 +209,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -628,9 +628,11 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
     }) {
         return false;
     }
-    let has_remote = tokens
-        .iter()
-        .any(|token| *token == "--server" || *token == "--daemon");
+    let has_remote = tokens.iter().any(|token| {
+        matches!(*token, "--server" | "--daemon" | "--host")
+            || token.starts_with("--host=")
+            || token.starts_with("--server=")
+    });
     if !has_remote
         && tokens
             .iter()

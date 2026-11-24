@@ -9,6 +9,7 @@ type ArgumentCompleter = fn(&str, &ArgumentItems<'_>) -> Vec<PromptAutocompleteI
 #[derive(Clone, Copy)]
 enum Handler {
     Immediate(fn() -> Action),
+    ImmediateWithArgument(fn(&str) -> Action),
     App(fn(&mut App, &str) -> bool),
     Settings(fn(&mut App, &SettingSender, &str) -> bool),
     OptionalSettings(fn(&mut App, Option<&SettingSender>, &str) -> bool),
@@ -24,6 +25,7 @@ pub(crate) enum ArgumentCompletion {
 
 pub(crate) struct ArgumentItems<'a> {
     pub(crate) models: &'a [PromptAutocompleteItem],
+    pub(crate) hosts: &'a [PromptAutocompleteItem],
     pub(crate) thinking_levels: &'a [PromptAutocompleteItem],
 }
 
@@ -125,6 +127,10 @@ impl SlashCommand {
 
     pub(crate) fn is_suggested(&self, access: CommandAccess) -> bool {
         self.unavailable_reason(access).is_none()
+    }
+
+    pub(crate) fn submits_argument_completion(&self) -> bool {
+        matches!(self.handler, Handler::ImmediateWithArgument(_))
     }
 
     fn unavailable_reason(&self, access: CommandAccess) -> Option<&'static str> {
@@ -237,10 +243,15 @@ impl PromptSubmission {
 
     pub(crate) fn immediate_action(&self, access: impl Into<CommandAccess>) -> Option<Action> {
         let command = self.command?;
-        let Handler::Immediate(action) = command.handler else {
+        if !command.is_suggested(access.into()) {
             return None;
-        };
-        (command.is_suggested(access.into()) && self.arguments().trim().is_empty()).then(action)
+        }
+        let argument = self.arguments().trim();
+        match command.handler {
+            Handler::Immediate(action) if argument.is_empty() => Some(action()),
+            Handler::ImmediateWithArgument(action) => Some(action(argument)),
+            _ => None,
+        }
     }
 
     pub(crate) fn allowed_in_view_only(&self) -> bool {
@@ -257,7 +268,7 @@ impl PromptSubmission {
             return SubmissionOutcome::Blocked;
         }
         let handled = match command.handler {
-            Handler::Immediate(_) => false, // A bare immediate command was handled by the editor.
+            Handler::Immediate(_) | Handler::ImmediateWithArgument(_) => false,
             Handler::App(handle) => handle(&mut tab.app, &self.text),
             Handler::Settings(handle) => handle(&mut tab.app, &tab.setting_tx, &self.text),
             Handler::OptionalSettings(handle) => {
@@ -302,6 +313,17 @@ use SlashCommand as Command;
 use SuggestDuring::{Both, Running};
 
 pub(crate) static COMMANDS: &[SlashCommand] = &[
+    Command::new(
+        "host",
+        "Open a named Vanora host",
+        "[name]",
+        Handler::ImmediateWithArgument(|name| Action::OpenHost(name.to_owned())),
+    )
+    .arguments(Dynamic(|prefix, items| {
+        rank_prompt_autocomplete_items(prefix, items.hosts.iter().cloned())
+    }))
+    .suggest_during(Both)
+    .view_only(),
     Command::new(
         "auto-compact",
         "Show or change automatic compaction",
@@ -743,9 +765,9 @@ fn agent_setting(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> boo
         let source_tab_id = tab.id;
         tab.app.agent_setting_sync_owner = Some(source_tab_id);
         if let Some(session_id) = tab.remote_session_id.clone() {
+            let host = tab.host.clone();
             for tab in context.tabs.iter_mut().filter(|tab| {
-                tab.id != source_tab_id
-                    && tab.remote_session_id.as_deref() == Some(session_id.as_str())
+                tab.id != source_tab_id && tab.is_remote_session(host.as_deref(), &session_id)
             }) {
                 tab.app.shared_agent_setting_pending = Some(SharedAgentSettingPending {
                     sync_id,

@@ -10,6 +10,7 @@ mod commands;
 mod draw;
 mod events;
 mod frame;
+mod hosts;
 mod hyperlinks;
 mod im_setup;
 pub(crate) mod image_protocol;

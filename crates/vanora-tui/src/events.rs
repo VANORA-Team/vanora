@@ -27,8 +27,12 @@ pub(crate) enum UiEvent {
         _reservation: Arc<SessionResumeTarget>,
     },
     /// A server-backed session connected off the event loop, ready to become a tab.
-    RemoteTabResumed {
-        result: Box<std::result::Result<Tab, String>>,
+    RemoteTabReady {
+        result: Box<std::result::Result<ConnectedRemoteTab, String>>,
+    },
+    HostTabOpened {
+        name: Arc<str>,
+        result: Box<std::result::Result<ConnectedRemoteTab, String>>,
     },
     /// A branch created and loaded off the event loop, ready to become a tab.
     BranchedTabReady {
@@ -644,6 +648,7 @@ pub(crate) enum Action {
     Cancel,
     Respond(InteractionResponse),
     NewTab,
+    OpenHost(String),
     ResumeTab(SessionId),
     OpenTree,
     OpenFork,

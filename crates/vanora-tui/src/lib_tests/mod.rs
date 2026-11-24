@@ -138,6 +138,7 @@ fn test_tab(id: usize) -> Tab {
         session_id: None,
         bash_control: BashControlHandle::default(),
         queue_control: None,
+        host: None,
         remote_session_id: None,
         prompt_tx: Some(prompt_tx),
         queue_tx,

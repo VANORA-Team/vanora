@@ -1539,15 +1539,15 @@ fn prompt_command_argument_suggestions(
     command: &str,
     preceding: &str,
     prefix: &str,
-    model_items: &[PromptAutocompleteItem],
-    thinking_items: &[PromptAutocompleteItem],
+    app: &App,
 ) -> Vec<PromptAutocompleteItem> {
     match find_command(command).and_then(|command| command.completion_for(preceding)) {
         Some(ArgumentCompletion::Dynamic(complete)) => complete(
             prefix,
             &ArgumentItems {
-                models: model_items,
-                thinking_levels: thinking_items,
+                models: &app.model_autocomplete_items,
+                hosts: &app.host_autocomplete_items,
+                thinking_levels: &app.thinking_autocomplete_items,
             },
         ),
         Some(ArgumentCompletion::Values(values)) => rank_prompt_autocomplete_items(
@@ -1599,13 +1599,7 @@ pub(crate) fn schedule_prompt_autocomplete(
             prompt_command_suggestions(&key.prefix, access, &app.prompt_resource_items)
         }
         PromptAutocompleteContext::CommandArgument { command, preceding } => {
-            prompt_command_argument_suggestions(
-                command,
-                preceding,
-                &key.prefix,
-                &app.model_autocomplete_items,
-                &app.thinking_autocomplete_items,
-            )
+            prompt_command_argument_suggestions(command, preceding, &key.prefix, app)
         }
         PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
             if let Some(root) = root {
@@ -1935,10 +1929,12 @@ pub(crate) fn handle_prompt_autocomplete_key(app: &mut App, key: KeyEvent) -> Op
             let menu = app.prompt_autocomplete_menu.as_ref()?;
             let item = menu.items.get(menu.selected)?.clone();
             let completion_key = app.prompt_autocomplete_request.clone()?;
-            let submits_command = matches!(
-                &completion_key.context,
-                PromptAutocompleteContext::SlashCommand
-            );
+            let submits_command = match &completion_key.context {
+                PromptAutocompleteContext::SlashCommand => true,
+                PromptAutocompleteContext::CommandArgument { command, .. } => find_command(command)
+                    .is_some_and(crate::slash_commands::SlashCommand::submits_argument_completion),
+                _ => false,
+            };
             apply_prompt_autocomplete(app, &completion_key, &item);
             app.cancel_prompt_autocomplete();
             if submits_command {

@@ -269,8 +269,16 @@ pub async fn run() -> Result<()> {
         eprintln!("vanora-tui: warning: {warning}");
     }
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
-    let (mut mode, initial_tab, resumed_transcript, resumed_prompts) = if let Some(server_url) =
-        args.server.as_deref()
+    let host_profiles = match hosts::load_profiles() {
+        Ok(profiles) => profiles,
+        Err(error) if args.host.is_some() => return Err(error),
+        Err(error) => {
+            eprintln!("vanora-tui: could not load host profiles · {error:#}");
+            hosts::HostProfiles::default()
+        }
+    };
+    let (mode, initial_tab, resumed_transcript, resumed_prompts) = if args.server.is_some()
+        || args.host.is_some()
     {
         if args.provider.is_some()
             || args.model.is_some()
@@ -282,53 +290,43 @@ pub async fn run() -> Result<()> {
             || args.api_key.is_some()
             || args.resume.is_some()
         {
-            bail!("local provider and --resume options cannot be combined with --server");
+            bail!("local provider and --resume options cannot be combined with --server or --host");
         }
-        let token = args
-            .server_token
-            .clone()
-            .or_else(|| env::var("VANORA_SERVER_TOKEN").ok())
-            .context("provide --server-token or set VANORA_SERVER_TOKEN")?;
-        let client = RemoteServerClient::new(server_url, token)?;
-        let access = client.access().await?;
-        if access.is_view_only() && !prompt.trim().is_empty() {
+        let client = if let Some(name) = args.host.as_deref() {
+            host_profiles
+                .get(name)
+                .with_context(|| format!("unknown host {name:?} in the host profiles"))?
+                .client(name)?
+        } else {
+            let token = args
+                .server_token
+                .clone()
+                .or_else(|| env::var("VANORA_SERVER_TOKEN").ok())
+                .context("provide --server-token or set VANORA_SERVER_TOKEN")?;
+            RemoteServerClient::new(
+                args.server
+                    .as_deref()
+                    .context("missing remote server URL")?,
+                token,
+            )?
+        };
+        let remote =
+            RemoteSessionMode::connect(client, args.host.as_deref().map(Arc::from), keymap).await?;
+        if remote.access.is_view_only() && !prompt.trim().is_empty() {
             bail!("view-only session grants cannot submit a startup prompt");
         }
-        let session_id =
-            choose_remote_session(&client, &access, args.session.as_deref(), args.new_session)
-                .await?;
-        let model_catalog = if access.is_view_only() {
-            RemoteModelCatalog::default()
-        } else {
-            match time::timeout(Duration::from_secs(5), client.list_models()).await {
-                Ok(Ok(models)) => remote_model_catalog(models),
-                Ok(Err(_)) | Err(_) => RemoteModelCatalog::default(),
-            }
-        };
-        let connection = client.connect_session(&session_id).await?;
-        let tab = Tab::new_remote(
-            1,
-            connection,
-            client.clone(),
-            access.clone(),
-            model_catalog.clone(),
-            keymap.clone(),
-            event_tx.clone(),
-        );
-        (
-            SessionMode::Remote(Box::new(RemoteSessionMode {
-                client,
-                access,
-                model_catalog,
-                keymap,
-            })),
-            tab,
-            None,
-            Vec::new(),
+        let session_id = choose_remote_session(
+            &remote.client,
+            &remote.access,
+            args.session.as_deref(),
+            args.new_session,
         )
+        .await?;
+        let tab = remote.open_tab(1, &session_id, event_tx.clone()).await?;
+        (SessionMode::Remote(Box::new(remote)), tab, None, Vec::new())
     } else {
         if args.server_token.is_some() || args.session.is_some() || args.new_session {
-            bail!("--server-token, --session, and --new-session require --server");
+            bail!("--server-token, --session, and --new-session require --server or --host");
         }
         let explicit_tool_dir = args.tool_dir_is_explicit();
         let mut tool_dir = args.tool_dir();
@@ -825,6 +823,7 @@ pub async fn run() -> Result<()> {
             resumed_prompts,
         )
     };
+    let mut hosts = hosts::Hosts::new(host_profiles, &initial_tab, mode);
     let termination_signal = TerminationSignal::new()?;
     let session = TerminalSession::enter(tui_mode)?;
     let terminal_io = session.terminal_io();
@@ -843,6 +842,7 @@ pub async fn run() -> Result<()> {
         std::process::exit(exit_code);
     });
     let mut tabs = vec![initial_tab];
+    tabs[0].app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
     if let Some(transcript) = resumed_transcript {
         tabs[0]
             .app
@@ -955,19 +955,21 @@ pub async fn run() -> Result<()> {
                         &mut tabs,
                         &mut active_tab,
                         &mut next_tab_id,
-                        &mode,
+                        hosts.primary(),
                         &event_tx,
                         tab_id,
                         *result,
                     );
-                } else if let UiEvent::RemoteTabResumed { result } = event {
-                    place_remote_resumed_tab(&mut tabs, &mut active_tab, tab_id, *result);
+                } else if let UiEvent::RemoteTabReady { result } = event {
+                    place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
+                } else if let UiEvent::HostTabOpened { name, result } = event {
+                    hosts.finish_open(name, tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
                 } else if let UiEvent::BranchedTabReady { result, prompt, .. } = event {
                     place_branched_tab(
                         &mut tabs,
                         &mut active_tab,
                         &mut next_tab_id,
-                        &mode,
+                        hosts.primary(),
                         &event_tx,
                         tab_id,
                         *result,
@@ -985,6 +987,9 @@ pub async fn run() -> Result<()> {
                 changed = true;
             });
         for tab in &mut tabs {
+            if tab.app.host_autocomplete_items.is_empty() {
+                tab.app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
+            }
             if tab.app.pending_paste_autocomplete {
                 tab.app.pending_paste_autocomplete = false;
                 let tab_id = tab.id;
@@ -1168,6 +1173,10 @@ pub async fn run() -> Result<()> {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
+                    if tabs[active_tab].app.host_autocomplete_items.is_empty() {
+                        tabs[active_tab].app.host_autocomplete_items =
+                            Arc::clone(&hosts.autocomplete);
+                    }
                     if key.code == KeyCode::Esc {
                         tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.transcript_autoscroll = None;
@@ -1237,6 +1246,22 @@ pub async fn run() -> Result<()> {
                             false,
                         );
                     }
+                    if let Action::OpenHost(name) = action {
+                        let app = &mut tabs[active_tab].app;
+                        app.clear_prompt_text();
+                        app.cursor = 0;
+                        hosts
+                            .open(
+                                name,
+                                &mut tabs,
+                                &mut active_tab,
+                                &mut next_tab_id,
+                                &event_tx,
+                            )
+                            .await;
+                        continue;
+                    }
+                    let mode = hosts.mode_mut(&tabs[active_tab]);
                     match action {
                         Action::Quit => break 'session,
                         Action::Submit(submission) => {
@@ -1259,7 +1284,7 @@ pub async fn run() -> Result<()> {
                             let outcome = submission.dispatch(CommandContext {
                                 tabs: &mut tabs,
                                 active_tab,
-                                mode: &mut mode,
+                                mode,
                                 event_tx: &event_tx,
                                 next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
                             });
@@ -1283,7 +1308,7 @@ pub async fn run() -> Result<()> {
                                     "While running, use /steer <message> or /follow-up <message>"
                                         .to_owned();
                                 tabs[active_tab].app.follow_output();
-                            } else if matches!(&mode, SessionMode::Remote(_))
+                            } else if matches!(mode, SessionMode::Remote(_))
                                 && let Some(error) = remote_prompt_size_error(
                                     prompt,
                                     &tabs[active_tab].app.pending_images,
@@ -1297,14 +1322,14 @@ pub async fn run() -> Result<()> {
                                     text: prompt.to_owned(),
                                     images: pending_images.clone(),
                                 };
-                                let remote = matches!(&mode, SessionMode::Remote(_));
+                                let remote = matches!(mode, SessionMode::Remote(_));
                                 let sent = send_prompt(&tabs[active_tab], remote, prompt_request);
                                 if sent {
                                     tabs[active_tab].app.notification_prompt =
                                         Some(prompt.to_owned());
                                     tabs[active_tab].app.notification_assistant_text = None;
                                     tabs[active_tab].app.uncertain_queue_drafts.clear();
-                                    if matches!(&mode, SessionMode::Remote(_)) {
+                                    if matches!(mode, SessionMode::Remote(_)) {
                                         tabs[active_tab].app.pending_remote_prompt =
                                             Some(PendingRemotePrompt {
                                                 text: prompt.to_owned(),
@@ -1327,8 +1352,7 @@ pub async fn run() -> Result<()> {
                                         && tabs[active_tab].app.session_name.is_none()
                                         && tabs[active_tab].title.starts_with("Session ")
                                     {
-                                        tabs[active_tab].title =
-                                            tab_title(prompt, tabs[active_tab].id);
+                                        tabs[active_tab].set_session_title(prompt);
                                     }
                                     tabs[active_tab].app.state = RunState::Running;
                                     tabs[active_tab].app.status = if pending_images.is_empty() {
@@ -1430,33 +1454,28 @@ pub async fn run() -> Result<()> {
                                 }
                             }
                         }
-                        Action::NewTab => {
-                            let mut tab = mode.create_tab(next_tab_id, event_tx.clone()).await?;
-                            if let Some(session_id) = tab.remote_session_id.as_deref()
-                                && let Some(pending) = tabs
-                                    .iter()
-                                    .filter(|source| {
-                                        source.remote_session_id.as_deref() == Some(session_id)
-                                    })
-                                    .find_map(|source| source.app.pending_remote_agent_setting())
-                            {
-                                tab.app.shared_agent_setting_pending = Some(pending);
-                                tab.app.status = format!(
-                                    "Waiting for {} update in shared remote session",
-                                    pending.setting.label()
-                                );
-                                if pending.uncertain {
-                                    let _ = tab.setting_tx.send(
-                                        SessionSettingRequest::RefreshAgentSettings {
-                                            sync_id: pending.sync_id,
-                                        },
-                                    );
+                        Action::NewTab => match mode {
+                            SessionMode::Remote(remote) => {
+                                let tab = &mut tabs[active_tab];
+                                tab.app.status = RESUME_LOADING_STATUS.to_owned();
+                                remote.request_tab(None, tab.id, &mut next_tab_id, &event_tx);
+                            }
+                            SessionMode::Local(_) => {
+                                match mode.create_tab(next_tab_id, event_tx.clone()).await {
+                                    Ok(tab) => {
+                                        tabs.push(tab);
+                                        active_tab = tabs.len() - 1;
+                                        next_tab_id += 1;
+                                    }
+                                    Err(error) => {
+                                        tabs[active_tab].app.status = format!(
+                                            "Could not open session · {}",
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        );
+                                    }
                                 }
                             }
-                            tabs.push(tab);
-                            active_tab = tabs.len() - 1;
-                            next_tab_id += 1;
-                        }
+                        },
                         Action::ResumeTab(session_id) => mode.request_resume(
                             &mut tabs,
                             &mut active_tab,
@@ -1578,7 +1597,7 @@ pub async fn run() -> Result<()> {
                             let tab_id = tabs[active_tab].id;
                             handle_prompt_input_copy(&mut tabs[active_tab].app, tab_id, &event_tx);
                         }
-                        Action::RenameSession { session_id, name } => match &mode {
+                        Action::RenameSession { session_id, name } => match &*mode {
                             SessionMode::Local(local) => rename_picked_session(
                                 &mut tabs,
                                 active_tab,
@@ -1591,7 +1610,7 @@ pub async fn run() -> Result<()> {
                                     "Session rename is unavailable for remote tabs".to_owned();
                             }
                         },
-                        Action::DeleteSession(session_id) => match &mode {
+                        Action::DeleteSession(session_id) => match &*mode {
                             SessionMode::Local(local) => {
                                 match local.delete_session(&tabs, session_id) {
                                     Ok(()) => {
@@ -1670,7 +1689,7 @@ pub async fn run() -> Result<()> {
                         Action::OpenTree => {
                             let session_id = tabs[active_tab].session_id;
                             let tab_id = tabs[active_tab].id;
-                            match &mode {
+                            match &*mode {
                                 SessionMode::Local(_) => {
                                     let reader = tabs[active_tab].session_reader.clone();
                                     request_branch_tree(
@@ -1703,7 +1722,7 @@ pub async fn run() -> Result<()> {
                             handle_tui_fork_command(
                                 &mut tabs[active_tab].app,
                                 tab_id,
-                                match &mode {
+                                match &*mode {
                                     SessionMode::Local(local) => Some(&local.settings.store),
                                     SessionMode::Remote(_) => None,
                                 },
@@ -1722,7 +1741,7 @@ pub async fn run() -> Result<()> {
                             handle_tui_resume_command(
                                 &mut tabs[active_tab].app,
                                 tab_id,
-                                match &mode {
+                                match &*mode {
                                     SessionMode::Local(local) => {
                                         ResumeListSource::Local(&local.settings.store)
                                     }
@@ -1741,7 +1760,7 @@ pub async fn run() -> Result<()> {
                                 active_tab,
                                 &mut tabs,
                                 &mut active_tab,
-                                &mode,
+                                mode,
                                 &event_tx,
                                 &mut event_rx,
                                 &mut deferred_events,
@@ -1875,13 +1894,16 @@ pub async fn run() -> Result<()> {
                                             let source_tab_id = tabs[active_tab].id;
                                             tabs[active_tab].app.agent_setting_sync_owner =
                                                 Some(source_tab_id);
+                                            let host = tabs[active_tab].host.clone();
                                             let remote_session_id =
                                                 tabs[active_tab].remote_session_id.clone();
                                             if let Some(session_id) = remote_session_id.as_deref() {
                                                 for tab in &mut tabs {
                                                     if tab.id != source_tab_id
-                                                        && tab.remote_session_id.as_deref()
-                                                            == Some(session_id)
+                                                        && tab.is_remote_session(
+                                                            host.as_deref(),
+                                                            session_id,
+                                                        )
                                                     {
                                                         tab.app.shared_agent_setting_pending =
                                                             Some(SharedAgentSettingPending {
@@ -2383,7 +2405,7 @@ pub async fn run() -> Result<()> {
                             queue_steer_prompt(
                                 &mut tabs[active_tab].app,
                                 &queue_tx,
-                                matches!(&mode, SessionMode::Remote(_)),
+                                matches!(mode, SessionMode::Remote(_)),
                             );
                         }
                         Action::QueueFollowUp => {
@@ -2391,7 +2413,7 @@ pub async fn run() -> Result<()> {
                             queue_follow_up_prompt(
                                 &mut tabs[active_tab].app,
                                 &queue_tx,
-                                matches!(&mode, SessionMode::Remote(_)),
+                                matches!(mode, SessionMode::Remote(_)),
                             );
                         }
                         Action::Dequeue => {
@@ -2428,7 +2450,7 @@ pub async fn run() -> Result<()> {
                         Action::CollapseFocusedToolDetail => {
                             tabs[active_tab].app.set_focused_tool_detail_expanded(false);
                         }
-                        Action::ToggleAccess => match &mode {
+                        Action::ToggleAccess => match &*mode {
                             SessionMode::Remote(remote) => {
                                 let session_id = tabs[active_tab]
                                     .remote_session_id
@@ -2451,7 +2473,7 @@ pub async fn run() -> Result<()> {
                             AccessAction::Close => {
                                 tabs[active_tab].app.access_panel = None;
                             }
-                            action => match &mode {
+                            action => match &*mode {
                                 SessionMode::Remote(remote) => {
                                     if let Some(panel) = tabs[active_tab].app.access_panel.as_mut()
                                     {
@@ -2461,7 +2483,7 @@ pub async fn run() -> Result<()> {
                                 SessionMode::Local(_) => {}
                             },
                         },
-                        Action::ApplyScopedModels(models) => match &mode {
+                        Action::ApplyScopedModels(models) => match &*mode {
                             SessionMode::Local(_) => {
                                 if tabs[active_tab]
                                     .setting_tx
@@ -2493,7 +2515,7 @@ pub async fn run() -> Result<()> {
                                     {
                                         editor.dirty = false;
                                     }
-                                    if let SessionMode::Local(local) = &mut mode {
+                                    if let SessionMode::Local(local) = mode {
                                         local.settings.scoped_models =
                                             tabs[active_tab].app.scoped_models.clone();
                                     }
@@ -2516,7 +2538,7 @@ pub async fn run() -> Result<()> {
                                 }
                             }
                         }
-                        Action::Durable(action) => match &mode {
+                        Action::Durable(action) => match &*mode {
                             SessionMode::Remote(remote)
                                 if matches!(&remote.access, RemoteAccess::Owner) =>
                             {
@@ -2555,11 +2577,12 @@ pub async fn run() -> Result<()> {
                                         .to_owned();
                             }
                         },
-                        Action::None => {}
+                        Action::OpenHost(_) | Action::None => {}
                     }
                     if let Some((source_id, point, prompt)) =
                         tabs[active_tab].app.pending_branch.take()
                     {
+                        let mode = hosts.mode(&tabs[active_tab]);
                         mode.request_branch(
                             &mut tabs[active_tab],
                             source_id,
@@ -2636,11 +2659,12 @@ pub async fn run() -> Result<()> {
                                 })
                         {
                             if close {
+                                let mode = hosts.mode(&tabs[index]);
                                 if close_tab_at(
                                     index,
                                     &mut tabs,
                                     &mut active_tab,
-                                    &mode,
+                                    mode,
                                     &event_tx,
                                     &mut event_rx,
                                     &mut deferred_events,
@@ -3264,19 +3288,21 @@ pub async fn run() -> Result<()> {
                             &mut tabs,
                             &mut active_tab,
                             &mut next_tab_id,
-                            &mode,
+                            hosts.primary(),
                             &event_tx,
                             tab_id,
                             *result,
                         );
-                    } else if let UiEvent::RemoteTabResumed { result } = event {
-                        place_remote_resumed_tab(&mut tabs, &mut active_tab, tab_id, *result);
+                    } else if let UiEvent::RemoteTabReady { result } = event {
+                        place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
+                    } else if let UiEvent::HostTabOpened { name, result } = event {
+                        hosts.finish_open(name, tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
                     } else if let UiEvent::BranchedTabReady { result, prompt, .. } = event {
                         place_branched_tab(
                             &mut tabs,
                             &mut active_tab,
                             &mut next_tab_id,
-                            &mode,
+                            hosts.primary(),
                             &event_tx,
                             tab_id,
                             *result,

@@ -15,6 +15,7 @@ pub(crate) struct Tab {
     pub(crate) session_id: Option<SessionId>,
     pub(crate) bash_control: BashControlHandle,
     pub(crate) queue_control: Option<AgentQueueHandle>,
+    pub(crate) host: Option<Arc<str>>,
     pub(crate) remote_session_id: Option<String>,
     /// Remote tabs send prompts here; a local session takes them on `setting_tx` so prompts
     /// and settings keep one order, and has no prompt channel.
@@ -193,6 +194,7 @@ impl Tab {
             session_id: session_id_value,
             bash_control,
             queue_control,
+            host: None,
             remote_session_id: None,
             prompt_tx: None,
             queue_tx,
@@ -208,10 +210,7 @@ impl Tab {
     pub(crate) fn new_remote(
         id: usize,
         connection: RemoteSessionConnection,
-        client: RemoteServerClient,
-        access: RemoteAccess,
-        model_catalog: RemoteModelCatalog,
-        keymap: keymap::KeymapCell,
+        remote: &RemoteSessionMode,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let session_id = connection.session_id().to_owned();
@@ -222,10 +221,10 @@ impl Tab {
             String::new(),
             Some(session_id.clone()),
         );
-        app.keymap = keymap;
-        app.model_autocomplete_items = model_catalog.items;
-        app.remote_fast_models = model_catalog.fast_models;
-        app.remote_access = Some(access);
+        app.keymap = remote.keymap.clone();
+        app.model_autocomplete_items = remote.model_catalog.items.clone();
+        app.remote_fast_models = remote.model_catalog.fast_models.clone();
+        app.remote_access = Some(remote.access.clone());
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
         if !app.keymap.current().diagnostics().is_empty() {
@@ -247,7 +246,7 @@ impl Tab {
         let worker = tokio::spawn(run_remote_session_worker(RemoteSessionWorkerParams {
             tab_id: id,
             session_id: session_id.clone(),
-            client,
+            client: remote.client.clone(),
             writer,
             reader,
             prompt_rx,
@@ -260,7 +259,7 @@ impl Tab {
         }));
         Self {
             id,
-            title: format!("Session {id}"),
+            title: host_tab_title(remote.host.as_deref(), format!("Session {id}")),
             app,
             autocomplete_root: None,
             git_branch: None,
@@ -271,6 +270,7 @@ impl Tab {
             session_id: None,
             bash_control: BashControlHandle::default(),
             queue_control: None,
+            host: remote.host.clone(),
             remote_session_id: Some(session_id),
             prompt_tx: Some(prompt_tx),
             queue_tx,
@@ -281,6 +281,21 @@ impl Tab {
             worker: Some(worker),
             interaction_worker: None,
         }
+    }
+
+    pub(crate) fn is_remote_session(&self, host: Option<&str>, session_id: &str) -> bool {
+        self.host.as_deref() == host && self.remote_session_id.as_deref() == Some(session_id)
+    }
+
+    pub(crate) fn set_session_title(&mut self, name: &str) {
+        self.title = host_tab_title(self.host.as_deref(), tab_title(name, self.id));
+    }
+}
+
+fn host_tab_title(host: Option<&str>, title: String) -> String {
+    match host {
+        Some(host) => format!("{host} · {title}"),
+        None => title,
     }
 }
 
@@ -299,10 +314,10 @@ fn dispatch_worker_event(
     event: UiEvent,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
-    let remote_session_id = tabs
-        .iter()
-        .find(|tab| tab.id == tab_id)
-        .and_then(|tab| tab.remote_session_id.clone());
+    let source = tabs.iter().find(|tab| tab.id == tab_id);
+    let host = source.and_then(|tab| tab.host.clone());
+    let remote_session_id = source.and_then(|tab| tab.remote_session_id.clone());
+    let matches_remote = |tab: &Tab, session_id| tab.is_remote_session(host.as_deref(), session_id);
     let session_name_update = match &event {
         UiEvent::SessionNameInfo(name) => Some(name.clone()),
         UiEvent::SessionNameFinished {
@@ -391,11 +406,11 @@ fn dispatch_worker_event(
             tab.id == tab_id
                 || remote_session_id
                     .as_deref()
-                    .is_some_and(|session_id| tab.remote_session_id.as_deref() == Some(session_id))
+                    .is_some_and(|session_id| matches_remote(tab, session_id))
         }) {
             tab.app.session_name = name.clone();
             if let Some(name) = name.as_deref() {
-                tab.title = tab_title(name, tab.id);
+                tab.set_session_title(name);
             }
         }
     }
@@ -403,7 +418,7 @@ fn dispatch_worker_event(
     if let (Some(session_id), Some(model_info)) = (remote_session_id.as_deref(), model_info) {
         for tab in tabs
             .iter_mut()
-            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+            .filter(|tab| tab.id != tab_id && matches_remote(tab, session_id))
         {
             tab.app.update_model_info(&model_info);
         }
@@ -412,7 +427,7 @@ fn dispatch_worker_event(
     {
         for tab in tabs
             .iter_mut()
-            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+            .filter(|tab| tab.id != tab_id && matches_remote(tab, session_id))
         {
             tab.app.update_thinking_selection(selection);
         }
@@ -424,7 +439,7 @@ fn dispatch_worker_event(
     {
         for tab in tabs
             .iter_mut()
-            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+            .filter(|tab| tab.id != tab_id && matches_remote(tab, session_id))
         {
             tab.app.apply_agent_settings_info(
                 auto_compaction_enabled,
@@ -438,7 +453,7 @@ fn dispatch_worker_event(
     {
         for tab in tabs
             .iter_mut()
-            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+            .filter(|tab| tab.id != tab_id && matches_remote(tab, session_id))
         {
             tab.app.mark_agent_settings_refresh_failed(sync_id);
         }
@@ -449,7 +464,7 @@ fn dispatch_worker_event(
     ) {
         for tab in tabs
             .iter_mut()
-            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+            .filter(|tab| tab.id != tab_id && matches_remote(tab, session_id))
         {
             let Some(mut pending) = tab.app.shared_agent_setting_pending else {
                 continue;
@@ -500,7 +515,7 @@ fn dispatch_worker_event(
     ) && completion.uncertain
         && let Some(tab) = tabs
             .iter()
-            .find(|tab| tab.id == tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+            .find(|tab| tab.id == tab_id && matches_remote(tab, session_id))
     {
         let _ = tab
             .setting_tx
@@ -734,25 +749,52 @@ pub(crate) fn place_resumed_tab(
     }
 }
 
-/// Places a remote tab that already reserved its tab id, or reports the failure on the tab
-/// that asked for the resume.
-pub(crate) fn place_remote_resumed_tab(
+/// Start receiving worker events after the tab can receive them in the event loop.
+pub(crate) fn place_remote_tab(
     tabs: &mut Vec<Tab>,
     active_tab: &mut usize,
     requester: usize,
-    placed: std::result::Result<Tab, String>,
+    placed: std::result::Result<ConnectedRemoteTab, String>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     match placed {
-        Ok(tab) => {
+        Ok(ConnectedRemoteTab {
+            id,
+            remote,
+            connection,
+        }) => {
+            let mut tab = Tab::new_remote(id, connection, &remote, event_tx.clone());
+            if let Some(session_id) = tab.remote_session_id.as_deref()
+                && let Some(pending) = tabs
+                    .iter()
+                    .filter(|source| source.is_remote_session(tab.host.as_deref(), session_id))
+                    .find_map(|source| source.app.pending_remote_agent_setting())
+            {
+                tab.app.shared_agent_setting_pending = Some(pending);
+                tab.app.status = format!(
+                    "Waiting for {} update in shared remote session",
+                    pending.setting.label()
+                );
+                if pending.uncertain {
+                    let _ = tab
+                        .setting_tx
+                        .send(SessionSettingRequest::RefreshAgentSettings {
+                            sync_id: pending.sync_id,
+                        });
+                }
+            }
+            let requester_is_active = tabs[*active_tab].id == requester;
             finish_resume_loading(tabs, requester);
             tabs.push(tab);
-            *active_tab = tabs.len() - 1;
+            if requester_is_active {
+                *active_tab = tabs.len() - 1;
+            }
         }
         Err(error) => {
             if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
                 report_resume_error(
                     &mut requesting_tab.app,
-                    &format!("Could not resume session: {error}"),
+                    &format!("Could not open remote session · {error}"),
                 );
             }
         }
@@ -997,6 +1039,7 @@ pub(crate) async fn close_tab_at(
         }
     } else {
         let tab = tabs.remove(*active_tab);
+        let host = tab.host.clone();
         let remote_session_id = tab.remote_session_id.clone();
         let pending_setting = tab
             .app
@@ -1006,7 +1049,7 @@ pub(crate) async fn close_tab_at(
         if let (Some(session_id), Some(pending)) = (remote_session_id.as_deref(), pending_setting) {
             for sibling in tabs
                 .iter_mut()
-                .filter(|sibling| sibling.remote_session_id.as_deref() == Some(session_id))
+                .filter(|sibling| sibling.is_remote_session(host.as_deref(), session_id))
             {
                 let refresh_setting =
                     sibling

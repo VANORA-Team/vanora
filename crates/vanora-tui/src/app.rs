@@ -186,6 +186,7 @@ pub(crate) struct App {
     pub(crate) prompt_autocomplete_menu: Option<PromptAutocompleteMenu>,
     pub(crate) pending_paste_autocomplete: bool,
     pub(crate) model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    pub(crate) host_autocomplete_items: Arc<[PromptAutocompleteItem]>,
     pub(crate) thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     /// The per-model thinking levels loaded with the session settings.
     pub(crate) model_thinking_levels: BTreeMap<String, ThinkingSelection>,
@@ -523,6 +524,7 @@ impl App {
             prompt_autocomplete_menu: None,
             pending_paste_autocomplete: false,
             model_autocomplete_items: Vec::new(),
+            host_autocomplete_items: Arc::default(),
             thinking_autocomplete_items: Vec::new(),
             model_thinking_levels: BTreeMap::new(),
             prompt_resource_items: Vec::new(),

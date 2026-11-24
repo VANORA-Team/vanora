@@ -174,10 +174,102 @@ pub(crate) struct RemoteModelCatalog {
 
 #[derive(Clone)]
 pub(crate) struct RemoteSessionMode {
+    pub(crate) host: Option<Arc<str>>,
     pub(crate) client: RemoteServerClient,
     pub(crate) access: RemoteAccess,
     pub(crate) model_catalog: RemoteModelCatalog,
     pub(crate) keymap: keymap::KeymapCell,
+}
+
+impl RemoteSessionMode {
+    pub(crate) async fn connect(
+        client: RemoteServerClient,
+        host: Option<Arc<str>>,
+        keymap: keymap::KeymapCell,
+    ) -> Result<Self> {
+        let access = client.access().await?;
+        let model_catalog = if !access.is_view_only()
+            && let Ok(Ok(models)) =
+                time::timeout(Duration::from_secs(5), client.list_models()).await
+        {
+            remote_model_catalog(models)
+        } else {
+            RemoteModelCatalog::default()
+        };
+        Ok(Self {
+            host,
+            client,
+            access,
+            model_catalog,
+            keymap,
+        })
+    }
+
+    pub(crate) async fn open_tab(
+        &self,
+        id: usize,
+        session_id: &str,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<Tab> {
+        let connection = self.client.connect_session(session_id).await?;
+        Ok(Tab::new_remote(id, connection, self, event_tx))
+    }
+
+    async fn new_session_id(&self) -> Result<String> {
+        match self.access.session_id() {
+            Some(id) => Ok(id.to_owned()),
+            None => self.client.create_session().await,
+        }
+    }
+
+    pub(crate) fn request_tab(
+        &self,
+        target: Option<SessionResumeTarget>,
+        requester: usize,
+        next_tab_id: &mut usize,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        let id = *next_tab_id;
+        *next_tab_id += 1;
+        let remote = self.clone();
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let session_id = match target {
+                    None => remote.new_session_id().await?,
+                    Some(SessionResumeTarget::Id(id)) => id.to_string(),
+                    Some(SessionResumeTarget::Prefix(prefix)) => {
+                        let ids = remote.client.list_sessions().await?;
+                        resolve_session_prefix(
+                            &prefix,
+                            ids.iter().filter_map(|id| id.parse().ok()),
+                        )?
+                        .to_string()
+                    }
+                };
+                let connection = remote.client.connect_session(&session_id).await?;
+                Ok::<_, anyhow::Error>(ConnectedRemoteTab {
+                    id,
+                    remote,
+                    connection,
+                })
+            }
+            .await
+            .map_err(|error| format!("{error:#}"));
+            let _ = event_tx.send((
+                requester,
+                UiEvent::RemoteTabReady {
+                    result: Box::new(result),
+                },
+            ));
+        });
+    }
+}
+
+pub(crate) struct ConnectedRemoteTab {
+    pub(crate) id: usize,
+    pub(crate) remote: RemoteSessionMode,
+    pub(crate) connection: RemoteSessionConnection,
 }
 
 pub(crate) struct LoadedLocalSession {
@@ -347,20 +439,8 @@ impl SessionMode {
                 Ok(tab)
             }
             Self::Remote(remote) => {
-                let session_id = match remote.access.session_id() {
-                    Some(session_id) => session_id.to_owned(),
-                    None => remote.client.create_session().await?,
-                };
-                let connection = remote.client.connect_session(&session_id).await?;
-                Ok(Tab::new_remote(
-                    id,
-                    connection,
-                    remote.client.clone(),
-                    remote.access.clone(),
-                    remote.model_catalog.clone(),
-                    remote.keymap.clone(),
-                    event_tx,
-                ))
+                let session_id = remote.new_session_id().await?;
+                remote.open_tab(id, &session_id, event_tx).await
             }
         }
     }
@@ -389,44 +469,6 @@ impl SessionMode {
         local.resume_snapshot(snapshot).await
     }
 
-    /// Connects a server-backed tab to an existing session. The server resumes
-    /// its worker on attach and streams the session's history to the tab.
-    pub(crate) async fn create_remote_tab(
-        &self,
-        id: usize,
-        target: SessionResumeTarget,
-        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-    ) -> Result<Tab> {
-        match self {
-            Self::Local(_) => bail!("local tabs resume through load_resumed_session"),
-            Self::Remote(remote) => {
-                let session_id = match target {
-                    SessionResumeTarget::Id(id) => id,
-                    SessionResumeTarget::Prefix(prefix) => {
-                        let ids = remote.client.list_sessions().await?;
-                        resolve_session_prefix(
-                            &prefix,
-                            ids.iter().filter_map(|id| id.parse::<SessionId>().ok()),
-                        )?
-                    }
-                };
-                let connection = remote
-                    .client
-                    .connect_session(&session_id.to_string())
-                    .await?;
-                Ok(Tab::new_remote(
-                    id,
-                    connection,
-                    remote.client.clone(),
-                    remote.access.clone(),
-                    remote.model_catalog.clone(),
-                    remote.keymap.clone(),
-                    event_tx,
-                ))
-            }
-        }
-    }
-
     /// Loads a selected history or resolves an ID prefix off the input loop.
     pub(crate) fn request_resume(
         &self,
@@ -436,7 +478,8 @@ impl SessionMode {
         next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
-        if let SessionResumeTarget::Id(id) = target
+        if matches!(self, Self::Local(_))
+            && let SessionResumeTarget::Id(id) = target
             && let Some(position) = existing_local_tab(tabs, Some(id))
         {
             *active_tab = position;
@@ -445,10 +488,10 @@ impl SessionMode {
         let requester = &mut tabs[*active_tab];
         requester.app.status = RESUME_LOADING_STATUS.to_owned();
         let requester = requester.id;
-        let mode = self.clone();
-        let event_tx = event_tx.clone();
         match self {
             Self::Local(local) => {
+                let mode = self.clone();
+                let event_tx = event_tx.clone();
                 let target = match target {
                     SessionResumeTarget::Prefix(prefix) => {
                         SessionResumeTarget::Prefix(prefix.to_ascii_lowercase())
@@ -470,21 +513,8 @@ impl SessionMode {
                     ));
                 });
             }
-            Self::Remote(_) => {
-                let tab_id = *next_tab_id;
-                *next_tab_id += 1;
-                tokio::spawn(async move {
-                    let result = mode
-                        .create_remote_tab(tab_id, target, event_tx.clone())
-                        .await
-                        .map_err(|error| format!("{error:#}"));
-                    let _ = event_tx.send((
-                        requester,
-                        UiEvent::RemoteTabResumed {
-                            result: Box::new(result),
-                        },
-                    ));
-                });
+            Self::Remote(remote) => {
+                remote.request_tab(Some(target), requester, next_tab_id, event_tx)
             }
         }
     }

@@ -98,6 +98,7 @@ async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
         session_id: None,
         bash_control: BashControlHandle::default(),
         queue_control: None,
+        host: None,
         remote_session_id: None,
         prompt_tx: Some(prompt_tx),
         queue_tx,
@@ -154,6 +155,7 @@ async fn detach_tab_returns_without_waiting_for_a_busy_worker() {
         session_id: None,
         bash_control: BashControlHandle::default(),
         queue_control: None,
+        host: None,
         remote_session_id: None,
         prompt_tx: Some(prompt_tx),
         queue_tx,
@@ -1835,13 +1837,41 @@ fn a_failed_resume_reports_on_the_requesting_tab_and_pushes_nothing() {
 fn a_failed_remote_resume_flashes_without_opening_a_tab() {
     let mut tabs = vec![test_tab(7)];
     let mut active_tab = 0;
-    place_remote_resumed_tab(&mut tabs, &mut active_tab, 7, Err("not found".to_owned()));
+    let (event_tx, _) = mpsc::unbounded_channel();
+    place_remote_tab(
+        &mut tabs,
+        &mut active_tab,
+        7,
+        Err("not found".to_owned()),
+        &event_tx,
+    );
     assert_eq!(tabs.len(), 1);
     assert_eq!(active_tab, 0);
     assert_eq!(
         tabs[0].app.flash.as_ref().unwrap().message,
-        "Could not resume session: not found",
+        "Could not open remote session · not found",
     );
+}
+
+#[test]
+fn remote_updates_only_reach_tabs_on_the_same_host_and_session() {
+    let mut tabs = vec![test_tab(1), test_tab(2), test_tab(3)];
+    for (tab, host) in tabs.iter_mut().zip(["build", "build", "dev"]) {
+        tab.host = Some(Arc::from(host));
+        tab.remote_session_id = Some("same-session-id".to_owned());
+    }
+    let (event_tx, _) = mpsc::unbounded_channel();
+    dispatch_worker_event_with_notification(
+        &mut tabs,
+        1,
+        UiEvent::SessionNameInfo(Some("Build result".to_owned())),
+        false,
+        &event_tx,
+    );
+    assert_eq!(tabs[0].app.session_name.as_deref(), Some("Build result"));
+    assert_eq!(tabs[1].app.session_name.as_deref(), Some("Build result"));
+    assert_eq!(tabs[2].app.session_name, None);
+    assert!(tabs[1].title.starts_with("build · "));
 }
 
 #[test]

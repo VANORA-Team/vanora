@@ -48,6 +48,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     tabs[0].setting_tx = setting_tx;
     tabs[0].app.state = RunState::Running;
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        host: None,
         client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: RemoteModelCatalog::default(),

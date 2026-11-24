@@ -98,6 +98,10 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) server: Option<String>,
 
+    /// Connect to a named server from ~/.vanora/hosts.json.
+    #[arg(long, conflicts_with_all = ["server", "server_token", "daemon"])]
+    pub(crate) host: Option<String>,
+
     /// Bearer token for --server. Falls back to VANORA_SERVER_TOKEN.
     #[arg(long)]
     pub(crate) server_token: Option<String>,

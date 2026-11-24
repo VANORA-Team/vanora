@@ -59,6 +59,26 @@ the host's sandbox and permission rules without interactive approval. Each
 workspace has its own pairings and mobile conversation history under
 `~/.vanora/relay`, or under the root set by `--state-dir`.
 
+## Use multiple hosts from one TUI
+
+Save each host's Vanora server URL and the name of its bearer-token environment
+variable in `~/.vanora/hosts.json`. `VANORA_HOSTS_PATH` selects a different file.
+
+```json
+{
+  "build": {"url": "https://build.example.com:7717", "token_env": "VANORA_BUILD_TOKEN"},
+  "lab": {"url": "https://lab.example.com:7717", "token_env": "VANORA_LAB_TOKEN"}
+}
+```
+
+Start with `vanora --host build` or enter `/host build` in a running TUI. The
+command focuses a tab already open on that host or opens its most recent
+session. `/host` lists the configured names and offers them as completions.
+When started locally, `/host local` returns to a local tab. New sessions,
+session history, approvals, and sharing use the host shown on the active tab.
+Each host keeps its own workspace, provider credentials, tools, and session
+history. Host URLs use HTTPS, with HTTP available for loopback endpoints.
+
 ## Start the server
 
 For a Linux CI download, unpack the `vanora-<target>.tar.gz` file inside
