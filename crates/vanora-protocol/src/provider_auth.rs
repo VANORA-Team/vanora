@@ -38,6 +38,7 @@ pub enum ProviderAuthEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginAuthType {
+    #[serde(rename = "oauth")]
     OAuth,
     ApiKey,
 }
@@ -190,4 +191,21 @@ pub struct LoginOutcome {
     pub provider_id: String,
     pub provider_name: String,
     pub auth_type: LoginAuthType,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_types_use_the_credential_store_names_on_the_wire() {
+        for auth_type in [LoginAuthType::OAuth, LoginAuthType::ApiKey] {
+            let wire_value = serde_json::to_value(auth_type).unwrap();
+            assert_eq!(wire_value.as_str(), Some(auth_type.as_str()));
+            assert_eq!(
+                serde_json::from_value::<LoginAuthType>(wire_value).unwrap(),
+                auth_type
+            );
+        }
+    }
 }
