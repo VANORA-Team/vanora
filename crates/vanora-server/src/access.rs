@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 pub(crate) enum AuthenticatedPrincipal {
     Owner,
+    Paired(String),
     Grant {
         grant: SessionGrant,
         bearer_token: String,
@@ -31,6 +32,9 @@ pub(crate) async fn access_info(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let principal = match authenticate(&headers, &state)? {
         AuthenticatedPrincipal::Owner => json!({ "kind": "owner" }),
+        AuthenticatedPrincipal::Paired(device_id) => {
+            json!({ "kind": "paired", "deviceId": device_id })
+        }
         AuthenticatedPrincipal::Grant { grant, .. } => json!({
             "kind": "grant",
             "grantId": grant.id.to_string(),
@@ -139,12 +143,16 @@ fn grant_metadata(grant: &SessionGrant) -> serde_json::Value {
     })
 }
 
-pub(crate) fn authorize(headers: &HeaderMap, owner_token: &str) -> Result<(), StatusCode> {
-    let provided = headers
+pub(crate) fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+pub(crate) fn authorize(headers: &HeaderMap, owner_token: &str) -> Result<(), StatusCode> {
+    let provided = bearer(headers)?;
     if constant_time_equal(provided.as_bytes(), owner_token.as_bytes()) {
         Ok(())
     } else {
@@ -156,13 +164,17 @@ pub(crate) fn authenticate(
     headers: &HeaderMap,
     state: &ServerState,
 ) -> Result<AuthenticatedPrincipal, StatusCode> {
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let provided = bearer(headers)?;
     if constant_time_equal(provided.as_bytes(), state.owner_token.as_bytes()) {
         return Ok(AuthenticatedPrincipal::Owner);
+    }
+    if state.lan_pairing && provided.starts_with(crate::pairing::DEVICE_TOKEN_PREFIX) {
+        return state
+            .grants
+            .lookup_lan_device(provided)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map(AuthenticatedPrincipal::Paired)
+            .ok_or(StatusCode::UNAUTHORIZED);
     }
 
     let grant = state
@@ -176,6 +188,16 @@ pub(crate) fn authenticate(
     })
 }
 
+pub(crate) fn authorize_host_session(
+    headers: &HeaderMap,
+    state: &ServerState,
+) -> Result<(), StatusCode> {
+    match authenticate(headers, state)? {
+        AuthenticatedPrincipal::Owner | AuthenticatedPrincipal::Paired(_) => Ok(()),
+        AuthenticatedPrincipal::Grant { .. } => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
 pub(crate) fn authorize_rpc_input(
     principal: &AuthenticatedPrincipal,
     record: &RpcInputRecord,
@@ -184,6 +206,13 @@ pub(crate) fn authorize_rpc_input(
 ) -> Result<RpcAccess> {
     if matches!(principal, AuthenticatedPrincipal::Owner) {
         return Ok(RpcAccess::Allowed);
+    }
+    if let AuthenticatedPrincipal::Paired(device_id) = principal {
+        return Ok(if grants.lan_device_active(device_id)? {
+            RpcAccess::Allowed
+        } else {
+            RpcAccess::Revoked
+        });
     }
 
     // Re-read the grant at every inbound RPC boundary. Work already accepted

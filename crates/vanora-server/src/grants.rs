@@ -158,6 +158,7 @@ impl SessionGrantStore {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         initialize_schema(&mut connection)?;
+        connection.execute_batch(crate::pairing::SCHEMA_SQL)?;
 
         Ok(Self {
             connection: Mutex::new(connection),
@@ -299,7 +300,7 @@ impl SessionGrantStore {
         Ok(changed != 0)
     }
 
-    fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
         self.connection.lock().map_err(|_| {
             anyhow::anyhow!(
                 "grants database connection lock was poisoned: {}",
@@ -445,11 +446,11 @@ fn new_bearer_token() -> String {
     )
 }
 
-fn token_digest(token: &str) -> [u8; 32] {
+pub(crate) fn token_digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn now_ms() -> Result<i64> {
+pub(crate) fn now_ms() -> Result<i64> {
     let milliseconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?

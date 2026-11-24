@@ -364,7 +364,7 @@ async fn websocket_connection(
     let attached_session_id = session.session_id();
     let grant_id = match &principal {
         AuthenticatedPrincipal::Grant { grant, .. } => Some(grant.id),
-        AuthenticatedPrincipal::Owner => None,
+        AuthenticatedPrincipal::Owner | AuthenticatedPrincipal::Paired(_) => None,
     };
     let connection_revoked = Arc::new(AtomicBool::new(false));
     let (session_shutdown_updates, mut session_shutdown) = watch::channel(session.shutdown.clone());
@@ -557,6 +557,13 @@ async fn websocket_connection(
                     }
                 }
                 _ = grant_recheck.tick() => {
+                    if let AuthenticatedPrincipal::Paired(id) = &principal
+                        && !matches!(grants.lan_device_active(id), Ok(true))
+                    {
+                        connection_revoked.store(true, Ordering::SeqCst);
+                        let _ = outbound.try_send(SocketOutput::Close);
+                        break;
+                    }
                     if matches!(&principal, AuthenticatedPrincipal::Grant { .. }) {
                         match active_grant_for_connection(&principal, attached_session_id, &grants) {
                             Ok(Some(_)) => {}

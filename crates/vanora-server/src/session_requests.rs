@@ -12,7 +12,7 @@ use vanora_core::{AgentSession, EntryId, SessionError, SessionForkPosition, Sess
 use vanora_protocol::MAX_RPC_REQUEST_ID_BYTES;
 
 use crate::{
-    ServerState, SessionHttpError, authorize, created_session_response, fork_session_http_error,
+    ServerState, SessionHttpError, created_session_response, fork_session_http_error,
     forked_session_response, rpc_request_store::SessionRequestReservation, select_fork_target,
     session_http_error_response,
 };
@@ -66,7 +66,7 @@ pub(super) async fn request_session(
     headers: HeaderMap,
     Json(request): Json<SessionRequest>,
 ) -> Result<Response, SessionHttpError> {
-    authorize(&headers, &state.owner_token)?;
+    crate::access::authorize_host_session(&headers, &state)?;
     if request.request_id.trim().is_empty() || request.request_id.len() > MAX_RPC_REQUEST_ID_BYTES {
         return Err(StatusCode::BAD_REQUEST.into());
     }

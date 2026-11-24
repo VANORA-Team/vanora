@@ -12,6 +12,7 @@ mod compaction_activity;
 mod durable;
 mod grants;
 mod http;
+mod pairing;
 mod remote;
 mod rpc_ledger;
 mod rpc_request_store;
@@ -27,7 +28,7 @@ pub use durable::{
     AGENT_TASK_KIND, DurableManager, DurableSubmission, DurableTaskKind, WAIT_FOR_SIGNAL_TASK_KIND,
 };
 pub use http::{
-    TlsConfig, serve, serve_tls, serve_tls_without_durable, serve_without_durable,
+    TlsConfig, serve, serve_lan, serve_tls, serve_tls_without_durable, serve_without_durable,
     validate_owner_token,
 };
 pub use sessions::{
@@ -37,7 +38,7 @@ pub use sessions::{
 /// Crate-root paths that sibling modules already refer to through `super::` or
 /// `crate::`. Splitting the implementation across modules keeps these names
 /// available without changing the paths those modules use.
-pub(crate) use access::{authenticate, authorize};
+pub(crate) use access::authenticate;
 pub(crate) use http::{
     ServerState, SessionHttpError, authorize_http_session_id, created_session_response,
     fork_session_http_error, forked_session_response, read_http_session_snapshot,

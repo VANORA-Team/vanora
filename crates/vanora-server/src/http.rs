@@ -23,11 +23,11 @@ use vanora_core::{
 };
 use vanora_protocol::{PROTOCOL_VERSION, SessionArchiveResponse, SessionListItem};
 
-use crate::access::{AuthenticatedPrincipal, active_grant_for_connection};
+use crate::access::{AuthenticatedPrincipal, active_grant_for_connection, authorize_host_session};
 use crate::durable::DurableManager;
 use crate::grants::{SessionGrant, SessionGrantId, SessionGrantPermission, SessionGrantStore};
 use crate::sessions::{ForkSessionError, SessionHandle, SessionManager};
-use crate::{SessionAccessError, authenticate, authorize};
+use crate::{SessionAccessError, authenticate};
 
 use crate::access::{access_info, create_session_grant, list_session_grants, revoke_session_grant};
 use crate::durable::{
@@ -98,6 +98,7 @@ pub(crate) struct ServerState {
     pub(crate) sessions: SessionManager,
     pub(crate) durable: Option<DurableManager>,
     pub(crate) owner_token: Arc<str>,
+    pub(crate) lan_pairing: bool,
     pub(crate) grants: Arc<SessionGrantStore>,
     pub(crate) grant_revocations: broadcast::Sender<SessionGrantId>,
     saved_sessions: Arc<Mutex<SavedSessionCache>>,
@@ -147,6 +148,7 @@ pub async fn serve(
         owner_token,
         grants_database,
         None,
+        false,
     )
     .await
 }
@@ -161,7 +163,16 @@ pub async fn serve_without_durable(
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
 ) -> Result<()> {
-    serve_inner(listener, sessions, None, owner_token, grants_database, None).await
+    serve_inner(
+        listener,
+        sessions,
+        None,
+        owner_token,
+        grants_database,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Run the HTTPS/WebSocket server with a previously validated TLS key pair.
@@ -183,6 +194,7 @@ pub async fn serve_tls(
         owner_token,
         grants_database,
         Some(tls),
+        false,
     )
     .await
 }
@@ -202,6 +214,28 @@ pub async fn serve_tls_without_durable(
         owner_token,
         grants_database,
         Some(tls),
+        false,
+    )
+    .await
+}
+
+/// Run the authenticated server with LAN invitation and device pairing routes.
+pub async fn serve_lan(
+    listener: TcpListener,
+    sessions: SessionManager,
+    durable: Option<DurableManager>,
+    owner_token: String,
+    grants_database: impl AsRef<std::path::Path>,
+    tls: TlsConfig,
+) -> Result<()> {
+    serve_inner(
+        listener,
+        sessions,
+        durable,
+        owner_token,
+        grants_database,
+        Some(tls),
+        true,
     )
     .await
 }
@@ -213,10 +247,15 @@ async fn serve_inner(
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
     tls: Option<TlsConfig>,
+    lan_pairing: bool,
 ) -> Result<()> {
     let address = listener
         .local_addr()
         .context("read Vanora server listener address")?;
+    anyhow::ensure!(
+        !lan_pairing || vanora_protocol::lan::is_lan_ip(address.ip()),
+        "LAN pairing requires a private address"
+    );
     if !address.ip().is_loopback() && tls.is_none() {
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
@@ -231,6 +270,7 @@ async fn serve_inner(
         sessions,
         durable,
         owner_token: Arc::from(owner_token),
+        lan_pairing,
         grants: Arc::new(grants),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
@@ -295,6 +335,9 @@ async fn serve_inner(
                 "/v2/durable/conversations/{conversation_id}/entries",
                 get(get_durable_entries),
             );
+    }
+    if lan_pairing {
+        app = crate::pairing::routes(app);
     }
     let app = app.with_state(state);
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -508,7 +551,7 @@ async fn list_sessions(
     let session_summaries = tokio::task::spawn_blocking(
         move || -> std::result::Result<Vec<SessionListItem>, StatusCode> {
             match principal {
-                AuthenticatedPrincipal::Owner => sessions
+                AuthenticatedPrincipal::Owner | AuthenticatedPrincipal::Paired(_) => sessions
                     .session_summaries_for(query.archived)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
                 AuthenticatedPrincipal::Grant { bearer_token, .. } => {
@@ -539,7 +582,7 @@ pub(crate) async fn create_session(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    authorize(&headers, &state.owner_token)?;
+    authorize_host_session(&headers, &state)?;
     let session = state
         .sessions
         .create_session()
@@ -576,7 +619,7 @@ async fn set_session_archive(
     headers: &HeaderMap,
     archive: bool,
 ) -> Result<Json<SessionArchiveResponse>, SessionHttpError> {
-    authorize(headers, &state.owner_token)?;
+    authorize_host_session(headers, state)?;
     let session_id =
         parse_session_id(raw_session_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
     let archived_at_ms = state
@@ -606,7 +649,7 @@ pub(crate) async fn fork_session(
     headers: HeaderMap,
     Json(request): Json<ForkSessionRequest>,
 ) -> Result<Json<serde_json::Value>, SessionHttpError> {
-    authorize(&headers, &state.owner_token)?;
+    authorize_host_session(&headers, &state)?;
     let source_id = SessionId::from_str(&raw_session_id).map_err(|_| StatusCode::NOT_FOUND)?;
     let entry_id = request
         .entry_id
@@ -918,6 +961,13 @@ fn recheck_session_grant(
     session_id: SessionId,
     grants: &SessionGrantStore,
 ) -> Result<(), StatusCode> {
+    if let AuthenticatedPrincipal::Paired(id) = principal
+        && !grants
+            .lan_device_active(id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     if matches!(principal, AuthenticatedPrincipal::Grant { .. })
         && active_grant_for_connection(principal, session_id, grants)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

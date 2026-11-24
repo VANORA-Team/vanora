@@ -32,6 +32,7 @@ use std::io;
 
 pub mod commands;
 pub mod durable;
+pub mod lan;
 
 /// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
 /// `protocolVersion` reject clients that do not understand session event
