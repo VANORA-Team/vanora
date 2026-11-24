@@ -452,6 +452,11 @@ impl App {
                 self.model_switch_pending = false;
                 if let Some(model_info) = model_info {
                     self.model_switch_uncertain = false;
+                    if model_info["pending"].as_bool() == Some(true) {
+                        clear_submitted_command(self, &command);
+                        self.status = "Model selection queued for the next turn".to_owned();
+                        return;
+                    }
                     // The session only accepts a switch to a model it found a credential for.
                     let was_signed_out = std::mem::take(&mut self.needs_login);
                     self.update_model_info(&model_info);

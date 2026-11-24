@@ -84,6 +84,7 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
             id: Some("switch-model".to_owned()),
             provider: PROVIDER.to_owned(),
             model_id: SECOND_MODEL.to_owned(),
+            fast: None,
         },
     )
     .await;

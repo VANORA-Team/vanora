@@ -2391,6 +2391,36 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.model_picker else {
         return PickerBlock::default();
     };
+    if let Some(speed) = &picker.speed {
+        let mut rows = PickerBlock::new([
+            header_row("Select speed"),
+            muted_row(format!("  {}", sanitize_single_line(&speed.value))),
+        ]);
+        for (index, (label, description)) in [("Standard", "default"), ("Fast", "increased usage")]
+            .into_iter()
+            .enumerate()
+        {
+            rows.push_item(
+                [select_row(
+                    label,
+                    description,
+                    index == speed.selected,
+                    width,
+                )],
+                index,
+            );
+        }
+        rows.push(hint_row(
+            app,
+            width,
+            &[
+                (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+                (&[keymap::SELECT_CONFIRM], "apply"),
+                (&[keymap::SELECT_CANCEL], "back"),
+            ],
+        ));
+        return rows;
+    }
     let mut rows = PickerBlock::new([header_row("Select model")]);
     if app.scoped_models.is_empty() {
         rows.push(warning_row(MODEL_PICKER_NO_SCOPE_WARNING));

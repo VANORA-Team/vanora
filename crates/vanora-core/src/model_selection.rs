@@ -10,11 +10,12 @@ use serde_json::Value;
 use crate::model_catalog::{self, ModelRecord};
 use crate::provider;
 use crate::{
-    AgentEvent, ConfiguredProviderModels, EntryId, ModelConfig, ModelCycleDirection,
+    AgentEvent, ConfiguredProviderModels, EntryId, ModelConfig, ModelCycleDirection, ModelSpeed,
     PendingSwitchHandle, Persistence, ProviderApi, ProviderKind, ProviderRequestOptions,
     ResolvedProviderAuth, RuntimeProviderOverrides, ScopedModel, SessionDefaults, SubagentConfig,
     ThinkingLevel, ThinkingSelection, all_providers, append_session_entry,
-    apply_configured_model_auth, configured_chat_models_with_config,
+    apply_configured_model_auth, configured_chat_models_with_config, model_info_with_speed,
+    selected_model_speed,
 };
 
 const PI_THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -463,6 +464,7 @@ pub(crate) async fn prepare_model_switch(
         .or(auth.base_url.clone());
     let configured_reasoning = auth.request_options.reasoning;
     let mut request_options = merge_provider_request_options(request_options, auth.request_options);
+    request_options.model_speed = None;
     apply_thinking_selection(
         &mut request_options,
         thinking_selection,
@@ -596,6 +598,7 @@ pub(crate) async fn apply_model_switch(
     provider_id: &str,
     model_id: &str,
     thinking_override: Option<ThinkingSelection>,
+    speed: ModelSpeed,
 ) -> Result<()> {
     let mut switch = prepare_model_switch(
         provider_id,
@@ -606,6 +609,8 @@ pub(crate) async fn apply_model_switch(
         subagent_config,
     )
     .await?;
+    let speed = selected_model_speed(&switch.model, speed)?;
+    switch.request_options.model_speed = speed;
     let effective_selection = match thinking_override {
         Some(selection) => normalized_thinking_selection(selection, Some(&switch.model)),
         None => normalized_thinking_selection(*thinking_selection, Some(&switch.model)),
@@ -635,6 +640,8 @@ pub(crate) async fn apply_model_switch(
         *configured_reasoning = switch.configured_reasoning;
         *request_options = switch.request_options;
         *credential_type = switch.credential_type;
+    } else {
+        request_options.model_speed = speed;
     }
     if effective_selection != *thinking_selection {
         if let Some(data) = thinking_selection_entry(effective_selection) {
@@ -676,6 +683,7 @@ pub(crate) async fn apply_pending_switches(
         (provider_id.to_owned(), api.to_owned(), model_id.to_owned())
     };
     let previous_thinking_selection = *thinking_selection;
+    let previous_speed = request_options.model_speed.unwrap_or_default();
     let previous_auto_compaction = *auto_compaction_enabled;
     let previous_auto_retry = *auto_retry_enabled;
     if let Some(request) = state.model {
@@ -692,6 +700,7 @@ pub(crate) async fn apply_pending_switches(
             &request.provider_id,
             &request.model_id,
             None,
+            request.speed,
         )
         .await?;
     } else if let Some(direction) = state.model_cycle {
@@ -717,6 +726,7 @@ pub(crate) async fn apply_pending_switches(
                 &provider_id,
                 &model_id,
                 pinned_thinking_level,
+                ModelSpeed::Standard,
             )
             .await?;
         }
@@ -774,15 +784,14 @@ pub(crate) async fn apply_pending_switches(
         if previous_model.0 == provider_id
             && previous_model.1 == api
             && previous_model.2 == model_id
+            && previous_speed == request_options.model_speed.unwrap_or_default()
         {
             None
         } else {
-            Some(model_info_value(
-                provider_id,
-                model_id,
-                Some(api),
-                credential_type.as_deref(),
-            )?)
+            Some(model_info_with_speed(
+                model_info_value(provider_id, model_id, Some(api), credential_type.as_deref())?,
+                request_options.model_speed,
+            ))
         }
     };
     if let Some(model) = current_model {

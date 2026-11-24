@@ -483,6 +483,7 @@ pub(crate) struct ModelSwitchRequest {
     pub(crate) command: String,
     pub(crate) provider: String,
     pub(crate) model_id: String,
+    pub(crate) speed: ModelSpeed,
 }
 
 #[derive(Clone)]
@@ -674,7 +675,10 @@ pub(crate) enum Action {
     CycleThinkingLevel,
     OpenModelPicker,
     Settings(SettingsRow),
-    SelectModel(String),
+    SelectModel {
+        value: String,
+        speed: ModelSpeed,
+    },
     PasteClipboard,
     ToggleProgressDetails,
     ToggleToolDetails,

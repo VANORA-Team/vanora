@@ -935,6 +935,7 @@ pub(crate) async fn run_remote_session_connection(
                                     id: Some(id),
                                     provider: request.provider,
                                     model_id: request.model_id,
+                                    fast: (request.speed == ModelSpeed::Fast).then_some(true),
                                 }))
                                 .await?;
                         }
@@ -1846,6 +1847,12 @@ pub(crate) async fn run_remote_session_connection(
                         {
                             let (model_info, error) = if response.success {
                                 match response.data {
+                                    Some(model_info)
+                                        if request.speed == ModelSpeed::Fast
+                                            && model_info["modelSpeed"].as_str() != Some("fast") =>
+                                    {
+                                        (None, Some("Server did not confirm Fast speed".to_owned()))
+                                    }
                                     Some(model_info) => (Some(model_info), None),
                                     None => (
                                         None,
@@ -3375,7 +3382,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                         }
                         SessionSettingRequest::Model(request) => {
                             let command = request.command.clone();
-                            let result = session.set_model(&request.provider, &request.model_id).await;
+                            let result = session
+                                .set_model_with_speed(&request.provider, &request.model_id, request.speed)
+                                .await;
                             let (model_info, error) = match result {
                                 Ok(model_info) => (Some(model_info), None),
                                 Err(error) => (None, Some(format!("{error:#}"))),

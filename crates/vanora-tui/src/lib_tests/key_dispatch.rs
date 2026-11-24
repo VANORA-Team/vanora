@@ -1178,7 +1178,7 @@ fn pi_select_actions_route_picker_navigation_and_confirmation() {
     assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::F(4)), 80),
-        Action::SelectModel(value) if value == "openai/gpt-5"
+        Action::SelectModel { value, speed: ModelSpeed::Standard } if value == "openai/gpt-5"
     ));
 
     app.model_picker = Some(app.model_picker_with(

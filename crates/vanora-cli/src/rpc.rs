@@ -1523,9 +1523,14 @@ async fn handle_idle_command(
             id,
             provider,
             model_id,
+            fast,
         } => {
             let previous = agent.thinking_selection();
-            match agent.set_model(&provider, &model_id).await {
+            let speed = vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default());
+            match agent
+                .set_model_with_speed(&provider, &model_id, speed)
+                .await
+            {
                 Ok(model) => {
                     write_thinking_level_change(output, previous, agent.thinking_selection())?;
                     model_snapshot.refresh(agent).await;
@@ -2288,7 +2293,12 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             id,
             provider,
             model_id,
-        } => match pending_switch.request_model(&provider, &model_id) {
+            fast,
+        } => match pending_switch.request_model_with_speed(
+            &provider,
+            &model_id,
+            vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default()),
+        ) {
             Ok(model) => write_response(output, RpcResponse::success(id, "set_model", Some(model))),
             Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
         },

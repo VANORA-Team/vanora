@@ -367,6 +367,7 @@ pub(super) fn model_picker_state(count: usize) -> ModelPicker {
         query: LineEditor::default(),
         filtered,
         selected: 0,
+        speed: None,
     }
 }
 
@@ -845,7 +846,8 @@ fn a_second_press_on_the_selected_row_activates_the_picker() {
     assert!(
         matches!(
             picker_mouse_action(&mut app, &drawn, press, row),
-            Some(Action::SelectModel(value)) if value == "test-provider/model-2"
+            Some(Action::SelectModel { value, speed: ModelSpeed::Standard })
+                if value == "test-provider/model-2"
         ),
         "the second press runs the confirm key of the selected model row"
     );

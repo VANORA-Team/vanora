@@ -1524,6 +1524,7 @@ impl BindingActor {
                         id: Some(format!("im-query-{}", Uuid::new_v4())),
                         provider: provider.to_owned(),
                         model_id: model.to_owned(),
+                        fast: None,
                     })
                     .await?;
                 if !response.success {

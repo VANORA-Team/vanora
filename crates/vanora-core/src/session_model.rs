@@ -22,10 +22,75 @@ pub enum ModelCycleDirection {
     Backward,
 }
 
+/// Serving speed explicitly selected for the current model.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ModelSpeed {
+    #[default]
+    Standard,
+    Fast,
+}
+
+impl ModelSpeed {
+    pub fn from_fast(fast: bool) -> Self {
+        if fast { Self::Fast } else { Self::Standard }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Fast => "fast",
+        }
+    }
+}
+
+/// Models that advertise the priority tier in the OpenAI Codex model catalog.
+pub fn codex_model_supports_fast(provider_id: &str, model_id: &str) -> bool {
+    provider_id == "openai-codex"
+        && matches!(
+            model_id,
+            "gpt-5.5"
+                | "gpt-5.6-luna"
+                | "gpt-5.6-sol"
+                | "gpt-5.6-terra"
+                | "gpt-6-astra"
+                | "gpt-6-luna"
+                | "gpt-6-sol"
+                | "gpt-6.1-sol"
+                | "gpt-6.1-terra"
+                | "gpt-6.2-astra"
+                | "gpt-6.2-sol"
+        )
+}
+
+pub(crate) fn selected_model_speed(
+    model: &ModelRecord,
+    speed: ModelSpeed,
+) -> Result<Option<ModelSpeed>> {
+    if model.api == "openai-codex-responses"
+        && codex_model_supports_fast(&model.provider, &model.id)
+    {
+        Ok(Some(speed))
+    } else if speed == ModelSpeed::Fast {
+        bail!(
+            "Fast speed is unavailable for {}/{}",
+            model.provider,
+            model.id
+        );
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn model_info_with_speed(mut model: Value, speed: Option<ModelSpeed>) -> Value {
+    model["modelSpeed"] = Value::String(speed.unwrap_or_default().as_str().to_owned());
+    model
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingModelSwitch {
     pub(crate) provider_id: String,
     pub(crate) model_id: String,
+    pub(crate) speed: ModelSpeed,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -51,6 +116,15 @@ impl PendingSwitchHandle {
     /// for the next turn. Credential resolution is deferred until the switch is
     /// applied, so auth failures surface on the next provider request.
     pub fn request_model(&self, provider_id: &str, model_id: &str) -> Result<Value> {
+        self.request_model_with_speed(provider_id, model_id, ModelSpeed::Standard)
+    }
+
+    pub fn request_model_with_speed(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        speed: ModelSpeed,
+    ) -> Result<Value> {
         let model_config = ModelConfig::load_default_shared()?;
         let model = model_config
             .chat_models(provider_id)?
@@ -58,7 +132,10 @@ impl PendingSwitchHandle {
             .find(|model| model.id == model_id)
             .or_else(|| model_catalog::find_model(provider_id, model_id))
             .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
-        let value = model.to_pi_model_value()?;
+        let value = model_info_with_speed(
+            model.to_pi_model_value()?,
+            selected_model_speed(&model, speed)?,
+        );
         let mut state = self
             .state
             .lock()
@@ -66,6 +143,7 @@ impl PendingSwitchHandle {
         state.model = Some(PendingModelSwitch {
             provider_id: provider_id.to_owned(),
             model_id: model_id.to_owned(),
+            speed,
         });
         state.model_cycle = None;
         Ok(value)
@@ -272,9 +350,21 @@ impl AgentSession {
     /// request is queued for the next turn boundary instead of being persisted
     /// immediately.
     pub async fn set_model(&mut self, provider_id: &str, model_id: &str) -> Result<Value> {
+        self.set_model_with_speed(provider_id, model_id, ModelSpeed::Standard)
+            .await
+    }
+
+    pub async fn set_model_with_speed(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        speed: ModelSpeed,
+    ) -> Result<Value> {
         let queue = self.queue.snapshot();
         if queue.running {
-            return self.pending_switch.request_model(provider_id, model_id);
+            return self
+                .pending_switch
+                .request_model_with_speed(provider_id, model_id, speed);
         }
         if !queue.steering.is_empty() || !queue.follow_up.is_empty() {
             anyhow::bail!("cannot set model while the session is running");
@@ -290,6 +380,8 @@ impl AgentSession {
             &self.subagent_config,
         )
         .await?;
+        let speed = selected_model_speed(&switch.model, speed)?;
+        switch.request_options.model_speed = speed;
         let effective_selection =
             normalized_thinking_selection(self.thinking_selection, Some(&switch.model));
         apply_thinking_selection(
@@ -306,7 +398,8 @@ impl AgentSession {
             if effective_selection != self.thinking_selection {
                 self.set_thinking_selection(effective_selection)?;
             }
-            return Ok(switch.model_value);
+            self.request_options.model_speed = speed;
+            return Ok(model_info_with_speed(switch.model_value, speed));
         }
 
         append_session_entry(
@@ -332,14 +425,17 @@ impl AgentSession {
         self.request_options = switch.request_options;
         self.thinking_selection = effective_selection;
         self.credential_type = switch.credential_type;
-        Ok(switch.model_value)
+        Ok(model_info_with_speed(switch.model_value, speed))
     }
 
     /// Return the Pi-shaped description of the model selected for this
     /// session's subsequent requests.
     pub fn model_info(&self) -> Result<Value> {
         let (provider, api, model) = self.provider.history_identity();
-        model_info_value(provider, model, Some(api), self.credential_type.as_deref())
+        Ok(model_info_with_speed(
+            model_info_value(provider, model, Some(api), self.credential_type.as_deref())?,
+            self.request_options.model_speed,
+        ))
     }
 
     /// Models configured for Ctrl+P-style model cycling, in resolution order.

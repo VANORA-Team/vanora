@@ -42,6 +42,12 @@ pub(crate) struct ModelPicker {
     /// and whenever the query, scope or items change, never per frame.
     pub(crate) filtered: Vec<usize>,
     pub(crate) selected: usize,
+    pub(crate) speed: Option<ModelSpeedPicker>,
+}
+
+pub(crate) struct ModelSpeedPicker {
+    pub(crate) value: String,
+    pub(crate) selected: usize,
 }
 
 impl ModelPicker {
@@ -68,6 +74,7 @@ impl ModelPicker {
             query,
             filtered,
             selected,
+            speed: None,
         }
     }
 

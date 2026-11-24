@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::CancellationToken;
+use crate::{CancellationToken, ModelSpeed};
 
 /// A provider credential whose debug representation never reveals its value.
 #[derive(Clone, Default)]
@@ -661,6 +661,8 @@ pub struct ProviderRequestOptions {
     pub interleaved_thinking: Option<bool>,
     /// OpenAI service tier, where supported by the selected API.
     pub service_tier: Option<String>,
+    /// Serving speed selected with the current model. Applies to Codex requests.
+    pub model_speed: Option<ModelSpeed>,
     /// Provider reasoning summary mode, where supported.
     pub reasoning_summary: Option<String>,
     /// OpenAI Codex text verbosity, where supported.
@@ -738,6 +740,7 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("thinking_display", &self.thinking_display)
             .field("interleaved_thinking", &self.interleaved_thinking)
             .field("service_tier", &self.service_tier)
+            .field("model_speed", &self.model_speed)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("text_verbosity", &self.text_verbosity)
             .finish()

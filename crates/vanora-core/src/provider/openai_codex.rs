@@ -41,9 +41,9 @@ use crate::tool_sampling::{
     resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::{
-    AssistantStreamEvent, CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
-    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
+    AssistantStreamEvent, CacheRetention, ClientIdentity, ModelSpeed, ProviderCallContext,
+    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
+    ProviderResponse, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiTextContent,
         PiThinkingContent, ToolCall, ToolSpec, normalize_tool_call_arguments,
@@ -363,11 +363,7 @@ impl OpenAiCodexResponsesProvider {
             "tool_choice": "auto",
             "parallel_tool_calls": true
         });
-        if let Some(service_tier) = options
-            .service_tier
-            .as_deref()
-            .filter(|service_tier| !service_tier.is_empty())
-        {
+        if let Some(service_tier) = codex_request_service_tier(options) {
             request_body["service_tier"] = json!(service_tier);
         }
         if let Some(text_verbosity) = options
@@ -587,11 +583,7 @@ impl OpenAiCodexResponsesProvider {
             "tool_choice": "auto",
             "parallel_tool_calls": true
         });
-        if let Some(service_tier) = options
-            .service_tier
-            .as_deref()
-            .filter(|service_tier| !service_tier.is_empty())
-        {
+        if let Some(service_tier) = codex_request_service_tier(options) {
             request_body["service_tier"] = json!(service_tier);
         }
         if let Some(prompt_cache_key) = prompt_cache_key.as_deref() {
@@ -963,7 +955,7 @@ impl OpenAiCodexResponsesProvider {
         let mut accumulator = CodexStreamAccumulator::new(
             grammar_tool_input_properties.clone(),
             &self.model,
-            options.service_tier.as_deref(),
+            codex_request_service_tier(options),
         );
         accumulator.stream_started = true;
         let mut saw_event = false;
@@ -1353,7 +1345,7 @@ impl OpenAiCodexResponsesProvider {
             let mut accumulator = CodexStreamAccumulator::new(
                 grammar_tool_input_properties.clone(),
                 &self.model,
-                options.service_tier.as_deref(),
+                codex_request_service_tier(options),
             );
             accumulator.stream_started = true;
             let mut raw_hook_error = None;
@@ -2889,6 +2881,17 @@ impl CodexStreamAccumulator {
     }
 }
 
+fn codex_request_service_tier(options: &ProviderRequestOptions) -> Option<&str> {
+    match options.model_speed {
+        Some(ModelSpeed::Standard) => Some("default"),
+        Some(ModelSpeed::Fast) => Some("priority"),
+        None => options
+            .service_tier
+            .as_deref()
+            .filter(|tier| !tier.is_empty()),
+    }
+}
+
 fn resolve_codex_service_tier<'a>(
     response_tier: Option<&'a str>,
     request_tier: Option<&'a str>,
@@ -2902,8 +2905,8 @@ fn resolve_codex_service_tier<'a>(
 fn codex_service_tier_cost_multiplier(model: &str, service_tier: Option<&str>) -> Option<f64> {
     match service_tier {
         Some("flex") => Some(0.5),
-        Some("priority") if model == "gpt-5.5" => Some(2.5),
-        Some("priority") => Some(2.0),
+        Some("priority" | "fast") if model == "gpt-5.5" => Some(2.5),
+        Some("priority" | "fast") => Some(2.0),
         _ => None,
     }
 }
@@ -3847,6 +3850,7 @@ mod tests {
             http_transport: Some(transport.clone()),
             transport: Some(super::super::PreferredTransport::Sse),
             session_id: Some("codex-session".to_owned()),
+            model_speed: Some(ModelSpeed::Fast),
             cache_retention: Some(CacheRetention::Short),
             mid_convo: Some(vec![crate::provider::MidConvoUpdate {
                 tools_added: vec![crate::provider::pi_tool_definition(&added)],
@@ -3881,6 +3885,7 @@ mod tests {
         };
         let body: Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(body["prompt_cache_key"], "codex-session");
+        assert_eq!(body["service_tier"], "priority");
         assert!(body.get("tools").is_none());
         assert!(body.get("instructions").is_none());
         let input = body["input"].as_array().expect("input");
@@ -3905,6 +3910,19 @@ mod tests {
                     .as_array()
                     .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
         }));
+    }
+
+    #[test]
+    fn codex_speed_selection_overrides_the_configured_tier() {
+        let mut options = ProviderRequestOptions {
+            service_tier: Some("flex".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(codex_request_service_tier(&options), Some("flex"));
+        options.model_speed = Some(ModelSpeed::Standard);
+        assert_eq!(codex_request_service_tier(&options), Some("default"));
+        options.model_speed = Some(ModelSpeed::Fast);
+        assert_eq!(codex_request_service_tier(&options), Some("priority"));
     }
 
     /// A tool that does not ask for strict sampling says `"strict": false` wherever it is declared,

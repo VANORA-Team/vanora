@@ -234,6 +234,8 @@ pub enum RpcCommand {
         provider: String,
         #[serde(rename = "modelId")]
         model_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fast: Option<bool>,
     },
     CycleModel {
         #[serde(default, skip_serializing_if = "Option::is_none")]

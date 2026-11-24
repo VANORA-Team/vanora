@@ -2343,9 +2343,9 @@ pub async fn run() -> Result<()> {
                                 _ => {}
                             }
                         }
-                        Action::SelectModel(value) => {
+                        Action::SelectModel { value, speed } => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
-                            select_tui_model(&mut tabs[active_tab].app, &setting_tx, &value);
+                            select_tui_model(&mut tabs[active_tab].app, &setting_tx, &value, speed);
                         }
                         Action::PasteClipboard => {
                             let tab_id = tabs[active_tab].id;

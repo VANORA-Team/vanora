@@ -228,6 +228,7 @@ fn public_model_info(model: serde_json::Value) -> serde_json::Value {
         "id",
         "name",
         "api",
+        "modelSpeed",
         "reasoning",
         "thinkingLevelMap",
         "input",
@@ -288,8 +289,8 @@ fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Opt
     }
 }
 
-fn model_identity_changed(previous: &serde_json::Value, current: &serde_json::Value) -> bool {
-    ["provider", "id", "api"]
+fn model_selection_changed(previous: &serde_json::Value, current: &serde_json::Value) -> bool {
+    ["provider", "id", "api", "modelSpeed"]
         .into_iter()
         .any(|field| previous.get(field) != current.get(field))
 }
@@ -1396,15 +1397,20 @@ async fn handle_idle_command(
             id,
             provider,
             model_id,
+            fast,
         } => {
             let previous = agent.model_info().ok().map(public_model_info);
-            match agent.set_model(&provider, &model_id).await {
+            let speed = vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default());
+            match agent
+                .set_model_with_speed(&provider, &model_id, speed)
+                .await
+            {
                 Ok(model) => {
                     model_snapshot.refresh(agent).await;
                     let model = public_model_info(model);
                     if previous
                         .as_ref()
-                        .is_some_and(|previous| model_identity_changed(previous, &model))
+                        .is_some_and(|previous| model_selection_changed(previous, &model))
                     {
                         let _ = events.publish(RpcOutputRecord::Event(json!({
                             "type": "session_model_changed",
@@ -1432,7 +1438,7 @@ async fn handle_idle_command(
                         result["model"] = model.clone();
                         if previous
                             .as_ref()
-                            .is_some_and(|previous| model_identity_changed(previous, &model))
+                            .is_some_and(|previous| model_selection_changed(previous, &model))
                         {
                             let _ = events.publish(RpcOutputRecord::Event(json!({
                                 "type": "session_model_changed",
@@ -2200,7 +2206,12 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             id,
             provider,
             model_id,
-        } => match pending_switch.request_model(&provider, &model_id) {
+            fast,
+        } => match pending_switch.request_model_with_speed(
+            &provider,
+            &model_id,
+            vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default()),
+        ) {
             Ok(model) => {
                 let mut model = public_model_info(model);
                 if let Some(object) = model.as_object_mut() {
@@ -2341,6 +2352,7 @@ pub(crate) fn capture_session_snapshot(
         Some(&queue),
         activity.active_bash.is_some(),
         activity.active_compaction.is_some(),
+        activity.model_speed,
     );
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
@@ -2381,12 +2393,19 @@ fn session_state_from_snapshot(
     queue: Option<&AgentQueueSnapshot>,
     bash_running: bool,
     compacting: bool,
+    model_speed: vanora_core::ModelSpeed,
 ) -> RpcSessionState {
     let queue_status = queue.map(queue_status_from_snapshot);
     RpcSessionState {
         session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
         session_name: snapshot.session_name.clone(),
-        model: snapshot.model.clone().map(public_model_info),
+        model: snapshot.model.clone().map(|model| {
+            let mut model = public_model_info(model);
+            if let Some(model) = model.as_object_mut() {
+                model.insert("modelSpeed".to_owned(), json!(model_speed.as_str()));
+            }
+            model
+        }),
         message_count: snapshot.message_count,
         is_busy: queue_status.map(|status| session_is_busy(status, bash_running, compacting)),
         is_bash_running: queue_status.map(|_| bash_running),
@@ -2447,6 +2466,7 @@ fn session_read_response(
                     Some(&queue),
                     events.is_bash_running(),
                     events.is_compacting(),
+                    events.model_speed(),
                 ))?)
             }),
         ),

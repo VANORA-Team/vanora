@@ -3,6 +3,55 @@
 use super::*;
 
 #[test]
+fn codex_model_picker_requires_an_explicit_fast_choice() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut app = test_app();
+    app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
+        "openai-codex",
+        "gpt-6.2-sol",
+        None,
+    )];
+    open_model_picker(&mut app);
+    let enter = key(KeyCode::Enter);
+    assert!(matches!(handle_key(&mut app, enter, 80), Action::None));
+    handle_key(&mut app, key(KeyCode::Down), 80);
+    handle_key(&mut app, key(KeyCode::Esc), 80);
+    assert!(app.model_picker.as_ref().unwrap().speed.is_none());
+
+    handle_key(&mut app, enter, 80);
+    assert!(matches!(
+        handle_key(&mut app, enter, 80),
+        Action::SelectModel { value, speed: ModelSpeed::Standard }
+            if value == "openai-codex/gpt-6.2-sol"
+    ));
+
+    open_model_picker(&mut app);
+    handle_key(&mut app, enter, 80);
+    handle_key(&mut app, key(KeyCode::Down), 80);
+    assert!(matches!(
+        handle_key(&mut app, enter, 80),
+        Action::SelectModel { value, speed: ModelSpeed::Fast }
+            if value == "openai-codex/gpt-6.2-sol"
+    ));
+}
+
+#[test]
+fn the_same_model_id_from_another_provider_has_no_speed_picker() {
+    let mut app = test_app();
+    app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
+        "openai",
+        "gpt-6.2-sol",
+        None,
+    )];
+    open_model_picker(&mut app);
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80),
+        Action::SelectModel { value, speed: ModelSpeed::Standard }
+            if value == "openai/gpt-6.2-sol"
+    ));
+}
+
+#[test]
 fn default_model_setting_splits_provider_and_model() {
     assert_eq!(
         default_model_identity("openai/gpt-6.1-sol"),
@@ -854,7 +903,8 @@ fn model_picker_tab_toggles_scope_when_scoped_models_exist() {
     assert_eq!(app.model_picker_scope, ModelScope::Scoped);
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Enter), 80),
-        Action::SelectModel(value) if value == "anthropic/claude"
+        Action::SelectModel { value, speed: ModelSpeed::Standard }
+            if value == "anthropic/claude"
     ));
 }
 

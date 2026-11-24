@@ -15,8 +15,8 @@ use tokio::{
 use uuid::Uuid;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,
-    ImageContent, InteractionRequest, ModelConfig, ModelRecord, PromptTemplates, RunConfig,
-    SessionDefaults, SessionError, SessionForkPosition, SessionId, SessionReadHandle,
+    ImageContent, InteractionRequest, ModelConfig, ModelRecord, ModelSpeed, PromptTemplates,
+    RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId, SessionReadHandle,
     SessionSnapshot, SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection,
     VanoraSettings, configured_chat_models_with_config,
 };
@@ -185,6 +185,7 @@ pub(crate) struct EventJournal {
     active_compaction: Option<SessionActiveCompaction>,
     last_compaction: Option<SessionCompactionSummary>,
     pending_counts: (usize, usize),
+    model_speed: ModelSpeed,
 }
 
 pub(crate) enum ActivityUpdate<'a> {
@@ -200,6 +201,7 @@ pub(crate) enum ActivityUpdate<'a> {
 
 pub(crate) struct SessionActivitySnapshot {
     pub(crate) cursor: u64,
+    pub(crate) model_speed: ModelSpeed,
     pub(crate) active_run: Option<SessionActiveRun>,
     pub(crate) last_run: Option<SessionRunSummary>,
     pub(crate) active_bash: Option<SessionActiveBash>,
@@ -596,6 +598,16 @@ impl SessionEventHub {
                 .checked_add(1)
                 .context("server event cursor exhausted")?;
             let cursor = journal.cursor;
+            if event
+                .value()
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                == Some("session_model_changed")
+            {
+                journal.model_speed = ModelSpeed::from_fast(
+                    event.value()["model"]["modelSpeed"].as_str() == Some("fast"),
+                );
+            }
             match update {
                 ActivityUpdate::Unchanged => {}
                 ActivityUpdate::PromptEvent(runtime_event) => {
@@ -790,10 +802,15 @@ impl SessionEventHub {
         }
     }
 
+    pub(crate) fn model_speed(&self) -> ModelSpeed {
+        mutex_lock(&self.journal).model_speed
+    }
+
     pub(crate) fn snapshot_activity(&self) -> SessionActivitySnapshot {
         let journal = mutex_lock(&self.journal);
         SessionActivitySnapshot {
             cursor: journal.cursor,
+            model_speed: journal.model_speed,
             active_run: journal.active_run.as_ref().map(ActiveRun::snapshot),
             last_run: journal.last_run.clone(),
             active_bash: journal.active_bash.clone(),

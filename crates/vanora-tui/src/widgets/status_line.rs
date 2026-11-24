@@ -33,7 +33,7 @@ use ratatui::{
 };
 
 use crate::{
-    App, InteractionKind, RunState, ThinkingLevel, ThinkingSelection, display_width,
+    App, InteractionKind, ModelSpeed, RunState, ThinkingLevel, ThinkingSelection, display_width,
     format_token_count, keymap, sanitize_single_line, theme, thinking_theme_token, widgets::text,
 };
 
@@ -335,7 +335,12 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
         .as_deref()
         .map(|routed| format!(" → {routed}"))
         .unwrap_or_default();
-    let fixed = 2 + display_width(&level) + display_width(&routed);
+    let speed = if app.model_speed == Some(ModelSpeed::Fast) {
+        " Fast"
+    } else {
+        ""
+    };
+    let fixed = 2 + display_width(&level) + display_width(speed) + display_width(&routed);
     let name = truncate_right(&name, max_width.saturating_sub(fixed).max(4));
     spans.push(text::span(
         surface
@@ -345,6 +350,9 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
     ));
     if !level.is_empty() {
         spans.push(text::span(level_style, level));
+    }
+    if !speed.is_empty() {
+        spans.push(text::span(surface.patch(theme::fg("warning")), speed));
     }
     if !routed.is_empty() {
         spans.push(text::span(surface.patch(theme::fg("muted")), routed));

@@ -2124,7 +2124,13 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .as_mut()
             .map(|picker| &mut picker.selected),
         PickerMouseTarget::Trust => app.trust_picker.as_mut().map(|picker| &mut picker.selected),
-        PickerMouseTarget::Model => app.model_picker.as_mut().map(|picker| &mut picker.selected),
+        PickerMouseTarget::Model => {
+            let picker = app.model_picker.as_mut()?;
+            Some(match picker.speed.as_mut() {
+                Some(speed) => &mut speed.selected,
+                None => &mut picker.selected,
+            })
+        }
         PickerMouseTarget::ScopedModels => app
             .scoped_models_editor
             .as_mut()
@@ -2153,7 +2159,14 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .trust_picker
             .as_ref()
             .map(|_| TRUST_PICKER_OPTIONS.len()),
-        PickerMouseTarget::Model => Some(app.model_picker.as_ref()?.filtered.len()),
+        PickerMouseTarget::Model => {
+            let picker = app.model_picker.as_ref()?;
+            Some(if picker.speed.is_some() {
+                2
+            } else {
+                picker.filtered.len()
+            })
+        }
         PickerMouseTarget::ScopedModels => app.scoped_models_editor.as_ref().map(|editor| {
             filtered_scoped_models_indices(&editor.items, &app.scoped_models_query).len()
         }),
@@ -3002,6 +3015,29 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
 
     if let Some(mut picker) = app.model_picker.take() {
         let key = remap_selection_key(&keymap, &key);
+        if let Some(mut speed) = picker.speed.take() {
+            match key.code {
+                KeyCode::Up | KeyCode::Down => speed.selected = 1 - speed.selected,
+                KeyCode::Enter => {
+                    return Action::SelectModel {
+                        value: speed.value,
+                        speed: ModelSpeed::from_fast(speed.selected == 1),
+                    };
+                }
+                KeyCode::Esc => {
+                    app.model_picker = Some(picker);
+                    return Action::None;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.status = "Model selection cancelled".to_owned();
+                    return Action::None;
+                }
+                _ => {}
+            }
+            picker.speed = Some(speed);
+            app.model_picker = Some(picker);
+            return Action::None;
+        }
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -3073,8 +3109,20 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
             KeyCode::Enter => {
                 if let Some(item) = picker.filtered_item(picker.selected) {
+                    let value = item.value.clone();
                     app.cancel_model_catalog_refresh();
-                    return Action::SelectModel(item.value.clone());
+                    let (provider, model_id) = model_picker_identity(&value);
+                    if vanora_core::codex_model_supports_fast(provider, model_id)
+                        && (app.remote_access.is_none() || app.model_speed.is_some())
+                    {
+                        picker.speed = Some(ModelSpeedPicker { value, selected: 0 });
+                        app.model_picker = Some(picker);
+                        return Action::None;
+                    }
+                    return Action::SelectModel {
+                        value,
+                        speed: ModelSpeed::Standard,
+                    };
                 }
                 app.model_picker = Some(picker);
                 app.status = "No matching models".to_owned();

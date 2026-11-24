@@ -5106,9 +5106,17 @@ pub(crate) fn select_tui_model(
     app: &mut App,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
     value: &str,
+    speed: ModelSpeed,
 ) {
-    let command = format!("/model {value}");
-    handle_tui_model_command(app, setting_tx, &command);
+    let (provider, model_id) = model_picker_identity(value);
+    request_tui_model(
+        app,
+        setting_tx,
+        format!("/model {value}"),
+        provider.to_owned(),
+        model_id.to_owned(),
+        speed,
+    );
 }
 
 pub(crate) fn handle_tui_model_command(
@@ -5131,26 +5139,49 @@ pub(crate) fn handle_tui_model_command(
             return true;
         }
     };
+    request_tui_model(
+        app,
+        setting_tx,
+        prompt.trim().to_owned(),
+        provider,
+        model_id,
+        ModelSpeed::Standard,
+    );
+    true
+}
+
+fn request_tui_model(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    command: String,
+    provider: String,
+    model_id: String,
+    speed: ModelSpeed,
+) {
     if let Some(message) = model_switch_blocker(app) {
         app.status = message;
-        return true;
+        return;
     }
 
-    let command = prompt.trim().to_owned();
     match setting_tx.send(SessionSettingRequest::Model(ModelSwitchRequest {
         command,
         provider: provider.clone(),
         model_id: model_id.clone(),
+        speed,
     })) {
         Ok(()) => {
             app.model_switch_pending = true;
-            app.status = format!("Switching model to {provider}/{model_id}…");
+            let speed = if speed == ModelSpeed::Fast {
+                " · Fast"
+            } else {
+                ""
+            };
+            app.status = format!("Switching model to {provider}/{model_id}{speed}…");
         }
         Err(_) => {
             app.status = "Session unavailable · model switch was not sent".to_owned();
         }
     }
-    true
 }
 
 pub(crate) enum ThinkingCommand {

@@ -1679,6 +1679,31 @@ module.exports = function (vanora) {
         assert_eq!(thinking.data, json!({"thinkingLevel": "off"}));
     }
 
+    #[test]
+    fn pending_fast_switch_validates_the_provider_and_keeps_the_chosen_speed() {
+        let pending = PendingSwitchHandle::default();
+        assert!(
+            pending
+                .request_model_with_speed("openai", "gpt-4o-mini", ModelSpeed::Fast)
+                .is_err()
+        );
+        assert!(!pending.has_pending());
+        assert_eq!(
+            pending
+                .request_model_with_speed("openai-codex", "gpt-6.2-sol", ModelSpeed::Fast)
+                .unwrap()["modelSpeed"],
+            "fast"
+        );
+        assert_eq!(pending.take().model.unwrap().speed, ModelSpeed::Fast);
+        assert_eq!(
+            pending
+                .request_model("openai-codex", "gpt-6.2-sol")
+                .unwrap()["modelSpeed"],
+            "standard"
+        );
+        assert_eq!(pending.take().model.unwrap().speed, ModelSpeed::Standard);
+    }
+
     #[tokio::test]
     async fn pending_model_switch_clamps_and_persists_the_effective_thinking_level() {
         let directory = tempfile::tempdir().unwrap();

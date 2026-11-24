@@ -334,6 +334,7 @@ impl AgentSession {
             .id
             .to_string();
         self.subagent_config.request_options = self.request_options.clone();
+        self.subagent_config.request_options.model_speed = None;
         self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
         let queue = self.queue.clone();
         let plugin_actions = self.plugin_actions(cancellation);

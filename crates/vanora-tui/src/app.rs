@@ -87,6 +87,7 @@ pub(crate) struct App {
     pub(crate) provider_label: String,
     pub(crate) api_label: Option<String>,
     pub(crate) model_label: String,
+    pub(crate) model_speed: Option<ModelSpeed>,
     pub(crate) session_name: Option<String>,
     pub(crate) session_name_pending: bool,
     pub(crate) session_info_pending: bool,
@@ -439,6 +440,7 @@ impl App {
             provider_label: sanitize_single_line(provider_label.as_ref()),
             api_label,
             model_label: sanitize_terminal_text(model.as_ref()),
+            model_speed: None,
             session_name: None,
             session_name_pending: false,
             session_info_pending: false,
@@ -693,6 +695,7 @@ impl App {
     pub(crate) fn enter_signed_out(&mut self, login_model: Option<String>) {
         self.needs_login = true;
         self.model_label = SIGNED_OUT_MODEL_LABEL.to_owned();
+        self.model_speed = None;
         self.current_model_value = None;
         self.thinking_autocomplete_items = prompt_model_thinking_items(false, None);
         self.status = SIGNED_OUT_STATUS.to_owned();
@@ -712,6 +715,14 @@ impl App {
             .get("provider")
             .and_then(serde_json::Value::as_str);
         let model = model_info.get("id").and_then(serde_json::Value::as_str);
+        self.model_speed = match model_info
+            .get("modelSpeed")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("standard") => Some(ModelSpeed::Standard),
+            Some("fast") => Some(ModelSpeed::Fast),
+            _ => None,
+        };
         let thinking_level_map = model_info.get("thinkingLevelMap").and_then(|value| {
             serde_json::from_value::<BTreeMap<String, Option<String>>>(value.clone()).ok()
         });
