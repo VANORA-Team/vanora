@@ -18,8 +18,8 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,
     ImageContent, InteractionRequest, ModelConfig, ModelRecord, ModelSpeed, PromptTemplates,
     RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionForkSelectionError,
-    SessionForkTarget, SessionId, SessionReadHandle, SessionSnapshot, SessionStartConfig,
-    SessionStore, SkillCatalog, ThinkingSelection, VanoraSettings,
+    SessionForkTarget, SessionId, SessionImport, SessionReadHandle, SessionSnapshot,
+    SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection, VanoraSettings,
     configured_chat_models_with_config, select_session_fork_target,
 };
 use vanora_protocol::{
@@ -31,6 +31,7 @@ use vanora_protocol::{
 
 use crate::active_run::ActiveRun;
 use crate::compaction_activity::CompactionUpdate;
+use crate::grants::SessionGrantStore;
 use crate::rpc_ledger::{RpcRequestLedger, SessionRuntimeStore};
 use crate::rpc_request_store::{RpcRequestStore, RpcRequestStoreFactory};
 use crate::session_worker::{capture_session_snapshot, session_is_busy};
@@ -1183,6 +1184,56 @@ impl SessionManager {
         self.register(agent)
     }
 
+    /// Save validated history under the same ID without starting a worker.
+    pub(crate) async fn import_session(
+        &self,
+        jsonl: impl AsRef<[u8]> + Send + 'static,
+        grants: Arc<SessionGrantStore>,
+    ) -> std::result::Result<SessionId, SessionImportError> {
+        let import = tokio::task::spawn_blocking(move || SessionImport::read_jsonl(jsonl.as_ref()))
+            .await
+            .context("join session import validation")?
+            .map_err(SessionImportError::Invalid)?;
+        let id = import.session_id();
+        let attached = self.supervisor.attach_gate(id).lock_owned().await;
+        let sessions = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Let a committing import keep the gate if its HTTP caller disconnects.
+            let _attached = attached;
+            let runtime = sessions.runtime_store()?;
+            if runtime.archived_at(id)?.is_some() {
+                return Err(SessionImportError::Archived(id));
+            }
+            if runtime.session_retired(id)? {
+                return Err(SessionImportError::Retired(id));
+            }
+            if sessions.supervisor.get(id).is_some() || runtime.session_id_reserved(id)? {
+                return Err(SessionImportError::AlreadyExists(id));
+            }
+            // Older Core versions did not record tombstones for ordinary
+            // deletions. An orphaned grant must not become usable again.
+            if !sessions
+                .store
+                .session_path(id)
+                .try_exists()
+                .context("check saved session destination")?
+                && !grants.list_active_grants_for_session(id)?.is_empty()
+            {
+                return Err(SessionImportError::Retired(id));
+            }
+            match sessions.store.import_session(import) {
+                Ok(_) => Ok(id),
+                Err(SessionError::SessionAlreadyExists(_)) => {
+                    Err(SessionImportError::AlreadyExists(id))
+                }
+                Err(error) => Err(anyhow::Error::from(error).into()),
+            }
+        })
+        .await
+        .context("join session import")
+        .map_err(SessionImportError::Failed)?
+    }
+
     /// Create a new session containing a branch from an existing session.
     /// `position` defaults to `before` when an entry is supplied. With no
     /// entry, the active leaf is cloned at `at` position.
@@ -1479,7 +1530,7 @@ impl SessionManager {
                 // Record the tombstone before unlinking so a retry cannot
                 // recreate this ID after a crash between the two writes.
                 runtime
-                    .retire_reserved_session(session_id)
+                    .retire_session(session_id)
                     .map_err(SessionAccessError::Failed)?;
                 store.delete_session(session_id)?;
                 Ok::<_, SessionAccessError>(())
@@ -1664,6 +1715,21 @@ pub(crate) enum SessionAccessError {
     Archived(SessionId),
     InUse(SessionId),
     Failed(anyhow::Error),
+}
+
+#[derive(Debug)]
+pub(crate) enum SessionImportError {
+    Invalid(SessionError),
+    AlreadyExists(SessionId),
+    Archived(SessionId),
+    Retired(SessionId),
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SessionImportError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
 }
 
 impl From<SessionError> for SessionAccessError {

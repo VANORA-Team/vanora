@@ -1384,6 +1384,7 @@ async fn run_with_args(
                                 active_tab,
                                 mode,
                                 event_tx: &event_tx,
+                                next_tab_id: &mut next_tab_id,
                                 next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
                             });
                             if reload_plugins

@@ -55,6 +55,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         keymap: keymap::KeymapCell::new(None),
     }));
     let (event_tx, _) = mpsc::unbounded_channel();
+    let mut next_tab_id = 1;
     let mut sync_id = 1;
     let mut dispatch = |tabs: &mut [Tab], prompt: &str| {
         tabs[0].app.set_prompt(prompt.to_owned());
@@ -63,6 +64,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
             active_tab: 0,
             mode: &mut mode,
             event_tx: &event_tx,
+            next_tab_id: &mut next_tab_id,
             next_agent_setting_sync_id: &mut sync_id,
         })
     };
@@ -963,7 +965,7 @@ fn importing_an_exported_session_starts_a_resume() {
     let mut app = test_app();
     assert!(handle_tui_import_command(
         &mut app,
-        Some(&target),
+        &target,
         &format!("/import {}", path.display())
     ));
     assert_eq!(
@@ -975,10 +977,66 @@ fn importing_an_exported_session_starts_a_resume() {
     let mut app = test_app();
     assert!(handle_tui_import_command(
         &mut app,
-        Some(&target),
+        &target,
         "/import /nonexistent/session.jsonl"
     ));
     assert!(app.status.contains("Could not import"), "{}", app.status);
+}
+
+#[tokio::test]
+async fn remote_session_import_starts_from_the_tui_file_and_requires_host_access() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("missing export.jsonl");
+    let prompt = format!("/import {}", path.display());
+    let mut tabs = [test_tab(1)];
+    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        host: None,
+        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: RemoteModelCatalog::default(),
+        keymap: keymap::KeymapCell::new(None),
+    }));
+    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
+    let (event_tx, mut events) = mpsc::unbounded_channel();
+    let mut next_tab_id = 2;
+    let mut sync_id = 0;
+    let mut dispatch = |tabs: &mut [Tab]| {
+        tabs[0].app.set_prompt(prompt.clone());
+        PromptSubmission::new(prompt.clone()).dispatch(CommandContext {
+            tabs,
+            active_tab: 0,
+            mode: &mut mode,
+            event_tx: &event_tx,
+            next_tab_id: &mut next_tab_id,
+            next_agent_setting_sync_id: &mut sync_id,
+        })
+    };
+    assert_eq!(dispatch(&mut tabs), SubmissionOutcome::Handled);
+    assert_eq!(tabs[0].app.status, IMPORT_LOADING_STATUS);
+    let (tab_id, event) = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tab_id, 1);
+    let UiEvent::RemoteTabReady { result } = event else {
+        panic!("expected the remote tab result");
+    };
+    assert!(matches!(*result, Err(error) if error.contains("missing export.jsonl")));
+
+    tabs[0].app.remote_access = Some(RemoteAccess::Grant {
+        grant_id: "share".to_owned(),
+        session_id: "granted session".to_owned(),
+        permission: RemoteGrantPermission::Full,
+        expires_at_ms: None,
+    });
+    assert_eq!(dispatch(&mut tabs), SubmissionOutcome::Blocked);
+    assert!(
+        tabs[0]
+            .app
+            .status
+            .contains("restricted to Core host access")
+    );
+    assert!(events.try_recv().is_err());
 }
 
 #[test]

@@ -124,7 +124,7 @@ pub(super) async fn request_session(
     if !already_created
         && sessions
             .runtime_store()
-            .and_then(|store| store.reserved_session_retired(id))
+            .and_then(|store| store.session_retired(id))
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
         return Err(SessionHttpError::Access(

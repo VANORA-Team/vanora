@@ -616,6 +616,7 @@ pub(crate) fn dispatch_worker_event_with_notification(
 
 /// The requester's status while its stored session loads off the event loop.
 pub(crate) const RESUME_LOADING_STATUS: &str = "Resuming session…";
+pub(crate) const IMPORT_LOADING_STATUS: &str = "Importing session…";
 
 /// Only one local worker can own a session's live conversation state.
 pub(crate) fn place_loaded_resume(
@@ -804,7 +805,10 @@ fn rename_open_session(tab: &mut Tab, name: &str, is_active: bool) -> Result<()>
 
 fn finish_resume_loading(tabs: &mut [Tab], requester: usize) {
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester)
-        && tab.app.status == RESUME_LOADING_STATUS
+        && matches!(
+            tab.app.status.as_str(),
+            RESUME_LOADING_STATUS | IMPORT_LOADING_STATUS
+        )
     {
         tab.app.status.clear();
     }

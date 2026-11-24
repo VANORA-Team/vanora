@@ -47,6 +47,8 @@ pub const MAX_RPC_TREE_JSON_DEPTH: usize = 125;
 /// Maximum encoded Vanora JSON record accepted in one WebSocket message.
 /// Keep the server and TUI client message and frame limits aligned.
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum JSONL upload accepted by the HTTP session import route.
+pub const MAX_SESSION_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum UTF-8 length accepted for a server-side RPC idempotency key.
 pub const MAX_RPC_REQUEST_ID_BYTES: usize = 256;
 /// Maximum WebSocket write buffer, allowing one maximum-size message plus a

@@ -406,6 +406,20 @@ pub struct SessionSnapshot {
     pub active_leaf: Option<EntryId>,
 }
 
+/// A validated JSONL import whose ID is available before it is written.
+pub struct SessionImport(SessionSnapshot);
+
+impl SessionImport {
+    pub fn read_jsonl(reader: impl Read) -> Result<Self, SessionError> {
+        SessionStore::read_records(BufReader::new(reader), Path::new(IMPORT_SOURCE_LABEL), None)
+            .map(Self)
+    }
+
+    pub fn session_id(&self) -> SessionId {
+        self.0.id
+    }
+}
+
 impl SessionSnapshot {
     /// Return the optional display name stored at `metadata.name`.
     ///
@@ -1369,8 +1383,12 @@ impl SessionStore {
     /// [`SessionError::SessionAlreadyExists`], matching
     /// [`SessionStore::create_with_id`].
     pub fn import_jsonl(&self, reader: impl Read) -> Result<SessionSnapshot, SessionError> {
-        let snapshot =
-            Self::read_records(BufReader::new(reader), Path::new(IMPORT_SOURCE_LABEL), None)?;
+        self.import_session(SessionImport::read_jsonl(reader)?)
+    }
+
+    /// Write an import that was already validated with [`SessionImport::read_jsonl`].
+    pub fn import_session(&self, import: SessionImport) -> Result<SessionSnapshot, SessionError> {
+        let snapshot = import.0;
         let id = snapshot.id;
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let path = self.session_path(id);

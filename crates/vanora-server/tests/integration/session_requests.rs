@@ -6,7 +6,13 @@ use common::test_config;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time::timeout,
+};
 use vanora_client::{
     RemoteForkPosition, RemoteForkedSession, RemoteGrantPermission, RemoteServerClient,
     RemoteServerHttpError, RemoteServerHttpErrorCode,
@@ -15,7 +21,8 @@ use vanora_core::{
     RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingLevel, ThinkingSelection,
 };
 use vanora_protocol::{
-    GetForkMessagesResult, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
+    GetForkMessagesResult, MAX_SESSION_IMPORT_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord,
+    RpcThinkingLevel,
 };
 use vanora_server::{DurableManager, SessionManager, serve};
 
@@ -25,6 +32,176 @@ const FORK_REQUEST: &str = "fork-once";
 const MODEL: &str = "chat-latest";
 const SELECTED_TEXT: &str = "Explain the selected draft.";
 const WAIT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn remote_session_import_preserves_history_and_serializes_the_destination_id() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let host = directory.path().join("host");
+    let workspace = host.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("imported context.txt"), "").unwrap();
+    let source = SessionStore::project(directory.path().join("client"));
+    let id = common::saved_session(&source, &workspace, MODEL);
+    let expected = source.load(id).unwrap();
+    let mut jsonl = Vec::new();
+    source.export_jsonl(id, &mut jsonl).unwrap();
+
+    let server = TestServer::start(
+        &host,
+        test_config(&host, MODEL, ThinkingSelection::Unspecified),
+    )
+    .await;
+    let owner = server.client(OWNER_TOKEN);
+    let (first, second) = tokio::join!(
+        owner.import_session_jsonl(jsonl.clone()),
+        owner.import_session_jsonl(jsonl.clone()),
+    );
+    let (imported, conflict) = match (first, second) {
+        (Ok(imported), conflict @ Err(_)) | (conflict @ Err(_), Ok(imported)) => {
+            (imported, conflict)
+        }
+        other => panic!("expected one import and one conflict, got {other:?}"),
+    };
+    assert_eq!(imported, id.to_string());
+    expect_http(
+        conflict,
+        409,
+        Some(RemoteServerHttpErrorCode::SessionAlreadyExists),
+    );
+    let store = SessionStore::project(&host);
+    assert_eq!(store.load(id).unwrap(), expected);
+    let paths = owner
+        .complete_workspace_paths(&imported, "imported")
+        .await
+        .unwrap();
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].path.ends_with("imported context.txt"));
+
+    let full = owner
+        .create_session_grant(&imported, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let guest = server.client(&full.bearer_token);
+    expect_http(guest.import_session_jsonl(jsonl.clone()).await, 401, None);
+
+    owner.archive_session(&imported).await.unwrap();
+    expect_http(
+        owner.import_session_jsonl(jsonl.clone()).await,
+        409,
+        Some(RemoteServerHttpErrorCode::SessionArchived),
+    );
+    owner.restore_session(&imported).await.unwrap();
+    owner.delete_saved_session(&imported).await.unwrap();
+    expect_http(
+        owner.import_session_jsonl(jsonl).await,
+        409,
+        Some(RemoteServerHttpErrorCode::SessionRetired),
+    );
+
+    let legacy = common::saved_session(&store, &workspace, MODEL);
+    let mut legacy_jsonl = Vec::new();
+    store.export_jsonl(legacy, &mut legacy_jsonl).unwrap();
+    owner
+        .create_session_grant(&legacy.to_string(), RemoteGrantPermission::View)
+        .await
+        .unwrap();
+    // Reproduce the file state left by Core versions without normal tombstones.
+    store.delete_session(legacy).unwrap();
+    expect_http(
+        owner.import_session_jsonl(legacy_jsonl).await,
+        409,
+        Some(RemoteServerHttpErrorCode::SessionRetired),
+    );
+    assert_persisted_sessions(&store, []);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn remote_session_import_rejects_invalid_oversized_and_reserved_uploads() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let host = directory.path();
+    let server = TestServer::start(
+        host,
+        test_config(host, MODEL, ThinkingSelection::Unspecified),
+    )
+    .await;
+    let owner = server.client(OWNER_TOKEN);
+    expect_http(
+        owner
+            .import_session_jsonl(b"not a session file".to_vec())
+            .await,
+        400,
+        Some(RemoteServerHttpErrorCode::SessionImportInvalid),
+    );
+    let host_address = server.url.strip_prefix("http://").unwrap();
+    let stream = TcpStream::connect(host_address).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let length = MAX_SESSION_IMPORT_BYTES + 1;
+    let headers = format!(
+        "POST /v2/sessions/import HTTP/1.1\r\nHost: {host_address}\r\nAuthorization: Bearer {OWNER_TOKEN}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+    );
+    let mut response = Vec::new();
+    timeout(WAIT, async {
+        tokio::join!(
+            async {
+                writer.write_all(headers.as_bytes()).await.unwrap();
+                // The server can close the upload as soon as it hits the limit.
+                let _ = writer.write_all(&vec![0; length]).await;
+            },
+            reader.read_to_end(&mut response),
+        )
+        .1
+        .unwrap();
+    })
+    .await
+    .expect("oversized upload completes");
+    assert!(response.starts_with(b"HTTP/1.1 413"));
+
+    let reserved = owner
+        .create_session_with_request_id(CREATE_REQUEST)
+        .await
+        .unwrap();
+    let source = SessionStore::project(host.join("client"));
+    let id = reserved.parse().unwrap();
+    source
+        .create_with_id(id, SessionMetadata::default(), None)
+        .unwrap();
+    let mut jsonl = Vec::new();
+    source.export_jsonl(id, &mut jsonl).unwrap();
+    expect_http(
+        owner.import_session_jsonl(jsonl).await,
+        409,
+        Some(RemoteServerHttpErrorCode::SessionAlreadyExists),
+    );
+    assert_persisted_sessions(&SessionStore::project(host), []);
+
+    // Exports written before the cwd header should resume in the Core's default workspace.
+    fs::write(host.join("legacy workspace.txt"), "").unwrap();
+    let legacy = source
+        .create(SessionMetadata::new(
+            json!({"provider": "openai", "model": MODEL}),
+        ))
+        .unwrap()
+        .id;
+    source
+        .append(
+            legacy,
+            "message",
+            json!({"type": "user", "payload": "Older export"}),
+        )
+        .unwrap();
+    let mut legacy_jsonl = Vec::new();
+    source.export_jsonl(legacy, &mut legacy_jsonl).unwrap();
+    let imported = owner.import_session_jsonl(legacy_jsonl).await.unwrap();
+    assert_eq!(imported, legacy.to_string());
+    let paths = owner
+        .complete_workspace_paths(&imported, "legacy")
+        .await
+        .unwrap();
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].path.ends_with("legacy workspace.txt"));
+    server.stop().await;
+}
 
 #[tokio::test]
 async fn path_completion_uses_the_attached_workspace_for_writers_only() {

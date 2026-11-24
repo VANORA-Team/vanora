@@ -2,7 +2,9 @@
 //! and the startup model selection.
 
 use super::*;
+use tokio::io::AsyncReadExt;
 use vanora_core::ImageContent;
+use vanora_protocol::MAX_SESSION_IMPORT_BYTES;
 
 #[derive(Clone)]
 pub(crate) struct SessionSettings {
@@ -185,7 +187,34 @@ pub(crate) struct RemoteSessionMode {
 pub(crate) enum RemoteTabTarget {
     New,
     Resume(SessionResumeTarget),
+    Import(PathBuf),
     Branch(SessionId, BranchPoint),
+}
+
+async fn read_session_import(path: &Path) -> Result<Vec<u8>> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .with_context(|| format!("read session export {}", path.display()))?;
+    anyhow::ensure!(metadata.is_file(), "session export must be a regular file");
+    let limit = MAX_SESSION_IMPORT_BYTES as u64;
+    anyhow::ensure!(
+        metadata.len() <= limit,
+        "session export exceeds the {limit}-byte import limit"
+    );
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("open session export {}", path.display()))?;
+    let mut jsonl = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut jsonl)
+        .await
+        .with_context(|| format!("read session export {}", path.display()))?;
+    anyhow::ensure!(
+        jsonl.len() <= MAX_SESSION_IMPORT_BYTES,
+        "session export exceeds the {limit}-byte import limit"
+    );
+    Ok(jsonl)
 }
 
 impl RemoteSessionMode {
@@ -246,8 +275,13 @@ impl RemoteSessionMode {
         tokio::spawn(async move {
             let result = async {
                 let mut prefill = None;
+                let importing = matches!(&target, RemoteTabTarget::Import(_));
                 let session_id = match target {
                     RemoteTabTarget::New => remote.new_session_id().await?,
+                    RemoteTabTarget::Import(path) => {
+                        let jsonl = read_session_import(&path).await?;
+                        remote.client.import_session_jsonl(jsonl).await?
+                    }
                     RemoteTabTarget::Branch(id, point) => {
                         let entry = match point {
                             BranchPoint::Current => None,
@@ -278,7 +312,13 @@ impl RemoteSessionMode {
                 let connection = remote
                     .client
                     .connect_session_with_subagents(&session_id, None)
-                    .await?;
+                    .await;
+                let connection = if importing {
+                    connection
+                        .with_context(|| format!("Session {session_id} was imported and saved"))
+                } else {
+                    connection
+                }?;
                 Ok::<_, anyhow::Error>(ConnectedRemoteTab {
                     id,
                     remote,

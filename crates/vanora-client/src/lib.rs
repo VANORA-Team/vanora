@@ -26,9 +26,9 @@ use tokio_tungstenite::{
     },
 };
 use vanora_protocol::{
-    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, PROTOCOL_VERSION, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope, SessionArchiveResponse, SessionListItem,
-    WorkspacePathCompletion, serialized_json_size,
+    MAX_RPC_REQUEST_ID_BYTES, MAX_SESSION_IMPORT_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
+    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
+    SessionArchiveResponse, SessionListItem, WorkspacePathCompletion, serialized_json_size,
 };
 
 mod coordinator;
@@ -115,6 +115,9 @@ impl Error for RemoteServerHttpError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RemoteServerHttpErrorCode {
+    SessionAlreadyExists,
+    SessionImportInvalid,
+    SessionRetired,
     SessionNotFound,
     SessionEntryNotFound,
     SessionArchived,
@@ -126,6 +129,9 @@ pub enum RemoteServerHttpErrorCode {
 impl RemoteServerHttpErrorCode {
     fn from_wire(status: StatusCode, code: &str) -> Option<Self> {
         match (status, code) {
+            (StatusCode::CONFLICT, "session_already_exists") => Some(Self::SessionAlreadyExists),
+            (StatusCode::BAD_REQUEST, "session_import_invalid") => Some(Self::SessionImportInvalid),
+            (StatusCode::CONFLICT, "session_retired") => Some(Self::SessionRetired),
             (StatusCode::NOT_FOUND, "session_not_found") => Some(Self::SessionNotFound),
             (StatusCode::NOT_FOUND, "session_entry_not_found") => Some(Self::SessionEntryNotFound),
             (StatusCode::CONFLICT, "session_archived") => Some(Self::SessionArchived),
@@ -141,6 +147,9 @@ impl RemoteServerHttpErrorCode {
     /// The stable JSON/HTTP header spelling of this error code.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::SessionAlreadyExists => "session_already_exists",
+            Self::SessionImportInvalid => "session_import_invalid",
+            Self::SessionRetired => "session_retired",
             Self::SessionNotFound => "session_not_found",
             Self::SessionEntryNotFound => "session_entry_not_found",
             Self::SessionArchived => "session_archived",
@@ -495,6 +504,25 @@ impl RemoteServerClient {
             .get_json(self.http.post(url))
             .await
             .context("create Vanora server session")?;
+        response.into_session_id()
+    }
+
+    /// Import the original JSONL bytes into the server's saved session store.
+    pub async fn import_session_jsonl(&self, jsonl: Vec<u8>) -> Result<String> {
+        anyhow::ensure!(
+            jsonl.len() <= MAX_SESSION_IMPORT_BYTES,
+            "session import exceeds the {MAX_SESSION_IMPORT_BYTES}-byte limit"
+        );
+        let url = self.endpoint(&["v2", "sessions", "import"])?;
+        let response: CreatedSessionResponse = self
+            .get_json(
+                self.http
+                    .post(url)
+                    .header(header::CONTENT_TYPE, "application/x-ndjson")
+                    .body(jsonl),
+            )
+            .await
+            .context("import session into Vanora Core")?;
         response.into_session_id()
     }
 

@@ -2,9 +2,10 @@
 
 use anyhow::{Result, bail};
 use axum::{
-    Json, Router, extract::Path, extract::Query, extract::State, http::HeaderMap,
-    http::HeaderValue, http::StatusCode, http::header, response::IntoResponse, response::Response,
-    routing::delete, routing::get, routing::patch, routing::post, routing::put,
+    Json, Router, body::Bytes, extract::DefaultBodyLimit, extract::FromRequest, extract::Path,
+    extract::Query, extract::Request, extract::State, http::HeaderMap, http::HeaderValue,
+    http::StatusCode, http::header, response::IntoResponse, response::Response, routing::delete,
+    routing::get, routing::patch, routing::post, routing::put,
 };
 use axum_server::tls_rustls::RustlsConfig;
 use serde::Deserialize;
@@ -21,12 +22,14 @@ use tokio::{net::TcpListener, sync::broadcast, sync::oneshot};
 use vanora_core::{
     EntryId, ImageContent, SessionForkPosition, SessionId, SessionSnapshot, SessionStore,
 };
-use vanora_protocol::{PROTOCOL_VERSION, SessionArchiveResponse, SessionListItem};
+use vanora_protocol::{
+    MAX_SESSION_IMPORT_BYTES, PROTOCOL_VERSION, SessionArchiveResponse, SessionListItem,
+};
 
 use crate::access::{AuthenticatedPrincipal, active_grant_for_connection, authorize_host_session};
 use crate::durable::DurableManager;
 use crate::grants::{SessionGrant, SessionGrantId, SessionGrantPermission, SessionGrantStore};
-use crate::sessions::{ForkSessionError, SessionHandle, SessionManager};
+use crate::sessions::{ForkSessionError, SessionHandle, SessionImportError, SessionManager};
 use crate::{SessionAccessError, authenticate};
 
 use crate::access::{access_info, create_session_grant, list_session_grants, revoke_session_grant};
@@ -285,6 +288,10 @@ async fn serve_inner(
         .route("/v2/access", get(access_info))
         .route("/v2/provider-auth/ws", get(crate::provider_auth::websocket))
         .route("/v2/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/v2/sessions/import",
+            post(import_session).layer(DefaultBodyLimit::max(MAX_SESSION_IMPORT_BYTES)),
+        )
         .route(
             "/v2/session-requests",
             post(session_requests::request_session),
@@ -612,6 +619,49 @@ pub(crate) fn created_session_response(session_id: SessionId) -> Json<serde_json
         "protocolVersion": PROTOCOL_VERSION,
         "sessionId": session_id.to_string(),
     }))
+}
+
+async fn import_session(
+    State(state): State<ServerState>,
+    request: Request,
+) -> Result<Response, SessionHttpError> {
+    authorize_host_session(request.headers(), &state)?;
+    let jsonl = Bytes::from_request(request, &state)
+        .await
+        .map_err(|error| error.status())?;
+    let response = match state
+        .sessions
+        .import_session(jsonl, Arc::clone(&state.grants))
+        .await
+    {
+        Ok(id) => (StatusCode::CREATED, created_session_response(id)).into_response(),
+        Err(SessionImportError::Invalid(error)) => session_http_error_response(
+            StatusCode::BAD_REQUEST,
+            "session_import_invalid",
+            &error.to_string(),
+            false,
+        ),
+        Err(SessionImportError::AlreadyExists(id)) => session_http_error_response(
+            StatusCode::CONFLICT,
+            "session_already_exists",
+            &format!("session {id} already exists on this Core"),
+            false,
+        ),
+        Err(SessionImportError::Archived(id)) => {
+            session_access_error_response(SessionAccessError::Archived(id))
+        }
+        Err(SessionImportError::Retired(id)) => session_http_error_response(
+            StatusCode::CONFLICT,
+            "session_retired",
+            &format!("session {id} is retired on this Core"),
+            false,
+        ),
+        Err(SessionImportError::Failed(error)) => {
+            eprintln!("vanora: session import failed: {error:#}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+        }
+    };
+    Ok(response)
 }
 
 #[derive(Deserialize)]

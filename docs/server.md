@@ -828,6 +828,23 @@ grant for another session returns `403`. A revoked or expired grant returns
 `401` on the next request. The server rechecks the grant after reading the
 snapshot and before streaming. An authorized transfer can finish once started.
 
+## Importing session history
+
+From a remote TUI tab, `/import <path>` reads an exported JSONL file from the
+TUI computer and uploads it to the connected Core. Relative filenames use the
+TUI process's working directory. Owner and paired-device credentials may
+import up to 32 MiB per file. The TUI opens the saved conversation after a
+successful upload.
+
+`POST /v2/sessions/import` accepts the raw JSONL body and returns HTTP 201
+with `sessionId` and `protocolVersion`. The import keeps the original ID,
+branch history, and working directory metadata. A recorded working directory
+must be available on the Core host to resume. Older exports without a
+working directory use the Core's configured directory.
+
+An existing, reserved, archived, or deleted session ID returns HTTP 409.
+A malformed export returns 400 and an upload over the size limit returns 413.
+
 ## Path completion
 
 Remote TUI tabs request candidates from the attached Core for `@path` and

@@ -730,11 +730,7 @@ pub(crate) fn handle_tui_goal_command(
 }
 
 /// `/import <path>`: load an exported session file into this project's store and resume it.
-pub(crate) fn handle_tui_import_command(
-    app: &mut App,
-    store: Option<&SessionStore>,
-    prompt: &str,
-) -> bool {
+pub(crate) fn handle_tui_import_command(app: &mut App, store: &SessionStore, prompt: &str) -> bool {
     let trimmed = prompt.trim();
     let Some(argument) = trimmed.strip_prefix("/import") else {
         return false;
@@ -743,11 +739,6 @@ pub(crate) fn handle_tui_import_command(
         return false;
     }
     let path = argument.trim();
-    let Some(store) = store else {
-        app.status = "Session import is unavailable for this tab".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    };
     if path.is_empty() {
         app.status = "Use /import <session-export.jsonl>".to_owned();
         clear_submitted_command(app, prompt);

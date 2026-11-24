@@ -443,20 +443,28 @@ impl RpcRequestStore {
         Ok(summary)
     }
 
-    /// Prevent a creation retry from restoring the ID after its file is deleted.
-    pub(super) fn retire_reserved_session(&self, id: SessionId) -> Result<()> {
+    /// Remember IDs removed by the Core so retries or imports cannot restore them.
+    pub(super) fn retire_session(&self, id: SessionId) -> Result<()> {
         self.connection()?.execute(
             "INSERT INTO session_request_tombstones (session_id)
-             SELECT session_id FROM session_requests WHERE session_id = ?1
+             VALUES (?1)
              ON CONFLICT (session_id) DO NOTHING",
             params![id.to_string()],
         )?;
         Ok(())
     }
 
-    pub(super) fn reserved_session_retired(&self, id: SessionId) -> Result<bool> {
+    pub(super) fn session_retired(&self, id: SessionId) -> Result<bool> {
         Ok(self.connection()?.query_row(
             "SELECT EXISTS (SELECT 1 FROM session_request_tombstones WHERE session_id = ?1)",
+            params![id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(super) fn session_id_reserved(&self, id: SessionId) -> Result<bool> {
+        Ok(self.connection()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_requests WHERE session_id = ?1)",
             params![id.to_string()],
             |row| row.get(0),
         )?)

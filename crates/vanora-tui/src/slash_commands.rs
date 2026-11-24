@@ -382,6 +382,7 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) active_tab: usize,
     pub(crate) mode: &'a mut SessionMode,
     pub(crate) event_tx: &'a mpsc::UnboundedSender<(usize, UiEvent)>,
+    pub(crate) next_tab_id: &'a mut usize,
     pub(crate) next_agent_setting_sync_id: &'a mut u64,
 }
 
@@ -593,16 +594,32 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "import",
         "Import an exported session file and resume it",
         "<path>",
-        Session(|ctx, prompt, _| {
+        Session(|ctx, prompt, argument| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            let store = match ctx.mode {
-                SessionMode::Local(local) => Some(&local.settings.store),
-                SessionMode::Remote(_) => None,
-            };
-            handle_tui_import_command(&mut tab.app, store, prompt)
+            match ctx.mode {
+                SessionMode::Local(local) => {
+                    handle_tui_import_command(&mut tab.app, &local.settings.store, prompt)
+                }
+                SessionMode::Remote(remote) => {
+                    let path = argument.trim();
+                    if path.is_empty() {
+                        tab.app.status = "Use /import <session-export.jsonl>".to_owned();
+                    } else {
+                        tab.app.status = IMPORT_LOADING_STATUS.to_owned();
+                        remote.request_tab(
+                            RemoteTabTarget::Import(PathBuf::from(path)),
+                            tab.id,
+                            ctx.next_tab_id,
+                            ctx.event_tx,
+                        );
+                    }
+                    clear_submitted_command(&mut tab.app, prompt);
+                    true
+                }
+            }
         }),
     )
-    .local_only(),
+    .requires_host_access(),
     Command::new(
         "init",
         "Create an AGENTS.md guide for the current workspace",
