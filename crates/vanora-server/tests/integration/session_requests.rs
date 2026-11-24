@@ -122,9 +122,8 @@ async fn replays_session_requests_across_connections_and_restart() {
             .await,
     );
 
-    let created_id = created.parse().expect("created session ID");
     let fork_id = forked.session_id.parse().expect("forked session ID");
-    assert_persisted_sessions(&store, [source, created_id, fork_id]);
+    assert_persisted_sessions(&store, [source, fork_id]);
     let fork = store.load(fork_id).expect("read persisted fork");
     assert_eq!(fork.metadata.0["parentSession"], source_id);
     assert_eq!(
@@ -181,7 +180,7 @@ async fn replays_session_requests_across_connections_and_restart() {
         409,
         Some(RemoteServerHttpErrorCode::SessionArchived),
     );
-    assert_persisted_sessions(&store, [source, created_id, fork_id]);
+    assert_persisted_sessions(&store, [source, fork_id]);
     assert_eq!(
         fs::read(fork_path).expect("read fork bytes after replay"),
         saved_fork
@@ -237,7 +236,7 @@ async fn retry_finishes_a_reserved_session_after_restart() {
         .await
         .expect("finish creating the reserved session");
     assert_eq!(created, reserved);
-    assert_persisted_sessions(&store, [reserved.parse().expect("reserved session ID")]);
+    assert_persisted_sessions(&store, []);
     let snapshot = owner
         .session_snapshot(&reserved)
         .await

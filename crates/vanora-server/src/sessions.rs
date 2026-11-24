@@ -342,7 +342,7 @@ pub(crate) async fn receive_worker_reply(reply: oneshot::Receiver<WorkerReply>) 
 /// Registry of independent per-session workers.
 ///
 /// The supervisor does not construct sessions or decide who may access them.
-/// The application supplies a persisted [`AgentSession`], and its authenticated
+/// The application supplies an identified [`AgentSession`], and its authenticated
 /// transport must authorize a principal before forwarding any request.
 #[derive(Clone, Default)]
 pub struct SessionSupervisor {
@@ -411,7 +411,7 @@ impl SessionSupervisor {
         }
     }
 
-    /// Register a persisted session and start its dedicated worker task.
+    /// Register an identified session and start its dedicated worker task.
     pub fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
         self.register_worker(agent, false)
     }
@@ -419,7 +419,7 @@ impl SessionSupervisor {
     fn register_worker(&self, agent: AgentSession, reclaim_idle: bool) -> Result<SessionHandle> {
         let session_id = agent
             .session_id()
-            .context("server sessions must be persisted")?;
+            .context("server sessions need a session ID")?;
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let persistence = self
             .rpc_request_store
@@ -441,7 +441,7 @@ impl SessionSupervisor {
         let queue = agent.queue_handle();
         let session_reader = agent
             .session_read_handle()
-            .context("server sessions must be persisted")?;
+            .context("server sessions need a read handle")?;
         let operation_gate = self.operation_gate(session_id);
         let runtime = tokio::runtime::Handle::try_current()
             .context("session workers must be registered inside a Tokio runtime")?;
@@ -1052,18 +1052,12 @@ impl SessionManager {
         self.supervisor.shutdown().await
     }
 
-    /// Create a new persistent session and start its worker.
+    /// Start a live session that saves its first conversation entry on demand.
     pub fn create_session(&self) -> Result<SessionHandle> {
-        self.supervisor.ensure_rpc_request_store()?;
-        let agent = AgentSession::create_with_id(
-            self.start_config(),
-            self.store.clone(),
-            SessionId::new(),
-        )?;
-        self.register(agent)
+        self.create_session_with_parent(None)
     }
 
-    /// Create a new persistent session, optionally recording its parent.
+    /// Start a live session, optionally recording its parent.
     pub(crate) fn create_session_with_parent(
         &self,
         parent_session: Option<&str>,
@@ -1137,27 +1131,28 @@ impl SessionManager {
         // Validate the model selected at the requested fork point before
         // writing a new session file. Otherwise a missing provider credential
         // could leave a persisted branch with no attached worker.
-        let (config, branch) = match target_session_id {
-            Some(id) => {
-                let (config, initial_entry) =
-                    vanora_core::prepare_session_fork(self.config.as_ref(), &source, fork_at)
-                        .await
-                        .map_err(ForkSessionError::Failed)?;
-                let branch =
-                    self.store
-                        .create_branch_with_id(source_id, fork_at, id, initial_entry);
-                (config, branch)
-            }
+        let (config, initial_entry) = match target_session_id {
+            Some(_) => vanora_core::prepare_session_fork(self.config.as_ref(), &source, fork_at)
+                .await
+                .map_err(ForkSessionError::Failed)?,
             None => {
                 let config =
                     vanora_core::restore_fork_run_config(self.config.as_ref(), &source, fork_at)
                         .await
                         .map_err(ForkSessionError::Failed)?;
-                (config, self.store.create_branch(source_id, fork_at))
+                (config, None)
             }
         };
-        let branch = branch.map_err(|error| ForkSessionError::Failed(error.into()))?;
-        let agent = AgentSession::resume(config, self.store.clone(), branch.id)
+        let branch = self
+            .store
+            .prepare_branch(
+                source_id,
+                fork_at,
+                target_session_id.unwrap_or_default(),
+                initial_entry,
+            )
+            .map_err(|error| ForkSessionError::Failed(error.into()))?;
+        let agent = AgentSession::start_branch(config, self.store.clone(), branch)
             .map_err(ForkSessionError::Failed)?;
         let session = self.register(agent).map_err(ForkSessionError::Failed)?;
         Ok((session, selected_text, selected_images))
@@ -1640,7 +1635,7 @@ pub struct SessionHandle {
     pending: PendingInteractionRouter,
     pub(crate) rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
-    session_reader: SessionReadHandle,
+    pub(crate) session_reader: SessionReadHandle,
     pub(crate) shutdown: watch::Receiver<bool>,
 }
 
@@ -1917,8 +1912,11 @@ mod tests {
             Arc::new(PromptTemplates::default()),
             Arc::new(SkillCatalog::default()),
         );
-        let session = manager.create_session().expect("create session");
-        let id = session.session_id();
+        let id = test_config::saved_session(&manager.store, directory.path(), "gpt-4o-mini");
+        let session = manager
+            .resume_session(id)
+            .await
+            .expect("open saved session");
         session
             .set_session_name("idle probe")
             .await

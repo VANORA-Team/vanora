@@ -982,6 +982,13 @@ pub(crate) fn ensure_session_exists(
     sessions: &SessionManager,
     session_id: SessionId,
 ) -> Result<(), StatusCode> {
+    if sessions
+        .supervisor
+        .get(session_id)
+        .is_some_and(|session| session.session_reader.session_file().is_none())
+    {
+        return Ok(());
+    }
     let session_ids = sessions
         .session_ids()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

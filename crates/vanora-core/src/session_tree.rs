@@ -208,50 +208,39 @@ pub(crate) async fn validate_fork_preview(
 }
 
 impl AgentSession {
-    /// Create a persistent conversation in the supplied Vanora session store.
+    /// Create a conversation that saves to the store when its first message arrives.
     /// Provider credentials are never included in session metadata.
     pub fn create(config: impl Into<SessionStartConfig>, store: SessionStore) -> Result<Self> {
         Self::create_with_parent(config, store, None)
     }
 
-    /// Create a persistent conversation and optionally record its parent
-    /// session in the metadata.
+    /// Create a conversation and optionally record its parent in the metadata.
     pub fn create_with_parent(
         config: impl Into<SessionStartConfig>,
         store: SessionStore,
         parent_session: Option<&str>,
     ) -> Result<Self> {
-        Self::create_persisted(config.into(), store, parent_session, None)
+        Self::create_with_parent_and_id(config, store, parent_session, SessionId::new())
     }
 
-    /// Create a persistent conversation at a reserved ID. The initial
-    /// thinking selection is committed with the session's creation.
+    /// Create a conversation at a reserved ID. The ID is usable immediately,
+    /// and its session file is written when the first message arrives.
     pub fn create_with_id(
         config: impl Into<SessionStartConfig>,
         store: SessionStore,
         id: SessionId,
     ) -> Result<Self> {
-        Self::create_persisted(config.into(), store, None, Some(id))
+        Self::create_with_parent_and_id(config, store, None, id)
     }
 
-    /// Create a persistent conversation at a reserved ID and record its parent
-    /// session. A reserved ID is written immediately, so another process can
-    /// resume the session before it has any messages.
+    /// Create a conversation at a reserved ID with optional parent metadata.
     pub fn create_with_parent_and_id(
         config: impl Into<SessionStartConfig>,
         store: SessionStore,
         parent_session: Option<&str>,
         id: SessionId,
     ) -> Result<Self> {
-        Self::create_persisted(config.into(), store, parent_session, Some(id))
-    }
-
-    pub(crate) fn create_persisted(
-        config: SessionStartConfig,
-        store: SessionStore,
-        parent_session: Option<&str>,
-        reserved_id: Option<SessionId>,
-    ) -> Result<Self> {
+        let config = config.into();
         let defaults = config.defaults;
         let mut session = Self::new(config)?;
         let metadata = session_metadata(
@@ -260,29 +249,15 @@ impl AgentSession {
             parent_session,
             &session.tool_dir,
         );
-        if let Some(id) = reserved_id {
-            // A caller that reserves an id (the server's create-session RPC)
-            // expects the file to be addressable immediately.
-            let initial_entry = thinking_selection_entry(session.thinking_selection)
-                .map(|data| ("thinking_level_change".to_owned(), data));
-            let snapshot = store.create_with_id(id, metadata, initial_entry)?;
-            *session
+        {
+            let mut snapshot = session
                 .read_snapshot
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
-            session.persistence = Some(Persistence::existing(store, id));
-        } else {
-            let id = SessionId::new();
-            {
-                let mut snapshot = session
-                    .read_snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                snapshot.id = id;
-                snapshot.metadata = metadata;
-            }
-            session.persistence = Some(Persistence::pending(store, id));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snapshot.id = id;
+            snapshot.metadata = metadata;
         }
+        session.persistence = Some(Persistence::pending(store, id));
         session.sync_session_name_state(None);
         Ok(session)
     }
@@ -307,13 +282,42 @@ impl AgentSession {
     }
 
     pub(crate) fn resume_inner(
-        mut config: RunConfig,
+        config: RunConfig,
         store: SessionStore,
         id: SessionId,
         explicit_tool_dir: bool,
     ) -> Result<Self> {
         let snapshot = store.continue_active(id)?;
-        apply_session_working_directory(&mut config, &snapshot, id, explicit_tool_dir);
+        Self::restore_snapshot(
+            config,
+            snapshot,
+            Persistence::existing(store, id),
+            explicit_tool_dir,
+        )
+    }
+
+    /// Open a prepared branch. Keep forks without conversation history in memory.
+    pub fn start_branch(
+        config: RunConfig,
+        store: SessionStore,
+        snapshot: SessionSnapshot,
+    ) -> Result<Self> {
+        let save_now = snapshot.last_message_at_ms().is_some();
+        let persistence = Persistence::pending(store, snapshot.id);
+        let session = Self::restore_snapshot(config, snapshot, persistence, false)?;
+        if save_now {
+            session.save_pending_session()?;
+        }
+        Ok(session)
+    }
+
+    fn restore_snapshot(
+        mut config: RunConfig,
+        snapshot: SessionSnapshot,
+        persistence: Persistence,
+        explicit_tool_dir: bool,
+    ) -> Result<Self> {
+        apply_session_working_directory(&mut config, &snapshot, persistence.id, explicit_tool_dir);
         let session_name = snapshot.display_name().map(str::to_owned);
         let persisted_selection = persisted_thinking_selection(&snapshot)?;
         let requested_selection = config.thinking_selection;
@@ -363,7 +367,7 @@ impl AgentSession {
             .read_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
-        session.persistence = Some(Persistence::existing(store, id));
+        session.persistence = Some(persistence);
         session.sync_session_name_state(session_name);
         if selection_changed {
             session.persist_current_thinking_selection()?;
@@ -499,7 +503,8 @@ impl AgentSession {
                 anyhow::bail!("fork-before requires a user message entry")
             }
         };
-        let branch = store.create_branch(source_id, fork_at)?;
+        let branch = store.prepare_branch(source_id, fork_at, SessionId::new(), None)?;
+        let save_now = branch.last_message_at_ms().is_some();
         let branch_name = branch.display_name().map(str::to_owned);
         let branch_model = persisted_model_selection(&branch)?;
         let branch_thinking_selection = persisted_thinking_selection(&branch)?;
@@ -539,6 +544,9 @@ impl AgentSession {
             None => None,
         };
 
+        if save_now {
+            store.create_snapshot(&branch)?;
+        }
         self.messages = messages;
         self.retry_excluded_messages = retry_excluded_messages;
         self.goal = goal;
@@ -573,15 +581,16 @@ impl AgentSession {
         self.queue.restore_modes(settings);
         self.mid_convo_state = agent::MidConvoState::default();
         self.invalidate_context_usage();
-        let persistence = self
-            .persistence
-            .as_mut()
-            .expect("persistent session checked above");
-        persistence.id = branch.id;
-        *persistence
-            .appended
+        let branch_id = branch.id;
+        self.persistence = Some(if save_now {
+            Persistence::existing(store, branch_id)
+        } else {
+            Persistence::pending(store, branch_id)
+        });
+        *self
+            .read_snapshot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = branch;
 
         let effective_selection = match switch {
             Some(mut switch) => {
@@ -615,13 +624,9 @@ impl AgentSession {
                 data,
             )?;
         }
-        *self
-            .read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = store.load(branch.id)?;
         self.sync_session_name_state(branch_name);
         Ok(SessionForkResult {
-            session_id: branch.id,
+            session_id: branch_id,
             selected_text,
             selected_images,
         })

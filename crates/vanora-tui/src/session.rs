@@ -298,6 +298,7 @@ impl LocalSessionMode {
     async fn resume_snapshot(
         &self,
         snapshot: vanora_core::SessionSnapshot,
+        new_branch: bool,
     ) -> Result<LoadedLocalSession> {
         let mut settings = self.settings.clone();
         let mut config = settings.run_config();
@@ -363,7 +364,13 @@ impl LocalSessionMode {
             }
             let (provider, api, model) =
                 (config.provider.clone(), config.api, config.model.clone());
-            let mut session = AgentSession::resume(config, settings.store.clone(), snapshot.id)?;
+            let transcript = transcript_from_snapshot(&snapshot)?;
+            let prompts = user_prompts_from_snapshot(&snapshot)?;
+            let mut session = if new_branch {
+                AgentSession::start_branch(config, settings.store.clone(), snapshot)?
+            } else {
+                AgentSession::resume(config, settings.store.clone(), snapshot.id)?
+            };
             session.set_settings(Arc::clone(&settings.settings));
             if let Some(plugins) = scoped_plugins {
                 session.set_plugins(plugins);
@@ -374,8 +381,8 @@ impl LocalSessionMode {
                 provider,
                 api,
                 model,
-                transcript: transcript_from_snapshot(&snapshot)?,
-                prompts: user_prompts_from_snapshot(&snapshot)?,
+                transcript,
+                prompts,
             })
         })
         .await?
@@ -466,7 +473,7 @@ impl SessionMode {
             store.load(session_id).map_err(anyhow::Error::from)
         })
         .await??;
-        local.resume_snapshot(snapshot).await
+        local.resume_snapshot(snapshot, false).await
     }
 
     /// Loads a selected history or resolves an ID prefix off the input loop.
@@ -610,10 +617,10 @@ impl SessionMode {
                 BranchPoint::Current => store.load(source_id)?.active_leaf,
                 BranchPoint::At(entry) => entry,
             };
-            store.create_branch_with_id(source_id, at, branch_id, None)
+            store.prepare_branch(source_id, at, branch_id, None)
         })
         .await??;
-        local.resume_snapshot(branch).await
+        local.resume_snapshot(branch, true).await
     }
 }
 

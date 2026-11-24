@@ -2025,6 +2025,28 @@ module.exports = function (vanora) {
 
         assert_eq!(result.selected_text.as_deref(), Some("fork from user_at"));
         assert!(result.selected_images.is_empty());
+        let reader = session.session_read_handle().unwrap();
+        assert!(reader.session_file().is_none());
+        session.set_session_name("Draft branch").unwrap();
+        assert!(!store.session_path(result.session_id).exists());
+
+        append_conversation_message(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            &model::Message::User("First message on the branch".to_owned()),
+            &[],
+        )
+        .unwrap();
+        let saved = store.load(result.session_id).unwrap();
+        assert_eq!(saved.display_name(), Some("Draft branch"));
+        assert_eq!(
+            saved.first_message_preview().as_deref(),
+            Some("First message on the branch")
+        );
+        assert_eq!(
+            reader.session_file().as_deref(),
+            Some(store.session_path(result.session_id).as_path())
+        );
     }
 
     #[test]

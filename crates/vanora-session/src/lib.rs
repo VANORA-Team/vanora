@@ -856,6 +856,37 @@ impl SessionStore {
         reserved_id: Option<SessionId>,
         extra_entry: Option<(String, Value)>,
     ) -> Result<SessionSnapshot, SessionError> {
+        let (metadata, entries) = self.branch_data(source_id, at)?;
+        self.create_session(reserved_id, metadata, entries, extra_entry)
+    }
+
+    /// Copy a branch into memory. The consumer decides when to save it.
+    pub fn prepare_branch(
+        &self,
+        source_id: SessionId,
+        at: Option<EntryId>,
+        id: SessionId,
+        extra_entry: Option<(String, Value)>,
+    ) -> Result<SessionSnapshot, SessionError> {
+        let (metadata, entries) = self.branch_data(source_id, at)?;
+        let mut snapshot = SessionSnapshot {
+            id,
+            created_at_ms: now_ms(),
+            metadata,
+            active_leaf: entries.last().map(|entry| entry.id),
+            entries,
+        };
+        if let Some((kind, data)) = extra_entry {
+            snapshot.push_entry(kind, data);
+        }
+        Ok(snapshot)
+    }
+
+    fn branch_data(
+        &self,
+        source_id: SessionId,
+        at: Option<EntryId>,
+    ) -> Result<(SessionMetadata, Vec<SessionEntry>), SessionError> {
         let source = self.load(source_id)?;
         let source_path = match at {
             Some(entry_id) => source.branch_to(entry_id)?,
@@ -924,7 +955,7 @@ impl SessionStore {
             parent_id = Some(entry.id);
             entries.push(entry);
         }
-        self.create_session(reserved_id, metadata, entries, extra_entry)
+        Ok((metadata, entries))
     }
 
     fn create_session(

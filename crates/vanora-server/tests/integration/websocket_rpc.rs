@@ -309,7 +309,9 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
 async fn a_missing_or_unreadable_granted_session_is_omitted_from_listings() {
     let server = TestServer::start().await;
     let owner = server.client(OWNER_TOKEN);
-    let session = owner.create_session().await.expect("create session");
+    let store = SessionStore::project(server.directory.path());
+    let id = common::saved_session(&store, server.directory.path(), "chat-latest");
+    let session = id.to_string();
     let grant = owner
         .create_session_grant(&session, RemoteGrantPermission::View)
         .await
@@ -320,8 +322,6 @@ async fn a_missing_or_unreadable_granted_session_is_omitted_from_listings() {
         std::slice::from_ref(&session)
     );
 
-    let store = SessionStore::project(server.directory.path());
-    let id = session.parse().unwrap();
     std::fs::write(store.session_path(id), b"invalid session\n").unwrap();
     assert!(viewer.list_sessions().await.unwrap().is_empty());
     store.delete_session(id).unwrap();
@@ -349,13 +349,13 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
     let viewer = server.client(&view.bearer_token);
     let participant = server.client(&full.bearer_token);
 
-    assert_eq!(
+    assert!(
         viewer
             .list_sessions()
             .await
             .expect("list visible sessions")
-            .as_slice(),
-        std::slice::from_ref(&session)
+            .is_empty(),
+        "an explicitly shared draft can be opened by ID without appearing in history",
     );
     let Err(error) = viewer.connect_session(&private).await else {
         panic!("view grant opened an unrelated session");

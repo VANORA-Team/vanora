@@ -1,6 +1,6 @@
 # Vanora server mode
 
-`vanora serve` is one long-lived, headless server process. It hosts persistent
+`vanora serve` is one long-lived, headless server process. It hosts
 `AgentSession` workers as in-process async tasks, one per session; it does not
 spawn a separate server process for every session. Each worker serializes work
 for its own session, while different sessions can make progress independently.
@@ -320,11 +320,17 @@ random token and prints it once to stderr. Send the token as
 `Authorization: Bearer <token>` on owner-authenticated requests.
 
 Pass `--session <session-id>` to resume that persisted session when the server
-starts. Without it, startup creates a new persistent session. In either case,
-the startup session ID is printed to stderr. Other saved sessions are resumed
+starts. Without it, startup opens a new session. In either case, the startup
+session ID is printed to stderr. Other saved sessions are resumed
 lazily when first opened through their WebSocket route. New sessions use the
 provider, model, tool directory, and other runtime configuration supplied at
 server startup.
+
+Local and server-backed sessions save their first conversation message and
+any draft settings together. A new session or a fork without copied messages
+is available by ID while its worker is live. Saved history lists, archive,
+and history downloads become available after its first message. An unused
+draft expires when its idle worker retires or the server stops.
 
 Sessions are stored under `~/.vanora/sessions/` unless the `sessionDir`
 setting names a different directory. Share grants are stored in
@@ -401,7 +407,7 @@ by route.
 | `GET` | `/v2/models` | Owner or full grant | List provider models currently available to the server process. |
 | `GET` | `/v2/sessions` | Owner or grant | List active sessions. A grant sees only its granted session. |
 | `GET` | `/v2/sessions?archived=true` | Owner | List archived sessions. |
-| `POST` | `/v2/sessions` | Owner | Create a persisted session using server startup configuration. |
+| `POST` | `/v2/sessions` | Owner | Start a session using server startup configuration. History is saved on the first message. |
 | `POST` | `/v2/session-requests` | Owner | Create or fork a session using a durable request ID. |
 | `PUT` | `/v2/sessions/{session_id}/archive` | Owner | Archive a session and stop its worker. |
 | `DELETE` | `/v2/sessions/{session_id}/archive` | Owner | Return an archived session to the active list. |
@@ -672,9 +678,9 @@ leaf.
 ```
 
 Keep the same ID and operation parameters across retries. The server reserves a
-target session ID in SQLite before writing the session file. A concurrent retry
-or retry after restart returns the same ID once the file exists. A request that
-was interrupted before the file was committed can finish at its reserved ID.
+target session ID in SQLite before opening the session. A concurrent retry
+reuses the live session, and a retry after restart reuses any saved history.
+If an unused draft expired, retrying opens a fresh draft at the reserved ID.
 For forks, the response includes the source and target IDs and any selected
 prompt text and images. A replay can read that prefill after the source is
 archived. Reusing the key with different parameters returns HTTP

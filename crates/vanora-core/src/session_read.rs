@@ -64,6 +64,7 @@ pub(crate) enum SessionReadSource {
         snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
         /// The id the session will be stored under, absent when no session file will exist.
         id: Option<SessionId>,
+        saved: Option<Arc<AtomicBool>>,
         store: Option<SessionStore>,
     },
 }
@@ -102,15 +103,16 @@ impl SessionNameHandle {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Keep the name update and first draft write ordered by the snapshot lock.
+        let mut snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((store, id)) = &state.persistence
             && store.session_path(*id).exists()
         {
             store.set_display_name(*id, name.to_owned())?;
         }
-        let mut snapshot = self
-            .read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(metadata) = snapshot.metadata.0.as_object_mut() {
             metadata.insert("name".to_owned(), Value::String(name.to_owned()));
         }
@@ -579,33 +581,35 @@ impl SessionReadHandle {
     /// parsed-snapshot cache, so a reader that repeats its queries during a run
     /// parses only what was appended since its previous read.
     fn load_session_snapshot(&self) -> Result<Arc<vanora_session::SessionSnapshot>> {
-        match &self.source {
-            SessionReadSource::Persistent { store, id } => Ok(store.load_shared(*id)?),
-            SessionReadSource::Memory { snapshot, .. } => Ok(Arc::new(
-                snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-            )),
+        if let Some((store, id)) = self.saved_session() {
+            return Ok(store.load_shared(id)?);
         }
+        let SessionReadSource::Memory { snapshot, .. } = &self.source else {
+            unreachable!("persistent readers always have a saved session identity");
+        };
+        Ok(Arc::new(
+            snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        ))
     }
 
-    /// Run a short read against the session without copying it. An in-memory
-    /// session is read under its lock, which the agent only takes briefly to
-    /// append, so this suits projections that do not decode every message.
+    /// Run a short read against the latest draft or saved session.
     fn read_session<T>(
         &self,
         read: impl FnOnce(&vanora_session::SessionSnapshot) -> Result<T>,
     ) -> Result<T> {
-        match &self.source {
-            SessionReadSource::Persistent { store, id } => read(&*store.load_shared(*id)?),
-            SessionReadSource::Memory { snapshot, .. } => {
-                let snapshot = snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                read(&snapshot)
-            }
+        if let Some((store, id)) = self.saved_session() {
+            return read(&*store.load_shared(id)?);
         }
+        let SessionReadSource::Memory { snapshot, .. } = &self.source else {
+            unreachable!("persistent readers always have a saved session identity");
+        };
+        let snapshot = snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        read(&snapshot)
     }
 
     fn session_id(&self) -> Option<SessionId> {
@@ -615,21 +619,27 @@ impl SessionReadHandle {
         }
     }
 
-    /// Absolute JSONL path for a persistent session, or `None` for an
-    /// in-memory session that has no file identity.
-    pub fn session_file(&self) -> Option<PathBuf> {
+    fn saved_session(&self) -> Option<(&SessionStore, SessionId)> {
         match &self.source {
-            SessionReadSource::Persistent { store, id } => {
-                // `dunce` keeps Windows paths in their usual `C:\` form
-                // rather than the `\\?\C:\` form `fs::canonicalize` returns,
-                // so clients can compare and display the path as given.
-                let sessions_dir = dunce::canonicalize(store.sessions_dir())
-                    .unwrap_or_else(|_| store.sessions_dir().to_path_buf());
-                Some(sessions_dir.join(format!("{id}.jsonl")))
-            }
-            // A session with no file yet, or none at all, has no path to report.
+            SessionReadSource::Persistent { store, id } => Some((store, *id)),
+            SessionReadSource::Memory {
+                store: Some(store),
+                id: Some(id),
+                saved: Some(saved),
+                ..
+            } if saved.load(Ordering::Acquire) => Some((store, *id)),
             SessionReadSource::Memory { .. } => None,
         }
+    }
+
+    /// Absolute JSONL path for a saved session, including one first saved
+    /// after this reader was created.
+    pub fn session_file(&self) -> Option<PathBuf> {
+        let (store, id) = self.saved_session()?;
+        // Keep Windows paths in their usual C:\ form for display and comparison.
+        let sessions_dir = dunce::canonicalize(store.sessions_dir())
+            .unwrap_or_else(|_| store.sessions_dir().to_path_buf());
+        Some(sessions_dir.join(format!("{id}.jsonl")))
     }
 
     /// Write the complete session tree as a standalone HTML file.
@@ -652,11 +662,11 @@ impl SessionReadHandle {
     /// A relative output path is resolved from the session working directory.
     /// Only a persistent session has a JSONL file to export.
     pub fn export_jsonl(&self, output_path: Option<&str>) -> Result<PathBuf> {
-        let SessionReadSource::Persistent { store, id } = &self.source else {
-            anyhow::bail!("JSONL export is unavailable for an in-memory session");
-        };
+        let (store, id) = self
+            .saved_session()
+            .context("JSONL export is unavailable for an in-memory session")?;
         let path =
-            resolve_jsonl_export_path(&self.working_directory, *id, output_path.map(Path::new))?;
+            resolve_jsonl_export_path(&self.working_directory, id, output_path.map(Path::new))?;
         export_html::check_export_destination(&path, store, "JSONL")?;
 
         let context = || format!("write JSONL session export at {}", path.display());
@@ -665,7 +675,7 @@ impl SessionReadHandle {
             .context("JSONL export path has no parent directory")?;
         let mut file = tempfile::NamedTempFile::new_in(directory).with_context(context)?;
         store
-            .export_jsonl(*id, file.as_file_mut())
+            .export_jsonl(id, file.as_file_mut())
             .with_context(context)?;
         file.persist(&path).with_context(context)?;
         Ok(path)
@@ -1200,6 +1210,7 @@ mod tests {
             SessionReadSource::Memory {
                 snapshot: Arc::new(Mutex::new(session)),
                 id: Some(SessionId::new()),
+                saved: None,
                 store: Some(store.clone()),
             },
         ];
@@ -1283,6 +1294,7 @@ mod tests {
                     active_leaf: None,
                 })),
                 id: None,
+                saved: None,
                 store: None,
             },
             working_directory: PathBuf::from("."),
@@ -1348,6 +1360,7 @@ mod tests {
                     active_leaf: Some(leaf),
                 })),
                 id: None,
+                saved: None,
                 store: None,
             },
             working_directory: PathBuf::from("."),

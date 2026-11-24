@@ -9,7 +9,7 @@ pub(crate) struct Persistence {
     /// Whether the session file exists. New sessions keep their header and
     /// setup entries in `read_snapshot` until the first user or assistant
     /// message, matching Pi's lazy session files.
-    pub(crate) persisted: AtomicBool,
+    pub(crate) persisted: Arc<AtomicBool>,
     /// The session file this handle wrote with its last append. `read_snapshot`
     /// is current only while the file still has exactly this state.
     pub(crate) appended: Mutex<Option<AppendedSnapshotState>>,
@@ -32,7 +32,7 @@ impl Persistence {
         Self {
             store,
             id,
-            persisted: AtomicBool::new(false),
+            persisted: Arc::new(AtomicBool::new(false)),
             appended: Mutex::new(None),
             #[cfg(test)]
             loads: AtomicUsize::new(0),
@@ -43,7 +43,7 @@ impl Persistence {
         Self {
             store,
             id,
-            persisted: AtomicBool::new(true),
+            persisted: Arc::new(AtomicBool::new(true)),
             appended: Mutex::new(None),
             #[cfg(test)]
             loads: AtomicUsize::new(0),

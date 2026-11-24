@@ -371,9 +371,10 @@ async fn shared_controls_replay_settings_and_restore_saved_switches() {
         "chat-latest",
         ThinkingSelection::Unspecified,
     );
+    let store = SessionStore::project(directory.path());
+    let session_id = common::saved_session(&store, directory.path(), "chat-latest").to_string();
     let server = TestServer::start(directory.path(), config.clone()).await;
     let owner = server.client(OWNER_TOKEN);
-    let session_id = owner.create_session().await.expect("create session");
     let full = owner
         .create_session_grant(&session_id, RemoteGrantPermission::Full)
         .await

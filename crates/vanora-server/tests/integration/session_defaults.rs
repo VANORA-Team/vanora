@@ -72,6 +72,8 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
         );
         socket.close().await;
     }
+    let store = SessionStore::project(directory.path());
+    assert!(store.list_session_ids().unwrap().is_empty());
 
     let mut socket = SessionSocket::connect(&client, &ordinary).await;
     socket
@@ -92,7 +94,19 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
             ..updated
         })
         .await;
+    assert!(
+        store.list_session_ids().unwrap().is_empty(),
+        "settings alone do not save a draft"
+    );
+    socket.start_history().await;
     socket.close().await;
+    let mut reserved_socket = SessionSocket::connect(&client, &reserved).await;
+    reserved_socket.start_history().await;
+    reserved_socket.close().await;
+    let saved = store.list_session_ids().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved.contains(&ordinary.parse().unwrap()));
+    assert!(saved.contains(&reserved.parse().unwrap()));
     server.stop().await;
 
     let server = TestServer::start(directory.path(), restarted).await;
@@ -207,6 +221,28 @@ impl SessionSocket {
         .expect("WebSocket response timeout")
     }
 
+    async fn start_history(&mut self) {
+        self.request(RpcCommand::Prompt {
+            id: Some("first-message".into()),
+            message: "Save the current session settings with this first message.".into(),
+            images: Vec::new(),
+            streaming_behavior: None,
+        })
+        .await;
+        timeout(WAIT, async {
+            while let Some(record) = self.reader.receive_record().await.unwrap() {
+                if let RpcOutputRecord::SessionEvent(event) = record
+                    && event.event["type"] == "session_settled"
+                {
+                    return;
+                }
+            }
+            panic!("WebSocket closed before the first turn settled");
+        })
+        .await
+        .expect("the first turn settles after the fixture rejects the model request");
+    }
+
     async fn close(mut self) {
         self.writer.close().await.expect("close WebSocket");
     }
@@ -230,8 +266,19 @@ impl TestServer {
                 .build()
                 .expect("build server runtime")
                 .block_on(async move {
-                    let config =
+                    let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("bind model stub");
+                    let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+                    let model = tokio::spawn(async move {
+                        let routes = axum::Router::new()
+                            .fallback(|| async { axum::http::StatusCode::BAD_REQUEST });
+                        axum::serve(model_listener, routes).await
+                    });
+                    let mut config =
                         test_config(&directory, "chat-latest", ThinkingSelection::Unspecified);
+                    config.base_url = Some(model_url.clone());
+                    config.base_url_override = Some(model_url);
                     let sessions = SessionManager::new(SessionStore::project(&directory), config)
                         .with_session_defaults(defaults);
                     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -252,6 +299,7 @@ impl TestServer {
                         _ = stopping => {},
                     }
                     sessions.shutdown_workers().await.expect("stop workers");
+                    model.abort();
                 });
         });
         let url = timeout(WAIT, address)

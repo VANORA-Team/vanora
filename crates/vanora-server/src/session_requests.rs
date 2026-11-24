@@ -100,15 +100,25 @@ pub(super) async fn request_session(
         }
     };
 
-    // A destination is assigned before creating its session file. Retries
-    // share its attachment gate and use the persisted file if it already exists.
+    // A destination is assigned before opening the session. Retries share its
+    // attachment gate and reuse either the live draft or its saved history.
     let gate = sessions.supervisor.attach_gate(id);
     let _guard = gate.lock().await;
-    // A summary validates the file without building its entries.
-    let already_created = match sessions.store.session_summary(id) {
-        Ok(_) => true,
-        Err(SessionError::SessionNotFound(_)) => false,
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into()),
+    let already_created = if sessions.supervisor.get(id).is_some() {
+        true
+    } else if sessions
+        .store
+        .session_path(id)
+        .try_exists()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        match sessions.store.session_summary(id) {
+            Ok(_) => true,
+            Err(SessionError::SessionNotFound(_)) => false,
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into()),
+        }
+    } else {
+        false
     };
 
     let response = match operation {

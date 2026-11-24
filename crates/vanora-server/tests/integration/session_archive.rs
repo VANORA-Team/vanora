@@ -147,7 +147,7 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
         .expect("archive again");
     assert_eq!(repeated.archived_at_ms, Some(archived_at_ms));
     let active = owner.list_sessions().await.expect("list active sessions");
-    assert_eq!(active, [unrelated.as_str()]);
+    assert!(active.is_empty(), "the unrelated session is still a draft");
     let unrelated_snapshot = owner
         .session_snapshot(&unrelated)
         .await

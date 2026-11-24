@@ -59,8 +59,11 @@ async fn restart_restores_persisted_branch_state() {
             ThinkingSelection::Unspecified,
         ),
     );
-    let session = manager.create_session().expect("create session");
-    let id = session.session_id();
+    let id = common::saved_session(&store, directory.path(), "chat-latest");
+    let session = manager
+        .resume_session(id)
+        .await
+        .expect("open saved session");
     session
         .set_session_name("restart-probe")
         .await
@@ -114,10 +117,8 @@ async fn concurrent_attaches_share_one_worker() {
             ThinkingSelection::Unspecified,
         ),
     );
-    let session = manager.create_session().expect("create session");
-    let id = session.session_id();
+    let id = common::saved_session(&store, directory.path(), "chat-latest");
     manager.shutdown_workers().await.expect("shutdown workers");
-    drop(session);
     drop(manager);
 
     let store = SessionStore::project(directory.path());
@@ -239,10 +240,8 @@ async fn unreadable_session_does_not_hide_other_sessions() {
             ThinkingSelection::Unspecified,
         ),
     );
-    let session = manager.create_session().expect("create session");
-    let valid_id = session.session_id();
+    let valid_id = common::saved_session(&store, directory.path(), "chat-latest");
     manager.shutdown_workers().await.expect("shutdown workers");
-    drop(session);
     drop(manager);
 
     let corrupt_id = SessionId::new();

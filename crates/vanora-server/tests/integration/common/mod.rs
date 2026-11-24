@@ -32,3 +32,26 @@ pub fn test_config(tool_dir: &Path, model: &str, thinking: ThinkingSelection) ->
         auto_resize_images: true,
     }
 }
+
+/// A saved conversation for tests that start at a restore boundary.
+pub fn saved_session(
+    store: &vanora_core::SessionStore,
+    dir: &Path,
+    model: &str,
+) -> vanora_core::SessionId {
+    let snapshot = store
+        .create(vanora_core::SessionMetadata::new(serde_json::json!({
+            "provider": "openai",
+            "model": model,
+            "cwd": dir,
+        })))
+        .expect("create saved test conversation");
+    store
+        .append(
+            snapshot.id,
+            "message",
+            serde_json::json!({"type": "user", "payload": "Saved test history"}),
+        )
+        .expect("seed saved test history");
+    snapshot.id
+}

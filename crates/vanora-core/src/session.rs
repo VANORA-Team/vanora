@@ -758,6 +758,10 @@ impl AgentSession {
 
     #[cfg(test)]
     pub(crate) fn persist_pending_for_test(&self) -> Result<()> {
+        self.save_pending_session()
+    }
+
+    pub(crate) fn save_pending_session(&self) -> Result<()> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
@@ -901,6 +905,10 @@ impl AgentSession {
             .unwrap_or_else(|| SessionReadSource::Memory {
                 snapshot: Arc::clone(&self.read_snapshot),
                 id: self.persistence.as_ref().map(|persistence| persistence.id),
+                saved: self
+                    .persistence
+                    .as_ref()
+                    .map(|persistence| Arc::clone(&persistence.persisted)),
                 store: self
                     .persistence
                     .as_ref()
