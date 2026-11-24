@@ -274,7 +274,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         "false"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::Scrollbar), "auto");
-    assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "false");
+    assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "true");
     assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "auto");
     assert_eq!(settings_row_value(&app, SettingsRow::TuiMode), "fullscreen");
     assert_eq!(

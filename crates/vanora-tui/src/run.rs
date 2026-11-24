@@ -2856,55 +2856,39 @@ pub async fn run() -> Result<()> {
                         );
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
+                        let tab = &mut tabs[active_tab];
+                        let app = &mut tab.app;
                         // The release ends a scrollbar drag and leaves the selection to the copy
                         // and click-to-toggle handling below. The track lingers for the hide delay
                         // after the drag, the way pi keeps it for a second after a scroll.
-                        if tabs[active_tab].app.transcript_scrollbar_drag {
-                            tabs[active_tab].app.mark_transcript_scroll(Instant::now());
+                        if app.transcript_scrollbar_drag {
+                            app.mark_transcript_scroll(Instant::now());
                         }
-                        tabs[active_tab].app.transcript_autoscroll = None;
-                        tabs[active_tab].app.transcript_scrollbar_drag = false;
-                        tabs[active_tab].app.transcript_scrollbar_grab = 0;
-                        // A card's thumb or selection drag ends here; a press in a card's text
-                        // that never moved selected nothing.
-                        tabs[active_tab].app.card_scrollbar_drag = None;
-                        tabs[active_tab].app.card_autoscroll = None;
-                        if tabs[active_tab]
-                            .app
-                            .card_selection
-                            .is_some_and(|selection| !selection.dragged)
-                        {
-                            tabs[active_tab].app.card_selection = None;
-                        }
-                        if let Some(text) = apply_transcript_release(
-                            &mut tabs[active_tab].app,
+                        app.transcript_scrollbar_drag = false;
+                        app.transcript_scrollbar_grab = 0;
+                        let card_copy =
+                            apply_card_release(app).map(|text| (text, "Copying card selection…"));
+                        let transcript_copy = apply_transcript_release(
+                            app,
                             transcript_rows,
                             tool_detail_rows,
                             thinking_run_rows,
                             summary_card_rows,
-                        ) {
-                            tabs[active_tab].app.status =
-                                "Copying transcript selection…".to_owned();
+                        )
+                        .map(|text| (text, "Copying transcript selection…"));
+                        let prompt_copy = app
+                            .apply_prompt_selection_release()
+                            .map(|text| (text, "Copying prompt selection…"));
+                        if let Some((text, status)) = card_copy.or(transcript_copy).or(prompt_copy)
+                        {
+                            app.status = status.to_owned();
                             spawn_clipboard_copy(
                                 &event_tx,
-                                tabs[active_tab].id,
+                                tab.id,
                                 text,
                                 false,
                                 ClipboardCopySource::TranscriptSelection,
                             );
-                            // Copy-on-select copied it on release; the highlight goes with it.
-                            tabs[active_tab].app.transcript_selection = None;
-                        }
-                        if let Some(text) = tabs[active_tab].app.apply_prompt_selection_release() {
-                            tabs[active_tab].app.status = "Copying prompt selection…".to_owned();
-                            spawn_clipboard_copy(
-                                &event_tx,
-                                tabs[active_tab].id,
-                                text,
-                                false,
-                                ClipboardCopySource::TranscriptSelection,
-                            );
-                            tabs[active_tab].app.prompt_selection = None;
                         }
                     }
                     MouseEventKind::Down(MouseButton::Right) => {

@@ -301,8 +301,7 @@ pub(crate) struct TuiPreferences {
     pub(crate) clear_on_shrink: bool,
     /// `fullscreenScrollbar`: draw the transcript scrollbar automatically, always, or never.
     pub(crate) fullscreen_scrollbar: ScrollbarMode,
-    /// `fullscreenCopyOnSelect`: copy a mouse selection to the clipboard when the drag ends. Off by
-    /// default: a selection stays highlighted until a right click or the copy key copies it.
+    /// `fullscreenCopyOnSelect`: copy a mouse selection to the clipboard when the drag ends.
     pub(crate) fullscreen_copy_on_select: bool,
     /// `fullscreenWheelScrollLines`: transcript rows per wheel notch; `None` means automatic.
     pub(crate) fullscreen_wheel_scroll_lines: Option<usize>,
@@ -339,7 +338,7 @@ impl Default for TuiPreferences {
             show_terminal_progress: false,
             clear_on_shrink: false,
             fullscreen_scrollbar: ScrollbarMode::Auto,
-            fullscreen_copy_on_select: false,
+            fullscreen_copy_on_select: true,
             fullscreen_wheel_scroll_lines: None,
             tui_mode: TuiMode::Fullscreen,
             fullscreen_exit_output: FullscreenExitOutput::Banner,
@@ -1143,10 +1142,7 @@ mod tests {
         assert!(!defaults.show_terminal_progress);
         assert!(!defaults.clear_on_shrink);
         assert_eq!(defaults.fullscreen_scrollbar, ScrollbarMode::Auto);
-        assert!(
-            !defaults.fullscreen_copy_on_select,
-            "a selection waits for a right click or the copy key"
-        );
+        assert!(defaults.fullscreen_copy_on_select);
         assert_eq!(defaults.fullscreen_wheel_scroll_lines, None);
         assert_eq!(defaults.tui_mode, TuiMode::Fullscreen);
         assert_eq!(
@@ -1253,7 +1249,7 @@ mod tests {
         assert!(!invalid.show_terminal_progress);
         assert!(!invalid.clear_on_shrink);
         assert_eq!(invalid.fullscreen_scrollbar, ScrollbarMode::Auto);
-        assert!(!invalid.fullscreen_copy_on_select);
+        assert!(invalid.fullscreen_copy_on_select);
         assert_eq!(invalid.fullscreen_wheel_scroll_lines, None);
         assert_eq!(invalid.tui_mode, TuiMode::Fullscreen);
         assert_eq!(invalid.fullscreen_exit_output, FullscreenExitOutput::Banner);
@@ -1570,7 +1566,7 @@ mod tests {
             preferences.fullscreen_scrollbar = preferences.next_fullscreen_scrollbar();
             assert_eq!(preferences.fullscreen_scrollbar, expected);
         }
-        assert!(preferences.next_fullscreen_copy_on_select());
+        assert!(!preferences.next_fullscreen_copy_on_select());
         for expected in [Some(1), Some(3), Some(5), Some(10), None] {
             preferences.fullscreen_wheel_scroll_lines =
                 preferences.next_fullscreen_wheel_scroll_lines();

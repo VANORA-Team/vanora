@@ -1919,7 +1919,12 @@ fn a_selection_in_a_card_scrolls_it_and_copies_every_row_it_passed() {
             })
             .collect::<Vec<_>>()
     };
-    let copied = app.selected_card_text().expect("the selection copies");
+    app.copy_on_select = false;
+    assert_eq!(apply_card_release(&mut app), None);
+    assert!(app.card_selection.is_some());
+    app.copy_on_select = true;
+    let copied = apply_card_release(&mut app).expect("the selection copies on release");
+    assert!(app.card_selection.is_some());
     assert!(
         copied.trim_start().starts_with(passed[0].as_str()),
         "{copied:?} starts at {passed:?}"

@@ -315,6 +315,22 @@ pub(crate) fn apply_transcript_release(
     None
 }
 
+/// Ends a card gesture and returns the selected text when copy-on-select is on.
+pub(crate) fn apply_card_release(app: &mut App) -> Option<String> {
+    app.card_scrollbar_drag = None;
+    app.card_autoscroll = None;
+    let selection = app.card_selection?;
+    if !selection.dragged {
+        app.card_selection = None;
+        return None;
+    }
+    if !app.copy_on_select {
+        return None;
+    }
+    app.selected_card_text()
+        .filter(|text| !text.trim().is_empty())
+}
+
 /// Applies a left drag to a card and reports whether it changed anything.
 ///
 /// A held scrollbar thumb follows the pointer, keeping the row it was grabbed by under it. A
