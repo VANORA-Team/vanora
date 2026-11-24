@@ -35,6 +35,15 @@ type ModelRequests = Arc<Mutex<Vec<Value>>>;
 async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let file = directory.path().join(FILE_NAME);
+    // Workspace writes are allowed by the preset. Explicitly request approval
+    // for the write this test needs to keep pending across reconnect.
+    let settings = directory.path().join(".vanora");
+    std::fs::create_dir_all(&settings).expect("create project settings");
+    std::fs::write(
+        settings.join("permissions.json"),
+        json!({ "ask": [format!("Write({FILE_NAME})")] }).to_string(),
+    )
+    .expect("write explicit approval rule");
 
     let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
