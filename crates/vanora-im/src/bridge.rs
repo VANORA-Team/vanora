@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinHandle};
 use vanora_channel::{AdapterRecord, BridgeRecord};
 use vanora_client::RemoteServerClient;
 
@@ -28,7 +28,18 @@ struct BridgeInner {
     state: Arc<State>,
     owners: Arc<Vec<String>>,
     channels: HashMap<String, Arc<Channel>>,
-    actors: Mutex<HashMap<BindingKey, mpsc::UnboundedSender<ActorMessage>>>,
+    actors: Mutex<Actors>,
+}
+
+#[derive(Default)]
+struct Actors {
+    stopped: bool,
+    workers: HashMap<BindingKey, ActorWorker>,
+}
+
+struct ActorWorker {
+    sender: mpsc::UnboundedSender<ActorMessage>,
+    task: JoinHandle<()>,
 }
 
 impl Bridge {
@@ -50,7 +61,7 @@ impl Bridge {
                 state,
                 owners: Arc::new(config.owners),
                 channels: registry,
-                actors: Mutex::new(HashMap::new()),
+                actors: Mutex::default(),
             }),
         };
         for channel in bridge.channels() {
@@ -79,8 +90,10 @@ impl Bridge {
                 continue;
             };
             let key = BindingKey::new(&channel.instance, chat);
-            let actor = self.actor(key, channel.clone());
-            if actor.send(ActorMessage::Recover(Box::new(record))).is_err() {
+            if self
+                .send(&key, channel, ActorMessage::Recover(Box::new(record)))
+                .is_err()
+            {
                 eprintln!(
                     "vanora im: the binding actor for {} stopped before recovery",
                     channel.instance
@@ -123,23 +136,31 @@ impl Bridge {
             return Ok(());
         };
         let key = BindingKey::new(&channel.instance, chat);
-        let mut message = ActorMessage::Inbound(Box::new(record));
-        // A stopped actor (for example after a panic) is replaced once.
-        for _ in 0..2 {
-            let actor = self.actor(key.clone(), channel.clone());
-            match actor.send(message) {
-                Ok(()) => return Ok(()),
-                Err(returned) => {
-                    message = returned.0;
-                    self.remove_actor(&key);
-                }
-            }
+        self.send(&key, &channel, ActorMessage::Inbound(Box::new(record)))
+    }
+
+    /// Stop all chats, including their outbound workers and server streams.
+    pub async fn stop(&self) {
+        for task in self.cancel_actors() {
+            let _ = task.await;
         }
-        bail!(
-            "the binding actor for {}:{} stopped",
-            key.instance,
-            key.chat_id
-        )
+    }
+
+    pub(crate) fn cancel_actors(&self) -> Vec<JoinHandle<()>> {
+        let mut actors = self
+            .inner
+            .actors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        actors.stopped = true;
+        actors
+            .workers
+            .drain()
+            .map(|(_, worker)| {
+                worker.task.abort();
+                worker.task
+            })
+            .collect()
     }
 
     /// The channels this bridge drives.
@@ -155,32 +176,62 @@ impl Bridge {
             .any(|candidate| candidate == &owner)
     }
 
-    fn remove_actor(&self, key: &BindingKey) {
-        self.inner
-            .actors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
-    }
-
-    fn actor(&self, key: BindingKey, channel: Arc<Channel>) -> mpsc::UnboundedSender<ActorMessage> {
+    fn send(
+        &self,
+        key: &BindingKey,
+        channel: &Arc<Channel>,
+        mut message: ActorMessage,
+    ) -> Result<()> {
         let mut actors = self
             .inner
             .actors
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(sender) = actors.get(&key).filter(|sender| !sender.is_closed()) {
-            return sender.clone();
+        if actors.stopped {
+            bail!("the IM bridge has stopped");
         }
-        let sender = binding::spawn(ActorContext {
-            key: key.clone(),
-            owners: self.inner.owners.clone(),
-            state: self.inner.state.clone(),
-            client: self.inner.client.clone(),
-            channel,
-        });
-        actors.insert(key, sender.clone());
-        sender
+        // Sending and retiring an idle actor share this lock. A message
+        // therefore reaches the old actor before it retires, or starts a new one.
+        for _ in 0..2 {
+            let worker = actors.workers.entry(key.clone()).or_insert_with(|| {
+                let bridge = Arc::downgrade(&self.inner);
+                let key = key.clone();
+                let (sender, task) = binding::spawn_worker(
+                    ActorContext {
+                        key: key.clone(),
+                        owners: self.inner.owners.clone(),
+                        state: self.inner.state.clone(),
+                        client: self.inner.client.clone(),
+                        channel: channel.clone(),
+                    },
+                    move |receiver| {
+                        let Some(bridge) = bridge.upgrade() else {
+                            return true;
+                        };
+                        let mut actors =
+                            bridge.actors.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !receiver.is_empty() {
+                            return false;
+                        }
+                        actors.workers.remove(&key);
+                        true
+                    },
+                );
+                ActorWorker { sender, task }
+            });
+            match worker.sender.send(message) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    message = error.0;
+                    actors.workers.remove(key);
+                }
+            }
+        }
+        bail!(
+            "the binding actor for {}:{} stopped",
+            key.instance,
+            key.chat_id
+        )
     }
 }
 

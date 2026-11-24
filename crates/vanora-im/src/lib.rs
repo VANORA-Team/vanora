@@ -30,6 +30,7 @@ pub use supervisor::{Channel, InboundRecord, spawn_channels};
 
 /// A started bridge: its adapters, inbound forwarding, and spool pruning.
 pub struct RunningBridge {
+    bridge: Bridge,
     shutdown: watch::Sender<bool>,
     /// `None` once [`RunningBridge::finished`] observed it end.
     forwarding: Option<JoinHandle<()>>,
@@ -47,15 +48,29 @@ impl RunningBridge {
     }
 
     /// Stop the adapters and the bridge tasks.
-    pub async fn stop(self) {
-        let _ = self.shutdown.send(true);
-        if let Some(pruner) = self.pruner {
-            pruner.abort();
-        }
-        if let Some(forwarding) = self.forwarding {
-            forwarding.abort();
+    pub async fn stop(mut self) {
+        self.stop_forwarding();
+        if let Some(forwarding) = self.forwarding.take() {
             let _ = forwarding.await;
         }
+        self.bridge.stop().await;
+    }
+
+    fn stop_forwarding(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(pruner) = self.pruner.take() {
+            pruner.abort();
+        }
+        if let Some(forwarding) = &self.forwarding {
+            forwarding.abort();
+        }
+    }
+}
+
+impl Drop for RunningBridge {
+    fn drop(&mut self) {
+        self.stop_forwarding();
+        self.bridge.cancel_actors();
     }
 }
 
@@ -110,8 +125,9 @@ pub async fn start(mut config: ImConfig, server: Option<ServerConfig>) -> Result
             return Err(error);
         }
     };
-    let forwarding = tokio::spawn(forward_inbound(bridge, inbound_rx));
+    let forwarding = tokio::spawn(forward_inbound(bridge.clone(), inbound_rx));
     Ok(RunningBridge {
+        bridge,
         shutdown,
         forwarding: Some(forwarding),
         pruner,

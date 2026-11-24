@@ -12,6 +12,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
 use tokio::{
     sync::mpsc,
+    task::JoinHandle,
     time::{Instant, sleep, sleep_until},
 };
 use uuid::Uuid;
@@ -41,6 +42,7 @@ pub const OUTCOME_UNKNOWN: &str = vanora_channel::error_code::OUTCOME_UNKNOWN;
 
 const RECENT_HISTORY_LIMIT: usize = 50;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
+const BINDING_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_INBOUND_IMAGES: usize = 16;
 const DEFAULT_MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const OUTBOUND_ATTEMPTS: u32 = 4;
@@ -172,6 +174,7 @@ enum PendingAction {
     Edit(EditPurpose),
     Delete,
     Typing,
+    Recovered,
 }
 
 /// One record handed to a binding's ordered outbound worker.
@@ -191,19 +194,35 @@ struct OutboundRequest {
 /// The mailbox is unbounded so the shared inbound reader and the outbound
 /// worker never wait on one busy chat.
 pub fn spawn(context: ActorContext) -> mpsc::UnboundedSender<ActorMessage> {
+    spawn_worker(context, |_| false).0
+}
+
+pub(crate) fn spawn_worker(
+    context: ActorContext,
+    retire: impl Fn(&mpsc::UnboundedReceiver<ActorMessage>) -> bool + Send + 'static,
+) -> (mpsc::UnboundedSender<ActorMessage>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::unbounded_channel();
-    let outbound = spawn_outbound(
+    let (outbound, outbound_receiver) = mpsc::unbounded_channel();
+    let outbound_worker = run_outbound(
         context.channel.clone(),
         context.state.clone(),
-        sender.clone(),
+        sender.downgrade(),
+        outbound_receiver,
     );
     let actor = BindingActor::new(context, receiver, outbound);
-    tokio::spawn(async move {
-        if let Err(error) = actor.run().await {
-            eprintln!("vanora im: binding actor stopped: {error:#}");
+    let task = tokio::spawn(async move {
+        // Keep both halves in the same task so stop or idle retirement drops
+        // the server stream and outbound work together.
+        tokio::select! {
+            result = actor.run_until_idle(retire, BINDING_IDLE_TIMEOUT) => {
+                if let Err(error) = result {
+                    eprintln!("vanora im: binding actor stopped: {error:#}");
+                }
+            }
+            () = outbound_worker => {}
         }
     });
-    sender
+    (sender, task)
 }
 
 /// Start the ordered worker that delivers one binding's actions.
@@ -213,85 +232,85 @@ pub fn spawn(context: ActorContext) -> mpsc::UnboundedSender<ActorMessage> {
 /// a backlog of streaming edits collapses to the latest content. Actions are
 /// paced under the adapter's declared limits; while an edit waits, newer
 /// edits can still replace it.
-fn spawn_outbound(
+async fn run_outbound(
     channel: Arc<Channel>,
     state: Arc<State>,
-    report: mpsc::UnboundedSender<ActorMessage>,
-) -> mpsc::UnboundedSender<OutboundRequest> {
-    let (sender, mut receiver) = mpsc::unbounded_channel::<OutboundRequest>();
-    tokio::spawn(async move {
-        let mut queue: VecDeque<OutboundRequest> = VecDeque::new();
-        let mut pacer = ChatPacer::default();
-        let mut closed = false;
-        loop {
-            if queue.is_empty() {
-                if closed {
-                    break;
-                }
-                match receiver.recv().await {
-                    Some(request) => queue.push_back(request),
-                    None => break,
-                }
-            }
-            while let Ok(request) = receiver.try_recv() {
-                queue.push_back(request);
-            }
-            let Some(front) = queue.front() else {
-                continue;
-            };
-            let kind = PaceKind::of(&front.record);
-            let skip = front.rejected.is_some() || is_superseded(&front.record, &queue);
-            if !skip {
-                let limits = channel.current_capabilities().limits;
-                let wait = pacer.delay(&kind, &limits, Instant::now());
-                if !wait.is_zero() {
-                    if closed {
-                        sleep(wait).await;
-                    } else {
-                        tokio::select! {
-                            _ = sleep(wait) => {}
-                            request = receiver.recv() => match request {
-                                Some(request) => queue.push_back(request),
-                                None => closed = true,
-                            },
-                        }
-                    }
-                    continue;
-                }
-            }
-            let Some(request) = queue.pop_front() else {
-                continue;
-            };
-            let outcome = if let Some(reason) = request.rejected {
-                SendOutcome::Failed {
-                    code: Some(vanora_channel::error_code::INVALID_REQUEST.to_owned()),
-                    error: reason,
-                }
-            } else if is_superseded(&request.record, &queue) {
-                if request.recovered {
-                    // Otherwise the next restart would replay stale content
-                    // over the newer edit.
-                    state.complete_outbox(&request.action_id);
-                }
-                SendOutcome::Superseded
-            } else {
-                sleep_until(channel.reserve_slot()).await;
-                let outcome = deliver(&channel, &state, request.record).await;
-                pacer.record(&kind, Instant::now());
-                outcome
-            };
-            if report
-                .send(ActorMessage::Sent {
-                    action_id: request.action_id,
-                    outcome,
-                })
-                .is_err()
-            {
+    report: mpsc::WeakUnboundedSender<ActorMessage>,
+    mut receiver: mpsc::UnboundedReceiver<OutboundRequest>,
+) {
+    let mut queue: VecDeque<OutboundRequest> = VecDeque::new();
+    let mut pacer = ChatPacer::default();
+    let mut closed = false;
+    loop {
+        if queue.is_empty() {
+            if closed {
                 break;
             }
+            match receiver.recv().await {
+                Some(request) => queue.push_back(request),
+                None => break,
+            }
         }
-    });
-    sender
+        while let Ok(request) = receiver.try_recv() {
+            queue.push_back(request);
+        }
+        let Some(front) = queue.front() else {
+            continue;
+        };
+        let kind = PaceKind::of(&front.record);
+        let skip = front.rejected.is_some() || is_superseded(&front.record, &queue);
+        if !skip {
+            let limits = channel.current_capabilities().limits;
+            let wait = pacer.delay(&kind, &limits, Instant::now());
+            if !wait.is_zero() {
+                if closed {
+                    sleep(wait).await;
+                } else {
+                    tokio::select! {
+                        _ = sleep(wait) => {}
+                        request = receiver.recv() => match request {
+                            Some(request) => queue.push_back(request),
+                            None => closed = true,
+                        },
+                    }
+                }
+                continue;
+            }
+        }
+        let Some(request) = queue.pop_front() else {
+            continue;
+        };
+        let outcome = if let Some(reason) = request.rejected {
+            SendOutcome::Failed {
+                code: Some(vanora_channel::error_code::INVALID_REQUEST.to_owned()),
+                error: reason,
+            }
+        } else if is_superseded(&request.record, &queue) {
+            if request.recovered {
+                // Otherwise the next restart would replay stale content
+                // over the newer edit.
+                state.complete_outbox(&request.action_id);
+            }
+            SendOutcome::Superseded
+        } else {
+            sleep_until(channel.reserve_slot()).await;
+            let outcome = deliver(&channel, &state, request.record).await;
+            pacer.record(&kind, Instant::now());
+            outcome
+        };
+        let Some(report) = report.upgrade() else {
+            break;
+        };
+        if report
+            .send(ActorMessage::Sent {
+                action_id: request.action_id,
+                outcome,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 /// Whether a later queued edit replaces the whole content of this edit.
@@ -469,6 +488,7 @@ enum Polled {
     Flush,
     CoordinatorClosed,
     ReceiverClosed,
+    Idle,
 }
 
 /// One prompt run rendered into chat messages.
@@ -584,13 +604,31 @@ impl BindingActor {
         }
     }
 
-    async fn run(mut self) -> Result<()> {
+    #[cfg(test)]
+    async fn run(self) -> Result<()> {
+        self.run_until_idle(|_| false, BINDING_IDLE_TIMEOUT).await
+    }
+
+    async fn run_until_idle(
+        mut self,
+        retire: impl Fn(&mpsc::UnboundedReceiver<ActorMessage>) -> bool,
+        idle_timeout: Duration,
+    ) -> Result<()> {
+        let mut idle_since = Instant::now();
         loop {
             let flush_at = self
                 .run
                 .as_ref()
                 .filter(|run| !run.finalized)
                 .and_then(|run| run.next_flush_at);
+            let can_retire = !self.busy
+                && self.pending.is_empty()
+                && self.requests.is_empty()
+                && self.actions.is_empty()
+                && self.run.as_ref().is_none_or(|run| run.finalized);
+            if !can_retire {
+                idle_since = Instant::now();
+            }
             let polled = {
                 let Self {
                     receiver,
@@ -598,35 +636,36 @@ impl BindingActor {
                     ..
                 } = &mut self;
                 // Without this arm a change that arrived inside the edit
-                // interval, such as a tool starting, stays unsent until the
-                // next event.
+                // interval stays unsent until the next event.
                 let flush = sleep_until(flush_at.unwrap_or_else(Instant::now));
-                match coordinator.as_mut() {
-                    Some(session) => tokio::select! {
-                        message = receiver.recv() => match message {
-                            Some(message) => Polled::Message(message),
-                            None => Polled::ReceiverClosed,
-                        },
-                        update = session.next_update() => match update {
-                            Some(update) => Polled::Message(ActorMessage::Update(Box::new(update))),
-                            None => Polled::CoordinatorClosed,
-                        },
-                        () = flush, if flush_at.is_some() => Polled::Flush,
+                let update = async {
+                    match coordinator.as_mut() {
+                        Some(session) => session.next_update().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    message = receiver.recv() => match message {
+                        Some(message) => Polled::Message(message),
+                        None => Polled::ReceiverClosed,
                     },
-                    None => tokio::select! {
-                        message = receiver.recv() => match message {
-                            Some(message) => Polled::Message(message),
-                            None => Polled::ReceiverClosed,
-                        },
-                        () = flush, if flush_at.is_some() => Polled::Flush,
+                    update = update => match update {
+                        Some(update) => Polled::Message(ActorMessage::Update(Box::new(update))),
+                        None => Polled::CoordinatorClosed,
                     },
+                    () = flush, if flush_at.is_some() => Polled::Flush,
+                    () = sleep_until(idle_since + idle_timeout), if can_retire => Polled::Idle,
                 }
             };
             match polled {
-                Polled::Message(ActorMessage::Inbound(record)) => self.on_inbound(*record).await,
+                Polled::Message(ActorMessage::Inbound(record)) => {
+                    self.on_inbound(*record).await;
+                    idle_since = Instant::now();
+                }
                 Polled::Message(ActorMessage::Update(update)) => self.apply_update(*update).await,
                 Polled::Message(ActorMessage::Sent { action_id, outcome }) => {
-                    self.on_sent(&action_id, outcome).await
+                    self.on_sent(&action_id, outcome).await;
+                    idle_since = Instant::now();
                 }
                 Polled::Message(ActorMessage::Recover(record)) => self.recover(*record),
                 Polled::Flush => {
@@ -637,6 +676,8 @@ impl BindingActor {
                 }
                 Polled::CoordinatorClosed => self.coordinator = None,
                 Polled::ReceiverClosed => break,
+                Polled::Idle if retire(&self.receiver) => break,
+                Polled::Idle => idle_since = Instant::now(),
             }
         }
         if let Some(mut session) = self.coordinator.take() {
@@ -1267,6 +1308,7 @@ impl BindingActor {
             }
             // A missed typing indicator changes nothing in chat.
             PendingAction::Typing => {}
+            PendingAction::Recovered => self.report_failure("recover outbound action", &outcome),
             PendingAction::Edit(EditPurpose::Interaction { .. }) => {
                 self.report_failure("edit", &outcome);
             }
@@ -1848,17 +1890,19 @@ impl BindingActor {
 
     /// Queue an action persisted before a restart behind this chat's pacing.
     /// Its acknowledgement changes nothing here, so it is not tracked.
-    fn recover(&self, record: BridgeRecord) {
+    fn recover(&mut self, record: BridgeRecord) {
         let Some(action_id) = record.action_id().map(str::to_owned) else {
             return;
         };
         let request = OutboundRequest {
-            action_id,
+            action_id: action_id.clone(),
             record,
             rejected: None,
             recovered: true,
         };
-        if self.outbound.send(request).is_err() {
+        if self.outbound.send(request).is_ok() {
+            self.actions.insert(action_id, PendingAction::Recovered);
+        } else {
             eprintln!(
                 "vanora im: the outbound worker for {} stopped",
                 self.key.chat_id
@@ -2262,6 +2306,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_the_last_binding_sender_stops_both_workers() {
+        let (directory, state) = test_state();
+        let (channel, _) =
+            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let (sender, task) = spawn_worker(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                state: state.clone(),
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            |_| false,
+        );
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("binding stops without an outbound sender ownership cycle")
+            .expect("worker exits");
+        assert_eq!(Arc::strong_count(&state), 1);
+    }
+
+    #[tokio::test]
     async fn a_superseded_recovered_edit_leaves_the_outbox() {
         let (directory, state) = test_state();
         let (channel, records) =
@@ -2275,7 +2346,13 @@ mod tests {
                 .expect("persist");
         }
         let (report, mut reports) = mpsc::unbounded_channel();
-        let outbound = spawn_outbound(Arc::new(channel), state.clone(), report);
+        let (outbound, receiver) = mpsc::unbounded_channel();
+        tokio::spawn(run_outbound(
+            Arc::new(channel),
+            state.clone(),
+            report.downgrade(),
+            receiver,
+        ));
         // Both are queued before the worker runs, so the older one is skipped.
         for mut request in [stale, fresh] {
             request.recovered = true;
@@ -2319,7 +2396,13 @@ mod tests {
             },
         );
         let (sender, receiver) = mpsc::unbounded_channel();
-        let outbound = spawn_outbound(channel.clone(), state.clone(), sender);
+        let (outbound, outbound_receiver) = mpsc::unbounded_channel();
+        tokio::spawn(run_outbound(
+            channel.clone(),
+            state.clone(),
+            sender.downgrade(),
+            outbound_receiver,
+        ));
         let mut actor = BindingActor::new(
             ActorContext {
                 key,
