@@ -147,6 +147,7 @@ fn reserve_pending_new_session(
 
 #[derive(Default)]
 struct RpcModelSnapshot {
+    active_model: Mutex<Option<serde_json::Value>>,
     models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
     thinking_levels: Option<std::result::Result<Vec<String>, String>>,
 }
@@ -159,11 +160,24 @@ impl RpcModelSnapshot {
                 .await
                 .map_err(|error| format!("{error:#}")),
         );
+        self.refresh_active(agent);
+    }
+
+    fn refresh_active(&mut self, agent: &AgentSession) {
+        self.remember_model(agent.model_info().ok());
         self.thinking_levels = Some(
             agent
                 .available_thinking_levels()
                 .map_err(|error| format!("{error:#}")),
         );
+    }
+
+    fn remember_model(&self, model: Option<serde_json::Value>) {
+        *lock(&self.active_model) = model;
+    }
+
+    fn active_model(&self) -> Option<serde_json::Value> {
+        lock(&self.active_model).clone()
     }
 }
 
@@ -1022,6 +1036,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                     agent.clear_interaction_client();
                     let (eof, new_session, manual_compaction, pending_session_switch) =
                         prompt_result?;
+                    model_snapshot.refresh_active(agent);
                     if let Some(new_session) = new_session {
                         respond_new_session(
                             agent,
@@ -1101,6 +1116,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                             &bash_control,
                             &input_sender,
                             &mut input_receiver,
+                            &model_snapshot,
                         )
                         .await
                         {
@@ -1258,6 +1274,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         input_sender,
         input,
     } = params;
+    model_snapshot.remember_model(agent.model_info().ok());
     let mut event_mapper = PiJsonEventMapper::default();
     let mut sink = |event| {
         for value in event_mapper.map(event)? {
@@ -1348,10 +1365,11 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                                 &command,
                                 session_reader,
                                 queue,
-                                true,
-                                None,
-                                None,
-                                None,
+                                SessionReadOptions {
+                                    is_compacting: true,
+                                    active_model: model_snapshot.active_model(),
+                                    ..SessionReadOptions::default()
+                                },
                             )
                         }).expect("matched session read command");
                         write_response(output, response)?;
@@ -1701,10 +1719,13 @@ async fn handle_idle_command(
                 &command,
                 agent.session_read_handle().as_ref(),
                 queue,
-                false,
-                agent.context_usage(),
-                Some(rpc_permission_preset(agent.permission_preset())),
-                Some(rpc_permission_settings(agent.permission_axes())),
+                SessionReadOptions {
+                    active_model: agent.model_info().ok(),
+                    context_usage: agent.context_usage(),
+                    permission_preset: Some(rpc_permission_preset(agent.permission_preset())),
+                    permission: Some(rpc_permission_settings(agent.permission_axes())),
+                    ..SessionReadOptions::default()
+                },
             )
             .expect("matched session read command"),
         ),
@@ -1756,6 +1777,7 @@ async fn run_goal_continuation(
     bash_control: &BashControlHandle,
     input_sender: &mpsc::UnboundedSender<InputRecord>,
     input: &mut mpsc::UnboundedReceiver<InputRecord>,
+    model_snapshot: &RpcModelSnapshot,
 ) -> Result<()> {
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     let (interaction_client, interaction_receiver) =
@@ -1780,10 +1802,7 @@ async fn run_goal_continuation(
             {
                 queue_updates.emit_if_changed(output, false)?;
             }
-            for value in event_mapper.map(event)? {
-                write_record(output, &RpcOutputRecord::Event(value))?;
-            }
-            Ok(())
+            write_session_run_event(output, &mut event_mapper, model_snapshot, event)
         };
         let future = agent.continue_goal(&cancellation, &mut sink);
         tokio::pin!(future);
@@ -1862,6 +1881,28 @@ async fn run_goal_continuation(
     result.map(|_| ())
 }
 
+fn write_session_run_event(
+    output: &Output,
+    event_mapper: &mut PiJsonEventMapper,
+    model_snapshot: &RpcModelSnapshot,
+    event: AgentEvent,
+) -> Result<()> {
+    // The generic Pi output mapper omits Vanora's applied session switches.
+    // RPC clients need the applied model, including an in-memory speed change.
+    if let AgentEvent::SessionModelChanged { model } = &event {
+        model_snapshot.remember_model(Some(model.clone()));
+        return write_record(
+            output,
+            &RpcOutputRecord::Event(serde_json::to_value(event)?),
+        );
+    }
+
+    for value in event_mapper.map(event)? {
+        write_record(output, &RpcOutputRecord::Event(value))?;
+    }
+    Ok(())
+}
+
 async fn run_prompt(
     params: CliRunPromptParams<'_>,
 ) -> Result<(
@@ -1889,6 +1930,7 @@ async fn run_prompt(
         model_snapshot,
         notification_mode,
     } = params;
+    model_snapshot.remember_model(agent.model_info().ok());
     let cancellation = CancellationToken::new();
     let mut abort_ids = Vec::new();
     let pending_switch = agent.pending_switch_handle();
@@ -1927,10 +1969,7 @@ async fn run_prompt(
                 )?;
                 accepted = true;
             }
-            for value in event_mapper.map(event)? {
-                write_record(&output, &RpcOutputRecord::Event(value))?;
-            }
-            Ok(())
+            write_session_run_event(&output, &mut event_mapper, model_snapshot, event)
         };
 
         let result = {
@@ -2300,12 +2339,18 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             &model_id,
             vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default()),
         ) {
-            Ok(model) => write_response(output, RpcResponse::success(id, "set_model", Some(model))),
+            Ok(mut model) => {
+                model["pending"] = json!(true);
+                write_response(output, RpcResponse::success(id, "set_model", Some(model)))
+            }
             Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
         },
         RpcCommand::CycleModel { id, direction } => {
             pending_switch.request_model_cycle(core_cycle_direction(direction));
-            write_response(output, RpcResponse::success(id, "cycle_model", None))
+            write_response(
+                output,
+                RpcResponse::success(id, "cycle_model", Some(json!({ "pending": true }))),
+            )
         }
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => write_response(
@@ -2418,21 +2463,42 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => write_response(
             output,
-            session_read_response(&command, session_reader, queue, false, None, None, None)
-                .expect("matched session read command"),
+            session_read_response(
+                &command,
+                session_reader,
+                queue,
+                SessionReadOptions {
+                    active_model: model_snapshot.active_model(),
+                    ..SessionReadOptions::default()
+                },
+            )
+            .expect("matched session read command"),
         ),
     }
+}
+
+#[derive(Default)]
+struct SessionReadOptions {
+    is_compacting: bool,
+    active_model: Option<serde_json::Value>,
+    context_usage: Option<serde_json::Value>,
+    permission_preset: Option<RpcPermissionPreset>,
+    permission: Option<PermissionSettings>,
 }
 
 fn session_read_response(
     command: &RpcCommand,
     reader: Option<&SessionReadHandle>,
     queue: &AgentQueueHandle,
-    is_compacting: bool,
-    context_usage: Option<serde_json::Value>,
-    permission_preset: Option<RpcPermissionPreset>,
-    permission: Option<PermissionSettings>,
+    options: SessionReadOptions,
 ) -> Option<RpcResponse> {
+    let SessionReadOptions {
+        is_compacting,
+        active_model,
+        context_usage,
+        permission_preset,
+        permission,
+    } = options;
     let is_compacting = is_compacting || reader.is_some_and(SessionReadHandle::is_compacting);
     let (id, command_name, result) = match command {
         RpcCommand::GetCommands { id } => (
@@ -2454,12 +2520,11 @@ fn session_read_response(
                         queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty();
                     let pending_message_count =
                         queue.steering.len().saturating_add(queue.follow_up.len());
-                    let thinking_level = rpc_effective_thinking_level(
-                        snapshot.thinking_selection,
-                        snapshot.model.as_ref(),
-                    );
+                    let model = active_model.or(snapshot.model);
+                    let thinking_level =
+                        rpc_effective_thinking_level(snapshot.thinking_selection, model.as_ref());
                     Ok(serde_json::to_value(JsonlRpcSessionState {
-                        model: snapshot.model,
+                        model,
                         thinking_level,
                         is_streaming: queue.streaming,
                         is_compacting,
