@@ -160,6 +160,7 @@ pub(crate) enum UiEvent {
         label_timestamp: Option<String>,
         error: Option<String>,
     },
+    EntryLabelObserved(vanora_protocol::EntryLabelResult),
     TreeNavigationFinished {
         editor_text: Option<String>,
         error: Option<String>,
@@ -314,6 +315,7 @@ pub(crate) enum UiEvent {
     },
     RemoteEventsResyncing {
         active_prompt: bool,
+        history_changed: bool,
     },
     RemoteHistoryReloaded(Transcript),
     RemoteAuthorizationFailed(String),

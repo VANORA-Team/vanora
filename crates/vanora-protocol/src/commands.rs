@@ -47,6 +47,8 @@ rpc_command_names! {
     AbortBash => COMMAND_ABORT_BASH,
     ExportHtml => COMMAND_EXPORT_HTML,
     SetSessionName => COMMAND_SET_SESSION_NAME,
+    SetEntryLabel => COMMAND_SET_ENTRY_LABEL,
+    NavigateTree => COMMAND_NAVIGATE_TREE,
     SetGoal => COMMAND_SET_GOAL,
     SetPlan => COMMAND_SET_PLAN,
     SetPermissionPreset => COMMAND_SET_PERMISSION_PRESET,

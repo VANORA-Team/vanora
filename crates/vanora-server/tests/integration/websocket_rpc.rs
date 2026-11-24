@@ -119,6 +119,124 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
 }
 
 #[tokio::test]
+async fn writable_tree_updates_the_session_and_notifies_viewers() {
+    use vanora_protocol::{EntryLabelResult, NavigateTreeOptions, NavigateTreeReply};
+
+    let server = TestServer::start().await;
+    let store = SessionStore::project(server.directory.path());
+    let session = common::saved_session(&store, server.directory.path(), "chat-latest");
+    let root = store
+        .load(session)
+        .expect("source")
+        .active_leaf
+        .expect("root");
+    let target = store
+        .append(session, "message", json!({
+            "type": "user_at", "payload": { "text": "Return this to the editor", "timestamp": 123 },
+        }))
+        .expect("append target");
+    let session_id = session.to_string();
+    let owner = server.client(OWNER_TOKEN);
+    let view_grant = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::View)
+        .await
+        .expect("create view grant");
+    let full_grant = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::Full)
+        .await
+        .expect("create full grant");
+    let (mut view_writer, mut view_reader) = server
+        .client(&view_grant.bearer_token)
+        .connect_session(&session_id)
+        .await
+        .expect("connect viewer")
+        .into_parts();
+    let (mut full_writer, mut full_reader) = server
+        .client(&full_grant.bearer_token)
+        .connect_session(&session_id)
+        .await
+        .expect("connect participant")
+        .into_parts();
+
+    let label = RpcInputRecord::Command(RpcCommand::SetEntryLabel {
+        id: Some("save-label".to_owned()),
+        entry_id: root.to_string(),
+        label: Some("checkpoint".to_owned()),
+    });
+    view_writer
+        .send_record(label.clone())
+        .await
+        .expect("send viewer label change");
+    assert!(!next_response(&mut view_reader).await.success);
+    full_writer
+        .send_record(label)
+        .await
+        .expect("edit label from the remote client");
+    let receipt: EntryLabelResult = serde_json::from_value(
+        next_success(&mut full_reader)
+            .await
+            .data
+            .expect("label receipt"),
+    )
+    .expect("valid label receipt");
+    assert_eq!(receipt.entry_id, root.to_string());
+    assert_eq!(receipt.label.as_deref(), Some("checkpoint"));
+    assert!(receipt.label_timestamp.is_some());
+
+    loop {
+        if let RpcOutputRecord::SessionEvent(event) = next_record(&mut view_reader).await
+            && event.event["type"] == vanora_protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED
+        {
+            assert_eq!(event.event["entryLabel"]["label"], "checkpoint");
+            break;
+        }
+    }
+
+    let navigate = RpcInputRecord::Command(RpcCommand::NavigateTree {
+        id: Some("move-leaf".to_owned()),
+        entry_id: target.id.to_string(),
+        options: NavigateTreeOptions::default(),
+    });
+    view_writer
+        .send_record(navigate.clone())
+        .await
+        .expect("send viewer navigation");
+    assert!(!next_response(&mut view_reader).await.success);
+    full_writer
+        .send_record(navigate)
+        .await
+        .expect("navigate as participant");
+    let receipt: NavigateTreeReply = serde_json::from_value(
+        next_success(&mut full_reader)
+            .await
+            .data
+            .expect("tree receipt"),
+    )
+    .expect("valid tree receipt");
+    assert!(receipt.changed);
+    assert_eq!(
+        receipt.editor_text.as_deref(),
+        Some("Return this to the editor")
+    );
+
+    loop {
+        if let RpcOutputRecord::SessionEvent(event) = next_record(&mut view_reader).await
+            && event.event["type"] == vanora_protocol::EVENT_SESSION_HISTORY_CHANGED
+        {
+            assert_eq!(event.session_id, session_id);
+            break;
+        }
+    }
+    assert_eq!(
+        store.load(session).expect("updated session").active_leaf,
+        Some(root)
+    );
+    view_writer.close().await.expect("close viewer");
+    full_writer.close().await.expect("close participant");
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn session_stats_report_an_estimated_context_usage() {
     let server = TestServer::start().await;
     let client = server.client(OWNER_TOKEN);

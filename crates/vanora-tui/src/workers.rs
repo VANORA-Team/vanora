@@ -489,6 +489,21 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
     }
 }
 
+fn remote_response_data<T: serde::de::DeserializeOwned>(
+    response: vanora_protocol::RpcResponse,
+) -> std::result::Result<T, String> {
+    if !response.success {
+        return Err(response
+            .error
+            .unwrap_or_else(|| format!("{} failed", response.command)));
+    }
+    let data = response
+        .data
+        .ok_or_else(|| format!("Core returned no data for {}", response.command))?;
+    serde_json::from_value(data)
+        .map_err(|error| format!("Invalid {} response: {error}", response.command))
+}
+
 pub(crate) fn remote_reconnect_status(active_prompt: &ActiveRemotePrompt, retry: String) -> String {
     if active_prompt.id.is_some() && !active_prompt.failure_reported {
         let delivery = if active_prompt.acknowledged {
@@ -899,23 +914,36 @@ pub(crate) async fn run_remote_session_connection(
                                 .send_record(RpcInputRecord::Command(command))
                                 .await?;
                         }
-                        SessionSettingRequest::EntryLabel { target, .. } => {
-                            let _ = event_tx.send((tab_id, UiEvent::EntryLabelFinished {
-                                target,
-                                label: None,
-                                label_timestamp: None,
-                                error: Some(
-                                    "Label editing is not supported for remote sessions".to_owned(),
-                                ),
-                            }));
+                        SessionSettingRequest::EntryLabel { target, label } => {
+                            pending_settings.insert(id.clone(), SessionSettingRequest::EntryLabel { target, label: None });
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::SetEntryLabel {
+                                    id: Some(id),
+                                    entry_id: target.to_string(),
+                                    label,
+                                }))
+                                .await?;
                         }
-                        SessionSettingRequest::NavigateTree { .. } => {
-                            let _ = event_tx.send((tab_id, UiEvent::TreeNavigationFinished {
-                                editor_text: None,
-                                error: Some(
-                                    "Tree navigation with summary is local-only".to_owned(),
-                                ),
-                            }));
+                        SessionSettingRequest::NavigateTree {
+                            target,
+                            summarize,
+                            custom_instructions,
+                        } => {
+                            let command = RpcCommand::NavigateTree {
+                                id: Some(id.clone()),
+                                entry_id: target.to_string(),
+                                options: NavigateTreeOptions {
+                                    summarize,
+                                    custom_instructions,
+                                    ..NavigateTreeOptions::default()
+                                },
+                            };
+                            pending_settings.insert(id, SessionSettingRequest::NavigateTree {
+                                target,
+                                summarize,
+                                custom_instructions: None,
+                            });
+                            writer.send_record(RpcInputRecord::Command(command)).await?;
                         }
                         SessionSettingRequest::LoadTree => {
                             pending_settings
@@ -1270,13 +1298,24 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     record => record,
                 };
-                if matches!(
-                    &record,
-                    RpcOutputRecord::Event(event)
-                        if event.get("type").and_then(serde_json::Value::as_str)
-                            == Some("server_resync_required")
-                ) {
-                    if !resync_in_progress {
+                let control_type = match &record {
+                    RpcOutputRecord::Event(event) => event.get("type").and_then(Value::as_str),
+                    _ => None,
+                };
+                if control_type == Some(vanora_protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED) {
+                    if let RpcOutputRecord::Event(event) = record
+                        && let Some(label) = event.get("entryLabel")
+                        && let Ok(label) = serde_json::from_value(label.clone())
+                    {
+                        event_tx
+                            .send((tab_id, UiEvent::EntryLabelObserved(label)))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                    continue;
+                }
+                let history_changed = control_type == Some(vanora_protocol::EVENT_SESSION_HISTORY_CHANGED);
+                if history_changed || control_type == Some("server_resync_required") {
+                    if history_changed || !resync_in_progress {
                         history_loaded = false;
                         let history_id = format!("t{tab_id}-resync-history-{}", *next_command_id);
                         *next_command_id += 1;
@@ -1316,6 +1355,7 @@ pub(crate) async fn run_remote_session_connection(
                             UiEvent::RemoteEventsResyncing {
                                 active_prompt: active_prompt.id.is_some()
                                     && !active_prompt.failure_reported,
+                                history_changed,
                             },
                         ))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -2192,6 +2232,43 @@ pub(crate) async fn run_remote_session_connection(
                                     uncertain,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == vanora_protocol::COMMAND_SET_ENTRY_LABEL =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::EntryLabel { target, .. }) =
+                                pending_settings.remove(id)
+                        {
+                            let result = remote_response_data::<vanora_protocol::EntryLabelResult>(response);
+                            let (label, label_timestamp, error) = match result {
+                                Ok(result) => (result.label, result.label_timestamp, None),
+                                Err(error) => (None, None, Some(error)),
+                            };
+                            event_tx.send((tab_id, UiEvent::EntryLabelFinished {
+                                target,
+                                label,
+                                label_timestamp,
+                                error,
+                            })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == vanora_protocol::COMMAND_NAVIGATE_TREE =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && matches!(pending_settings.remove(id), Some(SessionSettingRequest::NavigateTree { .. }))
+                        {
+                            let result = remote_response_data::<vanora_protocol::NavigateTreeReply>(response);
+                            let (editor_text, error) = match result {
+                                Ok(result) => (result.editor_text, None),
+                                Err(error) => (None, Some(error)),
+                            };
+                            event_tx.send((tab_id, UiEvent::TreeNavigationFinished {
+                                editor_text,
+                                error,
+                            })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
                     RpcOutputRecord::Response(response)
@@ -3347,23 +3424,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::EntryLabel { target, label } => {
-                            let result = session.set_entry_label(target, label.clone());
+                            let result = session.set_entry_label_with_result(target, label);
                             let (stored_label, label_timestamp, error) = match result {
-                                Ok(()) => {
-                                    let labels = session
-                                        .session_read_handle()
-                                        .and_then(|reader| reader.load_flat().ok())
-                                        .map(|snapshot| snapshot.labels)
-                                        .unwrap_or_default();
-                                    let stored = labels.get(&target.to_string());
-                                    (
-                                        stored.map(|label| label.label.clone()).or(label),
-                                        stored.and_then(|label| {
-                                            vanora_core::pi_iso_timestamp(label.timestamp_ms)
-                                        }),
-                                        None,
-                                    )
-                                }
+                                Ok(result) => (result.label, result.label_timestamp, None),
                                 Err(error) => (None, None, Some(format!("{error:#}"))),
                             };
                             event_tx

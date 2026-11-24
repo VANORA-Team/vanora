@@ -3,6 +3,22 @@
 use super::*;
 
 impl App {
+    fn update_entry_label(
+        &mut self,
+        target: EntryId,
+        label: Option<String>,
+        label_timestamp: Option<String>,
+    ) {
+        if let Some(picker) = self.branch_picker.as_mut()
+            && let Some(tree) = picker.tree.as_mut()
+            && let Some(node) = tree.nodes.get_mut(&target)
+        {
+            node.label = label;
+            node.label_timestamp = label_timestamp;
+            refresh_branch_picker_tree(picker);
+        }
+    }
+
     pub(crate) fn handle_worker_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::HistorySearchReady => {
@@ -309,19 +325,17 @@ impl App {
                         sanitize_terminal_text(&error)
                     );
                 } else {
-                    if let Some(picker) = self.branch_picker.as_mut()
-                        && let Some(tree) = picker.tree.as_mut()
-                        && let Some(node) = tree.nodes.get_mut(&target)
-                    {
-                        node.label = label.clone();
-                        node.label_timestamp = label_timestamp;
-                        refresh_branch_picker_tree(picker);
-                    }
+                    self.update_entry_label(target, label.clone(), label_timestamp);
                     self.status = if let Some(label) = label {
                         format!("Tree label set: {}", sanitize_single_line(&label))
                     } else {
                         "Tree label cleared".to_owned()
                     };
+                }
+            }
+            UiEvent::EntryLabelObserved(label) => {
+                if let Ok(target) = label.entry_id.parse() {
+                    self.update_entry_label(target, label.label, label.label_timestamp);
                 }
             }
             UiEvent::TreeNavigationFinished { editor_text, error } => {
@@ -1304,7 +1318,10 @@ impl App {
                 };
                 self.status = self.with_uncertain_session_status(status);
             }
-            UiEvent::RemoteEventsResyncing { active_prompt } => {
+            UiEvent::RemoteEventsResyncing {
+                active_prompt,
+                history_changed,
+            } => {
                 self.pending_interactions.clear();
                 self.reset_interaction_input();
                 self.remote_turn_uncertain = active_prompt;
@@ -1317,6 +1334,8 @@ impl App {
                 } else if active_prompt {
                     "Server event gap · refreshing transcript and run state · Ctrl+C to abort/recover"
                         .to_owned()
+                } else if history_changed {
+                    "Refreshing selected session branch…".to_owned()
                 } else {
                     "Server event gap · refreshing transcript and run state…".to_owned()
                 };

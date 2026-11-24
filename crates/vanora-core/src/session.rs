@@ -945,6 +945,15 @@ impl AgentSession {
     /// session has a store. Passing `None` (or an empty label) clears the
     /// resolved label, matching Pi's `appendLabelChange`.
     pub fn set_entry_label(&mut self, target: EntryId, label: Option<String>) -> Result<()> {
+        self.set_entry_label_with_result(target, label).map(|_| ())
+    }
+
+    /// Set an entry label and return the persisted receipt for frontends.
+    pub fn set_entry_label_with_result(
+        &mut self,
+        target: EntryId,
+        label: Option<String>,
+    ) -> Result<vanora_protocol::EntryLabelResult> {
         let snapshot = match &self.persistence {
             Some(persistence) => persistence.snapshot(&self.read_snapshot)?,
             None => self
@@ -962,10 +971,11 @@ impl AgentSession {
         }
 
         let mut data = serde_json::json!({ "targetId": target.to_string() });
-        if let Some(label) = label {
-            data["label"] = Value::String(label);
+        let label = label.filter(|label| !label.is_empty());
+        if let Some(label) = &label {
+            data["label"] = Value::String(label.clone());
         }
-        append_session_entry(
+        let entry = append_session_entry(
             self.persistence.as_ref(),
             &self.read_snapshot,
             "label",
@@ -980,7 +990,13 @@ impl AgentSession {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 persistence.store.load(persistence.id)?;
         }
-        Ok(())
+        Ok(vanora_protocol::EntryLabelResult {
+            entry_id: target.to_string(),
+            label_timestamp: label
+                .as_ref()
+                .and_then(|_| pi_iso_timestamp(entry.created_at_ms)),
+            label,
+        })
     }
 
     /// Return cloneable control for a frontend that may change the session

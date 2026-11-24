@@ -94,6 +94,14 @@ pub const COMMAND_ABORT_BASH: &str = "abort_bash";
 pub const COMMAND_EXPORT_HTML: &str = "export_html";
 /// Set the current session's display name.
 pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
+/// Set or clear the label on a session entry.
+pub const COMMAND_SET_ENTRY_LABEL: &str = "set_entry_label";
+/// Move the active session to another entry without creating a new session.
+pub const COMMAND_NAVIGATE_TREE: &str = "navigate_tree";
+/// The active branch changed and subscribers need a fresh history snapshot.
+pub const EVENT_SESSION_HISTORY_CHANGED: &str = "session_history_changed";
+/// A label on a session entry changed.
+pub const EVENT_SESSION_ENTRY_LABEL_CHANGED: &str = "session_entry_label_changed";
 /// Apply a user-requested goal mutation (set, pause, resume, clear).
 pub const COMMAND_SET_GOAL: &str = "set_goal";
 /// Apply a user-requested plan-mode mutation (on, off, set, status).
@@ -321,6 +329,22 @@ pub enum RpcCommand {
         id: Option<String>,
         name: String,
     },
+    SetEntryLabel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "entryId")]
+        entry_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    NavigateTree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "entryId")]
+        entry_id: String,
+        #[serde(default)]
+        options: NavigateTreeOptions,
+    },
     SetGoal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -483,6 +507,8 @@ impl RpcCommand {
             | Self::AbortBash { id }
             | Self::ExportHtml { id, .. }
             | Self::SetSessionName { id, .. }
+            | Self::SetEntryLabel { id, .. }
+            | Self::NavigateTree { id, .. }
             | Self::SetGoal { id, .. }
             | Self::SetPlan { id, .. }
             | Self::SetPermissionPreset { id, .. }
@@ -767,6 +793,41 @@ pub struct ForkMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Value>,
+}
+
+/// Options for navigating within a session tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigateTreeOptions {
+    /// Summarize the abandoned path before switching leaves.
+    #[serde(default)]
+    pub summarize: bool,
+    /// Additional focus, or a replacement prompt when `replace_instructions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instructions: Option<String>,
+    /// Replace the built-in summary instructions instead of appending to them.
+    #[serde(default)]
+    pub replace_instructions: bool,
+    /// Label applied to the summary entry, or to the target without a summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// The label stored for a particular session entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryLabelResult {
+    pub entry_id: String,
+    pub label: Option<String>,
+    pub label_timestamp: Option<String>,
+}
+
+/// The result of moving within a session tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigateTreeReply {
+    pub changed: bool,
+    pub editor_text: Option<String>,
 }
 
 /// Result data for `get_fork_messages`.

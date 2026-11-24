@@ -1779,10 +1779,7 @@ async fn run_with_args(
                             }
                         },
                         Action::SetTreeLabel { target, label } => {
-                            if matches!(mode, SessionMode::Remote(_)) {
-                                tabs[active_tab].app.status =
-                                    "Label editing is unsupported for remote sessions".to_owned();
-                            } else if tabs[active_tab]
+                            if tabs[active_tab]
                                 .setting_tx
                                 .send(SessionSettingRequest::EntryLabel { target, label })
                                 .is_err()

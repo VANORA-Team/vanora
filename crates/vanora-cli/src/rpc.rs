@@ -11,7 +11,10 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
-use vanora_core::session_rpc::{SessionHistoryFormat, session_history_response};
+use vanora_core::session_rpc::{
+    SessionHistoryFormat, session_history_response, session_tree_change_event,
+    session_tree_mutation_response,
+};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
     CancellationToken, InteractionEvent, InteractionIdAllocator, InteractionReceiver,
@@ -1574,6 +1577,17 @@ async fn handle_idle_command(
             }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
+        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
+            let response = session_tree_mutation_response(&command, agent)
+                .await
+                .expect("matched session tree mutation");
+            let event = session_tree_change_event(&response);
+            write_response(output, response)?;
+            if let Some(event) = event {
+                write_record(output, &RpcOutputRecord::Event(event))?;
+            }
+            Ok(())
+        }
         RpcCommand::SetPlan { id, input } => match agent.apply_plan_action(&input) {
             Ok(plan) => write_response(
                 output,
@@ -2143,6 +2157,14 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
+        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
+            write_failure(
+                output,
+                command.id().map(str::to_owned),
+                command.command_name(),
+                "session tree changes require an idle session",
+            )
+        }
         RpcCommand::SetGoal { id, .. } => write_failure(
             output,
             id,

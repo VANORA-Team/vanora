@@ -103,27 +103,13 @@ pub struct SessionForkResult {
     pub selected_images: Vec<ImageContent>,
 }
 
-/// Options for navigating within a session tree.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NavigateTreeOptions {
-    /// Summarize the abandoned path before switching leaves.
-    #[serde(default)]
-    pub summarize: bool,
-    /// Additional focus, or a replacement prompt when `replace_instructions`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom_instructions: Option<String>,
-    /// Replace the built-in summary instructions instead of appending to them.
-    #[serde(default)]
-    pub replace_instructions: bool,
-    /// Label applied to the summary entry, or to the target without a summary.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
+pub use vanora_protocol::NavigateTreeOptions;
 
 /// Outcome of navigating within a session tree.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NavigateTreeResult {
+    /// Whether the active session branch changed.
+    pub changed: bool,
     /// Text that should be placed in the editor when the target is a user
     /// message. Navigating to a user message installs its parent as the leaf.
     pub editor_text: Option<String>,
@@ -864,6 +850,7 @@ impl AgentSession {
         };
         self.refresh_from_active_branch()?;
         Ok(NavigateTreeResult {
+            changed: true,
             editor_text,
             summary_entry,
         })

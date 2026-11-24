@@ -1363,6 +1363,13 @@ with `GET /v2/sessions/{session_id}/history?before={olderBefore}`. Without
 behavior. `get_fork_messages` returns non-empty user entries with entry IDs.
 Set `activeBranchOnly` to list the active branch and set `includeImages` to
 `false` to omit attachment data from the response.
+Clients with write access can send `set_entry_label` with an `entryId` and
+an optional `label`, or `navigate_tree` with an `entryId` and optional
+`options` containing `summarize` and `customInstructions`. The Core applies
+the change to the existing session. A label change emits
+`session_entry_label_changed`. Navigation that changes the active branch
+emits `session_history_changed` so observing clients can reload history.
+
 `get_entries` returns entries in append order, and `get_tree` returns the
 parent-linked entry tree and active leaf, with sibling entries ordered by their
 timestamps. If the tree exceeds the JSON nesting

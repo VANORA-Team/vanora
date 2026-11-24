@@ -6,7 +6,10 @@ use serde_json::json;
 use std::{collections::hash_map::Entry, num::NonZeroUsize, sync::Arc, sync::Mutex};
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
-use vanora_core::session_rpc::{SessionHistoryFormat, session_history_response};
+use vanora_core::session_rpc::{
+    SessionHistoryFormat, session_history_response, session_tree_change_event,
+    session_tree_mutation_response,
+};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
     BashControlHandle, CancellationToken, InteractionClient, InteractionEvent,
@@ -575,8 +578,15 @@ pub(crate) async fn run_worker(
                 )
                 .await;
                 let goal_applied = matches!(&response, Ok(Some(RpcOutputRecord::Response(reply))) if reply.success);
+                let tree_event = match &response {
+                    Ok(Some(RpcOutputRecord::Response(reply))) => session_tree_change_event(reply),
+                    _ => None,
+                };
                 events.publish_queue_state(queue.status());
                 let _ = request.response.send(response);
+                if let Some(event) = tree_event {
+                    let _ = events.publish(RpcOutputRecord::Event(event));
+                }
                 drop(operation_guard);
                 if !starts_goal
                     || !goal_applied
@@ -1474,6 +1484,12 @@ async fn handle_idle_command(
             }
             Err(error) => Ok(Some(failure(id, "set_session_name", format!("{error:#}")))),
         },
+        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
+            let response = session_tree_mutation_response(&command, agent)
+                .await
+                .expect("matched session tree mutation");
+            Ok(Some(RpcOutputRecord::Response(response)))
+        }
         RpcCommand::SetGoal { id, input } => match agent.apply_goal_action(&input) {
             Ok(result) => {
                 emit_goal_todo_state_changed(events, agent.goal_state(), agent.todo_state());
@@ -2024,6 +2040,14 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             }
             Err(error) => send_failure(response, id, "set_session_name", format!("{error:#}")),
         },
+        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
+            send_failure(
+                response,
+                command.id().map(str::to_owned),
+                command.command_name(),
+                "session tree changes require an idle session",
+            )
+        }
         RpcCommand::SetGoal { id, .. } => send_failure(
             response,
             id,

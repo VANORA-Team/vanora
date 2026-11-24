@@ -3989,8 +3989,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         let is_tree = matches!(picker.kind, BranchPickerKind::Tree);
         if is_tree {
             if keymap.matches(&key, keymap::TREE_EDIT_LABEL) {
-                if app.remote_access.is_some() {
-                    app.status = "Label editing is unsupported for remote sessions".to_owned();
+                if app.is_view_only() {
+                    app.status = "Tree labels require write access".to_owned();
                     app.branch_picker = Some(picker);
                     return Action::None;
                 }
@@ -4171,10 +4171,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     app.branch_picker = Some(picker);
                     return Action::None;
                 }
-                if is_tree && app.remote_access.is_some() {
-                    app.status =
-                        "Remote session tree is read-only · navigation and label edits are unavailable"
-                            .to_owned();
+                if is_tree && app.is_view_only() {
+                    app.status = "Tree navigation requires write access".to_owned();
                     app.branch_picker = Some(picker);
                     return Action::None;
                 }

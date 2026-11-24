@@ -272,6 +272,8 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::AbortBash { .. }
             | RpcCommand::ExportHtml { .. }
             | RpcCommand::SetSessionName { .. }
+            | RpcCommand::SetEntryLabel { .. }
+            | RpcCommand::NavigateTree { .. }
             | RpcCommand::SetGoal { .. }
             | RpcCommand::SetPlan { .. }
             | RpcCommand::SetPermissionPreset { .. }

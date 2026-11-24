@@ -796,6 +796,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
     } = context;
     let mut stream_ready = false;
     let mut stream_control_seen = false;
+    let mut history_refresh_pending = false;
     let mut last_received = Instant::now();
     let idle_timer = sleep_until(last_received + WEBSOCKET_PING_AFTER);
     tokio::pin!(idle_timer);
@@ -917,6 +918,8 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                     *cursor = Some(current);
                 }
                 stream_control_seen |= stream_control;
+                history_refresh_pending |= record_event_type(&record)
+                    == Some(vanora_protocol::EVENT_SESSION_HISTORY_CHANGED);
 
                 match record {
                     RpcOutputRecord::Response(response)
@@ -951,6 +954,15 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             return ActorExit::Closed;
                         }
                     }
+                }
+                // Deliver the navigation receipt even if its history event reached
+                // the socket first. Other observers can refresh immediately.
+                if history_refresh_pending
+                    && !outstanding.keys().any(|(command, _)| {
+                        command == vanora_protocol::COMMAND_NAVIGATE_TREE
+                    })
+                {
+                    return ActorExit::Resync { stable: stream_ready };
                 }
                 if !stream_ready && stream_control_seen && legacy_snapshot.is_none() {
                     stream_ready = true;
@@ -993,15 +1005,19 @@ async fn write_before_idle_deadline(
         .context("remote session WebSocket heartbeat timed out")?
 }
 
-fn record_control(record: &RpcOutputRecord) -> (bool, bool) {
-    let event_type = match record {
+fn record_event_type(record: &RpcOutputRecord) -> Option<&str> {
+    match record {
         RpcOutputRecord::SessionEvent(envelope) => envelope
             .event
             .get("type")
             .and_then(serde_json::Value::as_str),
         RpcOutputRecord::Event(event) => event.get("type").and_then(serde_json::Value::as_str),
         _ => None,
-    };
+    }
+}
+
+fn record_control(record: &RpcOutputRecord) -> (bool, bool) {
+    let event_type = record_event_type(record);
     (
         event_type == Some("server_resync_required"),
         event_type == Some("server_event_stream_ready"),

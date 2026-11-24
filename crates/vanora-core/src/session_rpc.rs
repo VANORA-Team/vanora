@@ -49,6 +49,58 @@ impl SessionHistoryFormat {
     }
 }
 
+/// Run a session tree mutation through the shared runtime.
+pub async fn session_tree_mutation_response(
+    command: &RpcCommand,
+    session: &mut crate::AgentSession,
+) -> Option<RpcResponse> {
+    let result = match command {
+        RpcCommand::SetEntryLabel {
+            entry_id, label, ..
+        } => entry_id
+            .parse()
+            .context("invalid session entry ID")
+            .and_then(|id| session.set_entry_label_with_result(id, label.clone()))
+            .and_then(|result| Ok(serde_json::to_value(result)?)),
+        RpcCommand::NavigateTree {
+            entry_id, options, ..
+        } => match entry_id.parse().context("invalid session entry ID") {
+            Ok(id) => session
+                .navigate_tree(id, options.clone())
+                .await
+                .and_then(|result| {
+                    Ok(serde_json::to_value(vanora_protocol::NavigateTreeReply {
+                        changed: result.changed,
+                        editor_text: result.editor_text,
+                    })?)
+                }),
+            Err(error) => Err(error),
+        },
+        _ => return None,
+    };
+    let id = command.id().map(str::to_owned);
+    let name = command.command_name();
+    Some(match result {
+        Ok(data) => RpcResponse::success(id, name, Some(data)),
+        Err(error) => RpcResponse::failure(id, name, format!("{error:#}")),
+    })
+}
+
+/// Publish the effect of a committed tree mutation to other session observers.
+pub fn session_tree_change_event(response: &RpcResponse) -> Option<Value> {
+    let data = response.data.as_ref().filter(|_| response.success)?;
+    match response.command.as_str() {
+        vanora_protocol::COMMAND_SET_ENTRY_LABEL => Some(json!({
+            "type": vanora_protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED,
+            "entryLabel": data,
+        })),
+        vanora_protocol::COMMAND_NAVIGATE_TREE if data["changed"] == true => Some(json!({
+            "type": vanora_protocol::EVENT_SESSION_HISTORY_CHANGED,
+        })),
+        _ => None,
+    }
+}
+
 /// Answer history queries that use the same session projection on both transports.
 pub fn session_history_response(
     command: &RpcCommand,
