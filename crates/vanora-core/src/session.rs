@@ -46,6 +46,7 @@ pub struct AgentSession {
     pub(crate) codemode_store: codemode::CodeModeStore,
     pub(crate) session_name: Arc<Mutex<SessionNameState>>,
     pub(crate) session_allowed_tools: std::collections::HashSet<String>,
+    pub(crate) tool_allowlist: Option<std::collections::HashSet<String>>,
     pub(crate) subagent_config: SubagentConfig,
     /// Runtime overrides are scoped by provider and never persisted to sessions.
     pub(crate) runtime_provider_overrides: HashMap<String, RuntimeProviderOverrides>,
@@ -333,6 +334,7 @@ impl AgentSession {
             codemode_store: codemode::CodeModeStore::default(),
             session_name: Arc::new(Mutex::new(SessionNameState::default())),
             session_allowed_tools: std::collections::HashSet::new(),
+            tool_allowlist: None,
             subagent_config,
             runtime_provider_overrides,
             background_subagents: BackgroundSubagentManager::with_persistence(
@@ -937,6 +939,12 @@ impl AgentSession {
     pub fn set_tool_workspace(&mut self, mut workspace: ToolWorkspace) {
         workspace.set_skill_catalog(self.queue.prompt_resources().skills);
         self.tool_workspace = workspace;
+    }
+
+    /// Limit model tool use to the named tools for this session. An empty list disables tools.
+    pub fn set_tool_allowlist(&mut self, tools: std::collections::HashSet<String>) {
+        self.tool_allowlist = Some(tools);
+        self.invalidate_context_usage();
     }
 
     /// Replace the executor used by the built-in bash and process tools.

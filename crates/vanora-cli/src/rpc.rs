@@ -430,7 +430,7 @@ fn write_export_html_response(
     }
 }
 
-fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
+fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: bool) {
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut input = stdin.lock();
@@ -449,6 +449,23 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
                     }
                 }
                 Ok(LimitedLine::Complete) => match parse_input_record(&line) {
+                    Ok(RpcInputRecord::Command(command))
+                        if relay_worker
+                            && !matches!(
+                                command,
+                                RpcCommand::Prompt { .. } | RpcCommand::Abort { .. }
+                            ) =>
+                    {
+                        if sender
+                            .send(InputRecord::UnknownCommand {
+                                id: command.id().map(str::to_owned),
+                                command: command.command_name().to_owned(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Ok(record) => {
                         if sender.send(InputRecord::Record(record)).is_err() {
                             return;
@@ -913,7 +930,11 @@ fn respond_new_session(
 }
 
 /// Run one headless JSONL RPC process over stdin/stdout.
-pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext) -> Result<()> {
+pub async fn run(
+    agent: &mut AgentSession,
+    switch_context: SessionSwitchContext,
+    relay: Option<&crate::relay::RelaySession>,
+) -> Result<()> {
     let mut model_snapshot = RpcModelSnapshot::default();
     model_snapshot.refresh(agent).await;
     let mut queue = agent.queue_handle();
@@ -925,7 +946,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
     let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
-    spawn_input_reader(input_sender.clone());
+    spawn_input_reader(input_sender.clone(), relay.is_some());
     // Keep IDs unique across prompts so a delayed reply cannot target a newer request.
     let interaction_ids = InteractionIdAllocator::new();
 
@@ -1044,14 +1065,18 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                 };
 
                 let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
-                let (interaction_client, interaction_receiver) =
-                    vanora_core::InteractionClient::channel_with_allocator(interaction_ids.clone());
-                agent.set_interaction_client(interaction_client);
-                spawn_interaction_writer(
-                    interaction_receiver,
-                    Arc::clone(&output),
-                    Arc::clone(&pending),
-                );
+                if relay.is_none() {
+                    let (interaction_client, interaction_receiver) =
+                        vanora_core::InteractionClient::channel_with_allocator(
+                            interaction_ids.clone(),
+                        );
+                    agent.set_interaction_client(interaction_client);
+                    spawn_interaction_writer(
+                        interaction_receiver,
+                        Arc::clone(&output),
+                        Arc::clone(&pending),
+                    );
+                }
                 let turn_result = run_turn(CliRunTurnParams {
                     agent,
                     queue: queue.clone(),
@@ -1068,6 +1093,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                     input: &mut input_receiver,
                     model_snapshot: &model_snapshot,
                     notification_mode: switch_context.task_completion_notification_mode,
+                    relay,
                 })
                 .await;
                 close_pending_interactions(&pending, &output)?;
@@ -1755,6 +1781,7 @@ struct CliRunTurnParams<'a> {
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
+    relay: Option<&'a crate::relay::RelaySession>,
 }
 
 fn write_session_run_event(
@@ -1803,6 +1830,7 @@ async fn run_turn(
         input,
         model_snapshot,
         notification_mode,
+        relay,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
     let cancellation = CancellationToken::new();
@@ -1822,6 +1850,11 @@ async fn run_turn(
         let mut event_mapper = PiJsonEventMapper::default();
         let mut sink = |event: AgentEvent| -> Result<()> {
             notification.observe(&event);
+            if matches!(&event, AgentEvent::AgentSettled { .. })
+                && let Some(relay) = relay
+            {
+                relay.sync()?;
+            }
             if let (Some((_, message)), AgentEvent::AgentSettled { aborted }) = (&prompt, &event) {
                 notification.notify(Some(message), notification_mode, *aborted, true);
             }

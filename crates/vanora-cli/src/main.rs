@@ -28,6 +28,7 @@ use vanora_core::{
 };
 
 mod json_events;
+mod relay;
 mod rpc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -208,7 +209,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -669,6 +670,16 @@ async fn run_cli() -> Result<ExitCode> {
         return run_daemon(args.command).await;
     }
 
+    if argv.get(1).is_some_and(|argument| argument == "relay") {
+        let args = relay::RelayArgs::parse_from(argv.into_iter().skip(1));
+        relay::run(args).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Some(state_dir) = relay::worker_state_dir(&argv) {
+        return relay::run_rpc(argv, state_dir).await;
+    }
+
     if argv.get(1).is_some_and(|argument| argument == "update") {
         if argv.get(2).is_none_or(|argument| argument != "--models") {
             bail!("usage: vanora update --models");
@@ -739,10 +750,14 @@ async fn run_cli() -> Result<ExitCode> {
             .context("report HTML export path")?;
         return Ok(ExitCode::SUCCESS);
     }
-    run_agent(args, store).await
+    run_agent(args, store, None).await
 }
 
-async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<ExitCode> {
+async fn run_agent(
+    mut args: Args,
+    mut session_store: SessionStore,
+    relay: Option<relay::SessionOptions<'_>>,
+) -> Result<ExitCode> {
     validate_session_name(args.name.as_deref())?;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
     let json_mode = args.mode == Some(RunMode::Json);
@@ -794,7 +809,8 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     }
     let user_config_dir = user_config_dir()?;
     let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
-    let mut config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
+    let mut config =
+        build_run_config(&args.runtime, &settings, &user_config_dir, relay.is_none()).await?;
     refresh_model_catalog_for_run_config(&config).await;
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
 
@@ -855,6 +871,12 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         } else {
             AgentSession::resume(config, session_store.clone(), id)?
         }
+    } else if let Some((projection, _)) = &relay {
+        AgentSession::create_with_id(
+            config.with_session_defaults(session_defaults),
+            session_store.clone(),
+            projection.id,
+        )?
     } else {
         AgentSession::create(
             config.with_session_defaults(session_defaults),
@@ -869,7 +891,11 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         agent.set_session_name(name)?;
     }
     if rpc_mode {
-        rpc::run(&mut agent, switch_context).await?;
+        let projection = relay.map(|(projection, tools)| {
+            agent.set_tool_allowlist(tools);
+            projection
+        });
+        rpc::run(&mut agent, switch_context, projection).await?;
         return Ok(ExitCode::SUCCESS);
     }
     let interaction_worker = if io::stdin().is_terminal() {
@@ -1480,7 +1506,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     }
     let plugin_manager = Arc::new(plugin_manager);
     vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
-    let mut config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
+    let mut config = build_run_config(&args.runtime, &settings, &user_config_dir, true).await?;
     for (plugin, path) in plugin_manager.mcp_paths() {
         match McpConfig::load_from_path(&path) {
             Ok(plugin_mcp) => {
@@ -1724,6 +1750,7 @@ async fn build_run_config(
     args: &RuntimeArgs,
     settings: &VanoraSettings,
     user_config_dir: &Path,
+    load_mcp: bool,
 ) -> Result<RunConfig> {
     let tool_dir = args.tool_dir();
     let model_config = ModelConfig::load_default()?;
@@ -1922,7 +1949,11 @@ async fn build_run_config(
             .map_err(|error| anyhow::anyhow!("{error}"))?,
         auto_review: args.auto_review.then_some(true),
         tool_execution_mode: ToolExecutionMode::Parallel,
-        mcp: vanora_core::McpConfig::load_for_project(&project_root)?,
+        mcp: if load_mcp {
+            McpConfig::load_for_project(&project_root)?
+        } else {
+            McpConfig::default()
+        },
         scoped_models,
         auto_resize_images: true,
     })

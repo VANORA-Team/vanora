@@ -11,11 +11,9 @@ and replies, and runtime events.
 The local TUI can run `AgentSession` directly and does not need `vanora serve`.
 A remote desktop TUI or App can connect as a protocol client: the server process
 owns the session runtime, provider calls, and tool execution; the client sends
-commands and renders events. The mobile App uses an external Relay to reach the
-terminal server. The App and Relay are maintained outside this repository; this
-repository provides the server protocol and reusable `vanora-client` interfaces
-they can consume. Clients in other languages can implement the versioned JSON
-protocol described below.
+commands and renders events. Clients in other languages can implement the
+versioned JSON protocol described below. For mobile pairing through an external
+Vanora Relay, use `vanora relay`.
 
 This describes the server transport currently implemented by `vanora serve`.
 The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one
@@ -23,6 +21,41 @@ agent process; it is not a second transport for the multi-session server.
 
 To drive sessions from Telegram, Discord, Feishu, or WeCom, run the chat bridge
 inside the server with `vanora serve --im`; see [Chat IM bridge](im.md).
+
+## Connect a self-hosted Vanora Relay
+
+Deploy the [Vanora Relay network service](https://github.com/VANORA-Team/Vanora-relay/blob/main/docs/deployment.md)
+separately with `RELAY_CHANNEL=self` and `RELAY_SELF_TOKEN` configured. Install
+the upstream [desktop adapter](https://github.com/VANORA-Team/Vanora-relay/blob/main/docs/desktop.md)
+on the machine running Vanora. The adapter needs access to the OS credential
+store. On Linux this requires an unlocked Secret Service in the desktop session.
+The integration was verified with [adapter revision `0e78e50`](https://github.com/VANORA-Team/Vanora-relay/commit/0e78e5092ccf805bd4d51e86bdbfaa24a6cdf0da).
+
+Set `VANORA_RELAY_SELF_TOKEN` on the Vanora host to the relay's configured token,
+then share one workspace explicitly:
+
+```sh
+vanora relay --workspace /path/to/project \
+  --signal-url wss://relay.example/v1/signal \
+  --adapter /path/to/vanora-desktop
+```
+
+The adapter can also be installed on `PATH`. Set `VANORA_RELAY_SELF_SIGNAL_URL`
+to reuse a URL across invocations. Public endpoints use `wss`; loopback testing
+can use `ws`. The command connects outbound to the relay. Mobile sessions run
+on the Vanora host with its configured providers and credentials, and use
+WebRTC between the adapter and the mobile device.
+
+Open the one-time pairing link printed by the command in the mobile app and
+supply the relay token separately. `--include-token` embeds it in the link.
+Use `--access read` to give a new device read-only access or `--revoke-all` to
+invalidate previous pairings. Keep the command running while using the app.
+
+The default is text-only. `--tools` enables a comma-separated selection from
+`read`, `grep`, `find`, `ls`, `edit`, `write`, and `bash`. Tool execution uses
+the host's sandbox and permission rules without interactive approval. Each
+workspace has its own pairings and mobile conversation history under
+`~/.vanora/relay`, or under the root set by `--state-dir`.
 
 ## Start the server
 

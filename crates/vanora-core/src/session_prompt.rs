@@ -662,7 +662,7 @@ impl AgentSession {
                         prompt: next_prompt.take(),
                         cancellation,
                         system_prompt: &active_system_prompt,
-                        allowed_tools: None,
+                        allowed_tools: self.tool_allowlist.as_ref(),
                         codemode_store,
                         queue: Some(&queue),
                         request_options,
