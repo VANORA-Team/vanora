@@ -983,6 +983,7 @@ pub struct SessionManager {
     pub(crate) supervisor: SessionSupervisor,
     pub(crate) store: SessionStore,
     config: Arc<RunConfig>,
+    refresh_provider_auth: bool,
     prompt_templates: Arc<PromptTemplates>,
     skills: Arc<SkillCatalog>,
     session_defaults: SessionDefaults,
@@ -1058,6 +1059,7 @@ impl SessionManager {
             ),
             store,
             config: Arc::new(config),
+            refresh_provider_auth: false,
             prompt_templates,
             skills,
             session_defaults: SessionDefaults::default(),
@@ -1069,6 +1071,12 @@ impl SessionManager {
     /// Set the initial runtime options captured when this server creates a session.
     pub fn with_session_defaults(mut self, defaults: SessionDefaults) -> Self {
         self.session_defaults = defaults;
+        self
+    }
+
+    /// Resolve provider credentials again when starting workers from host configuration.
+    pub fn with_live_provider_auth(mut self) -> Self {
+        self.refresh_provider_auth = true;
         self
     }
 
@@ -1090,11 +1098,12 @@ impl SessionManager {
         }
     }
 
-    pub(crate) fn start_config(&self) -> SessionStartConfig {
-        self.config
-            .as_ref()
-            .clone()
-            .with_session_defaults(self.session_defaults)
+    async fn start_config(&self) -> Result<SessionStartConfig> {
+        let mut config = self.config.as_ref().clone();
+        if self.refresh_provider_auth {
+            config.refresh_provider_auth().await?;
+        }
+        Ok(config.with_session_defaults(self.session_defaults))
     }
 
     pub(crate) fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
@@ -1125,20 +1134,35 @@ impl SessionManager {
 
     /// Start a live session that saves its first conversation entry on demand.
     pub fn create_session(&self) -> Result<SessionHandle> {
-        self.create_session_with_parent(None)
+        let config = self
+            .config
+            .as_ref()
+            .clone()
+            .with_session_defaults(self.session_defaults);
+        self.start_worker(SessionId::new(), None, config)
     }
 
-    /// Start a live session, optionally recording its parent.
-    pub(crate) fn create_session_with_parent(
+    /// Start a live session at a new or reserved ID, optionally recording its parent.
+    pub(crate) async fn create_session_at(
         &self,
+        session_id: SessionId,
         parent_session: Option<&str>,
+    ) -> Result<SessionHandle> {
+        self.start_worker(session_id, parent_session, self.start_config().await?)
+    }
+
+    fn start_worker(
+        &self,
+        session_id: SessionId,
+        parent_session: Option<&str>,
+        config: SessionStartConfig,
     ) -> Result<SessionHandle> {
         self.supervisor.ensure_rpc_request_store()?;
         let agent = AgentSession::create_with_parent_and_id(
-            self.start_config(),
+            config,
             self.store.clone(),
             parent_session,
-            SessionId::new(),
+            session_id,
         )?;
         self.register(agent)
     }
@@ -1210,17 +1234,15 @@ impl SessionManager {
         if let Some(resources) = &resources {
             base.mcp = resources.mcp.clone();
         }
-        let (config, initial_entry) = match target_session_id {
-            Some(_) => vanora_core::prepare_session_fork(&base, &source, fork_at)
-                .await
-                .map_err(ForkSessionError::Failed)?,
-            None => {
-                let config = vanora_core::restore_fork_run_config(&base, &source, fork_at)
-                    .await
-                    .map_err(ForkSessionError::Failed)?;
-                (config, None)
-            }
-        };
+        let (config, initial_entry) = vanora_core::prepare_session_fork_with_auth(
+            &base,
+            &source,
+            fork_at,
+            self.refresh_provider_auth,
+        )
+        .await
+        .map_err(ForkSessionError::Failed)?;
+        let initial_entry = target_session_id.and(initial_entry);
         let branch = self
             .store
             .prepare_branch(
@@ -1538,9 +1560,13 @@ impl SessionManager {
                 // appending an override entry when a client reopens it.
                 let mut base = self.config.as_ref().clone();
                 base.thinking_selection = ThinkingSelection::Unspecified;
-                vanora_core::restore_session_run_config(&base, &snapshot)
-                    .await
-                    .map_err(SessionAccessError::Failed)?
+                vanora_core::restore_session_run_config_with_auth(
+                    &base,
+                    &snapshot,
+                    self.refresh_provider_auth,
+                )
+                .await
+                .map_err(SessionAccessError::Failed)?
             }
         };
         if let Some(resources) = &resources {

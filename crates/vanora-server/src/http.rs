@@ -598,7 +598,8 @@ pub(crate) async fn create_session(
     authorize_host_session(&headers, &state)?;
     let session = state
         .sessions
-        .create_session()
+        .create_session_at(SessionId::new(), None)
+        .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(created_session_response(session.session_id()))
 }

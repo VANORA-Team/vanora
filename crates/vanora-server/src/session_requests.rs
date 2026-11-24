@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vanora_core::{AgentSession, EntryId, SessionError, SessionForkPosition, SessionId};
+use vanora_core::{EntryId, SessionError, SessionForkPosition, SessionId};
 use vanora_protocol::MAX_RPC_REQUEST_ID_BYTES;
 
 use crate::{
@@ -135,14 +135,9 @@ pub(super) async fn request_session(
     let response = match operation {
         SessionOperation::Create => {
             if !already_created {
-                let agent = AgentSession::create_with_id(
-                    sessions.start_config(),
-                    sessions.store.clone(),
-                    id,
-                )
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 sessions
-                    .register(agent)
+                    .create_session_at(id, None)
+                    .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             }
             created_session_response(id)

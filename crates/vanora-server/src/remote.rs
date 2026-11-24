@@ -969,7 +969,10 @@ async fn dispatch_requests(
                 continue;
             }
 
-            let new_session = match sessions.create_session_with_parent(parent_session.as_deref()) {
+            let new_session = match sessions
+                .create_session_at(SessionId::new(), parent_session.as_deref())
+                .await
+            {
                 Ok(session) => session,
                 Err(error) => {
                     let response = RpcOutputRecord::Response(RpcResponse::failure(

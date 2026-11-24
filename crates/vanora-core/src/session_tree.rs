@@ -125,8 +125,18 @@ pub async fn restore_session_run_config(
     base: &RunConfig,
     snapshot: &vanora_session::SessionSnapshot,
 ) -> Result<RunConfig> {
+    restore_session_run_config_with_auth(base, snapshot, false).await
+}
+
+/// Restore a session, optionally resolving authentication even for the startup model.
+/// Runtime configurations supplied directly by a caller can retain their in-memory auth.
+pub async fn restore_session_run_config_with_auth(
+    base: &RunConfig,
+    snapshot: &vanora_session::SessionSnapshot,
+    refresh_inherited_auth: bool,
+) -> Result<RunConfig> {
     let Some(selection) = persisted_model_selection(snapshot)? else {
-        return Ok(base.clone());
+        return inherited_run_config(base, refresh_inherited_auth).await;
     };
     let same_provider = base.provider.id() == selection.provider;
     // The session header records the effective API. A startup model outside
@@ -139,7 +149,7 @@ pub async fn restore_session_run_config(
             None => matches!(base.provider.chat_apis().as_slice(), [only_api] if only_api.as_str() == api),
         })
     {
-        return Ok(base.clone());
+        return inherited_run_config(base, refresh_inherited_auth).await;
     }
 
     let model_config = ModelConfig::load_default_shared()?;
@@ -224,6 +234,14 @@ pub async fn restore_session_run_config(
     Ok(config)
 }
 
+async fn inherited_run_config(base: &RunConfig, refresh_auth: bool) -> Result<RunConfig> {
+    let mut config = base.clone();
+    if refresh_auth {
+        config.refresh_provider_auth().await?;
+    }
+    Ok(config)
+}
+
 /// Prepare and validate a new fork at `fork_at` without writing the branch
 /// first. This lets callers catch model/auth, provider-client, tool-directory,
 /// and persisted-entry errors before creating a child session.
@@ -232,7 +250,7 @@ pub async fn restore_fork_run_config(
     source: &SessionSnapshot,
     fork_at: Option<EntryId>,
 ) -> Result<RunConfig> {
-    let (config, _) = validate_fork_preview(base, source, fork_at).await?;
+    let (config, _) = validate_fork_preview(base, source, fork_at, false).await?;
     Ok(config)
 }
 
@@ -243,7 +261,18 @@ pub async fn prepare_session_fork(
     source: &SessionSnapshot,
     fork_at: Option<EntryId>,
 ) -> Result<(RunConfig, Option<(String, Value)>)> {
-    let (config, preview) = validate_fork_preview(base, source, fork_at).await?;
+    prepare_session_fork_with_auth(base, source, fork_at, false).await
+}
+
+/// Prepare a fork, optionally refreshing credentials inherited from the startup model.
+pub async fn prepare_session_fork_with_auth(
+    base: &RunConfig,
+    source: &SessionSnapshot,
+    fork_at: Option<EntryId>,
+    refresh_inherited_auth: bool,
+) -> Result<(RunConfig, Option<(String, Value)>)> {
+    let (config, preview) =
+        validate_fork_preview(base, source, fork_at, refresh_inherited_auth).await?;
     let stored_selection = persisted_thinking_selection(&preview)?;
     let extra_entry = if config.thinking_selection == stored_selection {
         None
@@ -254,10 +283,11 @@ pub async fn prepare_session_fork(
     Ok((config, extra_entry))
 }
 
-pub(crate) async fn validate_fork_preview(
+async fn validate_fork_preview(
     base: &RunConfig,
     source: &SessionSnapshot,
     fork_at: Option<EntryId>,
+    refresh_inherited_auth: bool,
 ) -> Result<(RunConfig, SessionSnapshot)> {
     let entries = match fork_at {
         Some(entry_id) => source.branch_to(entry_id)?.into_iter().cloned().collect(),
@@ -270,7 +300,8 @@ pub(crate) async fn validate_fork_preview(
         entries,
         active_leaf: fork_at,
     };
-    let mut config = restore_session_run_config(base, &preview).await?;
+    let mut config =
+        restore_session_run_config_with_auth(base, &preview, refresh_inherited_auth).await?;
     apply_session_working_directory(&mut config, &preview, preview.id, false);
     decode_persisted_session(&preview)?;
     let _probe = AgentSession::new(config.clone())?;

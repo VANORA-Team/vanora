@@ -1705,7 +1705,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         skills,
     )
     .with_workspace_resource_options(resource_options)
-    .with_session_defaults(session_defaults);
+    .with_session_defaults(session_defaults)
+    .with_live_provider_auth();
     if let Some(id) = startup_session_id
         && !sessions.session_ids()?.contains(&id)
     {

@@ -281,6 +281,31 @@ pub struct SessionStartConfig {
 }
 
 impl RunConfig {
+    /// Refresh stored, environment, and model-configured authentication for a new worker.
+    /// Callers' explicit endpoint and credential overrides take precedence.
+    pub async fn refresh_provider_auth(&mut self) -> anyhow::Result<()> {
+        let model_config = crate::ModelConfig::load_default_shared()?;
+        let provider = model_config
+            .provider_kind(self.provider.id())?
+            .unwrap_or_else(|| self.provider.clone());
+        let auth = crate::resolve_provider_auth(
+            provider.clone(),
+            self.api_key_override.clone(),
+            self.base_url_override.as_deref(),
+            true,
+        )
+        .await?;
+        let auth = crate::apply_configured_model_auth(&provider, &self.model, auth).await?;
+        self.provider = provider;
+        self.api_key = auth.api_key;
+        self.base_url = self.base_url_override.clone().or(auth.base_url);
+        self.request_options = crate::model_selection::merge_provider_request_options(
+            &self.request_options,
+            auth.request_options,
+        );
+        Ok(())
+    }
+
     /// Configure the queue policies and automatic behaviors of a new session.
     pub fn with_session_defaults(self, defaults: SessionDefaults) -> SessionStartConfig {
         SessionStartConfig {
