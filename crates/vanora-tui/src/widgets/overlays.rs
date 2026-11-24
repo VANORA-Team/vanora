@@ -781,17 +781,9 @@ fn theme_picker_block(app: &App, width: u16) -> PickerBlock {
         return PickerBlock::default();
     };
     let mut rows = PickerBlock::new([header_row("Theme")]);
-    for (index, setting) in picker.items.iter().enumerate() {
-        let (label, description) = theme_picker_item(setting);
-        rows.push_item(
-            [select_row(
-                &label,
-                &description,
-                index == picker.selected,
-                width,
-            )],
-            index,
-        );
+    for (index, selected) in picker.selection().rows() {
+        let (label, description) = theme_picker_item(&picker.items[index]);
+        rows.push_item([select_row(&label, &description, selected, width)], index);
     }
     rows.push(hint_row(app, width, &theme_picker_hints()));
     rows
@@ -2956,21 +2948,16 @@ mod tests {
             push(
                 format!("theme picker selected {label}"),
                 app_with(|app| {
-                    app.theme_picker = Some(ThemePicker {
-                        items: vec!["dark".to_owned(), "light".to_owned(), "custom".to_owned()],
+                    app.theme_picker = Some(ThemePicker::new(
+                        vec!["dark".to_owned(), "light".to_owned(), "custom".to_owned()],
                         selected,
-                    });
+                    ));
                 }),
             );
         }
         push(
             "theme picker with no items".to_owned(),
-            app_with(|app| {
-                app.theme_picker = Some(ThemePicker {
-                    items: Vec::new(),
-                    selected: 0,
-                })
-            }),
+            app_with(|app| app.theme_picker = Some(ThemePicker::new(Vec::new(), 0))),
         );
 
         for (label, selected) in SELECTIONS {
@@ -3195,10 +3182,10 @@ mod tests {
                     items: vec![SettingsRow::Model, SettingsRow::Theme],
                     selected: 1,
                 });
-                app.theme_picker = Some(ThemePicker {
-                    items: vec!["dark".to_owned(), "light".to_owned()],
-                    selected: 0,
-                });
+                app.theme_picker = Some(ThemePicker::new(
+                    vec!["dark".to_owned(), "light".to_owned()],
+                    0,
+                ));
             }),
         );
 
@@ -3384,10 +3371,10 @@ mod tests {
                     });
                 app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
                 app.thinking_picker = Some(thinking_picker());
-                app.theme_picker = Some(ThemePicker {
-                    items: vec!["dark".to_owned(), "light".to_owned(), "custom".to_owned()],
-                    selected: 2,
-                });
+                app.theme_picker = Some(ThemePicker::new(
+                    vec!["dark".to_owned(), "light".to_owned(), "custom".to_owned()],
+                    2,
+                ));
                 app.session_picker = Some(session_picker_state(
                     session_items(12),
                     11,
@@ -3715,10 +3702,10 @@ mod tests {
                 "theme",
                 Some(PickerMouseTarget::Theme),
                 app_with(|app| {
-                    app.theme_picker = Some(ThemePicker {
-                        items: vec!["dark".to_owned(), "light".to_owned()],
-                        selected: 0,
-                    });
+                    app.theme_picker = Some(ThemePicker::new(
+                        vec!["dark".to_owned(), "light".to_owned()],
+                        0,
+                    ));
                 }),
                 "Theme",
             ),
@@ -3906,10 +3893,7 @@ mod tests {
     /// first item lands on row 2.
     fn theme_picker_rows(selected: usize, width: u16) -> Vec<Line<'static>> {
         let app = app_with(|app| {
-            app.theme_picker = Some(ThemePicker {
-                items: theme::available_settings(),
-                selected,
-            });
+            app.theme_picker = Some(ThemePicker::new(theme::available_settings(), selected));
         });
         theme_picker(&app, width)
     }
@@ -5352,10 +5336,10 @@ mod tests {
         );
 
         let theme = app_with(|app| {
-            app.theme_picker = Some(ThemePicker {
-                items: vec!["dark".to_owned(), "light".to_owned()],
-                selected: 0,
-            });
+            app.theme_picker = Some(ThemePicker::new(
+                vec!["dark".to_owned(), "light".to_owned()],
+                0,
+            ));
         });
         let rows = theme_picker(&theme, 240);
         assert_panel_hint(

@@ -2191,7 +2191,7 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .thinking_picker
             .as_mut()
             .map(|picker| &mut picker.selected),
-        PickerMouseTarget::Theme => app.theme_picker.as_mut().map(|picker| &mut picker.selected),
+        PickerMouseTarget::Theme => None,
         PickerMouseTarget::Permissions => app
             .permission_preset_picker
             .as_mut()
@@ -2263,6 +2263,16 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
 /// Reports whether the row already was the selection. A row the picker's list no longer has, which
 /// a list that shrank since the frame recording the hits leaves behind, reports `None`.
 fn select_picker_row(app: &mut App, row: PickerMouseRow) -> Option<bool> {
+    if row.target == PickerMouseTarget::Theme {
+        let picker = app.theme_picker.as_mut()?;
+        let index = picker.selection().at(row.item)?;
+        let already_selected = picker.selection().is_selected(index);
+        if !already_selected && picker.select(index) {
+            let setting = picker.items[index].clone();
+            preview_theme_selection(app, &setting);
+        }
+        return Some(already_selected);
+    }
     let rows = picker_rows(app, row.target)?;
     if row.item >= rows {
         return None;
@@ -2270,16 +2280,6 @@ fn select_picker_row(app: &mut App, row: PickerMouseRow) -> Option<bool> {
     let selected = picker_selection(app, row.target)?;
     let already_selected = *selected == row.item;
     *selected = row.item;
-    if row.target == PickerMouseTarget::Theme && !already_selected {
-        let setting = app
-            .theme_picker
-            .as_ref()
-            .and_then(|picker| picker.items.get(row.item))
-            .cloned();
-        if let Some(setting) = setting {
-            preview_theme_selection(app, &setting);
-        }
-    }
     Some(already_selected)
 }
 
@@ -3527,24 +3527,25 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     if let Some(mut picker) = app.theme_picker.take() {
         let key = remap_selection_key(&keymap, &key);
         let changed = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                picker.selected = picker.selected.saturating_sub(1);
-                true
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
-                true
-            }
-            KeyCode::Home => {
-                picker.selected = 0;
-                true
-            }
-            KeyCode::End => {
-                picker.selected = picker.items.len().saturating_sub(1);
+            code @ (KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Char('k' | 'j')) => {
+                let code = match code {
+                    KeyCode::Char('k') => KeyCode::Up,
+                    KeyCode::Char('j') => KeyCode::Down,
+                    code => code,
+                };
+                picker.move_selection(code);
                 true
             }
             KeyCode::Enter => {
-                if let Some(setting) = picker.items.get(picker.selected) {
+                if let Some(setting) = picker
+                    .selection()
+                    .selected()
+                    .and_then(|index| picker.items.get(index))
+                {
                     match theme::save_setting(setting) {
                         Ok(name) => {
                             app.status = format!("Theme set to {name}");
@@ -3579,7 +3580,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 return Action::None;
             }
         };
-        if changed && let Some(setting) = picker.items.get(picker.selected) {
+        if changed
+            && let Some(setting) = picker
+                .selection()
+                .selected()
+                .and_then(|index| picker.items.get(index))
+        {
             preview_theme_selection(app, setting);
         }
         app.theme_picker = Some(picker);

@@ -4615,6 +4615,19 @@ dependencies = [
  "vanora-core",
  "vanora-im",
  "vanora-protocol",
+ "vanora-tui-sdk",
+]
+
+[[package]]
+name = "vanora-tui-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "ratatui",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

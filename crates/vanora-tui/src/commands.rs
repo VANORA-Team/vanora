@@ -3524,7 +3524,7 @@ pub(crate) fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {
                 .position(|item| item == &current_setting)
                 .or_else(|| items.iter().position(|item| item == &current_name))
                 .unwrap_or(0);
-            app.theme_picker = Some(ThemePicker { items, selected });
+            app.theme_picker = Some(ThemePicker::new(items, selected));
             app.scroll_from_bottom = 0;
             app.status = "Choose a theme".to_owned();
             clear_submitted_command(app, prompt);

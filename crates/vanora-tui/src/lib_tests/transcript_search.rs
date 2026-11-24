@@ -55,10 +55,7 @@ fn the_search_opens_from_the_editor_and_its_panels_but_not_from_a_picker() {
         app.tool_detail_focus = Some(0);
     }
     fn open_theme_picker(app: &mut App) {
-        app.theme_picker = Some(ThemePicker {
-            items: Vec::new(),
-            selected: 0,
-        });
+        app.theme_picker = Some(ThemePicker::new(Vec::new(), 0));
     }
     let key = |code, modifiers| KeyEvent::new(code, modifiers);
     let search_key = || {

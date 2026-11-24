@@ -171,9 +171,6 @@ pub(crate) fn search_button_press(
     true
 }
 
-/// How much of one fullscreen frame is buffered before it is written: a full repaint of a large
-/// window with styled text fits, so it reaches the terminal as one write.
-const FRAME_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 /// Rewrites `--daemon` into the remote path it stands for: the daemon's URL and
 /// owner token as `--server` and `--server-token`, with a new session unless the
 /// user chose one.
@@ -825,14 +822,15 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
     };
     let mut hosts = hosts::Hosts::new(host_profiles, &initial_tab, mode);
     let termination_signal = TerminationSignal::new()?;
-    let session = TerminalSession::enter(tui_mode)?;
+    let session = TerminalSession::enter(
+        TerminalOptions {
+            mode: tui_mode.into(),
+            show_hardware_cursor: preferences::current().show_hardware_cursor,
+            clear_on_shrink: preferences::current().clear_on_shrink,
+        },
+        ProgramStatusReporter::default(),
+    )?;
     let terminal_io = session.terminal_io();
-    if tui_mode == preferences::TuiMode::Regular {
-        terminal_io
-            .lock()
-            .main_screen
-            .set_clear_on_shrink(preferences::current().clear_on_shrink);
-    }
     let terminal_io_for_listener = terminal_io.clone();
     let termination_listener = tokio::spawn(async move {
         let exit_code = termination_signal.wait().await.unwrap_or(1);
@@ -857,58 +855,8 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
     let mut next_tab_id = 2usize;
     let mut next_agent_setting_sync_id = 1_u64;
     let mut deferred_events = VecDeque::new();
-    let mut deferred_terminal_events = VecDeque::new();
-    let mut pending_input = VecDeque::from(terminal_colors::take_pending_input());
-    // One thread owns the terminal, so the loop never polls it: crossterm's reader blocks there and
-    // hands every event to the loop through a channel, like codex's TuiEventStream.
-    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel::<Event>();
-    let (terminal_wake_tx, mut terminal_wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let terminal_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reader_stop = std::sync::Arc::clone(&terminal_stop);
-    let _terminal_reader = std::thread::spawn(move || {
-        loop {
-            if reader_stop.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
-            match event::poll(Duration::from_millis(50)) {
-                Ok(true) => match event::read() {
-                    Ok(event) => {
-                        if terminal_tx.send(event).is_err() {
-                            break;
-                        }
-                        let _ = terminal_wake_tx.send(());
-                    }
-                    Err(_) => break,
-                },
-                Ok(false) => {}
-                Err(_) => break,
-            }
-        }
-    });
-    // Standard output only buffers 1 KiB, so a frame that repaints the screen would reach the
-    // terminal as dozens of writes it can show half done (each one a console call on Windows).
-    // The frame is buffered whole instead, and ratatui's flush at the end of `draw` writes it.
-    let backend = CrosstermBackend::new(io::BufWriter::with_capacity(
-        FRAME_WRITE_BUFFER_BYTES,
-        io::stdout(),
-    ));
-    let mut terminal = Terminal::new(backend).context("create terminal")?;
-    // Regular mode renders each frame into an offscreen buffer so the same
-    // `draw` output can be diffed into the main screen; fullscreen mode paints
-    // through the crossterm backend above.
-    let mut main_terminal = None;
-    let mut main_screen_size = None;
-    if tui_mode == preferences::TuiMode::Regular {
-        let (width, height) = terminal::size().context("read terminal size")?;
-        main_terminal = Some(
-            Terminal::new(ratatui::backend::TestBackend::new(
-                width.max(1),
-                height.max(1),
-            ))
-            .context("create main-screen terminal")?,
-        );
-        main_screen_size = Some((width.max(1), height.max(1)));
-    }
+    let mut terminal_events = TerminalEvents::new(terminal_colors::take_pending_input());
+    let mut terminal = TerminalRuntime::new(&terminal_io)?;
     let mut clock = FrameClock::new();
     let mut dirty = true;
     let mut last_rows = DrawnRows::default();
@@ -1128,11 +1076,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
             changed = true;
         }
 
-        for terminal_event in drain_terminal_events(
-            &mut deferred_terminal_events,
-            &mut pending_input,
-            &terminal_rx,
-        )? {
+        for terminal_event in terminal_events.drain()? {
             // Every terminal event repaints the frame, except a left drag that repeats the cell
             // or the scrollbar row the pointer already covers, and a pointer move that stays in
             // the cell it already landed on: those paint the frame that is already on screen.
@@ -1525,7 +1469,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                                 let _ = std::process::Command::new("kill")
                                     .args(["-TSTP", &pid])
                                     .status();
-                                session.reenter()?;
+                                session.reenter(preferences::current().show_hardware_cursor)?;
                             }
                             #[cfg(not(unix))]
                             {
@@ -2079,10 +2023,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                                     tabs[active_tab].app.status =
                                         match preferences::set_clear_on_shrink(value) {
                                             Ok(()) => {
-                                                terminal_io
-                                                    .lock()
-                                                    .main_screen
-                                                    .set_clear_on_shrink(value);
+                                                terminal_io.set_clear_on_shrink(value);
                                                 format!("Clear on shrink: {}", bool_value(value))
                                             }
                                             Err(error) => format!(
@@ -2657,7 +2598,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                             mouse,
                         );
                         if let PickerMouseEvent::Key(key) = &picker_press {
-                            deferred_terminal_events.push_back(Event::Key(*key));
+                            terminal_events.defer(Event::Key(*key));
                         }
                         let autocomplete_press = last_rows
                             .autocomplete
@@ -2672,10 +2613,8 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                             if let Some(menu) = &mut tabs[active_tab].app.prompt_autocomplete_menu {
                                 menu.selected = index.min(menu.items.len().saturating_sub(1));
                             }
-                            deferred_terminal_events.push_back(Event::Key(KeyEvent::new(
-                                KeyCode::Tab,
-                                KeyModifiers::NONE,
-                            )));
+                            terminal_events
+                                .defer(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
                         } else if jump_to_latest_press(
                             &mut tabs[active_tab].app,
                             jump_to_latest_hit,
@@ -3011,7 +2950,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                                 // The wheel over a picker panel moves its selection one row, through
                                 // the selection key the picker already answers.
                                 PickerMouseEvent::Key(key) => {
-                                    deferred_terminal_events.push_back(Event::Key(key));
+                                    terminal_events.defer(Event::Key(key));
                                 }
                                 PickerMouseEvent::Handled => {}
                                 PickerMouseEvent::Ignored => {
@@ -3104,122 +3043,30 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                 .app
                 .transcript
                 .hold_layout_width(resize_hold_until.is_some());
-            // Hold the terminal lock for the whole frame. `restore()` runs on the
-            // signal thread and writes LeaveAlternateScreen, so letting it run between
-            // ratatui's cells and its trailing flush would leave garbage in the shell.
-            let mut terminal_state = terminal_io.lock();
-            if terminal_state.restored {
-                // The shell owns the terminal, so no frame may be written at all: an
-                // all-blank frame would erase the shell. Stop looking due so the loop
-                // sleeps, and let the generation check repaint once it is ours again.
-                dirty = false;
-            } else {
-                // OSC 7501, the window title, and OSC 9;4 are out-of-band: they move
-                // no cell, so writing them next to the frame cannot desynchronise
-                // ratatui's buffer. Only a changed status, title, or progress state is
-                // written, never a frame that would just repeat the previous report.
-                let app = &tabs[active_tab].app;
-                let mut program_sequences = terminal_state
-                    .program_status
-                    .update(app.program_status(), app.session_name.as_deref());
-                program_sequences.extend(
-                    terminal_state.program_status.update_progress(
+            let generation = terminal_io.generation();
+            if generation != seen_generation {
+                seen_generation = generation;
+                (width, height) = terminal::size().context("read terminal size")?;
+                terminal_io.set_clear_on_shrink(preferences::current().clear_on_shrink);
+                image_painter.forget();
+            }
+            let app = &tabs[active_tab].app;
+            if let Some(frame_rows) = terminal.draw(
+                &terminal_io,
+                (width, height),
+                |reporter| {
+                    let mut sequences =
+                        reporter.update(app.program_status(), app.session_name.as_deref());
+                    sequences.extend(reporter.update_progress(
                         app.terminal_progress_active(),
                         app.show_terminal_progress,
-                    ),
-                );
-                if !program_sequences.is_empty() {
-                    let mut stdout = io::stdout();
-                    for sequence in program_sequences {
-                        execute!(stdout, Print(sequence))
-                            .context("write terminal program status")?;
-                    }
-                    stdout.flush().context("flush terminal program status")?;
-                }
-                if terminal_state.generation != seen_generation {
-                    seen_generation = terminal_state.generation;
-                    // The terminal was released to the shell or an external editor, which may
-                    // have resized it without a resize event reaching this loop, so the size
-                    // the loop caches is read again here.
-                    (width, height) = terminal::size().context("read terminal size")?;
-                    if tui_mode == preferences::TuiMode::Regular {
-                        // The main screen still shows the last frame and whatever was
-                        // printed while the terminal was released (the external editor
-                        // banner), so start a fresh frame below it.
-                        terminal_state.main_screen.reset();
-                        terminal_state
-                            .main_screen
-                            .set_clear_on_shrink(preferences::current().clear_on_shrink);
-                        main_screen_size = None;
-                    } else {
-                        // ratatui still holds the previous frame, and the alternate screen
-                        // it was drawn on is gone, so forget the buffers and repaint every
-                        // cell. `Terminal::clear` would do that too, but it first
-                        // round-trips a cursor position query that fails on terminals which
-                        // do not answer it.
-                        let area = Rect::new(0, 0, width, height);
-                        terminal
-                            .resize(area)
-                            .context("reset terminal after re-enter")?;
-                        // The re-entered alternate screen shows no image of the screen that was
-                        // left, so every preview is placed again on the next frame.
-                        image_painter.forget();
-                    }
-                }
-                if let Some(main_terminal) = main_terminal.as_mut() {
-                    // The offscreen buffer is the full frame the main-screen writer
-                    // diffs; a size change repaints it and clears the scrollback.
-                    let size = (width.max(1), height.max(1));
-                    if main_screen_size != Some(size) {
-                        *main_terminal =
-                            Terminal::new(ratatui::backend::TestBackend::new(size.0, size.1))
-                                .context("create main-screen terminal")?;
-                        main_screen_size = Some(size);
-                    }
-                    main_terminal
-                        .draw(|frame| {
-                            last_rows = draw(
-                                &tabs[active_tab].app,
-                                &tabs,
-                                active_tab,
-                                frame,
-                                image_protocol,
-                            );
-                        })
-                        .context("draw TUI")?;
-                    let lines = main_screen::buffer_to_lines(main_terminal.backend().buffer());
-                    let output = terminal_state.main_screen.render(
-                        lines,
-                        usize::from(size.0),
-                        usize::from(size.1),
-                    );
-                    if !output.is_empty() {
-                        let mut stdout = io::stdout();
-                        stdout
-                            .write_all(output.as_bytes())
-                            .context("write main-screen frame")?;
-                        stdout.flush().context("flush main-screen frame")?;
-                    }
-                } else {
-                    // A terminal that supports synchronized output shows the frame once it is
-                    // complete, the way the main-screen writer brackets its frames; one that does
-                    // not ignores the mode.
-                    crossterm::queue!(terminal.backend_mut(), terminal::BeginSynchronizedUpdate)
-                        .context("begin synchronized frame")?;
-                    terminal
-                        .draw(|frame| {
-                            last_rows = draw(
-                                &tabs[active_tab].app,
-                                &tabs,
-                                active_tab,
-                                frame,
-                                image_protocol,
-                            );
-                        })
-                        .context("draw TUI")?;
-                    execute!(terminal.backend_mut(), terminal::EndSynchronizedUpdate)
-                        .context("end synchronized frame")?;
-                }
+                    ));
+                    sequences
+                },
+                |frame| draw(app, &tabs, active_tab, frame, image_protocol),
+                |rows| image_painter.frame(&rows.images),
+            )? {
+                last_rows = frame_rows;
                 // The frame dropped a selection whose overlay took the rows away.
                 if last_rows.selection_expired {
                     tabs[active_tab].app.transcript_selection = None;
@@ -3275,19 +3122,8 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                 }
                 clock.mark(Instant::now());
                 dirty = frame_feedback_changed;
-                if tui_mode == preferences::TuiMode::Fullscreen {
-                    // The graphics sequences follow the frame, under the lock that makes the frame
-                    // atomic: they have to land on the rows ratatui just painted, and must not be
-                    // interleaved with its writes. A terminal that takes the sequence draws over the
-                    // blanked thumbnail cells; one that ignores it keeps the frame as drawn. The
-                    // main-screen writer has no cell-positioned image pass yet, so it skips them.
-                    let sequences = image_painter.frame(&last_rows.images);
-                    if !sequences.is_empty() {
-                        let mut stdout = io::stdout();
-                        let _ = stdout.write_all(&sequences);
-                        let _ = stdout.flush();
-                    }
-                }
+            } else {
+                dirty = false;
             }
         }
         // Terminal input wakes the loop through its own channel, so an idle loop sleeps until the
@@ -3327,7 +3163,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                     dirty = true;
                 }
             }
-            Some(()) = terminal_wake_rx.recv() => {}
+            Some(()) = terminal_events.notified() => {}
             // A batch that filled up left events queued; take the next batch now
             // instead of sleeping on a channel that is already ready.
             () = std::future::ready(()), if more_worker_events => {}
@@ -3378,12 +3214,10 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
     // Restore the user's terminal before waiting for background workers to
     // settle; graceful shutdown may take longer than a single event-loop tick.
     termination_listener.abort();
-    // Hand the screen back before the session leaves the alternate screen so a
-    // ratatui frame can never land on the restored terminal.
-    terminal.show_cursor().context("show terminal cursor")?;
     // The cached size is the width the last frame was painted at, so the output that follows the
     // closed TUI does not probe the terminal again.
     let exit_width = width;
+    drop(terminal_events);
     drop(terminal);
     drop(session);
     // The alternate screen is gone now, so the transcript or resume hint lands in

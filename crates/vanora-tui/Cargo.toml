@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+vanora-tui-sdk = { path = "../vanora-tui-sdk" }
 anyhow.workspace = true
 arboard = "=3.6.1"
 base64.workspace = true

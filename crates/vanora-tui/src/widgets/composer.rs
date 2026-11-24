@@ -1083,10 +1083,7 @@ mod tests {
         model_picker.model_picker =
             Some(model_picker.model_picker_with(Vec::new(), LineEditor::default(), 0));
         let mut theme_picker = test_app();
-        theme_picker.theme_picker = Some(ThemePicker {
-            items: Vec::new(),
-            selected: 0,
-        });
+        theme_picker.theme_picker = Some(ThemePicker::new(Vec::new(), 0));
         let mut settings_picker = test_app();
         settings_picker.settings_picker = Some(SettingsPicker {
             items: Vec::new(),

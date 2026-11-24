@@ -782,10 +782,7 @@ fn bracketed_paste_routes_to_the_model_filter_and_ignores_panels() {
     assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
 
     let mut app = test_app();
-    app.theme_picker = Some(ThemePicker {
-        items: Vec::new(),
-        selected: 0,
-    });
+    app.theme_picker = Some(ThemePicker::new(Vec::new(), 0));
     assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
 
     let mut app = test_app();

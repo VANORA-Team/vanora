@@ -1060,10 +1060,7 @@ fn the_picker_hits_record_what_a_second_press_does() {
     );
 
     let mut app = scrollable_app();
-    app.theme_picker = Some(ThemePicker {
-        items: vec![theme::active_setting()],
-        selected: 0,
-    });
+    app.theme_picker = Some(ThemePicker::new(vec![theme::active_setting()], 0));
     assert_eq!(
         activate(&mut app),
         PickerMouseActivate::Select,

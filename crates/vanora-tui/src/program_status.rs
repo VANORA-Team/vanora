@@ -226,9 +226,8 @@ impl ProgramStatusReporter {
         self.progress = Some(active);
         vec![progress_sequence(active).to_owned()]
     }
-
-    /// Sequences that repeat the reported values after the terminal was re-entered.
-    pub(crate) fn replay(&self) -> Vec<String> {
+    #[cfg(test)]
+    fn replay(&self) -> Vec<String> {
         let mut sequences = Vec::new();
         if let Some(status) = &self.status {
             sequences.push(status.sequence());
@@ -241,9 +240,11 @@ impl ProgramStatusReporter {
         }
         sequences
     }
+}
 
+impl vanora_tui_sdk::TerminalEffects for ProgramStatusReporter {
     /// Sequences that remove what this reporter wrote, for a restored terminal.
-    pub(crate) fn clear(&mut self) -> Vec<String> {
+    fn clear(&mut self) -> Vec<String> {
         let mut sequences = Vec::new();
         if self.status.take().is_some() {
             sequences.push(CLEAR_SEQUENCE.to_owned());
@@ -319,6 +320,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vanora_tui_sdk::TerminalEffects;
 
     #[test]
     fn idle_reports_only_the_state_and_program() {

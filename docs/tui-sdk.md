@@ -1,0 +1,35 @@
+# Vanora TUI SDK
+
+Vanora pins the independent Rust SDK repository as a Git submodule at
+`crates/vanora-tui-sdk`. The SDK has its own Cargo manifest, lockfile, and Rust
+examples.
+The Vanora TUI uses a Cargo path dependency to the pinned checkout.
+
+## Check out the SDK
+
+From the Vanora checkout, initialize the pinned submodules.
+
+```sh
+git submodule update --init --recursive
+```
+
+The SDK URL in `.gitmodules` resolves next to Vanora's Git remote. Use a
+per-command override when the SDK commit is available from a local repository.
+
+```sh
+git -c protocol.file.allow=always \
+    -c submodule.crates/vanora-tui-sdk.url=/path/to/vanora-tui-sdk \
+    submodule update --init -- crates/vanora-tui-sdk
+```
+
+Run the SDK example and tests using its manifest.
+
+```sh
+cargo run --locked --manifest-path crates/vanora-tui-sdk/Cargo.toml --example log_viewer
+cargo test --locked --manifest-path crates/vanora-tui-sdk/Cargo.toml
+```
+
+The running Vanora TUI uses this runtime for both screen modes. The transcript,
+composer, command completion, host and session management, login, and permission
+panels keep their application state and Ratatui layout through the frame callback.
+The theme picker mounts a shared list and displays its selection in the dock.

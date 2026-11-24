@@ -5,33 +5,13 @@
 //! on either path.
 
 use ratatui::style::{Color, Modifier, Style};
-use unicode_segmentation::UnicodeSegmentation;
-
-use crate::{parse_osc8_sequence, terminal_escape_sequence_len};
-
 /// The `\x1b[...m` parameters, or `None` for any other escape sequence.
 pub(crate) fn sgr_params(sequence: &str) -> Option<&str> {
     let params = sequence.strip_prefix("\x1b[")?;
     params.strip_suffix('m')
 }
 
-/// Splits the label, the closing sequence and the remaining text of a link.
-pub(crate) fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let (label, rest) = text.split_at(cursor);
-        if let Some(len) = terminal_escape_sequence_len(rest) {
-            let (sequence, tail) = rest.split_at(len);
-            if matches!(parse_osc8_sequence(sequence), Some(None)) {
-                return Some((label, sequence, tail));
-            }
-            cursor += len;
-            continue;
-        }
-        cursor += rest.graphemes(true).next()?.len();
-    }
-    None
-}
+pub(crate) use vanora_tui_sdk::text::link_parts;
 
 /// SGR prefix that reproduces `style` from the default state, or an empty string when `style`
 /// carries nothing. Used by the temporary `Line` → ANSI bridge.

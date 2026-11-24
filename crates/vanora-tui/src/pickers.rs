@@ -137,7 +137,36 @@ impl ModelScope {
 
 pub(crate) struct ThemePicker {
     pub(crate) items: Vec<String>,
-    pub(crate) selected: usize,
+    panel: vanora_tui_sdk::Panel,
+}
+
+impl ThemePicker {
+    const LIST: &str = "themes";
+
+    pub(crate) fn new(items: Vec<String>, selected: usize) -> Self {
+        use vanora_tui_sdk::{ListItem, Panel, Widget};
+        let rows = items
+            .iter()
+            .map(|name| ListItem::new(name.clone(), name.clone()))
+            .collect();
+        let panel = Panel::new(Widget::list(Self::LIST, rows, selected));
+        Self { items, panel }
+    }
+
+    pub(crate) fn selection(&self) -> vanora_tui_sdk::ListSelection {
+        self.panel
+            .list_selection(Self::LIST)
+            .expect("theme list is mounted")
+    }
+
+    pub(crate) fn select(&mut self, index: usize) -> bool {
+        self.panel.select_list(Self::LIST, index)
+    }
+
+    pub(crate) fn move_selection(&mut self, code: KeyCode) {
+        self.panel
+            .dispatch(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
 }
 
 /// The `Ask for approval`-style preset list opened by `/permissions`.

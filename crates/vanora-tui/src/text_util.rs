@@ -3,34 +3,9 @@
 
 use super::*;
 
-pub(crate) fn terminal_escape_sequence_len(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.first() != Some(&0x1b) {
-        return None;
-    }
-    match bytes.get(1).copied()? {
-        b'[' => bytes
-            .iter()
-            .enumerate()
-            .skip(2)
-            .find(|(_, byte)| (0x40..=0x7e).contains(*byte))
-            .map(|(index, _)| index + 1),
-        b']' => {
-            let mut index = 2;
-            while index < bytes.len() {
-                if bytes[index] == 0x07 {
-                    return Some(index + 1);
-                }
-                if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-                    return Some(index + 2);
-                }
-                index += 1;
-            }
-            None
-        }
-        _ => Some(2),
-    }
-}
+pub(crate) use vanora_tui_sdk::text::{
+    grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len, visible_width,
+};
 
 pub(crate) fn terminal_hyperlink_target(href: &str) -> Option<&str> {
     if href.len() > 4096 || href.chars().any(char::is_control) {
@@ -51,34 +26,8 @@ pub(crate) fn terminal_hyperlink_target(href: &str) -> Option<&str> {
     None
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Osc8Link {
-    pub(crate) params: String,
-    pub(crate) url: String,
-    pub(crate) terminator: String,
-}
-
-pub(crate) fn parse_osc8_sequence(sequence: &str) -> Option<Option<Osc8Link>> {
-    let body = sequence.strip_prefix("\x1b]8;")?;
-    let terminator = if body.ends_with('\x07') {
-        "\x07"
-    } else {
-        "\x1b\\"
-    };
-    let body = body
-        .strip_suffix('\x07')
-        .or_else(|| body.strip_suffix("\x1b\\"))?;
-    let (params, url) = body.split_once(';')?;
-    if url.is_empty() {
-        Some(None)
-    } else {
-        Some(Some(Osc8Link {
-            params: params.to_owned(),
-            url: url.to_owned(),
-            terminator: terminator.to_owned(),
-        }))
-    }
-}
+#[cfg(test)]
+pub(crate) use vanora_tui_sdk::text::Osc8Link;
 
 #[cfg(test)]
 pub(crate) fn osc8_open(link: &Osc8Link) -> String {
@@ -88,47 +37,6 @@ pub(crate) fn osc8_open(link: &Osc8Link) -> String {
 #[cfg(test)]
 pub(crate) fn osc8_close(link: &Osc8Link) -> String {
     format!("\x1b]8;;{}", link.terminator)
-}
-
-pub(crate) fn grapheme_width(grapheme: &str) -> usize {
-    if grapheme == "\t" {
-        return 3;
-    }
-    if grapheme.chars().all(char::is_control) && !grapheme.is_empty() {
-        return 0;
-    }
-    let mut characters = grapheme.chars();
-    if let (Some(character), None) = (characters.next(), characters.next())
-        && (0x1f1e6..=0x1f1ff).contains(&(character as u32))
-    {
-        return 2;
-    }
-    grapheme.width()
-}
-
-pub(crate) fn visible_width(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    if text.is_ascii() && !text.contains('\x1b') && !text.contains('\t') {
-        return text.len();
-    }
-    let mut width = 0;
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let rest = &text[cursor..];
-        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
-            cursor += sequence_len;
-            continue;
-        }
-        let grapheme = rest
-            .graphemes(true)
-            .next()
-            .expect("cursor points to a non-empty text suffix");
-        width += grapheme_width(grapheme);
-        cursor += grapheme.len();
-    }
-    width
 }
 
 pub(crate) fn is_cjk_break_grapheme(grapheme: &str) -> bool {

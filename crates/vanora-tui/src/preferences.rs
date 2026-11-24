@@ -102,6 +102,15 @@ pub(crate) enum TuiMode {
     Fullscreen,
 }
 
+impl From<TuiMode> for vanora_tui_sdk::ScreenMode {
+    fn from(mode: TuiMode) -> Self {
+        match mode {
+            TuiMode::Regular => Self::Regular,
+            TuiMode::Fullscreen => Self::Fullscreen,
+        }
+    }
+}
+
 impl TuiMode {
     fn parse(value: &str) -> Option<Self> {
         match value {

@@ -9,7 +9,6 @@ mod cli;
 mod commands;
 mod draw;
 mod events;
-mod frame;
 mod hosts;
 mod hyperlinks;
 mod im_setup;
@@ -19,7 +18,6 @@ mod keymap;
 #[cfg(test)]
 mod legacy_wrap;
 mod login;
-mod main_screen;
 mod paint;
 mod pairing_qr;
 mod panels;
@@ -58,7 +56,7 @@ use std::{
     io::{self, Cursor, IsTerminal, Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -68,23 +66,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::{Parser, ValueEnum};
 use cli::*;
 use commands::*;
-#[cfg(unix)]
-use crossterm::event::{
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
 use crossterm::{
-    cursor::{Hide, Show},
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
         MouseEventKind,
     },
-    execute,
-    style::{Print, ResetColor},
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal,
 };
 use events::*;
-use frame::FrameClock;
 use hyperlinks::{HyperlinkHit, hit_at, line_hyperlink_hits, open_url};
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
 use image_protocol::{ImagePainter, ImagePlacement, ImageProtocol, PreviewCell};
@@ -98,7 +87,6 @@ use program_status::{BlockedKind, ProgramOutcome, ProgramStatus, ProgramStatusRe
 use prompt::*;
 use ratatui::{
     Frame, Terminal,
-    backend::CrosstermBackend,
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -151,6 +139,7 @@ use vanora_protocol::{
     QueuedInputResult, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
     RpcQueueMode, RpcThinkingLevel,
 };
+use vanora_tui_sdk::{FrameClock, main_screen};
 use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
 pub(crate) use draw::*;
