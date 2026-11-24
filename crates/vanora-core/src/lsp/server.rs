@@ -98,6 +98,36 @@ pub(crate) struct ServerHandle {
     stderr_task: Mutex<Option<JoinHandle<()>>>,
 }
 
+struct PendingRequest<'a> {
+    server: &'a ServerHandle,
+    id: i64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.server.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
+struct FrameWrite<'a> {
+    server: &'a ServerHandle,
+    completed: bool,
+}
+
+impl Drop for FrameWrite<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            // A dropped future can have written only part of the JSON-RPC frame.
+            self.server.alive.store(false, Ordering::SeqCst);
+            self.server
+                .fail_pending("LSP connection closed after an incomplete write");
+            if let Some(mut child) = self.server.child.lock().unwrap().take() {
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
 fn blocking_progress(title: &str, message: &str) -> bool {
     let text = format!("{title} {message}").to_ascii_lowercase();
     ["index", "loading", "prep", "analyz", "scan"]
@@ -355,9 +385,9 @@ impl ServerHandle {
         let deadline = Instant::now() + timeout;
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, sender);
+        let _pending = PendingRequest { server: self, id };
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(error) = self.send_value(message, deadline, Some(cancellation)).await {
-            self.pending.lock().unwrap().remove(&id);
             bail!(
                 "could not send `{method}` to LSP server `{}`: {error:#}",
                 self.id
@@ -442,18 +472,13 @@ impl ServerHandle {
         if !self.is_alive() {
             bail!("LSP server `{}` is not running", self.id);
         }
-        let result = wait_for_io(deadline, cancellation, write_message(&mut *writer, &value))
-            .await
-            .and_then(|result| result);
-        if result.is_err() {
-            // A cancelled write might already have sent part of a JSON-RPC frame.
-            self.alive.store(false, Ordering::SeqCst);
-            self.fail_pending("LSP connection closed after a failed write");
-            if let Some(mut child) = self.child.lock().unwrap().take() {
-                let _ = child.start_kill();
-            }
-        }
-        result
+        let mut write = FrameWrite {
+            server: self,
+            completed: false,
+        };
+        wait_for_io(deadline, cancellation, write_message(&mut *writer, &value)).await??;
+        write.completed = true;
+        Ok(())
     }
 
     fn fail_pending(&self, reason: &str) {
@@ -1313,6 +1338,41 @@ mod tests {
         .await
         .expect("the request must time out even when the writer stalls");
         assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
+        assert!(!handle.is_alive());
+        assert!(handle.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_partial_write_retires_the_connection() {
+        use tokio::io::AsyncReadExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (writer, mut reader) = tokio::io::duplex(32);
+        let handle = Arc::new(ServerHandle::new(
+            server_config(root.path()),
+            root.path().to_path_buf(),
+            Box::new(writer),
+            None,
+        ));
+        let task = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move {
+                handle
+                    .request(
+                        "textDocument/hover",
+                        json!({"text": "x".repeat(1024)}),
+                        Duration::from_secs(5),
+                        &CancellationToken::new(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), reader.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
         assert!(!handle.is_alive());
         assert!(handle.pending.lock().unwrap().is_empty());
     }
