@@ -522,8 +522,13 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         .await
         .expect("bind model stub");
     let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    // Consume the request body before streaming so consecutive turns can
+    // safely reuse the model connection.
     let routes = Router::new()
-        .route("/v1/chat/completions", post(model_reply))
+        .route(
+            "/v1/chat/completions",
+            post(|state: State<ModelReplies>, _: Json<Value>| model_reply(state)),
+        )
         .with_state(Arc::clone(&replies));
     let model_task = tokio::spawn(async move { axum::serve(listener, routes).await });
     let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
