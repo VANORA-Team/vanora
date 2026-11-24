@@ -3,6 +3,7 @@
 use super::*;
 
 pub(crate) struct SessionPicker {
+    pub(crate) remote: bool,
     pub(crate) items: Vec<SessionPickerItem>,
     /// The position in `items` of every row the picker shows, in display order. Rebuilt on open
     /// and whenever the query, scope, filters, sort or items change, never per frame.
@@ -64,6 +65,7 @@ impl SessionPicker {
         current_session: Option<SessionId>,
     ) -> Self {
         let mut picker = Self {
+            remote: false,
             filtered: Vec::new(),
             items,
             selected: 0,
@@ -79,6 +81,30 @@ impl SessionPicker {
         };
         picker.refilter();
         picker
+    }
+
+    pub(crate) fn new_remote(
+        items: Vec<SessionPickerItem>,
+        current_session: Option<SessionId>,
+    ) -> Self {
+        let mut picker = Self::new(items, None, current_session);
+        picker.remote = true;
+        if !picker.can_thread() {
+            picker.sort = SessionSort::Recent;
+            picker.refilter();
+        }
+        picker
+    }
+
+    pub(crate) fn can_thread(&self) -> bool {
+        !self.remote || self.items.iter().any(|item| item.parent_session.is_some())
+    }
+
+    pub(crate) fn toggle_sort(&mut self) {
+        self.sort = self.sort.toggle();
+        if self.sort == SessionSort::Threaded && !self.can_thread() {
+            self.sort = SessionSort::Recent;
+        }
     }
 
     /// Rebuilds `filtered` after the query, scope, filters, sort or items changed.

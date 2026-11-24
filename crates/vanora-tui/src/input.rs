@@ -3719,7 +3719,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
-        if keymap.matches(&key, keymap::SESSION_RENAME) {
+        if !picker.remote && keymap.matches(&key, keymap::SESSION_RENAME) {
             if let Some(item) = picker.filtered_item(picker.selected) {
                 let current_name = if item.name == "(unnamed)" {
                     String::new()
@@ -3739,14 +3739,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::None;
         }
         if keymap.matches(&key, keymap::SESSION_TOGGLE_SORT) {
-            picker.sort = picker.sort.toggle();
+            picker.toggle_sort();
             picker.refilter();
             picker.selected = 0;
             app.status = format!("Sorting sessions by {}", picker.sort.label());
             app.session_picker = Some(picker);
             return Action::None;
         }
-        if keymap.matches(&key, keymap::SESSION_TOGGLE_PATH) {
+        if !picker.remote && keymap.matches(&key, keymap::SESSION_TOGGLE_PATH) {
             picker.show_path = !picker.show_path;
             app.status = if picker.show_path {
                 "Showing session paths".to_owned()
@@ -3776,8 +3776,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         // Ctrl+Backspace is Pi's non-invasive alias: it deletes only while the query is empty, so
         // a search with text keeps the key as a backspace.
-        if keymap.matches(&key, keymap::SESSION_DELETE)
-            || (keymap.matches(&key, keymap::SESSION_DELETE_NONINVASIVE) && picker.query.is_empty())
+        if !picker.remote
+            && (keymap.matches(&key, keymap::SESSION_DELETE)
+                || (keymap.matches(&key, keymap::SESSION_DELETE_NONINVASIVE)
+                    && picker.query.is_empty()))
         {
             if let Some(item) = picker.filtered_item(picker.selected) {
                 picker.pending_delete = Some(item.id);
@@ -3800,7 +3802,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 picker.selected =
                     (picker.selected + 10).min(picker.filtered.len().saturating_sub(1));
             }
-            KeyCode::Tab => {
+            KeyCode::Tab if !picker.remote => {
                 picker.scope = picker.scope.toggle();
                 picker.refilter();
                 picker.selected = 0;

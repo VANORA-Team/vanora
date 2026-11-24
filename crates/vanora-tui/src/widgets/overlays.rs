@@ -962,6 +962,9 @@ fn runs_row(runs: Vec<RowRun>) -> Line<'static> {
 
 /// The title pi writes over the session list; the scope is named here instead of in the rows.
 fn session_picker_title(picker: &SessionPicker) -> &'static str {
+    if picker.remote {
+        return "Resume Session (Server)";
+    }
     match picker.scope {
         SessionScope::Current => "Resume Session (Current Folder)",
         SessionScope::All => "Resume Session (All)",
@@ -973,12 +976,18 @@ fn session_picker_title(picker: &SessionPicker) -> &'static str {
 fn session_picker_status_runs(picker: &SessionPicker) -> Vec<RowRun> {
     let active = |text: &str| row_run(Some("accent"), text);
     let inactive = |text: &str| row_run(Some("muted"), text);
-    let mut runs = match picker.scope {
-        SessionScope::Current => vec![active("◉ Current Folder"), inactive(" | ○ All")],
-        SessionScope::All => vec![inactive("○ Current Folder | "), active("◉ All")],
+    let mut runs = if picker.remote {
+        Vec::new()
+    } else {
+        match picker.scope {
+            SessionScope::Current => vec![active("◉ Current Folder"), inactive(" | ○ All")],
+            SessionScope::All => vec![inactive("○ Current Folder | "), active("◉ All")],
+        }
     };
     let name = if picker.named_only { "Named" } else { "All" };
-    runs.push(row_run(None, "  "));
+    if !runs.is_empty() {
+        runs.push(row_run(None, "  "));
+    }
     runs.push(inactive("Name: "));
     runs.push(active(name));
     runs.push(row_run(None, "  "));
@@ -1048,19 +1057,21 @@ fn session_picker_hint_runs(app: &App, picker: &SessionPicker, width: u16) -> [V
             Vec::new(),
         ];
     }
-    let first = [
-        (select_keys_display(&keymap), "select"),
-        (keys(keymap::INPUT_TAB), "scope"),
-        (keys(keymap::SESSION_TOGGLE_NAMED_FILTER), "named"),
-        (keys(keymap::SESSION_TOGGLE_PATH), "path"),
-        (keys(keymap::SESSION_TOGGLE_SORT), "sort"),
-        (keys(keymap::SESSION_DELETE), "delete"),
-    ];
-    let second = [
-        (keys(keymap::SELECT_CONFIRM), "open"),
-        (keys(keymap::SESSION_RENAME), "rename"),
-        (keys(keymap::SELECT_CANCEL), "cancel"),
-    ];
+    let mut first = vec![(select_keys_display(&keymap), "select")];
+    if !picker.remote {
+        first.push((keys(keymap::INPUT_TAB), "scope"));
+    }
+    first.push((keys(keymap::SESSION_TOGGLE_NAMED_FILTER), "named"));
+    if !picker.remote {
+        first.push((keys(keymap::SESSION_TOGGLE_PATH), "path"));
+    }
+    first.push((keys(keymap::SESSION_TOGGLE_SORT), "sort"));
+    let mut second = vec![(keys(keymap::SELECT_CONFIRM), "open")];
+    if !picker.remote {
+        first.push((keys(keymap::SESSION_DELETE), "delete"));
+        second.push((keys(keymap::SESSION_RENAME), "rename"));
+    }
+    second.push((keys(keymap::SELECT_CANCEL), "cancel"));
     [
         hint_step_runs(&first, width),
         hint_step_runs(&second, width),

@@ -1738,9 +1738,12 @@ pub async fn run() -> Result<()> {
                             );
                         }
                         Action::OpenResume => {
-                            let current_dir = tabs[active_tab].autocomplete_root.clone();
-                            let session_id = tabs[active_tab].session_id;
-                            let tab_id = tabs[active_tab].id;
+                            let tab = &tabs[active_tab];
+                            let current_dir = tab.autocomplete_root.clone();
+                            let session_id = tab
+                                .session_id
+                                .or_else(|| tab.remote_session_id.as_deref()?.parse().ok());
+                            let tab_id = tab.id;
                             handle_tui_resume_command(
                                 &mut tabs[active_tab].app,
                                 tab_id,

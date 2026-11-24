@@ -530,7 +530,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                 tab.id,
                 source,
                 tab.autocomplete_root.clone(),
-                tab.session_id,
+                tab.session_id
+                    .or_else(|| tab.remote_session_id.as_deref()?.parse().ok()),
                 ctx.event_tx,
                 prompt,
             )

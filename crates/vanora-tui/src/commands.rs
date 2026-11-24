@@ -739,7 +739,11 @@ pub(crate) fn open_session_picker(
         report_resume_error(app, "No saved sessions found");
         return;
     }
-    app.session_picker = Some(SessionPicker::new(items, current_dir, current_session));
+    app.session_picker = Some(if app.remote_access.is_some() {
+        SessionPicker::new_remote(items, current_session)
+    } else {
+        SessionPicker::new(items, current_dir, current_session)
+    });
     app.status = "Resume session".to_owned();
 }
 
@@ -874,13 +878,14 @@ fn request_remote_session_picker(
                                 name: item
                                     .session_name
                                     .clone()
+                                    .or(item.first_message_preview)
                                     .unwrap_or_else(|| "(unnamed)".to_owned()),
                                 display_name: item.session_name,
                                 entries: item.entry_count,
                                 cwd: None,
-                                last_message_at_ms: Some(item.created_at_ms),
+                                last_message_at_ms: item.last_message_at_ms,
                                 path: None,
-                                parent_session: None,
+                                parent_session: item.parent_session,
                             })
                     })
                     .collect::<Vec<_>>()
