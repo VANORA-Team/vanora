@@ -1438,12 +1438,22 @@ fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
             .append(
                 session.id,
                 "message",
-                json!({"role": "user", "content": name}),
+                json!({"type": "user", "payload": name}),
             )
             .unwrap();
         store.set_display_name(session.id, name).unwrap();
         created.push(session.id);
     }
+    let empty = store
+        .create(vanora_core::SessionMetadata::default())
+        .unwrap();
+    let setup_only = store
+        .create_with_id(
+            SessionId::new(),
+            vanora_core::SessionMetadata::new(json!({"name": "Named but empty"})),
+            Some(("model_change".into(), json!({"modelId": "gpt-4o-mini"}))),
+        )
+        .unwrap();
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut app = test_app();
@@ -1472,8 +1482,17 @@ fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
 
     let picker = app.session_picker.as_ref().expect("the picker opens");
     let summaries = store.list_sessions().unwrap();
-    assert_eq!(picker.items.len(), summaries.len());
-    for summary in &summaries {
+    assert_eq!(picker.items.len(), created.len());
+    assert!(
+        picker
+            .items
+            .iter()
+            .all(|item| item.id != empty.id && item.id != setup_only.id)
+    );
+    for summary in summaries
+        .iter()
+        .filter(|summary| created.contains(&summary.id))
+    {
         let item = picker
             .items
             .iter()

@@ -765,6 +765,7 @@ fn request_session_picker(
                 .map(|summaries| {
                     summaries
                         .into_iter()
+                        .filter(|summary| summary.last_message_at_ms.is_some())
                         .map(|summary| SessionPickerItem {
                             id: summary.id,
                             name: summary
@@ -868,7 +869,9 @@ fn request_remote_session_picker(
             .map(|items| {
                 items
                     .into_iter()
-                    .filter(|item| item.archived_at_ms.is_none())
+                    .filter(|item| {
+                        item.archived_at_ms.is_none() && item.last_message_at_ms.is_some()
+                    })
                     .filter_map(|item| {
                         item.session_id
                             .parse::<SessionId>()
