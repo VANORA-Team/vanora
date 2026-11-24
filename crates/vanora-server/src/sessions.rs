@@ -356,17 +356,16 @@ pub struct SessionSupervisor {
     finished_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutting_down: Arc<AtomicBool>,
     rpc_request_store: Option<RpcRequestStoreFactory>,
-    model_scope_defaults: Option<Arc<ScopedModelDefaults>>,
+    model_scope_defaults: Option<Arc<vanora_core::ScopedModelDefaults>>,
 }
 
 impl SessionSupervisor {
     fn with_rpc_request_store(database_path: PathBuf, user_settings: PathBuf) -> Self {
         Self {
             rpc_request_store: Some(RpcRequestStoreFactory::new(database_path)),
-            model_scope_defaults: Some(Arc::new(ScopedModelDefaults {
-                path: user_settings,
-                saved: RwLock::new(None),
-            })),
+            model_scope_defaults: Some(Arc::new(vanora_core::ScopedModelDefaults::new(
+                user_settings,
+            ))),
             ..Self::default()
         }
     }
@@ -989,31 +988,6 @@ fn cursor_control_event(cursor: u64, event_type: &'static str) -> PublishedSessi
     }
 }
 
-/// Persistence-aware manager for all sessions available to one server.
-///
-/// The last saved user model scope, shared by all workers of this server.
-pub(crate) struct ScopedModelDefaults {
-    path: PathBuf,
-    pub(crate) saved: RwLock<Option<Vec<vanora_core::ScopedModel>>>,
-}
-
-impl ScopedModelDefaults {
-    pub(crate) fn save(&self, models: &[vanora_core::ScopedModel]) -> Result<()> {
-        // Keep the synced user file and future session defaults in the same write order.
-        let mut saved = write_lock(&self.saved);
-        if models.is_empty() {
-            vanora_core::clear_enabled_models_at(&self.path)?;
-        } else {
-            vanora_core::persist_enabled_models_at(
-                &self.path,
-                &vanora_core::scoped_model_patterns(models),
-            )?;
-        }
-        *saved = Some(models.to_vec());
-        Ok(())
-    }
-}
-
 /// Workers are opened lazily when a client attaches. Every worker resumes the
 /// selected branch from the same project store; newly created sessions inherit
 /// the server's startup provider and tool configuration.
@@ -1147,9 +1121,9 @@ impl SessionManager {
             config.auto_resize_images = enabled;
         }
         if let Some(defaults) = &self.supervisor.model_scope_defaults
-            && let Some(models) = read_lock(&defaults.saved).as_ref()
+            && let Some(models) = defaults.saved()
         {
-            config.scoped_models = models.clone();
+            config.scoped_models = models;
         }
         config
     }

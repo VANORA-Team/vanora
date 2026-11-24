@@ -1,7 +1,7 @@
 //! Pi-style stdio JSONL frontend for the shared Vanora session runtime.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     io::{self, BufRead, Write},
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
@@ -12,7 +12,8 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::session_rpc::{
-    SessionHistoryFormat, reload_workspace_response, session_history_response,
+    SessionHistoryFormat, model_scope_changed_event, model_scope_read_response,
+    reload_workspace_response, replace_session_model_scope, session_history_response,
     session_runtime_response, session_tree_change_event, session_tree_mutation_response,
 };
 use vanora_core::{
@@ -20,16 +21,16 @@ use vanora_core::{
     CancellationToken, InteractionEvent, InteractionIdAllocator, InteractionReceiver,
     InteractionRequest, ManualCompactionResult, ModelCycleDirection, PromptBehavior,
     PromptTemplates, QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle,
-    RunConfig, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionStore,
-    SkillCatalog, TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
-    parse_image_contents,
+    RunConfig, ScopedModel, ScopedModelDefaults, SessionForkPosition, SessionId, SessionNameHandle,
+    SessionReadHandle, SessionStore, SkillCatalog, TaskCompletionNotificationMode, ThinkingLevel,
+    ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::commands::{is_known_input_record_type, unknown_record_correlation};
 use vanora_protocol::{
     CompactResult, InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponse,
     PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand, RpcCycleDirection,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcScopedModel, RpcThinkingLevel,
     StreamingBehavior, SwitchSessionResult, parse_input_record, serialize_jsonl_record,
 };
 
@@ -152,6 +153,9 @@ struct RpcModelSnapshot {
     active_model: Mutex<Option<serde_json::Value>>,
     models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
     thinking_levels: Option<std::result::Result<Vec<String>, String>>,
+    scoped_models: Vec<RpcScopedModel>,
+    startup_scoped_models: Vec<ScopedModel>,
+    model_scope_defaults: Option<Arc<ScopedModelDefaults>>,
 }
 
 impl RpcModelSnapshot {
@@ -166,12 +170,20 @@ impl RpcModelSnapshot {
     }
 
     fn refresh_active(&mut self, agent: &AgentSession) {
+        self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
         self.remember_model(agent.model_info().ok());
         self.thinking_levels = Some(
             agent
                 .available_thinking_levels()
                 .map_err(|error| format!("{error:#}")),
         );
+    }
+
+    fn default_scoped_models(&self) -> Vec<ScopedModel> {
+        self.model_scope_defaults
+            .as_deref()
+            .and_then(ScopedModelDefaults::saved)
+            .unwrap_or_else(|| self.startup_scoped_models.clone())
     }
 
     fn remember_model(&self, model: Option<serde_json::Value>) {
@@ -243,8 +255,85 @@ fn write_response(output: &Output, response: RpcResponse) -> Result<()> {
     write_record(output, &RpcOutputRecord::Response(response))
 }
 
+struct PendingModelScope {
+    id: Option<String>,
+    models: Vec<RpcScopedModel>,
+    save_default: bool,
+}
+
+fn defer_model_scope_update(
+    output: &Output,
+    pending: &mut VecDeque<PendingModelScope>,
+    update: PendingModelScope,
+) -> Result<()> {
+    if pending.len() == 32 {
+        return write_failure(
+            output,
+            update.id,
+            vanora_protocol::COMMAND_SET_SCOPED_MODELS,
+            "too many queued session requests",
+        );
+    }
+    pending.push_back(update);
+    Ok(())
+}
+
+async fn apply_model_scope_update(
+    agent: &mut AgentSession,
+    model_snapshot: &mut RpcModelSnapshot,
+    output: &Output,
+    update: PendingModelScope,
+) -> Result<()> {
+    let command = vanora_protocol::COMMAND_SET_SCOPED_MODELS;
+    let PendingModelScope {
+        id,
+        models,
+        save_default,
+    } = update;
+    let result = replace_session_model_scope(
+        agent,
+        model_snapshot.models.as_ref(),
+        &models,
+        save_default,
+        model_snapshot.model_scope_defaults.as_ref(),
+    )
+    .await;
+    match result {
+        Ok(changed) => {
+            if changed {
+                model_snapshot.scoped_models = models;
+                write_record(
+                    output,
+                    &RpcOutputRecord::Event(model_scope_changed_event(
+                        &model_snapshot.scoped_models,
+                    )),
+                )?;
+            }
+            write_response(output, RpcResponse::success(id, command, None))
+        }
+        Err(error) => write_failure(output, id, command, format!("{error:#}")),
+    }
+}
+
+async fn flush_model_scope_updates(
+    agent: &mut AgentSession,
+    model_snapshot: &mut RpcModelSnapshot,
+    output: &Output,
+    pending: &mut VecDeque<PendingModelScope>,
+) -> Result<()> {
+    while let Some(update) = pending.pop_front() {
+        apply_model_scope_update(agent, model_snapshot, output, update).await?;
+    }
+    Ok(())
+}
+
 fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Option<RpcResponse> {
     match command {
+        RpcCommand::GetScopedModels { id } => Some(model_scope_read_response(
+            id.clone(),
+            &snapshot.scoped_models,
+            snapshot.models.as_ref(),
+        )),
         RpcCommand::GetAvailableModels { id } => Some(match snapshot.models.as_ref() {
             Some(Ok(models)) => RpcResponse::success(
                 id.clone(),
@@ -326,12 +415,14 @@ fn resolve_switch_target(session_path: &str) -> Result<SwitchTarget> {
 async fn prepare_switched_agent(
     context: &SessionSwitchContext,
     target: &SwitchTarget,
+    scoped_models: Vec<ScopedModel>,
 ) -> Result<AgentSession> {
     let snapshot = target
         .store
         .load(target.id)
         .with_context(|| format!("load Vanora session {}", target.id))?;
-    let config = vanora_core::restore_session_run_config(&context.config, &snapshot).await?;
+    let mut config = vanora_core::restore_session_run_config(&context.config, &snapshot).await?;
+    config.scoped_models = scoped_models;
     let mut agent = AgentSession::resume(config, target.store.clone(), target.id)?;
     if context.session_search_enabled {
         agent.enable_session_search();
@@ -363,8 +454,9 @@ async fn complete_switch_session(
     id: Option<String>,
     target: &SwitchTarget,
     cancelled: bool,
+    scoped_models: Vec<ScopedModel>,
 ) -> Result<bool> {
-    let new_agent = match prepare_switched_agent(context, target).await {
+    let new_agent = match prepare_switched_agent(context, target, scoped_models).await {
         Ok(agent) => agent,
         Err(error) => {
             write_failure(output, id, "switch_session", format!("{error:#}"))?;
@@ -400,6 +492,7 @@ async fn respond_switch_session(
     output: &Output,
     id: Option<String>,
     session_path: &str,
+    scoped_models: Vec<ScopedModel>,
 ) -> Result<bool> {
     let target = match resolve_switch_target(session_path) {
         Ok(target) => target,
@@ -408,7 +501,7 @@ async fn respond_switch_session(
             return Ok(false);
         }
     };
-    complete_switch_session(agent, context, output, id, &target, false).await
+    complete_switch_session(agent, context, output, id, &target, false, scoped_models).await
 }
 
 fn write_export_html_response(
@@ -861,21 +954,26 @@ fn respond_new_session(
     id: Option<String>,
     parent_session: Option<String>,
     queue_updates: &QueueUpdateEmitter,
+    model_snapshot: &mut RpcModelSnapshot,
 ) -> Result<()> {
     let result = agent.new_session(parent_session.as_deref());
     queue_updates.emit_if_changed(output, false)?;
     match result {
-        Ok(_) => write_response(
-            output,
-            RpcResponse::success(
-                id,
-                "new_session",
-                Some(serde_json::to_value(vanora_protocol::NewSessionResult {
-                    cancelled: false,
-                    session_id: agent.session_id().map(|session_id| session_id.to_string()),
-                })?),
-            ),
-        ),
+        Ok(_) => {
+            agent.set_scoped_models(model_snapshot.default_scoped_models());
+            model_snapshot.refresh_active(agent);
+            write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "new_session",
+                    Some(serde_json::to_value(vanora_protocol::NewSessionResult {
+                        cancelled: false,
+                        session_id: agent.session_id().map(|session_id| session_id.to_string()),
+                    })?),
+                ),
+            )
+        }
         Err(error) => write_failure(output, id, "new_session", format!("{error:#}")),
     }
 }
@@ -886,7 +984,16 @@ pub async fn run(
     switch_context: SessionSwitchContext,
     relay: Option<&crate::relay::RelaySession>,
 ) -> Result<()> {
-    let mut model_snapshot = RpcModelSnapshot::default();
+    let mut model_snapshot = RpcModelSnapshot {
+        startup_scoped_models: agent.scoped_models().to_vec(),
+        model_scope_defaults: switch_context
+            .config
+            .agent_user_dir
+            .parent()
+            .map(|directory| Arc::new(ScopedModelDefaults::new(directory.join("settings.json")))),
+        ..RpcModelSnapshot::default()
+    };
+    let mut deferred_model_scope = VecDeque::new();
     model_snapshot.refresh(agent).await;
     let mut queue = agent.queue_handle();
     let mut queue_updates = QueueUpdateEmitter::new(queue.clone());
@@ -905,8 +1012,15 @@ pub async fn run(
             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
                 let turn = if let RpcCommand::SwitchSession { id, session_path } = command {
-                    if respond_switch_session(agent, &switch_context, &output, id, &session_path)
-                        .await?
+                    if respond_switch_session(
+                        agent,
+                        &switch_context,
+                        &output,
+                        id,
+                        &session_path,
+                        model_snapshot.default_scoped_models(),
+                    )
+                    .await?
                     {
                         queue = agent.queue_handle();
                         queue_updates = QueueUpdateEmitter::new(queue.clone());
@@ -923,7 +1037,7 @@ pub async fn run(
                 } = command
                 {
                     let bash_executor = agent.rpc_bash_execution_handle();
-                    if run_compact(CliRunCompactParams {
+                    let compact_eof = run_compact(CliRunCompactParams {
                         agent,
                         queue: &queue,
                         id,
@@ -936,9 +1050,17 @@ pub async fn run(
                         bash_executor,
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
+                        deferred_model_scope: &mut deferred_model_scope,
                     })
-                    .await?
-                    {
+                    .await?;
+                    flush_model_scope_updates(
+                        agent,
+                        &mut model_snapshot,
+                        &output,
+                        &mut deferred_model_scope,
+                    )
+                    .await?;
+                    if compact_eof {
                         break;
                     }
                     session_reader = agent.session_read_handle();
@@ -1042,6 +1164,7 @@ pub async fn run(
                     bash_executor,
                     input_sender: input_sender.clone(),
                     input: &mut input_receiver,
+                    deferred_model_scope: &mut deferred_model_scope,
                     model_snapshot: &model_snapshot,
                     notification_mode: switch_context.task_completion_notification_mode,
                     relay,
@@ -1051,6 +1174,15 @@ pub async fn run(
                 agent.clear_interaction_client();
                 let (eof, new_session, manual_compaction, pending_session_switch) = turn_result?;
                 model_snapshot.refresh_active(agent);
+                // Apply settings to the outgoing session before honoring any
+                // requested session switch.
+                flush_model_scope_updates(
+                    agent,
+                    &mut model_snapshot,
+                    &output,
+                    &mut deferred_model_scope,
+                )
+                .await?;
                 if let Some(new_session) = new_session {
                     respond_new_session(
                         agent,
@@ -1058,6 +1190,7 @@ pub async fn run(
                         new_session.id,
                         new_session.parent_session,
                         &queue_updates,
+                        &mut model_snapshot,
                     )?;
                 }
                 if let Some(manual_compaction) = manual_compaction {
@@ -1075,7 +1208,15 @@ pub async fn run(
                         bash_executor,
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
+                        deferred_model_scope: &mut deferred_model_scope,
                     })
+                    .await?;
+                    flush_model_scope_updates(
+                        agent,
+                        &mut model_snapshot,
+                        &output,
+                        &mut deferred_model_scope,
+                    )
                     .await?;
                     if compact_eof {
                         break;
@@ -1089,6 +1230,7 @@ pub async fn run(
                         pending_session_switch.id,
                         &pending_session_switch.target,
                         true,
+                        model_snapshot.default_scoped_models(),
                     )
                     .await?
                 {
@@ -1230,6 +1372,7 @@ struct CliRunCompactParams<'a> {
     bash_executor: RpcBashExecutionHandle,
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
+    deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
 }
 
 async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
@@ -1246,6 +1389,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         bash_executor,
         input_sender,
         input,
+        deferred_model_scope,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
     let mut event_mapper = PiJsonEventMapper::default();
@@ -1331,6 +1475,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                         | RpcCommand::GetSessionStats { .. }
                         | RpcCommand::GetCommands { .. }
                         | RpcCommand::GetAvailableModels { .. }
+                        | RpcCommand::GetScopedModels { .. }
                         | RpcCommand::GetAvailableThinkingLevels { .. }
                     )))) => {
                         let response = model_read_response(&command, model_snapshot).or_else(|| {
@@ -1346,6 +1491,9 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                             )
                         }).expect("matched session read command");
                         write_response(output, response)?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::SetScopedModels { id, models, save_default }))) => {
+                        defer_model_scope_update(output, deferred_model_scope, PendingModelScope { id, models, save_default })?;
                     }
                     Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
                         write_failure(
@@ -1414,13 +1562,29 @@ async fn handle_idle_command(
     model_snapshot: &mut RpcModelSnapshot,
 ) -> Result<()> {
     match command {
-        command @ (RpcCommand::GetScopedModels { .. } | RpcCommand::SetScopedModels { .. }) => {
-            write_failure(
+        command @ RpcCommand::GetScopedModels { .. } => {
+            model_snapshot.refresh(agent).await;
+            write_response(
                 output,
-                command.id().map(str::to_owned),
-                command.command_name(),
-                "model scope RPC commands require a server session",
+                model_read_response(&command, model_snapshot).expect("model scope read command"),
             )
+        }
+        RpcCommand::SetScopedModels {
+            id,
+            models,
+            save_default,
+        } => {
+            apply_model_scope_update(
+                agent,
+                model_snapshot,
+                output,
+                PendingModelScope {
+                    id,
+                    models,
+                    save_default,
+                },
+            )
+            .await
         }
         RpcCommand::Steer {
             id,
@@ -1670,9 +1834,14 @@ async fn handle_idle_command(
             let reader = agent.session_read_handle();
             write_export_html_response(output, id, output_path.as_deref(), reader.as_ref())
         }
-        RpcCommand::NewSession { id, parent_session } => {
-            respond_new_session(agent, output, id, parent_session, queue_updates)
-        }
+        RpcCommand::NewSession { id, parent_session } => respond_new_session(
+            agent,
+            output,
+            id,
+            parent_session,
+            queue_updates,
+            model_snapshot,
+        ),
         RpcCommand::Fork { id, entry_id } => {
             let entry_id = match entry_id.parse::<vanora_core::EntryId>() {
                 Ok(entry_id) => entry_id,
@@ -1770,6 +1939,7 @@ struct CliRunTurnParams<'a> {
     bash_executor: RpcBashExecutionHandle,
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
+    deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
     relay: Option<&'a crate::relay::RelaySession>,
@@ -1819,6 +1989,7 @@ async fn run_turn(
         bash_executor,
         input_sender,
         input,
+        deferred_model_scope,
         model_snapshot,
         notification_mode,
         relay,
@@ -1923,6 +2094,7 @@ async fn run_turn(
                                     cancellation: &cancellation,
                                     abort_ids: &mut abort_ids,
                                     model_snapshot,
+                                    deferred_model_scope,
                                     pending_switch: &pending_switch,
                                 }).await?;
                                 if (is_new_session && new_session.is_some())
@@ -2021,6 +2193,7 @@ struct CliHandleRunningCommandParams<'a> {
     cancellation: &'a CancellationToken,
     abort_ids: &'a mut Vec<Option<String>>,
     model_snapshot: &'a RpcModelSnapshot,
+    deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     pending_switch: &'a vanora_core::PendingSwitchHandle,
 }
 
@@ -2097,17 +2270,27 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         cancellation,
         abort_ids,
         model_snapshot,
+        deferred_model_scope,
         pending_switch,
     } = params;
     match command {
-        command @ (RpcCommand::GetScopedModels { .. } | RpcCommand::SetScopedModels { .. }) => {
-            write_failure(
-                output,
-                command.id().map(str::to_owned),
-                command.command_name(),
-                "model scope RPC commands require a server session",
-            )
-        }
+        command @ RpcCommand::GetScopedModels { .. } => write_response(
+            output,
+            model_read_response(&command, model_snapshot).expect("model scope read command"),
+        ),
+        RpcCommand::SetScopedModels {
+            id,
+            models,
+            save_default,
+        } => defer_model_scope_update(
+            output,
+            deferred_model_scope,
+            PendingModelScope {
+                id,
+                models,
+                save_default,
+            },
+        ),
         RpcCommand::ReplyInteraction {
             id,
             interaction_id,

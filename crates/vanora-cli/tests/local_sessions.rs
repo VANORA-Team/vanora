@@ -1049,6 +1049,115 @@ async fn rpc_switch_session_cancels_an_active_run_before_switching() {
 }
 
 #[tokio::test]
+async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
+    let project = TestProject::new();
+    let model_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = model_listener.local_addr().unwrap();
+    let models_path = project.write_model_config_at(&format!("http://{address}/v1"));
+    let mut child = project.spawn_rpc(&["--no-session"], &models_path);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdin
+        .write_all(b"{\"type\":\"prompt\",\"id\":\"hold\",\"message\":\"hold this turn\"}\n")
+        .await
+        .unwrap();
+    let (held_request, _) = tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = json!([{
+        "provider": PROVIDER,
+        "modelId": MODEL,
+        "thinkingLevel": "off",
+    }]);
+    stdin.write_all(format!(
+        "{}\n{}\n",
+        json!({"type": "set_scoped_models", "id": "save", "models": scope, "saveDefault": true}),
+        json!({"type": "get_scoped_models", "id": "while-running"}),
+    ).as_bytes()).await.unwrap();
+
+    let during = read_scoped_rpc_response(&mut stdout, "while-running").await;
+    assert_eq!(during["data"]["models"], json!([]));
+    assert!(
+        during["data"]["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| {
+                model["provider"] == PROVIDER
+                    && model["id"] == MODEL
+                    && model.get("baseUrl").is_none()
+                    && model.get("headers").is_none()
+            })
+    );
+    let settings = project.1.join(".vanora/settings.json");
+    assert!(vanora_core::read_settings_value_at(&settings).unwrap()["enabledModels"].is_null());
+
+    stdin
+        .write_all(b"{\"type\":\"abort\",\"id\":\"abort\"}\n")
+        .await
+        .unwrap();
+    let save = read_scoped_rpc_response(&mut stdout, "save").await;
+    assert_eq!(save["success"], true, "{save}");
+    assert_eq!(
+        vanora_core::read_settings_value_at(&settings).unwrap()["enabledModels"],
+        json!([format!("{PROVIDER}/{MODEL}:off")]),
+    );
+    drop(held_request);
+
+    stdin
+        .write_all(
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"type": "get_scoped_models", "id": "settled"}),
+                json!({"type": "set_scoped_models", "id": "clear-session", "models": []}),
+                json!({"type": "new_session", "id": "new"}),
+                json!({"type": "get_scoped_models", "id": "new-defaults"}),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_scoped_rpc_response(&mut stdout, "settled").await["data"]["models"],
+        scope
+    );
+    let new = read_scoped_rpc_response(&mut stdout, "new").await;
+    assert_eq!(new["success"], true, "{new}");
+    assert_eq!(
+        read_scoped_rpc_response(&mut stdout, "new-defaults").await["data"]["models"],
+        scope
+    );
+    drop(stdin);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+async fn read_scoped_rpc_response(
+    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = stdout.next_line().await.unwrap().expect("JSONL RPC record");
+            let record: Value = serde_json::from_str(&line).unwrap();
+            if record["type"] == "response" && record["id"] == id {
+                return record;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing JSONL response for {id}"))
+}
+
+#[tokio::test]
 async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     let project = TestProject::new();
     let store = project.store();

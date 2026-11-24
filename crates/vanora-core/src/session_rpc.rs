@@ -49,6 +49,110 @@ impl SessionHistoryFormat {
     }
 }
 
+/// Public model metadata for a remote catalog and shared model scope reads.
+pub fn public_model_info(mut model: Value) -> Value {
+    const PUBLIC_FIELDS: &[&str] = &[
+        "provider",
+        "id",
+        "name",
+        "api",
+        "modelSpeed",
+        "supportsFast",
+        "reasoning",
+        "thinkingLevelMap",
+        "input",
+        "contextWindow",
+        "maxTokens",
+        "cost",
+        "promptCache",
+        "inputLimits",
+    ];
+    let Some(object) = model.as_object_mut() else {
+        return Value::Null;
+    };
+    object.retain(|field, _| PUBLIC_FIELDS.contains(&field.as_str()));
+    model
+}
+
+/// Serve the current scope from the snapshot a frontend can read during a turn.
+pub fn model_scope_read_response(
+    id: Option<String>,
+    models: &[vanora_protocol::RpcScopedModel],
+    catalog: Option<&std::result::Result<Vec<Value>, String>>,
+) -> RpcResponse {
+    let command = vanora_protocol::COMMAND_GET_SCOPED_MODELS;
+    match catalog {
+        Some(Ok(available)) => {
+            let available = available
+                .iter()
+                .cloned()
+                .map(public_model_info)
+                .collect::<Vec<_>>();
+            RpcResponse::success(
+                id,
+                command,
+                Some(json!({ "models": models, "available": available })),
+            )
+        }
+        Some(Err(error)) => RpcResponse::failure(id, command, error),
+        None => RpcResponse::failure(id, command, "model catalog is not initialized"),
+    }
+}
+
+/// Validate and apply an ordered scope against the current session catalog.
+/// Persisting the default must succeed before the active scope changes.
+pub async fn replace_session_model_scope(
+    session: &mut crate::AgentSession,
+    catalog: Option<&std::result::Result<Vec<Value>, String>>,
+    models: &[vanora_protocol::RpcScopedModel],
+    save_default: bool,
+    defaults: Option<&std::sync::Arc<crate::ScopedModelDefaults>>,
+) -> Result<bool> {
+    use std::collections::HashSet;
+    anyhow::ensure!(models.len() <= 4_096, "model scope exceeds 4096 entries");
+    if !models.is_empty() {
+        let available = catalog
+            .context("model catalog is not initialized")?
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let identities = available
+            .iter()
+            .filter_map(|model| Some((model["provider"].as_str()?, model["id"].as_str()?)))
+            .collect::<HashSet<_>>();
+        let mut seen = HashSet::new();
+        for model in models {
+            let key = (model.provider.as_str(), model.model_id.as_str());
+            anyhow::ensure!(
+                identities.contains(&key),
+                "model is unavailable on this session's Core"
+            );
+            anyhow::ensure!(seen.insert(key), "model scope contains a duplicate model");
+        }
+    }
+
+    let scope = models.iter().cloned().map(Into::into).collect::<Vec<_>>();
+    if save_default {
+        let defaults = defaults
+            .cloned()
+            .context("host model defaults are unavailable")?;
+        let saved_scope = scope.clone();
+        tokio::task::spawn_blocking(move || defaults.save(&saved_scope)).await??;
+    }
+    let changed = session.scoped_models() != scope;
+    if changed {
+        session.set_scoped_models(scope);
+    }
+    Ok(changed)
+}
+
+/// Build the event shared by JSONL and WebSocket scope observers.
+pub fn model_scope_changed_event(models: &[vanora_protocol::RpcScopedModel]) -> Value {
+    json!({
+        "type": vanora_protocol::EVENT_SCOPED_MODELS_CHANGED,
+        "models": models,
+    })
+}
+
 /// Run a session tree mutation through the shared runtime.
 pub async fn session_tree_mutation_response(
     command: &RpcCommand,

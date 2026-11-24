@@ -81,6 +81,44 @@ pub fn scoped_model_patterns(models: &[ScopedModel]) -> Vec<String> {
         .collect()
 }
 
+/// The current user's saved scope, shared by a frontend's session constructors.
+pub struct ScopedModelDefaults {
+    path: std::path::PathBuf,
+    saved: std::sync::RwLock<Option<Vec<ScopedModel>>>,
+}
+
+impl ScopedModelDefaults {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            saved: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Return the last scope saved by this frontend, including an explicit clear.
+    pub fn saved(&self) -> Option<Vec<ScopedModel>> {
+        self.saved
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn save(&self, models: &[ScopedModel]) -> anyhow::Result<()> {
+        // Keep the synced user file and future session defaults in the same write order.
+        let mut saved = self
+            .saved
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if models.is_empty() {
+            crate::clear_enabled_models_at(&self.path)?;
+        } else {
+            crate::persist_enabled_models_at(&self.path, &scoped_model_patterns(models))?;
+        }
+        *saved = Some(models.to_vec());
+        Ok(())
+    }
+}
+
 /// Classification of a model scope warning.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelScopeDiagnosticCode {

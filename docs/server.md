@@ -871,6 +871,11 @@ host's `enabledModels` for future sessions. Saving an empty array removes
 that user setting. A writable session grant can change the current session's
 scope and a view-only grant cannot edit it.
 
+The same model scope commands are available over JSONL with `vanora --mode
+rpc`. In either transport, reads during a model turn return the applied
+scope and writes wait for the turn to release the session. JSONL saves use
+the current user's `enabledModels` setting.
+
 ## Model request image resizing
 
 `get_state` and session snapshots report `autoResizeImages`, the active Core

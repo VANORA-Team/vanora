@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::{HashSet, VecDeque, hash_map::Entry},
+    collections::{VecDeque, hash_map::Entry},
     num::NonZeroUsize,
     sync::Arc,
     sync::Mutex,
@@ -12,9 +12,10 @@ use std::{
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
 use vanora_core::session_rpc::{
-    SessionHistoryFormat, is_session_runtime_request, reload_workspace_response,
-    session_history_response, session_runtime_response, session_tree_change_event,
-    session_tree_mutation_response,
+    SessionHistoryFormat, is_session_runtime_request, model_scope_changed_event,
+    model_scope_read_response, public_model_info, reload_workspace_response,
+    replace_session_model_scope, session_history_response, session_runtime_response,
+    session_tree_change_event, session_tree_mutation_response,
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
@@ -55,7 +56,7 @@ struct RpcModelSnapshot {
     models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
     thinking_levels: Option<std::result::Result<Vec<String>, String>>,
     scoped_models: Vec<vanora_protocol::RpcScopedModel>,
-    model_scope_defaults: Option<Arc<crate::sessions::ScopedModelDefaults>>,
+    model_scope_defaults: Option<Arc<vanora_core::ScopedModelDefaults>>,
 }
 
 impl RpcModelSnapshot {
@@ -235,57 +236,13 @@ fn emit_compaction_event(
     Ok(())
 }
 
-/// Remove server-side provider configuration from model data sent to remote
-/// clients. These fields are enough for session display and model controls.
-fn public_model_info(model: serde_json::Value) -> serde_json::Value {
-    const PUBLIC_FIELDS: &[&str] = &[
-        "provider",
-        "id",
-        "name",
-        "api",
-        "modelSpeed",
-        "supportsFast",
-        "reasoning",
-        "thinkingLevelMap",
-        "input",
-        "contextWindow",
-        "maxTokens",
-        "cost",
-        "promptCache",
-        "inputLimits",
-    ];
-
-    let Some(object) = model.as_object() else {
-        return serde_json::Value::Null;
-    };
-    let mut public = serde_json::Map::new();
-    for field in PUBLIC_FIELDS {
-        if let Some(value) = object.get(*field) {
-            public.insert((*field).to_owned(), value.clone());
-        }
-    }
-    serde_json::Value::Object(public)
-}
-
 fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Option<RpcResponse> {
     match command {
-        RpcCommand::GetScopedModels { id } => Some(match snapshot.models.as_ref() {
-            Some(Ok(available)) => RpcResponse::success(
-                id.clone(),
-                vanora_protocol::COMMAND_GET_SCOPED_MODELS,
-                Some(json!({ "models": snapshot.scoped_models, "available": available })),
-            ),
-            Some(Err(error)) => RpcResponse::failure(
-                id.clone(),
-                vanora_protocol::COMMAND_GET_SCOPED_MODELS,
-                error,
-            ),
-            None => RpcResponse::failure(
-                id.clone(),
-                vanora_protocol::COMMAND_GET_SCOPED_MODELS,
-                "model catalog is not initialized",
-            ),
-        }),
+        RpcCommand::GetScopedModels { id } => Some(model_scope_read_response(
+            id.clone(),
+            &snapshot.scoped_models,
+            snapshot.models.as_ref(),
+        )),
         RpcCommand::GetAvailableModels { id } => Some(match snapshot.models.as_ref() {
             Some(Ok(models)) => RpcResponse::success(
                 id.clone(),
@@ -480,7 +437,7 @@ fn defer_runtime_request(
 pub(crate) struct SessionWorkerOptions {
     pub(crate) operation_gate: Arc<Semaphore>,
     pub(crate) retirement: Option<SessionWorkerRetirement>,
-    pub(crate) model_scope_defaults: Option<Arc<crate::sessions::ScopedModelDefaults>>,
+    pub(crate) model_scope_defaults: Option<Arc<vanora_core::ScopedModelDefaults>>,
 }
 
 pub(crate) async fn run_worker(
@@ -2473,44 +2430,19 @@ async fn replace_model_scope(
     models: Vec<vanora_protocol::RpcScopedModel>,
     save_default: bool,
 ) -> Result<()> {
-    anyhow::ensure!(models.len() <= 4_096, "model scope exceeds 4096 entries");
-    if !models.is_empty() {
-        let available = snapshot
-            .models
-            .as_ref()
-            .context("model catalog is not initialized")?
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let identities = available
-            .iter()
-            .filter_map(|model| Some((model["provider"].as_str()?, model["id"].as_str()?)))
-            .collect::<HashSet<_>>();
-        let mut seen = HashSet::new();
-        for model in &models {
-            let key = (model.provider.as_str(), model.model_id.as_str());
-            anyhow::ensure!(
-                identities.contains(&key),
-                "model is unavailable on this session's Core"
-            );
-            anyhow::ensure!(seen.insert(key), "model scope contains a duplicate model");
-        }
-    }
-    let scope = models.iter().cloned().map(Into::into).collect::<Vec<_>>();
-    if save_default {
-        let defaults = snapshot
-            .model_scope_defaults
-            .clone()
-            .context("host model defaults are unavailable")?;
-        let saved_scope = scope.clone();
-        tokio::task::spawn_blocking(move || defaults.save(&saved_scope)).await??;
-    }
-    if agent.scoped_models() != scope {
-        agent.set_scoped_models(scope);
+    if replace_session_model_scope(
+        agent,
+        snapshot.models.as_ref(),
+        &models,
+        save_default,
+        snapshot.model_scope_defaults.as_ref(),
+    )
+    .await?
+    {
         snapshot.scoped_models = models;
-        let _ = events.publish(RpcOutputRecord::Event(json!({
-            "type": vanora_protocol::EVENT_SCOPED_MODELS_CHANGED,
-            "models": snapshot.scoped_models,
-        })));
+        let _ = events.publish(RpcOutputRecord::Event(model_scope_changed_event(
+            &snapshot.scoped_models,
+        )));
     }
     Ok(())
 }
