@@ -248,6 +248,56 @@ fn entry_kinds(harness: &Harness) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn scheduler_admits_new_work_while_a_worker_is_busy() {
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (engine, mut reached) =
+        ScriptedEngine::new(vec![answer_step("second"), answer_step("first")], Some(0));
+    let (tools, _) = ScriptedTools::new(None);
+    let harness = open(
+        &directory.path().join("durable.sqlite"),
+        engine.clone(),
+        tools,
+    );
+    let first = submit(&harness, "first", json!({ "prompt": "wait" })).expect("submit first");
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let worker = {
+        let harness = harness.clone();
+        tokio::spawn(async move { harness.run_forever(2, receiver).await })
+    };
+    let cap = Duration::from_secs(5);
+    assert_eq!(
+        tokio::time::timeout(cap, reached.recv()).await.unwrap(),
+        Some(0)
+    );
+    // Give the scheduler a chance to observe that the second slot has no work.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    submit(
+        &harness,
+        "second",
+        json!({ "prompt": "answer immediately" }),
+    )
+    .expect("submit second");
+    assert_eq!(
+        tokio::time::timeout(cap, reached.recv()).await.unwrap(),
+        Some(1)
+    );
+    assert!(matches!(
+        task(&harness, first.task.unwrap().id).state,
+        TaskState::Running { .. }
+    ));
+
+    shutdown.send(true).unwrap();
+    engine.release.notify_one();
+    tokio::time::timeout(cap, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn generation_and_tool_steps_commit_before_the_submission_settles() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("durable.sqlite");

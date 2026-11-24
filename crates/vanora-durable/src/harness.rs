@@ -611,138 +611,140 @@ impl Harness {
     /// Run ready tasks until no pending task or newly-ready wait remains.
     /// Sleeping tasks with a future deadline and waits on live work remain stored.
     pub async fn run_until_idle(&self, max_parallelism: usize) -> Result<RunSummary> {
+        self.run_scheduler(max_parallelism, None).await
+    }
+
+    /// Keep free slots available for new tasks, dependency wakes, and timer wakes.
+    /// Shutdown stops admitting work and lets active workers settle.
+    pub async fn run_forever(
+        &self,
+        max_parallelism: usize,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.run_scheduler(max_parallelism, Some(shutdown)).await?;
+        Ok(())
+    }
+
+    async fn run_scheduler(
+        &self,
+        max_parallelism: usize,
+        mut shutdown: Option<watch::Receiver<bool>>,
+    ) -> Result<RunSummary> {
         if max_parallelism == 0 {
             bail!("Durable scheduler parallelism must be positive");
         }
         let mut summary = RunSummary::default();
         let mut blocked = HashMap::new();
         let mut workers = JoinSet::new();
+        let mut changes = self.store.subscribe_changes();
         loop {
+            if shutdown
+                .as_ref()
+                .is_some_and(|shutdown| *shutdown.borrow() || shutdown.has_changed().is_err())
+            {
+                break;
+            }
+            // A change that arrives after this point remains visible, including
+            // one published while the scheduler is scanning the store.
+            changes.borrow_and_update();
             let now = now_ms();
             self.store
                 .blocking(move |store| store.wake_ready_tasks(now))
                 .await?;
-            while workers.len() < max_parallelism {
-                let pending = self.store.blocking(|store| store.pending_tasks()).await?;
-                let mut claimed = false;
-                for candidate in pending {
-                    if blocked.contains_key(&candidate.id) && !candidate.abort_requested {
-                        continue;
-                    }
-                    blocked.remove(&candidate.id);
-                    let prepared = match self.prepare_task(&candidate) {
-                        Ok(prepared) => prepared,
-                        Err(reason) => {
-                            let id = candidate.id;
-                            let stored_reason = reason.clone();
-                            self.store
-                                .blocking(move |store| {
-                                    store.set_task_blocked_reason(id, Some(&stored_reason))
-                                })
-                                .await?;
-                            blocked.insert(
-                                candidate.id,
-                                BlockedTask {
-                                    id: candidate.id,
-                                    kind: candidate.kind,
-                                    reason,
-                                },
-                            );
-                            continue;
-                        }
-                    };
-                    let Some(task) = self
-                        .store
-                        .blocking(move |store| {
-                            store.claim_task(
-                                &candidate,
-                                prepared.version,
-                                prepared.input,
-                                prepared.checkpoint,
-                            )
-                        })
-                        .await?
-                    else {
-                        continue;
-                    };
-                    summary.claimed += 1;
-                    let harness = self.clone();
-                    workers.spawn(async move { harness.run_claimed(task).await });
-                    claimed = true;
-                    break;
-                }
-                if !claimed {
-                    break;
-                }
-            }
-            let Some(result) = workers.join_next().await else {
+            summary.claimed += self
+                .start_ready_tasks(max_parallelism, &mut blocked, &mut workers)
+                .await?;
+            if workers.is_empty() && shutdown.is_none() {
                 break;
-            };
-            let task = result.context("join Durable task worker")??;
-            match task.state {
-                TaskState::Terminal { outcome } => {
-                    if outcome.is_success() {
-                        summary.completed += 1;
-                    } else {
-                        summary.failed += 1;
-                    }
-                }
-                TaskState::Waiting { .. }
-                | TaskState::Sleeping { .. }
-                | TaskState::Completing { .. } => summary.parked += 1,
-                TaskState::Pending { .. } | TaskState::Running { .. } => {
-                    bail!(
-                        "Durable task worker returned while task {} remained runnable",
-                        task.id
-                    )
-                }
             }
+            let wait_for_new_work = shutdown.is_some() && workers.len() < max_parallelism;
+            let deadline = if wait_for_new_work {
+                self.store
+                    .blocking(|store| store.next_wake_deadline())
+                    .await?
+            } else {
+                None
+            };
+            tokio::select! {
+                () = wait_for_shutdown(shutdown.as_mut()) => break,
+                Some(result) = workers.join_next(), if !workers.is_empty() => {
+                    count_worker_result(result, &mut summary)?;
+                }
+                // A full scheduler can't act on a change or a due timer yet.
+                // Leave those pending until a worker frees a slot.
+                _ = changes.changed(), if wait_for_new_work => {}
+                () = wait_for_deadline(deadline) => {}
+            }
+        }
+        while let Some(result) = workers.join_next().await {
+            count_worker_result(result, &mut summary)?;
         }
         summary.blocked = blocked.into_values().collect();
         summary.blocked.sort_by_key(|task| task.id);
         Ok(summary)
     }
 
-    /// Keep scheduling work until the host signals shutdown.
-    ///
-    /// The loop waits without polling when tasks are waiting for a signal or a
-    /// child; timed sleeps arm a timer for the nearest deadline. Shutdown is
-    /// observed between scheduler passes, after any in-flight phase settles.
-    pub async fn run_forever(
+    async fn start_ready_tasks(
         &self,
         max_parallelism: usize,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        if max_parallelism == 0 {
-            bail!("Durable scheduler parallelism must be positive");
-        }
-        let mut changes = self.store.subscribe_changes();
-        loop {
-            if *shutdown.borrow() {
-                return Ok(());
-            }
-            self.run_until_idle(max_parallelism).await?;
-            if *shutdown.borrow() {
-                return Ok(());
-            }
-            let deadline = self
-                .store
-                .blocking(|store| store.next_wake_deadline())
-                .await?;
-            tokio::select! {
-                changed = changes.changed() => {
-                    if changed.is_err() {
-                        return Ok(());
-                    }
+        blocked: &mut HashMap<DurableTaskId, BlockedTask>,
+        workers: &mut JoinSet<Result<TaskRecord>>,
+    ) -> Result<usize> {
+        let mut started = 0;
+        while workers.len() < max_parallelism {
+            let pending = self.store.blocking(|store| store.pending_tasks()).await?;
+            let mut claimed = false;
+            for candidate in pending {
+                if blocked.contains_key(&candidate.id) && !candidate.abort_requested {
+                    continue;
                 }
-                _ = wait_for_deadline(deadline) => {}
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return Ok(());
+                blocked.remove(&candidate.id);
+                let prepared = match self.prepare_task(&candidate) {
+                    Ok(prepared) => prepared,
+                    Err(reason) => {
+                        let id = candidate.id;
+                        let stored_reason = reason.clone();
+                        self.store
+                            .blocking(move |store| {
+                                store.set_task_blocked_reason(id, Some(&stored_reason))
+                            })
+                            .await?;
+                        blocked.insert(
+                            candidate.id,
+                            BlockedTask {
+                                id: candidate.id,
+                                kind: candidate.kind,
+                                reason,
+                            },
+                        );
+                        continue;
                     }
-                }
+                };
+                let Some(task) = self
+                    .store
+                    .blocking(move |store| {
+                        store.claim_task(
+                            &candidate,
+                            prepared.version,
+                            prepared.input,
+                            prepared.checkpoint,
+                        )
+                    })
+                    .await?
+                else {
+                    continue;
+                };
+                let harness = self.clone();
+                workers.spawn(async move { harness.run_claimed(task).await });
+                started += 1;
+                claimed = true;
+                break;
+            }
+            if !claimed {
+                break;
             }
         }
+        Ok(started)
     }
 
     fn prepare_task(&self, task: &TaskRecord) -> std::result::Result<PreparedTask, String> {
@@ -991,6 +993,39 @@ impl Harness {
             .await?;
         *task = updated.clone();
         Ok(updated)
+    }
+}
+
+fn count_worker_result(
+    result: std::result::Result<Result<TaskRecord>, tokio::task::JoinError>,
+    summary: &mut RunSummary,
+) -> Result<()> {
+    let task = result.context("join Durable task worker")??;
+    match task.state {
+        TaskState::Terminal { outcome } if outcome.is_success() => summary.completed += 1,
+        TaskState::Terminal { .. } => summary.failed += 1,
+        TaskState::Waiting { .. } | TaskState::Sleeping { .. } | TaskState::Completing { .. } => {
+            summary.parked += 1;
+        }
+        TaskState::Pending { .. } | TaskState::Running { .. } => {
+            bail!(
+                "Durable task worker returned while task {} remained runnable",
+                task.id
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn wait_for_shutdown(shutdown: Option<&mut watch::Receiver<bool>>) {
+    if let Some(shutdown) = shutdown {
+        while !*shutdown.borrow_and_update() {
+            if shutdown.changed().await.is_err() {
+                break;
+            }
+        }
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 
