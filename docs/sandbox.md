@@ -35,7 +35,11 @@ every call is allowed except protected paths and deny rules.
 
 When approval is needed, the Core sends its policy reason to the frontend.
 The approval panel also shows the justification requested by the tool when
-one is supplied.
+one is supplied. The **Allow prefix** choice appears when `bash` or
+`process start` proposes a matching literal command prefix. The frontend
+shows the words to be approved. The approval remains in the current session
+and applies only to that tool, sandbox mode and escalation scope. Compound
+commands and explicit ask rules keep their usual approval behavior.
 
 The `/permissions` presets expand into both axes and the automatic-review flag:
 

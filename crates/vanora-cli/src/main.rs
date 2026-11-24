@@ -2305,6 +2305,7 @@ fn print_interaction_prompt(kind: &InteractionKind) -> bool {
             tool_name,
             input,
             reason,
+            prefix_rule,
         } => {
             eprintln!(
                 "\nPermission request: {}",
@@ -2314,7 +2315,15 @@ fn print_interaction_prompt(kind: &InteractionKind) -> bool {
                 eprintln!("Reason: {}", sanitize_terminal_text(reason));
             }
             eprintln!("Input: {input}");
-            eprint!("[a]llow once, [s]ession, [d]eny: ");
+            if let Some(prefix) = prefix_rule {
+                eprintln!(
+                    "Command prefix: {}",
+                    sanitize_terminal_text(&prefix.join(" "))
+                );
+                eprint!("[a]llow once, [s]ession, [p]refix for session, [d]eny: ");
+            } else {
+                eprint!("[a]llow once, [s]ession, [d]eny: ");
+            }
         }
         InteractionKind::PlanApproval { plan } => {
             eprintln!("\nPlan approval requested:");
@@ -2338,8 +2347,9 @@ fn build_interaction_response(kind: &InteractionKind, input: &str) -> Interactio
                 .unwrap_or(answer);
             InteractionResponse::Answer(answer)
         }
-        InteractionKind::Permission { .. } => {
+        InteractionKind::Permission { prefix_rule, .. } => {
             let decision = match input.trim().to_ascii_lowercase().as_str() {
+                "p" | "prefix" | "4" if prefix_rule.is_some() => PermissionDecision::AllowPrefix,
                 "a" | "allow" | "allow-once" | "once" | "1" => PermissionDecision::AllowOnce,
                 "s" | "session" | "allow-session" | "2" => PermissionDecision::AllowSession,
                 _ => PermissionDecision::Deny,
@@ -2706,6 +2716,7 @@ mod tests {
     fn plan_approval_does_not_reuse_permission_keys() {
         let permission = InteractionKind::Permission {
             reason: None,
+            prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: serde_json::json!({ "command": "ls" }),
         };

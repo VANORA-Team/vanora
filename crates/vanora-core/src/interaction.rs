@@ -6,41 +6,11 @@ use std::sync::{
 };
 
 use anyhow::{Result, anyhow};
-use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_INTERACTION_ID: u64 = (1 << 53) - 1;
 
-pub use vanora_protocol::InteractionKind;
-
-/// A frontend's answer to an interaction request.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum InteractionResponse {
-    Answer(String),
-    Permission(PermissionDecision),
-    Plan(PlanDecision),
-}
-
-/// The outcome of a tool permission prompt.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionDecision {
-    AllowOnce,
-    AllowSession,
-    Deny,
-}
-
-/// The user's answer to a plan approval prompt.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanDecision {
-    /// Run the plan without further prompts.
-    Execute,
-    /// Do not run the plan; stay in the planning turn.
-    KeepPlanning,
-    Deny,
-}
+pub use vanora_protocol::{InteractionKind, InteractionResponse, PermissionDecision, PlanDecision};
 
 /// The agent-side handle for requesting decisions from a frontend.
 #[derive(Clone, Debug)]
@@ -273,6 +243,20 @@ fn ensure_response_matches(
     kind: &InteractionKind,
     response: &InteractionResponse,
 ) -> Result<()> {
+    if matches!(
+        response,
+        InteractionResponse::Permission(PermissionDecision::AllowPrefix)
+    ) && !matches!(
+        kind,
+        InteractionKind::Permission {
+            prefix_rule: Some(_),
+            ..
+        }
+    ) {
+        return Err(anyhow!(
+            "interaction request {id} did not offer a command prefix"
+        ));
+    }
     let matches = matches!(
         (kind, response),
         (
@@ -332,6 +316,7 @@ mod tests {
 
         let permission = InteractionKind::Permission {
             reason: None,
+            prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: serde_json::Value::Null,
         };

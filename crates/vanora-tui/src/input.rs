@@ -4866,13 +4866,21 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     }
                     _ => Action::None,
                 },
-                Some(InteractionKind::Permission { .. }) => {
+                Some(InteractionKind::Permission { prefix_rule, .. }) => {
+                    let choices = [
+                        PermissionDecision::AllowOnce,
+                        PermissionDecision::AllowSession,
+                        PermissionDecision::Deny,
+                        PermissionDecision::AllowPrefix,
+                    ];
+                    let last_choice = if prefix_rule.is_some() { 3 } else { 2 };
                     let selected = match key.code {
+                        KeyCode::Char('p') | KeyCode::Char('4') if prefix_rule.is_some() => Some(3),
                         KeyCode::Char('a') | KeyCode::Char('1') => Some(0),
                         KeyCode::Char('s') | KeyCode::Char('2') => Some(1),
                         KeyCode::Char('d') | KeyCode::Char('3') => Some(2),
                         KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
-                        KeyCode::Down => Some((app.interaction_choice + 1).min(2)),
+                        KeyCode::Down => Some((app.interaction_choice + 1).min(last_choice)),
                         _ => None,
                     };
                     if let Some(choice) = selected {
@@ -4880,19 +4888,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                             app.interaction_choice = choice;
                             return Action::None;
                         }
-                        return Action::Respond(InteractionResponse::Permission(match choice {
-                            0 => PermissionDecision::AllowOnce,
-                            1 => PermissionDecision::AllowSession,
-                            _ => PermissionDecision::Deny,
-                        }));
+                        return Action::Respond(InteractionResponse::Permission(choices[choice]));
                     }
                     match key.code {
                         KeyCode::Enter => Action::Respond(InteractionResponse::Permission(
-                            match app.interaction_choice {
-                                0 => PermissionDecision::AllowOnce,
-                                1 => PermissionDecision::AllowSession,
-                                _ => PermissionDecision::Deny,
-                            },
+                            choices[app.interaction_choice.min(last_choice)],
                         )),
                         KeyCode::PageUp => {
                             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);

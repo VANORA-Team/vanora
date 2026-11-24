@@ -230,7 +230,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "bash".to_owned(),
             description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use the process tool for a command that should keep running (a server, a watch, an interactive program). Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -250,14 +250,15 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
                     "tty": {"type": "boolean", "description": "Allocate a PTY for `start`. Defaults to false (separate stdout/stderr pipes)."},
                     "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated"], "description": "use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},
-                    "justification": {"type": "string", "description": "Why this process must leave the sandbox; required for escalation."}
+                    "justification": {"type": "string", "description": "Why this process must leave the sandbox; required for escalation."},
+                    "prefixRule": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 8, "description": "For start, optional literal command words the user can approve for this session."}
                 },
                 "required": ["action"],
                 "oneOf": [
                     {"required": ["command"], "properties": {"action": {"const": "start"}}, "not": {"anyOf": [{"required": ["sessionId"]}, {"required": ["input"]}]}},
-                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
-                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
-                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}}
+                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["prefixRule"]}, {"required": ["command"]}, {"required": ["input"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
+                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["prefixRule"]}, {"required": ["command"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
+                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["prefixRule"]}, {"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}}
                 ],
                 "additionalProperties": false
             }),
@@ -1887,6 +1888,7 @@ pub(crate) async fn authorize(
                 session_allowed_tools,
                 cancellation,
                 "an ask rule matches this tool",
+                None,
             )
             .await;
         }
@@ -1924,10 +1926,17 @@ pub(crate) async fn authorize(
 
     // A session grant skips the ordinary approval, but never an explicit ask
     // rule: rules are the user's standing policy for this exact call.
-    if permissions.rules.ask_match(&permission_call).is_none()
-        && session_allowed_tools.contains(&permission_key)
-    {
-        return Ok(AuthorizedCall { call: call.clone() });
+    let mut prefix = None;
+    if permissions.rules.ask_match(&permission_call).is_none() {
+        let scope = ExecApprovalScope::for_call(call, permissions, boundary);
+        if session_allowed_tools.contains(&permission_key)
+            || scope
+                .as_ref()
+                .is_some_and(|scope| scope.is_granted(session_allowed_tools))
+        {
+            return Ok(AuthorizedCall { call: call.clone() });
+        }
+        prefix = scope.and_then(|scope| scope.proposed_grant(&call.input));
     }
 
     request_permission(
@@ -1937,8 +1946,76 @@ pub(crate) async fn authorize(
         session_allowed_tools,
         cancellation,
         &decision.reason,
+        prefix,
     )
     .await
+}
+
+struct ProposedExecGrant {
+    key: String,
+    prefix: Vec<String>,
+}
+
+struct ExecApprovalScope<'a> {
+    tool: &'a str,
+    boundary: Boundary,
+    mode: crate::permissions::SandboxMode,
+    escalation: &'a str,
+    words: Vec<&'a str>,
+}
+
+impl<'a> ExecApprovalScope<'a> {
+    fn for_call(
+        call: &'a ToolCall,
+        permissions: &SessionPermissions,
+        boundary: Boundary,
+    ) -> Option<Self> {
+        let tool = match call.name.as_str() {
+            "bash" => "bash",
+            "process" if call.input["action"] == "start" => "process:start",
+            _ => return None,
+        };
+        let words = crate::permissions::literal_exec_words(call.input.get("command")?.as_str()?)?;
+        Some(Self {
+            tool,
+            boundary,
+            mode: permissions.effective_axes().sandbox_mode,
+            escalation: sandbox_permissions(&call.input).unwrap_or("use_default"),
+            words,
+        })
+    }
+
+    fn key(&self, prefix: &[&str]) -> String {
+        format!(
+            "exec-prefix:v1:{}:{:?}:{}:{}:{}",
+            self.tool,
+            self.boundary,
+            self.mode,
+            self.escalation,
+            prefix.join(" ")
+        )
+    }
+
+    fn is_granted(&self, grants: &HashSet<String>) -> bool {
+        (2..=self.words.len().min(8))
+            .any(|length| grants.contains(&self.key(&self.words[..length])))
+    }
+
+    fn proposed_grant(&self, input: &Value) -> Option<ProposedExecGrant> {
+        let prefix = input
+            .get("prefixRule")?
+            .as_array()?
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()?;
+        if !(2..=8).contains(&prefix.len()) || !self.words.starts_with(&prefix) {
+            return None;
+        }
+        Some(ProposedExecGrant {
+            key: self.key(&prefix),
+            prefix: prefix.into_iter().map(str::to_owned).collect(),
+        })
+    }
 }
 
 async fn request_permission(
@@ -1948,6 +2025,7 @@ async fn request_permission(
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
     reason: &str,
+    prefix: Option<ProposedExecGrant>,
 ) -> Result<AuthorizedCall> {
     let interaction = interaction.ok_or_else(|| {
         anyhow::anyhow!(
@@ -1959,6 +2037,7 @@ async fn request_permission(
         tool_name: call.name.clone(),
         input: call.input.clone(),
         reason: Some(reason.to_owned()),
+        prefix_rule: prefix.as_ref().map(|grant| grant.prefix.clone()),
     });
     // Every permission prompt is cancellable. write/edit settle after
     // cancellation, so an uncancellable prompt would keep an aborted turn
@@ -1976,6 +2055,11 @@ async fn request_permission(
         }
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
             session_allowed_tools.insert(permission_key.to_owned());
+            Ok(AuthorizedCall { call: call.clone() })
+        }
+        InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
+            let grant = prefix.context("this approval did not offer a command prefix")?;
+            session_allowed_tools.insert(grant.key);
             Ok(AuthorizedCall { call: call.clone() })
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
@@ -3303,6 +3387,7 @@ async fn confirm_project_agents(
             tool_name: "project subagent".to_owned(),
             input: json!({"agents": ungranted_names, "invocation": invocation}),
             reason: Some("Project-defined agents require approval before they can run.".to_owned()),
+            prefix_rule: None,
         })
         .await
         .context("project subagent confirmation failed; refusing to run project definitions")?;
@@ -3317,6 +3402,9 @@ async fn confirm_project_agents(
                 session_allowed_tools.insert(project_subagent_grant_key(definition));
             }
             Ok(())
+        }
+        InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
+            bail!("a command prefix cannot approve project-defined agents")
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
             "user denied execution of project-defined subagents",
@@ -5364,6 +5452,109 @@ mod tool_alignment_tests {
                 BackgroundSubagentMessageOutcome::NotRunning(BackgroundSubagentStatus::Cancelled),
             )
             .contains("cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_exec_prefix_is_limited_to_literal_commands_and_its_scope() {
+        let (client, mut receiver) = InteractionClient::channel();
+        let responder = tokio::spawn(async move {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("expected a permission request");
+            };
+            let InteractionKind::Permission {
+                prefix_rule,
+                reason,
+                ..
+            } = request.kind()
+            else {
+                panic!("expected a shell approval");
+            };
+            assert_eq!(
+                prefix_rule.as_deref(),
+                Some(["cargo".to_owned(), "test".to_owned()].as_slice())
+            );
+            assert!(reason.as_ref().is_some_and(|reason| !reason.is_empty()));
+            request
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowPrefix,
+                ))
+                .unwrap();
+        });
+        let mut allowed = HashSet::new();
+        let mut permissions = test_permissions(PermissionMode::Ask);
+        let cancellation = CancellationToken::new();
+        let initial = tool_call(
+            "bash",
+            json!({
+                "command": "cargo test --lib",
+                "prefixRule": ["cargo", "test"]
+            }),
+        );
+        authorize(
+            &initial,
+            &mut permissions,
+            Some(&client),
+            &mut allowed,
+            &cancellation,
+            None,
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+
+        let similar = tool_call("bash", json!({"command": "cargo test --locked"}));
+        authorize(
+            &similar,
+            &mut permissions,
+            None,
+            &mut allowed,
+            &cancellation,
+            None,
+        )
+        .await
+        .unwrap();
+        for different in [
+            tool_call("bash", json!({"command": "cargo test; echo done"})),
+            tool_call("bash", json!({"command": "cargo test \t$package"})),
+            tool_call(
+                "bash",
+                json!({"command": "cargo test --locked", "sandboxPermissions": "require_escalated"}),
+            ),
+            tool_call(
+                "process",
+                json!({"action": "start", "command": "cargo test --locked"}),
+            ),
+        ] {
+            assert!(
+                authorize(
+                    &different,
+                    &mut permissions,
+                    None,
+                    &mut allowed,
+                    &cancellation,
+                    None
+                )
+                .await
+                .is_err(),
+                "{:?}",
+                different.input
+            );
+        }
+
+        permissions.rules =
+            PermissionRules::from_json(r#"{"ask":["Bash(cargo test:*)"]}"#).unwrap();
+        assert!(
+            authorize(
+                &similar,
+                &mut permissions,
+                None,
+                &mut allowed,
+                &cancellation,
+                None
+            )
+            .await
+            .is_err()
         );
     }
 

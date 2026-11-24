@@ -782,6 +782,7 @@ fn preview_gallery() {
             id: 3,
             kind: InteractionKind::Permission {
                 reason: None,
+                prefix_rule: None,
                 tool_name: "bash".to_owned(),
                 input: json!({ "command": "rm -rf target/debug/incremental" }),
             },

@@ -615,6 +615,65 @@ fn bash_tokens(segment: &str) -> Vec<&str> {
     segment.split_whitespace().collect()
 }
 
+/// An approval can cover a command prefix only when the whole command uses
+/// literal words. Keep shell syntax, expansions and launchers on exact approval.
+pub(crate) fn literal_exec_words(command: &str) -> Option<Vec<&str>> {
+    let words = command.split_ascii_whitespace().collect::<Vec<_>>();
+    let executable = words.first()?.to_ascii_lowercase();
+    let executable = executable.strip_suffix(".exe").unwrap_or(&executable);
+    if !executable
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        || executable.contains('/')
+        || matches!(
+            executable,
+            "bash"
+                | "sh"
+                | "zsh"
+                | "fish"
+                | "dash"
+                | "ksh"
+                | "cmd"
+                | "powershell"
+                | "pwsh"
+                | "env"
+                | "sudo"
+                | "doas"
+                | "runas"
+                | "wsl"
+                | "ssh"
+                | "xargs"
+                | "find"
+                | "exec"
+                | "eval"
+                | "source"
+                | "command"
+                | "nohup"
+                | "timeout"
+                | "busybox"
+                | "nice"
+                | "taskset"
+                | "node"
+                | "deno"
+                | "bun"
+                | "perl"
+                | "ruby"
+        )
+        || executable.starts_with("python")
+        || bash_is_compound(command)
+        || command.bytes().any(|byte| {
+            byte != b' '
+                && byte != b'\t'
+                && !byte.is_ascii_alphanumeric()
+                && !b"._-/:,".contains(&byte)
+        })
+    {
+        return None;
+    }
+    Some(words)
+}
+
 fn tokens_match(tokens: &[&str], prefix: &[String]) -> bool {
     tokens.len() >= prefix.len()
         && prefix

@@ -244,6 +244,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             tool_name,
             input,
             reason,
+            prefix_rule,
         } => {
             let detail = crate::ToolCallDetails {
                 name: tool_name.clone(),
@@ -283,26 +284,42 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                     PANEL_TEXT_ROWS,
                 ));
             }
+            let mut options = vec![
+                PanelOption {
+                    key: "a",
+                    label: "Allow once",
+                    token: "success",
+                },
+                PanelOption {
+                    key: "s",
+                    label: "Allow for this session",
+                    token: "accent",
+                },
+                PanelOption {
+                    key: "d",
+                    label: "Deny",
+                    token: "error",
+                },
+            ];
+            if let Some(prefix) = prefix_rule {
+                body.extend(capped_rows(
+                    &[Line::from(format!(
+                        "Command prefix: {}",
+                        sanitize_single_line(&prefix.join(" "))
+                    ))],
+                    inner,
+                    PANEL_TEXT_ROWS,
+                ));
+                options.push(PanelOption {
+                    key: "p",
+                    label: "Allow prefix",
+                    token: "accent",
+                });
+            }
             body.push(text::line(Vec::new()));
             body.push(option_row(
-                &[
-                    PanelOption {
-                        key: "a",
-                        label: "Allow once",
-                        token: "success",
-                    },
-                    PanelOption {
-                        key: "s",
-                        label: "Allow for this session",
-                        token: "accent",
-                    },
-                    PanelOption {
-                        key: "d",
-                        label: "Deny",
-                        token: "error",
-                    },
-                ],
-                app.interaction_choice.min(2),
+                &options,
+                app.interaction_choice.min(options.len() - 1),
             ));
             let title = vec![
                 text::span(theme::fg("warning").add_modifier(Modifier::BOLD), "!"),
@@ -436,16 +453,27 @@ fn compact_interaction_banner(kind: &InteractionKind) -> Vec<Line<'static>> {
             };
             ("?", sanitize_single_line(question), keys)
         }
-        InteractionKind::Permission { tool_name, .. } => (
-            "!",
-            format!("Allow tool {}?", sanitize_single_line(tool_name)),
-            vec![
-                ("a", "Allow once"),
-                ("s", "Allow session"),
-                ("d", "Deny"),
-                ("Esc", "cancel"),
-            ],
-        ),
+        InteractionKind::Permission {
+            tool_name,
+            reason,
+            prefix_rule,
+            ..
+        } => {
+            let mut summary = format!("Allow tool {}?", sanitize_single_line(tool_name));
+            let mut keys = vec![("a", "Allow once"), ("s", "Allow session"), ("d", "Deny")];
+            if let Some(prefix) = prefix_rule {
+                summary.push_str(&format!(
+                    " Prefix {}",
+                    sanitize_single_line(&prefix.join(" "))
+                ));
+                keys.push(("p", "Allow prefix"));
+            } else if let Some(reason) = reason {
+                summary.push(' ');
+                summary.push_str(&sanitize_single_line(reason));
+            }
+            keys.push(("Esc", "cancel"));
+            ("!", summary, keys)
+        }
         InteractionKind::PlanApproval { .. } => (
             "!",
             "Approve the proposed plan?".to_owned(),
@@ -1142,6 +1170,7 @@ mod tests {
                 id: 1,
                 kind: InteractionKind::Permission {
                     reason: None,
+                    prefix_rule: None,
                     tool_name: "bash".to_owned(),
                     input: json!({ "command": "ls" }),
                 },
@@ -1354,6 +1383,7 @@ mod tests {
         init_test_theme();
         let mut app = waiting_on(InteractionKind::Permission {
             reason: None,
+            prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: json!({ "command": "cargo test" }),
         });
@@ -1455,6 +1485,7 @@ mod tests {
         init_test_theme();
         let app = waiting_on(InteractionKind::Permission {
             reason: None,
+            prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: json!({ "command": "ls" }),
         });

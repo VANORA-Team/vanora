@@ -425,6 +425,7 @@ async fn authorize_action(
             tool_name: tool_name.to_owned(),
             input,
             reason: Some(decision.reason),
+            prefix_rule: None,
         }) => response,
     }
     .context("permission request failed; refusing to run the action")?;
@@ -433,6 +434,9 @@ async fn authorize_action(
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
             session_allowed_tools.insert(permission_key.to_owned());
             Ok(())
+        }
+        InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
+            bail!("this action does not offer a command prefix")
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => {
             bail!("user denied permission to run {tool_name}")

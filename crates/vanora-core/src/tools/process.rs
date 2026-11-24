@@ -63,6 +63,7 @@ pub(super) async fn run_process(
                     "tty",
                     "sandboxPermissions",
                     "justification",
+                    "prefixRule",
                 ],
             )?;
             let command = string_arg(input, "command")?;

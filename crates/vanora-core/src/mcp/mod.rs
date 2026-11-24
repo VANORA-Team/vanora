@@ -911,6 +911,7 @@ impl McpClientManager {
                     .request(InteractionKind::Permission {
                         tool_name: "project MCP configuration".to_owned(),
                         reason: Some("This project can change the session's MCP tools and start its configured servers.".to_owned()),
+                        prefix_rule: None,
                         input: json!({
                             "path": &project.path,
                             "servers": servers,
@@ -932,6 +933,9 @@ impl McpClientManager {
                             "project MCP overlay {} was denied; project-defined servers and overrides were not applied",
                             project.path.display()
                         );
+                    }
+                    InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
+                        bail!("a command prefix cannot approve project MCP configuration")
                     }
                     InteractionResponse::Answer(_) => {
                         bail!("project MCP permission request received a non-permission response");

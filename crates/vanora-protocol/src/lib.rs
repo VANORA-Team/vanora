@@ -1207,6 +1207,9 @@ pub enum InteractionKind {
         /// Why the Core requires approval for this call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// A command prefix that a user may explicitly remember for this session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_rule: Option<Vec<String>>,
     },
     PlanApproval {
         plan: String,
@@ -1248,6 +1251,7 @@ pub enum InteractionReplyStatus {
 pub enum PermissionDecision {
     AllowOnce,
     AllowSession,
+    AllowPrefix,
     Deny,
 }
 

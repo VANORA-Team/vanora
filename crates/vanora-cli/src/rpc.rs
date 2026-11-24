@@ -15,11 +15,11 @@ use vanora_core::session_rpc::{SessionHistoryFormat, session_history_response};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
     CancellationToken, InteractionEvent, InteractionIdAllocator, InteractionReceiver,
-    InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
-    ModelCycleDirection, PromptBehavior, PromptTemplates, QueueMode, RawImageContent,
-    RetryControlHandle, RpcBashExecutionHandle, RunConfig, SessionForkPosition, SessionId,
-    SessionNameHandle, SessionReadHandle, SessionStore, SkillCatalog,
-    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    InteractionRequest, ManualCompactionResult, ModelCycleDirection, PromptBehavior,
+    PromptTemplates, QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle,
+    RunConfig, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionStore,
+    SkillCatalog, TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
+    parse_image_contents,
 };
 use vanora_protocol::commands::{is_known_input_record_type, unknown_record_correlation};
 use vanora_protocol::{
@@ -601,25 +601,6 @@ fn handle_interaction_response(
     pending: &PendingInteractions,
     output: &Output,
 ) -> Result<InteractionReplyStatus> {
-    let response = match response {
-        InteractionResponse::Answer(answer) => CoreInteractionResponse::Answer(answer),
-        InteractionResponse::Permission(decision) => {
-            CoreInteractionResponse::Permission(match decision {
-                vanora_protocol::PermissionDecision::AllowOnce => {
-                    vanora_core::PermissionDecision::AllowOnce
-                }
-                vanora_protocol::PermissionDecision::AllowSession => {
-                    vanora_core::PermissionDecision::AllowSession
-                }
-                vanora_protocol::PermissionDecision::Deny => vanora_core::PermissionDecision::Deny,
-            })
-        }
-        InteractionResponse::Plan(decision) => CoreInteractionResponse::Plan(match decision {
-            vanora_protocol::PlanDecision::Execute => vanora_core::PlanDecision::Execute,
-            vanora_protocol::PlanDecision::KeepPlanning => vanora_core::PlanDecision::KeepPlanning,
-            vanora_protocol::PlanDecision::Deny => vanora_core::PlanDecision::Deny,
-        }),
-    };
     let request = {
         let mut state = lock(pending);
         let Entry::Occupied(entry) = state.requests.entry(interaction_id) else {
@@ -2670,7 +2651,7 @@ mod tests {
         );
 
         let request = lock(&pending).requests.remove(&id).unwrap();
-        let answer = CoreInteractionResponse::Answer("yes".to_owned());
+        let answer = InteractionResponse::Answer("yes".to_owned());
         request.respond(answer.clone()).unwrap();
         assert_eq!(waiting.await.unwrap().unwrap(), answer);
         assert_eq!(

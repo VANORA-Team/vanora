@@ -137,8 +137,7 @@ use vanora_core::{
 use vanora_protocol::{
     CompactResult, InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_SESSION_HISTORY_PAGE_ENTRIES, MAX_WEBSOCKET_MESSAGE_BYTES,
-    PermissionDecision as RpcPermissionDecision, PermissionPreset as RpcPermissionPreset,
-    PermissionSettings as RpcPermissionSettings, PlanDecision as RpcPlanDecision,
+    PermissionPreset as RpcPermissionPreset, PermissionSettings as RpcPermissionSettings,
     QueuedInputResult, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
     RpcQueueMode, RpcThinkingLevel,
 };

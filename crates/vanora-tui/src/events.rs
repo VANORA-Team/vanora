@@ -402,26 +402,7 @@ impl UiInteractionRequest {
                 request.respond(response)?;
                 Ok(None)
             }
-            Self::Remote { id, .. } => Ok(Some(RemoteInteractionReply {
-                id,
-                response: match response {
-                    InteractionResponse::Answer(answer) => RpcInteractionResponse::Answer(answer),
-                    InteractionResponse::Permission(decision) => {
-                        RpcInteractionResponse::Permission(match decision {
-                            PermissionDecision::AllowOnce => RpcPermissionDecision::AllowOnce,
-                            PermissionDecision::AllowSession => RpcPermissionDecision::AllowSession,
-                            PermissionDecision::Deny => RpcPermissionDecision::Deny,
-                        })
-                    }
-                    InteractionResponse::Plan(decision) => {
-                        RpcInteractionResponse::Plan(match decision {
-                            PlanDecision::Execute => RpcPlanDecision::Execute,
-                            PlanDecision::KeepPlanning => RpcPlanDecision::KeepPlanning,
-                            PlanDecision::Deny => RpcPlanDecision::Deny,
-                        })
-                    }
-                },
-            })),
+            Self::Remote { id, .. } => Ok(Some(RemoteInteractionReply { id, response })),
         }
     }
 }

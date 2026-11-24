@@ -194,6 +194,7 @@ pub struct PendingEntry {
     pub interaction_id: u64,
     pub kind: PendingKind,
     pub choices: Vec<String>,
+    pub prefix_offered: bool,
 }
 
 /// Interactions this chat still has to answer, in arrival order.
@@ -220,6 +221,13 @@ impl PendingInteractions {
             interaction_id,
             kind: PendingKind::of(kind),
             choices,
+            prefix_offered: matches!(
+                kind,
+                InteractionKind::Permission {
+                    prefix_rule: Some(_),
+                    ..
+                }
+            ),
         });
         self.entries.len()
     }
@@ -256,6 +264,7 @@ impl PendingInteractions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InteractionCommand {
     Allow { index: usize, session: bool },
+    AllowPrefix { index: usize },
     Deny { index: usize },
     Answer { index: usize, text: String },
 }
@@ -267,6 +276,7 @@ pub fn resolve_command(
 ) -> Result<(u64, InteractionResponse), String> {
     let index = match command {
         InteractionCommand::Allow { index, .. }
+        | InteractionCommand::AllowPrefix { index }
         | InteractionCommand::Deny { index }
         | InteractionCommand::Answer { index, .. } => *index,
     };
@@ -289,6 +299,17 @@ pub fn resolve_command(
             entry.interaction_id,
             InteractionResponse::Plan(PlanDecision::Execute),
         )),
+        (InteractionCommand::AllowPrefix { .. }, PendingKind::Permission)
+            if entry.prefix_offered =>
+        {
+            Ok((
+                entry.interaction_id,
+                InteractionResponse::Permission(PermissionDecision::AllowPrefix),
+            ))
+        }
+        (InteractionCommand::AllowPrefix { .. }, _) => {
+            Err(format!("request {index} did not offer a command prefix"))
+        }
         (InteractionCommand::Deny { .. }, PendingKind::Permission) => Ok((
             entry.interaction_id,
             InteractionResponse::Permission(PermissionDecision::Deny),
@@ -383,12 +404,19 @@ pub fn describe(kind: &InteractionKind) -> String {
             tool_name,
             input,
             reason,
+            prefix_rule,
         } => {
-            let heading = if let Some(reason) = reason {
+            let mut heading = if let Some(reason) = reason {
                 format!("**Permission required: {tool_name}**\n\n{reason}")
             } else {
                 format!("**Permission required: {tool_name}**")
             };
+            if let Some(prefix) = prefix_rule {
+                heading.push_str(&format!(
+                    "\n\nCommand prefix for this session: `{}`",
+                    prefix.join(" ")
+                ));
+            }
             let full = serde_json::to_string_pretty(input).unwrap_or_default();
             let length = measure_text(&full, vanora_channel::LengthUnit::Chars);
             if length <= INPUT_PREVIEW_CHARS {
@@ -415,9 +443,16 @@ pub fn numbered_fallback(index: usize, kind: &InteractionKind) -> String {
         InteractionKind::Question { .. } => {
             format!("Request {index}. Reply `/answer {index} <text>`.")
         }
-        InteractionKind::Permission { .. } => format!(
-            "Request {index}. Reply `/allow {index}`, `/allow {index} session`, or `/deny {index}`."
-        ),
+        InteractionKind::Permission { prefix_rule, .. } => {
+            let prefix = if prefix_rule.is_some() {
+                format!(" `/allow {index} prefix`,")
+            } else {
+                String::new()
+            };
+            format!(
+                "Request {index}. Reply `/allow {index}`, `/allow {index} session`,{prefix} or `/deny {index}`."
+            )
+        }
         InteractionKind::PlanApproval { .. } => format!(
             "Request {index}. Reply `/allow {index}` to run the plan or `/deny {index}` to keep planning."
         ),
@@ -431,8 +466,8 @@ fn button_rows(kind: &InteractionKind) -> Vec<Vec<(String, InteractionResponse)>
             .map(|choice| vec![(choice.clone(), InteractionResponse::Answer(choice.clone()))])
             .collect(),
         InteractionKind::Question { .. } => Vec::new(),
-        InteractionKind::Permission { .. } => vec![
-            vec![
+        InteractionKind::Permission { prefix_rule, .. } => {
+            let mut answer = vec![vec![
                 (
                     "Allow once".to_owned(),
                     InteractionResponse::Permission(PermissionDecision::AllowOnce),
@@ -441,12 +476,19 @@ fn button_rows(kind: &InteractionKind) -> Vec<Vec<(String, InteractionResponse)>
                     "Allow session".to_owned(),
                     InteractionResponse::Permission(PermissionDecision::AllowSession),
                 ),
-            ],
-            vec![(
+            ]];
+            if prefix_rule.is_some() {
+                answer.push(vec![(
+                    "Allow prefix for session".to_owned(),
+                    InteractionResponse::Permission(PermissionDecision::AllowPrefix),
+                )]);
+            }
+            answer.push(vec![(
                 "Deny".to_owned(),
                 InteractionResponse::Permission(PermissionDecision::Deny),
-            )],
-        ],
+            )]);
+            answer
+        }
         InteractionKind::PlanApproval { .. } => vec![
             vec![
                 (
@@ -491,6 +533,7 @@ mod tests {
     fn permission() -> InteractionKind {
         InteractionKind::Permission {
             reason: None,
+            prefix_rule: None,
             tool_name: "write".to_owned(),
             input: serde_json::json!({"path": "a.txt"}),
         }
@@ -503,6 +546,7 @@ mod tests {
 
         let long = InteractionKind::Permission {
             reason: None,
+            prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: serde_json::json!({"command": "x".repeat(INPUT_PREVIEW_CHARS + 500)}),
         };

@@ -141,6 +141,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
         tool_name,
         input,
         reason,
+        ..
     } = &permission.kind
     else {
         panic!("expected permission request, got {:?}", permission.kind);

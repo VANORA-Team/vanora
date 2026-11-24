@@ -10,19 +10,18 @@ use vanora_core::session_rpc::{SessionHistoryFormat, session_history_response};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
     BashControlHandle, CancellationToken, InteractionClient, InteractionEvent,
-    InteractionIdAllocator, InteractionReceiver, InteractionRequest,
-    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelCycleDirection,
-    PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, SessionNameHandle,
-    SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
-    pi_events::PiJsonEventMapper,
+    InteractionIdAllocator, InteractionReceiver, InteractionRequest, ManualCompactionResult,
+    ModelCycleDirection, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
+    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection,
+    parse_image_contents, pi_events::PiJsonEventMapper,
 };
 use vanora_protocol::{
     CompactResult, GetEntriesResult, InteractionReplyStatus, InteractionRequestMessage,
     InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
-    InteractionResponse as ProtocolInteractionResponse, PROTOCOL_VERSION, RpcCommand,
-    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
-    RpcThinkingLevel, SessionBashSummary, SessionRecentHistory, SessionRunOutcome,
-    SessionRunSummary, SessionSettingChange, SessionSnapshotResponse, StreamingBehavior,
+    InteractionResponse, PROTOCOL_VERSION, RpcCommand, RpcCycleDirection, RpcInputRecord,
+    RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
+    SessionBashSummary, SessionRecentHistory, SessionRunOutcome, SessionRunSummary,
+    SessionSettingChange, SessionSnapshotResponse, StreamingBehavior,
 };
 
 use crate::compaction_activity::CompactionEvents;
@@ -327,33 +326,10 @@ fn emit_interaction(
 
 fn resolve_interaction(
     interaction_id: u64,
-    response: ProtocolInteractionResponse,
+    response: InteractionResponse,
     pending: &PendingInteractions,
     events: &SessionEventHub,
 ) -> InteractionReplyStatus {
-    let response = match response {
-        ProtocolInteractionResponse::Answer(answer) => CoreInteractionResponse::Answer(answer),
-        ProtocolInteractionResponse::Permission(decision) => {
-            CoreInteractionResponse::Permission(match decision {
-                vanora_protocol::PermissionDecision::AllowOnce => {
-                    vanora_core::PermissionDecision::AllowOnce
-                }
-                vanora_protocol::PermissionDecision::AllowSession => {
-                    vanora_core::PermissionDecision::AllowSession
-                }
-                vanora_protocol::PermissionDecision::Deny => vanora_core::PermissionDecision::Deny,
-            })
-        }
-        ProtocolInteractionResponse::Plan(decision) => {
-            CoreInteractionResponse::Plan(match decision {
-                vanora_protocol::PlanDecision::Execute => vanora_core::PlanDecision::Execute,
-                vanora_protocol::PlanDecision::KeepPlanning => {
-                    vanora_core::PlanDecision::KeepPlanning
-                }
-                vanora_protocol::PlanDecision::Deny => vanora_core::PlanDecision::Deny,
-            })
-        }
-    };
     let mut pending = mutex_lock(pending);
     let Entry::Occupied(entry) = pending.requests.entry(interaction_id) else {
         return InteractionReplyStatus::NotPending;

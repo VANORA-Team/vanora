@@ -17,7 +17,7 @@ pub const HELP: &str = "\
 - `/abort` — cancel the active run
 - `/model` — list models
 - `/model <provider>/<model>` — switch model
-- `/allow <request> [once|session]` — approve a permission or run a plan
+- `/allow <request> [once|session|prefix]` — approve a permission or run a plan
 - `/deny <request>` — refuse a permission or keep planning
 - `/answer <request> <text>` — answer a question
 
@@ -89,7 +89,7 @@ pub fn parse(text: &str) -> Option<ChatCommand> {
 fn parse_allow(arguments: &str) -> ChatCommand {
     let (index, mode) = split_index(arguments);
     let Some(index) = index else {
-        return ChatCommand::Invalid("/allow <request> [once|session]".to_owned());
+        return ChatCommand::Invalid("/allow <request> [once|session|prefix]".to_owned());
     };
     match mode {
         "" | "once" | "allow_once" => ChatCommand::Interaction(InteractionCommand::Allow {
@@ -100,8 +100,9 @@ fn parse_allow(arguments: &str) -> ChatCommand {
             index,
             session: true,
         }),
+        "prefix" => ChatCommand::Interaction(InteractionCommand::AllowPrefix { index }),
         other => ChatCommand::Invalid(format!(
-            "unknown approval {other:?}; use `/allow {index}` or `/allow {index} session`"
+            "unknown approval {other:?}; use `/allow {index}`, `/allow {index} session`, or `/allow {index} prefix` if offered"
         )),
     }
 }
