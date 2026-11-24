@@ -791,7 +791,6 @@ pub(crate) struct RemoteConnectionParams<'a> {
     pub(crate) pending_settings: &'a mut HashMap<String, SessionSettingRequest>,
     pub(crate) tracked_queue_inputs: &'a mut Vec<QueuedInputRequest>,
     pub(crate) pending_agent_settings_refreshes: &'a mut HashSet<u64>,
-    pub(crate) prompt_commands_refresh: &'a mut bool,
     pub(crate) queue_rx: &'a mut mpsc::UnboundedReceiver<QueuedInputRequest>,
     pub(crate) dequeue_rx: &'a mut mpsc::UnboundedReceiver<()>,
     pub(crate) queue_channel_open: &'a mut bool,

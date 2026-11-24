@@ -4690,6 +4690,8 @@ pub(crate) fn reload_block_reason(app: &App) -> Option<&'static str> {
         Some("Reload is unavailable while a run is active")
     } else if app.bash_running {
         Some("Reload is unavailable while a bash command is running")
+    } else if app.reload_status_pending.is_some() {
+        Some("Workspace resources are already reloading")
     } else if app.has_pending_session_operation() {
         Some("Reload is unavailable while a session operation is pending")
     } else {
@@ -4739,8 +4741,26 @@ pub(crate) fn handle_tui_reload_command(
             reloaded_keymap.diagnostics().len()
         )
     };
+    let theme_summary = match theme::reload_custom_themes() {
+        Ok(reload) => {
+            warnings.extend(reload.warnings);
+            if reload.fell_back_to_system {
+                format!("{} custom theme(s) · using system theme", reload.loaded)
+            } else {
+                format!("{} custom theme(s) reloaded", reload.loaded)
+            }
+        }
+        Err(error) => format!(
+            "Theme reload failed · {}",
+            sanitize_terminal_text(&format!("{error:#}"))
+        ),
+    };
+    let frontend_summary = format!(
+        "{theme_summary} · {keymap_summary}{}",
+        reload_warning_summary(&warnings)
+    );
     let app = &mut tab.app;
-    match mode {
+    let (request, summary) = match mode {
         SessionMode::Local(local) => {
             let Some(resources) = tab.local_resources.as_mut() else {
                 app.status = "Project resources are unavailable for this tab".to_owned();
@@ -4764,71 +4784,23 @@ pub(crate) fn handle_tui_reload_command(
                 local.settings.skills = Arc::clone(&skills);
             }
             app.startup_resources = startup_resources(&resources.directory, &templates, &skills);
-            let theme_result = theme::reload_custom_themes();
-            let session_updated = tab
-                .setting_tx
-                .send(SessionSettingRequest::ReloadResources { templates, skills })
-                .is_ok();
-            let context_updated = session_updated
-                && tab
-                    .setting_tx
-                    .send(SessionSettingRequest::ReloadContext)
-                    .is_ok();
-            let theme_summary = match theme_result {
-                Ok(reload) => {
-                    warnings.extend(reload.warnings.iter().cloned());
-                    if reload.fell_back_to_system {
-                        format!(
-                            "{} custom theme(s); selected theme unavailable, using system",
-                            reload.loaded
-                        )
-                    } else {
-                        format!("{} custom theme(s)", reload.loaded)
-                    }
-                }
-                Err(error) => format!(
-                    "theme reload failed: {}",
-                    sanitize_terminal_text(&format!("{error:#}"))
+            (
+                SessionSettingRequest::ReloadResources { templates, skills },
+                format!(
+                    "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {frontend_summary}"
                 ),
-            };
-            let session_summary = if session_updated {
-                if app.state == RunState::Editing {
-                    "session catalogs refreshed"
-                } else {
-                    "session catalogs refresh after the current turn"
-                }
-            } else {
-                "session unavailable; autocomplete refreshed only"
-            };
-            let context_summary = if context_updated {
-                "reloading context/instruction files"
-            } else {
-                "context/instruction files were not reloaded"
-            };
-            let summary = format!(
-                "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {theme_summary} · {keymap_summary} · {session_summary} · {context_summary} · settings changes require a new session{}",
-                reload_warning_summary(&warnings)
-            );
-            app.reload_status_pending = Some(summary.clone());
-            app.status = summary;
+            )
         }
-        SessionMode::Remote(_) => {
-            match tab
-                .setting_tx
-                .send(SessionSettingRequest::PromptCommandsRefresh)
-            {
-                Ok(()) => {
-                    app.status = format!(
-                        "Refreshing remote slash commands… · {keymap_summary}{} · remote context/instruction files and settings were not reloaded",
-                        reload_warning_summary(&warnings)
-                    );
-                }
-                Err(_) => {
-                    app.status =
-                        "Remote session unavailable · slash commands were not refreshed".to_owned();
-                }
-            }
-        }
+        SessionMode::Remote(_) => (
+            SessionSettingRequest::ReloadWorkspaceResources,
+            frontend_summary,
+        ),
+    };
+    if tab.setting_tx.send(request).is_ok() {
+        app.status = format!("Refreshing workspace resources… · {summary}");
+        app.reload_status_pending = Some(summary);
+    } else {
+        app.status = format!("Session unavailable · {summary}");
     }
     clear_submitted_command(app, prompt);
     true

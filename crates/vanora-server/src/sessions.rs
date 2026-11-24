@@ -1070,7 +1070,7 @@ impl SessionManager {
         self
     }
 
-    /// Configure resource discovery when opening a session in a different workspace.
+    /// Configure resource discovery for scoped workspaces and session reloads.
     pub fn with_workspace_resource_options(mut self, options: WorkspaceResourceOptions) -> Self {
         self.workspace_resource_options = options;
         self
@@ -1112,6 +1112,7 @@ impl SessionManager {
             agent.set_prompt_templates(Arc::clone(&self.prompt_templates));
             agent.set_skill_catalog(Arc::clone(&self.skills));
         }
+        agent.set_workspace_resource_options(self.workspace_resource_options.clone());
         self.supervisor.register_worker(agent, reclaim_idle)
     }
 

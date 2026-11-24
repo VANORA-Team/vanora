@@ -247,7 +247,6 @@ impl Tab {
         let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
         let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();
         let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
-        let _ = setting_tx.send(SessionSettingRequest::PromptCommands);
         let (remote_interaction_tx, remote_interaction_rx) =
             mpsc::unbounded_channel::<RemoteInteractionReply>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);

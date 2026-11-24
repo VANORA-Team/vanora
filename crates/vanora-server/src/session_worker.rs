@@ -12,8 +12,9 @@ use std::{
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
 use vanora_core::session_rpc::{
-    SessionHistoryFormat, is_session_runtime_request, session_history_response,
-    session_runtime_response, session_tree_change_event, session_tree_mutation_response,
+    SessionHistoryFormat, is_session_runtime_request, reload_workspace_response,
+    session_history_response, session_runtime_response, session_tree_change_event,
+    session_tree_mutation_response,
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
@@ -1532,6 +1533,15 @@ async fn handle_idle_command(
             }
             Err(error) => Ok(Some(failure(id, "set_session_name", format!("{error:#}")))),
         },
+        RpcCommand::ReloadWorkspaceResources { id } => {
+            let response = reload_workspace_response(agent, id, false).await;
+            if response.success {
+                let _ = events.publish(RpcOutputRecord::Event(json!({
+                    "type": vanora_protocol::EVENT_WORKSPACE_RESOURCES_RELOADED,
+                })));
+            }
+            Ok(Some(RpcOutputRecord::Response(response)))
+        }
         command if is_session_runtime_request(&command) => Ok(Some(RpcOutputRecord::Response(
             session_runtime_response(&command, agent).expect("matched session runtime command"),
         ))),
@@ -2236,6 +2246,12 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                 ),
             );
         }
+        RpcCommand::ReloadWorkspaceResources { id } => send_failure(
+            response,
+            id,
+            vanora_protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
+            "workspace resource reload requires an idle session",
+        ),
         RpcCommand::Bash { id, .. } => send_failure(
             response,
             id,

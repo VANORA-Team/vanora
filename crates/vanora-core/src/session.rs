@@ -75,6 +75,8 @@ pub struct AgentSession {
     pub(crate) plugins: Arc<plugins::PluginManager>,
     pub(crate) plugins_started: bool,
     pub(crate) settings: Option<Arc<VanoraSettings>>,
+    pub(crate) workspace_resource_options:
+        Option<crate::workspace_resources::WorkspaceResourceOptions>,
 }
 
 /// Inputs that change the token estimate besides the conversation itself.
@@ -389,6 +391,7 @@ impl AgentSession {
             plugins: Arc::clone(&plugins),
             plugins_started: false,
             settings: None,
+            workspace_resource_options: None,
         };
         session.queue.set_plugins(plugins);
         session.persist_current_thinking_selection()?;

@@ -280,6 +280,7 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::GetWorkflows { .. }
             | RpcCommand::SendTeamMessage { .. }
             | RpcCommand::SendSubagentMessage { .. }
+            | RpcCommand::ReloadWorkspaceResources { .. }
             | RpcCommand::SetGoal { .. }
             | RpcCommand::SetPlan { .. }
             | RpcCommand::SetPermissionPreset { .. }

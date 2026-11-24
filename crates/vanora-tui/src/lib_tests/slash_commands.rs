@@ -1592,6 +1592,24 @@ fn context_reload_status_reports_changed_unchanged_and_failure() {
 }
 
 #[test]
+fn remote_reload_installs_the_host_catalog_and_reports_context() {
+    let mut app = test_app();
+    app.reload_status_pending = Some("keybindings reloaded".to_owned());
+    app.handle_worker_event(UiEvent::RemoteWorkspaceReloadFinished(Ok(
+        vanora_protocol::ReloadWorkspaceResourcesResult {
+            context_changed: true,
+            command_catalog: json!({
+                "commands": [{"name": "fresh", "description": "Fresh prompt", "source": "prompt"}],
+            }),
+        },
+    )));
+    assert_eq!(app.prompt_resource_items[0].value, "fresh");
+    assert!(app.status.contains("context/instruction files reloaded"));
+    assert!(app.status.contains("keybindings reloaded"));
+    assert!(app.reload_status_pending.is_none());
+}
+
+#[test]
 fn reload_refuses_active_runs_and_compaction() {
     let mut app = test_app();
     assert_eq!(reload_block_reason(&app), None);

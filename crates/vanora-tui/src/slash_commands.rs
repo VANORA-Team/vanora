@@ -673,7 +673,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     Command::new("quit", "Quit Vanora", "", Immediate(|| Action::Quit)).suggest_during(Both),
     Command::new(
         "reload",
-        "Reload settings, themes, prompts, skills, and keybindings",
+        "Reload prompts, skills, instructions, themes, and keybindings",
         "",
         Session(|ctx, prompt, _| {
             handle_tui_reload_command(&mut ctx.tabs[ctx.active_tab], ctx.mode, prompt)

@@ -905,7 +905,9 @@ The command records are:
   `get_last_assistant_text`, and `get_session_stats` for reading session state;
 - `reply_interaction` to answer a pending question or permission request and
   receive confirmation;
-- `get_commands` for listing commands available for invocation via prompts.
+- `get_commands` for listing commands available for invocation via prompts;
+- `reload_workspace_resources` to refresh the idle session's prompt templates,
+  skills, and context instructions.
 
 `new_session` first aborts current work and clears queued input, then creates a
 new empty persistent session. Its optional `parentSession` value is recorded in
@@ -1141,6 +1143,16 @@ is written on the CLI/server host; a remote client receives the server-side
 path. Parent directories must already exist. Session grants cannot export files;
 the owner token is required. Remote clients can download the same standalone
 document using the HTTP attachment route above.
+
+The remote TUI's `/reload` calls `reload_workspace_resources` on the session's
+Core. It refreshes prompt templates, skills, and contextual instructions from
+the session's workspace using its existing discovery options. The response
+contains `contextChanged` and a `commandCatalog` with the same metadata as
+`get_commands`. The server emits `workspace_resources_reloaded` so other
+clients can fetch the updated catalog. A viewing grant can read the catalog.
+Owner, paired-device, and full-session access can request the reload after
+the session settles. The TUI also refreshes its local themes and keybindings.
+Settings and Core plugin registrations are captured when the session opens.
 
 `get_commands` lists the server's Markdown prompt templates and skills.
 The server loads user prompt templates, `<tool-dir>/.vanora/prompts/`, and any

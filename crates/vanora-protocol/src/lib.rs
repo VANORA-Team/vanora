@@ -146,6 +146,10 @@ pub const COMMAND_GET_LAST_ASSISTANT_TEXT: &str = "get_last_assistant_text";
 pub const COMMAND_GET_SESSION_STATS: &str = "get_session_stats";
 /// List commands available for invocation via prompts.
 pub const COMMAND_GET_COMMANDS: &str = "get_commands";
+/// Reload a session's workspace catalogs and context instructions.
+pub const COMMAND_RELOAD_WORKSPACE_RESOURCES: &str = "reload_workspace_resources";
+/// Session workspace resources have been refreshed.
+pub const EVENT_WORKSPACE_RESOURCES_RELOADED: &str = "workspace_resources_reloaded";
 
 /// Permission bundles a client may apply to a session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -510,6 +514,18 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    ReloadWorkspaceResources {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+}
+
+/// Updated command metadata and context status after a workspace resource reload.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReloadWorkspaceResourcesResult {
+    pub context_changed: bool,
+    pub command_catalog: Value,
 }
 
 impl RpcCommand {
@@ -559,7 +575,8 @@ impl RpcCommand {
             | Self::GetTree { id }
             | Self::GetLastAssistantText { id }
             | Self::GetSessionStats { id }
-            | Self::GetCommands { id } => id.as_deref(),
+            | Self::GetCommands { id }
+            | Self::ReloadWorkspaceResources { id } => id.as_deref(),
         }
     }
 }

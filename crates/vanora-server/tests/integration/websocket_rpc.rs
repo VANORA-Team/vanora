@@ -119,6 +119,120 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
 }
 
 #[tokio::test]
+async fn workspace_reload_reads_the_session_workspace_and_notifies_viewers() {
+    use vanora_protocol::{EVENT_WORKSPACE_RESOURCES_RELOADED, ReloadWorkspaceResourcesResult};
+
+    let server = TestServer::start_with_config(|dir| {
+        let mut config = test_config(dir, "chat-latest", ThinkingSelection::Unspecified);
+        config.no_context_files = false;
+        config
+    })
+    .await;
+    let workspace = server.directory.path().join("other-workspace");
+    let prompts = workspace.join(".vanora/prompts");
+    std::fs::create_dir_all(&prompts).expect("workspace prompts directory");
+    std::fs::write(prompts.join("old.md"), "Original workspace prompt").expect("initial template");
+    std::fs::write(workspace.join("AGENTS.md"), "Original instructions").expect("initial context");
+    let store = SessionStore::project(server.directory.path());
+    let session_id = common::saved_session(&store, &workspace, "chat-latest").to_string();
+    let client = server.client(OWNER_TOKEN);
+    let grant = client
+        .create_session_grant(&session_id, RemoteGrantPermission::View)
+        .await
+        .expect("create viewer grant");
+    let (mut owner_writer, mut owner_reader) = client
+        .connect_session(&session_id)
+        .await
+        .expect("connect owner")
+        .into_parts();
+    let (mut viewer_writer, mut viewer_reader) = server
+        .client(&grant.bearer_token)
+        .connect_session(&session_id)
+        .await
+        .expect("connect viewer")
+        .into_parts();
+
+    owner_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
+            id: None,
+        }))
+        .await
+        .expect("request original catalog");
+    assert_eq!(
+        next_success(&mut owner_reader).await.data.unwrap()["commands"][0]["name"],
+        "old"
+    );
+
+    std::fs::remove_file(prompts.join("old.md")).expect("remove old template");
+    std::fs::write(prompts.join("fresh.md"), "Fresh workspace prompt").expect("new template");
+    std::fs::write(workspace.join("AGENTS.md"), "Updated instructions").expect("updated context");
+    let skill = workspace.join(".vanora/skills/fresh-skill");
+    std::fs::create_dir_all(&skill).expect("skill directory");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: fresh-skill\ndescription: Fresh skill\n---\nUse this skill.\n",
+    )
+    .expect("write skill");
+
+    let request = RpcInputRecord::Command(RpcCommand::ReloadWorkspaceResources {
+        id: Some("reload".to_owned()),
+    });
+    viewer_writer
+        .send_record(request.clone())
+        .await
+        .expect("attempt viewer reload");
+    assert!(!next_response(&mut viewer_reader).await.success);
+
+    owner_writer
+        .send_record(request)
+        .await
+        .expect("request host reload");
+    let response = next_success(&mut owner_reader).await;
+    assert_eq!(response.id.as_deref(), Some("reload"));
+    let result: ReloadWorkspaceResourcesResult =
+        serde_json::from_value(response.data.expect("reload result"))
+            .expect("decode reload result");
+    assert!(result.context_changed);
+    let commands = result.command_catalog["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert!(
+        commands
+            .iter()
+            .any(|item| item["name"] == "fresh" && item["sourceInfo"]["path"] == "fresh.md")
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|item| item["name"] == "skill:fresh-skill")
+    );
+
+    loop {
+        if let RpcOutputRecord::SessionEvent(event) = next_record(&mut viewer_reader).await
+            && event.event["type"] == EVENT_WORKSPACE_RESOURCES_RELOADED
+        {
+            assert_eq!(event.session_id, session_id);
+            break;
+        }
+    }
+    viewer_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
+            id: None,
+        }))
+        .await
+        .expect("request refreshed catalog");
+    assert_eq!(
+        next_success(&mut viewer_reader).await.data.unwrap(),
+        result.command_catalog
+    );
+    owner_writer.close().await.expect("close owner connection");
+    viewer_writer
+        .close()
+        .await
+        .expect("close viewer connection");
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn writable_tree_updates_the_session_and_notifies_viewers() {
     use vanora_protocol::{EntryLabelResult, NavigateTreeOptions, NavigateTreeReply};
 

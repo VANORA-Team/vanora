@@ -97,6 +97,31 @@ pub fn is_session_runtime_request(command: &RpcCommand) -> bool {
     )
 }
 
+/// Reload a session's catalogs and return the same command metadata as
+/// `get_commands` for the requesting frontend.
+pub async fn reload_workspace_response(
+    session: &mut crate::AgentSession,
+    id: Option<String>,
+    include_host_paths: bool,
+) -> RpcResponse {
+    use vanora_protocol::{COMMAND_RELOAD_WORKSPACE_RESOURCES, ReloadWorkspaceResourcesResult};
+
+    match session.reload_workspace_resources().await {
+        Ok(context_changed) => {
+            let result = ReloadWorkspaceResourcesResult {
+                context_changed,
+                command_catalog: session
+                    .queue_handle()
+                    .prompt_command_metadata(include_host_paths),
+            };
+            RpcResponse::success(id, COMMAND_RELOAD_WORKSPACE_RESOURCES, Some(json!(result)))
+        }
+        Err(error) => {
+            RpcResponse::failure(id, COMMAND_RELOAD_WORKSPACE_RESOURCES, format!("{error:#}"))
+        }
+    }
+}
+
 /// Read a runtime view or deliver a message through the connected Core.
 pub fn session_runtime_response(
     command: &RpcCommand,

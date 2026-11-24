@@ -12,8 +12,8 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::session_rpc::{
-    SessionHistoryFormat, session_history_response, session_runtime_response,
-    session_tree_change_event, session_tree_mutation_response,
+    SessionHistoryFormat, reload_workspace_response, session_history_response,
+    session_runtime_response, session_tree_change_event, session_tree_mutation_response,
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
@@ -116,6 +116,7 @@ pub(crate) struct SessionSwitchContext {
     pub skill_catalog: Arc<SkillCatalog>,
     pub task_completion_notification_mode: TaskCompletionNotificationMode,
     pub session_search_enabled: bool,
+    pub workspace_resources: vanora_core::workspace_resources::WorkspaceResourceOptions,
 }
 
 struct SwitchTarget {
@@ -336,6 +337,7 @@ async fn prepare_switched_agent(
     }
     agent.set_prompt_templates(Arc::clone(&context.prompt_templates));
     agent.set_skill_catalog(Arc::clone(&context.skill_catalog));
+    agent.set_workspace_resource_options(context.workspace_resources.clone());
     Ok(agent)
 }
 
@@ -1577,6 +1579,9 @@ async fn handle_idle_command(
             }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
+        RpcCommand::ReloadWorkspaceResources { id } => {
+            write_response(output, reload_workspace_response(agent, id, true).await)
+        }
         command @ (RpcCommand::GetTeam { .. }
         | RpcCommand::GetWorkflows { .. }
         | RpcCommand::SendTeamMessage { .. }
@@ -2164,6 +2169,12 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
+        RpcCommand::ReloadWorkspaceResources { id } => write_failure(
+            output,
+            id,
+            vanora_protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
+            "workspace resource reload requires an idle session",
+        ),
         command @ (RpcCommand::GetTeam { .. }
         | RpcCommand::GetWorkflows { .. }
         | RpcCommand::SendTeamMessage { .. }

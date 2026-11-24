@@ -26,10 +26,7 @@ pub(crate) enum UiEvent {
         items: Vec<PromptAutocompleteItem>,
         explicit_tab: bool,
     },
-    PromptCommandsLoaded {
-        items: Vec<PromptAutocompleteItem>,
-        reload: bool,
-    },
+    PromptCommandsLoaded(Vec<PromptAutocompleteItem>),
     /// A stored session loaded off the event loop, ready to become a tab.
     TabResumed {
         result: Box<ResumedSessionResult>,
@@ -201,6 +198,9 @@ pub(crate) enum UiEvent {
         changed: bool,
         error: Option<String>,
     },
+    RemoteWorkspaceReloadFinished(
+        std::result::Result<vanora_protocol::ReloadWorkspaceResourcesResult, String>,
+    ),
     ModelInfo(serde_json::Value),
     ModelSwitchFinished {
         command: String,
@@ -584,7 +584,6 @@ pub(crate) enum SessionSettingRequest {
     RecordSideQuestion(vanora_core::SideAnswer),
     Model(ModelSwitchRequest),
     CycleModel(ModelCycleDirection),
-    PromptCommands,
     Bash {
         command: String,
         exclude_from_context: bool,
@@ -602,7 +601,7 @@ pub(crate) enum SessionSettingRequest {
     },
     LoadTree,
     LoadForkTargets(SessionId),
-    ReloadContext,
+    ReloadWorkspaceResources,
     SessionInfo(SessionInfoRequest),
     Thinking(ThinkingLevelRequest),
     CycleThinkingLevel,
@@ -620,7 +619,6 @@ pub(crate) enum SessionSettingRequest {
         templates: Arc<PromptTemplates>,
         skills: Arc<SkillCatalog>,
     },
-    PromptCommandsRefresh,
     ScopedModels(Vec<ScopedModel>),
     /// Toggle model-specific image resizing in the owning session.
     ImageAutoResize(bool),

@@ -39,7 +39,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
     let mut pending_settings = HashMap::<String, SessionSettingRequest>::new();
     let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
     let mut pending_agent_settings_refreshes = HashSet::<u64>::new();
-    let mut prompt_commands_refresh = false;
     let mut setting_channel_open = true;
     let mut queue_channel_open = true;
     let mut dequeue_channel_open = true;
@@ -202,7 +201,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             pending_settings: &mut pending_settings,
             tracked_queue_inputs: &mut tracked_queue_inputs,
             pending_agent_settings_refreshes: &mut pending_agent_settings_refreshes,
-            prompt_commands_refresh: &mut prompt_commands_refresh,
             queue_rx: &mut queue_rx,
             dequeue_rx: &mut dequeue_rx,
             queue_channel_open: &mut queue_channel_open,
@@ -298,7 +296,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 uncertain: true,
                             }));
                         }
-                        SessionSettingRequest::PromptCommands => {}
                         SessionSettingRequest::Goal(_) => {
                             let _ = event_tx.send((tab_id, UiEvent::GoalChangeFailed {
                                 message: "connection was lost while changing the goal; the session state will be refreshed after reconnect"
@@ -428,14 +425,14 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 },
                             ));
                         }
-                        SessionSettingRequest::ReloadContext => {
-                            let _ = event_tx.send((tab_id, UiEvent::ContextReloadFinished {
-                                changed: false,
-                                error: Some(
-                                    "connection was lost while reloading context/instruction files"
+                        SessionSettingRequest::ReloadWorkspaceResources => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::RemoteWorkspaceReloadFinished(Err(
+                                    "Connection lost before the host reported the result"
                                         .to_owned(),
-                                ),
-                            }));
+                                )),
+                            ));
                         }
                         SessionSettingRequest::ImageAutoResize(_) => {
                             let _ = event_tx.send((
@@ -450,7 +447,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                             ));
                         }
                         SessionSettingRequest::ReloadResources { .. }
-                        | SessionSettingRequest::PromptCommandsRefresh
                         | SessionSettingRequest::ScopedModels(_)
                         | SessionSettingRequest::Transport(_)
                         | SessionSettingRequest::InstallTelemetry(_) => {}
@@ -614,6 +610,21 @@ pub(crate) fn remote_prompt_size_error(
     remote_record_size_error(&record)
 }
 
+async fn request_remote_prompt_commands(
+    tab_id: usize,
+    writer: &mut RemoteSessionWriter,
+    next_command_id: &mut u64,
+) -> Result<String> {
+    let id = format!("t{tab_id}-commands-{next_command_id}");
+    *next_command_id += 1;
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
+            id: Some(id.clone()),
+        }))
+        .await?;
+    Ok(id)
+}
+
 pub(crate) async fn request_remote_session_stats(
     tab_id: usize,
     writer: &mut RemoteSessionWriter,
@@ -716,7 +727,6 @@ pub(crate) async fn run_remote_session_connection(
         pending_settings,
         tracked_queue_inputs,
         pending_agent_settings_refreshes,
-        prompt_commands_refresh,
         queue_rx,
         dequeue_rx,
         queue_channel_open,
@@ -803,6 +813,8 @@ pub(crate) async fn run_remote_session_connection(
     }
     request_remote_session_stats(tab_id, &mut writer, next_command_id, &mut latest_stats_id)
         .await?;
+    let mut latest_commands_id =
+        request_remote_prompt_commands(tab_id, &mut writer, next_command_id).await?;
     let mut history_loaded = false;
 
     loop {
@@ -972,15 +984,15 @@ pub(crate) async fn run_remote_session_connection(
                                 }))
                                 .await?;
                         }
-                        SessionSettingRequest::ReloadContext => {
-                            let _ = event_tx.send((tab_id, UiEvent::QueueModesInfo {
-                                steering: None,
-                                follow_up: None,
-                                error: Some(
-                                    "local context reload is not available for remote tabs".to_owned(),
-                                ),
-                                announce: true,
-                            }));
+                        SessionSettingRequest::ReloadWorkspaceResources => {
+                            // A previous catalog read may still be in flight.
+                            latest_commands_id.clear();
+                            pending_settings.insert(id.clone(), SessionSettingRequest::ReloadWorkspaceResources);
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::ReloadWorkspaceResources {
+                                    id: Some(id),
+                                }))
+                                .await?;
                         }
                         SessionSettingRequest::SessionInfo(request) => {
                             pending_settings.insert(
@@ -1046,21 +1058,6 @@ pub(crate) async fn run_remote_session_connection(
                                             RpcCycleDirection::Backward
                                         }
                                     },
-                                }))
-                                .await?;
-                        }
-                        SessionSettingRequest::PromptCommands => {
-                            writer
-                                .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
-                                    id: Some(id),
-                                }))
-                                .await?;
-                        }
-                        SessionSettingRequest::PromptCommandsRefresh => {
-                            *prompt_commands_refresh = true;
-                            writer
-                                .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
-                                    id: Some(id),
                                 }))
                                 .await?;
                         }
@@ -1328,6 +1325,10 @@ pub(crate) async fn run_remote_session_connection(
                     RpcOutputRecord::Event(event) => event.get("type").and_then(Value::as_str),
                     _ => None,
                 };
+                if control_type == Some(vanora_protocol::EVENT_WORKSPACE_RESOURCES_RELOADED) {
+                    latest_commands_id = request_remote_prompt_commands(tab_id, &mut writer, next_command_id).await?;
+                    continue;
+                }
                 if control_type == Some(vanora_protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED) {
                     if let RpcOutputRecord::Event(event) = record
                         && let Some(label) = event.get("entryLabel")
@@ -1491,31 +1492,36 @@ pub(crate) async fn run_remote_session_connection(
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
-                    RpcOutputRecord::Response(response) if response.command == "get_commands" => {
-                        if response.success {
-                            let items = response
-                                .data
-                                .as_ref()
-                                .map(prompt_resource_commands_from_rpc_metadata)
-                                .unwrap_or_default();
-                            let reload = *prompt_commands_refresh;
+                    RpcOutputRecord::Response(response)
+                        if response.command == vanora_protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && matches!(pending_settings.remove(id), Some(SessionSettingRequest::ReloadWorkspaceResources))
+                        {
+                            let result = remote_response_data(response);
                             event_tx
-                                .send((tab_id, UiEvent::PromptCommandsLoaded { items, reload }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        } else if *prompt_commands_refresh {
-                            event_tx
-                                .send((
-                                    tab_id,
-                                    UiEvent::CommandRefreshFailed(format!(
-                                        "could not refresh remote commands: {}",
-                                        response
-                                            .error
-                                            .unwrap_or_else(|| "unknown error".to_owned())
-                                    )),
-                                ))
+                                .send((tab_id, UiEvent::RemoteWorkspaceReloadFinished(result)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        *prompt_commands_refresh = false;
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "get_commands" =>
+                    {
+                        if response.id.as_deref() == Some(latest_commands_id.as_str()) {
+                            let event = if response.success {
+                                UiEvent::PromptCommandsLoaded(
+                                    response.data.as_ref().map(prompt_resource_commands_from_rpc_metadata).unwrap_or_default()
+                                )
+                            } else {
+                                UiEvent::CommandRefreshFailed(format!(
+                                    "Could not load remote commands · {}",
+                                    response.error.unwrap_or_else(|| "Unknown error".to_owned())
+                                ))
+                            };
+                            event_tx
+                                .send((tab_id, event))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                     }
                     RpcOutputRecord::Response(response) if response.command == "get_state" => {
                         let name_request = response.id.as_deref().and_then(|id| {
@@ -3526,15 +3532,6 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             }
                         }
                         SessionSettingRequest::LoadTree | SessionSettingRequest::LoadForkTargets(_) => {}
-                        SessionSettingRequest::ReloadContext => {
-                            let (changed, error) = match session.reload_context_files() {
-                                Ok(changed) => (changed, None),
-                                Err(error) => (false, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::ContextReloadFinished { changed, error }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
                         SessionSettingRequest::SessionInfo(_request) => {
                             let reader = session.session_read_handle();
                             let session_file = reader
@@ -3617,7 +3614,6 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::PromptCommands => {}
                         SessionSettingRequest::CycleThinkingLevel => {
                             let result = session.cycle_thinking_level();
                             let (level, error) = match result {
@@ -3806,10 +3802,15 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::ReloadResources { templates, skills } => {
-                            session.set_prompt_templates(templates);
-                            session.set_skill_catalog(skills);
+                            let (changed, error) = match session.reload_prompt_resources(templates, skills) {
+                                Ok(changed) => (changed, None),
+                                Err(error) => (false, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ContextReloadFinished { changed, error }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::PromptCommandsRefresh => {}
+                        SessionSettingRequest::ReloadWorkspaceResources => {}
                         SessionSettingRequest::ImageAutoResize(enabled) => {
                             session.set_auto_resize_images(enabled);
                             event_tx

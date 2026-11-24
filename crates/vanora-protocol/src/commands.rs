@@ -70,6 +70,7 @@ rpc_command_names! {
     GetLastAssistantText => COMMAND_GET_LAST_ASSISTANT_TEXT,
     GetSessionStats => COMMAND_GET_SESSION_STATS,
     GetCommands => COMMAND_GET_COMMANDS,
+    ReloadWorkspaceResources => COMMAND_RELOAD_WORKSPACE_RESOURCES,
 }
 
 /// The `type` of an [`crate::InteractionResponseMessage`] record.

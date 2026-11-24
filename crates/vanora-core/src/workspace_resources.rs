@@ -1,11 +1,11 @@
-//! Workspace resources used when a session opens outside the startup workspace.
+//! Discovery and reloading of session workspace resources.
 
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 
 use crate::{
     AgentSession, McpConfig, PromptTemplates, SkillCatalog, VanoraSettings,
@@ -68,40 +68,115 @@ impl WorkspaceResourceOptions {
             }
         }
 
+        let catalogs = self
+            .discover_catalogs(workspace, Some(&settings), &plugins)
+            .await?;
+
+        Ok(WorkspaceSessionResources {
+            settings,
+            mcp,
+            prompt_templates: catalogs.prompt_templates,
+            skills: catalogs.skills,
+            prompt_paths: catalogs.prompt_paths,
+            skill_paths: catalogs.skill_paths,
+            plugins: Arc::new(plugins),
+        })
+    }
+
+    async fn discover_catalogs(
+        &self,
+        workspace: &Path,
+        settings: Option<&VanoraSettings>,
+        plugins: &PluginManager,
+    ) -> Result<WorkspaceCatalogs> {
         let mut prompt_paths = self.extra_prompt_paths.clone();
-        prompt_paths.extend(settings.prompt_paths());
-        prompt_paths.extend(plugins.prompt_paths().into_iter().map(|(_, path)| path));
         let mut skill_paths = self.extra_skill_paths.clone();
-        skill_paths.extend(settings.skill_paths());
+        if let Some(settings) = settings {
+            prompt_paths.extend(settings.prompt_paths());
+            skill_paths.extend(settings.skill_paths());
+        }
+        prompt_paths.extend(plugins.prompt_paths().into_iter().map(|(_, path)| path));
         skill_paths.extend(plugins.skill_roots().into_iter().map(|(_, path)| path));
 
         let workspace = workspace.to_path_buf();
         let user_config_dir = self.user_config_dir.clone();
         let default_prompts = self.default_prompts;
         let default_skills = self.default_skills;
-        let (prompt_templates, skills, prompt_paths, skill_paths) =
-            tokio::task::spawn_blocking(move || {
-                let (prompt_templates, skills) = discover_workspace_catalogs(
-                    &workspace,
-                    Some(&user_config_dir),
-                    default_prompts,
-                    default_skills,
-                    &prompt_paths,
-                    &skill_paths,
-                );
-                (prompt_templates, skills, prompt_paths, skill_paths)
-            })
-            .await?;
-
-        Ok(WorkspaceSessionResources {
-            settings,
-            mcp,
-            prompt_templates,
-            skills,
-            prompt_paths,
-            skill_paths,
-            plugins: Arc::new(plugins),
+        tokio::task::spawn_blocking(move || {
+            let (prompt_templates, skills) = discover_workspace_catalogs(
+                &workspace,
+                Some(&user_config_dir),
+                default_prompts,
+                default_skills,
+                &prompt_paths,
+                &skill_paths,
+            );
+            WorkspaceCatalogs {
+                prompt_templates,
+                skills,
+                prompt_paths,
+                skill_paths,
+            }
         })
+        .await
+        .context("discover workspace catalogs")
+    }
+}
+
+struct WorkspaceCatalogs {
+    prompt_templates: Arc<PromptTemplates>,
+    skills: Arc<SkillCatalog>,
+    prompt_paths: Vec<PathBuf>,
+    skill_paths: Vec<PathBuf>,
+}
+
+impl AgentSession {
+    /// Capture the discovery settings of the frontend that opened this session.
+    pub fn set_workspace_resource_options(&mut self, options: WorkspaceResourceOptions) {
+        self.workspace_resource_options = Some(options);
+    }
+
+    /// Discover current files in the session's own workspace, retaining the
+    /// captured settings and installed plugin registrations.
+    pub async fn reload_workspace_resources(&mut self) -> Result<bool> {
+        self.ensure_workspace_reload_idle()?;
+        let options = self
+            .workspace_resource_options
+            .as_ref()
+            .context("workspace resource discovery is unavailable for this session")?;
+        let catalogs = options
+            .discover_catalogs(&self.tool_dir, self.settings.as_deref(), self.plugins())
+            .await?;
+        self.reload_prompt_resources(catalogs.prompt_templates, catalogs.skills)
+    }
+
+    /// Replace the prompt catalogs and refresh the system prompt as one idle
+    /// worker operation. Returns whether contextual instructions changed.
+    pub fn reload_prompt_resources(
+        &mut self,
+        prompt_templates: Arc<PromptTemplates>,
+        skills: Arc<SkillCatalog>,
+    ) -> Result<bool> {
+        self.ensure_workspace_reload_idle()?;
+        let context_changed = self.reload_context_files()?;
+        self.set_prompt_templates(prompt_templates);
+        self.set_skill_catalog(skills);
+        Ok(context_changed)
+    }
+
+    fn ensure_workspace_reload_idle(&self) -> Result<()> {
+        let queue = self.queue.status();
+        ensure!(
+            !queue.running
+                && queue.steering_count == 0
+                && queue.follow_up_count == 0
+                && *self.bash_control.active_count.borrow() == 0
+                && !self
+                    .compaction_active
+                    .load(std::sync::atomic::Ordering::Acquire),
+            "workspace resource reload requires an idle session"
+        );
+        Ok(())
     }
 }
 

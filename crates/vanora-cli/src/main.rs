@@ -940,6 +940,7 @@ async fn run_agent(
         skill_catalog: Arc::clone(&skills),
         task_completion_notification_mode: settings.task_completion_notification_mode,
         session_search_enabled: relay.is_none(),
+        workspace_resources: workspace_resource_options(&args.runtime, user_config_dir.clone()),
     };
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(session_defaults))?
@@ -968,6 +969,7 @@ async fn run_agent(
     agent.set_settings(Arc::new(settings.clone()));
     agent.set_prompt_templates(templates);
     agent.set_skill_catalog(skills);
+    agent.set_workspace_resource_options(switch_context.workspace_resources.clone());
     if let Some(name) = args.name.as_deref() {
         agent.set_session_name(name)?;
     }
@@ -1694,14 +1696,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         Some(plugin_manager.as_ref()),
     );
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
-    let resource_options = vanora_core::workspace_resources::WorkspaceResourceOptions {
-        cli_plugins: (!args.runtime.no_plugins).then(|| args.runtime.plugins.clone()),
-        default_prompts: !args.runtime.no_prompt_templates,
-        default_skills: !args.runtime.no_skills,
-        extra_prompt_paths: args.runtime.prompt_templates.clone(),
-        extra_skill_paths: args.runtime.skills.clone(),
-        ..vanora_core::workspace_resources::WorkspaceResourceOptions::new(user_config_dir.clone())
-    };
+    let resource_options = workspace_resource_options(&args.runtime, user_config_dir.clone());
     let sessions = vanora_server::SessionManager::with_prompt_resources_at(
         store,
         user_config_dir.clone(),
@@ -2171,6 +2166,20 @@ fn user_config_dir() -> Result<PathBuf> {
         .or_else(|| env::var_os("USERPROFILE"))
         .context("cannot locate the home directory for Vanora configuration")?;
     Ok(PathBuf::from(home).join(".vanora"))
+}
+
+fn workspace_resource_options(
+    args: &RuntimeArgs,
+    user_config_dir: PathBuf,
+) -> vanora_core::workspace_resources::WorkspaceResourceOptions {
+    vanora_core::workspace_resources::WorkspaceResourceOptions {
+        cli_plugins: (!args.no_plugins).then(|| args.plugins.clone()),
+        default_prompts: !args.no_prompt_templates,
+        default_skills: !args.no_skills,
+        extra_prompt_paths: args.prompt_templates.clone(),
+        extra_skill_paths: args.skills.clone(),
+        ..vanora_core::workspace_resources::WorkspaceResourceOptions::new(user_config_dir)
+    }
 }
 
 fn runtime_prompt_templates(

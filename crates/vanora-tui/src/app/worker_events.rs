@@ -47,13 +47,7 @@ impl App {
                     self.apply_prompt_autocomplete_results(&key, items, explicit_tab);
                 }
             }
-            UiEvent::PromptCommandsLoaded { items, reload } => {
-                let count = items.len();
-                self.prompt_resource_items = items;
-                if reload {
-                    self.status = format!("Remote slash commands refreshed · {count} command(s)");
-                }
-            }
+            UiEvent::PromptCommandsLoaded(items) => self.prompt_resource_items = items,
             UiEvent::SessionsLoaded {
                 request_id,
                 current_dir,
@@ -433,6 +427,28 @@ impl App {
                     }
                 }
             }
+            UiEvent::RemoteWorkspaceReloadFinished(result) => match result {
+                Ok(result) => {
+                    self.prompt_resource_items =
+                        prompt_resource_commands_from_rpc_metadata(&result.command_catalog);
+                    let prefix = self.reload_status_pending.take().unwrap_or_default();
+                    self.reload_status_pending = Some(format!(
+                        "Reloaded host catalogs · {} command(s) available · {prefix}",
+                        self.prompt_resource_items.len(),
+                    ));
+                    self.handle_worker_event(UiEvent::ContextReloadFinished {
+                        changed: result.context_changed,
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    let prefix = self.reload_status_pending.take().unwrap_or_default();
+                    self.status = format!(
+                        "Host resources could not be reloaded · {} · {prefix}",
+                        sanitize_terminal_text(&error)
+                    );
+                }
+            },
             UiEvent::ContextReloadFinished { changed, error } => {
                 let prefix = self.reload_status_pending.take().unwrap_or_default();
                 let context = match error {
