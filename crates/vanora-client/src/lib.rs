@@ -26,9 +26,9 @@ use tokio_tungstenite::{
     },
 };
 use vanora_protocol::{
-    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
-    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    SessionArchiveResponse, SessionListItem, WorkspacePathCompletion, serialized_json_size,
+    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, PROTOCOL_VERSION, RpcCommand,
+    RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope, SessionArchiveResponse, SessionListItem,
+    WorkspacePathCompletion, serialized_json_size,
 };
 
 mod coordinator;
@@ -36,8 +36,10 @@ mod durable;
 mod history;
 mod lan;
 mod lan_discovery;
+mod provider_auth;
 pub use lan::{LanHostCredentials, LanInvitation, LanPairingInvitation};
 pub use lan_discovery::LanPairingCode;
+pub use provider_auth::RemoteProviderAuthLogin;
 
 pub use coordinator::{
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
@@ -669,14 +671,6 @@ impl RemoteServerClient {
             .context("check Vanora server protocol before connecting")?;
 
         let mut websocket_url = self.endpoint(&["v2", "sessions", session_id, "ws"])?;
-        let websocket_scheme = match websocket_url.scheme() {
-            "http" => "ws",
-            "https" => "wss",
-            _ => bail!("Vanora server URL must use http or https"),
-        };
-        websocket_url
-            .set_scheme(websocket_scheme)
-            .map_err(|_| anyhow::anyhow!("could not convert server URL to WebSocket URL"))?;
         if let Some(cursor) = after_cursor {
             websocket_url
                 .query_pairs_mut()
@@ -688,44 +682,13 @@ impl RemoteServerClient {
                 .append_pair("subagents", "true");
         }
 
-        let mut request = websocket_url
-            .as_str()
-            .into_client_request()
-            .context("build Vanora session WebSocket request")?;
-        let authorization = HeaderValue::from_str(&format!("Bearer {}", self.bearer_token))
-            .context("Vanora server bearer token is not valid for a WebSocket header")?;
-        request
-            .headers_mut()
-            .insert(header::AUTHORIZATION, authorization);
-        request.headers_mut().insert(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static(WEBSOCKET_SUBPROTOCOL),
-        );
-
-        let websocket_config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
-            .max_write_buffer_size(MAX_WEBSOCKET_WRITE_BUFFER_BYTES);
-        let connector = self
-            .websocket_tls
-            .as_ref()
-            .map(|config| Connector::Rustls(Arc::clone(config)));
-        let (socket, response) = timeout(
-            CONNECT_TIMEOUT,
-            connect_async_tls_with_config(request, Some(websocket_config), false, connector),
-        )
-        .await
-        .context("timed out opening Vanora session WebSocket")?
-        .map_err(websocket_connect_error)
-        .context("connect to Vanora session WebSocket")?;
-        let selected_protocol = response
-            .headers()
-            .get(header::SEC_WEBSOCKET_PROTOCOL)
-            .and_then(|value| value.to_str().ok());
-        if selected_protocol != Some(WEBSOCKET_SUBPROTOCOL) {
-            bail!("Vanora server did not negotiate the {WEBSOCKET_SUBPROTOCOL} protocol");
-        }
-
+        let socket = self
+            .connect_websocket(
+                websocket_url,
+                WEBSOCKET_SUBPROTOCOL,
+                MAX_WEBSOCKET_MESSAGE_BYTES,
+            )
+            .await?;
         let (writer, reader) = socket.split();
         Ok(RemoteSessionConnection {
             session_id: session_id.to_owned(),
@@ -735,6 +698,61 @@ impl RemoteServerClient {
                 last_event_cursor: after_cursor,
             },
         })
+    }
+
+    async fn connect_websocket(
+        &self,
+        mut websocket_url: Url,
+        subprotocol: &'static str,
+        max_message_bytes: usize,
+    ) -> Result<SessionSocket> {
+        let websocket_scheme = match websocket_url.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            _ => bail!("Vanora server URL must use http or https"),
+        };
+        websocket_url
+            .set_scheme(websocket_scheme)
+            .map_err(|_| anyhow::anyhow!("could not convert server URL to WebSocket URL"))?;
+        let mut request = websocket_url
+            .as_str()
+            .into_client_request()
+            .context("build Vanora WebSocket request")?;
+        let authorization = HeaderValue::from_str(&format!("Bearer {}", self.bearer_token))
+            .context("Vanora server bearer token is not valid for a WebSocket header")?;
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, authorization);
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(subprotocol),
+        );
+
+        let websocket_config = WebSocketConfig::default()
+            .max_message_size(Some(max_message_bytes))
+            .max_frame_size(Some(max_message_bytes))
+            .max_write_buffer_size(max_message_bytes + 256 * 1024);
+        let connector = self
+            .websocket_tls
+            .as_ref()
+            .map(|config| Connector::Rustls(Arc::clone(config)));
+        let (socket, response) = timeout(
+            CONNECT_TIMEOUT,
+            connect_async_tls_with_config(request, Some(websocket_config), false, connector),
+        )
+        .await
+        .context("timed out opening Vanora WebSocket")?
+        .map_err(websocket_connect_error)
+        .context("connect to Vanora WebSocket")?;
+        let selected_protocol = response
+            .headers()
+            .get(header::SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|value| value.to_str().ok());
+        if selected_protocol != Some(subprotocol) {
+            bail!("Vanora server did not negotiate the {subprotocol} protocol");
+        }
+
+        Ok(socket)
     }
 
     fn endpoint(&self, segments: &[&str]) -> Result<Url> {

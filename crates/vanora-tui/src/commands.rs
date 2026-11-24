@@ -3098,60 +3098,25 @@ pub(crate) fn handle_tui_logout_command(app: &mut App, prompt: &str) -> bool {
     let Some(parsed) = parse_logout_command(prompt) else {
         return false;
     };
-    if login::reject_remote_credential_command(app, prompt) {
+    if !login::credential_command_ready(app, prompt) {
         return true;
     }
-    if app.login.is_some() {
-        app.status = "Finish or cancel the current login first".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    }
-    clear_submitted_command(app, prompt);
     match parsed {
         Err(message) => app.status = message,
-        Ok(TuiLogoutCommand::List) => match vanora_core::authenticated_provider_ids() {
-            Ok(providers) if providers.is_empty() => {
-                app.status = "No stored credentials · use /login to sign in".to_owned();
-            }
-            Ok(providers) => {
-                app.status = format!(
-                    "Signed in: {} · /logout <provider> removes one",
-                    providers.join(", ")
-                );
-            }
-            Err(error) => {
-                app.status = format!(
-                    "Could not read stored credentials: {}",
-                    sanitize_terminal_text(&format!("{error:#}"))
-                );
-            }
-        },
+        Ok(TuiLogoutCommand::List) => login::open_logout(app),
         Ok(TuiLogoutCommand::Provider(reference)) => {
             let matches = vanora_core::match_login_provider(&reference);
-            if matches.is_empty() {
-                app.status = format!("Unknown provider {:?}", sanitize_single_line(&reference));
-            } else if matches.len() > 1 {
-                app.status = format!(
-                    "Provider {:?} is ambiguous: {}",
-                    sanitize_single_line(&reference),
-                    matches.join(", ")
-                );
-            } else {
-                let provider_id = matches[0];
-                let name = vanora_core::login_provider_name(provider_id).unwrap_or(provider_id);
-                match vanora_core::remove_provider_credential(provider_id) {
-                    Ok(true) => {
-                        app.status = format!(
-                            "Removed stored credentials for {name} · the current session keeps its auth; new sessions need /login"
-                        );
-                    }
-                    Ok(false) => app.status = format!("No stored credential for {name}"),
-                    Err(error) => {
-                        app.status = format!(
-                            "Could not remove credentials for {name}: {}",
-                            sanitize_terminal_text(&format!("{error:#}"))
-                        );
-                    }
+            match matches.as_slice() {
+                [] => {
+                    app.status = format!("Unknown provider {:?}", sanitize_single_line(&reference))
+                }
+                [provider_id] => login::start_logout(app, (*provider_id).to_owned()),
+                _ => {
+                    app.status = format!(
+                        "Provider {:?} is ambiguous: {}",
+                        sanitize_single_line(&reference),
+                        matches.join(", ")
+                    )
                 }
             }
         }

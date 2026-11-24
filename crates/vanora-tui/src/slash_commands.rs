@@ -24,6 +24,7 @@ pub(crate) enum ArgumentCompletion {
 }
 
 pub(crate) struct ArgumentItems<'a> {
+    pub(crate) remote: bool,
     pub(crate) models: &'a [PromptAutocompleteItem],
     pub(crate) hosts: &'a [PromptAutocompleteItem],
     pub(crate) thinking_levels: &'a [PromptAutocompleteItem],
@@ -615,15 +616,17 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "[provider]",
         AppHandler(login::handle_login_command),
     )
-    .arguments(Dynamic(|prefix, _| {
-        login::provider_argument_suggestions(prefix)
-    })),
+    .arguments(Dynamic(|prefix, items| {
+        login::provider_argument_suggestions(prefix, items.remote)
+    }))
+    .requires_host_access(),
     Command::new(
         "logout",
         "Remove a provider's stored credentials",
         "[provider]",
         AppHandler(handle_tui_logout_command),
-    ),
+    )
+    .requires_host_access(),
     Command::new(
         "model",
         "Switch this tab's model",

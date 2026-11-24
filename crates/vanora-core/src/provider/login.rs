@@ -16,7 +16,12 @@ mod radius;
 mod support;
 mod xai;
 
-use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -44,143 +49,10 @@ const OAUTH_PROVIDERS: &[(&str, bool, Option<&str>)] = &[
     ("xai", true, Some("Sign in with SuperGrok or X Premium")),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoginAuthType {
-    OAuth,
-    ApiKey,
-}
-
-impl LoginAuthType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OAuth => "oauth",
-            Self::ApiKey => "api_key",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoginCredentialStatus {
-    pub auth_type: LoginAuthType,
-    pub source: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoginProviderInfo {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub auth_type: LoginAuthType,
-    pub status: Option<LoginCredentialStatus>,
-    pub subscription: bool,
-    pub login_label: Option<&'static str>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoginPromptOption {
-    pub id: String,
-    pub label: String,
-    pub description: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LoginPrompt {
-    Secret {
-        message: String,
-        placeholder: Option<String>,
-    },
-    Text {
-        message: String,
-        placeholder: Option<String>,
-    },
-    Select {
-        message: String,
-        options: Vec<LoginPromptOption>,
-    },
-    ManualCode {
-        message: String,
-        placeholder: Option<String>,
-    },
-}
-
-impl LoginPrompt {
-    pub fn secret(message: impl Into<String>) -> Self {
-        Self::Secret {
-            message: message.into(),
-            placeholder: None,
-        }
-    }
-
-    pub fn text(message: impl Into<String>) -> Self {
-        Self::Text {
-            message: message.into(),
-            placeholder: None,
-        }
-    }
-
-    pub fn text_with_placeholder(
-        message: impl Into<String>,
-        placeholder: impl Into<String>,
-    ) -> Self {
-        Self::Text {
-            message: message.into(),
-            placeholder: Some(placeholder.into()),
-        }
-    }
-
-    pub fn select(message: impl Into<String>, options: &[(&str, &str)]) -> Self {
-        let message: String = message.into();
-        support::select_prompt(&message, options)
-    }
-
-    pub fn message(&self) -> &str {
-        match self {
-            Self::Secret { message, .. }
-            | Self::Text { message, .. }
-            | Self::Select { message, .. }
-            | Self::ManualCode { message, .. } => message,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoginInfoLink {
-    pub label: Option<String>,
-    pub url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LoginNotice {
-    Info {
-        message: String,
-        links: Vec<LoginInfoLink>,
-    },
-    AuthUrl {
-        url: String,
-        instructions: Option<String>,
-    },
-    DeviceCode {
-        user_code: String,
-        verification_uri: String,
-        expires_in_seconds: Option<u64>,
-    },
-    Progress(String),
-    /// The flow stopped waiting for a prompt because an out-of-band event
-    /// completed the same step, such as the browser callback.
-    ClearPrompt,
-}
-
-impl LoginNotice {
-    pub fn info(message: impl Into<String>) -> Self {
-        Self::Info {
-            message: message.into(),
-            links: Vec::new(),
-        }
-    }
-
-    pub fn progress(message: impl Into<String>) -> Self {
-        Self::Progress(message.into())
-    }
-}
+pub use vanora_protocol::provider_auth::{
+    LoginAuthType, LoginCredentialStatus, LoginInfoLink, LoginNotice, LoginOutcome, LoginPrompt,
+    LoginPromptOption, LoginProviderInfo,
+};
 
 /// Prompt/notify bridge between a login flow and its frontend.
 pub struct LoginInteraction {
@@ -257,11 +129,23 @@ impl LoginOptions {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct LoginOutcome {
-    pub provider_id: String,
-    pub provider_name: String,
-    pub auth_type: LoginAuthType,
+/// Get or create the installation UUID used by Sign in with ChatGPT.
+pub fn login_device_id() -> Result<String> {
+    login_device_id_at(&crate::user_settings_path()?)
+}
+
+/// Resolve the UUID against an explicit settings file.
+pub fn login_device_id_at(path: &Path) -> Result<String> {
+    crate::edit_settings_value_at(path, "deviceId", |current| {
+        if let Some(device_id) = current.as_ref().and_then(Value::as_str)
+            && uuid::Uuid::parse_str(device_id).is_ok()
+        {
+            return Ok(device_id.to_owned());
+        }
+        let device_id = uuid::Uuid::new_v4().to_string();
+        *current = Some(Value::String(device_id.clone()));
+        Ok(device_id)
+    })
 }
 
 /// Login options for every provider that can authenticate interactively.
@@ -278,18 +162,18 @@ pub fn login_providers(auth_type: Option<LoginAuthType>) -> Result<Vec<LoginProv
             && auth_type != Some(LoginAuthType::ApiKey)
         {
             providers.push(LoginProviderInfo {
-                id: spec.id,
-                name: spec.name,
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
                 auth_type: LoginAuthType::OAuth,
                 status: status.clone(),
                 subscription: *subscription,
-                login_label: *login_label,
+                login_label: login_label.map(str::to_owned),
             });
         }
         if spec.id != "openai-codex" && auth_type != Some(LoginAuthType::OAuth) {
             providers.push(LoginProviderInfo {
-                id: spec.id,
-                name: spec.name,
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
                 auth_type: LoginAuthType::ApiKey,
                 status,
                 subscription: false,
@@ -459,6 +343,9 @@ pub async fn perform_login(
     };
     if credential.get("type").and_then(Value::as_str) != Some(auth_type.as_str()) {
         bail!("provider {provider_id:?} returned a credential with the wrong type");
+    }
+    if interaction.cancellation().is_cancelled() {
+        bail!("Login cancelled");
     }
     credentials::store_provider_credential_at(&options.auth_path()?, provider_id, credential)
         .await?;

@@ -3,8 +3,9 @@
 
 use std::{
     collections::BTreeSet,
+    future::Future,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -15,20 +16,22 @@ use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
-use serde_json::Value;
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation;
+use vanora_client::{RemoteModel, RemoteServerClient};
 use vanora_core::{
     CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
-    LoginPrompt, LoginProviderInfo, ModelRecord, login_auth_types, login_provider_models,
+    LoginPrompt, LoginProviderInfo, ModelRecord, login_device_id, login_provider_models,
     login_provider_name, login_providers, match_login_provider, perform_login,
     remove_provider_credential,
 };
+use vanora_protocol::provider_auth::ProviderAuthEvent;
 
 use super::{
-    App, PromptAutocompleteItem, clear_submitted_command, input::LineEditor,
+    App, PromptAutocompleteItem, RemoteModelCatalog, clear_submitted_command, input::LineEditor,
     input::autocomplete_fuzzy_score, keymap, normalize_bracketed_paste,
-    prompt_model_autocomplete_item, sanitize_single_line, sanitize_terminal_text, widgets::text,
+    prompt_model_autocomplete_item, remote_model_catalog, sanitize_single_line,
+    sanitize_terminal_text, widgets::text,
 };
 
 const MAX_NOTICE_LINES: usize = 12;
@@ -52,18 +55,54 @@ pub(super) struct LoginUi {
     worker: Option<LoginWorker>,
 }
 
+/// Host credential operations and the model catalog shared by that host's tabs.
+pub(crate) struct RemoteProviderAuth {
+    client: RemoteServerClient,
+    catalog: Arc<Mutex<Arc<RemoteModelCatalog>>>,
+    applied_catalog: Arc<RemoteModelCatalog>,
+}
+
+impl RemoteProviderAuth {
+    pub(crate) fn new(
+        client: RemoteServerClient,
+        catalog: Arc<Mutex<Arc<RemoteModelCatalog>>>,
+        applied_catalog: Arc<RemoteModelCatalog>,
+    ) -> Self {
+        Self {
+            client,
+            catalog,
+            applied_catalog,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AuthOperation {
+    Catalog,
+    Login,
+    Logout,
+}
+
 struct LoginWorker {
+    operation: AuthOperation,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     events: mpsc::UnboundedReceiver<LoginEvent>,
     inputs: mpsc::UnboundedSender<LoginInput>,
 }
 
+impl Drop for LoginWorker {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
 enum Phase {
     AuthType {
         options: Vec<AuthOption>,
         selected: usize,
-        filter: Option<Vec<&'static str>>,
+        providers: Vec<LoginProviderInfo>,
     },
     Providers {
         mode: LoginMode,
@@ -96,6 +135,9 @@ enum LoginEvent {
     Prompt { id: u64, prompt: LoginPrompt },
     Notice(LoginNotice),
     Finished(Box<LoginCompletion>),
+    Catalog(CatalogAction, Result<Vec<LoginProviderInfo>>),
+    LoggedOut(Result<bool>, Option<Vec<RemoteModel>>),
+    RemoteLoggedIn(LoginOutcome, Result<Vec<RemoteModel>>),
 }
 
 /// One painted login notice row and the theme token it prints with.
@@ -111,58 +153,95 @@ struct LoginCompletion {
     refresh_error: Option<String>,
 }
 
-enum LoginInput {
-    Answer { id: u64, value: String },
-    Cancelled,
+struct LoginInput {
+    id: u64,
+    value: String,
 }
 
-/// Credential management acts on the Core host's credential store.
-pub(super) fn reject_remote_credential_command(app: &mut App, prompt: &str) -> bool {
-    if app.remote_access.is_none() {
-        return false;
-    }
-    app.status = "Manage provider credentials on the Core host".to_owned();
-    clear_submitted_command(app, prompt);
-    true
+enum CatalogAction {
+    Login(Option<String>),
+    Logout,
 }
 
-/// Parse `/login`/`/logout` and open the first selector. Returns false when `prompt` is neither:
-/// `/logout <provider>` stays with `commands::handle_tui_logout_command`, which removes one named
-/// credential without a picker.
+/// Open the existing selectors against the credential store of the active Core.
 pub(super) fn handle_login_command(app: &mut App, prompt: &str) -> bool {
     if prompt.trim() == "/logout" {
-        return reject_remote_credential_command(app, prompt) || show_logout_picker(app, prompt);
+        return super::commands::handle_tui_logout_command(app, prompt);
     }
     let Some(parsed) = parse_login_command(prompt) else {
         return false;
     };
-    if reject_remote_credential_command(app, prompt) {
-        return true;
+    if credential_command_ready(app, prompt) {
+        match parsed {
+            Ok(reference) => load_catalog(app, CatalogAction::Login(reference)),
+            Err(message) => app.status = message,
+        }
+    }
+    true
+}
+
+pub(super) fn credential_command_ready(app: &mut App, prompt: &str) -> bool {
+    clear_submitted_command(app, prompt);
+    if app.remote_access.is_some() && app.remote_provider_auth.is_none() {
+        app.status = "Provider credentials require host access".to_owned();
+        return false;
     }
     if app.login.is_some() {
         app.status = "Finish or cancel the current login first".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
+        return false;
     }
-    clear_submitted_command(app, prompt);
-    match parsed {
-        Err(message) => app.status = message,
-        Ok(None) => match login_providers(None) {
-            Ok(providers) => show_auth_type(app, providers, None),
-            Err(error) => {
-                app.status = format!(
-                    "Could not read stored credentials: {}",
-                    sanitize_terminal_text(&format!("{error:#}"))
-                );
-            }
-        },
-        Ok(Some(reference)) => {
+    true
+}
+
+pub(super) fn open(app: &mut App) {
+    load_catalog(app, CatalogAction::Login(None));
+}
+
+pub(super) fn open_logout(app: &mut App) {
+    load_catalog(app, CatalogAction::Logout);
+}
+
+fn load_catalog(app: &mut App, action: CatalogAction) {
+    if let Some(client) = app
+        .remote_provider_auth
+        .as_ref()
+        .map(|auth| auth.client.clone())
+    {
+        spawn_worker(
+            app,
+            "Core host",
+            AuthOperation::Catalog,
+            "Loading provider credentials…",
+            move |events, _, _| async move {
+                let result = client.provider_login_catalog().await;
+                let _ = events.send(LoginEvent::Catalog(action, result));
+            },
+        );
+    } else {
+        show_catalog(app, action, login_providers(None));
+    }
+}
+
+fn show_catalog(app: &mut App, action: CatalogAction, result: Result<Vec<LoginProviderInfo>>) {
+    let providers = match result {
+        Ok(providers) => providers,
+        Err(error) => {
+            app.status = format!(
+                "Could not read provider credentials: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+            return;
+        }
+    };
+    match action {
+        CatalogAction::Logout => show_logout_picker(app, providers),
+        CatalogAction::Login(None) => show_auth_type(app, providers, None),
+        CatalogAction::Login(Some(reference)) => {
             let matches = match_login_provider(&reference);
             if matches.is_empty() {
-                let available = login_providers(None)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|provider| provider.id)
+                let available = providers
+                    .iter()
+                    .map(|provider| provider.id.as_str())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>()
@@ -171,27 +250,11 @@ pub(super) fn handle_login_command(app: &mut App, prompt: &str) -> bool {
                     "Unknown provider {:?}. Providers: {available}",
                     sanitize_single_line(&reference)
                 );
-            } else if matches.len() == 1 {
-                match login_auth_types(matches[0]) {
-                    Ok(mut types) if types.len() == 1 => {
-                        start_login(app, matches[0], types.remove(0));
-                    }
-                    Ok(_) => show_auth_type_for(app, Some(matches)),
-                    Err(error) => {
-                        app.status = sanitize_terminal_text(&format!("{error:#}"));
-                    }
-                }
             } else {
-                show_auth_type_for(app, Some(matches));
+                show_auth_type(app, providers, Some(matches));
             }
         }
     }
-    true
-}
-
-/// Opens the login panel on the auth-type step, as `/login` does.
-pub(super) fn open(app: &mut App) {
-    show_auth_type_for(app, None);
 }
 
 fn parse_login_command(prompt: &str) -> Option<std::result::Result<Option<String>, String>> {
@@ -210,18 +273,6 @@ fn parse_login_command(prompt: &str) -> Option<std::result::Result<Option<String
     Some(Ok(Some(argument.to_owned())))
 }
 
-fn show_auth_type_for(app: &mut App, filter: Option<Vec<&'static str>>) {
-    match login_providers(None) {
-        Ok(providers) => show_auth_type(app, providers, filter),
-        Err(error) => {
-            app.status = format!(
-                "Could not read stored credentials: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
-            );
-        }
-    }
-}
-
 fn show_auth_type(
     app: &mut App,
     providers: Vec<LoginProviderInfo>,
@@ -229,7 +280,11 @@ fn show_auth_type(
 ) {
     let providers = providers
         .into_iter()
-        .filter(|provider| filter.as_ref().is_none_or(|ids| ids.contains(&provider.id)))
+        .filter(|provider| {
+            filter
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&provider.id.as_str()))
+        })
         .collect::<Vec<_>>();
     if providers.is_empty() {
         app.status = "No login providers available".to_owned();
@@ -243,7 +298,7 @@ fn show_auth_type(
         let label = match filter.as_ref().filter(|ids| ids.len() == 1) {
             Some(_) => provider
                 .login_label
-                .map(str::to_owned)
+                .clone()
                 .unwrap_or_else(|| "Sign in with an account".to_owned()),
             None => "Sign in with an account".to_owned(),
         };
@@ -252,6 +307,7 @@ fn show_auth_type(
             label,
             description: provider
                 .login_label
+                .as_deref()
                 .unwrap_or("Use a provider subscription account")
                 .to_owned(),
         });
@@ -263,7 +319,7 @@ fn show_auth_type(
         options.push(AuthOption {
             auth_type: LoginAuthType::ApiKey,
             label: "Sign in with an API key".to_owned(),
-            description: "Store a provider API key in Pi's auth.json".to_owned(),
+            description: "Store a provider API key on the Core host".to_owned(),
         });
     }
     if options.is_empty() {
@@ -272,14 +328,14 @@ fn show_auth_type(
     }
     if options.len() == 1 {
         let auth_type = options[0].auth_type;
-        show_provider_picker(app, auth_type, filter);
+        show_provider_picker(app, auth_type, providers);
         return;
     }
     app.login = Some(LoginUi {
         phase: Phase::AuthType {
             options,
             selected: 0,
-            filter,
+            providers,
         },
         provider: String::new(),
         worker: None,
@@ -292,30 +348,19 @@ fn show_auth_type(
 fn show_provider_picker(
     app: &mut App,
     auth_type: LoginAuthType,
-    filter: Option<Vec<&'static str>>,
+    providers: Vec<LoginProviderInfo>,
 ) {
-    let items = match login_providers(Some(auth_type)) {
-        Ok(providers) => providers
-            .into_iter()
-            .filter(|provider| filter.as_ref().is_none_or(|ids| ids.contains(&provider.id)))
-            .collect::<Vec<_>>(),
-        Err(error) => {
-            app.status = format!(
-                "Could not read stored credentials: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
-            );
-            return;
-        }
-    };
+    let items = providers
+        .into_iter()
+        .filter(|provider| provider.auth_type == auth_type)
+        .collect::<Vec<_>>();
     if items.is_empty() {
         app.status = "No login providers available".to_owned();
         return;
     }
     if items.len() == 1 {
         let provider = &items[0];
-        let id = provider.id;
-        let auth_type = provider.auth_type;
-        start_login(app, id, auth_type);
+        start_login(app, provider.id.clone(), provider.auth_type);
         return;
     }
     app.login = Some(LoginUi {
@@ -337,31 +382,15 @@ fn show_provider_picker(
 
 /// Open the provider list in logout mode: only providers with a stored credential, no
 /// configured/not-configured suffix, and Enter removes the selected credential.
-fn show_logout_picker(app: &mut App, prompt: &str) -> bool {
-    if app.login.is_some() {
-        app.status = "Finish or cancel the current login first".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    }
-    let items = match login_providers(None) {
-        Ok(providers) => providers
-            .into_iter()
-            .filter(|provider| {
-                provider.status.as_ref().is_some_and(|status| {
-                    status.source == "stored credential" && status.auth_type == provider.auth_type
-                })
+fn show_logout_picker(app: &mut App, providers: Vec<LoginProviderInfo>) {
+    let items = providers
+        .into_iter()
+        .filter(|provider| {
+            provider.status.as_ref().is_some_and(|status| {
+                status.source == "stored credential" && status.auth_type == provider.auth_type
             })
-            .collect::<Vec<_>>(),
-        Err(error) => {
-            app.status = format!(
-                "Could not read stored credentials: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
-            );
-            clear_submitted_command(app, prompt);
-            return true;
-        }
-    };
-    clear_submitted_command(app, prompt);
+        })
+        .collect();
     app.login = Some(LoginUi {
         phase: Phase::Providers {
             mode: LoginMode::Logout,
@@ -376,13 +405,38 @@ fn show_logout_picker(app: &mut App, prompt: &str) -> bool {
     app.status =
         "Select provider to logout · type to search · ↑/↓ select · Enter confirm · Esc cancel"
             .to_owned();
-    true
 }
 
-fn start_login(app: &mut App, provider_id: &'static str, auth_type: LoginAuthType) {
-    let name = login_provider_name(provider_id).unwrap_or(provider_id);
-    let device_id = if provider_id == "openai" {
-        match get_or_create_device_id() {
+fn start_login(app: &mut App, provider_id: String, auth_type: LoginAuthType) {
+    let name = sanitize_single_line(login_provider_name(&provider_id).unwrap_or(&provider_id));
+    if let Some(client) = app
+        .remote_provider_auth
+        .as_ref()
+        .map(|auth| auth.client.clone())
+    {
+        spawn_worker(
+            app,
+            &name,
+            AuthOperation::Login,
+            "Starting login on the Core host…",
+            move |events, inputs, _| async move {
+                if let Err(error) =
+                    run_remote_login(client, &provider_id, auth_type, &events, inputs).await
+                {
+                    let _ = events.send(LoginEvent::Finished(Box::new(LoginCompletion {
+                        outcome: None,
+                        models: Vec::new(),
+                        error: Some(format!("{error:#}")),
+                        refresh_error: None,
+                    })));
+                }
+            },
+        );
+        return;
+    }
+
+    let device_id = if provider_id == "openai" && auth_type == LoginAuthType::OAuth {
+        match login_device_id() {
             Ok(device_id) => Some(device_id),
             Err(error) => {
                 app.status = format!(
@@ -395,26 +449,79 @@ fn start_login(app: &mut App, provider_id: &'static str, auth_type: LoginAuthTyp
     } else {
         None
     };
+    spawn_worker(
+        app,
+        &name,
+        AuthOperation::Login,
+        "Starting login…",
+        move |events, inputs, cancel| {
+            run_login_worker(
+                provider_id,
+                auth_type,
+                device_id,
+                events,
+                Arc::new(tokio::sync::Mutex::new(inputs)),
+                cancel,
+            )
+        },
+    );
+}
+
+pub(super) fn start_logout(app: &mut App, provider_id: String) {
+    let name = sanitize_single_line(login_provider_name(&provider_id).unwrap_or(&provider_id));
+    let client = app
+        .remote_provider_auth
+        .as_ref()
+        .map(|auth| auth.client.clone());
+    spawn_worker(
+        app,
+        &name,
+        AuthOperation::Logout,
+        "Removing stored credentials…",
+        move |events, _, _| async move {
+            let (result, models) = if let Some(client) = client {
+                let result = client.logout_provider(&provider_id).await;
+                let models = if matches!(result, Ok(true)) {
+                    client.list_models().await.ok()
+                } else {
+                    None
+                };
+                (result, models)
+            } else {
+                (remove_provider_credential(&provider_id).await, None)
+            };
+            let _ = events.send(LoginEvent::LoggedOut(result, models));
+        },
+    );
+}
+
+fn spawn_worker<F, Fut>(
+    app: &mut App,
+    provider: &str,
+    operation: AuthOperation,
+    status: &str,
+    start: F,
+) where
+    F: FnOnce(
+        mpsc::UnboundedSender<LoginEvent>,
+        mpsc::UnboundedReceiver<LoginInput>,
+        CancellationToken,
+    ) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let (events_tx, events) = mpsc::unbounded_channel();
     let (inputs, inputs_rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
-    let inputs_rx = Arc::new(tokio::sync::Mutex::new(inputs_rx));
-    let task = tokio::spawn(run_login_worker(
-        provider_id,
-        auth_type,
-        device_id,
-        events_tx,
-        inputs_rx,
-        cancel.clone(),
-    ));
+    let task = tokio::spawn(start(events_tx, inputs_rx, cancel.clone()));
     app.login = Some(LoginUi {
         phase: Phase::Running {
             prompt: None,
             notices: Vec::new(),
-            status: "Starting login…".to_owned(),
+            status: status.to_owned(),
         },
-        provider: name.to_owned(),
+        provider: provider.to_owned(),
         worker: Some(LoginWorker {
+            operation,
             cancel,
             task,
             events,
@@ -423,11 +530,42 @@ fn start_login(app: &mut App, provider_id: &'static str, auth_type: LoginAuthTyp
     });
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
-    app.status = format!("Login: {name} · Esc cancels");
+    app.status = format!("{status} · Esc cancels");
+}
+
+async fn run_remote_login(
+    client: RemoteServerClient,
+    provider: &str,
+    auth_type: LoginAuthType,
+    events: &mpsc::UnboundedSender<LoginEvent>,
+    mut inputs: mpsc::UnboundedReceiver<LoginInput>,
+) -> Result<()> {
+    let mut connection = client.login_provider(provider, auth_type).await?;
+    loop {
+        tokio::select! {
+            biased;
+            input = inputs.recv() => match input {
+                Some(LoginInput { id, value }) => connection.answer(id, value).await?,
+                None => return Ok(()),
+            },
+            event = connection.receive_event() => match event? {
+                ProviderAuthEvent::Prompt { id, prompt } => events.send(LoginEvent::Prompt { id, prompt })?,
+                ProviderAuthEvent::Notice { notice } => events.send(LoginEvent::Notice(notice))?,
+                ProviderAuthEvent::Failed { error } => bail!("{error}"),
+                ProviderAuthEvent::LoggedIn { outcome } => {
+                    let _ = events.send(LoginEvent::Notice(LoginNotice::progress("Refreshing the authenticated model catalog…")));
+                    let models = client.list_models().await;
+                    let _ = events.send(LoginEvent::RemoteLoggedIn(outcome, models));
+                    return Ok(());
+                }
+                _ => bail!("The Core returned an unexpected provider authentication event."),
+            }
+        }
+    }
 }
 
 async fn run_login_worker(
-    provider_id: &'static str,
+    provider_id: String,
     auth_type: LoginAuthType,
     device_id: Option<String>,
     events: mpsc::UnboundedSender<LoginEvent>,
@@ -451,12 +589,12 @@ async fn run_login_worker(
                 let mut inputs = inputs.lock().await;
                 loop {
                     match inputs.recv().await {
-                        Some(LoginInput::Answer {
+                        Some(LoginInput {
                             id: answer_id,
                             value,
                         }) if answer_id == id => return Ok(value),
-                        Some(LoginInput::Answer { .. }) => continue,
-                        Some(LoginInput::Cancelled) | None => bail!("Login cancelled"),
+                        Some(LoginInput { .. }) => continue,
+                        None => bail!("Login cancelled"),
                     }
                 }
             }
@@ -470,13 +608,13 @@ async fn run_login_worker(
         open_browser: true,
         ..LoginOptions::default()
     };
-    let result = perform_login(provider_id, auth_type, &interaction, &options).await;
+    let result = perform_login(&provider_id, auth_type, &interaction, &options).await;
     let completion = match result {
         Ok(outcome) => {
             let _ = events.send(LoginEvent::Notice(LoginNotice::progress(
                 "Refreshing the authenticated model catalog...",
             )));
-            let (models, refresh_error) = match login_provider_models(provider_id).await {
+            let (models, refresh_error) = match login_provider_models(&provider_id).await {
                 Ok(models) => (models, None),
                 Err(error) => (Vec::new(), Some(format!("{error:#}"))),
             };
@@ -499,6 +637,7 @@ async fn run_login_worker(
 
 /// Drain login events. Called once per TUI loop iteration.
 pub(super) fn poll(app: &mut App) {
+    apply_remote_model_catalog(app);
     let Some(mut login) = app.login.take() else {
         return;
     };
@@ -528,6 +667,24 @@ pub(super) fn poll(app: &mut App) {
                         push_notice(notices, notice, &copy_keys);
                     }
                 }
+                Ok(LoginEvent::Catalog(action, catalog)) => {
+                    keep = false;
+                    show_catalog(app, action, catalog);
+                    break;
+                }
+                Ok(LoginEvent::LoggedOut(result, models)) => {
+                    keep = false;
+                    if let Some(models) = models {
+                        set_remote_model_catalog(app, models);
+                    }
+                    app.status = logout_status(&login.provider, result);
+                    break;
+                }
+                Ok(LoginEvent::RemoteLoggedIn(outcome, models)) => {
+                    keep = false;
+                    finish_remote_login(app, outcome, models);
+                    break;
+                }
                 Ok(LoginEvent::Finished(completion)) => {
                     keep = false;
                     finish(app, &login.provider, *completion);
@@ -554,6 +711,47 @@ pub(super) fn poll(app: &mut App) {
     if keep {
         app.login = Some(login);
     }
+}
+
+fn set_remote_model_catalog(app: &mut App, models: Vec<RemoteModel>) {
+    if let Some(auth) = &app.remote_provider_auth {
+        *auth.catalog.lock().unwrap_or_else(PoisonError::into_inner) =
+            Arc::new(remote_model_catalog(models));
+    }
+    apply_remote_model_catalog(app);
+}
+
+fn apply_remote_model_catalog(app: &mut App) {
+    let Some(auth) = &mut app.remote_provider_auth else {
+        return;
+    };
+    let catalog = auth.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+    if !Arc::ptr_eq(&auth.applied_catalog, &catalog) {
+        app.model_autocomplete_items = catalog.items.clone();
+        app.remote_fast_models = catalog.fast_models.clone();
+        auth.applied_catalog = Arc::clone(&catalog);
+    }
+}
+
+fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<RemoteModel>>) {
+    let name = sanitize_single_line(&outcome.provider_name);
+    let auth = match outcome.auth_type {
+        LoginAuthType::OAuth => "an account",
+        LoginAuthType::ApiKey => "an API key",
+    };
+    app.status = match models {
+        Ok(models) => {
+            let count = models
+                .iter()
+                .filter(|model| model.provider == outcome.provider_id)
+                .count();
+            set_remote_model_catalog(app, models);
+            format!("Logged in to {name} with {auth} on the Core host · {count} model(s) available")
+        }
+        Err(_) => {
+            format!("Logged in to {name} with {auth} on the Core host · model refresh failed")
+        }
+    };
 }
 
 fn finish(app: &mut App, provider: &str, completion: LoginCompletion) {
@@ -694,10 +892,10 @@ impl ActivePrompt {
     }
 
     fn is_secret(&self) -> bool {
-        let LoginPrompt::Secret { .. } = &self.prompt else {
-            return false;
-        };
-        true
+        matches!(
+            &self.prompt,
+            LoginPrompt::Secret { .. } | LoginPrompt::ManualCode { .. }
+        )
     }
 
     fn insert(&mut self, ch: char) {
@@ -799,16 +997,12 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         return false;
     };
     let worker_inputs = login.worker.as_ref().map(|worker| worker.inputs.clone());
-    let worker_cancel = login
-        .worker
-        .as_ref()
-        .map(|worker| (worker.cancel.clone(), worker.task.abort_handle()));
     let mut keep = true;
     match &mut login.phase {
         Phase::AuthType {
             options,
             selected,
-            filter,
+            providers,
         } => match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 *selected = selected.saturating_sub(1);
@@ -821,8 +1015,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             KeyCode::Enter => {
                 if let Some(option) = options.get(*selected) {
                     let auth_type = option.auth_type;
-                    let filter = filter.clone();
-                    show_provider_picker(app, auth_type, filter);
+                    show_provider_picker(app, auth_type, std::mem::take(providers));
                     return true;
                 }
             }
@@ -847,7 +1040,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 KeyCode::PageDown => *selected = (*selected + PROVIDER_VISIBLE).min(last),
                 KeyCode::Enter => {
                     if let Some(item) = visible.get(*selected).and_then(|index| items.get(*index)) {
-                        let provider_id = item.id;
+                        let provider_id = item.id.clone();
                         match mode {
                             LoginMode::Login => {
                                 let auth_type = item.auth_type;
@@ -855,10 +1048,8 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                                 return true;
                             }
                             LoginMode::Logout => {
-                                let name = login_provider_name(provider_id).unwrap_or(provider_id);
-                                app.status =
-                                    logout_status(name, remove_provider_credential(provider_id));
-                                keep = false;
+                                start_logout(app, provider_id);
+                                return true;
                             }
                         }
                     }
@@ -903,10 +1094,13 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
         }
         Phase::Running { prompt, .. } => {
-            if key.code == KeyCode::Esc
-                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-            {
-                cancel_login(app, worker_inputs.as_ref(), worker_cancel.as_ref());
+            if key.code == KeyCode::Esc {
+                app.status = match login.worker.as_ref().map(|worker| worker.operation) {
+                    Some(AuthOperation::Logout) => "Closed the credential removal panel",
+                    Some(AuthOperation::Catalog) => "Closed the provider credential list",
+                    _ => "Login cancelled",
+                }
+                .to_owned();
                 return true;
             }
             if let Some(active) = prompt.as_mut() {
@@ -938,7 +1132,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                         KeyCode::Enter => {
                             let value = active.value();
                             if value.trim().is_empty() && empty_input_cancels(&active.prompt) {
-                                cancel_login(app, worker_inputs.as_ref(), worker_cancel.as_ref());
+                                app.status = "Login cancelled".to_owned();
                                 return true;
                             }
                             if send_answer(app, worker_inputs.as_ref(), active.id, value)
@@ -969,21 +1163,6 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     true
 }
 
-fn cancel_login(
-    app: &mut App,
-    inputs: Option<&mpsc::UnboundedSender<LoginInput>>,
-    worker: Option<&(CancellationToken, tokio::task::AbortHandle)>,
-) {
-    if let Some(inputs) = inputs {
-        let _ = inputs.send(LoginInput::Cancelled);
-    }
-    if let Some((cancel, task)) = worker {
-        cancel.cancel();
-        task.abort();
-    }
-    app.status = "Login cancelled".to_owned();
-}
-
 fn send_answer(
     app: &mut App,
     inputs: Option<&mpsc::UnboundedSender<LoginInput>>,
@@ -994,10 +1173,7 @@ fn send_answer(
         app.status = "Login worker is unavailable".to_owned();
         return false;
     };
-    if inputs
-        .send(LoginInput::Answer { id, value: answer })
-        .is_err()
-    {
+    if inputs.send(LoginInput { id, value: answer }).is_err() {
         app.status = "Login worker is unavailable".to_owned();
         return false;
     }
@@ -1069,10 +1245,13 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
             notices,
             status,
         } => {
-            lines.push(accent_bold_row(format!(
-                "Login to {}",
-                sanitize_single_line(&login.provider)
-            )));
+            let provider = sanitize_single_line(&login.provider);
+            let title = match login.worker.as_ref().map(|worker| worker.operation) {
+                Some(AuthOperation::Logout) => format!("Logout from {provider}"),
+                Some(AuthOperation::Catalog) => "Provider credentials".to_owned(),
+                _ => format!("Login to {provider}"),
+            };
+            lines.push(accent_bold_row(title));
             for notice in notices {
                 lines.push(styled_row(notice.token, notice.text.as_str()));
             }
@@ -1149,21 +1328,6 @@ fn auth_type_label(auth_type: LoginAuthType) -> &'static str {
     }
 }
 
-fn status_label(provider: &LoginProviderInfo) -> String {
-    match &provider.status {
-        Some(status) => match status.auth_type {
-            LoginAuthType::OAuth if status.source == "stored credential" => {
-                "signed in (OAuth)".to_owned()
-            }
-            LoginAuthType::ApiKey if status.source == "stored credential" => {
-                "signed in (API key)".to_owned()
-            }
-            _ => format!("API key · {}", sanitize_single_line(&status.source)),
-        },
-        None => "not signed in".to_owned(),
-    }
-}
-
 /// The provider list's title, from the mode it was opened in.
 fn provider_picker_title(mode: LoginMode) -> &'static str {
     match mode {
@@ -1182,9 +1346,12 @@ fn provider_row(provider: &LoginProviderInfo, mode: LoginMode, selected: bool) -
             super::theme::fg(name_token),
             if selected { "→ " } else { "  " },
         ),
-        text::span(super::theme::fg(name_token), provider.name),
+        text::span(
+            super::theme::fg(name_token),
+            sanitize_single_line(&provider.name),
+        ),
     ];
-    if PREFERRED_PROVIDER_IDS.contains(&provider.id) {
+    if PREFERRED_PROVIDER_IDS.contains(&provider.id.as_str()) {
         spans.push(text::span(super::theme::fg("muted"), " ✦"));
     }
     spans.push(text::span(
@@ -1374,7 +1541,7 @@ fn cursor_span(text: String) -> Span<'static> {
 fn logout_status(name: &str, result: Result<bool>) -> String {
     match result {
         Ok(true) => format!(
-            "Removed stored credentials for {name} · the current session keeps its auth; new sessions need /login"
+            "Removed stored credentials for {name} · active sessions keep their current auth"
         ),
         Ok(false) => format!("No stored credential for {name}"),
         Err(error) => format!(
@@ -1384,37 +1551,48 @@ fn logout_status(name: &str, result: Result<bool>) -> String {
     }
 }
 
-pub(super) fn provider_argument_suggestions(prefix: &str) -> Vec<PromptAutocompleteItem> {
+pub(super) fn provider_argument_suggestions(
+    prefix: &str,
+    remote: bool,
+) -> Vec<PromptAutocompleteItem> {
+    if remote {
+        let items = vanora_core::all_providers()
+            .iter()
+            .map(|provider| PromptAutocompleteItem {
+                value: provider.id.to_owned(),
+                label: provider.id.to_owned(),
+                description: provider.name.to_owned(),
+                is_directory: false,
+            });
+        return super::rank_prompt_autocomplete_items(prefix, items);
+    }
     let providers = login_providers(None).unwrap_or_default();
     let mut seen = BTreeSet::new();
     let items = providers
         .into_iter()
-        .filter(|provider| seen.insert(provider.id))
+        .filter(|provider| seen.insert(provider.id.clone()))
         .map(|provider| PromptAutocompleteItem {
-            value: provider.id.to_owned(),
-            label: provider.id.to_owned(),
+            value: provider.id.clone(),
+            label: provider.id.clone(),
             description: format!("{} · {}", provider.name, status_label(&provider)),
             is_directory: false,
-        })
-        .collect::<Vec<_>>();
+        });
     super::rank_prompt_autocomplete_items(prefix, items)
 }
 
-fn get_or_create_device_id() -> Result<String> {
-    get_or_create_device_id_at(&vanora_core::user_settings_path()?)
-}
-
-fn get_or_create_device_id_at(path: &std::path::Path) -> Result<String> {
-    vanora_core::edit_settings_value_at(path, "deviceId", |current| {
-        if let Some(device_id) = current.as_ref().and_then(Value::as_str)
-            && uuid::Uuid::parse_str(device_id).is_ok()
-        {
-            return Ok(device_id.to_owned());
-        }
-        let device_id = uuid::Uuid::new_v4().to_string();
-        *current = Some(Value::String(device_id.clone()));
-        Ok(device_id)
-    })
+fn status_label(provider: &LoginProviderInfo) -> String {
+    match &provider.status {
+        Some(status) => match status.auth_type {
+            LoginAuthType::OAuth if status.source == "stored credential" => {
+                "signed in (OAuth)".to_owned()
+            }
+            LoginAuthType::ApiKey if status.source == "stored credential" => {
+                "signed in (API key)".to_owned()
+            }
+            _ => format!("API key · {}", sanitize_single_line(&status.source)),
+        },
+        None => "not signed in".to_owned(),
+    }
 }
 
 /// Opens a login panel with a fixed set of auth options, so a test can cover the panel without
@@ -1441,7 +1619,7 @@ pub(super) fn open_test_auth_type_panel(app: &mut App) {
                 },
             ],
             selected: 1,
-            filter: None,
+            providers: Vec::new(),
         },
         provider: String::new(),
         worker: None,
@@ -1527,7 +1705,7 @@ mod tests {
 
     #[test]
     fn provider_argument_suggestions_list_builtin_login_providers() {
-        let items = super::provider_argument_suggestions("");
+        let items = super::provider_argument_suggestions("", true);
         assert!(items.iter().any(|item| item.value == "anthropic"));
         assert!(items.iter().any(|item| item.value == "openai-codex"));
         assert!(items.iter().any(|item| item.value == "radius"));
@@ -1536,8 +1714,8 @@ mod tests {
     #[test]
     fn provider_status_label_reports_oauth_and_environment_sources() {
         let provider = LoginProviderInfo {
-            id: "anthropic",
-            name: "Anthropic",
+            id: "anthropic".to_owned(),
+            name: "Anthropic".to_owned(),
             auth_type: LoginAuthType::OAuth,
             status: Some(vanora_core::LoginCredentialStatus {
                 auth_type: LoginAuthType::OAuth,
@@ -1612,7 +1790,7 @@ mod tests {
             "{\n// comment\n\"defaultProvider\": \"anthropic\",\n\"compaction\": {\"enabled\": false}\n}",
         )
         .expect("write settings");
-        let first = get_or_create_device_id_at(&path).expect("create device id");
+        let first = vanora_core::login_device_id_at(&path).expect("create device id");
         assert!(uuid::Uuid::parse_str(&first).is_ok());
         let data = vanora_core::read_settings_value_at(&path).expect("parse settings");
         assert!(
@@ -1623,7 +1801,7 @@ mod tests {
         assert_eq!(data["deviceId"], first);
         assert_eq!(data["defaultProvider"], "anthropic");
         assert_eq!(data["compaction"]["enabled"], false);
-        let second = get_or_create_device_id_at(&path).expect("reuse device id");
+        let second = vanora_core::login_device_id_at(&path).expect("reuse device id");
         assert_eq!(first, second);
         let _ = std::fs::remove_dir_all(&directory);
     }
@@ -1865,7 +2043,7 @@ mod tests {
         let name_token = if selected { "accent" } else { "text" };
         let cursor = if selected { "→ " } else { "  " };
         let mut line = crate::theme::foreground(name_token, &format!("{cursor}{}", provider.name));
-        if PREFERRED_PROVIDER_IDS.contains(&provider.id) {
+        if PREFERRED_PROVIDER_IDS.contains(&provider.id.as_str()) {
             line.push_str(&crate::theme::foreground("muted", " ✦"));
         }
         line.push_str(&crate::theme::foreground(
@@ -1954,8 +2132,8 @@ mod tests {
         status: Option<vanora_core::LoginCredentialStatus>,
     ) -> LoginProviderInfo {
         LoginProviderInfo {
-            id: name,
-            name,
+            id: name.to_owned(),
+            name: name.to_owned(),
             auth_type: LoginAuthType::OAuth,
             status,
             subscription: true,
@@ -1971,8 +2149,8 @@ mod tests {
         status: Option<vanora_core::LoginCredentialStatus>,
     ) -> LoginProviderInfo {
         LoginProviderInfo {
-            id,
-            name,
+            id: id.to_owned(),
+            name: name.to_owned(),
             auth_type,
             status,
             subscription,
@@ -2482,7 +2660,7 @@ mod tests {
         app.remote_access = Some(vanora_client::RemoteAccess::Owner);
         for prompt in ["/login", "/logout"] {
             assert!(handle_login_command(&mut app, prompt));
-            assert_eq!(app.status, "Manage provider credentials on the Core host");
+            assert_eq!(app.status, "Provider credentials require host access");
             assert!(app.login.is_none());
         }
         app.status.clear();
@@ -2490,7 +2668,7 @@ mod tests {
             &mut app,
             "/logout openai"
         ));
-        assert_eq!(app.status, "Manage provider credentials on the Core host");
+        assert_eq!(app.status, "Provider credentials require host access");
     }
 
     #[test]
@@ -2509,10 +2687,10 @@ mod tests {
     }
 
     #[test]
-    fn logout_status_keeps_the_command_receipt_wording() {
+    fn logout_status_reports_the_stored_credential_removal() {
         assert_eq!(
             logout_status("Anthropic", Ok(true)),
-            "Removed stored credentials for Anthropic · the current session keeps its auth; new sessions need /login"
+            "Removed stored credentials for Anthropic · active sessions keep their current auth"
         );
         assert_eq!(
             logout_status("Anthropic", Ok(false)),

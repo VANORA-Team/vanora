@@ -101,6 +101,7 @@ pub(crate) struct ServerState {
     pub(crate) owner_token: Arc<str>,
     pub(crate) lan_pairing: Option<Arc<crate::pairing::PairingDiscovery>>,
     pub(crate) grants: Arc<SessionGrantStore>,
+    pub(crate) provider_auth: Arc<tokio::sync::Semaphore>,
     pub(crate) grant_revocations: broadcast::Sender<SessionGrantId>,
     saved_sessions: Arc<Mutex<SavedSessionCache>>,
 }
@@ -273,6 +274,7 @@ async fn serve_inner(
         owner_token: Arc::from(owner_token),
         lan_pairing: lan_pairing.then(|| Arc::new(crate::pairing::PairingDiscovery::new(address))),
         grants: Arc::new(grants),
+        provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
     };
@@ -281,6 +283,7 @@ async fn serve_inner(
         .route("/v2/health", get(health))
         .route("/v2/models", get(list_models))
         .route("/v2/access", get(access_info))
+        .route("/v2/provider-auth/ws", get(crate::provider_auth::websocket))
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route(
             "/v2/session-requests",

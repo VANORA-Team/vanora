@@ -13,6 +13,7 @@ mod durable;
 mod grants;
 mod http;
 mod pairing;
+mod provider_auth;
 mod remote;
 mod rpc_ledger;
 mod rpc_request_store;

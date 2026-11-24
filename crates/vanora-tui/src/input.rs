@@ -1614,6 +1614,7 @@ fn prompt_command_argument_suggestions(
         Some(ArgumentCompletion::Dynamic(complete)) => complete(
             prefix,
             &ArgumentItems {
+                remote: app.remote_access.is_some(),
                 models: &app.model_autocomplete_items,
                 hosts: &app.host_autocomplete_items,
                 thinking_levels: &app.thinking_autocomplete_items,

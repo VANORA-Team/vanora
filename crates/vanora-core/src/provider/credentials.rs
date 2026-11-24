@@ -1022,9 +1022,26 @@ pub(crate) fn remove_provider_credential_at(path: &Path, provider_id: &str) -> R
     Ok(true)
 }
 
-/// Remove one provider's credential from Vanora's current auth file.
-pub fn remove_provider_credential(provider_id: &str) -> Result<bool> {
-    remove_provider_credential_at(&auth_file_path()?, provider_id)
+/// Remove one provider's stored credential from Vanora's current and legacy stores.
+pub async fn remove_provider_credential(provider_id: &str) -> Result<bool> {
+    remove_provider_credential_in(&auth_file_path()?, &legacy_vanora_auth_path()?, provider_id)
+        .await
+}
+
+async fn remove_provider_credential_in(
+    path: &Path,
+    legacy_path: &Path,
+    provider_id: &str,
+) -> Result<bool> {
+    let parent = path.parent().context("auth file has no parent directory")?;
+    if !parent.try_exists()? {
+        return Ok(false);
+    }
+    let _lock = AuthFileLock::acquire(path).await?;
+    // Remove the fallback before the current entry so it cannot become active again.
+    let removed_legacy = remove_provider_credential_at(legacy_path, provider_id)?;
+    let removed_current = remove_provider_credential_at(path, provider_id)?;
+    Ok(removed_current || removed_legacy)
 }
 
 fn stored_credentials_in(
@@ -1954,6 +1971,37 @@ mod tests {
         assert!(!remove_provider_credential_at(&path, "beta").unwrap());
         assert!(remove_provider_credential_at(&path, "alpha").unwrap());
         assert!(!remove_provider_credential_at(&path, "alpha").unwrap());
+    }
+
+    #[tokio::test]
+    async fn logout_removes_legacy_and_current_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("auth.json");
+        let legacy = directory.path().join("agent").join("auth.json");
+        write(
+            &current,
+            json!({"alpha": {"type": "api_key", "key": "current"}}),
+        );
+        write(
+            &legacy,
+            json!({
+                "alpha": {"type": "api_key", "key": "legacy"},
+                "beta": {"type": "api_key", "key": "other"}
+            }),
+        );
+        assert!(
+            remove_provider_credential_in(&current, &legacy, "alpha")
+                .await
+                .unwrap()
+        );
+        let merged = stored_credentials_in(&current, &legacy).unwrap();
+        assert!(!merged.contains_key("alpha"));
+        assert_eq!(merged["beta"]["key"], json!("other"));
+        assert!(
+            !remove_provider_credential_in(&current, &legacy, "alpha")
+                .await
+                .unwrap()
+        );
     }
 
     #[test]

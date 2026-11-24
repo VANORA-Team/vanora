@@ -51,7 +51,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         host: None,
         client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
-        model_catalog: RemoteModelCatalog::default(),
+        model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
     }));
     let (event_tx, _) = mpsc::unbounded_channel();

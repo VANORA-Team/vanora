@@ -231,8 +231,23 @@ impl Tab {
             Some(session_id.clone()),
         );
         app.keymap = remote.keymap.clone();
-        app.model_autocomplete_items = remote.model_catalog.items.clone();
-        app.remote_fast_models = remote.model_catalog.fast_models.clone();
+        let model_catalog = remote
+            .model_catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        app.model_autocomplete_items = model_catalog.items.clone();
+        app.remote_fast_models = model_catalog.fast_models.clone();
+        if matches!(
+            remote.access,
+            vanora_client::RemoteAccess::Owner | vanora_client::RemoteAccess::Paired { .. }
+        ) {
+            app.remote_provider_auth = Some(login::RemoteProviderAuth::new(
+                remote.client.clone(),
+                Arc::clone(&remote.model_catalog),
+                model_catalog,
+            ));
+        }
         app.remote_access = Some(remote.access.clone());
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();

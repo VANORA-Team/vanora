@@ -178,7 +178,7 @@ pub(crate) struct RemoteSessionMode {
     pub(crate) host: Option<Arc<str>>,
     pub(crate) client: RemoteServerClient,
     pub(crate) access: RemoteAccess,
-    pub(crate) model_catalog: RemoteModelCatalog,
+    pub(crate) model_catalog: Arc<std::sync::Mutex<Arc<RemoteModelCatalog>>>,
     pub(crate) keymap: keymap::KeymapCell,
 }
 
@@ -207,7 +207,7 @@ impl RemoteSessionMode {
             host,
             client,
             access,
-            model_catalog,
+            model_catalog: Arc::new(std::sync::Mutex::new(Arc::new(model_catalog))),
             keymap,
         })
     }

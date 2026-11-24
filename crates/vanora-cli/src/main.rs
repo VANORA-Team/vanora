@@ -1641,6 +1641,20 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let plugin_manager = Arc::new(plugin_manager);
     vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
     let mut config = build_run_config(&args.runtime, &settings, &user_config_dir, true).await?;
+    // The Vertex client resolves non-explicit project and location from each
+    // worker's provider environment, including credentials added after startup.
+    if config.provider.id() == "google-vertex" {
+        config.google_cloud_project = args
+            .runtime
+            .google_cloud_project
+            .clone()
+            .filter(|value| !value.is_empty());
+        config.google_cloud_location = args
+            .runtime
+            .google_cloud_location
+            .clone()
+            .filter(|value| !value.is_empty());
+    }
     for (plugin, path) in plugin_manager.mcp_paths() {
         match McpConfig::load_from_path(&path) {
             Ok(plugin_mcp) => {

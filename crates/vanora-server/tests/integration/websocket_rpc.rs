@@ -776,6 +776,97 @@ async fn a_missing_or_unreadable_granted_session_is_omitted_from_listings() {
 }
 
 #[tokio::test]
+async fn provider_auth_rejects_session_grants_and_cancels_unanswered_prompts() {
+    use vanora_protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
+
+    let server = TestServer::start().await;
+    let owner = server.client(OWNER_TOKEN);
+    let session = owner.create_session().await.expect("create session");
+    for permission in [RemoteGrantPermission::View, RemoteGrantPermission::Full] {
+        let grant = owner
+            .create_session_grant(&session, permission)
+            .await
+            .expect("issue session grant");
+        let client = server.client(&grant.bearer_token);
+        let error = client
+            .provider_login_catalog()
+            .await
+            .expect_err("session grants cannot manage provider credentials");
+        assert_eq!(
+            error
+                .downcast_ref::<RemoteServerHttpError>()
+                .expect("HTTP error")
+                .status(),
+            401
+        );
+    }
+
+    let mut pending = owner
+        .login_provider("openai", LoginAuthType::ApiKey)
+        .await
+        .expect("start API key flow");
+    let event = timeout(RESPONSE_TIMEOUT, pending.receive_event())
+        .await
+        .expect("prompt timeout")
+        .expect("prompt event");
+    assert!(matches!(
+        event,
+        ProviderAuthEvent::Prompt {
+            prompt: LoginPrompt::Secret { .. },
+            ..
+        }
+    ));
+    drop(pending);
+
+    // A disconnected client never gets to store a credential, and it releases
+    // the host's login slot for another client.
+    let (mut login, prompt) = timeout(RESPONSE_TIMEOUT, async {
+        loop {
+            let mut login = owner
+                .login_provider("openai-codex", LoginAuthType::OAuth)
+                .await
+                .expect("start OAuth flow");
+            match login.receive_event().await.expect("OAuth event") {
+                ProviderAuthEvent::Prompt {
+                    id,
+                    prompt: LoginPrompt::Select { .. },
+                } => break (login, id),
+                ProviderAuthEvent::Failed { error } => {
+                    assert!(error.contains("operation is running"));
+                    tokio::task::yield_now().await;
+                }
+                event => panic!("unexpected auth response: {event:?}"),
+            }
+        }
+    })
+    .await
+    .expect("cancelled connection released login slot");
+
+    let input = "dummy-private-value";
+    login
+        .answer(prompt + 1, input.to_owned())
+        .await
+        .expect("send stale answer");
+    login
+        .answer(prompt, input.to_owned())
+        .await
+        .expect("send invalid choice");
+    let event = timeout(RESPONSE_TIMEOUT, login.receive_event())
+        .await
+        .expect("failure timeout")
+        .expect("failure event");
+    let ProviderAuthEvent::Failed { error } = event else {
+        panic!("an invalid method must fail");
+    };
+    assert_eq!(
+        error,
+        "Provider sign-in failed on the Core host. Try again or run /login on the host."
+    );
+    assert!(!error.contains(input));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn shared_session_grants_enforce_access_and_replay_updates() {
     let server = TestServer::start().await;
     let owner = server.client(OWNER_TOKEN);

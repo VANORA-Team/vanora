@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::CancellationToken;
 
-use super::{LoginInteraction, LoginNotice, LoginPrompt, LoginPromptOption};
+use super::{LoginInteraction, LoginNotice, LoginPrompt};
 
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const BROWSER_LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -573,18 +573,4 @@ where
         bail!("{timeout_message} after one or more slow_down responses");
     }
     bail!("{timeout_message}")
-}
-
-pub(super) fn select_prompt(message: &str, options: &[(&str, &str)]) -> LoginPrompt {
-    LoginPrompt::Select {
-        message: message.to_owned(),
-        options: options
-            .iter()
-            .map(|(id, label)| LoginPromptOption {
-                id: (*id).to_owned(),
-                label: (*label).to_owned(),
-                description: None,
-            })
-            .collect(),
-    }
 }

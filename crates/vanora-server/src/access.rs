@@ -192,8 +192,17 @@ pub(crate) fn authorize_host_session(
     headers: &HeaderMap,
     state: &ServerState,
 ) -> Result<(), StatusCode> {
+    authenticate_host(headers, state).map(|_| ())
+}
+
+pub(crate) fn authenticate_host(
+    headers: &HeaderMap,
+    state: &ServerState,
+) -> Result<AuthenticatedPrincipal, StatusCode> {
     match authenticate(headers, state)? {
-        AuthenticatedPrincipal::Owner | AuthenticatedPrincipal::Paired(_) => Ok(()),
+        principal @ (AuthenticatedPrincipal::Owner | AuthenticatedPrincipal::Paired(_)) => {
+            Ok(principal)
+        }
         AuthenticatedPrincipal::Grant { .. } => Err(StatusCode::UNAUTHORIZED),
     }
 }

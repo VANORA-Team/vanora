@@ -121,6 +121,29 @@ session history, approvals, and sharing use the host shown on the active tab.
 Each host keeps its own workspace, provider credentials, tools, and session
 history. Host URLs use HTTPS, with HTTP available for loopback endpoints.
 
+### Manage a host's provider credentials
+
+From a host tab, use `/login` or `/login <provider>` to sign in on that Core.
+Use `/logout` to choose an existing stored credential or `/logout <provider>`
+to remove one directly. These commands are available to the owner and paired
+devices on HTTPS and loopback connections. Session grants cannot manage
+credentials. The mobile Relay's workspace adapter remains scoped to
+sessions. Use the host TUI or a paired TUI to sign in for that workspace.
+
+Enter an API key in the masked input, or open the OAuth URL in your browser.
+For browser OAuth, paste the final redirect URL or authorization code into
+the prompt if the browser cannot reach the host's loopback callback. For
+device-code OAuth, use the verification URL and code when the provider
+offers that method. Providers that use credentials from a file or a local
+tool, such as Google Application Default Credentials, resolve them on the
+Core machine. Prepare those credentials on the host first.
+
+Credential changes apply to newly started workers. Active sessions retain
+the credentials they already loaded. Environment variables and explicit
+server startup credentials still apply to new sessions. To start a Core
+before signing in, select the startup provider and model explicitly with
+`--provider` and `--model`.
+
 ### Keep a host online in the background
 
 Run `vanora remote-control start` or `vanora remote-control enable` on the host.

@@ -149,8 +149,9 @@ pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTem
 pub use provider::login::{
     LoginAuthType, LoginCredentialStatus, LoginInfoLink, LoginInteraction, LoginNotice,
     LoginOptions, LoginOutcome, LoginPrompt, LoginPromptOption, LoginProviderInfo,
-    authenticated_provider_ids, login_auth_types, login_provider_models, login_provider_name,
-    login_providers, match_login_provider, perform_login, remove_provider_credential,
+    authenticated_provider_ids, login_auth_types, login_device_id, login_device_id_at,
+    login_provider_models, login_provider_name, login_providers, match_login_provider,
+    perform_login, remove_provider_credential,
 };
 pub use provider::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
