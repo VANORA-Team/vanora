@@ -2,6 +2,9 @@
 //! search keys, alt-screen scrolling, selection-key remapping, and prompt
 //! autocomplete extraction, ranking, and scheduling.
 
+use crate::slash_commands::{
+    ArgumentCompletion, ArgumentItems, COMMANDS, PromptSubmission, find_command,
+};
 use crate::*;
 
 /// A view-only guest or an overlay that owns its keys keeps the prompt editor out of play.
@@ -1262,17 +1265,6 @@ pub(crate) fn prompt_model_thinking_items(
         .collect()
 }
 
-fn prompt_command_argument_values(command: &str) -> Option<&'static [&'static str]> {
-    match command {
-        "login" => Some(&[]),
-        "im" => Some(&[]),
-        "model" => Some(&[]),
-        "think" | "thinking" => Some(&[]),
-        "auto-compact" | "auto-retry" => Some(&["on", "off"]),
-        _ => None,
-    }
-}
-
 fn extract_prompt_slash_key(
     prompt: &str,
     cursor_byte: usize,
@@ -1297,17 +1289,11 @@ fn extract_prompt_slash_key(
         });
     };
 
-    let command = &command_body[..separator_byte];
-    let available_while_running = matches!(command, "steer" | "follow-up" | "followup");
-    if state == RunState::Running {
-        if !available_while_running {
-            return None;
-        }
-    } else if available_while_running {
+    let command = find_command(&command_body[..separator_byte])?;
+    if !command.is_suggested(state) {
         return None;
     }
-
-    prompt_command_argument_values(command)?;
+    command.argument_completion?;
     let after_command = &command_body[separator_byte..];
     let argument_whitespace_bytes = after_command
         .len()
@@ -1323,7 +1309,7 @@ fn extract_prompt_slash_key(
         replacement_start: command_start + 1 + argument_prefix_start,
         cursor_byte,
         context: PromptAutocompleteContext::CommandArgument {
-            command: command.to_owned(),
+            command: command.name.to_owned(),
         },
     })
 }
@@ -1441,194 +1427,31 @@ pub(crate) fn prompt_command_suggestions(
     state: RunState,
     resource_items: &[PromptAutocompleteItem],
 ) -> Vec<PromptAutocompleteItem> {
-    enum Availability {
-        Editing,
-        Running,
-        Both,
-    }
-
-    use Availability::{Both, Editing, Running};
-
-    // Built-in slash commands in the prompt submission path.
-    const COMMANDS: &[(&str, &str, &str, Availability)] = &[
-        (
-            "auto-compact",
-            "Show or change automatic compaction",
-            "on|off",
-            Editing,
-        ),
-        (
-            "auto-retry",
-            "Show or change automatic retry",
-            "on|off",
-            Editing,
-        ),
-        (
-            "compact",
-            "Manually compact the session context",
-            "[instructions]",
-            Editing,
-        ),
-        (
-            "clone",
-            "Duplicate the current session in a new tab",
-            "",
-            Editing,
-        ),
-        ("copy", "Copy the last assistant message", "", Editing),
-        ("debug", "Write TUI diagnostics to a local log", "", Editing),
-        (
-            "durable",
-            "Inspect server Durable tasks (owner only, read-only)",
-            "",
-            Editing,
-        ),
-        (
-            "export",
-            "Export the session as standalone HTML",
-            "[path]",
-            Editing,
-        ),
-        (
-            "follow-up",
-            "Queue a follow-up message while the agent is running",
-            "<message>",
-            Running,
-        ),
-        ("followup", "Alias for /follow-up", "<message>", Running),
-        ("fork", "Fork from a previous user message", "", Editing),
-        (
-            "goal",
-            "Set, inspect, or change the session goal",
-            "<objective>|clear|edit|pause|resume",
-            Editing,
-        ),
-        ("hotkeys", "Show keyboard shortcuts", "", Editing),
-        (
-            "im",
-            "Connect Telegram, Discord, Feishu, Lark, or WeCom step by step",
-            "[platform]",
-            Editing,
-        ),
-        (
-            "image",
-            "Attach an image or clear pending attachments",
-            "<path>|clear",
-            Editing,
-        ),
-        (
-            "import",
-            "Import an exported session file and resume it",
-            "<path>",
-            Editing,
-        ),
-        ("login", "Sign in to a provider", "[provider]", Editing),
-        (
-            "logout",
-            "Remove a provider's stored credentials",
-            "[provider]",
-            Editing,
-        ),
-        (
-            "model",
-            "Switch this tab's model",
-            "<provider>/<model-id>",
-            Editing,
-        ),
-        ("name", "Show or change the session name", "[name]", Editing),
-        ("new", "Start a new session tab", "", Editing),
-        (
-            "permissions",
-            "Choose the session permission preset",
-            "",
-            Editing,
-        ),
-        (
-            "plan",
-            "Inspect or change plan mode",
-            "[on|off|status|set <plan>]",
-            Editing,
-        ),
-        ("quit", "Quit Vanora", "", Editing),
-        (
-            "sandbox",
-            "Show or manage the OS sandbox for shell commands",
-            "status|install|upgrade|reinstall|uninstall|sync|suggest [add]|trust",
-            Editing,
-        ),
-        (
-            "reload",
-            "Reload settings, themes, prompts, skills, and keybindings",
-            "",
-            Editing,
-        ),
-        ("resume", "Resume a saved session", "[session-id]", Editing),
-        (
-            "scoped-models",
-            "Enable or disable models for Ctrl+P cycling",
-            "",
-            Editing,
-        ),
-        ("session", "Show session details and usage", "", Editing),
-        ("settings", "Show or change session settings", "", Editing),
-        (
-            "sidebar",
-            "Open or close the subagent sidebar",
-            "[close]",
-            Both,
-        ),
-        ("steer", "Steer the current turn", "<message>", Running),
-        ("tasks", "Show subagent runs", "[close]", Both),
-        (
-            "team",
-            "View or manage team sessions",
-            "[message <session> <text>|stop <session>|close]",
-            Both,
-        ),
-        ("theme", "Choose the TUI theme", "", Editing),
-        ("think", "Alias for /thinking", "<level>", Editing),
-        (
-            "thinking",
-            "Show or set the thinking level",
-            "<level>",
-            Editing,
-        ),
-        ("todos", "Show the session TODO list", "", Editing),
-        ("tree", "Open the indented session tree", "", Editing),
-        (
-            "trust",
-            "Save project trust decision for future sessions",
-            "",
-            Editing,
-        ),
-        ("workflows", "Show workflow cells", "[close]", Both),
-    ];
-
     let builtin_values = COMMANDS
         .iter()
-        .map(|(name, _, _, _)| *name)
+        .flat_map(|command| command.names())
         .collect::<HashSet<_>>();
     let items = COMMANDS
         .iter()
-        .filter_map(|(name, description, hint, availability)| {
-            let available = match availability {
-                Editing => state == RunState::Editing,
-                Running => state == RunState::Running,
-                Both => matches!(state, RunState::Editing | RunState::Running),
-            };
-            if !available {
-                return None;
-            }
-            let description = if hint.is_empty() {
-                (*description).to_owned()
-            } else {
-                format!("{hint} · {description}")
-            };
-            Some(PromptAutocompleteItem {
-                value: (*name).to_owned(),
-                label: format!("/{name}"),
-                description,
-                is_directory: false,
+        .filter(|command| command.is_suggested(state))
+        .flat_map(|command| {
+            command.names().map(move |name| {
+                let description = if name == command.name {
+                    command.description.to_owned()
+                } else {
+                    format!("Alias for /{}", command.name)
+                };
+                let description = if command.usage.is_empty() {
+                    description
+                } else {
+                    format!("{} · {description}", command.usage)
+                };
+                PromptAutocompleteItem {
+                    value: name.to_owned(),
+                    label: format!("/{name}"),
+                    description,
+                    is_directory: false,
+                }
             })
         })
         .chain(
@@ -1648,30 +1471,25 @@ fn prompt_command_argument_suggestions(
     model_items: &[PromptAutocompleteItem],
     thinking_items: &[PromptAutocompleteItem],
 ) -> Vec<PromptAutocompleteItem> {
-    if command == "login" {
-        return login::provider_argument_suggestions(prefix);
+    match find_command(command).and_then(|command| command.argument_completion) {
+        Some(ArgumentCompletion::Dynamic(complete)) => complete(
+            prefix,
+            &ArgumentItems {
+                models: model_items,
+                thinking_levels: thinking_items,
+            },
+        ),
+        Some(ArgumentCompletion::Values(values)) => rank_prompt_autocomplete_items(
+            prefix,
+            values.iter().map(|value| PromptAutocompleteItem {
+                value: (*value).to_owned(),
+                label: (*value).to_owned(),
+                description: String::new(),
+                is_directory: false,
+            }),
+        ),
+        None => Vec::new(),
     }
-    if command == "im" {
-        return im_setup::argument_suggestions(prefix);
-    }
-    if command == "model" {
-        return rank_prompt_autocomplete_items(prefix, model_items.iter().cloned());
-    }
-    if matches!(command, "think" | "thinking") {
-        return rank_prompt_autocomplete_items(prefix, thinking_items.iter().cloned());
-    }
-    let Some(values) = prompt_command_argument_values(command) else {
-        return Vec::new();
-    };
-    rank_prompt_autocomplete_items(
-        prefix,
-        values.iter().map(|value| PromptAutocompleteItem {
-            value: (*value).to_owned(),
-            label: (*value).to_owned(),
-            description: String::new(),
-            is_directory: false,
-        }),
-    )
 }
 
 pub(crate) fn schedule_prompt_autocomplete(
@@ -2136,23 +1954,22 @@ fn submit_prompt_action(app: &mut App) -> Action {
             }
         };
     }
-    if prompt == "/quit" {
-        Action::Quit
-    } else if prompt == "/new" {
-        Action::NewTab
+    let submission = PromptSubmission::new(prompt);
+    if let Some(action) = submission.immediate_action() {
+        action
     } else if app.state == RunState::Running {
         // Pi's plain Enter while streaming steers the current turn; slash
         // commands keep their immediate command path.
-        if prompt.starts_with('/') || prompt.starts_with('!') {
-            Action::Submit(prompt)
+        if submission.text.starts_with('/') || submission.text.starts_with('!') {
+            Action::Submit(submission)
         } else {
             Action::QueueSteer
         }
-    } else if prompt.is_empty() && app.pending_images.is_empty() {
+    } else if submission.text.is_empty() && app.pending_images.is_empty() {
         app.status = "Enter a prompt before sending".to_owned();
         Action::None
     } else {
-        Action::Submit(prompt)
+        Action::Submit(submission)
     }
 }
 
@@ -4365,19 +4182,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter,
             ) => Action::CloseTab,
             (RunState::Editing, KeyCode::Enter) => {
-                let prompt = app.expanded_prompt().trim().to_owned();
-                if parse_tui_session_name_command(&prompt).is_some()
-                    || parse_tui_model_command(&prompt).is_some()
-                    || parse_tui_theme_command(&prompt).is_some()
-                    || parse_tui_todos_command(&prompt).is_some()
-                    || parse_tui_goal_command(&prompt).is_some()
-                    || parse_tui_thinking_command(&prompt).is_some()
-                    || parse_tui_agent_setting_command(&prompt).is_some()
-                    || parse_tui_manual_compaction_command(&prompt).is_some()
-                    || parse_tui_scoped_models_command(&prompt).is_some()
-                    || parse_tui_durable_command(&prompt).is_some()
-                {
-                    Action::Submit(prompt)
+                let submission = PromptSubmission::new(app.expanded_prompt().trim().to_owned());
+                if submission.allowed_in_view_only() {
+                    Action::Submit(submission)
                 } else {
                     app.status = "View-only guest · prompts are disabled".to_owned();
                     Action::None

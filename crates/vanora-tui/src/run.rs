@@ -1,4 +1,5 @@
 use super::*;
+use crate::slash_commands::CommandContext;
 
 /// The most worker events one loop iteration applies before it reads terminal input
 /// again. Codex applies one event per select; a bounded batch keeps the per-iteration
@@ -1228,256 +1229,46 @@ pub async fn run() -> Result<()> {
                     }
                     match action {
                         Action::Quit => break 'session,
-                        Action::Submit(prompt) => {
+                        Action::Submit(submission) => {
+                            let prompt = &submission.text;
                             // Pi records every submitted text, commands included, before it
                             // dispatches it. Up/Down then steps through the sent messages.
-                            tabs[active_tab].app.add_prompt_history(&prompt);
-                            let setting_tx = tabs[active_tab].setting_tx.clone();
+                            tabs[active_tab].app.add_prompt_history(prompt);
                             if let Some(task_id) = tabs[active_tab].app.subagent_steer.take() {
-                                let _ = setting_tx.send(SessionSettingRequest::SubagentMessage {
-                                    task_id,
-                                    message: prompt,
-                                });
+                                let _ = tabs[active_tab].setting_tx.send(
+                                    SessionSettingRequest::SubagentMessage {
+                                        task_id,
+                                        message: prompt.clone(),
+                                    },
+                                );
                                 tabs[active_tab].app.status = "Steering subagent…".to_owned();
                                 tabs[active_tab].app.clear_prompt_text();
                                 tabs[active_tab].app.cursor = 0;
                                 continue;
                             }
-                            let queue_tx = tabs[active_tab].queue_tx.clone();
-                            let session_reader = tabs[active_tab].session_reader.clone();
-                            let session_id = tabs[active_tab].session_id;
-                            let current_dir = tabs[active_tab].autocomplete_root.clone();
-                            let remote_durable = match &mode {
-                                SessionMode::Remote(remote) => {
-                                    Some((remote.client.clone(), remote.access.clone()))
-                                }
-                                SessionMode::Local(_) => None,
-                            };
-                            if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_tasks_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_workflows_command(
-                                    &mut tabs[active_tab].app,
-                                    Some(&setting_tx),
-                                    &prompt,
-                                )
-                                || handle_tui_team_command(
-                                    &mut tabs[active_tab].app,
-                                    Some(&setting_tx),
-                                    &prompt,
-                                )
-                                || handle_tui_sidebar_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_plan_command(
-                                    &mut tabs[active_tab].app,
-                                    Some(&setting_tx),
-                                    &prompt,
-                                )
-                                || handle_tui_permissions_command(
-                                    &mut tabs[active_tab].app,
-                                    Some(&setting_tx),
-                                    &prompt,
-                                )
-                                || handle_tui_goal_command(
-                                    &mut tabs[active_tab].app,
-                                    Some(&setting_tx),
-                                    &prompt,
-                                )
-                                || handle_tui_hotkeys_command(&mut tabs[active_tab].app, &prompt)
-                                || crate::im_setup::handle_command(
-                                    &mut tabs[active_tab].app,
-                                    &prompt,
-                                )
-                                || login::handle_login_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_logout_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_export_command(
-                                    &mut tabs[active_tab].app,
-                                    tab_id,
-                                    session_reader.as_ref(),
-                                    &event_tx,
-                                    &prompt,
-                                )
-                                || handle_tui_session_info_command(
-                                    &mut tabs[active_tab].app,
-                                    tab_id,
-                                    session_reader,
-                                    &setting_tx,
-                                    &event_tx,
-                                    &prompt,
-                                )
-                                || handle_tui_theme_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_import_command(
-                                    &mut tabs[active_tab].app,
-                                    match &mode {
-                                        SessionMode::Local(local) => Some(&local.settings.store),
-                                        SessionMode::Remote(_) => None,
-                                    },
-                                    &prompt,
-                                )
-                                || handle_tui_resume_command(
-                                    &mut tabs[active_tab].app,
-                                    tab_id,
-                                    match &mode {
-                                        SessionMode::Local(local) => {
-                                            ResumeListSource::Local(&local.settings.store)
-                                        }
-                                        SessionMode::Remote(remote) => {
-                                            ResumeListSource::Remote(&remote.client)
-                                        }
-                                    },
-                                    current_dir,
-                                    session_id,
-                                    &event_tx,
-                                    &prompt,
-                                )
-                                || handle_tui_clone_command(
-                                    &mut tabs[active_tab].app,
-                                    session_id,
-                                    &prompt,
-                                )
-                                || handle_tui_fork_command(
-                                    &mut tabs[active_tab].app,
-                                    tab_id,
-                                    match &mode {
-                                        SessionMode::Local(local) => Some(&local.settings.store),
-                                        SessionMode::Remote(_) => None,
-                                    },
-                                    session_id,
-                                    &event_tx,
-                                    &prompt,
-                                )
-                                || {
-                                    let reader = tabs[active_tab].session_reader.clone();
-                                    handle_tui_tree_command(
-                                        &mut tabs[active_tab].app,
-                                        tab_id,
-                                        reader.as_ref(),
-                                        session_id,
-                                        matches!(&mode, SessionMode::Remote(_)),
-                                        &setting_tx,
-                                        &event_tx,
-                                        &prompt,
-                                    )
-                                }
-                                || handle_tui_debug_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_settings_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_scoped_models_command(
-                                    &mut tabs[active_tab].app,
-                                    &prompt,
-                                )
-                                || handle_tui_trust_command(
-                                    &mut tabs[active_tab].app,
-                                    &theme::settings_path(),
-                                    &prompt,
-                                )
-                                || handle_tui_sandbox_command(
-                                    &mut tabs[active_tab].app,
-                                    tab_id,
-                                    matches!(&mode, SessionMode::Remote(_)),
-                                    &event_tx,
-                                    &prompt,
-                                )
-                                || handle_tui_durable_command(
-                                    &mut tabs[active_tab].app,
-                                    tab_id,
-                                    remote_durable,
-                                    &event_tx,
-                                    &prompt,
-                                )
-                                || handle_tui_reload_command(
-                                    &mut tabs[active_tab],
-                                    &mut mode,
-                                    &prompt,
-                                )
-                            {
+                            if submission.dispatch(CommandContext {
+                                tabs: &mut tabs,
+                                active_tab,
+                                mode: &mut mode,
+                                event_tx: &event_tx,
+                                next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
+                            }) {
                                 tabs[active_tab].app.follow_output();
                             } else if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
                                     "Wait for the current session operation to finish before submitting"
                                         .to_owned();
-                            } else if handle_tui_session_name_command(
-                                &mut tabs[active_tab].app,
-                                &setting_tx,
-                                &prompt,
-                            ) || handle_tui_model_command(
-                                &mut tabs[active_tab].app,
-                                &setting_tx,
-                                &prompt,
-                            ) {
-                                tabs[active_tab].app.follow_output();
-                            } else if handle_tui_agent_setting_command(
-                                &mut tabs[active_tab].app,
-                                &setting_tx,
-                                &prompt,
-                                next_agent_setting_sync_id,
-                            ) {
-                                let sync_id = next_agent_setting_sync_id;
-                                next_agent_setting_sync_id =
-                                    next_agent_setting_sync_id.wrapping_add(1).max(1);
-                                if tabs[active_tab].app.agent_setting_sync_id == Some(sync_id)
-                                    && let Some(setting) =
-                                        tabs[active_tab].app.agent_setting_pending
-                                {
-                                    let source_tab_id = tabs[active_tab].id;
-                                    tabs[active_tab].app.agent_setting_sync_owner =
-                                        Some(source_tab_id);
-                                    let remote_session_id =
-                                        tabs[active_tab].remote_session_id.clone();
-                                    if let Some(session_id) = remote_session_id.as_deref() {
-                                        for tab in &mut tabs {
-                                            if tab.id != source_tab_id
-                                                && tab.remote_session_id.as_deref()
-                                                    == Some(session_id)
-                                            {
-                                                tab.app.shared_agent_setting_pending =
-                                                    Some(SharedAgentSettingPending {
-                                                        sync_id,
-                                                        setting,
-                                                        owner_tab_id: source_tab_id,
-                                                        uncertain: false,
-                                                    });
-                                                tab.app.status = format!(
-                                                    "Waiting for {} update in Tab {}",
-                                                    setting.label(),
-                                                    source_tab_id
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                tabs[active_tab].app.follow_output();
-                            } else if handle_tui_manual_compaction_command(
-                                &mut tabs[active_tab].app,
-                                &setting_tx,
-                                &prompt,
-                            ) {
-                                if tabs[active_tab].app.manual_compaction_pending {
-                                    tabs[active_tab].cancel_tx.send_replace(CancelCommand::Idle);
-                                    tabs[active_tab].app.state = RunState::Running;
-                                    tabs[active_tab].app.status =
-                                        "Compacting context… · Esc or Ctrl+C to interrupt"
-                                            .to_owned();
-                                }
-                                tabs[active_tab].app.follow_output();
-                            } else if handle_tui_thinking_command(
-                                &mut tabs[active_tab].app,
-                                &setting_tx,
-                                &prompt,
-                            ) {
-                                tabs[active_tab].app.follow_output();
                             } else if tabs[active_tab].app.is_view_only() {
                                 tabs[active_tab].app.status =
                                     "View-only guest · prompts are disabled".to_owned();
-                            } else if handle_tui_image_command(&mut tabs[active_tab].app, &prompt)
-                                || handle_tui_queue_input_command(
-                                    &mut tabs[active_tab].app,
-                                    &queue_tx,
-                                    &prompt,
-                                    matches!(&mode, SessionMode::Remote(_)),
-                                )
-                            {
+                            } else if tabs[active_tab].app.state == RunState::Running {
+                                tabs[active_tab].app.status =
+                                    "While running, use /steer <message> or /follow-up <message>"
+                                        .to_owned();
                                 tabs[active_tab].app.follow_output();
                             } else if matches!(&mode, SessionMode::Remote(_))
                                 && let Some(error) = remote_prompt_size_error(
-                                    &prompt,
+                                    prompt,
                                     &tabs[active_tab].app.pending_images,
                                 )
                             {
@@ -1509,7 +1300,7 @@ pub async fn run() -> Result<()> {
                                     };
                                     append_submitted_prompt(
                                         &mut tabs[active_tab].app.transcript,
-                                        &prompt,
+                                        prompt,
                                         &attached,
                                     );
                                     tabs[active_tab].app.pending_images.clear();
@@ -1519,7 +1310,7 @@ pub async fn run() -> Result<()> {
                                         && tabs[active_tab].title.starts_with("Session ")
                                     {
                                         tabs[active_tab].title =
-                                            tab_title(&prompt, tabs[active_tab].id);
+                                            tab_title(prompt, tabs[active_tab].id);
                                     }
                                     tabs[active_tab].app.state = RunState::Running;
                                     tabs[active_tab].app.status = if pending_images.is_empty() {
@@ -1545,7 +1336,7 @@ pub async fn run() -> Result<()> {
                             // unless the handler replaced it, e.g. `/goal edit`
                             // prefills the objective into the prompt.
                             if prompt.starts_with('/') {
-                                clear_submitted_command(&mut tabs[active_tab].app, &prompt);
+                                clear_submitted_command(&mut tabs[active_tab].app, prompt);
                             }
                             if let Some(target) = tabs[active_tab].app.pending_resume_session.take()
                             {

@@ -349,7 +349,7 @@ fn plain_enter_steers_while_running() {
     app.cursor = app.prompt.graphemes(true).count();
     assert!(matches!(
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80),
-        Action::Submit(prompt) if prompt == "/model"
+        Action::Submit(submission) if submission.text == "/model"
     ));
 }
 
@@ -382,7 +382,7 @@ fn alt_enter_submits_and_alt_up_dequeues_without_a_run() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
             80
         ),
-        Action::Submit(prompt) if prompt == "hello"
+        Action::Submit(submission) if submission.text == "hello"
     ));
     assert!(matches!(
         handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
@@ -1256,7 +1256,7 @@ fn pi_editor_actions_dispatch_through_keymap_overrides() {
     app.cursor = 5;
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::F(5), KeyModifiers::NONE), 80),
-        Action::Submit(prompt) if prompt == "hello"
+        Action::Submit(submission) if submission.text == "hello"
     ));
     let _ = std::fs::remove_file(path);
 }

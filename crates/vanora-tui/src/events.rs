@@ -634,7 +634,7 @@ pub(crate) enum PromptOutcome {
 
 pub(crate) enum Action {
     None,
-    Submit(String),
+    Submit(crate::slash_commands::PromptSubmission),
     SubmitBash {
         command: String,
         exclude_from_context: bool,

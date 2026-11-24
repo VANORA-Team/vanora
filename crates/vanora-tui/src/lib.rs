@@ -33,6 +33,7 @@ mod session;
 mod session_info;
 mod session_picker;
 mod session_transcript;
+mod slash_commands;
 mod tabs;
 mod terminal_colors;
 mod terminal_io;

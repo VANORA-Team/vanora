@@ -283,14 +283,7 @@ pub(crate) fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
-pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str) -> bool {
-    let trimmed = prompt.trim();
-    let Some(argument) = trimmed.strip_prefix("/tasks") else {
-        return false;
-    };
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
+pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str, argument: &str) -> bool {
     let argument = argument.trim();
     if argument.eq_ignore_ascii_case("close") {
         app.show_tasks = false;
@@ -313,14 +306,7 @@ pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
-pub(crate) fn handle_tui_sidebar_command(app: &mut App, prompt: &str) -> bool {
-    let trimmed = prompt.trim();
-    let Some(argument) = trimmed.strip_prefix("/sidebar") else {
-        return false;
-    };
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
+pub(crate) fn handle_tui_sidebar_command(app: &mut App, prompt: &str, argument: &str) -> bool {
     let argument = argument.trim();
     if argument.eq_ignore_ascii_case("close") {
         app.sidebar_focused = false;
@@ -352,14 +338,8 @@ pub(crate) fn handle_tui_team_command(
     app: &mut App,
     setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
     prompt: &str,
+    argument: &str,
 ) -> bool {
-    let trimmed = prompt.trim();
-    let Some(argument) = trimmed.strip_prefix("/team") else {
-        return false;
-    };
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
     let argument = argument.trim();
     if let Some(target) = argument.strip_prefix("stop") {
         let target = target.trim();
@@ -422,14 +402,8 @@ pub(crate) fn handle_tui_workflows_command(
     app: &mut App,
     setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
     prompt: &str,
+    argument: &str,
 ) -> bool {
-    let trimmed = prompt.trim();
-    let Some(argument) = trimmed.strip_prefix("/workflows") else {
-        return false;
-    };
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
     let argument = argument.trim();
     if argument.eq_ignore_ascii_case("close") {
         app.show_workflows = false;
@@ -5651,54 +5625,33 @@ pub(crate) fn handle_tui_manual_compaction_command(
     true
 }
 
-fn parse_tui_queue_input_command(
-    prompt: &str,
-) -> Option<std::result::Result<(QueueInputMode, String), String>> {
-    let command = prompt.trim();
-    let (rest, mode) = [
-        ("/follow-up", QueueInputMode::FollowUp),
-        ("/followup", QueueInputMode::FollowUp),
-        ("/steer", QueueInputMode::Steer),
-    ]
-    .into_iter()
-    .find_map(|(prefix, mode)| {
-        let rest = command.strip_prefix(prefix)?;
-        if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
-            return None;
-        }
-        Some((rest.trim(), mode))
-    })?;
-    if rest.is_empty() {
-        return Some(Err(format!(
-            "Use {} <message> while the agent is running",
-            mode.command()
-        )));
-    }
-    Some(Ok((mode, rest.to_owned())))
-}
-
 pub(crate) fn handle_tui_queue_input_command(
     app: &mut App,
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
     prompt: &str,
+    arguments: &str,
     remote: bool,
+    mode: QueueInputMode,
 ) -> bool {
     if app.state != RunState::Running {
         return false;
     }
-    let command = prompt.trim().to_owned();
-    let (mode, message) = match parse_tui_queue_input_command(&command) {
-        Some(Ok(parsed)) => parsed,
-        Some(Err(message)) => {
-            app.status = message;
-            return true;
-        }
-        None => {
-            app.status = "While running, use /steer <message> or /follow-up <message>".to_owned();
-            return true;
-        }
-    };
-    send_tui_queued_input(app, queue_tx, remote, mode, message, command)
+    let message = arguments.trim();
+    if message.is_empty() {
+        app.status = format!(
+            "Use {} <message> while the agent is running",
+            mode.command()
+        );
+        return true;
+    }
+    send_tui_queued_input(
+        app,
+        queue_tx,
+        remote,
+        mode,
+        message.to_owned(),
+        prompt.to_owned(),
+    )
 }
 
 fn send_tui_queued_input(

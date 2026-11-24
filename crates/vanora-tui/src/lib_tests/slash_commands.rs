@@ -1,6 +1,132 @@
 //! Slash commands: autocomplete, session info, sandbox, trust, goal, plan, export and reload.
 
 use super::*;
+use crate::slash_commands::{COMMANDS, CommandContext, PromptSubmission, find_command};
+
+#[test]
+fn registered_slash_names_are_unique_and_aliases_share_a_command() {
+    let mut names = HashSet::new();
+    for command in COMMANDS {
+        for name in command.names() {
+            assert!(names.insert(name), "duplicate /{name}");
+            assert!(std::ptr::eq(find_command(name).unwrap(), command));
+        }
+    }
+    assert!(std::ptr::eq(
+        find_command("think").unwrap(),
+        find_command("thinking").unwrap()
+    ));
+    assert!(std::ptr::eq(
+        find_command("followup").unwrap(),
+        find_command("follow-up").unwrap()
+    ));
+    assert!(find_command("sidebar-new").is_none());
+
+    assert!(matches!(
+        PromptSubmission::new("/new".to_owned()).immediate_action(),
+        Some(Action::NewTab)
+    ));
+    assert!(matches!(
+        PromptSubmission::new("/quit".to_owned()).immediate_action(),
+        Some(Action::Quit)
+    ));
+    assert!(
+        PromptSubmission::new("/new title".to_owned())
+            .immediate_action()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn registered_slash_arguments_use_the_existing_handlers() {
+    let mut tabs = [test_tab(1)];
+    let (queue_tx, mut queue_rx) = mpsc::unbounded_channel();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    tabs[0].queue_tx = queue_tx;
+    tabs[0].setting_tx = setting_tx;
+    tabs[0].app.state = RunState::Running;
+    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
+        access: RemoteAccess::Owner,
+        model_autocomplete_items: Vec::new(),
+        keymap: keymap::KeymapCell::new(None),
+    }));
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let mut sync_id = 1;
+    let mut dispatch = |tabs: &mut [Tab], prompt: &str| {
+        tabs[0].app.set_prompt(prompt.to_owned());
+        PromptSubmission::new(prompt.to_owned()).dispatch(CommandContext {
+            tabs,
+            active_tab: 0,
+            mode: &mut mode,
+            event_tx: &event_tx,
+            next_agent_setting_sync_id: &mut sync_id,
+        })
+    };
+
+    assert!(dispatch(&mut tabs, "/sidebar"));
+    assert!(tabs[0].app.sidebar_forced);
+    assert!(dispatch(&mut tabs, "/sidebar close"));
+    assert!(!tabs[0].app.sidebar_forced);
+    assert!(dispatch(&mut tabs, "/team message worker one  two"));
+    assert!(matches!(
+        setting_rx.try_recv().unwrap(),
+        SessionSettingRequest::TeamMessage { session, message, .. }
+            if session == "worker" && message == "one  two"
+    ));
+    assert!(dispatch(&mut tabs, "/followup   first  line\nsecond line"));
+    let request = queue_rx.try_recv().unwrap();
+    assert!(matches!(request.mode, QueueInputMode::FollowUp));
+    assert_eq!(request.message, "first  line\nsecond line");
+    assert!(dispatch(&mut tabs, "/followup"));
+    assert!(tabs[0].app.status.contains("Use /follow-up <message>"));
+
+    tabs[0].app.model_switch_pending = true;
+    assert!(!dispatch(&mut tabs, "/followup queued"));
+    assert!(queue_rx.try_recv().is_err());
+    assert!(dispatch(&mut tabs, "/sidebar"));
+
+    tabs[0].app.model_switch_pending = false;
+    tabs[0].app.state = RunState::Editing;
+    assert!(dispatch(&mut tabs, "/copy"));
+    assert_eq!(tabs[0].app.status, "No assistant message to copy");
+    assert!(!dispatch(&mut tabs, "/follow-up idle"));
+    assert!(queue_rx.try_recv().is_err());
+
+    tabs[0].app.remote_access = Some(RemoteAccess::Grant {
+        grant_id: "view-grant".to_owned(),
+        session_id: "session".to_owned(),
+        permission: RemoteGrantPermission::View,
+        expires_at_ms: None,
+    });
+    assert!(!dispatch(&mut tabs, "/team message worker denied"));
+    assert!(setting_rx.try_recv().is_err());
+    assert!(dispatch(&mut tabs, "/todos"));
+}
+
+#[tokio::test]
+async fn registered_argument_completion_works_for_subcommands_and_aliases() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.set_prompt("/team st".to_owned());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
+    let (_, event) = time::timeout(Duration::from_secs(2), event_rx.recv())
+        .await
+        .expect("command argument completion responds")
+        .unwrap();
+    let UiEvent::PromptAutocompleteResults { items, .. } = event else {
+        panic!("expected the command's argument candidates");
+    };
+    assert!(items.iter().any(|item| item.value == "stop"));
+
+    let key = extract_prompt_tab_autocomplete_key("/think ", 7, RunState::Editing).unwrap();
+    assert!(matches!(
+        key.context,
+        PromptAutocompleteContext::CommandArgument { command } if command == "thinking"
+    ));
+    assert!(extract_prompt_tab_autocomplete_key("/new ", 5, RunState::Editing).is_none());
+}
 
 #[test]
 fn prompt_template_and_skill_items_join_slash_autocomplete() {
