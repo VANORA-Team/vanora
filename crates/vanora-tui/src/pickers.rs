@@ -515,7 +515,7 @@ pub(crate) enum SettingsRow {
     HardwareCursor,
     TerminalProgress,
     Scrollbar,
-    CopyOnSelect,
+    CopyBehavior,
     WheelScroll,
     Mermaid,
     ModelThinking,
@@ -557,7 +557,7 @@ impl SettingsRow {
             Self::HardwareCursor => "Show hardware cursor",
             Self::TerminalProgress => "Terminal progress",
             Self::Scrollbar => "Fullscreen scrollbar",
-            Self::CopyOnSelect => "Copy on select",
+            Self::CopyBehavior => "Copy behavior",
             Self::WheelScroll => "Wheel scroll lines",
             Self::Mermaid => "Mermaid diagrams",
             Self::ModelThinking => "Default thinking level per model",
@@ -629,7 +629,9 @@ impl SettingsRow {
             Self::Scrollbar => {
                 "Fullscreen transcript scrollbar: auto shows it briefly after scrolling, always, or hidden"
             }
-            Self::CopyOnSelect => "Copy a mouse selection to the clipboard when the drag ends",
+            Self::CopyBehavior => {
+                "Mouse selection copy: on select copies it once the drag settles, explicit waits for a right click or the copy key"
+            }
             Self::WheelScroll => {
                 "Transcript rows per mouse wheel notch: auto, or a value from 1 to 100"
             }

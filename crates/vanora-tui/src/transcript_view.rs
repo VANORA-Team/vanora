@@ -46,6 +46,13 @@ pub(crate) struct DrawnRows {
     pub(crate) tool_cards: Vec<ToolCardHit>,
     /// The screen row of every autocomplete candidate the frame painted, with its index.
     pub(crate) autocomplete: Vec<(u16, usize)>,
+    /// The screen row of the pinned plan's rule, which a click folds or unfolds.
+    pub(crate) plan_rule: Option<u16>,
+    /// The columns of the tab strip's `+`, which opens a new session.
+    pub(crate) new_tab: Option<(u16, u16)>,
+    /// The status band's plan quota segment: its row, then its first and last column. A click
+    /// shows the plan's next quota window.
+    pub(crate) plan_quota: Option<(u16, u16, u16)>,
 }
 
 /// The cells of the jump-to-latest label the frame painted, so a press on it scrolls to the end
@@ -413,6 +420,7 @@ pub(crate) struct TranscriptRows {
 pub(crate) enum TranscriptScroll {
     Transcript,
     Todos,
+    Usage,
     Goal,
     Tasks,
     Workflows,
@@ -425,6 +433,7 @@ impl TranscriptScroll {
         match self {
             Self::Transcript => app.scroll_from_bottom,
             Self::Todos => app.todos_scroll_from_bottom,
+            Self::Usage => app.usage_scroll_from_bottom,
             Self::Goal => app.goal_scroll_from_bottom,
             Self::Tasks => app.tasks_scroll_from_bottom,
             Self::Workflows => app.workflows_scroll_from_bottom,
@@ -437,6 +446,7 @@ impl TranscriptScroll {
         match self {
             Self::Transcript => app.set_transcript_scroll(rows),
             Self::Todos => app.todos_scroll_from_bottom = rows,
+            Self::Usage => app.usage_scroll_from_bottom = rows,
             Self::Goal => app.goal_scroll_from_bottom = rows,
             Self::Tasks => app.tasks_scroll_from_bottom = rows,
             Self::Workflows => app.workflows_scroll_from_bottom = rows,

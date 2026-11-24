@@ -221,6 +221,7 @@ pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
         && app.durable_panel.is_none()
         && app.access_panel.is_none()
         && !app.show_todos
+        && !app.show_usage
         && !app.show_goal
         && !app.show_workflows
         && !app.show_tasks

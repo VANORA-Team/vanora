@@ -23,6 +23,80 @@ pub(crate) struct RetryStatus {
     pub(crate) remaining_secs: u64,
 }
 
+/// A response that streams for less than this is too short to time: its speed would be noise.
+const MIN_TIMED_STREAM: Duration = Duration::from_millis(200);
+
+/// How fast the model writes: output tokens per second, from a response's first streamed token to
+/// the end of its stream. The wait before the first token is the provider's latency, not the
+/// writing speed, and the tools a response calls run after its stream ends, so neither counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TokenSpeed {
+    /// When the response streaming now sent its first token.
+    first_token_at: Option<Instant>,
+    /// The last timed response's speed.
+    pub(crate) last: Option<f64>,
+    /// The timed responses: their output tokens, their streaming seconds, and how many.
+    tokens: u64,
+    seconds: f64,
+    pub(crate) responses: usize,
+}
+
+impl TokenSpeed {
+    /// A new response stream begins; its clock starts with its first token.
+    pub(crate) fn start(&mut self) {
+        self.first_token_at = None;
+    }
+
+    /// The stream sent content at `now`; the first time, the response's clock starts.
+    pub(crate) fn first_token(&mut self, now: Instant) {
+        self.first_token_at.get_or_insert(now);
+    }
+
+    /// The stream ended at `now` with `output_tokens` written: the response is timed when it
+    /// streamed long enough to time.
+    pub(crate) fn finish(&mut self, output_tokens: u64, now: Instant) {
+        let Some(first) = self.first_token_at.take() else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(first);
+        if output_tokens == 0 || elapsed < MIN_TIMED_STREAM {
+            return;
+        }
+        let seconds = elapsed.as_secs_f64();
+        self.last = Some(output_tokens as f64 / seconds);
+        self.tokens += output_tokens;
+        self.seconds += seconds;
+        self.responses += 1;
+    }
+
+    /// Takes the speeds the session saved with its responses, which cover its whole history, not
+    /// only the responses this tab streamed. A session with no timed response leaves the live
+    /// measurement alone.
+    pub(crate) fn adopt(&mut self, saved: &vanora_core::SessionTokenSpeed) {
+        if saved.responses == 0 {
+            return;
+        }
+        self.last = saved.last.or(self.last);
+        self.tokens = saved.tokens;
+        self.seconds = saved.seconds;
+        self.responses = saved.responses;
+    }
+
+    /// The speed over every timed response: their tokens over their streaming time.
+    pub(crate) fn average(&self) -> Option<f64> {
+        (self.seconds > 0.0).then(|| self.tokens as f64 / self.seconds)
+    }
+}
+
+/// A token speed the way the band and `/usage` print it: `42 tok/s`, with a decimal below ten.
+pub(crate) fn format_token_speed(speed: f64) -> String {
+    if speed < 10.0 {
+        format!("{speed:.1} tok/s")
+    } else {
+        format!("{speed:.0} tok/s")
+    }
+}
+
 fn retry_status_text(attempt: u32, max_attempts: u32, remaining_secs: u64) -> String {
     format!("Retrying ({attempt}/{max_attempts}) in {remaining_secs}s… · Esc cancel")
 }
@@ -294,6 +368,7 @@ impl App {
             }
             AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
             AgentEvent::TextDelta { text } => {
+                self.token_speed.first_token(Instant::now());
                 self.finish_streaming_thinking();
                 self.append_streaming_text(&text);
                 self.follow_stream_output();
@@ -367,6 +442,7 @@ impl App {
                 };
                 self.follow_stream_output();
             }
+            AgentEvent::PlanQuota { quota } => self.plan_quota = Some(quota),
             AgentEvent::GoalTodoStateChanged { goal, todos } => {
                 self.goal_state = goal;
                 self.todo_state = todos;
@@ -384,12 +460,16 @@ impl App {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
-                self.last_cache_hit_rate = usage.as_ref().and_then(|usage| {
+                // A turn that failed before the provider counted anything reports no usage; the
+                // rate of the last request that did stays on the band instead of vanishing.
+                if let Some(rate) = usage.as_ref().and_then(|usage| {
                     let prompt_tokens =
                         usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
                     (prompt_tokens > 0)
                         .then(|| usage.cache_read_tokens as f64 / prompt_tokens as f64 * 100.0)
-                });
+                }) {
+                    self.last_cache_hit_rate = Some(rate);
+                }
                 if let Some(message) = error_message {
                     let label = if stop_reason.as_deref() == Some("aborted") {
                         "request aborted"
@@ -446,6 +526,20 @@ impl App {
     }
 
     fn handle_assistant_stream_event(&mut self, event: AssistantStreamEvent) {
+        // The stream's own events time the response: its first content starts the clock, and its
+        // end stops it with the output tokens the provider counted.
+        let now = Instant::now();
+        match &event {
+            AssistantStreamEvent::Start | AssistantStreamEvent::Error { .. } => {
+                self.token_speed.start();
+            }
+            AssistantStreamEvent::Done { usage, .. } => {
+                if let Some(usage) = usage {
+                    self.token_speed.finish(usage.output_tokens, now);
+                }
+            }
+            _ => self.token_speed.first_token(now),
+        }
         match event {
             AssistantStreamEvent::Start => {
                 self.streaming_tool_calls.clear();

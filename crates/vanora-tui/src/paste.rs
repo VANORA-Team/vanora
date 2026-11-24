@@ -54,6 +54,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.durable_panel.is_some()
         || app.tool_detail_focus.is_some()
         || app.show_todos
+        || app.show_usage
         || app.show_goal
     {
         return BracketedPasteTarget::Ignored;

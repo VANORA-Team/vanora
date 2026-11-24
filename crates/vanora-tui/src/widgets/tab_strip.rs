@@ -185,30 +185,42 @@ fn compose_tab_window(
 }
 
 /// The columns the tab window `first..=last` occupies, overflow markers
-/// included.
+/// included: each marker is its arrow, its count, and the space that parts it
+/// from the tabs.
 pub(crate) fn tab_window_width(widths: &[usize], first: usize, last: usize) -> usize {
     let mut total = widths[first..=last].iter().sum::<usize>();
     total = total.saturating_add(last.saturating_sub(first));
     if first > 0 {
-        total = total.saturating_add(1 + first.to_string().len());
+        total = total.saturating_add(2 + first.to_string().len());
     }
     if last + 1 < widths.len() {
-        total = total.saturating_add(1 + (widths.len() - last - 1).to_string().len());
+        total = total.saturating_add(2 + (widths.len() - last - 1).to_string().len());
     }
     total
 }
 
-/// The tab strip row clipped to `width`, plus the mouse hit columns it reports.
+/// The new-session button that follows the last tab, a browser's `+`, with the column in front
+/// of it.
+const NEW_TAB_BUTTON: &str = " +";
+
+/// The tab strip row clipped to `width`, the mouse hit columns of its tabs, and the columns of the
+/// `+` that opens a new session, when the row has room for it.
 pub(crate) fn tab_strip(
     tabs: &[Tab],
     active_tab: usize,
     width: usize,
     tick: usize,
-) -> (Line<'static>, Vec<TabHit>) {
+) -> (Line<'static>, Vec<TabHit>, Option<(u16, u16)>) {
     if tabs.is_empty() {
-        return (Line::default(), Vec::new());
+        return (Line::default(), Vec::new(), None);
     }
-    let width = width.max(1);
+    let full_width = width.max(1);
+    // The tabs give the `+` its columns, so it never scrolls off the row the way a tab does.
+    let button_width = crate::display_width(NEW_TAB_BUTTON);
+    let width = full_width
+        .checked_sub(button_width)
+        .filter(|width| *width >= 8)
+        .unwrap_or(full_width);
     let selected = active_tab.min(tabs.len() - 1);
     let mut widths = tab_widths(tabs, width);
     if widths[selected] > width {
@@ -258,7 +270,18 @@ pub(crate) fn tab_strip(
             )
         })
         .collect::<Vec<_>>();
-    let rendered = compose_tab_window(&labels, first, tabs.len() - last - 1);
+    let mut rendered = compose_tab_window(&labels, first, tabs.len() - last - 1);
+    // The `+` sits right after the last tab the row shows, where a browser keeps it.
+    let tabs_end = text::line_width(&rendered);
+    let new_tab = (tabs_end + button_width <= full_width).then(|| {
+        rendered.spans.push(text::plain(" "));
+        rendered
+            .spans
+            .push(text::span(theme::fg("accent"), NEW_TAB_BUTTON.trim_start()));
+        // The column in front of the `+` takes the click too, so the target is two cells wide.
+        let column = |value: usize| value.min(usize::from(u16::MAX)) as u16;
+        (column(tabs_end), column(tabs_end + button_width - 1))
+    });
 
     let mut hits = Vec::new();
     let mut column = 0usize;
@@ -281,8 +304,8 @@ pub(crate) fn tab_strip(
         });
         column = column.saturating_add(label_width + 1);
     }
-    let width = u16::try_from(width).unwrap_or(u16::MAX);
-    (text::clip(rendered, width), hits)
+    let width = u16::try_from(full_width).unwrap_or(u16::MAX);
+    (text::clip(rendered, width), hits, new_tab)
 }
 
 #[cfg(test)]
@@ -310,8 +333,8 @@ mod tests {
 
         // An overflowing title is truncated once, so a later tick paints the same row.
         let tabs = vec![test_tab(1, "fix the login bug", RunState::Editing)];
-        let (first, first_hits) = tab_strip(&tabs, 0, 12, 0);
-        let (later, later_hits) = tab_strip(&tabs, 0, 12, 12);
+        let (first, first_hits, _) = tab_strip(&tabs, 0, 12, 0);
+        let (later, later_hits, _) = tab_strip(&tabs, 0, 12, 12);
         let text = label_text(&first);
         assert!(text.contains('…'), "{text:?} lost its ellipsis");
         assert_eq!(text, label_text(&later), "{text:?} moved on the next tick");
@@ -376,8 +399,21 @@ mod tests {
     #[test]
     fn tab_window_width_counts_overflow_markers() {
         assert_eq!(tab_window_width(&[10, 12, 8], 0, 2), 32);
-        assert_eq!(tab_window_width(&[10, 12, 8], 1, 1), 16);
-        assert_eq!(tab_window_width(&[10, 12, 8], 2, 2), 10);
+        assert_eq!(tab_window_width(&[10, 12, 8], 1, 1), 18);
+        assert_eq!(tab_window_width(&[10, 12, 8], 2, 2), 11);
+
+        // The estimate is the width the composed row really paints.
+        init_test_theme();
+        let labels = [10usize, 12, 8]
+            .map(|width| render_tab_label("tab", "·".to_owned(), "muted", false, width));
+        for (first, last) in [(0, 2), (1, 1), (2, 2), (0, 0)] {
+            let row = compose_tab_window(&labels[first..=last], first, 2 - last);
+            assert_eq!(
+                text::line_width(&row),
+                tab_window_width(&[10, 12, 8], first, last),
+                "{first}..={last}"
+            );
+        }
     }
 
     #[test]
@@ -385,9 +421,9 @@ mod tests {
         init_test_theme();
         let tabs = vec![test_tab(1, "Session 1", RunState::Editing)];
 
-        let (line, hits) = tab_strip(&tabs, 0, 80, 0);
+        let (line, hits, new_tab) = tab_strip(&tabs, 0, 80, 0);
 
-        assert_eq!(text::line_width(&line), 15);
+        assert_eq!(text::line_width(&line), 17, "the tab and the `+` after it");
         assert_eq!(
             hits,
             vec![TabHit {
@@ -398,6 +434,37 @@ mod tests {
                 close_end: 13,
             }]
         );
+        assert!(label_text(&line).ends_with(" +"), "{:?}", label_text(&line));
+        assert_eq!(
+            new_tab,
+            Some((15, 16)),
+            "the `+` and the column in front of it open a new session"
+        );
+    }
+
+    #[test]
+    fn the_new_session_button_keeps_its_place_as_tabs_overflow() {
+        init_test_theme();
+        let tabs = (1..=12)
+            .map(|id| test_tab(id, &format!("Session {id}"), RunState::Editing))
+            .collect::<Vec<_>>();
+        for width in [30usize, 60, 90] {
+            let (line, hits, new_tab) = tab_strip(&tabs, 5, width, 0);
+            let (start, end) = new_tab.unwrap_or_else(|| {
+                panic!(
+                    "{width}: the `+` keeps a place: {:?} ({} columns)",
+                    label_text(&line),
+                    text::line_width(&line)
+                )
+            });
+            assert!(usize::from(end) < width, "{width}: {start}..={end}");
+            assert!(
+                hits.iter().all(|hit| hit.end < start),
+                "{width}: the tabs end before the `+`"
+            );
+            assert!(text::line_width(&line) <= width);
+            assert!(label_text(&line).ends_with('+'), "{:?}", label_text(&line));
+        }
     }
 
     #[test]
@@ -407,7 +474,7 @@ mod tests {
             .map(|id| test_tab(id, &format!("Session {id}"), RunState::Editing))
             .collect::<Vec<_>>();
 
-        let (_line, hits) = tab_strip(&tabs, 1, 40, 0);
+        let (_line, hits, _) = tab_strip(&tabs, 1, 40, 0);
 
         assert_eq!(
             hits.iter().map(|hit| hit.index).collect::<Vec<_>>(),

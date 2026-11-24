@@ -2485,6 +2485,23 @@ fn indexed_system_theme(appearance: Appearance) -> Theme {
             );
         }
     }
+    // Two panels carry the layout rather than decorate it: the user message band, which tells the
+    // reader's turns from the agent's, and the status band's surface. On the terminal background
+    // they vanish, so they take a quiet gray from the xterm grayscale ramp instead. The ramp is
+    // fixed, unlike the 16 slots a terminal theme repaints, so it cannot fight that theme. The
+    // gray follows the appearance, a step off the background for each band.
+    let (user_band, status_band) = match appearance {
+        Appearance::Dark => (236, 235),
+        Appearance::Light => (254, 255),
+    };
+    colors.insert(
+        "userMessageBg".to_owned(),
+        TerminalColor::Indexed(user_band),
+    );
+    colors.insert(
+        "toolPendingBg".to_owned(),
+        TerminalColor::Indexed(status_band),
+    );
     Theme {
         name: SYSTEM_THEME_NAME.to_owned(),
         appearance,
@@ -2705,12 +2722,25 @@ mod tests {
     fn indexed_system_theme_keeps_panels_on_the_terminal_default() {
         let theme = indexed_system_theme(Appearance::Dark);
         for token in PANELS {
+            let expected = match token {
+                // The user band and the status band take a gray off the fixed grayscale ramp,
+                // never one of the 16 slots a terminal theme repaints.
+                "userMessageBg" => TerminalColor::Indexed(236),
+                "toolPendingBg" => TerminalColor::Indexed(235),
+                _ => TerminalColor::Default,
+            };
             assert_eq!(
                 theme.colors.get(token),
-                Some(&TerminalColor::Default),
-                "{token} must use the terminal background, not a fixed ANSI index"
+                Some(&expected),
+                "{token} must not take a fixed ANSI palette slot"
             );
         }
+        let light = indexed_system_theme(Appearance::Light);
+        assert_eq!(
+            light.colors.get("userMessageBg"),
+            Some(&TerminalColor::Indexed(254)),
+            "a light terminal gets a light band"
+        );
         assert_eq!(
             theme.colors.get("accent"),
             Some(&TerminalColor::Indexed(5)),
@@ -3049,8 +3079,13 @@ mod tests {
         assert_eq!(theme.colors.len(), 56);
         assert_eq!(
             theme.colors.get("userMessageBg"),
+            Some(&TerminalColor::Indexed(236)),
+            "the user band stays visible on a terminal that reports no colors"
+        );
+        assert_eq!(
+            theme.colors.get("selectedBg"),
             Some(&TerminalColor::Default),
-            "pi leaves the user band on the terminal background"
+            "the other panels stay on the terminal background"
         );
         assert_eq!(theme.colors.get("accent"), Some(&TerminalColor::Indexed(5)));
         assert_eq!(theme.colors.get("border"), Some(&TerminalColor::Indexed(4)));

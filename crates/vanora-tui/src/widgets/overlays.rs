@@ -21,11 +21,12 @@ use crate::{
     SCOPED_MODELS_VISIBLE, ScopedModelsEditor, ScopedModelsEditorItem, SessionPicker,
     SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, ToolCallDetails,
     display_width, distinct_model_name, filtered_scoped_models_indices, keymap, login,
-    model_picker_identity, model_thinking_level_choices, permission_preset_description,
-    permission_preset_label, permission_settings_description, sanitize_single_line,
-    sanitize_terminal_text, scoped_selection_is_enabled, session_picker_item_label,
-    session_picker_item_stats, session_picker_tree_prefixes, settings_row_value,
-    streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms, widgets::text,
+    model_picker_identity, model_thinking_level_choices, model_value_label, model_with_provider,
+    permission_preset_description, permission_preset_label, permission_settings_description,
+    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
+    session_picker_item_label, session_picker_item_stats, session_picker_tree_prefixes,
+    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
+    widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -2319,27 +2320,24 @@ fn model_picker_scope_row(scope: ModelScope) -> Line<'static> {
     ])
 }
 
-/// One model row in pi's `{✓| } {model_id} ({name}) [{provider}]` format.
+/// One model row: `{✓| } {model_id} ({provider})`, then the catalog name when it says more than
+/// the id.
 fn model_picker_row_content(
     app: &App,
     item: &crate::PromptAutocompleteItem,
     selected: bool,
     width: u16,
 ) -> String {
-    let (provider, model_id) = model_picker_identity(&item.value);
     let cursor = if selected { "→ " } else { "  " };
     let current = if app.current_model_value.as_deref() == Some(item.value.as_str()) {
         "✓"
     } else {
         " "
     };
-    let mut content = format!("{cursor}{current} {model_id}");
+    let mut content = format!("{cursor}{current} {}", model_value_label(&item.value));
     let name = sanitize_single_line(&item.description);
     if let Some(name) = distinct_model_name(&item.value, &name) {
-        content.push_str(&format!(" ({name})"));
-    }
-    if !provider.is_empty() {
-        content.push_str(&format!(" [{provider}]"));
+        content.push_str(&format!(" · {name}"));
     }
     if app.default_model_value.as_deref() == Some(item.value.as_str()) {
         content.push_str(" · default");
@@ -2487,13 +2485,14 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
 }
 
 /// The name the model picker's tail row shows: the catalog name, or the model id when the catalog
-/// has none.
+/// has none, with the provider it comes from.
 fn model_picker_display_name(item: &crate::PromptAutocompleteItem) -> String {
+    let (provider, model_id) = model_picker_identity(&item.value);
     let name = sanitize_single_line(&item.description);
     if name.is_empty() {
-        model_picker_identity(&item.value).1.to_owned()
+        model_with_provider(provider, model_id)
     } else {
-        name
+        model_with_provider(provider, &name)
     }
 }
 
@@ -2528,7 +2527,7 @@ fn scoped_models_title_runs() -> Vec<RowRun> {
     vec![title]
 }
 
-/// One scoped-models row: the cursor, the check, the id, the distinct name, and the provider.
+/// One scoped-models row: the cursor, the check, the id with its provider, and the distinct name.
 ///
 /// The id, the cursor and the check take the accent colour on the selected row; the name and the
 /// provider stay muted, the way pi paints the row.
@@ -2555,27 +2554,28 @@ fn scoped_models_row_runs(
     } else {
         row_run(None, id)
     });
+    let provider = sanitize_single_line(&item.provider);
+    if !provider.is_empty() {
+        runs.push(row_run(Some("muted"), format!(" ({provider})")));
+    }
     if let Some(name) = distinct_model_name(&item.key, &item.name) {
         runs.push(row_run(
             Some("muted"),
-            format!(" ({})", sanitize_single_line(name)),
+            format!(" · {}", sanitize_single_line(name)),
         ));
     }
-    runs.push(row_run(
-        Some("muted"),
-        format!(" [{}]", sanitize_single_line(&item.provider)),
-    ));
     clip_runs(runs, usize::from(width.max(1)))
 }
 
-/// The name the editor's tail row shows: the catalog name, or the model id when it has none.
+/// The name the editor's tail row shows: the catalog name, or the model id when it has none, with
+/// the provider it comes from.
 fn scoped_models_model_name(item: &ScopedModelsEditorItem) -> String {
-    let name = sanitize_single_line(&item.name);
-    if name.is_empty() {
-        sanitize_single_line(&item.model_id)
+    let name = if item.name.trim().is_empty() {
+        &item.model_id
     } else {
-        name
-    }
+        &item.name
+    };
+    model_with_provider(&item.provider, name)
 }
 
 /// The enabled count the footer ends with; `None` is the implicit all-models scope.
@@ -4191,16 +4191,16 @@ mod tests {
         let rows = model_picker(&app, 80);
         let default_row = rows
             .iter()
-            .find(|row| row_text(row).contains("model-1 [test-provider]"))
+            .find(|row| row_text(row).contains("model-1 (test-provider)"))
             .expect("the default model row is visible");
         assert!(
             row_text(default_row).trim_end().ends_with("· default"),
-            "the default marker trails the provider badge: {:?}",
+            "the default marker trails the row: {:?}",
             row_text(default_row)
         );
         let other_row = rows
             .iter()
-            .find(|row| row_text(row).contains("model-0 [test-provider]"))
+            .find(|row| row_text(row).contains("model-0 (test-provider)"))
             .expect("the other model row is visible");
         assert!(
             !row_text(other_row).contains("default"),
@@ -4218,13 +4218,10 @@ mod tests {
         });
         let rows = model_picker(&app, 80);
         assert!(
-            row_text(&rows[4]).trim_end().ends_with("default"),
-            "an empty description becomes the default marker: {:?}",
             row_text(&rows[4])
-        );
-        assert!(
-            !row_text(&rows[4]).contains('('),
-            "an empty name omits the parentheses: {:?}",
+                .trim_end()
+                .ends_with("model-0 (test-provider) · default"),
+            "an empty name adds nothing between the provider and the default marker: {:?}",
             row_text(&rows[4])
         );
     }
@@ -4249,17 +4246,18 @@ mod tests {
 
         assert_eq!(
             row_text(&rows[4]),
-            "  ✓ model-0 [test-provider]",
-            "the current model leads, and a name that only restates its id is left out"
+            "  ✓ model-0 (test-provider)",
+            "the current model leads with its provider in parentheses, and a name that only \
+             restates its id is left out"
         );
         assert_eq!(
             row_text(&rows[5]).trim_end(),
-            "→   model-1 (Fancy Model) [test-provider] · default",
-            "a distinct name sits in parentheses and the default marker trails the badge"
+            "→   model-1 (test-provider) · Fancy Model · default",
+            "a distinct name follows the provider and the default marker trails the row"
         );
         assert_eq!(
             row_text(&rows[6]),
-            "    org/model-2 [test-provider]",
+            "    org/model-2 (test-provider)",
             "the model id is everything after the first slash, whose name restates it"
         );
     }
@@ -4277,7 +4275,7 @@ mod tests {
             .iter()
             .position(|row| row.starts_with("  Model Name: "))
             .expect("the tail carries the selected model name");
-        assert_eq!(body[name_row], "  Model Name: Model 1");
+        assert_eq!(body[name_row], "  Model Name: Model 1 (test-provider)");
         assert_eq!(
             rows[name_row].spans[0].style,
             theme::fg("muted"),
@@ -4571,10 +4569,10 @@ mod tests {
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
         assert!(
             body.iter()
-                .any(|row| row.contains("model-0 [test-provider]"))
+                .any(|row| row.contains("model-0 (test-provider)"))
                 && body
                     .iter()
-                    .any(|row| row.contains("model-2 [test-provider]")),
+                    .any(|row| row.contains("model-2 (test-provider)")),
             "the scoped models stay listed: {body:?}"
         );
         assert!(
@@ -5544,7 +5542,7 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|row| row_text(row) == "  Model Name: Model 0"),
+                .any(|row| row_text(row) == "  Model Name: Model 0 (test-provider)"),
             "the list tail names the selected model"
         );
 

@@ -209,13 +209,9 @@ fn search_button_columns(
 /// The bar a user message carries in the transcript's left margin.
 pub(crate) const USER_MESSAGE_BAR: &str = "▌";
 
-/// The border-coloured rule that closes the progress panel inside the document.
-pub(crate) fn rule_row(width: usize) -> Line<'static> {
-    widgets::text::line(vec![widgets::text::span(
-        theme::fg("border"),
-        "─".repeat(width),
-    )])
-}
+/// The transcript rows the pinned plan always leaves above it; on a terminal with fewer to spare
+/// the plan folds, then gives way.
+const MIN_TRANSCRIPT_ROWS_UNDER_PLAN: usize = 4;
 
 /// Wrapped transcript rows for the chat area: the rows that open the document (the header line and
 /// the progress summary), the cached transcript lines, and the text appended after them (streamed
@@ -281,6 +277,8 @@ pub(crate) fn draw_transcript_lines(
         TranscriptScroll::Workflows
     } else if app.show_todos {
         TranscriptScroll::Todos
+    } else if app.show_usage {
+        TranscriptScroll::Usage
     } else if app.show_goal {
         TranscriptScroll::Goal
     } else {
@@ -697,6 +695,7 @@ pub(crate) fn draw(
         && app.scoped_models_editor.is_none()
         && app.durable_panel.is_none()
         && !app.show_todos
+        && !app.show_usage
         && !app.show_goal
         && !app.is_view_only()
         && !app.has_pending_session_operation();
@@ -725,6 +724,7 @@ pub(crate) fn draw(
         && app.scoped_models_editor.is_none()
         && app.durable_panel.is_none()
         && !app.show_todos
+        && !app.show_usage
         && !app.show_goal
         && !app.is_view_only()
         && app
@@ -835,7 +835,8 @@ pub(crate) fn draw(
     // An open access or durable panel takes precedence over the TODO panel; input handling keeps
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
-    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
+    let usage_body = app.show_usage && app.durable_panel.is_none() && !todos_body;
+    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body && !usage_body;
     let tasks_body = app.show_tasks && app.durable_panel.is_none();
     let workflows_body = app.show_workflows && app.durable_panel.is_none();
     let team_body = app.show_team && app.durable_panel.is_none();
@@ -845,15 +846,37 @@ pub(crate) fn draw(
     // An open picker or login panel is docked above the queued messages and the editor instead of
     // being appended to the document, so scrolling the history cannot carry it off the screen.
     // The rows come out of the transcript window, which keeps at least one row of history.
-    let (dock_overlay, dock_picker_rows) = if base_lines.is_none() && !todos_body && !goal_body {
-        widgets::overlays::transcript_dock(app, overlay_width, output_width)
+    let (dock_overlay, dock_picker_rows) =
+        if base_lines.is_none() && !todos_body && !usage_body && !goal_body {
+            widgets::overlays::transcript_dock(app, overlay_width, output_width)
+        } else {
+            (Vec::new(), widgets::overlays::DockPickerRows::default())
+        };
+    // The agent's plan is pinned under the transcript while the conversation shows, so its steps
+    // stay in view instead of scrolling away with the history. A docked picker takes its rows
+    // while it is open, and the plan keeps the transcript a few rows, folding to its one-row rule
+    // when it has no room for steps.
+    let transcript_body = base_lines.is_none()
+        && !todos_body
+        && !usage_body
+        && !goal_body
+        && !tasks_body
+        && !workflows_body
+        && !team_body;
+    let plan_lines = if transcript_body && dock_overlay.is_empty() {
+        let room =
+            pending_start_row.saturating_sub(transcript_start + MIN_TRANSCRIPT_ROWS_UNDER_PLAN);
+        let cap = (usize::from(safe_height) / 4).max(1);
+        widgets::plan::plan_dock(app, output_width, room.min(cap))
     } else {
-        (Vec::new(), widgets::overlays::DockPickerRows::default())
+        Vec::new()
     };
+    let plan_rows = plan_lines.len();
+    let plan_start_row = pending_start_row.saturating_sub(plan_rows);
     let dock_overlay_rows = dock_overlay
         .len()
-        .min(pending_start_row.saturating_sub(transcript_start + 1));
-    let dock_overlay_start_row = pending_start_row.saturating_sub(dock_overlay_rows);
+        .min(plan_start_row.saturating_sub(transcript_start + 1));
+    let dock_overlay_start_row = plan_start_row.saturating_sub(dock_overlay_rows);
     // The picker rows are the rows this frame paints, so a press only hits a row that is on
     // screen and a closed picker leaves no hits behind.
     let picker_hits = dock_picker_rows.screen_hits(dock_overlay_start_row, dock_overlay_rows);
@@ -861,17 +884,10 @@ pub(crate) fn draw(
     // row and the status band follow them directly.
     let chat_bottom_row = dock_overlay_start_row.saturating_sub(1);
     let keymap = app.keymap.current();
-    let (tab_strip, tab_hits) =
+    let (tab_strip, tab_hits, new_tab) =
         widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
     paint_line(frame, 0, tab_strip);
-    let mut document_prefix = document_opening(app, output_width);
-    if app.show_progress_details && !app.show_todos && !app.show_goal {
-        let panel_lines = widgets::progress::progress_panel(app);
-        if !panel_lines.is_empty() {
-            document_prefix.extend(panel_lines);
-            document_prefix.push(rule_row(safe_width));
-        }
-    }
+    let document_prefix = document_opening(app, output_width);
     // The transcript owns the rows between the tab strip and the dock.
     let output_rows = chat_bottom_row
         .saturating_add(1)
@@ -957,6 +973,24 @@ pub(crate) fn draw(
         let lines = TranscriptLines::from_text(
             document_prefix,
             widgets::text::wrap_lines(&render_todos_panel(app), output_width),
+        );
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+                selectable: false,
+            },
+        )
+    } else if usage_body {
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&render_usage_panel(app), output_width),
         );
         draw_transcript_lines(
             frame,
@@ -1065,6 +1099,14 @@ pub(crate) fn draw(
         }
         paint_line(frame, dock_overlay_start_row.saturating_add(offset), line);
     }
+    for (offset, line) in plan_lines.into_iter().enumerate() {
+        let mut line = line;
+        if output_padding > 0 {
+            line.spans
+                .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
+        }
+        paint_line(frame, plan_start_row.saturating_add(offset), line);
+    }
     for (offset, line) in pending_lines.into_iter().enumerate() {
         paint_line(frame, pending_start_row.saturating_add(offset), line);
     }
@@ -1079,21 +1121,21 @@ pub(crate) fn draw(
             widgets::status_line::working_row(app, safe_width, Instant::now()),
         );
     }
+    let mut plan_quota_hit = None;
     if band_rows > 0 {
         let tab = tabs.get(active_tab);
-        paint_line(
-            frame,
-            band_row,
-            widgets::status_line::status_band(
-                app,
-                &widgets::status_line::BandContext {
-                    root: tab.and_then(|tab| tab.autocomplete_root.as_deref()),
-                    git_branch: tab.and_then(|tab| tab.git_branch.as_deref()),
-                    sidebar_visible,
-                },
-                safe_width,
-            ),
+        let band = widgets::status_line::status_band_layout(
+            app,
+            &widgets::status_line::BandContext {
+                root: tab.and_then(|tab| tab.autocomplete_root.as_deref()),
+                git_branch: tab.and_then(|tab| tab.git_branch.as_deref()),
+                sidebar_visible,
+            },
+            safe_width,
         );
+        let row = band_row.min(usize::from(u16::MAX)) as u16;
+        plan_quota_hit = band.quota_columns.map(|(start, end)| (row, start, end));
+        paint_line(frame, band_row, band.line);
     }
 
     for row in 0..input_rows {
@@ -1214,5 +1256,8 @@ pub(crate) fn draw(
         revealed_scroll,
         tool_cards,
         autocomplete: autocomplete_hits,
+        plan_rule: (plan_rows > 0).then(|| plan_start_row.min(usize::from(u16::MAX)) as u16),
+        new_tab,
+        plan_quota: plan_quota_hit,
     }
 }

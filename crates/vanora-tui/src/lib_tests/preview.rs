@@ -338,6 +338,26 @@ fn conversation_app() -> App {
         cost: 0.4821,
     });
     app.last_cache_hit_rate = Some(76.4);
+    let first_token = Instant::now();
+    app.token_speed.start();
+    app.token_speed.first_token(first_token);
+    app.token_speed
+        .finish(1_240, first_token + Duration::from_secs(20));
+    app.plan_quota = Some(vanora_core::PlanQuota {
+        plan: Some("plus".to_owned()),
+        windows: vec![
+            vanora_core::PlanQuotaWindow {
+                used_percent: 23.0,
+                window_minutes: Some(300),
+                resets_at: None,
+            },
+            vanora_core::PlanQuotaWindow {
+                used_percent: 61.0,
+                window_minutes: Some(10_080),
+                resets_at: None,
+            },
+        ],
+    });
     app.context_percent = Some(38.6);
     app.auto_compaction_enabled = true;
     app.spinner_frame = 3;
@@ -368,6 +388,13 @@ fn preview_gallery() {
         "Conversation, running · 110×56",
         render(&conversation, 110, 56),
     ));
+
+    let mut usage = conversation_app();
+    usage.state = RunState::Editing;
+    usage.show_usage = true;
+    usage.prompt.clear();
+    usage.cursor = 0;
+    sections.push(("Usage page · 110×30", render(&usage, 110, 30)));
 
     let mut autocomplete = base_app();
     autocomplete.quiet_startup = true;

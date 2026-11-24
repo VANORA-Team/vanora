@@ -204,7 +204,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::HardwareCursor,
             SettingsRow::TerminalProgress,
             SettingsRow::Scrollbar,
-            SettingsRow::CopyOnSelect,
+            SettingsRow::CopyBehavior,
             SettingsRow::WheelScroll,
             SettingsRow::Mermaid,
             SettingsRow::ModelThinking,
@@ -274,7 +274,11 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         "false"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::Scrollbar), "auto");
-    assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "true");
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::CopyBehavior),
+        "on select",
+        "a selection copies itself by default, as it did before the explicit copy"
+    );
     assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "auto");
     assert_eq!(settings_row_value(&app, SettingsRow::TuiMode), "fullscreen");
     assert_eq!(
@@ -339,7 +343,10 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         "true"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::Scrollbar), "always");
-    assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "false");
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::CopyBehavior),
+        "explicit"
+    );
     assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "5");
     assert_eq!(next_queue_mode(QueueMode::All), QueueMode::OneAtATime);
     assert_eq!(next_queue_mode(QueueMode::OneAtATime), QueueMode::All);

@@ -1123,6 +1123,123 @@ fn goal_and_todos_panels_are_mutually_exclusive() {
     ));
     assert!(app.show_goal);
     assert!(!app.show_todos);
+
+    assert!(handle_tui_usage_command(&mut app, "/usage", ""));
+    assert!(app.show_usage && !app.show_goal && !app.show_todos);
+    assert!(handle_tui_todos_command(&mut app, "/todos"));
+    assert!(app.show_todos && !app.show_usage, "one page at a time");
+}
+
+#[test]
+fn the_usage_page_holds_the_token_details_the_band_leaves_out() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.current_model_value = Some("anthropic/claude-opus-4-5".to_owned());
+    app.session_usage = Some(SessionUsageTotals {
+        input: 48_200,
+        output: 6_150,
+        cache_read: 212_000,
+        cache_write: 18_400,
+        cost: 0.4821,
+    });
+    app.last_cache_hit_rate = Some(76.4);
+    app.context_window = Some(200_000);
+    app.context_percent = Some(38.6);
+
+    assert!(
+        !handle_tui_usage_command(&mut app, "/usage tokens", "tokens"),
+        "an argument leaves the dispatcher to say /usage takes none"
+    );
+    assert!(!app.show_usage);
+    assert!(handle_tui_usage_command(&mut app, "/usage", ""));
+    assert!(app.show_usage);
+    let rows = render_usage_panel(&app)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>();
+    for expected in [
+        "  └ Model        claude-opus-4-5 (anthropic)",
+        "    Spend        $0.482",
+        "    Cache        76% of the last request's prompt came from the cache",
+        "    Context      39% of 200,000 tokens · automatic compaction",
+        "  └ Input        48,200",
+        "    Output       6,150",
+        "    Cache read   212,000",
+        "    Cache write  18,400",
+        "    Total        284,750",
+    ] {
+        assert!(
+            rows.iter().any(|row| row.starts_with(expected)),
+            "{expected:?} missing from {rows:?}"
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("    Speed        no response timed yet")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("    Plan         no quota reported by this provider")),
+        "{rows:?}"
+    );
+    let now = 1_764_000_000;
+    let quota = vanora_core::PlanQuota {
+        plan: Some("plus".to_owned()),
+        windows: vec![
+            vanora_core::PlanQuotaWindow {
+                used_percent: 23.0,
+                window_minutes: Some(300),
+                resets_at: Some(now + 2 * 3_600 + 14 * 60),
+            },
+            vanora_core::PlanQuotaWindow {
+                used_percent: 61.0,
+                window_minutes: Some(10_080),
+                resets_at: Some(now + 3 * 86_400 + 4 * 3_600),
+            },
+        ],
+    };
+    let plan = crate::line_text(&text::line(plan_quota_spans(&quota, now)));
+    assert_eq!(
+        plan,
+        "plus · 5h 77% left, resets in 2h 14m · 7d 39% left, resets in 3d 4h"
+    );
+    let first_token = Instant::now();
+    for (tokens, seconds) in [(900, 20), (300, 10)] {
+        app.token_speed.start();
+        app.token_speed.first_token(first_token);
+        app.token_speed
+            .finish(tokens, first_token + Duration::from_secs(seconds));
+    }
+    let rows = render_usage_panel(&app)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>();
+    assert!(
+        rows.iter().any(|row| row.starts_with(
+            "    Speed        30 tok/s on the last response · 40 tok/s over 2 responses"
+        )),
+        "the last response and the average: {rows:?}"
+    );
+
+    // The page takes the transcript's rows, and Esc gives them back.
+    let (frame, _) = draw_rows(&app, &tabs, 80, 24);
+    assert!(
+        frame.iter().any(|row| row.contains("Tokens this session")),
+        "{frame:?}"
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        80,
+    );
+    assert!(!app.show_usage);
 }
 
 #[test]

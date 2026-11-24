@@ -578,3 +578,94 @@ fn debug_requests_fresh_transcript_rows_without_opening_search() {
     app.last_transcript_text = debug_frame.transcript_text.unwrap();
     assert!(commands::debug_log_contents(&app, 80, 24).contains("Latest diagnostic text"));
 }
+
+#[test]
+fn a_failed_turn_keeps_the_last_cache_hit_rate() {
+    let mut app = test_app();
+    let turn_end =
+        |usage: Option<vanora_core::ProviderUsage>, error: Option<&str>| AgentEvent::TurnEnd {
+            turn: 1,
+            tool_calls: 0,
+            usage,
+            stop_reason: Some(if error.is_some() { "error" } else { "stop" }.to_owned()),
+            response_id: None,
+            error_message: error.map(str::to_owned),
+            message: None,
+            tool_results: Vec::new(),
+        };
+    app.handle_agent_event(turn_end(
+        Some(vanora_core::ProviderUsage {
+            input_tokens: 200,
+            cache_read_tokens: 800,
+            ..Default::default()
+        }),
+        None,
+    ));
+    assert_eq!(app.last_cache_hit_rate, Some(80.0));
+
+    // The provider was overloaded and counted nothing: the band keeps the last rate.
+    app.handle_agent_event(turn_end(
+        None,
+        Some("Codex error: Our servers are currently overloaded."),
+    ));
+    assert_eq!(app.last_cache_hit_rate, Some(80.0));
+}
+
+#[test]
+fn a_resumed_session_shows_its_saved_cache_rate_and_speed_at_once() {
+    let mut app = test_app();
+    assert_eq!(app.last_cache_hit_rate, None);
+    assert_eq!(app.token_speed.last, None);
+    app.handle_worker_event(UiEvent::SessionStats(Some(
+        vanora_core::SessionStatsSnapshot {
+            last_cache_hit_rate: Some(64.0),
+            token_speed: vanora_core::SessionTokenSpeed {
+                last: Some(48.0),
+                tokens: 1_200,
+                seconds: 30.0,
+                responses: 3,
+            },
+            ..vanora_core::SessionStatsSnapshot::default()
+        },
+    )));
+    assert_eq!(app.last_cache_hit_rate, Some(64.0));
+    assert_eq!(app.token_speed.last, Some(48.0));
+    assert_eq!(app.token_speed.average(), Some(40.0));
+    assert_eq!(app.token_speed.responses, 3);
+
+    // A new session with nothing saved leaves what this tab measured.
+    app.handle_worker_event(UiEvent::SessionStats(Some(
+        vanora_core::SessionStatsSnapshot::default(),
+    )));
+    assert_eq!(app.last_cache_hit_rate, Some(64.0));
+    assert_eq!(app.token_speed.last, Some(48.0));
+}
+
+#[test]
+fn a_plan_quota_belongs_to_the_provider_account_that_reported_it() {
+    let mut app = test_app();
+    app.update_model_info(&json!({"provider": "openai-codex", "id": "gpt-6.2-sol"}));
+    app.handle_agent_event(AgentEvent::PlanQuota {
+        quota: vanora_core::PlanQuota {
+            plan: Some("plus".to_owned()),
+            windows: vec![vanora_core::PlanQuotaWindow {
+                used_percent: 40.0,
+                window_minutes: Some(300),
+                resets_at: None,
+            }],
+        },
+    });
+    assert!(app.plan_quota.is_some());
+
+    app.update_model_info(&json!({"provider": "openai-codex", "id": "gpt-6.2-mini"}));
+    assert!(
+        app.plan_quota.is_some(),
+        "another model on the same account draws on the same plan"
+    );
+
+    app.update_model_info(&json!({"provider": "anthropic", "id": "claude-opus"}));
+    assert_eq!(
+        app.plan_quota, None,
+        "another provider's account has a plan of its own, or none"
+    );
+}

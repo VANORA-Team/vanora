@@ -275,10 +275,26 @@ pub(crate) fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
             app.todos_scroll_from_bottom = 0;
             app.show_goal = false;
             app.goal_scroll_from_bottom = 0;
+            app.show_usage = false;
             app.status = "TODO list · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
         Err(message) => app.status = message,
     }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+/// `/usage` opens the session's token and spend details in place of the transcript; the status
+/// band keeps only the cache hit rate, the token speed and the spend. An argument leaves it to
+/// the dispatcher to say the command takes none.
+pub(crate) fn handle_tui_usage_command(app: &mut App, prompt: &str, argument: &str) -> bool {
+    if !argument.trim().is_empty() {
+        return false;
+    }
+    app.show_usage = true;
+    app.usage_scroll_from_bottom = 0;
+    (app.show_todos, app.show_goal) = (false, false);
+    app.status = "Usage · ↑/↓ scroll · Esc close".to_owned();
     clear_submitted_command(app, prompt);
     true
 }
@@ -297,6 +313,7 @@ pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str, argument: &s
         app.unread_subagent_runs.clear();
         app.tasks_scroll_from_bottom = 0;
         app.show_todos = false;
+        app.show_usage = false;
         app.show_goal = false;
         app.status = "Subagent runs · ↑/↓ scroll · Esc close".to_owned();
     } else {
@@ -324,6 +341,7 @@ pub(crate) fn handle_tui_sidebar_command(app: &mut App, prompt: &str, argument: 
         app.show_workflows = false;
         app.show_team = false;
         app.show_todos = false;
+        app.show_usage = false;
         app.show_goal = false;
         app.status =
             "Subagent sidebar · ↑/↓ select · Enter preview · s steer · Esc close".to_owned();
@@ -388,6 +406,7 @@ pub(crate) fn handle_tui_team_command(
         app.show_tasks = false;
         app.show_workflows = false;
         app.show_todos = false;
+        app.show_usage = false;
         app.show_goal = false;
         app.team_scroll_from_bottom = 0;
         app.status = "Team · ↑/↓ scroll · Esc close".to_owned();
@@ -416,6 +435,7 @@ pub(crate) fn handle_tui_workflows_command(
         app.show_workflows = true;
         app.show_tasks = false;
         app.show_todos = false;
+        app.show_usage = false;
         app.show_goal = false;
         app.workflows_scroll_from_bottom = 0;
         app.status = "Workflow cells · ↑/↓ scroll · Esc close".to_owned();
@@ -617,6 +637,7 @@ pub(crate) fn handle_tui_goal_command(
             app.show_goal = true;
             app.goal_scroll_from_bottom = 0;
             app.show_todos = false;
+            app.show_usage = false;
             app.todos_scroll_from_bottom = 0;
             app.status = "Goal · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
@@ -2601,6 +2622,7 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
         || app.branch_picker.is_some()
         || app.tool_detail_focus.is_some()
         || app.show_todos
+        || app.show_usage
         || app.show_goal
     {
         return None;
@@ -3613,7 +3635,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::HardwareCursor,
         SettingsRow::TerminalProgress,
         SettingsRow::Scrollbar,
-        SettingsRow::CopyOnSelect,
+        SettingsRow::CopyBehavior,
         SettingsRow::WheelScroll,
         SettingsRow::Mermaid,
         SettingsRow::ModelThinking,
@@ -3643,6 +3665,15 @@ pub(crate) fn next_transport(transport: PreferredTransport) -> PreferredTranspor
 /// How a boolean setting prints, the spelling the settings files and pi both use.
 pub(crate) fn bool_value(value: bool) -> &'static str {
     if value { "true" } else { "false" }
+}
+
+/// How the copy behavior prints: a selection copied when it settles, or only when asked for.
+pub(crate) fn copy_behavior_value(copy_on_select: bool) -> &'static str {
+    if copy_on_select {
+        "on select"
+    } else {
+        "explicit"
+    }
 }
 
 /// The `Default thinking level per model` value: how many models carry an override.
@@ -3691,8 +3722,8 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
     match row {
         SettingsRow::Model => app
             .current_model_value
-            .clone()
-            .unwrap_or_else(|| app.model_label.clone()),
+            .as_deref()
+            .map_or_else(|| app.model_label.clone(), model_value_label),
         SettingsRow::ThinkingLevel => thinking_selection_label(app.thinking_selection).to_owned(),
         SettingsRow::Theme => theme::active_setting(),
         SettingsRow::AutoCompaction => bool_value(app.auto_compaction_enabled).to_owned(),
@@ -3731,7 +3762,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::HardwareCursor => bool_value(app.show_hardware_cursor).to_owned(),
         SettingsRow::TerminalProgress => bool_value(app.show_terminal_progress).to_owned(),
         SettingsRow::Scrollbar => app.scrollbar_mode.as_str().to_owned(),
-        SettingsRow::CopyOnSelect => bool_value(app.copy_on_select).to_owned(),
+        SettingsRow::CopyBehavior => copy_behavior_value(app.copy_on_select).to_owned(),
         SettingsRow::WheelScroll => match app.wheel_scroll_lines {
             Some(lines) => lines.to_string(),
             None => "auto".to_owned(),
@@ -4904,6 +4935,24 @@ pub(crate) fn model_picker_identity(value: &str) -> (&str, &str) {
     value.split_once('/').unwrap_or(("", value))
 }
 
+/// A model with the provider it comes from in parentheses, `claude-opus (anthropic)`, the way the
+/// interface names every model. A model without a known provider is named alone.
+pub(crate) fn model_with_provider(provider: &str, model: &str) -> String {
+    let provider = sanitize_single_line(provider);
+    let model = sanitize_single_line(model);
+    if provider.is_empty() {
+        model
+    } else {
+        format!("{model} ({provider})")
+    }
+}
+
+/// [`model_with_provider`] for a `provider/model` value.
+pub(crate) fn model_value_label(value: &str) -> String {
+    let (provider, model) = model_picker_identity(value);
+    model_with_provider(provider, model)
+}
+
 /// The words of a model id or name: lowercased and split on everything that is not a letter or
 /// a digit, which is how pi compares a name against the id it restates.
 fn split_model_label(value: &str) -> Vec<String> {
@@ -5173,10 +5222,11 @@ pub(crate) fn open_model_picker(app: &mut App) {
 pub(crate) fn save_default_model_value(app: &mut App, settings_path: &Path, value: &str) {
     app.default_model_value = Some(value.to_owned());
     let saved = preferences::persist_nested_value(settings_path, &["defaultModel"], json!(value));
+    let label = model_value_label(value);
     app.status = match saved {
-        Ok(()) => format!("Default model: {value}"),
+        Ok(()) => format!("Default model: {label}"),
         Err(error) => format!(
-            "Default model: {value} · settings save failed: {}",
+            "Default model: {label} · settings save failed: {}",
             sanitize_terminal_text(&format!("{error:#}"))
         ),
     };

@@ -4094,5 +4094,18 @@ pub(crate) fn send_agent_state(
     let stats = Some(session.session_stats());
     event_tx
         .send((tab_id, UiEvent::SessionStats(stats)))
-        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
+        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+    // The plan's quota shows as soon as the session opens rather than after the first message:
+    // a provider that reads it from an endpoint of its own fetches it now, off the worker's loop.
+    if let Some(fetch) = session.plan_quota_fetch()
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        let event_tx = event_tx.clone();
+        runtime.spawn(async move {
+            if let Some(quota) = fetch.await {
+                let _ = event_tx.send((tab_id, UiEvent::Agent(AgentEvent::PlanQuota { quota })));
+            }
+        });
+    }
+    Ok(())
 }

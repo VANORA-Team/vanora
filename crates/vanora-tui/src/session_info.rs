@@ -170,7 +170,7 @@ pub(crate) fn append_session_info(
     transcript.push('\n');
 }
 
-fn format_session_integer(value: u64) -> String {
+pub(crate) fn format_session_integer(value: u64) -> String {
     let digits = value.to_string();
     let mut groups = digits
         .as_bytes()

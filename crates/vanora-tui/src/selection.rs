@@ -1,5 +1,46 @@
 use super::*;
 
+/// How long a copy-on-select copy waits after the release that made its selection.
+///
+/// A selection can still change for as long as another click would extend it: a double-click
+/// selects a word and the click after it the whole row. Waiting out the multi-click interval
+/// copies such a burst once, with the selection it ended on, instead of writing the clipboard on
+/// every release.
+pub(crate) const SELECTION_COPY_SETTLE: Duration = TRANSCRIPT_MULTI_CLICK_INTERVAL;
+
+/// A copy-on-select copy waiting for its selection to settle: the text the release selected, the
+/// status the copy shows, and when it is due.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingSelectionCopy {
+    pub(crate) text: String,
+    pub(crate) status: &'static str,
+    pub(crate) due: Instant,
+}
+
+/// Schedules the copy of `text`, selected by a release at `now`, for when the selection settles.
+/// A copy still waiting is replaced: the clipboard gets the last selection of a burst.
+pub(crate) fn schedule_selection_copy(
+    app: &mut App,
+    text: String,
+    status: &'static str,
+    now: Instant,
+) {
+    app.pending_selection_copy = Some(PendingSelectionCopy {
+        text,
+        status,
+        due: now + SELECTION_COPY_SETTLE,
+    });
+}
+
+/// The scheduled copy once its selection has settled at `now`; it leaves the queue with it.
+pub(crate) fn take_due_selection_copy(app: &mut App, now: Instant) -> Option<PendingSelectionCopy> {
+    app.pending_selection_copy
+        .as_ref()
+        .is_some_and(|copy| copy.due <= now)
+        .then(|| app.pending_selection_copy.take())
+        .flatten()
+}
+
 pub(crate) fn is_transcript_word_joiner(grapheme: &str) -> bool {
     grapheme
         .chars()

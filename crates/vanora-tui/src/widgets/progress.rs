@@ -1,13 +1,11 @@
-//! The progress summary row and the expandable goal/plan panel.
+//! The progress summary row under the welcome block, the goal panel, and the `/todos` step rows.
 
 use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
 
-use crate::{
-    App, GoalStatus, TodoItem, TodoStatus, keymap, sanitize_single_line, theme, widgets::text,
-};
+use crate::{App, GoalStatus, TodoItem, TodoStatus, sanitize_single_line, theme, widgets::text};
 
 /// The token a goal status is painted in, wherever the goal shows.
 fn goal_status_token(status: GoalStatus) -> &'static str {
@@ -89,50 +87,16 @@ pub(crate) fn progress_summary(app: &App) -> Option<Line<'static>> {
             format!(" Plan {completed}/{}", items.len()),
         ));
     }
-    let details_key = app.keymap.current().display_keys(keymap::PROGRESS_TOGGLE);
-    spans.push(separator());
-    spans.push(text::span(theme::fg("accent"), details_key.to_lowercase()));
-    spans.push(text::span(
-        theme::fg("dim").add_modifier(Modifier::ITALIC),
-        if app.show_progress_details {
-            " hide"
-        } else {
-            " details"
-        },
-    ));
+    // The plan's steps are pinned above the status band; the goal's details open with /goal.
+    if goal.is_some() {
+        spans.push(separator());
+        spans.push(text::span(theme::fg("accent"), "/goal"));
+        spans.push(text::span(
+            theme::fg("dim").add_modifier(Modifier::ITALIC),
+            " details",
+        ));
+    }
     Some(text::line(spans))
-}
-
-pub(crate) fn progress_panel(app: &App) -> Vec<Line<'static>> {
-    let mut lines = goal_lines(app);
-    let items = app.todo_state.items();
-    let completed = items
-        .iter()
-        .filter(|item| item.status == TodoStatus::Completed)
-        .count();
-    lines.push(text::line(vec![
-        text::span(theme::fg("dim"), "•"),
-        text::plain(" "),
-        text::span(theme::fg("text"), "Plan"),
-        text::plain(format!("  {completed}/{} completed", items.len())),
-    ]));
-    const MAX_VISIBLE_TODO_ITEMS: usize = 6;
-    for (index, item) in items.iter().take(MAX_VISIBLE_TODO_ITEMS).enumerate() {
-        lines.push(plan_step_line(index == 0, item));
-    }
-    if items.len() > MAX_VISIBLE_TODO_ITEMS {
-        lines.push(text::line(vec![
-            text::plain("    "),
-            text::span(
-                theme::fg("dim"),
-                format!(
-                    "… {} more plan step(s)",
-                    items.len() - MAX_VISIBLE_TODO_ITEMS
-                ),
-            ),
-        ]));
-    }
-    lines
 }
 
 pub(crate) fn goal_lines(app: &App) -> Vec<Line<'static>> {
@@ -233,31 +197,14 @@ pub(crate) fn goal_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
+/// One step of the `/todos` list, marked the way the pinned plan and the TODO cards mark it.
 pub(crate) fn plan_step_line(first: bool, item: &TodoItem) -> Line<'static> {
     let prefix = if first {
         text::span(theme::fg("dim"), "  └ ")
     } else {
         text::plain("    ")
     };
-    let (marker, marker_token, text_token) = match item.status {
-        TodoStatus::Completed => ("✓", "success", "dim"),
-        TodoStatus::InProgress => ("□", "accent", "text"),
-        TodoStatus::Pending => ("□", "dim", "dim"),
-        TodoStatus::Blocked => ("!", "error", "text"),
-    };
-    let mut spans: Vec<Span<'static>> = vec![
-        prefix,
-        text::span(theme::fg(marker_token), marker),
-        text::plain(" "),
-        text::span(theme::fg(text_token), sanitize_single_line(&item.title)),
-    ];
-    if let Some(details) = item
-        .details
-        .as_deref()
-        .filter(|details| !details.is_empty())
-    {
-        spans.push(text::plain(" · "));
-        spans.push(text::span(theme::fg("dim"), sanitize_single_line(details)));
-    }
+    let mut spans: Vec<Span<'static>> = vec![prefix];
+    spans.extend(super::plan::step_spans(item, false, true));
     text::line(spans)
 }

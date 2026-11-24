@@ -1185,8 +1185,10 @@ pub(crate) fn prompt_model_autocomplete_item(
         .filter(|name| !name.is_empty() && *name != model)
         .unwrap_or_default()
         .to_owned();
+    // The menu names the model with its provider; completing it still inserts the
+    // `provider/model` value the command takes.
     PromptAutocompleteItem {
-        label: value.clone(),
+        label: model_with_provider(provider, model),
         value,
         description,
         is_directory: false,
@@ -2588,6 +2590,27 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
             KeyCode::Home => app.todos_scroll_from_bottom = usize::MAX,
             KeyCode::End => app.todos_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
+    if app.show_usage {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.show_usage = false;
+            app.usage_scroll_from_bottom = 0;
+            app.status = "Closed usage".to_owned();
+            return Action::None;
+        }
+        let scroll = &mut app.usage_scroll_from_bottom;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_add(1),
+            KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageUp => *scroll = scroll.saturating_add(5),
+            KeyCode::PageDown => *scroll = scroll.saturating_sub(5),
+            KeyCode::Home => *scroll = usize::MAX,
+            KeyCode::End => *scroll = 0,
             _ => {}
         }
         return Action::None;

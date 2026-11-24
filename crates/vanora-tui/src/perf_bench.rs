@@ -361,7 +361,11 @@ fn perf_bench_layout_parts() {
         cache
             .blocks
             .iter()
-            .map(|block| wrap_transcript_block_lines(&block.content, key.width, false).len())
+            .map(|block| {
+                wrap_transcript_block_lines(&block.content, key.width, false)
+                    .0
+                    .len()
+            })
             .sum::<usize>()
     });
     println!(

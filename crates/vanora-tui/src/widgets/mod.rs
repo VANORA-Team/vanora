@@ -10,6 +10,7 @@ pub(crate) mod header;
 pub(crate) mod markdown;
 pub(crate) mod mermaid;
 pub(crate) mod overlays;
+pub(crate) mod plan;
 pub(crate) mod progress;
 pub(crate) mod scrollbar;
 pub(crate) mod status;

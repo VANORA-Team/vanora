@@ -901,6 +901,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
         tabs[active_tab].app.scroll_from_bottom,
         tabs[active_tab].app.todos_scroll_from_bottom,
         tabs[active_tab].app.goal_scroll_from_bottom,
+        tabs[active_tab].app.usage_scroll_from_bottom,
     );
     let mut seen_generation = terminal_io.generation();
     // The environment does not change while the TUI runs, so the protocol is detected once and
@@ -1509,28 +1510,16 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                                 }
                             }
                         }
-                        Action::NewTab => match mode {
-                            SessionMode::Remote(remote) => {
-                                let tab = &mut tabs[active_tab];
-                                tab.app.status = RESUME_LOADING_STATUS.to_owned();
-                                remote.request_tab(None, tab.id, &mut next_tab_id, &event_tx);
-                            }
-                            SessionMode::Local(_) => {
-                                match mode.create_tab(next_tab_id, event_tx.clone()).await {
-                                    Ok(tab) => {
-                                        tabs.push(tab);
-                                        active_tab = tabs.len() - 1;
-                                        next_tab_id += 1;
-                                    }
-                                    Err(error) => {
-                                        tabs[active_tab].app.status = format!(
-                                            "Could not open session · {}",
-                                            sanitize_terminal_text(&format!("{error:#}"))
-                                        );
-                                    }
-                                }
-                            }
-                        },
+                        Action::NewTab => {
+                            open_new_tab(
+                                &mut tabs,
+                                &mut active_tab,
+                                mode,
+                                &event_tx,
+                                &mut next_tab_id,
+                            )
+                            .await;
+                        }
                         Action::ResumeTab(session_id) => mode.request_resume(
                             &mut tabs,
                             &mut active_tab,
@@ -1567,6 +1556,8 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                         }
                         Action::CopyTranscriptSelection => {
                             let tab_id = tabs[active_tab].id;
+                            // The explicit copy supersedes a copy still waiting to settle.
+                            tabs[active_tab].app.pending_selection_copy = None;
                             let text = tabs[active_tab]
                                 .app
                                 .transcript_selection
@@ -1602,6 +1593,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                         }
                         Action::CopyCardSelection => {
                             let tab_id = tabs[active_tab].id;
+                            tabs[active_tab].app.pending_selection_copy = None;
                             if let Some(text) = tabs[active_tab].app.selected_card_text() {
                                 tabs[active_tab].app.status = "Copying card selection…".to_owned();
                                 spawn_clipboard_copy(
@@ -1617,6 +1609,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                         }
                         Action::CopyPromptSelection => {
                             let tab_id = tabs[active_tab].id;
+                            tabs[active_tab].app.pending_selection_copy = None;
                             let text = tabs[active_tab]
                                 .app
                                 .selected_prompt_text()
@@ -2330,19 +2323,20 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                                         ),
                                     };
                                 }
-                                SettingsRow::CopyOnSelect => {
+                                SettingsRow::CopyBehavior => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)
                                         .next_fullscreen_copy_on_select();
                                     let app = &mut tabs[active_tab].app;
                                     app.copy_on_select = value;
+                                    // A copy still waiting to settle belongs to the behavior that
+                                    // was just left.
+                                    app.pending_selection_copy = None;
+                                    let label = copy_behavior_value(value);
                                     app.status =
                                         match preferences::set_fullscreen_copy_on_select(value) {
-                                            Ok(()) => {
-                                                format!("Copy on select: {}", bool_value(value))
-                                            }
+                                            Ok(()) => format!("Copy behavior: {label}"),
                                             Err(error) => format!(
-                                                "Copy on select: {} · could not save: {}",
-                                                bool_value(value),
+                                                "Copy behavior: {label} · could not save: {}",
                                                 sanitize_terminal_text(&format!("{error:#}"))
                                             ),
                                         };
@@ -2413,14 +2407,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                             cycle_tui_thinking_level(&mut tabs[active_tab].app, &setting_tx);
                         }
                         Action::ToggleProgressDetails => {
-                            let app = &mut tabs[active_tab].app;
-                            app.show_progress_details = !app.show_progress_details;
-                            let key = app.keymap.current().display_keys(keymap::PROGRESS_TOGGLE);
-                            app.status = if app.show_progress_details {
-                                format!("Goal/TODO details shown · {key} to hide")
-                            } else {
-                                format!("Goal/TODO details hidden · {key} to show")
-                            };
+                            tabs[active_tab].app.toggle_pinned_plan();
                         }
                         Action::ToggleToolDetails => {
                             tabs[active_tab].app.toggle_all_tool_details();
@@ -2692,6 +2679,17 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                             }
                             terminal_events
                                 .defer(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+                        } else if last_rows.plan_quota.is_some_and(|(row, start, end)| {
+                            mouse.row == row && (start..=end).contains(&mouse.column)
+                        }) {
+                            // The band's plan quota shows the plan's next window.
+                            tabs[active_tab].app.cycle_plan_quota_window();
+                            changed = true;
+                        } else if last_rows.plan_rule == Some(mouse.row) {
+                            // The pinned plan's rule folds or unfolds its steps, the way a card's
+                            // top border expands the card.
+                            tabs[active_tab].app.toggle_pinned_plan();
+                            changed = true;
                         } else if jump_to_latest_press(
                             &mut tabs[active_tab].app,
                             jump_to_latest_hit,
@@ -2706,6 +2704,22 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                         ) {
                             // The press stepped the search, the way the search keys do; the box's
                             // rule is a click target, so no text selection starts on it.
+                        } else if mouse.row == 0
+                            && last_rows
+                                .new_tab
+                                .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
+                        {
+                            // The tab strip's `+` opens a new session, the way the new-tab key
+                            // does, on the active tab's host.
+                            let mode = hosts.mode(&tabs[active_tab]);
+                            open_new_tab(
+                                &mut tabs,
+                                &mut active_tab,
+                                mode,
+                                &event_tx,
+                                &mut next_tab_id,
+                            )
+                            .await;
                         } else if mouse.row == 0
                             && let Some((index, close)) = tab_hits
                                 .iter()
@@ -2895,16 +2909,19 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                         );
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        let tab = &mut tabs[active_tab];
-                        let app = &mut tab.app;
+                        let released_at = Instant::now();
+                        let app = &mut tabs[active_tab].app;
                         // The release ends a scrollbar drag and leaves the selection to the copy
                         // and click-to-toggle handling below. The track lingers for the hide delay
                         // after the drag, the way pi keeps it for a second after a scroll.
                         if app.transcript_scrollbar_drag {
-                            app.mark_transcript_scroll(Instant::now());
+                            app.mark_transcript_scroll(released_at);
                         }
                         app.transcript_scrollbar_drag = false;
                         app.transcript_scrollbar_grab = 0;
+                        // With copy on select, the selection a drag made is copied once it settles
+                        // (see `SELECTION_COPY_SETTLE`), and stays highlighted. The explicit
+                        // behavior leaves it for a right click or the copy key.
                         let card_copy =
                             apply_card_release(app).map(|text| (text, "Copying card selection…"));
                         let transcript_copy = apply_transcript_release(
@@ -2920,14 +2937,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                             .map(|text| (text, "Copying prompt selection…"));
                         if let Some((text, status)) = card_copy.or(transcript_copy).or(prompt_copy)
                         {
-                            app.status = status.to_owned();
-                            spawn_clipboard_copy(
-                                &event_tx,
-                                tab.id,
-                                text,
-                                false,
-                                ClipboardCopySource::TranscriptSelection,
-                            );
+                            schedule_selection_copy(app, text, status, released_at);
                         }
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
@@ -2954,6 +2964,8 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                         }
                         .filter(|(text, _)| !text.trim().is_empty());
                         if let Some((text, status)) = selected {
+                            // The explicit copy supersedes a copy still waiting to settle.
+                            tabs[active_tab].app.pending_selection_copy = None;
                             tabs[active_tab].app.status = status.to_owned();
                             spawn_clipboard_copy(
                                 &event_tx,
@@ -3083,11 +3095,24 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
             if tab.app.expire_flash(flash_now) {
                 changed = true;
             }
+            // A copy-on-select copy whose selection settled goes to the clipboard now.
+            if let Some(copy) = take_due_selection_copy(&mut tab.app, flash_now) {
+                tab.app.status = copy.status.to_owned();
+                spawn_clipboard_copy(
+                    &event_tx,
+                    tab.id,
+                    copy.text,
+                    false,
+                    ClipboardCopySource::TranscriptSelection,
+                );
+                changed = true;
+            }
         }
         let scroll = (
             tabs[active_tab].app.scroll_from_bottom,
             tabs[active_tab].app.todos_scroll_from_bottom,
             tabs[active_tab].app.goal_scroll_from_bottom,
+            tabs[active_tab].app.usage_scroll_from_bottom,
         );
         if scroll != painted_scroll {
             painted_scroll = scroll;
@@ -3232,6 +3257,12 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
         // A held layout is laid out again once the resize settles, even when nothing else wakes
         // the loop.
         let wake_at = resize_hold_until.map_or(wake_at, |until| wake_at.min(until));
+        // A copy-on-select copy goes out when its selection settles, even on an idle loop.
+        let wake_at = tabs
+            .iter()
+            .filter_map(|tab| tab.app.pending_selection_copy.as_ref())
+            .map(|copy| copy.due)
+            .fold(wake_at, Instant::min);
 
         tokio::select! {
             _ = time::sleep_until(wake_at.into()) => {

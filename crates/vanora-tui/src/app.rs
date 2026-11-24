@@ -204,6 +204,13 @@ pub(crate) struct App {
     pub(crate) transcript: Transcript,
     pub(crate) status: String,
     pub(crate) last_cache_hit_rate: Option<f64>,
+    /// How fast the model writes, timed over the responses this tab streamed.
+    pub(crate) token_speed: TokenSpeed,
+    /// What the account's plan has left, when the current provider reports it; the band shows it
+    /// in place of the session's cost.
+    pub(crate) plan_quota: Option<vanora_core::PlanQuota>,
+    /// The quota window the reader clicked through to; `None` shows the one that runs out first.
+    pub(crate) plan_quota_window: Option<usize>,
     pub(crate) context_window: Option<u64>,
     pub(crate) context_percent: Option<f64>,
     pub(crate) session_usage: Option<SessionUsageTotals>,
@@ -238,9 +245,13 @@ pub(crate) struct App {
     /// The sandbox and approval axes reported by the owning session.
     pub(crate) permission_settings: Option<RpcPermissionSettings>,
     pub(crate) todo_state: TodoState,
-    pub(crate) show_progress_details: bool,
+    /// The pinned plan folded to its one-row rule; it shows its steps by default.
+    pub(crate) plan_collapsed: bool,
     pub(crate) show_todos: bool,
     pub(crate) todos_scroll_from_bottom: usize,
+    /// The `/usage` page: the session's token and spend details in place of the transcript.
+    pub(crate) show_usage: bool,
+    pub(crate) usage_scroll_from_bottom: usize,
     pub(crate) show_goal: bool,
     pub(crate) goal_scroll_from_bottom: usize,
     pub(crate) expanded_tool_details: HashSet<u64>,
@@ -260,6 +271,8 @@ pub(crate) struct App {
     /// A selection drag held past a card viewport's edge: the card, the direction it scrolls, and
     /// when it last scrolled.
     pub(crate) card_autoscroll: Option<(u64, i8, Instant)>,
+    /// A copy-on-select copy waiting for the selection that made it to settle.
+    pub(crate) pending_selection_copy: Option<PendingSelectionCopy>,
     pub(crate) show_streaming_tool_details: bool,
     pub(crate) scroll_from_bottom: usize,
     /// The document row the frozen window starts on, held still while new output grows the
@@ -540,6 +553,9 @@ impl App {
             transcript,
             status: String::new(),
             last_cache_hit_rate: None,
+            token_speed: TokenSpeed::default(),
+            plan_quota: None,
+            plan_quota_window: None,
             context_window: None,
             context_percent: None,
             session_usage: None,
@@ -563,9 +579,11 @@ impl App {
             permission_preset: None,
             permission_settings: None,
             todo_state: TodoState::default(),
-            show_progress_details: false,
+            plan_collapsed: false,
             show_todos: false,
             todos_scroll_from_bottom: 0,
+            show_usage: false,
+            usage_scroll_from_bottom: 0,
             show_goal: false,
             goal_scroll_from_bottom: 0,
             expanded_tool_details: HashSet::new(),
@@ -577,6 +595,7 @@ impl App {
             card_selection: None,
             card_scrollbar_drag: None,
             card_autoscroll: None,
+            pending_selection_copy: None,
             show_streaming_tool_details: false,
             scroll_from_bottom: 0,
             transcript_frozen_row: None,
@@ -746,6 +765,17 @@ impl App {
             thinking_level_map.as_ref(),
         );
         if let (Some(provider), Some(model)) = (provider, model) {
+            // A plan quota belongs to the provider's account; another provider's says nothing
+            // about this one, so the band shows the cost until the new provider reports its own.
+            let previous_provider = self
+                .current_model_value
+                .as_deref()
+                .and_then(|value| value.split_once('/'))
+                .map(|(provider, _)| provider);
+            if previous_provider != Some(provider) {
+                self.plan_quota = None;
+                self.plan_quota_window = None;
+            }
             self.current_model_value = Some(format!("{provider}/{model}"));
             let name = model_info.get("name").and_then(serde_json::Value::as_str);
             let item = prompt_model_autocomplete_item(provider, model, name);

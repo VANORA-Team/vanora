@@ -997,6 +997,40 @@ async fn forward_interactions(
     }
 }
 
+/// Opens a new session in a tab of its own: the new-tab key and the tab strip's `+` both land
+/// here.
+///
+/// A local session opens at once and becomes the active tab. A remote host opens it in the
+/// background, and the tab arrives once the host answers; the requesting tab shows the wait.
+pub(crate) async fn open_new_tab(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    mode: &SessionMode,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    next_tab_id: &mut usize,
+) {
+    match mode {
+        SessionMode::Remote(remote) => {
+            let tab = &mut tabs[*active_tab];
+            tab.app.status = RESUME_LOADING_STATUS.to_owned();
+            remote.request_tab(None, tab.id, next_tab_id, event_tx);
+        }
+        SessionMode::Local(_) => match mode.create_tab(*next_tab_id, event_tx.clone()).await {
+            Ok(tab) => {
+                tabs.push(tab);
+                *active_tab = tabs.len() - 1;
+                *next_tab_id += 1;
+            }
+            Err(error) => {
+                tabs[*active_tab].app.status = format!(
+                    "Could not open session · {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                );
+            }
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn close_tab_at(
     index: usize,

@@ -56,6 +56,9 @@ pub(crate) struct CachedBlock {
     pub(crate) content: BlockRows,
     /// `content` wrapped to the render width, with the user message band painted.
     pub(crate) lines: Vec<Line<'static>>,
+    /// Whether each of `lines` belongs to the user message band. A logical row's flag covers
+    /// every line it wraps into, so this is indexed by wrapped line, not by `content` row.
+    pub(crate) line_band: Vec<bool>,
     pub(crate) markdown_before: MarkdownLayout,
     pub(crate) in_markdown_before: bool,
     pub(crate) in_user_message_band_before: bool,
@@ -93,19 +96,20 @@ pub(crate) struct OpenBlock {
 impl CachedBlock {
     /// Re-wraps the block's rows at the current width.
     pub(crate) fn set_lines(&mut self, width: usize, is_last: bool) {
-        self.lines = wrap_transcript_block_lines(&self.content, width, is_last);
+        (self.lines, self.line_band) = wrap_transcript_block_lines(&self.content, width, is_last);
     }
 }
 
 impl OpenBlock {
     pub(crate) fn finish(self, key: &RenderKey, is_last: bool) -> CachedBlock {
-        let lines = wrap_transcript_block_lines(&self.content, key.width, is_last);
+        let (lines, line_band) = wrap_transcript_block_lines(&self.content, key.width, is_last);
         CachedBlock {
             text_start: self.text_start,
             text_end: self.text_end,
             kind: self.kind,
             content: self.content,
             lines,
+            line_band,
             markdown_before: self.markdown_before,
             in_markdown_before: self.in_markdown_before,
             in_user_message_band_before: self.in_user_message_band_before,
@@ -426,10 +430,7 @@ impl TranscriptLayout {
         let mut in_user_band = from
             .checked_sub(1)
             .and_then(|previous| self.blocks.get(previous))
-            .is_some_and(|block| {
-                let last_row = block.lines.len().saturating_sub(1);
-                block.content.band.get(last_row).copied().unwrap_or(false)
-            });
+            .is_some_and(|block| block.line_band.last().copied().unwrap_or(false));
         for index in from..self.blocks.len() {
             for tool in &self.blocks[index].tools {
                 tool_detail_lines.push((tool.id, line));
@@ -439,9 +440,9 @@ impl TranscriptLayout {
             }
             let band_rows = self.blocks[index].lines.len();
             for row in 0..band_rows {
+                // The flags of the wrapped lines: a wrapped row of a message stays in its band.
                 let band = self.blocks[index]
-                    .content
-                    .band
+                    .line_band
                     .get(row)
                     .copied()
                     .unwrap_or(false);
@@ -562,8 +563,7 @@ impl RenderedTranscript<'_> {
             Err(insert_at) => insert_at.saturating_sub(1),
         };
         self.blocks[block_index]
-            .content
-            .band
+            .line_band
             .get(index.saturating_sub(self.line_starts[block_index]))
             .copied()
             .unwrap_or(false)

@@ -156,35 +156,7 @@ pub(crate) fn test_tab(id: usize, title: &str, state: crate::RunState) -> crate:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        App, RunState, TodoStatus, goal_panel_lines,
-        image_protocol::ImageProtocol,
-        plan_step_line, theme,
-        widgets::{init_test_theme, progress},
-    };
-
-    #[test]
-    fn progress_panel_paints_the_same_cells_as_the_ansi_rows() {
-        init_test_theme();
-        let mut cases = 0;
-        for (label, app) in progress_panel_fixtures() {
-            let lines = progress::progress_panel(&app);
-            let legacy = legacy_progress_panel(&app);
-            assert_eq!(lines.len(), legacy.len(), "{label}: row count changed");
-            for width in [40u16, 80, 120] {
-                for (index, (line, ansi)) in lines.iter().zip(&legacy).enumerate() {
-                    assert_same_row(
-                        &format!("progress panel {label} row {index} width {width}"),
-                        line,
-                        ansi,
-                        width,
-                    );
-                    cases += 1;
-                }
-            }
-        }
-        assert_eq!(cases, 93);
-    }
+    use crate::{RunState, image_protocol::ImageProtocol, widgets::init_test_theme};
 
     #[test]
     fn wrap_ansi_paints_the_same_cells_as_wrap_text() {
@@ -300,87 +272,5 @@ mod tests {
             "assistant rows carry no zones: {:?}",
             symbol(answer)
         );
-    }
-
-    fn goal_app() -> App {
-        let mut app = test_app();
-        app.goal_state
-            .execute(&serde_json::json!({
-                "action": "set",
-                "title": "Ship /goal",
-                "description": "Add a TUI slash command for the session goal",
-                "success_criteria": "cargo test --package vanora-tui passes",
-                "verification": "Open /goal and read the panel",
-                "constraints": "No new dependencies"
-            }))
-            .expect("goal set");
-        app.goal_state
-            .execute(&serde_json::json!({ "action": "update", "progress": "Panel wired" }))
-            .expect("goal update");
-        app
-    }
-
-    fn progress_panel_fixtures() -> Vec<(String, App)> {
-        let mut plan = goal_app();
-        let todos = (1..=8u64)
-            .map(|index| {
-                // One step at a time may be in progress.
-                let status = if index == 1 {
-                    "in_progress"
-                } else if index % 3 == 0 {
-                    "completed"
-                } else if index % 3 == 2 {
-                    "blocked"
-                } else {
-                    "pending"
-                };
-                let details = (index == 1).then_some("first detail");
-                serde_json::json!({
-                    "title": format!("Step {index}"),
-                    "details": details,
-                    "status": status,
-                })
-            })
-            .collect::<Vec<_>>();
-        plan.todo_state
-            .execute(&serde_json::json!({ "todos": todos }))
-            .expect("TODO list");
-        vec![
-            ("no goal".to_owned(), test_app()),
-            ("goal".to_owned(), goal_app()),
-            ("plan overflow".to_owned(), plan),
-        ]
-    }
-
-    fn legacy_progress_panel(app: &App) -> Vec<String> {
-        let mut lines = goal_panel_lines(app);
-        let items = app.todo_state.items();
-        let completed = items
-            .iter()
-            .filter(|item| item.status == TodoStatus::Completed)
-            .count();
-        lines.push(format!(
-            "{} {}  {completed}/{} completed",
-            theme::foreground("dim", "•"),
-            theme::foreground("text", "Plan"),
-            items.len()
-        ));
-        const MAX_VISIBLE_TODO_ITEMS: usize = 6;
-        for (index, item) in items.iter().take(MAX_VISIBLE_TODO_ITEMS).enumerate() {
-            lines.push(plan_step_line(index == 0, item));
-        }
-        if items.len() > MAX_VISIBLE_TODO_ITEMS {
-            lines.push(format!(
-                "    {}",
-                theme::foreground(
-                    "dim",
-                    &format!(
-                        "… {} more plan step(s)",
-                        items.len() - MAX_VISIBLE_TODO_ITEMS
-                    )
-                )
-            ));
-        }
-        lines
     }
 }

@@ -2,7 +2,9 @@
 //!
 //! The band is one powerline-style run that replaces the old two-row footer. The left group names
 //! the activity, the model and its thinking level, the working directory and the git branch; the
-//! right group carries the session spend. The gap between them is a context gauge: a rule whose
+//! right group carries the cache hit rate, how fast the model writes, and the session spend; the
+//! token counts behind them are on the `/usage` page. The gap between them is a context gauge: a
+//! rule whose
 //! filled part is the share of the context window the session uses, with the percentage riding on
 //! the boundary and the window size at its end.
 //!
@@ -50,6 +52,10 @@ const GAUGE_FREE: &str = "─";
 const AUTO_ICON: &str = "⟲";
 /// The icon in front of the background run summary.
 const RUNS_ICON: &str = "⧉";
+/// The mark in front of the model's writing speed; one column wide, unlike the lightning emoji.
+const SPEED_ICON: &str = "↯";
+/// The mark after a plan quota with more windows than the band shows: a click cycles them.
+const QUOTA_CYCLE_ICON: &str = "⇄";
 /// The narrowest gauge the band draws; a smaller gap shows the bare percentage instead.
 const MIN_GAUGE_WIDTH: usize = 14;
 /// The narrowest a shortened path gets before the band drops it.
@@ -201,18 +207,21 @@ enum SegmentKind {
     Path,
     Git,
     Runs,
-    Tokens,
     Cache,
+    Speed,
     Cost,
+    /// The plan's remaining quota, in the spend's place.
+    Quota,
 }
 
 /// The segments a band too narrow for everything gives up, first to last. The mark and the model
 /// are never dropped; the model is shortened instead.
-const DROP_ORDER: [SegmentKind; 6] = [
-    SegmentKind::Cache,
-    SegmentKind::Tokens,
+const DROP_ORDER: [SegmentKind; 7] = [
     SegmentKind::Git,
+    SegmentKind::Cache,
+    SegmentKind::Speed,
     SegmentKind::Cost,
+    SegmentKind::Quota,
     SegmentKind::Runs,
     SegmentKind::Path,
 ];
@@ -287,14 +296,6 @@ pub(crate) fn truncate_right(text: &str, width: usize) -> String {
     format!("{}…", text::clip_text(text, width - 1))
 }
 
-fn available_provider_count(app: &App) -> usize {
-    app.model_autocomplete_items
-        .iter()
-        .filter_map(|item| item.value.split_once('/').map(|(provider, _)| provider))
-        .collect::<std::collections::HashSet<_>>()
-        .len()
-}
-
 fn current_model_provider(app: &App) -> Option<&str> {
     app.current_model_value
         .as_deref()
@@ -306,27 +307,33 @@ fn current_model_provider(app: &App) -> Option<&str> {
         })
 }
 
-/// The model segment: the thinking glyph in the level's color, the model, the level name and the
-/// provider-routed model. `qualified` puts the provider in front of the model.
+/// The model segment: the thinking glyph in the level's color, the model, the provider it comes
+/// from, the level name and the provider-routed model. `qualified` names the provider in
+/// parentheses after the model.
 fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -> Segment {
-    let model = sanitize_single_line(&app.model_label);
+    let mut model = sanitize_single_line(&app.model_label);
     if app.needs_login {
         return Segment::new(
             SegmentKind::Model,
             vec![text::span(surface.patch(theme::fg("warning")), model)],
         );
     }
+    let provider = current_model_provider(app).map(sanitize_single_line);
+    // A remote session's label already leads with its provider; the parentheses name it instead.
+    if let Some(provider) = &provider
+        && let Some(bare) = model.strip_prefix(&format!("{provider}/"))
+    {
+        model = bare.to_owned();
+    }
     let level_style = surface.patch(theme::fg(thinking_theme_token(app.thinking_selection)));
     let mut spans = vec![
         text::span(level_style, thinking_glyph(app.thinking_selection)),
         text::span(surface, " "),
     ];
-    let mut name = String::new();
-    if qualified && let Some(provider) = current_model_provider(app) {
-        name.push_str(provider);
-        name.push('/');
-    }
-    name.push_str(&model);
+    let provider = provider
+        .filter(|provider| qualified && !provider.is_empty())
+        .map(|provider| format!(" ({provider})"))
+        .unwrap_or_default();
     let level = thinking_short_label(app.thinking_selection)
         .map(|label| format!(" {label}"))
         .unwrap_or_default();
@@ -340,14 +347,21 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
     } else {
         ""
     };
-    let fixed = 2 + display_width(&level) + display_width(speed) + display_width(&routed);
-    let name = truncate_right(&name, max_width.saturating_sub(fixed).max(4));
+    let fixed = 2
+        + display_width(&provider)
+        + display_width(&level)
+        + display_width(speed)
+        + display_width(&routed);
+    let name = truncate_right(&model, max_width.saturating_sub(fixed).max(4));
     spans.push(text::span(
         surface
             .patch(theme::fg("accent"))
             .add_modifier(Modifier::BOLD),
         name,
     ));
+    if !provider.is_empty() {
+        spans.push(text::span(surface.patch(theme::fg("muted")), provider));
+    }
     if !level.is_empty() {
         spans.push(text::span(level_style, level));
     }
@@ -386,43 +400,67 @@ fn mark_segment(app: &App, surface: Style) -> Segment {
     )
 }
 
-/// The rows the band's right group would carry for `app`'s usage, in drop order.
+/// The band's right group: the cache hit rate of the last request, how fast the model writes, and
+/// what the plan has left, or the session's spend when the provider reports no plan. The token
+/// counts behind them are on the `/usage` page.
 fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
     let usage = app.session_usage.unwrap_or_default();
     let muted = surface.patch(theme::fg("muted"));
     let mut segments = Vec::new();
-    let mut tokens = Vec::new();
-    if usage.input > 0 {
-        tokens.push(format!("↑{}", format_token_count(usage.input)));
-    }
-    if usage.output > 0 {
-        tokens.push(format!("↓{}", format_token_count(usage.output)));
-    }
-    if !tokens.is_empty() {
-        segments.push(Segment::new(
-            SegmentKind::Tokens,
-            vec![text::span(muted, tokens.join(" "))],
-        ));
-    }
-    let mut cache = Vec::new();
-    if usage.cache_read > 0 {
-        cache.push(format!("R{}", format_token_count(usage.cache_read)));
-    }
-    if usage.cache_write > 0 {
-        cache.push(format!("W{}", format_token_count(usage.cache_write)));
-    }
-    if (usage.cache_read > 0 || usage.cache_write > 0)
-        && let Some(rate) = app.last_cache_hit_rate
-    {
-        cache.push(format!("{rate:.0}% hit"));
-    }
-    if !cache.is_empty() {
+    if let Some(rate) = app.last_cache_hit_rate.filter(|rate| rate.is_finite()) {
+        // A warm cache is the cheap path, so the rate reads green once most of the prompt hits it.
+        let token = if rate >= 70.0 {
+            "success"
+        } else if rate >= 30.0 {
+            "warning"
+        } else {
+            "muted"
+        };
         segments.push(Segment::new(
             SegmentKind::Cache,
-            vec![text::span(surface.patch(theme::fg("dim")), cache.join(" "))],
+            vec![
+                text::span(muted, "cache "),
+                text::span(surface.patch(theme::fg(token)), format!("{rate:.0}%")),
+            ],
         ));
     }
-    if usage.cost > 0.0 || app.subscription_credential {
+    if let Some(speed) = app.token_speed.last {
+        segments.push(Segment::new(
+            SegmentKind::Speed,
+            vec![
+                text::span(surface.patch(theme::fg("accent")), SPEED_ICON),
+                text::span(muted, format!(" {}", crate::format_token_speed(speed))),
+            ],
+        ));
+    }
+    if let Some(window) = app.displayed_plan_quota_window() {
+        // The window that runs out first is the one that stops the work, so it speaks for the plan
+        // until the reader clicks through to another.
+        let left = window.remaining_percent();
+        let token = if left <= 10.0 {
+            "error"
+        } else if left <= 30.0 {
+            "warning"
+        } else {
+            "success"
+        };
+        let mut spans = vec![
+            text::span(muted, format!("{} ", window.label())),
+            text::span(surface.patch(theme::fg(token)), format!("{left:.0}% left")),
+        ];
+        if app
+            .plan_quota
+            .as_ref()
+            .is_some_and(|quota| quota.windows.len() > 1)
+        {
+            // The plan has more windows than the band shows; a click cycles through them.
+            spans.push(text::span(
+                surface.patch(theme::fg("dim")),
+                format!(" {QUOTA_CYCLE_ICON}"),
+            ));
+        }
+        segments.push(Segment::new(SegmentKind::Quota, spans));
+    } else if usage.cost > 0.0 || app.subscription_credential {
         let mut spans = vec![text::span(
             surface.patch(theme::fg("warning")),
             format!("${:.3}", usage.cost),
@@ -560,10 +598,27 @@ fn gauge_spans(app: &App, width: usize) -> Vec<Span<'static>> {
     ]
 }
 
-/// The status band for `app` at `width` columns.
+/// The status band for `app` at `width` columns; the frame paints [`status_band_layout`], which
+/// also reports where a click lands.
+#[cfg(test)]
 pub(crate) fn status_band(app: &App, context: &BandContext<'_>, width: usize) -> Line<'static> {
+    status_band_layout(app, context, width).line
+}
+
+/// The status band and the columns of its plan quota segment, which a click cycles.
+pub(crate) struct StatusBand {
+    pub(crate) line: Line<'static>,
+    /// The first and last column of the plan quota segment, when the band shows one.
+    pub(crate) quota_columns: Option<(u16, u16)>,
+}
+
+/// [`status_band`] with the columns a click on the band can land on.
+pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: usize) -> StatusBand {
     if width == 0 {
-        return Line::default();
+        return StatusBand {
+            line: Line::default(),
+            quota_columns: None,
+        };
     }
     let symbols = symbols();
     let surface_color = band_surface();
@@ -577,7 +632,7 @@ pub(crate) fn status_band(app: &App, context: &BandContext<'_>, width: usize) ->
     let mut path = display_path(context.root);
     let mut left = vec![mark_segment(app, surface)];
     let model_index = left.len();
-    left.push(model_segment(app, surface, false, width));
+    left.push(model_segment(app, surface, true, width));
     let path_index = left.len();
     left.push(Segment::new(
         SegmentKind::Path,
@@ -610,36 +665,42 @@ pub(crate) fn status_band(app: &App, context: &BandContext<'_>, width: usize) ->
     // The gauge wants its minimum width plus a margin on each side; the segments give way to it
     // in drop order, and the path shortens before it is dropped.
     let budget = width.saturating_sub(MIN_GAUGE_WIDTH + 2);
+    // The path's head goes first: its tail names the folder, and every segment of the right group
+    // says more than the directories above it.
+    let mut shorten_path = |left: &mut Vec<Segment>, over: usize| -> bool {
+        let path_width = display_width(&path);
+        let shortened = path_width.saturating_sub(over).max(MIN_PATH_WIDTH);
+        if shortened >= path_width {
+            return false;
+        }
+        path = truncate_left(&path, shortened);
+        if let Some(segment) = left
+            .iter_mut()
+            .find(|segment| segment.kind == SegmentKind::Path)
+        {
+            segment.spans = vec![text::span(surface.patch(theme::fg("text")), path.clone())];
+        }
+        true
+    };
+    if let Some(over) = total(&left, &right)
+        .checked_sub(budget)
+        .filter(|over| *over > 0)
+    {
+        shorten_path(&mut left, over);
+    }
     for kind in DROP_ORDER {
         if total(&left, &right) <= budget {
             break;
         }
         if kind == SegmentKind::Path {
-            let over = total(&left, &right) - budget;
-            let path_width = display_width(&path);
-            if path_width.saturating_sub(over) >= MIN_PATH_WIDTH {
-                path = truncate_left(&path, path_width - over);
-                if let Some(segment) = left.iter_mut().find(|segment| segment.kind == kind) {
-                    segment.spans =
-                        vec![text::span(surface.patch(theme::fg("text")), path.clone())];
-                }
-                continue;
+            // The model's provider gives way just before the working directory does.
+            left[model_index] = model_segment(app, surface, false, width);
+            if total(&left, &right) <= budget {
+                break;
             }
         }
         left.retain(|segment| segment.kind != kind);
         right.retain(|segment| segment.kind != kind);
-    }
-    // A provider qualifier helps only when more than one provider is configured, and only when the
-    // band still has the room for it.
-    if available_provider_count(app) > 1 && current_model_provider(app).is_some() {
-        let qualified = model_segment(app, surface, true, width);
-        let mut trial = left.clone();
-        if let Some(model) = trial.get_mut(model_index) {
-            *model = qualified;
-        }
-        if total(&trial, &right) <= budget {
-            left = trial;
-        }
     }
     // Still too wide: the model shortens to what is left.
     if total(&left, &right) > width {
@@ -667,16 +728,34 @@ pub(crate) fn status_band(app: &App, context: &BandContext<'_>, width: usize) ->
     } else {
         spans.push(text::plain(" ".repeat(gap)));
     }
+    let mut quota_columns = None;
     if !right.is_empty() {
         if let Some(cap) = cap_style {
             spans.push(text::span(cap, symbols.right_cap));
+        }
+        // The right group opens with a space, and a separator with a space on either side parts
+        // its segments; the quota segment starts after the ones before it.
+        let group_start = text::line_width(&text::line(spans.clone()));
+        let separator = display_width(symbols.right_separator) + 2;
+        if let Some(index) = right
+            .iter()
+            .position(|segment| segment.kind == SegmentKind::Quota)
+        {
+            let before = right[..index].iter().map(Segment::width).sum::<usize>();
+            let start = group_start + 1 + before + index * separator;
+            let end = start + right[index].width().saturating_sub(1);
+            let column = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
+            quota_columns = (end < width).then(|| (column(start), column(end)));
         }
         spans.extend(group_spans(&right, symbols.right_separator, surface));
         if let (Some(close), Some(cap)) = (round_close, cap_style) {
             spans.push(text::span(cap, close));
         }
     }
-    text::clip(text::line(spans), u16::try_from(width).unwrap_or(u16::MAX))
+    StatusBand {
+        line: text::clip(text::line(spans), u16::try_from(width).unwrap_or(u16::MAX)),
+        quota_columns,
+    }
 }
 
 /// The label the working row shows for the tab's state, or `None` while it is idle. A tab that
@@ -810,9 +889,17 @@ mod tests {
     fn usage_app() -> App {
         let mut app = test_app();
         app.model_label = "claude-opus".to_owned();
+        app.current_model_value = Some("anthropic/claude-opus".to_owned());
         app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
         app.context_window = Some(200_000);
         app.context_percent = Some(25.0);
+        app.last_cache_hit_rate = Some(76.4);
+        // One response wrote 420 tokens in ten seconds from its first token.
+        let first_token = Instant::now();
+        app.token_speed.start();
+        app.token_speed.first_token(first_token);
+        app.token_speed
+            .finish(420, first_token + std::time::Duration::from_secs(10));
         app.session_usage = Some(crate::SessionUsageTotals {
             input: 12_000,
             output: 3_400,
@@ -849,17 +936,209 @@ mod tests {
         let text = crate::line_text(&line);
         assert_eq!(text::line_width(&line), 120, "{text:?}");
         for part in [
-            "◒ claude-opus high",
+            "◒ claude-opus (anthropic) high",
             "/work/vanora",
             "⑂ main",
             "25%",
             "200k",
-            "↑12k ↓3.4k",
+            "cache 76%",
+            "↯ 42 tok/s",
             "$0.250",
         ] {
             assert!(text.contains(part), "{part:?} missing from {text:?}");
         }
+        assert!(
+            !text.contains("↑12k") && !text.contains("R50k"),
+            "the token counts live on the /usage page: {text:?}"
+        );
+        assert!(
+            text.find("cache 76%") < text.find("↯ 42 tok/s")
+                && text.find("↯ 42 tok/s") < text.find("$0.250"),
+            "the right group reads cache, speed, spend: {text:?}"
+        );
         assert!(text.contains(GAUGE_USED) && text.contains(GAUGE_FREE));
+    }
+
+    #[test]
+    fn the_plan_quota_replaces_the_spend_when_the_provider_reports_one() {
+        init_test_theme();
+        let mut app = usage_app();
+        assert!(
+            band_text(&app, 120).contains("$0.250"),
+            "without a quota the band shows the spend"
+        );
+
+        let window = |used_percent: f64, minutes: u64| vanora_core::PlanQuotaWindow {
+            used_percent,
+            window_minutes: Some(minutes),
+            resets_at: None,
+        };
+        app.plan_quota = Some(vanora_core::PlanQuota {
+            plan: Some("plus".to_owned()),
+            windows: vec![window(23.0, 300), window(61.0, 10_080)],
+        });
+        let text = band_text(&app, 120);
+        assert!(
+            text.contains("7d 39% left"),
+            "the window that runs out first speaks for the plan: {text:?}"
+        );
+        assert!(!text.contains("$0.250"), "{text:?}");
+
+        app.plan_quota = Some(vanora_core::PlanQuota {
+            plan: None,
+            windows: vec![window(95.0, 300)],
+        });
+        let line = status_band(
+            &app,
+            &BandContext {
+                root: Some(Path::new("/work/vanora")),
+                git_branch: None,
+                sidebar_visible: false,
+            },
+            120,
+        );
+        let left = line
+            .spans
+            .iter()
+            .find(|span| span.content == "5% left")
+            .expect("the remaining share");
+        assert_eq!(
+            left.style.fg,
+            theme::fg("error").fg,
+            "almost spent reads red"
+        );
+    }
+
+    #[test]
+    fn a_click_on_the_plan_quota_cycles_through_its_windows() {
+        init_test_theme();
+        let mut app = usage_app();
+        let window = |used_percent: f64, minutes: u64| vanora_core::PlanQuotaWindow {
+            used_percent,
+            window_minutes: Some(minutes),
+            resets_at: None,
+        };
+        app.plan_quota = Some(vanora_core::PlanQuota {
+            plan: None,
+            windows: vec![window(23.0, 300), window(61.0, 10_080)],
+        });
+        let context = BandContext {
+            root: Some(Path::new("/work/vanora")),
+            git_branch: None,
+            sidebar_visible: false,
+        };
+        let band = status_band_layout(&app, &context, 120);
+        let (start, end) = band.quota_columns.expect("the quota is a click target");
+        let text = crate::line_text(&band.line);
+        assert_eq!(
+            crate::slice_display_columns(&text, usize::from(start), usize::from(end)),
+            "7d 39% left ⇄",
+            "the columns cover the whole segment, the cycle mark included: {text:?}"
+        );
+
+        app.cycle_plan_quota_window();
+        assert!(band_text(&app, 120).contains("5h 77% left ⇄"));
+        app.cycle_plan_quota_window();
+        assert!(
+            band_text(&app, 120).contains("7d 39% left ⇄"),
+            "it wraps around"
+        );
+
+        app.plan_quota = Some(vanora_core::PlanQuota {
+            plan: None,
+            windows: vec![window(23.0, 300)],
+        });
+        let text = band_text(&app, 120);
+        assert!(
+            text.contains("5h 77% left") && !text.contains('⇄'),
+            "one window has nothing to cycle: {text:?}"
+        );
+
+        app.plan_quota = None;
+        assert_eq!(
+            status_band_layout(&app, &context, 120).quota_columns,
+            None,
+            "the spend is no click target"
+        );
+    }
+
+    #[test]
+    fn the_token_speed_times_each_response_from_its_first_token() {
+        let start = Instant::now();
+        let at = |millis: u64| start + std::time::Duration::from_millis(millis);
+        let mut speed = crate::TokenSpeed::default();
+        assert_eq!(speed.last, None, "nothing timed before a response streams");
+
+        // The wait before the first token is latency, not writing speed.
+        speed.start();
+        speed.first_token(at(1_500));
+        speed.first_token(at(1_600));
+        speed.finish(300, at(3_500));
+        assert_eq!(
+            speed.last,
+            Some(150.0),
+            "300 tokens over the 2s after the first"
+        );
+
+        // A stream that ended before it could be timed leaves the last speed alone.
+        speed.start();
+        speed.first_token(at(4_000));
+        speed.finish(5, at(4_050));
+        assert_eq!(speed.last, Some(150.0));
+
+        speed.start();
+        speed.first_token(at(5_000));
+        speed.finish(100, at(9_000));
+        assert_eq!(speed.last, Some(25.0));
+        assert_eq!(speed.responses, 2);
+        assert_eq!(
+            speed.average(),
+            Some(400.0 / 6.0),
+            "the average weighs every timed token"
+        );
+
+        assert_eq!(crate::format_token_speed(150.0), "150 tok/s");
+        assert_eq!(crate::format_token_speed(7.46), "7.5 tok/s");
+
+        init_test_theme();
+        let mut app = usage_app();
+        app.token_speed = crate::TokenSpeed::default();
+        assert!(
+            !band_text(&app, 120).contains("tok/s"),
+            "no speed until a response is timed"
+        );
+    }
+
+    #[test]
+    fn a_narrow_band_shortens_the_path_then_drops_segments_then_the_provider() {
+        init_test_theme();
+        let app = usage_app();
+        for width in (30..=120).rev() {
+            let text = band_text(&app, width);
+            let provider = text.contains("(anthropic)");
+            if !text.contains("cache 76%") {
+                assert!(
+                    !text.contains("/work/vanora"),
+                    "the path's head goes before the cache rate: {text:?}"
+                );
+            }
+            if text.contains("$0.250") {
+                assert!(provider, "the spend goes before the provider: {text:?}");
+            }
+            if !text.contains("vanora") {
+                assert!(
+                    !provider,
+                    "the provider goes before the path does: {text:?}"
+                );
+            }
+        }
+
+        // A remote session's label already leads with its provider; it is named once, in the
+        // parentheses.
+        let mut remote = usage_app();
+        remote.model_label = "anthropic/claude-opus".to_owned();
+        let text = band_text(&remote, 120);
+        assert!(text.contains("◒ claude-opus (anthropic) high"), "{text:?}");
     }
 
     #[test]
@@ -868,7 +1147,10 @@ mod tests {
         let app = usage_app();
         let narrow = band_text(&app, 52);
         assert!(narrow.contains("claude-opus"), "{narrow:?}");
-        assert!(!narrow.contains("R50k"), "cache stats go first: {narrow:?}");
+        assert!(
+            !narrow.contains("cache 76%"),
+            "the cache rate goes first: {narrow:?}"
+        );
         assert!(display_width(&narrow) <= 52);
         let tiny = band_text(&app, 24);
         assert!(display_width(&tiny) <= 24, "{tiny:?}");
@@ -887,13 +1169,13 @@ mod tests {
                 git_branch: None,
                 sidebar_visible: false,
             },
-            100,
+            120,
         );
         let fill = line
             .spans
             .iter()
             .find(|span| span.content.contains(GAUGE_USED))
-            .expect("a filled gauge");
+            .unwrap_or_else(|| panic!("a filled gauge: {:?}", crate::line_text(&line)));
         assert_eq!(fill.style.fg, theme::fg("error").fg);
     }
 

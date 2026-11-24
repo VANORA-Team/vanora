@@ -753,6 +753,60 @@ fn painted_cells(
 }
 
 #[test]
+fn every_wrapped_line_of_a_user_message_stays_in_its_band() {
+    init_test_theme();
+    // Paragraphs long enough to wrap, with blank rows between them: the rows after a wrapped one
+    // used to read their band flag at the wrong index and lost the margin bar.
+    let long = "the task runner must persist its state between runs ".repeat(3);
+    let message = format!("{long}\n\nshort paragraph\n\n{long}\n\nlast line");
+    let mut transcript = Transcript::default();
+    append_user_transcript_message(&mut transcript, &message, "");
+    transcript.begin_markdown();
+    transcript.push_str("assistant reply\n");
+    transcript.end_markdown();
+    let expanded = HashSet::new();
+    let (texts, band) = transcript.with_rendered(
+        &TranscriptRenderRequest {
+            expanded: &expanded,
+            all_tool_details_expanded: false,
+            focused: None,
+            width: 40,
+            workspace_root: None,
+            hide_thinking: false,
+            toggled_thinking: &HashSet::new(),
+            summary_cards_expanded: false,
+            toggled_summary_cards: &HashSet::new(),
+            tool_details_key: "Ctrl+O",
+        },
+        |rendered| {
+            (0..rendered.line_count())
+                .map(|index| {
+                    (
+                        line_text(rendered.line(index)),
+                        rendered.line_is_band(index),
+                    )
+                })
+                .unzip::<_, _, Vec<_>, Vec<_>>()
+        },
+    );
+    let first = band.iter().position(|in_band| *in_band).expect("a band");
+    let last = texts
+        .iter()
+        .position(|text| text.contains("last line"))
+        .expect("the message's last line");
+    assert!(
+        band[first..=last].iter().all(|in_band| *in_band),
+        "no line of the message falls out of its band: {:?}",
+        texts.iter().zip(&band).collect::<Vec<_>>()
+    );
+    let reply = texts
+        .iter()
+        .position(|text| text.contains("assistant reply"))
+        .expect("the reply");
+    assert!(!band[reply], "the reply is not part of the band");
+}
+
+#[test]
 fn user_message_rows_paint_a_full_width_band() {
     init_test_theme();
     let band = theme::color("userMessageBg").expect("the test theme paints the band");

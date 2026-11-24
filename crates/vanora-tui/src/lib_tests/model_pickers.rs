@@ -250,6 +250,34 @@ fn model_picker_default_query_promotes_the_default_model() {
 }
 
 #[test]
+fn a_model_is_named_with_its_provider_in_parentheses() {
+    assert_eq!(
+        model_with_provider("anthropic", "claude-opus"),
+        "claude-opus (anthropic)"
+    );
+    assert_eq!(
+        model_with_provider("", "claude-opus"),
+        "claude-opus",
+        "a model without a known provider is named alone"
+    );
+    assert_eq!(
+        model_value_label("openrouter/moonshotai/kimi-k2"),
+        "moonshotai/kimi-k2 (openrouter)",
+        "the provider is the value's first segment; the model id keeps its own slashes"
+    );
+
+    let item = prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5"));
+    assert_eq!(
+        item.label, "gpt-5 (openai)",
+        "the /model menu names the provider"
+    );
+    assert_eq!(
+        item.value, "openai/gpt-5",
+        "completing it still inserts the value the command takes"
+    );
+}
+
+#[test]
 fn distinct_model_name_omits_names_that_restate_the_id() {
     assert_eq!(
         distinct_model_name(
@@ -834,7 +862,7 @@ fn saving_the_model_picker_default_writes_default_model() {
         app.default_model_value.as_deref(),
         Some("test-provider/model-1")
     );
-    assert_eq!(app.status, "Default model: test-provider/model-1");
+    assert_eq!(app.status, "Default model: model-1 (test-provider)");
 
     let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(value["defaultModel"], "test-provider/model-1");

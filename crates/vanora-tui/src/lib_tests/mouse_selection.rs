@@ -262,6 +262,35 @@ fn a_drag_that_repeats_the_selection_cell_repaints_nothing() {
 }
 
 #[test]
+fn a_copy_on_select_copy_waits_for_its_selection_to_settle() {
+    let mut app = test_app();
+    let released = Instant::now();
+    schedule_selection_copy(&mut app, "word".to_owned(), "Copying…", released);
+    assert_eq!(
+        take_due_selection_copy(&mut app, released + SELECTION_COPY_SETTLE / 2),
+        None,
+        "a selection another click could still extend is not copied yet"
+    );
+
+    // The click after it widened the selection before it settled: one copy, of the last one.
+    let widened = released + SELECTION_COPY_SETTLE / 2;
+    schedule_selection_copy(&mut app, "the whole row".to_owned(), "Copying…", widened);
+    assert_eq!(
+        take_due_selection_copy(&mut app, released + SELECTION_COPY_SETTLE),
+        None,
+        "the wait starts over from the last release"
+    );
+    let copy = take_due_selection_copy(&mut app, widened + SELECTION_COPY_SETTLE)
+        .expect("the settled selection is copied");
+    assert_eq!(copy.text, "the whole row");
+    assert_eq!(
+        take_due_selection_copy(&mut app, widened + SELECTION_COPY_SETTLE * 2),
+        None,
+        "a copy goes to the clipboard once"
+    );
+}
+
+#[test]
 fn copy_on_select_keeps_the_drag_selection_highlighted() {
     let mut app = test_app();
     app.copy_on_select = true;

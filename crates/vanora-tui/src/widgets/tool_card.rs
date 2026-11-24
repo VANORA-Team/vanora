@@ -14,7 +14,8 @@ use ratatui::{
 use serde_json::Value;
 
 use crate::{
-    ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme, tool_call_title,
+    TodoStatus, ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme,
+    tool_call_title,
     widgets::{markdown, text},
 };
 
@@ -374,7 +375,7 @@ fn collapsed(
                 (
                     None,
                     preview,
-                    (omitted_items > 0).then(|| format!("… {omitted_items} more TODO item(s)")),
+                    (omitted_items > 0).then(|| format!("⋯ {omitted_items} more")),
                 )
             },
         )
@@ -1008,13 +1009,13 @@ pub(crate) fn collapsed_todo_list_preview(
 
     let todos = input.get("todos")?.as_array()?;
     if todos.is_empty() {
-        return Some((vec![styled_row(style, "No TODO items.".to_owned())], 0));
+        return Some((vec![styled_row(style, "No plan steps.".to_owned())], 0));
     }
     let completed = todos
         .iter()
         .filter(|item| item.get("status").and_then(Value::as_str) == Some("completed"))
         .count();
-    let heading = format!("TODOs ({completed}/{} completed):", todos.len());
+    let heading = format!("Plan {completed}/{} completed", todos.len());
     let mut preview = vec![styled_row(style, heading)];
     let mut omitted_items = 0;
     for item in todos.iter().take(MAX_VISIBLE_ITEMS) {
@@ -1022,20 +1023,23 @@ pub(crate) fn collapsed_todo_list_preview(
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let marker = match item.get("status").and_then(Value::as_str) {
-            Some("completed") => "x",
-            Some("in_progress") => "~",
-            Some("blocked") => "!",
-            _ => " ",
+        let status = match item.get("status").and_then(Value::as_str) {
+            Some("completed") => TodoStatus::Completed,
+            Some("in_progress") => TodoStatus::InProgress,
+            Some("blocked") => TodoStatus::Blocked,
+            _ => TodoStatus::Pending,
         };
+        // The steps are marked the way the pinned plan marks them, the running one by what the
+        // agent is doing.
+        let (marker, marker_token, _) = super::plan::step_marker(status);
         let shown = match item.get("activeForm").and_then(Value::as_str) {
-            Some(active) if marker == "~" => active,
+            Some(active) if status == TodoStatus::InProgress && !active.trim().is_empty() => active,
             _ => title,
         };
-        preview.push(styled_row(
-            style,
-            sanitize_terminal_text(&format!("- [{marker}] {shown}")),
-        ));
+        preview.push(text::line(vec![
+            text::span(style.patch(theme::fg(marker_token)), marker),
+            text::span(style, format!(" {}", sanitize_terminal_text(shown))),
+        ]));
         if let Some(details) = item.get("details").and_then(Value::as_str) {
             preview.push(styled_row(
                 style,
@@ -2643,9 +2647,12 @@ mod tests {
         let (lines, omitted) =
             collapsed_todo_list_preview(&input, Style::default()).expect("the checklist renders");
         let rows = lines.iter().map(row_text).collect::<Vec<_>>();
-        assert_eq!(rows[0], "TODOs (0/2 completed):");
-        assert_eq!(rows[1], "- [~] Running the tests");
-        assert_eq!(rows[2], "- [ ] Write the note");
+        assert_eq!(rows[0], "Plan 0/2 completed");
+        assert_eq!(
+            rows[1], "▸ Running the tests",
+            "the running step is marked and read the way the pinned plan shows it"
+        );
+        assert_eq!(rows[2], "○ Write the note");
         assert_eq!(omitted, 0);
     }
 

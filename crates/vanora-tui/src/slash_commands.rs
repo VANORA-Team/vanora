@@ -809,6 +809,15 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     ),
     Command::new(
+        "usage",
+        "Show the session's tokens, cache, token speed and spend",
+        "",
+        Session(|ctx, prompt, arguments| {
+            handle_tui_usage_command(&mut ctx.tabs[ctx.active_tab].app, prompt, arguments)
+        }),
+    )
+    .view_only(),
+    Command::new(
         "workflows",
         "Show workflow cells",
         "[close]",

@@ -663,7 +663,7 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         },
         KeyBindingDefinition {
             action: PROGRESS_TOGGLE,
-            description: "Toggle the goal/TODO progress",
+            description: "Fold or show the pinned plan's steps",
             default_keys: vec!["alt+o"],
         },
         KeyBindingDefinition {

@@ -435,8 +435,11 @@ impl App {
                 self.update_model_info(&model_info);
                 if self.model_switch_uncertain {
                     self.model_switch_uncertain = false;
-                    self.status =
-                        format!("Connection restored · current model: {}", self.model_label);
+                    let model = self
+                        .current_model_value
+                        .as_deref()
+                        .map_or_else(|| self.model_label.clone(), model_value_label);
+                    self.status = format!("Connection restored · current model: {model}");
                 }
             }
             UiEvent::ModelSwitchFinished {
@@ -569,6 +572,10 @@ impl App {
                         .and_then(serde_json::Value::as_str)
                         .or_else(|| model_info.get("id").and_then(serde_json::Value::as_str))
                         .unwrap_or("selected model");
+                    let provider = model_info
+                        .get("provider")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
                     let reasoning = model_info
                         .get("reasoning")
                         .and_then(serde_json::Value::as_bool)
@@ -578,8 +585,10 @@ impl App {
                         .filter(|level| reasoning && *level != "off")
                         .map(|level| format!(" (thinking: {level})"))
                         .unwrap_or_default();
-                    self.status =
-                        format!("Switched to {}{thinking}", sanitize_terminal_text(model));
+                    self.status = format!(
+                        "Switched to {}{thinking}",
+                        model_with_provider(provider, model)
+                    );
                 } else if let Some(error) = error {
                     self.model_switch_uncertain = uncertain;
                     self.status = format!(
@@ -989,6 +998,12 @@ impl App {
             UiEvent::SessionStats(stats) => {
                 if let Some(stats) = stats.as_ref() {
                     self.apply_context_usage(stats);
+                    // The session's saved responses carry the cache rate and the writing speed,
+                    // so a resumed session shows them before its next message.
+                    if let Some(rate) = stats.last_cache_hit_rate {
+                        self.last_cache_hit_rate = Some(rate);
+                    }
+                    self.token_speed.adopt(&stats.token_speed);
                 }
                 self.session_usage = stats.as_ref().map(session_usage_totals);
             }

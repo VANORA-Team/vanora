@@ -198,6 +198,57 @@ impl App {
         self.scroll_card_viewport_by(id, if direction < 0 { -lines } else { lines })
     }
 
+    /// The plan quota window the band shows: the one the reader clicked through to, else the one
+    /// that runs out first.
+    pub(crate) fn displayed_plan_quota_window(&self) -> Option<&vanora_core::PlanQuotaWindow> {
+        let quota = self.plan_quota.as_ref()?;
+        self.plan_quota_window
+            .and_then(|index| quota.windows.get(index))
+            .or_else(|| quota.tightest())
+    }
+
+    /// Shows the next window of the plan's quota on the band, after a click on it; from the last
+    /// window it wraps to the first.
+    pub(crate) fn cycle_plan_quota_window(&mut self) {
+        let Some(quota) = self.plan_quota.as_ref() else {
+            return;
+        };
+        let count = quota.windows.len();
+        if count < 2 {
+            self.status = "The plan reports one quota window".to_owned();
+            return;
+        }
+        let shown = self
+            .plan_quota_window
+            .filter(|index| *index < count)
+            .or_else(|| {
+                let tightest = quota.tightest()?;
+                quota.windows.iter().position(|window| window == tightest)
+            })
+            .unwrap_or(0);
+        let next = (shown + 1) % count;
+        self.plan_quota_window = Some(next);
+        self.status = format!(
+            "Plan quota: the {} window · click it for the next one",
+            quota.windows[next].label()
+        );
+    }
+
+    /// Folds the pinned plan to its one-row rule, or shows its steps again.
+    pub(crate) fn toggle_pinned_plan(&mut self) {
+        self.plan_collapsed = !self.plan_collapsed;
+        let key = self.keymap.current().display_keys(keymap::PROGRESS_TOGGLE);
+        self.status = if self.todo_state.items().is_empty() {
+            format!(
+                "No plan yet · the agent's TODO steps pin above the status band · {key} folds them"
+            )
+        } else if self.plan_collapsed {
+            format!("Plan folded to one row · {key} shows the steps")
+        } else {
+            format!("Plan steps shown · {key} folds them")
+        };
+    }
+
     /// The text selected inside a card's viewport: its rows of the card body, each cut to the
     /// selected columns, the frame and soft wraps handled the way a transcript copy handles them.
     pub(crate) fn selected_card_text(&self) -> Option<String> {
@@ -277,6 +328,8 @@ impl App {
     pub(crate) fn scroll_with_wheel(&mut self, direction: i8, fast: bool) {
         let target = if self.show_todos {
             TranscriptScroll::Todos
+        } else if self.show_usage {
+            TranscriptScroll::Usage
         } else if self.show_goal {
             TranscriptScroll::Goal
         } else {

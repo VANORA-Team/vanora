@@ -549,23 +549,30 @@ pub(crate) fn block_text(rows: &[Line<'static>]) -> String {
 /// The rows are wrapped once, when the block is built or rebuilt; a steady-state frame only reads
 /// the cached lines. The blank row a trailing newline opens belongs to the block only when it is
 /// the last one, so every block ends where the next one starts.
+///
+/// Returns the wrapped lines and, for each of them, whether it belongs to the band. The band flag
+/// of a logical row covers every line the row wraps into, so a long user message keeps its margin
+/// bar on all of its lines.
 pub(crate) fn wrap_transcript_block_lines(
     content: &BlockRows,
     width: usize,
     is_last: bool,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<bool>) {
     let width = width.max(1);
     let band_width = u16::try_from(width).unwrap_or(u16::MAX);
     if content.rows.is_empty() {
         // An empty block still occupies the row its empty text painted.
-        return vec![Line::default()];
+        return (vec![Line::default()], vec![false]);
     }
     let mut lines = Vec::new();
+    let mut line_band = Vec::new();
     for (index, row) in content.rows.iter().enumerate() {
         if !is_last && index + 1 == content.rows.len() && widgets::text::is_blank_row(row) {
             break;
         }
-        if content.band.get(index).copied().unwrap_or(false) {
+        let in_band = content.band.get(index).copied().unwrap_or(false);
+        let before = lines.len();
+        if in_band {
             // A user message keeps one column clear between the margin bar and its text. The
             // column is part of the band but not of the message, so a copy leaves it out.
             let rows =
@@ -584,8 +591,9 @@ pub(crate) fn wrap_transcript_block_lines(
                 wrapped
             }));
         }
+        line_band.resize(lines.len().max(before), in_band);
     }
-    lines
+    (lines, line_band)
 }
 
 /// Finds the next transcript marker in a single forward pass.

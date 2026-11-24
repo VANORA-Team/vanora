@@ -616,6 +616,70 @@ fn an_open_picker_docks_above_the_editor_and_ignores_the_history_scroll() {
 }
 
 #[test]
+fn the_plan_is_pinned_between_the_transcript_and_the_working_row() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = scrollable_app();
+    let (_, plain) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(plain.plan_rule, None, "no plan, no pinned rows");
+
+    app.todo_state
+        .execute(&json!({"todos": [
+            {"title": "read the loader", "status": "completed"},
+            {"title": "wire the setting", "activeForm": "Wiring the setting", "status": "in_progress"},
+            {"title": "update the tests", "status": "pending"},
+        ]}))
+        .expect("the plan steps");
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let rule = usize::from(drawn.plan_rule.expect("the plan shows without asking"));
+    assert_eq!(
+        rule,
+        drawn.painted_rows + 1,
+        "the plan opens on the row under the transcript: {rows:?}"
+    );
+    assert_eq!(
+        drawn.painted_rows + 4,
+        plain.painted_rows,
+        "the rule and three steps come out of the transcript"
+    );
+    assert!(rows[rule].contains("Plan ▰▰▰▱▱▱▱▱ 1/3"), "{rows:?}");
+    assert!(rows[rule + 2].contains("▸ Wiring the setting"), "{rows:?}");
+    assert!(rows[rule + 3].contains("○ update the tests"), "{rows:?}");
+    let (editor_top, _) = editor_box_rows(&rows);
+    assert!(
+        rule + 3 < editor_top,
+        "the steps sit above the input: {rows:?}"
+    );
+
+    // Scrolling the history leaves the plan where it is.
+    app.scroll_from_bottom = 6;
+    let (scrolled, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.plan_rule, Some(rule as u16));
+    assert_eq!(scrolled[rule..rule + 4], rows[rule..rule + 4]);
+    app.scroll_from_bottom = 0;
+
+    // Alt+O folds it to its rule, which names the current step.
+    app.toggle_pinned_plan();
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let rule = usize::from(drawn.plan_rule.expect("a folded plan keeps its rule"));
+    assert_eq!(drawn.painted_rows + 1, plain.painted_rows);
+    assert!(
+        rows[rule].contains("1/3 · ▸ Wiring the setting"),
+        "{rows:?}"
+    );
+    app.toggle_pinned_plan();
+
+    // A docked picker takes the rows while it is open.
+    app.model_picker = Some(model_picker_state(0));
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.plan_rule, None, "the open picker has the rows");
+}
+
+#[test]
 fn a_tall_picker_clips_to_the_rows_above_the_editor() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
@@ -1934,6 +1998,13 @@ fn a_selection_in_a_card_scrolls_it_and_copies_every_row_it_passed() {
         !copied.contains(['│', '┃', '╭', '╰']),
         "the frame stays out of the copy: {copied:?}"
     );
+
+    // A press that never moved selected nothing, under either behavior.
+    if let Some(selection) = app.card_selection.as_mut() {
+        selection.dragged = false;
+    }
+    assert_eq!(apply_card_release(&mut app), None);
+    assert_eq!(app.card_selection, None);
 }
 
 #[test]
