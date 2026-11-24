@@ -1578,6 +1578,7 @@ mod tests {
         };
         runtime.block_on(crate::tools::authorize(
             &call,
+            &workspace,
             &mut permissions,
             None,
             &mut std::collections::HashSet::new(),

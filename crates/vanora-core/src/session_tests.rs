@@ -765,6 +765,7 @@ module.exports = function (vanora) {
         let mut allowed = std::collections::HashSet::new();
         let error = match crate::tools::authorize(
             &call,
+            &session.tool_dir,
             &mut session.permission,
             None,
             &mut allowed,

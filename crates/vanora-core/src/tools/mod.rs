@@ -911,6 +911,7 @@ where
 
     let authorized = match authorize(
         &call,
+        root,
         permissions,
         interaction,
         session_allowed_tools,
@@ -1850,6 +1851,7 @@ impl AuthorizedCall {
 
 pub(crate) async fn authorize(
     call: &ToolCall,
+    root: &Path,
     permissions: &mut SessionPermissions,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -1883,7 +1885,7 @@ pub(crate) async fn authorize(
             if !permissions.effective_axes().approval.asks_for_approval() {
                 bail!("an ask rule matches this tool; the approval policy is `never`");
             }
-            let key = session_permission_key(call);
+            let key = session_permission_key(call, root, permissions, Boundary::InsideSandbox);
             return request_permission(
                 call,
                 interaction,
@@ -1901,37 +1903,18 @@ pub(crate) async fn authorize(
     let permission_call = PermissionCall::new(&call.name, &call.input);
     let boundary = permission_boundary(call, permissions);
     let decision = decide(&permission_call, &permissions.context(boundary));
-    let permission_key = session_permission_key(call);
-
     match decision.action {
         DecisionAction::Allow => return Ok(AuthorizedCall { call: call.clone() }),
         DecisionAction::Deny => bail!("{}", decision.reason),
-        DecisionAction::Ask => {}
-        DecisionAction::Review => {
-            // A reviewer decision can only promote a review into an automatic
-            // allow or deny. `Ask`, or no reviewer at all, falls through to the
-            // ordinary human approval prompt below.
-            if let Some(reviewer) = reviewer {
-                let request =
-                    ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
-                match reviewer.review(&request).await {
-                    ReviewDecision::Allow => {
-                        return Ok(AuthorizedCall { call: call.clone() });
-                    }
-                    ReviewDecision::Ask => {}
-                    ReviewDecision::Deny => {
-                        bail!("automatic review denied the tool call")
-                    }
-                }
-            }
-        }
+        DecisionAction::Ask | DecisionAction::Review => {}
     }
 
     // A session grant skips the ordinary approval, but never an explicit ask
     // rule: rules are the user's standing policy for this exact call.
+    let permission_key = session_permission_key(call, root, permissions, boundary);
     let mut prefix = None;
     if permissions.rules.ask_match(&permission_call).is_none() {
-        let scope = ExecApprovalScope::for_call(call, permissions, boundary);
+        let scope = ExecApprovalScope::for_call(call, root, permissions, boundary);
         if session_allowed_tools.contains(&permission_key)
             || scope
                 .as_ref()
@@ -1940,6 +1923,17 @@ pub(crate) async fn authorize(
             return Ok(AuthorizedCall { call: call.clone() });
         }
         prefix = scope.and_then(|scope| scope.proposed_grant(&call.input));
+    }
+
+    if decision.action == DecisionAction::Review
+        && let Some(reviewer) = reviewer
+    {
+        let request = ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
+        match reviewer.review(&request).await {
+            ReviewDecision::Allow => return Ok(AuthorizedCall { call: call.clone() }),
+            ReviewDecision::Ask => {}
+            ReviewDecision::Deny => bail!("automatic review denied the tool call"),
+        }
     }
 
     request_permission(
@@ -1961,8 +1955,9 @@ struct ProposedExecGrant {
 
 struct ExecApprovalScope<'a> {
     tool: &'a str,
+    root: &'a Path,
     boundary: Boundary,
-    mode: crate::permissions::SandboxMode,
+    permissions: &'a SessionPermissions,
     escalation: &'a str,
     words: Vec<&'a str>,
 }
@@ -1970,7 +1965,8 @@ struct ExecApprovalScope<'a> {
 impl<'a> ExecApprovalScope<'a> {
     fn for_call(
         call: &'a ToolCall,
-        permissions: &SessionPermissions,
+        root: &'a Path,
+        permissions: &'a SessionPermissions,
         boundary: Boundary,
     ) -> Option<Self> {
         let tool = match call.name.as_str() {
@@ -1981,21 +1977,22 @@ impl<'a> ExecApprovalScope<'a> {
         let words = crate::permissions::literal_exec_words(call.input.get("command")?.as_str()?)?;
         Some(Self {
             tool,
+            root,
             boundary,
-            mode: permissions.effective_axes().sandbox_mode,
+            permissions,
             escalation: sandbox_permissions(&call.input).unwrap_or("use_default"),
             words,
         })
     }
 
     fn key(&self, prefix: &[&str]) -> String {
-        format!(
-            "exec-prefix:v1:{}:{:?}:{}:{}:{}",
+        grant_key(
+            "exec-prefix",
             self.tool,
+            self.root,
+            self.permissions,
             self.boundary,
-            self.mode,
-            self.escalation,
-            prefix.join(" ")
+            &(self.escalation, prefix),
         )
     }
 
@@ -2203,49 +2200,58 @@ fn is_side_effecting(call: &ToolCall) -> bool {
     }
 }
 
-/// Session grants are per action variant for tools whose actions have different
-/// side effects. Approving `process terminate` must not authorize `process start`.
-fn session_permission_key(call: &ToolCall) -> String {
-    match call.name.as_str() {
-        "bash" => format!(
-            "bash:{}",
-            call.input
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        ),
-        "write" | "edit" => format!(
-            "{}:{}",
-            call.name,
-            call.input.get("path").and_then(Value::as_str).unwrap_or("")
-        ),
-        "process" => {
-            let action = call
-                .input
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if action == "start" {
-                format!(
-                    "process:start:{}",
-                    call.input
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                )
-            } else {
-                format!("process:{action}")
-            }
+fn session_permission_key(
+    call: &ToolCall,
+    root: &Path,
+    permissions: &SessionPermissions,
+    boundary: Boundary,
+) -> String {
+    let mut input = call.input.clone();
+    if (call.name == "bash" || (call.name == "process" && input["action"] == "start"))
+        && let Some(args) = input.as_object_mut()
+    {
+        // These fields describe the requested approval but do not affect execution.
+        args.remove("justification");
+        args.remove("prefixRule");
+        if args
+            .get("sandboxPermissions")
+            .is_some_and(|value| value == "use_default")
+        {
+            args.remove("sandboxPermissions");
         }
-        "subagent" => format!(
-            "subagent:{}",
-            call.input
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("start")
-        ),
-        _ => call.name.clone(),
     }
+    input.sort_all_objects();
+    grant_key("exact", &call.name, root, permissions, boundary, &input)
+}
+
+fn grant_key(
+    kind: &str,
+    tool: &str,
+    root: &Path,
+    permissions: &SessionPermissions,
+    boundary: Boundary,
+    scope: &impl serde::Serialize,
+) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    // Keep full arguments out of the in-memory cache and encode the working
+    // directory losslessly, including paths that are not UTF-8.
+    let encoded = serde_json::to_vec(&(
+        tool,
+        root.as_os_str().as_encoded_bytes(),
+        permissions.effective_axes(),
+        permissions.plan.is_active(),
+        permissions.sandbox_active,
+        boundary,
+        scope,
+    ))
+    .expect("approval scope can be encoded as JSON");
+    let mut key = format!("{kind}:");
+    for byte in Sha256::digest(encoded).iter() {
+        write!(key, "{byte:02x}").expect("write approval key");
+    }
+    key
 }
 
 fn is_mcp_resource_tool(name: &str) -> bool {
@@ -4186,6 +4192,7 @@ mod tool_alignment_tests {
         let reviewer = FixedReviewer(ReviewDecision::Allow);
         let authorized = authorize(
             &review_call(),
+            Path::new("."),
             &mut permissions,
             None,
             &mut allowed,
@@ -4204,6 +4211,7 @@ mod tool_alignment_tests {
         let reviewer = FixedReviewer(ReviewDecision::Ask);
         let error = match authorize(
             &review_call(),
+            Path::new("."),
             &mut permissions,
             None,
             &mut HashSet::new(),
@@ -4224,6 +4232,7 @@ mod tool_alignment_tests {
         let reviewer = FixedReviewer(ReviewDecision::Deny);
         let error = match authorize(
             &review_call(),
+            Path::new("."),
             &mut permissions,
             None,
             &mut HashSet::new(),
@@ -4243,6 +4252,7 @@ mod tool_alignment_tests {
         let mut permissions = review_permissions();
         let error = match authorize(
             &review_call(),
+            Path::new("."),
             &mut permissions,
             None,
             &mut HashSet::new(),
@@ -4329,6 +4339,7 @@ mod tool_alignment_tests {
         );
         let error = match authorize(
             &tool_call("write", json!({ "path": "@~/x", "content": "x" })),
+            Path::new("."),
             &mut permissions,
             None,
             &mut HashSet::new(),
@@ -5171,6 +5182,7 @@ mod tool_alignment_tests {
         let mut allowed = HashSet::new();
         authorize(
             &tool_call("read", json!({"path": "src/main.rs"})),
+            Path::new("."),
             &mut permissions,
             None,
             &mut allowed,
@@ -5181,6 +5193,7 @@ mod tool_alignment_tests {
         .expect("read is allowed in plan mode");
         authorize(
             &tool_call("exit_plan_mode", json!({"plan": "1. Wire it"})),
+            Path::new("."),
             &mut permissions,
             None,
             &mut allowed,
@@ -5194,6 +5207,7 @@ mod tool_alignment_tests {
             let mut plan_permissions = permissions.clone();
             let error = match authorize(
                 &tool_call(name, json!({"path": "src/main.rs", "command": "true"})),
+                Path::new("."),
                 &mut plan_permissions,
                 None,
                 &mut HashSet::new(),
@@ -5238,6 +5252,7 @@ mod tool_alignment_tests {
                 let mut permissions = test_permissions(mode);
                 authorize(
                     &tool_call(name, json!({})),
+                    Path::new("."),
                     &mut permissions,
                     None,
                     &mut allowed,
@@ -5260,6 +5275,7 @@ mod tool_alignment_tests {
                 let mut permissions = test_permissions(mode);
                 let error = match authorize(
                     &tool_call(name, json!({})),
+                    Path::new("."),
                     &mut permissions,
                     None,
                     &mut HashSet::new(),
@@ -5300,6 +5316,7 @@ mod tool_alignment_tests {
         );
         let error = match authorize(
             &call,
+            Path::new("."),
             &mut permissions,
             None,
             &mut HashSet::new(),
@@ -5329,6 +5346,7 @@ mod tool_alignment_tests {
         });
         authorize(
             &call,
+            Path::new("."),
             &mut permissions,
             Some(&client),
             &mut HashSet::new(),
@@ -5362,6 +5380,7 @@ mod tool_alignment_tests {
             let mut permissions = test_permissions(PermissionMode::Allow);
             let error = match authorize(
                 &tool_call(name, input),
+                Path::new("."),
                 &mut permissions,
                 None,
                 &mut HashSet::new(),
@@ -5386,6 +5405,7 @@ mod tool_alignment_tests {
         let mut permissions = test_permissions(PermissionMode::Ask);
         let error = match authorize(
             &tool_call("future_tool", json!({})),
+            Path::new("."),
             &mut permissions,
             None,
             &mut allowed,
@@ -5498,6 +5518,7 @@ mod tool_alignment_tests {
         );
         authorize(
             &initial,
+            Path::new("."),
             &mut permissions,
             Some(&client),
             &mut allowed,
@@ -5511,6 +5532,7 @@ mod tool_alignment_tests {
         let similar = tool_call("bash", json!({"command": "cargo test --locked"}));
         authorize(
             &similar,
+            Path::new("."),
             &mut permissions,
             None,
             &mut allowed,
@@ -5534,6 +5556,7 @@ mod tool_alignment_tests {
             assert!(
                 authorize(
                     &different,
+                    Path::new("."),
                     &mut permissions,
                     None,
                     &mut allowed,
@@ -5552,6 +5575,7 @@ mod tool_alignment_tests {
         assert!(
             authorize(
                 &similar,
+                Path::new("."),
                 &mut permissions,
                 None,
                 &mut allowed,
@@ -5581,6 +5605,7 @@ mod tool_alignment_tests {
         let terminate = tool_call("process", json!({"action": "terminate", "sessionId": "x"}));
         authorize(
             &terminate,
+            Path::new("."),
             &mut permissions,
             Some(&client),
             &mut allowed,
@@ -5590,10 +5615,10 @@ mod tool_alignment_tests {
         .await
         .unwrap();
         responder.await.unwrap();
-        assert_eq!(allowed, HashSet::from([session_permission_key(&terminate)]));
-        let start = tool_call("process", json!({"action": "start", "command": "true"}));
-        let error = match authorize(
-            &start,
+        assert_eq!(allowed.len(), 1);
+        authorize(
+            &terminate,
+            Path::new("."),
             &mut permissions,
             None,
             &mut allowed,
@@ -5601,14 +5626,81 @@ mod tool_alignment_tests {
             None,
         )
         .await
-        {
-            Ok(_) => panic!("process start reused the terminate grant"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("requires permission"),
-            "authorization error was {error:?}"
+        .unwrap();
+        for different in [
+            tool_call("process", json!({"action": "terminate", "sessionId": "y"})),
+            tool_call("process", json!({"action": "start", "command": "true"})),
+        ] {
+            let error = authorize(
+                &different,
+                Path::new("."),
+                &mut permissions,
+                None,
+                &mut allowed,
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .err()
+            .expect("changed process call must ask again");
+            assert!(
+                error.to_string().contains("requires permission"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_session_grant_binds_working_directory_and_execution_boundary() {
+        let mut permissions = test_permissions(PermissionMode::Ask);
+        let call = tool_call("bash", json!({"command": "echo approved"}));
+        let mut allowed = HashSet::from([session_permission_key(
+            &call,
+            Path::new("workspace"),
+            &permissions,
+            Boundary::SandboxUnavailable,
+        )]);
+        let cancellation = CancellationToken::new();
+        authorize(
+            &call,
+            Path::new("workspace"),
+            &mut permissions,
+            None,
+            &mut allowed,
+            &cancellation,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let escalated = tool_call(
+            "bash",
+            json!({
+                "command": "echo approved",
+                "sandboxPermissions": "require_escalated",
+                "justification": "run on the host"
+            }),
         );
+        let tty = tool_call("bash", json!({"command": "echo approved", "tty": true}));
+        for (different, root) in [
+            (&call, Path::new("another-workspace")),
+            (&escalated, Path::new("workspace")),
+            (&tty, Path::new("workspace")),
+        ] {
+            assert!(
+                authorize(
+                    different,
+                    root,
+                    &mut permissions,
+                    None,
+                    &mut allowed,
+                    &cancellation,
+                    None,
+                )
+                .await
+                .is_err()
+            );
+        }
     }
 }
 

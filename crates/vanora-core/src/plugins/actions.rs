@@ -165,6 +165,10 @@ impl PluginActions {
             input,
             arguments_error: None,
         };
+        let root = self
+            .workspace
+            .local_root()
+            .ok_or_else(|| invalid("plugin actions require a local workspace"))?;
         let mut permissions = self.permissions.clone();
         // `authorize` may await an interactive decision. Clone the approval
         // set instead of holding a non-Send std::sync guard across that await.
@@ -175,6 +179,7 @@ impl PluginActions {
             .clone();
         let authorized = match tools::authorize(
             &call,
+            &root,
             &mut permissions,
             self.interaction.as_ref(),
             &mut allowed,
@@ -195,10 +200,6 @@ impl PluginActions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(allowed);
-        let root = self
-            .workspace
-            .local_root()
-            .ok_or_else(|| invalid("plugin actions require a local workspace"))?;
         let mut emit = |_event: crate::AgentEvent| Ok(());
         let result = tools::execute_parallel_tool(
             authorized,

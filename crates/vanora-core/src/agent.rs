@@ -2095,6 +2095,7 @@ async fn run_prompt_inner(
                     let started_at = Instant::now();
                     let search = match tools::authorize(
                         call,
+                        tool_dir,
                         permissions,
                         interaction,
                         session_allowed_tools,
@@ -2935,6 +2936,7 @@ where
             _ = cancellation.cancelled() => None,
             result = tools::authorize(
                 call,
+                tool_dir,
                 permissions,
                 interaction,
                 session_allowed_tools,

@@ -1459,6 +1459,7 @@ async fn run_cell<S: CellEventSink>(
                     }
                     result = tools::authorize(
                         &nested_call,
+                        &job.root,
                         &mut job.permissions,
                         job.interaction.as_ref(),
                         &mut job.session_allowed_tools,
