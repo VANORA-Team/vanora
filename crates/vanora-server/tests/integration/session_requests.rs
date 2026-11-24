@@ -27,6 +27,70 @@ const SELECTED_TEXT: &str = "Explain the selected draft.";
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn path_completion_uses_the_attached_workspace_for_writers_only() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let startup = directory.path();
+    let workspace = startup.join("work");
+    fs::create_dir(&workspace).expect("create session workspace");
+    fs::write(workspace.join("topic notes.txt"), "").expect("write session file");
+    fs::write(startup.join("topic unrelated.txt"), "").expect("write startup file");
+    let store = SessionStore::project(startup);
+    let id = common::saved_session(&store, &workspace, MODEL).to_string();
+    let other_id = common::saved_session(&store, startup, MODEL).to_string();
+
+    let server = TestServer::start(
+        startup,
+        test_config(startup, MODEL, ThinkingSelection::Unspecified),
+    )
+    .await;
+    let owner = server.client(OWNER_TOKEN);
+    let expected = [vanora_protocol::WorkspacePathCompletion {
+        path: "./topic notes.txt".to_owned(),
+        is_directory: false,
+    }];
+    assert_eq!(
+        owner
+            .complete_workspace_paths(&id, "./topic n")
+            .await
+            .unwrap(),
+        expected
+    );
+    assert!(
+        owner
+            .complete_workspace_paths(&id, "../topic")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let full = owner
+        .create_session_grant(&id, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let writer = server.client(&full.bearer_token);
+    assert_eq!(
+        writer
+            .complete_workspace_paths(&id, "./topic n")
+            .await
+            .unwrap(),
+        expected
+    );
+    expect_http(
+        writer.complete_workspace_paths(&other_id, "").await,
+        403,
+        None,
+    );
+
+    let view = owner
+        .create_session_grant(&id, RemoteGrantPermission::View)
+        .await
+        .unwrap();
+    let viewer = server.client(&view.bearer_token);
+    expect_http(viewer.complete_workspace_paths(&id, "").await, 403, None);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn replays_session_requests_across_connections_and_restart() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let store = SessionStore::project(directory.path());

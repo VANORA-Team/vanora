@@ -416,6 +416,7 @@ by route.
 | `GET` | `/v2/sessions/{session_id}/history` | Owner or matching grant | Read the saved ancestors preceding an entry. |
 | `PATCH` | `/v2/sessions/{session_id}` | Owner or paired device | Rename a session using `{"name":"…"}`. |
 | `DELETE` | `/v2/sessions/{session_id}` | Owner or paired device | Delete a saved session after clients detach and active work settles. |
+| `GET` | `/v2/sessions/{session_id}/path-completions?prefix=…` | Owner, paired device, or matching full grant | Complete relative paths in the session workspace. |
 | `GET` | `/v2/sessions/{session_id}/export.html` | Owner or matching grant | Download the saved session tree as a standalone HTML attachment. |
 | `GET` | `/v2/sessions/{session_id}/export.jsonl` | Owner or paired device | Download the saved session in Vanora's native JSONL format. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
@@ -801,6 +802,15 @@ An archived session returns `409 session_archived` until restored. Using a
 grant for another session returns `403`. A revoked or expired grant returns
 `401` on the next request. The server rechecks the grant after reading the
 snapshot and before streaming. An authorized transfer can finish once started.
+
+## Path completion
+
+Remote TUI tabs request candidates from the attached Core for `@path` and
+Tab completion. The `prefix` parameter is a workspace-relative path without
+the editor's `@` marker or quotes. The response contains up to 20 objects with
+a relative `path` and an `isDirectory` flag. Local and remote completions use
+the same Core ranking, ignore rules, and workspace walk. View-only
+grants cannot request candidates.
 
 ## Team and workflow views
 

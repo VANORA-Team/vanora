@@ -650,6 +650,14 @@ impl Projection {
 }
 
 impl SessionReadHandle {
+    /// Complete a path relative to this session's actual working directory.
+    pub async fn complete_workspace_paths(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<vanora_protocol::WorkspacePathCompletion>> {
+        crate::complete_workspace_paths(&self.working_directory, prefix).await
+    }
+
     /// Whether the agent is currently running manual or automatic compaction.
     pub fn is_compacting(&self) -> bool {
         self.compaction_active.load(Ordering::Acquire)

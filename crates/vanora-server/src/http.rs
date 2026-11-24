@@ -307,6 +307,10 @@ async fn serve_inner(
             get(session_history::get_older_page),
         )
         .route(
+            "/v2/sessions/{session_id}/path-completions",
+            get(get_path_completions),
+        )
+        .route(
             "/v2/sessions/{session_id}/export.html",
             get(session_export::download_html),
         )
@@ -790,6 +794,35 @@ impl IntoResponse for SessionHttpError {
             Self::Access(error) => session_access_error_response(error),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct PathCompletionQuery {
+    #[serde(default)]
+    prefix: String,
+}
+
+async fn get_path_completions(
+    State(state): State<ServerState>,
+    Path(raw_session_id): Path<String>,
+    Query(query): Query<PathCompletionQuery>,
+    headers: HeaderMap,
+) -> Result<Response, SessionHttpError> {
+    let principal = authenticate(&headers, &state)?;
+    if matches!(&principal, AuthenticatedPrincipal::Grant { grant, .. }
+        if grant.permission == SessionGrantPermission::View)
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let session = attach_http_session(&state, &principal, &raw_session_id).await?;
+    let items = session
+        .session_reader
+        .complete_workspace_paths(&query.prefix)
+        .await;
+    recheck_session_grant(&principal, session.session_id(), &state.grants)?;
+    ensure_active_saved_session(&state.sessions, session.session_id())?;
+    let items = items.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(items)).into_response())
 }
 
 async fn get_session_snapshot(

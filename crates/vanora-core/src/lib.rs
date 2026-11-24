@@ -27,6 +27,7 @@ mod model_config;
 mod model_scope;
 mod model_selection;
 pub mod notification;
+mod path_completion;
 pub mod permissions;
 mod persistence;
 pub mod pi_events;
@@ -142,6 +143,7 @@ pub use notification::{
     TaskCompletionNotification, TaskCompletionNotificationMode, TaskCompletionOutcome,
     notify_task_completion, task_completion_notification,
 };
+pub use path_completion::complete_workspace_paths;
 pub use persistence::*;
 pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTemplates};
 pub use provider::login::{

@@ -28,7 +28,7 @@ use tokio_tungstenite::{
 use vanora_protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    SessionArchiveResponse, SessionListItem, serialized_json_size,
+    SessionArchiveResponse, SessionListItem, WorkspacePathCompletion, serialized_json_size,
 };
 
 mod coordinator;
@@ -371,6 +371,19 @@ impl RemoteServerClient {
         let url = self.endpoint(&["v2", "sessions", session_id])?;
         self.send_request(self.http.delete(url)).await?;
         Ok(())
+    }
+
+    /// Read path candidates from the attached session's workspace.
+    pub async fn complete_workspace_paths(
+        &self,
+        session_id: &str,
+        prefix: &str,
+    ) -> Result<Vec<WorkspacePathCompletion>> {
+        let mut url = self.endpoint(&["v2", "sessions", session_id, "path-completions"])?;
+        url.query_pairs_mut().append_pair("prefix", prefix);
+        self.get_json(self.http.get(url))
+            .await
+            .context("complete paths on the Vanora Core host")
     }
 
     /// Archive a session using the server's owner bearer token.

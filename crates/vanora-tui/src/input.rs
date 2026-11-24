@@ -1632,10 +1632,19 @@ fn prompt_command_argument_suggestions(
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum PathAutocompleteSource {
+    Local(PathBuf),
+    Remote {
+        client: RemoteServerClient,
+        session_id: String,
+    },
+}
+
 pub(crate) fn schedule_prompt_autocomplete(
     app: &mut App,
     tab_id: usize,
-    root: Option<PathBuf>,
+    path_source: Option<PathAutocompleteSource>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     explicit_tab: bool,
 ) {
@@ -1694,8 +1703,8 @@ pub(crate) fn schedule_prompt_autocomplete(
             prompt_command_argument_suggestions(command, preceding, &key.prefix, app)
         }
         PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
-            if let Some(root) = root {
-                schedule_prompt_path_autocomplete(app, tab_id, root, event_tx, explicit_tab, key);
+            if let Some(source) = path_source {
+                schedule_prompt_path_autocomplete(app, tab_id, source, event_tx, explicit_tab, key);
             }
             return;
         }
@@ -1709,7 +1718,7 @@ pub(crate) fn schedule_prompt_autocomplete(
 fn schedule_prompt_path_autocomplete(
     app: &mut App,
     tab_id: usize,
-    root: PathBuf,
+    source: PathAutocompleteSource,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     explicit_tab: bool,
     key: PromptAutocompleteKey,
@@ -1721,7 +1730,7 @@ fn schedule_prompt_path_autocomplete(
         if !explicit_tab {
             time::sleep(Duration::from_millis(20)).await;
         }
-        let items = prompt_path_suggestions(&root, &key).await;
+        let items = prompt_path_suggestions(&source, &key).await;
         let _ = event_tx.send((
             tab_id,
             UiEvent::PromptAutocompleteResults {
@@ -1735,50 +1744,10 @@ fn schedule_prompt_path_autocomplete(
     app.prompt_autocomplete_task = Some(task.abort_handle());
 }
 
-/// How long one workspace walk serves path completions.
-///
-/// Typing a path walks the tree for every character otherwise: the walk is capped at 20,000
-/// entries, which is seconds of filesystem work in a large repository. The window is short because
-/// the user is usually still typing the same path, and a new file shows up on the next walk.
-const PATH_SUGGESTION_TTL: Duration = Duration::from_secs(2);
-
-/// The entries the last path completion walked, kept so a keystroke filters them again instead of
-/// walking the tree again.
-static PATH_SUGGESTIONS: Mutex<Option<PathSuggestionCache>> = Mutex::new(None);
-
-struct PathSuggestionCache {
-    root: PathBuf,
-    walked_at: Instant,
-    /// Relative path and whether it is a directory, in walk order.
-    entries: Arc<Vec<(String, bool)>>,
-}
-
-fn cached_path_entries(root: &Path) -> Option<Arc<Vec<(String, bool)>>> {
-    let cache = PATH_SUGGESTIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cache = cache.as_ref()?;
-    (cache.root == root && cache.walked_at.elapsed() < PATH_SUGGESTION_TTL)
-        .then(|| Arc::clone(&cache.entries))
-}
-
-fn store_path_entries(root: &Path, entries: Arc<Vec<(String, bool)>>) {
-    *PATH_SUGGESTIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PathSuggestionCache {
-        root: root.to_path_buf(),
-        walked_at: Instant::now(),
-        entries,
-    });
-}
-
 async fn prompt_path_suggestions(
-    root: &Path,
+    source: &PathAutocompleteSource,
     key: &PromptAutocompleteKey,
 ) -> Vec<PromptAutocompleteItem> {
-    const MAX_WALK_ENTRIES: usize = 20_000;
-    const MAX_SUGGESTIONS: usize = 20;
-
     let (raw_query, is_quoted, at_prefix, quote) = match &key.context {
         PromptAutocompleteContext::Path => {
             if let Some(query) = key.prefix.strip_prefix("@\"") {
@@ -1801,143 +1770,52 @@ async fn prompt_path_suggestions(
         PromptAutocompleteContext::SlashCommand
         | PromptAutocompleteContext::CommandArgument { .. } => return Vec::new(),
     };
-    if raw_query.starts_with('/') || raw_query.starts_with('~') {
-        return Vec::new();
-    }
-
-    let (display_base, search_base, name_query) =
-        if let Some((directory, name)) = raw_query.rsplit_once('/') {
-            let display_base = format!("{directory}/");
-            let search_base = display_base.trim_start_matches("./").to_owned();
-            (display_base, search_base, name.to_owned())
-        } else {
-            (String::new(), String::new(), raw_query.to_owned())
-        };
-    if PathBuf::from(&search_base).components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        )
-    }) {
-        return Vec::new();
-    }
-
-    let entries = match cached_path_entries(root) {
-        Some(entries) => entries,
-        None => {
-            let workspace_path = ToolPath::new(root.to_string_lossy().into_owned());
-            let walk = match LocalToolFileSystem::default()
-                .walk_entries(&workspace_path, MAX_WALK_ENTRIES)
-                .await
-            {
-                Ok(walk) => walk,
-                Err(_) => return Vec::new(),
-            };
-            let entries = Arc::new(
-                walk.entries
-                    .into_iter()
-                    .map(|entry| (entry.relative_path, entry.is_directory))
-                    .collect::<Vec<_>>(),
-            );
-            store_path_entries(root, Arc::clone(&entries));
-            entries
+    let candidates = match source {
+        PathAutocompleteSource::Local(root) => {
+            vanora_core::complete_workspace_paths(root, raw_query).await
+        }
+        PathAutocompleteSource::Remote { client, session_id } => {
+            client.complete_workspace_paths(session_id, raw_query).await
         }
     };
-    let query_lower = name_query.to_lowercase();
-    let query_is_case_sensitive = name_query.chars().any(char::is_uppercase);
-    let base_prefix = if search_base.is_empty() {
-        String::new()
-    } else if search_base.ends_with('/') {
-        search_base.clone()
-    } else {
-        format!("{search_base}/")
-    };
-    let mut matches = Vec::new();
-    for (relative_path, is_directory) in entries.iter() {
-        let Some(relative_path) = relative_path.strip_prefix(&base_prefix) else {
-            continue;
-        };
-        if relative_path.is_empty() {
-            continue;
-        }
-        let basename = relative_path.rsplit('/').next().unwrap_or(relative_path);
-        let matches_query = if query_is_case_sensitive {
-            basename.contains(&name_query)
-        } else {
-            basename.to_lowercase().contains(&query_lower)
-        };
-        if !query_lower.is_empty() && !matches_query {
-            continue;
-        }
-
-        let lower_name = basename.to_lowercase();
-        let score = (if query_lower.is_empty() {
-            1
-        } else if lower_name == query_lower {
-            100
-        } else if lower_name.starts_with(&query_lower) {
-            80
-        } else if lower_name.contains(&query_lower) {
-            50
-        } else if relative_path.to_lowercase().contains(&query_lower) {
-            30
-        } else {
-            0
-        }) + if *is_directory { 10 } else { 0 };
-        let display_path = format!("{display_base}{relative_path}");
-        let depth = relative_path.matches('/').count();
-        matches.push((
-            score,
-            depth,
-            display_path.len(),
-            display_path,
-            basename.to_owned(),
-            *is_directory,
-        ));
-    }
-    matches.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| left.1.cmp(&right.1))
-            .then_with(|| left.2.cmp(&right.2))
-            .then_with(|| left.3.cmp(&right.3))
-    });
-
-    matches
+    candidates
+        .unwrap_or_default()
         .into_iter()
-        .take(MAX_SUGGESTIONS)
-        .map(|(_, _, _, display_path, basename, is_directory)| {
-            let completion_path = if is_directory {
-                format!("{display_path}/")
-            } else {
-                display_path.clone()
-            };
-            let needs_quotes =
-                is_quoted || completion_path.chars().any(prompt_autocomplete_separator);
-            let path_value = if needs_quotes {
-                format!("{quote}{completion_path}{quote}")
-            } else {
-                completion_path
-            };
-            let value = if at_prefix {
-                format!("@{path_value}")
-            } else {
-                path_value
-            };
-            PromptAutocompleteItem {
-                value,
-                label: if is_directory {
-                    format!("{basename}/")
+        .map(
+            |vanora_protocol::WorkspacePathCompletion {
+                 path: display_path,
+                 is_directory,
+             }| {
+                let basename = display_path.rsplit('/').next().unwrap_or(&display_path);
+                let completion_path = if is_directory {
+                    format!("{display_path}/")
                 } else {
-                    basename
-                },
-                description: display_path,
-                is_directory,
-            }
-        })
+                    display_path.clone()
+                };
+                let needs_quotes =
+                    is_quoted || completion_path.chars().any(prompt_autocomplete_separator);
+                let path_value = if needs_quotes {
+                    format!("{quote}{completion_path}{quote}")
+                } else {
+                    completion_path
+                };
+                let value = if at_prefix {
+                    format!("@{path_value}")
+                } else {
+                    path_value
+                };
+                PromptAutocompleteItem {
+                    value,
+                    label: if is_directory {
+                        format!("{basename}/")
+                    } else {
+                        basename.to_owned()
+                    },
+                    description: display_path,
+                    is_directory,
+                }
+            },
+        )
         .collect()
 }
 
@@ -4976,20 +4854,23 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
 }
 
 #[cfg(test)]
-mod path_suggestion_cache_tests {
+mod path_suggestion_tests {
     use super::*;
 
-    #[test]
-    fn the_walk_serves_every_completion_of_the_same_root() {
-        let root = std::env::temp_dir().join("vanora-path-suggestion-cache");
-        store_path_entries(&root, Arc::new(vec![("src/lib.rs".to_owned(), false)]));
-
-        let served = cached_path_entries(&root).expect("the root that was just walked is cached");
-        assert_eq!(served.as_ref(), &vec![("src/lib.rs".to_owned(), false)]);
-        assert!(
-            cached_path_entries(&root.join("elsewhere")).is_none(),
-            "another workspace walks its own tree"
-        );
+    #[tokio::test]
+    async fn path_completion_preserves_quoted_mentions_and_directory_suffixes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        std::fs::create_dir(root.join("notes folder"))?;
+        let source = PathAutocompleteSource::Local(root);
+        let prompt = "@\"notes ";
+        let key = extract_prompt_at_prefix(prompt, prompt.len()).expect("quoted path mention");
+        let items = prompt_path_suggestions(&source, &key).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value, "@\"notes folder/\"");
+        assert_eq!(items[0].label, "notes folder/");
+        assert!(items[0].is_directory);
+        Ok(())
     }
 }
 

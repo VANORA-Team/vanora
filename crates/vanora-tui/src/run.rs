@@ -1,6 +1,22 @@
 use super::*;
 use crate::slash_commands::{CommandAccess, CommandContext, PromptSubmission, SubmissionOutcome};
 
+fn prompt_path_source(tab: &Tab, hosts: &hosts::Hosts) -> Option<PathAutocompleteSource> {
+    match hosts.mode(tab) {
+        SessionMode::Local(_) => tab
+            .autocomplete_root
+            .clone()
+            .map(PathAutocompleteSource::Local),
+        SessionMode::Remote(remote) if !remote.access.is_view_only() => {
+            Some(PathAutocompleteSource::Remote {
+                client: remote.client.clone(),
+                session_id: tab.remote_session_id.clone()?,
+            })
+        }
+        SessionMode::Remote(_) => None,
+    }
+}
+
 /// The most worker events one loop iteration applies before it reads terminal input
 /// again. Codex applies one event per select; a bounded batch keeps the per-iteration
 /// poll work amortized while a burst still cannot hold a key back for longer than the
@@ -979,14 +995,8 @@ async fn run_with_args(
             if tab.app.pending_paste_autocomplete {
                 tab.app.pending_paste_autocomplete = false;
                 let tab_id = tab.id;
-                let autocomplete_root = tab.autocomplete_root.clone();
-                schedule_prompt_autocomplete(
-                    &mut tab.app,
-                    tab_id,
-                    autocomplete_root,
-                    &event_tx,
-                    false,
-                );
+                let path_source = prompt_path_source(tab, &hosts);
+                schedule_prompt_autocomplete(&mut tab.app, tab_id, path_source, &event_tx, false);
                 // Scheduling can drop the menu and rewrite the prompt row, so a
                 // frame with that state has to be painted even though no key or
                 // worker event caused it.
@@ -1234,7 +1244,7 @@ async fn run_with_args(
                         editor_width(&tabs[active_tab].app, width),
                     );
                     let tab_id = tabs[active_tab].id;
-                    let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
+                    let path_source = prompt_path_source(&tabs[active_tab], &hosts);
                     let host_action = hosts::handle_picker_key(&mut tabs[active_tab].app, key);
                     let login_handled =
                         host_action.is_none() && login::handle_key(&mut tabs[active_tab].app, key);
@@ -1268,7 +1278,7 @@ async fn run_with_args(
                                 &key.context,
                                 PromptAutocompleteContext::Path
                                     | PromptAutocompleteContext::FilePath
-                            ) || autocomplete_root.is_some()
+                            ) || path_source.is_some()
                         });
                     let action = if let Some(action) = host_action {
                         action
@@ -1280,7 +1290,7 @@ async fn run_with_args(
                         schedule_prompt_autocomplete(
                             &mut tabs[active_tab].app,
                             tab_id,
-                            autocomplete_root.clone(),
+                            path_source.clone(),
                             &event_tx,
                             true,
                         );
@@ -1295,7 +1305,7 @@ async fn run_with_args(
                         schedule_prompt_autocomplete(
                             &mut tabs[active_tab].app,
                             tab_id,
-                            autocomplete_root,
+                            path_source,
                             &event_tx,
                             false,
                         );
@@ -3009,11 +3019,11 @@ async fn run_with_args(
                     let inserted_prompt = route_bracketed_paste(&mut tabs[active_tab].app, &text);
                     if inserted_prompt {
                         let tab_id = tabs[active_tab].id;
-                        let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
+                        let path_source = prompt_path_source(&tabs[active_tab], &hosts);
                         schedule_prompt_autocomplete(
                             &mut tabs[active_tab].app,
                             tab_id,
-                            autocomplete_root,
+                            path_source,
                             &event_tx,
                             false,
                         );

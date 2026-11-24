@@ -758,6 +758,14 @@ pub struct RpcSessionState {
     pub permission: Option<PermissionSettings>,
 }
 
+/// A path relative to the active session's workspace, with no file contents.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePathCompletion {
+    pub path: String,
+    pub is_directory: bool,
+}
+
 /// Persisted session metadata for a server's session-list response.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
