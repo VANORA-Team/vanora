@@ -54,7 +54,9 @@ The `/permissions` presets expand into both axes and the automatic-review flag:
 and explicit values win over `--permission-preset` and `--permission-mode`.
 Axes that match no preset are labelled `custom`. Plan mode narrows only the
 sandbox mode to `read-only` and restores the saved mode when it ends; the
-approval policy is unchanged.
+approval policy is unchanged. Explicit ask rules can restrict an otherwise
+allowed operation. Plan mode and read-only restrictions still deny mutations,
+and a `never` policy denies a call if a rule requires approval.
 
 ## Commands
 

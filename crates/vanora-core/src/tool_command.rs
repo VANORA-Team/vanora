@@ -81,8 +81,6 @@ pub enum SandboxPermissions {
     UseDefault,
     /// Run outside the sandbox after an approval.
     RequireEscalated,
-    /// Run outside the sandbox with additional permissions after an approval.
-    WithAdditionalPermissions,
 }
 
 /// One shell command and the executor-local working directory it should use.

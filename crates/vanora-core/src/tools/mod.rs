@@ -1856,10 +1856,10 @@ pub(crate) async fn authorize(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<AuthorizedCall> {
-    if sandbox_permissions(&call.input) == Some("with_additional_permissions") {
-        bail!(
-            "sandboxPermissions \"with_additional_permissions\" is not supported by this sandbox"
-        );
+    if call.input.get("sandboxPermissions").is_some()
+        && matches!(call.name.as_str(), "bash" | "process")
+    {
+        sandbox_permissions_arg(&call.input)?;
     }
     if call.name == "exit_plan_mode" {
         let permission_call = PermissionCall::new(&call.name, &call.input);
@@ -1880,6 +1880,9 @@ pub(crate) async fn authorize(
             bail!("denied by permission rule {rule}");
         }
         if permissions.rules.ask_match(&permission_call).is_some() {
+            if !permissions.effective_axes().approval.asks_for_approval() {
+                bail!("an ask rule matches this tool; the approval policy is `never`");
+            }
             let key = session_permission_key(call);
             return request_permission(
                 call,
@@ -3894,10 +3897,12 @@ fn sandbox_permissions_arg(input: &Value) -> Result<SandboxPermissions> {
     match input.get("sandboxPermissions").and_then(Value::as_str) {
         None | Some("use_default") => Ok(SandboxPermissions::UseDefault),
         Some("require_escalated") => Ok(SandboxPermissions::RequireEscalated),
-        Some("with_additional_permissions") => Ok(SandboxPermissions::WithAdditionalPermissions),
-        Some(other) => bail!(
-            "sandboxPermissions must be use_default, require_escalated, or with_additional_permissions; got {other:?}"
+        Some("with_additional_permissions") => bail!(
+            "sandboxPermissions \"with_additional_permissions\" is not supported by this sandbox"
         ),
+        Some(other) => {
+            bail!("sandboxPermissions must be use_default or require_escalated; got {other:?}")
+        }
     }
 }
 

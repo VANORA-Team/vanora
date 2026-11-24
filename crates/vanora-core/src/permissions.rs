@@ -1252,21 +1252,15 @@ pub trait AutoReviewer: Send + Sync {
 ///
 /// The checks run in this order:
 ///
-/// 1. A [`Boundary::ProtectedPath`] report or a protected call path is denied
-///    outright; no rule reopens it.
-/// 2. Deny rules.
-/// 3. Ask rules.
-/// 4. Plan mode: read-only and state tools stay available; shell commands are
-///    allowed only inside an active read-only sandbox; file writes, subagents,
-///    MCP calls, and unclassified tools are denied.
-/// 5. Read-only and state tools, which are always allowed.
-/// 6. Full access, which has no confinement to leave and allows the rest.
-/// 7. The sandbox mode: a read-only sandbox denies file writes.
-/// 8. The `never` approval policy, which refuses a call that would leave the
-///    confinement before allow rules can grant it.
-/// 9. Allow rules, which take effect before any preset approval.
-/// 10. The approval policy for a call that would leave the confinement:
-///     `on-request` asks (or reviews).
+/// 1. Protected paths and deny rules always win.
+/// 2. Plan mode, read-only filesystem, and the never-ask policy block calls
+///    that would exceed their bounds before an ask or allow rule is considered.
+/// 3. Ask rules require approval where the current policy permits asking.
+/// 4. Plan mode permits its remaining read-only and state operations.
+/// 5. Read-only tools, state tools, and tools in full-access mode are allowed.
+/// 6. Allow rules may authorize calls inside the current policy.
+/// 7. The sandbox boundary decides whether other calls are allowed, reviewed,
+///    or presented to the user.
 pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Decision {
     let capability = classify_tool(call.name, call.input);
 
@@ -1286,26 +1280,45 @@ pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Dec
         return Decision::deny(format!("denied by permission rule {rule}"));
     }
 
-    if let Some(rule) = context.rules.ask_match(call) {
-        return Decision::ask(format!("permission rule {rule} requires approval"));
-    }
-
-    if context.plan_active {
-        return match capability {
-            ToolCapability::ReadOnly | ToolCapability::State => Decision::allow("read-only tool"),
+    let plan_allowance = if context.plan_active {
+        match capability {
+            ToolCapability::ReadOnly | ToolCapability::State => Some("read-only tool"),
             ToolCapability::Shell
                 if context.sandbox_active && context.boundary == Boundary::InsideSandbox =>
             {
-                Decision::allow("shell is confined by the read-only sandbox")
+                Some("shell is confined by the read-only sandbox")
             }
             ToolCapability::Shell => {
-                Decision::deny("plan mode requires a read-only sandbox for shell commands")
+                return Decision::deny("plan mode requires a read-only sandbox for shell commands");
             }
             ToolCapability::FileWrite
             | ToolCapability::Subagent
             | ToolCapability::Mcp
-            | ToolCapability::Other => Decision::deny("plan mode only allows read-only tools"),
+            | ToolCapability::Other => {
+                return Decision::deny("plan mode only allows read-only tools");
+            }
+        }
+    } else {
+        None
+    };
+
+    if context.axes.sandbox_mode == SandboxMode::ReadOnly && capability == ToolCapability::FileWrite
+    {
+        return Decision::deny("the read-only sandbox denies file writes");
+    }
+
+    if let Some(rule) = context.rules.ask_match(call) {
+        let reason = format!("permission rule {rule} requires approval");
+        return match context.axes.approval {
+            ApprovalPolicy::OnRequest => Decision::ask(reason),
+            ApprovalPolicy::Never => {
+                Decision::deny(format!("{reason}; the approval policy is `never`"))
+            }
         };
+    }
+
+    if let Some(reason) = plan_allowance {
+        return Decision::allow(reason);
     }
 
     if matches!(capability, ToolCapability::ReadOnly | ToolCapability::State) {
@@ -1316,14 +1329,6 @@ pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Dec
         return Decision::allow("full access");
     }
 
-    if context.axes.sandbox_mode == SandboxMode::ReadOnly && capability == ToolCapability::FileWrite
-    {
-        return Decision::deny("the read-only sandbox denies file writes");
-    }
-
-    // An allow rule is a standing grant for one call, not a way around the
-    // approval policy: `never` still refuses anything that leaves its
-    // confinement.
     if context.axes.approval == ApprovalPolicy::Never && context.boundary != Boundary::InsideSandbox
     {
         return Decision::deny(format!(
@@ -1789,7 +1794,7 @@ mod tests {
             }"#,
         );
         let ctx = context(
-            PermissionPreset::FullAccess,
+            PermissionPreset::AskForApproval,
             Boundary::OutsideSandbox,
             &ask_and_allow,
         );
@@ -2113,7 +2118,8 @@ mod tests {
         .with_sandbox_active(true);
         assert_eq!(
             decide_for("write", &write_call("src/main.rs"), &ctx).action,
-            DecisionAction::Ask
+            DecisionAction::Deny,
+            "an ask rule must not bypass plan mode"
         );
     }
 
@@ -2418,6 +2424,35 @@ mod tests {
         assert_eq!(
             decide_for("write", &write_call("/tmp/x"), &outside).action,
             DecisionAction::Ask
+        );
+    }
+
+    #[test]
+    fn approval_rules_cannot_override_plan_or_never() {
+        let rules = rules(r#"{"ask":["Write(src/**)","Read(src/**)"]}"#);
+        let plan = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &rules,
+        )
+        .with_plan_active(true);
+        let write = write_call("src/main.rs");
+        assert_eq!(
+            decide_for("write", &write, &plan).action,
+            DecisionAction::Deny
+        );
+        assert_eq!(
+            decide_for("read", &write, &plan).action,
+            DecisionAction::Ask
+        );
+        let never = PermissionContext::new(
+            PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never),
+            Boundary::InsideSandbox,
+            &rules,
+        );
+        assert_eq!(
+            decide_for("read", &write, &never).action,
+            DecisionAction::Deny
         );
     }
 
