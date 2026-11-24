@@ -2,6 +2,7 @@
 //! and the startup model selection.
 
 use super::*;
+use vanora_core::ImageContent;
 
 #[derive(Clone)]
 pub(crate) struct SessionSettings {
@@ -181,6 +182,12 @@ pub(crate) struct RemoteSessionMode {
     pub(crate) keymap: keymap::KeymapCell,
 }
 
+pub(crate) enum RemoteTabTarget {
+    New,
+    Resume(SessionResumeTarget),
+    Branch(SessionId, BranchPoint),
+}
+
 impl RemoteSessionMode {
     pub(crate) async fn connect(
         client: RemoteServerClient,
@@ -224,7 +231,7 @@ impl RemoteSessionMode {
 
     pub(crate) fn request_tab(
         &self,
-        target: Option<SessionResumeTarget>,
+        target: RemoteTabTarget,
         requester: usize,
         next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -235,10 +242,28 @@ impl RemoteSessionMode {
         let event_tx = event_tx.clone();
         tokio::spawn(async move {
             let result = async {
+                let mut prefill = None;
                 let session_id = match target {
-                    None => remote.new_session_id().await?,
-                    Some(SessionResumeTarget::Id(id)) => id.to_string(),
-                    Some(SessionResumeTarget::Prefix(prefix)) => {
+                    RemoteTabTarget::New => remote.new_session_id().await?,
+                    RemoteTabTarget::Branch(id, point) => {
+                        let entry = match point {
+                            BranchPoint::Current => None,
+                            BranchPoint::Before(entry) => Some(entry.to_string()),
+                        };
+                        let fork = remote
+                            .client
+                            .fork_session(&id.to_string(), entry.as_deref(), None)
+                            .await?;
+                        let images = fork
+                            .selected_images
+                            .into_iter()
+                            .map(serde_json::from_value::<ImageContent>)
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        prefill = Some(BranchPrefill::new(fork.selected_text, images)?);
+                        fork.session_id
+                    }
+                    RemoteTabTarget::Resume(SessionResumeTarget::Id(id)) => id.to_string(),
+                    RemoteTabTarget::Resume(SessionResumeTarget::Prefix(prefix)) => {
                         let ids = remote.client.list_sessions().await?;
                         resolve_session_prefix(
                             &prefix,
@@ -252,6 +277,7 @@ impl RemoteSessionMode {
                     id,
                     remote,
                     connection,
+                    prefill,
                 })
             }
             .await
@@ -270,6 +296,34 @@ pub(crate) struct ConnectedRemoteTab {
     pub(crate) id: usize,
     pub(crate) remote: RemoteSessionMode,
     pub(crate) connection: RemoteSessionConnection,
+    pub(crate) prefill: Option<BranchPrefill>,
+}
+
+pub(crate) struct BranchPrefill {
+    text: Option<String>,
+    images: Vec<RawImageContent>,
+}
+
+impl BranchPrefill {
+    fn new(text: Option<String>, images: Vec<ImageContent>) -> Result<Self> {
+        let images = images
+            .into_iter()
+            .map(|image| {
+                let bytes = STANDARD
+                    .decode(image.data)
+                    .context("decode forked prompt image")?;
+                RawImageContent::from_image_bytes(&bytes)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { text, images })
+    }
+
+    pub(crate) fn install(self, app: &mut App) {
+        if let Some(text) = self.text {
+            app.set_prompt(text);
+        }
+        app.pending_images = self.images;
+    }
 }
 
 pub(crate) struct LoadedLocalSession {
@@ -512,9 +566,12 @@ impl SessionMode {
                     ));
                 });
             }
-            Self::Remote(remote) => {
-                remote.request_tab(Some(target), requester, next_tab_id, event_tx)
-            }
+            Self::Remote(remote) => remote.request_tab(
+                RemoteTabTarget::Resume(target),
+                requester,
+                next_tab_id,
+                event_tx,
+            ),
         }
     }
 
@@ -560,12 +617,24 @@ impl SessionMode {
         tab: &mut Tab,
         source_id: SessionId,
         point: BranchPoint,
-        prompt: Option<String>,
+        next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
-        let Self::Local(local) = self else {
-            tab.app.status = "Branch selection is unavailable for remote tabs".to_owned();
-            return;
+        let local = match self {
+            Self::Local(local) => local,
+            Self::Remote(remote) => {
+                if remote.access.session_id().is_some() {
+                    tab.app.status = "Branching requires access to the Core host".to_owned();
+                } else {
+                    remote.request_tab(
+                        RemoteTabTarget::Branch(source_id, point),
+                        tab.id,
+                        next_tab_id,
+                        event_tx,
+                    );
+                }
+                return;
+            }
         };
         let branch_id = SessionId::new();
         let reservations = [
@@ -589,7 +658,6 @@ impl SessionMode {
                 requester,
                 UiEvent::BranchedTabReady {
                     result: Box::new(result),
-                    prompt,
                     _reservations: reservations,
                 },
             ));
@@ -602,20 +670,25 @@ impl SessionMode {
         source_id: SessionId,
         point: BranchPoint,
         branch_id: SessionId,
-    ) -> Result<LoadedLocalSession> {
+    ) -> Result<(LoadedLocalSession, BranchPrefill)> {
         let Self::Local(local) = self else {
             bail!("branch selection is not available for remote tabs");
         };
         let store = local.settings.store.clone();
-        let branch = tokio::task::spawn_blocking(move || {
-            let at = match point {
-                BranchPoint::Current => store.load(source_id)?.active_leaf,
-                BranchPoint::At(entry) => entry,
+        let (branch, prefill) = tokio::task::spawn_blocking(move || {
+            use vanora_core::{SessionForkPosition, select_session_fork_target};
+            let (entry, position) = match point {
+                BranchPoint::Current => (None, SessionForkPosition::At),
+                BranchPoint::Before(entry) => (Some(entry), SessionForkPosition::Before),
             };
-            store.prepare_branch(source_id, at, branch_id, None)
+            let snapshot = store.load_shared(source_id)?;
+            let target = select_session_fork_target(&snapshot, entry, position)?;
+            let prefill = BranchPrefill::new(target.selected_text, target.selected_images)?;
+            let branch = store.prepare_branch(source_id, target.entry, branch_id, None)?;
+            Ok::<_, anyhow::Error>((branch, prefill))
         })
         .await??;
-        local.resume_snapshot(branch, true, None).await
+        Ok((local.resume_snapshot(branch, true, None).await?, prefill))
     }
 }
 

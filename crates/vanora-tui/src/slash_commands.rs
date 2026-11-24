@@ -446,7 +446,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_clone_command(&mut tab.app, tab.session_id, prompt)
+            handle_tui_clone_command(tab, prompt)
         }),
     ),
     Command::new(
@@ -531,18 +531,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            let store = match ctx.mode {
-                SessionMode::Local(local) => Some(&local.settings.store),
-                SessionMode::Remote(_) => None,
-            };
-            handle_tui_fork_command(
-                &mut tab.app,
-                tab.id,
-                store,
-                tab.session_id,
-                ctx.event_tx,
-                prompt,
-            )
+            handle_tui_fork_command(tab, ctx.event_tx, prompt)
         }),
     ),
     Command::new(

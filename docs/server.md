@@ -1353,7 +1353,9 @@ page (also bounded to about 1 MiB of encoded entries) and sets `olderBefore` to
 the page's first entry ID when older messages remain. Fetch those older entries
 with `GET /v2/sessions/{session_id}/history?before={olderBefore}`. Without
 `limit` the full branch is returned, so an older v4 client keeps its existing
-behavior. `get_fork_messages` returns non-empty user entries with entry IDs,
+behavior. `get_fork_messages` returns non-empty user entries with entry IDs.
+Set `activeBranchOnly` to list the active branch and set `includeImages` to
+`false` to omit attachment data from the response.
 `get_entries` returns entries in append order, and `get_tree` returns the
 parent-linked entry tree and active leaf, with sibling entries ordered by their
 timestamps. If the tree exceeds the JSON nesting

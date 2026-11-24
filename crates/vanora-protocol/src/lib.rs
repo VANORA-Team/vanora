@@ -421,6 +421,14 @@ pub enum RpcCommand {
     GetForkMessages {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        #[serde(default, rename = "activeBranchOnly", skip_serializing_if = "is_false")]
+        active_branch_only: bool,
+        #[serde(
+            default,
+            rename = "includeImages",
+            skip_serializing_if = "Option::is_none"
+        )]
+        include_images: Option<bool>,
     },
     /// Read persisted entries in append order. `since` is an entry ID whose
     /// record is excluded from the returned suffix.
@@ -486,7 +494,7 @@ impl RpcCommand {
             | Self::SwitchSession { id, .. }
             | Self::GetState { id }
             | Self::GetMessages { id, .. }
-            | Self::GetForkMessages { id }
+            | Self::GetForkMessages { id, .. }
             | Self::GetEntries { id, .. }
             | Self::GetTree { id }
             | Self::GetLastAssistantText { id }

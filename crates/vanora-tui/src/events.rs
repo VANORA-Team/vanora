@@ -9,6 +9,8 @@ pub(crate) type ModelCatalogRefreshResult =
 /// A stored session loaded off the event loop, or why it could not be. Boxed in [`UiEvent`] because
 /// the session and its transcript are far larger than the other payloads.
 pub(crate) type ResumedSessionResult = std::result::Result<LoadedLocalSession, String>;
+pub(crate) type BranchedSessionResult =
+    std::result::Result<(LoadedLocalSession, BranchPrefill), String>;
 
 pub(crate) enum UiEvent {
     HistorySearchReady,
@@ -42,8 +44,7 @@ pub(crate) enum UiEvent {
     LanInvitationCreated(std::result::Result<vanora_client::LanPairingInvitation, String>),
     /// A branch created and loaded off the event loop, ready to become a tab.
     BranchedTabReady {
-        result: Box<ResumedSessionResult>,
-        prompt: Option<String>,
+        result: Box<BranchedSessionResult>,
         _reservations: [Arc<SessionResumeTarget>; 2],
     },
     /// The `/resume` picker rows listed off the event loop.
@@ -168,10 +169,10 @@ pub(crate) enum UiEvent {
         session_id: SessionId,
         snapshot: std::result::Result<vanora_core::SessionReadSnapshot, String>,
     },
-    /// The stored session the `/fork` reader loaded off the event loop.
+    /// The active branch's fork choices, loaded off the event loop.
     ForkTargetsLoaded {
         session_id: SessionId,
-        snapshot: std::result::Result<vanora_core::SessionSnapshot, String>,
+        messages: std::result::Result<Vec<vanora_protocol::ForkMessage>, String>,
     },
     /// The history a tree navigation re-read off the event loop. Replies from a
     /// superseded read are dropped.
@@ -586,6 +587,7 @@ pub(crate) enum SessionSettingRequest {
         custom_instructions: Option<String>,
     },
     LoadTree,
+    LoadForkTargets(SessionId),
     ReloadContext,
     SessionInfo(SessionInfoRequest),
     Thinking(ThinkingLevelRequest),

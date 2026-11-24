@@ -69,6 +69,14 @@ pub(crate) struct NewTabParams {
 }
 
 impl Tab {
+    pub(crate) fn branch_source_id(&self) -> Option<SessionId> {
+        self.session_id.or_else(|| {
+            self.remote_session_id
+                .as_deref()
+                .and_then(|id| id.parse().ok())
+        })
+    }
+
     pub(crate) fn new(params: NewTabParams) -> Self {
         let NewTabParams {
             id,
@@ -725,25 +733,28 @@ pub(crate) fn place_branched_tab(
     mode: &SessionMode,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     requester: usize,
-    result: ResumedSessionResult,
-    prompt: Option<String>,
+    result: BranchedSessionResult,
 ) {
     match result {
-        Ok(loaded) => match mode.create_tab_from_resumed(*next_tab_id, loaded, event_tx.clone()) {
-            Ok(mut tab) => {
-                if let Some(prompt) = prompt {
-                    tab.app.set_prompt(prompt);
+        Ok((loaded, prefill)) => {
+            match mode.create_tab_from_resumed(*next_tab_id, loaded, event_tx.clone()) {
+                Ok(mut tab) => {
+                    prefill.install(&mut tab.app);
+                    finish_branch_loading(tabs, requester);
+                    let requester_is_active = tabs[*active_tab].id == requester;
+                    tabs.push(tab);
+                    if requester_is_active {
+                        *active_tab = tabs.len() - 1;
+                    }
+                    *next_tab_id += 1;
                 }
-                tabs.push(tab);
-                *active_tab = tabs.len() - 1;
-                *next_tab_id += 1;
-            }
-            Err(error) => {
-                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                    tab.app.status = format!("Could not open branch: {error:#}");
+                Err(error) => {
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                        tab.app.status = format!("Could not open branch: {error:#}");
+                    }
                 }
             }
-        },
+        }
         Err(error) => {
             if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
                 tab.app.status = format!("Could not open branch: {error}");
@@ -793,8 +804,13 @@ pub(crate) fn place_remote_tab(
             id,
             remote,
             connection,
+            prefill,
         }) => {
             let mut tab = Tab::new_remote(id, connection, &remote, event_tx.clone());
+            if let Some(prefill) = prefill {
+                prefill.install(&mut tab.app);
+                finish_branch_loading(tabs, requester);
+            }
             if let Some(session_id) = tab.remote_session_id.as_deref()
                 && let Some(pending) = tabs
                     .iter()
@@ -829,6 +845,17 @@ pub(crate) fn place_remote_tab(
                 );
             }
         }
+    }
+}
+
+fn finish_branch_loading(tabs: &mut [Tab], requester: usize) {
+    if let Some(source) = tabs.iter_mut().find(|tab| tab.id == requester)
+        && matches!(
+            source.app.status.as_str(),
+            "Cloning session…" | "Opening branch…"
+        )
+    {
+        source.app.status.clear();
     }
 }
 
@@ -1044,7 +1071,7 @@ pub(crate) async fn open_new_tab(
         SessionMode::Remote(remote) => {
             let tab = &mut tabs[*active_tab];
             tab.app.status = RESUME_LOADING_STATUS.to_owned();
-            remote.request_tab(None, tab.id, next_tab_id, event_tx);
+            remote.request_tab(RemoteTabTarget::New, tab.id, next_tab_id, event_tx);
         }
         SessionMode::Local(_) => match mode.create_tab(*next_tab_id, event_tx.clone()).await {
             Ok(tab) => {

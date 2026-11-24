@@ -5,8 +5,8 @@ use std::num::NonZeroUsize;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use vanora_protocol::{
-    ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
-    GetMessagesResult, GetSessionStatsResult, GetTreeResult, MAX_RPC_TREE_JSON_DEPTH,
+    GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult, GetMessagesResult,
+    GetSessionStatsResult, GetTreeResult, MAX_RPC_TREE_JSON_DEPTH,
     MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcResponse, SessionStatsTokens,
     TARGET_SESSION_HISTORY_PAGE_BYTES,
 };
@@ -60,12 +60,13 @@ pub fn session_history_response(
         RpcCommand::GetMessages { limit, .. } => format
             .reader(reader)
             .and_then(|reader| messages(reader, *limit, format)),
-        RpcCommand::GetForkMessages { .. } => format.reader(reader).and_then(|reader| {
+        RpcCommand::GetForkMessages {
+            active_branch_only,
+            include_images,
+            ..
+        } => format.reader(reader).and_then(|reader| {
             let messages = reader
-                .load_fork_messages()?
-                .into_iter()
-                .map(serde_json::from_value::<ForkMessage>)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+                .load_fork_message_choices(*active_branch_only, include_images.unwrap_or(true))?;
             Ok(serde_json::to_value(GetForkMessagesResult { messages })?)
         }),
         RpcCommand::GetEntries { since, .. } => format.reader(reader).and_then(|reader| {

@@ -2983,31 +2983,25 @@ fn a_failed_session_read_leaves_the_tree_closed() {
 }
 
 #[test]
-fn fork_targets_install_from_the_snapshot_the_reader_loaded() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = SessionStore::project(directory.path());
-    let metadata = vanora_core::SessionMetadata::new(json!({
-        "provider": "openai",
-        "api": "openai-responses",
-        "model": "gpt-4o-mini",
-        "cwd": directory.path(),
-    }));
-    let created = store.create(metadata).unwrap();
-    store
-        .append(
-            created.id,
-            "message",
-            json!({"type": "user", "payload": "first"}),
-        )
-        .unwrap();
-    let snapshot = store.load(created.id).unwrap();
-
+fn fork_targets_install_from_core_choices() {
+    let id = SessionId::new();
+    let entry_id = EntryId::new();
     let mut app = test_app();
-    install_fork_targets(&mut app, created.id, Ok(snapshot));
+    install_fork_targets(
+        &mut app,
+        id,
+        Ok(vec![vanora_protocol::ForkMessage {
+            entry_id: entry_id.to_string(),
+            text: "first".to_owned(),
+            images: Vec::new(),
+        }]),
+    );
 
     let picker = app.branch_picker.as_ref().expect("the fork picker opens");
     assert!(matches!(picker.kind, BranchPickerKind::Fork));
     assert_eq!(picker.items.len(), 1);
+    assert_eq!(picker.session_id, id);
+    assert_eq!(picker.items[0].entry_id, Some(entry_id));
     assert!(matches!(
         &picker.items[0].row,
         BranchPickerRow::Fork(text) if text == "first"

@@ -14,7 +14,9 @@ use vanora_client::{
 use vanora_core::{
     RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingLevel, ThinkingSelection,
 };
-use vanora_protocol::RpcThinkingLevel;
+use vanora_protocol::{
+    GetForkMessagesResult, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
+};
 use vanora_server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-requests-token";
@@ -185,6 +187,114 @@ async fn replays_session_requests_across_connections_and_restart() {
         fs::read(fork_path).expect("read fork bytes after replay"),
         saved_fork
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn remote_branch_picker_reads_active_choices_and_opens_the_new_session() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let source = store
+        .create(SessionMetadata::new(json!({
+            "provider": "openai", "model": MODEL, "cwd": directory.path(),
+        })))
+        .expect("create source")
+        .id;
+    let root = store
+        .append(
+            source,
+            "message",
+            json!({"type": "user", "payload": "First"}),
+        )
+        .expect("save root prompt");
+    store
+        .append(
+            source,
+            "message",
+            json!({"type": "user", "payload": "Inactive"}),
+        )
+        .expect("save inactive prompt");
+    store.fork(source, root.id).expect("switch to root");
+    let image = json!({
+        "type": "image", "mimeType": "image/png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO++++8AAAAASUVORK5CYII="
+    });
+    let selected = store
+        .append(
+            source,
+            "message",
+            json!({
+                "type": "user_with_images", "payload": { "text": SELECTED_TEXT, "images": [image] }
+            }),
+        )
+        .expect("save selected prompt");
+
+    let config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    let server = TestServer::start(directory.path(), config).await;
+    let owner = server.client(OWNER_TOKEN);
+    let source_id = source.to_string();
+    let connection = owner
+        .connect_session(&source_id)
+        .await
+        .expect("connect to source");
+    let (mut writer, mut reader) = connection.into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetForkMessages {
+            id: Some("fork-choices".to_owned()),
+            active_branch_only: true,
+            include_images: Some(false),
+        }))
+        .await
+        .expect("request fork choices");
+    let choices: GetForkMessagesResult = timeout(WAIT, async {
+        while let Some(record) = reader.receive_record().await.expect("receive RPC record") {
+            if let RpcOutputRecord::Response(response) = record
+                && response.id.as_deref() == Some("fork-choices")
+            {
+                assert!(response.success, "{:?}", response.error);
+                return serde_json::from_value(response.data.expect("fork choices"))
+                    .expect("decode fork choices");
+            }
+        }
+        panic!("connection closed before receiving fork choices");
+    })
+    .await
+    .expect("receive fork choices before timeout");
+    assert_eq!(choices.messages.len(), 2);
+    assert_eq!(choices.messages[0].entry_id, root.id.to_string());
+    assert_eq!(choices.messages[1].entry_id, selected.id.to_string());
+    assert!(choices.messages[1].images.is_empty());
+
+    let fork = owner
+        .fork_session(&source_id, Some(&selected.id.to_string()), None)
+        .await
+        .expect("fork before selected prompt");
+    assert_eq!(fork.selected_text.as_deref(), Some(SELECTED_TEXT));
+    assert_eq!(fork.selected_images, [image]);
+    let clone = owner
+        .fork_session(&source_id, None, None)
+        .await
+        .expect("clone active branch");
+    assert!(clone.selected_text.is_none());
+    for branch in [fork, clone] {
+        let attached = owner
+            .connect_session(&branch.session_id)
+            .await
+            .expect("open branch tab");
+        assert_eq!(attached.session_id(), branch.session_id);
+        assert_ne!(branch.session_id, source_id);
+    }
+
+    let root_fork = owner
+        .fork_session(&source_id, Some(&root.id.to_string()), None)
+        .await
+        .expect("fork before the first user message");
+    let attached = owner
+        .connect_session(&root_fork.session_id)
+        .await
+        .expect("open empty fork");
+    assert_eq!(attached.session_id(), root_fork.session_id);
+    drop((writer, reader, attached));
     server.stop().await;
 }
 

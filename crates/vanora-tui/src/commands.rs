@@ -958,11 +958,7 @@ fn request_remote_session_picker(
     });
 }
 
-pub(crate) fn handle_tui_clone_command(
-    app: &mut App,
-    session_id: Option<SessionId>,
-    prompt: &str,
-) -> bool {
+pub(crate) fn handle_tui_clone_command(tab: &mut Tab, prompt: &str) -> bool {
     let trimmed = prompt.trim();
     let Some(argument) = trimmed.strip_prefix("/clone") else {
         return false;
@@ -971,26 +967,23 @@ pub(crate) fn handle_tui_clone_command(
         return false;
     }
     if !argument.trim().is_empty() {
-        app.status = "Use /clone without arguments".to_owned();
-        clear_submitted_command(app, prompt);
+        tab.app.status = "Use /clone without arguments".to_owned();
+        clear_submitted_command(&mut tab.app, prompt);
         return true;
     }
-    let Some(session_id) = session_id else {
-        app.status = "Clone is available for local tabs".to_owned();
-        clear_submitted_command(app, prompt);
+    let Some(session_id) = tab.branch_source_id() else {
+        tab.app.status = "This tab has no session to clone".to_owned();
+        clear_submitted_command(&mut tab.app, prompt);
         return true;
     };
-    app.pending_branch = Some((session_id, BranchPoint::Current, None));
-    app.status = "Cloning session…".to_owned();
-    clear_submitted_command(app, prompt);
+    tab.app.pending_branch = Some((session_id, BranchPoint::Current));
+    tab.app.status = "Cloning session…".to_owned();
+    clear_submitted_command(&mut tab.app, prompt);
     true
 }
 
 pub(crate) fn handle_tui_fork_command(
-    app: &mut App,
-    tab_id: usize,
-    store: Option<&SessionStore>,
-    session_id: Option<SessionId>,
+    tab: &mut Tab,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
@@ -1001,79 +994,80 @@ pub(crate) fn handle_tui_fork_command(
     if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
         return false;
     }
-    let (Some(store), Some(session_id)) = (store, session_id) else {
-        app.status = "Fork is available for local tabs".to_owned();
-        clear_submitted_command(app, prompt);
+    clear_submitted_command(&mut tab.app, prompt);
+    if !argument.trim().is_empty() {
+        tab.app.status = "Use /fork without arguments".to_owned();
+        return true;
+    }
+    let Some(session_id) = tab.branch_source_id() else {
+        tab.app.status = "This tab has no session to fork".to_owned();
         return true;
     };
-    // The store parses the whole session file, so the load runs off the event loop and
-    // the picker is built from the snapshot the reply carries.
-    let store = store.clone();
-    let event_tx = event_tx.clone();
-    app.status = "Loading fork points…".to_owned();
-    clear_submitted_command(app, prompt);
-    tokio::spawn(async move {
-        let loaded = tokio::task::spawn_blocking(move || store.load(session_id)).await;
-        let snapshot = match loaded {
-            Ok(Ok(snapshot)) => Ok(snapshot),
-            Ok(Err(error)) => Err(format!("Could not load session: {error:#}")),
-            Err(error) => Err(format!("session reader task failed: {error}")),
-        };
-        let _ = event_tx.send((
-            tab_id,
-            UiEvent::ForkTargetsLoaded {
-                session_id,
-                snapshot,
-            },
-        ));
-    });
+    if tab
+        .app
+        .remote_access
+        .as_ref()
+        .is_some_and(|access| access.session_id().is_some())
+    {
+        tab.app.status = "Branching requires access to the Core host".to_owned();
+        return true;
+    }
+    tab.app.status = "Loading fork points…".to_owned();
+    if let Some(reader) = tab.session_reader.clone() {
+        let tab_id = tab.id;
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            let messages =
+                tokio::task::spawn_blocking(move || reader.load_fork_message_choices(true, false))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .map_err(|error| format!("Could not load fork points: {error:#}"));
+            let _ = event_tx.send((
+                tab_id,
+                UiEvent::ForkTargetsLoaded {
+                    session_id,
+                    messages,
+                },
+            ));
+        });
+    } else if tab
+        .setting_tx
+        .send(SessionSettingRequest::LoadForkTargets(session_id))
+        .is_err()
+    {
+        tab.app.status = "Could not request fork points from the Core".to_owned();
+    }
     true
 }
 
 pub(crate) fn install_fork_targets(
     app: &mut App,
     session_id: SessionId,
-    snapshot: std::result::Result<vanora_core::SessionSnapshot, String>,
+    messages: std::result::Result<Vec<vanora_protocol::ForkMessage>, String>,
 ) {
-    let snapshot = match snapshot {
-        Ok(snapshot) => snapshot,
+    let messages = match messages {
+        Ok(messages) => messages,
         Err(error) => {
             app.status = error;
             return;
         }
     };
-    let branch = match snapshot.active_branch() {
-        Ok(branch) => branch,
-        Err(error) => {
-            app.status = format!("Could not read session branch: {error:#}");
-            return;
-        }
-    };
-    let mut items = Vec::new();
-    for entry in branch {
-        if entry.kind != "message" {
-            continue;
-        }
-        let message_type = entry.data.get("type").and_then(serde_json::Value::as_str);
-        if !matches!(message_type, Some("user" | "user_with_images" | "user_at")) {
-            continue;
-        }
-        let payload = entry.data.get("payload");
-        let text = payload
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                payload
-                    .and_then(|payload| payload.get("text"))
-                    .and_then(serde_json::Value::as_str)
+    let items: Vec<_> = messages
+        .into_iter()
+        .filter_map(|message| {
+            let entry_id = message.entry_id.parse().ok()?;
+            let text = if message.text.is_empty() {
+                "(image message)"
+            } else {
+                &message.text
+            };
+            Some(BranchPickerItem {
+                entry_id: Some(entry_id),
+                row: BranchPickerRow::Fork(sanitize_single_line(text)),
             })
-            .unwrap_or("(image message)");
-        items.push(BranchPickerItem {
-            point: BranchPoint::At(entry.parent_id),
-            prompt: Some(text.to_owned()),
-            entry_id: Some(entry.id),
-            row: BranchPickerRow::Fork(sanitize_single_line(text)),
-        });
-    }
+        })
+        .collect();
     if items.is_empty() {
         app.status = "No user messages found".to_owned();
         return;
@@ -1688,8 +1682,6 @@ pub(crate) fn flatten_session_tree(tree: &SessionTreeState) -> Vec<BranchPickerI
                 None
             };
             Some(BranchPickerItem {
-                point: BranchPoint::At(Some(row.id)),
-                prompt: None,
                 entry_id: Some(row.id),
                 row: BranchPickerRow::Tree(TreeRow {
                     prefix: session_tree_prefix(

@@ -436,6 +436,17 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 ),
                             }));
                         }
+                        SessionSettingRequest::LoadForkTargets(session_id) => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::ForkTargetsLoaded {
+                                    session_id,
+                                    messages: Err(
+                                        "Connection lost while loading fork points".to_owned()
+                                    ),
+                                },
+                            ));
+                        }
                         SessionSettingRequest::ReloadContext => {
                             let _ = event_tx.send((tab_id, UiEvent::ContextReloadFinished {
                                 changed: false,
@@ -912,6 +923,16 @@ pub(crate) async fn run_remote_session_connection(
                             writer
                                 .send_record(RpcInputRecord::Command(RpcCommand::GetTree {
                                     id: Some(id),
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::LoadForkTargets(session_id) => {
+                            pending_settings.insert(id.clone(), SessionSettingRequest::LoadForkTargets(session_id));
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::GetForkMessages {
+                                    id: Some(id),
+                                    active_branch_only: true,
+                                    include_images: Some(false),
                                 }))
                                 .await?;
                         }
@@ -2231,6 +2252,26 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
+                        if response.command == "get_fork_messages" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::LoadForkTargets(session_id)) =
+                                pending_settings.remove(id)
+                        {
+                            let messages = if response.success {
+                                response.data.ok_or_else(|| "Core returned no fork points".to_owned())
+                                    .and_then(|data| serde_json::from_value::<vanora_protocol::GetForkMessagesResult>(data)
+                                        .map(|result| result.messages)
+                                        .map_err(|error| format!("Could not read fork points: {error}")))
+                            } else {
+                                Err(response.error.unwrap_or_else(|| "Core could not read fork points".to_owned()))
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ForkTargetsLoaded { session_id, messages }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
                         if response.command == "get_session_stats" =>
                     {
                         let info_request = response.id.as_deref().and_then(|id| {
@@ -3364,7 +3405,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 send_agent_state(tab_id, &session, &event_tx)?;
                             }
                         }
-                        SessionSettingRequest::LoadTree => {}
+                        SessionSettingRequest::LoadTree | SessionSettingRequest::LoadForkTargets(_) => {}
                         SessionSettingRequest::ReloadContext => {
                             let (changed, error) = match session.reload_context_files() {
                                 Ok(changed) => (changed, None),

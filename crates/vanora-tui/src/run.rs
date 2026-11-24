@@ -950,7 +950,7 @@ async fn run_with_args(
                     hosts.finish_pair(tab_id, result, &mut tabs, &mut next_tab_id, &event_tx);
                 } else if let UiEvent::HostTabOpened { name, result } = event {
                     hosts.finish_open(name, tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
-                } else if let UiEvent::BranchedTabReady { result, prompt, .. } = event {
+                } else if let UiEvent::BranchedTabReady { result, .. } = event {
                     place_branched_tab(
                         &mut tabs,
                         &mut active_tab,
@@ -959,7 +959,6 @@ async fn run_with_args(
                         &event_tx,
                         tab_id,
                         *result,
-                        prompt,
                     );
                 } else {
                     dispatch_worker_event_with_notification(
@@ -1848,19 +1847,7 @@ async fn run_with_args(
                             }
                         }
                         Action::OpenFork => {
-                            let session_id = tabs[active_tab].session_id;
-                            let tab_id = tabs[active_tab].id;
-                            handle_tui_fork_command(
-                                &mut tabs[active_tab].app,
-                                tab_id,
-                                match &*mode {
-                                    SessionMode::Local(local) => Some(&local.settings.store),
-                                    SessionMode::Remote(_) => None,
-                                },
-                                session_id,
-                                &event_tx,
-                                "/fork",
-                            );
+                            handle_tui_fork_command(&mut tabs[active_tab], &event_tx, "/fork");
                         }
                         Action::OpenResume => {
                             let tab = &tabs[active_tab];
@@ -2723,15 +2710,13 @@ async fn run_with_args(
                         | Action::CopyLanPairingCode(_)
                         | Action::None => {}
                     }
-                    if let Some((source_id, point, prompt)) =
-                        tabs[active_tab].app.pending_branch.take()
-                    {
+                    if let Some((source_id, point)) = tabs[active_tab].app.pending_branch.take() {
                         let mode = hosts.mode(&tabs[active_tab]);
                         mode.request_branch(
                             &mut tabs[active_tab],
                             source_id,
                             point,
-                            prompt,
+                            &mut next_tab_id,
                             &event_tx,
                         );
                     }
@@ -3225,7 +3210,7 @@ async fn run_with_args(
                         hosts.finish_pair(tab_id, result, &mut tabs, &mut next_tab_id, &event_tx);
                     } else if let UiEvent::HostTabOpened { name, result } = event {
                         hosts.finish_open(name, tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
-                    } else if let UiEvent::BranchedTabReady { result, prompt, .. } = event {
+                    } else if let UiEvent::BranchedTabReady { result, .. } = event {
                         place_branched_tab(
                             &mut tabs,
                             &mut active_tab,
@@ -3234,7 +3219,6 @@ async fn run_with_args(
                             &event_tx,
                             tab_id,
                             *result,
-                            prompt,
                         );
                     } else {
                         dispatch_worker_event_with_notification(

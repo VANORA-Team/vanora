@@ -473,7 +473,7 @@ pub(crate) fn session_picker_item_stats(item: &SessionPickerItem, now_ms: u64) -
 #[derive(Clone, Copy)]
 pub(crate) enum BranchPoint {
     Current,
-    At(Option<EntryId>),
+    Before(EntryId),
 }
 
 #[derive(Clone, Copy)]
@@ -494,8 +494,6 @@ pub(crate) struct BranchPicker {
 }
 
 pub(crate) struct BranchPickerItem {
-    pub(crate) point: BranchPoint,
-    pub(crate) prompt: Option<String>,
     pub(crate) entry_id: Option<EntryId>,
     /// The row content: a fork entry prints one label, a tree entry prints its indented parts.
     pub(crate) row: BranchPickerRow,

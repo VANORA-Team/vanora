@@ -426,6 +426,7 @@ impl Hosts {
             id,
             remote,
             connection,
+            ..
         }) = result
         {
             let mut tab = Tab::new_remote(id, connection, &remote, event_tx.clone());
@@ -704,6 +705,7 @@ pub(crate) fn request_host_tab(
                 id: tab_id,
                 remote,
                 connection,
+                prefill: None,
             })
         }
         .await

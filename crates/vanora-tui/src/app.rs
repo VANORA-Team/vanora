@@ -431,7 +431,7 @@ pub(crate) struct App {
     /// The newest post-navigation transcript re-read; snapshots from a superseded
     /// read are dropped instead of replacing fresher history.
     pub(crate) transcript_refresh_id: u64,
-    pub(crate) pending_branch: Option<(SessionId, BranchPoint, Option<String>)>,
+    pub(crate) pending_branch: Option<(SessionId, BranchPoint)>,
     pub(crate) rename_prefill: bool,
     pub(crate) reload_status_pending: Option<String>,
     pub(crate) steering_mode: QueueMode,

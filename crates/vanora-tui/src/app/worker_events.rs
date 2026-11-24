@@ -350,8 +350,8 @@ impl App {
             } => install_branch_tree(self, session_id, snapshot),
             UiEvent::ForkTargetsLoaded {
                 session_id,
-                snapshot,
-            } => install_fork_targets(self, session_id, snapshot),
+                messages,
+            } => install_fork_targets(self, session_id, messages),
             UiEvent::TranscriptRefreshed { id, result } => {
                 if id != self.transcript_refresh_id {
                     return;

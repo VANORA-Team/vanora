@@ -2894,14 +2894,14 @@ mod tests {
     use super::*;
     use crate::widgets::{init_test_theme, text};
     use crate::{
-        BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, BranchSummaryEditor,
-        BranchSummaryPicker, EntryId, InteractionKind, ModelCatalogRefreshRequest, ModelScope,
-        ModelThinkingPicker, ModelThinkingStage, PermissionPresetPicker, PromptAutocompleteItem,
-        RunState, ScopedModel, ScopedModelsEditor, ScopedModelsEditorItem, SessionId,
-        SessionPicker, SessionPickerItem, SessionRenameEditor, SessionScope, SessionSort,
-        SessionTreeFilter, SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall,
-        ThemePicker, ThinkingLevel, ThinkingPicker, TreeLabelEditor, TreeRow, TreeTextRun,
-        TrustPicker, UiInteractionRequest, overlay_lines, scoped_model_key,
+        BranchPicker, BranchPickerItem, BranchPickerKind, BranchSummaryEditor, BranchSummaryPicker,
+        EntryId, InteractionKind, ModelCatalogRefreshRequest, ModelScope, ModelThinkingPicker,
+        ModelThinkingStage, PermissionPresetPicker, PromptAutocompleteItem, RunState, ScopedModel,
+        ScopedModelsEditor, ScopedModelsEditorItem, SessionId, SessionPicker, SessionPickerItem,
+        SessionRenameEditor, SessionScope, SessionSort, SessionTreeFilter, SessionTreeState,
+        SettingsPicker, SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
+        TreeLabelEditor, TreeRow, TreeTextRun, TrustPicker, UiInteractionRequest, overlay_lines,
+        scoped_model_key,
     };
 
     /// The list positions every picker case covers.
@@ -2985,8 +2985,6 @@ mod tests {
     /// in `foreground`.
     fn tree_item(prefix: &str, text: &str, foreground: Option<&'static str>) -> BranchPickerItem {
         BranchPickerItem {
-            point: BranchPoint::Current,
-            prompt: None,
             entry_id: Some(EntryId::new()),
             row: BranchPickerRow::Tree(TreeRow {
                 prefix: prefix.to_owned(),
@@ -3012,8 +3010,6 @@ mod tests {
     fn fork_items(count: usize) -> Vec<BranchPickerItem> {
         (0..count)
             .map(|index| BranchPickerItem {
-                point: BranchPoint::Current,
-                prompt: None,
                 entry_id: Some(EntryId::new()),
                 row: BranchPickerRow::Fork(format!("turn {index}")),
             })

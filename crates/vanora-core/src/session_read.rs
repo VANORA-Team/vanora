@@ -812,6 +812,21 @@ impl SessionReadHandle {
         self.read_session(|snapshot| Ok(session_fork_messages(&snapshot.entries)))
     }
 
+    /// Read fork choices on the active branch or across all stored entries.
+    pub fn load_fork_message_choices(
+        &self,
+        active_branch_only: bool,
+        include_images: bool,
+    ) -> Result<Vec<vanora_protocol::ForkMessage>> {
+        self.read_session(|snapshot| {
+            Ok(if active_branch_only {
+                typed_fork_messages(snapshot.active_branch()?, include_images)
+            } else {
+                typed_fork_messages(&snapshot.entries, include_images)
+            })
+        })
+    }
+
     /// The most recent assistant text on the active branch, decoding only the
     /// assistant messages. Matches `last_assistant_text` of
     /// [`SessionReadHandle::load_flat`].
@@ -1103,26 +1118,48 @@ fn newest_assistant_text(
 pub(crate) fn session_fork_messages<'a>(
     entries: impl IntoIterator<Item = &'a vanora_session::SessionEntry>,
 ) -> Vec<Value> {
-    let mut fork_messages = Vec::new();
-    for entry in entries {
+    fork_message_inputs(entries)
+        .map(|(id, text, images)| {
+            serde_json::json!({
+                "entryId": id.to_string(),
+                "text": text,
+                "images": images,
+            })
+        })
+        .collect()
+}
+
+fn typed_fork_messages<'a>(
+    entries: impl IntoIterator<Item = &'a vanora_session::SessionEntry>,
+    include_images: bool,
+) -> Vec<vanora_protocol::ForkMessage> {
+    fork_message_inputs(entries)
+        .map(|(id, text, images)| vanora_protocol::ForkMessage {
+            entry_id: id.to_string(),
+            text: text.to_owned(),
+            images: if include_images {
+                images.to_vec()
+            } else {
+                Vec::new()
+            },
+        })
+        .collect()
+}
+
+fn fork_message_inputs<'a>(
+    entries: impl IntoIterator<Item = &'a vanora_session::SessionEntry>,
+) -> impl Iterator<Item = (EntryId, &'a str, &'a [Value])> {
+    entries.into_iter().filter_map(|entry| {
         if entry.kind != "message" {
-            continue;
+            return None;
         }
-        let Some(user) = model::user_entry_content(&entry.data) else {
-            continue;
-        };
-        if user.rpc_bash {
-            continue;
+        let user = model::user_entry_content(&entry.data)?;
+        let text = user.text.unwrap_or_default();
+        if user.rpc_bash || (text.is_empty() && user.images.is_empty()) {
+            return None;
         }
-        if user.text.is_some_and(|text| !text.is_empty()) || !user.images.is_empty() {
-            fork_messages.push(serde_json::json!({
-                "entryId": entry.id.to_string(),
-                "text": user.text.unwrap_or_default(),
-                "images": user.images,
-            }));
-        }
-    }
-    fork_messages
+        Some((entry.id, text, user.images))
+    })
 }
 
 pub(crate) fn build_session_tree(

@@ -4198,9 +4198,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     app.status = "Summarize branch?".to_owned();
                     return Action::None;
                 }
-                app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
-                app.status = "Opening branch…".to_owned();
-                return Action::None;
+                if !is_tree && let Some(target) = item.entry_id {
+                    app.pending_branch = Some((picker.session_id, BranchPoint::Before(target)));
+                    app.status = "Opening branch…".to_owned();
+                    return Action::None;
+                }
             }
             app.branch_picker = Some(picker);
             return Action::None;
