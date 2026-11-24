@@ -18,7 +18,7 @@ use super::{
     read_http_session_snapshot, read_saved_http_session, saved_session_access_error,
 };
 
-pub(super) const TARGET_PAGE_BYTES: usize = 1024 * 1024;
+pub(super) use vanora_protocol::TARGET_SESSION_HISTORY_PAGE_BYTES as TARGET_PAGE_BYTES;
 
 #[derive(Deserialize)]
 pub(super) struct RecentHistoryQuery {

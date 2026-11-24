@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     io::{self, BufRead, Write},
+    num::NonZeroUsize,
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -27,10 +28,10 @@ use vanora_protocol::{
     GetMessagesResult, GetSessionStatsResult, InteractionKind, InteractionReplyStatus,
     InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
     InteractionResolvedType, InteractionResponse, MAX_RPC_TREE_JSON_DEPTH,
-    PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand, RpcCycleDirection,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel,
-    SessionStatsTokens, StreamingBehavior, SwitchSessionResult, parse_input_record,
-    serialize_jsonl_record,
+    MAX_SESSION_HISTORY_PAGE_ENTRIES, PermissionPreset as RpcPermissionPreset, PermissionSettings,
+    RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    RpcThinkingLevel, SessionStatsTokens, StreamingBehavior, SwitchSessionResult,
+    TARGET_SESSION_HISTORY_PAGE_BYTES, parse_input_record, serialize_jsonl_record,
 };
 
 use crate::TaskNotificationTracker;
@@ -2480,13 +2481,26 @@ fn session_read_response(
                 }),
             )
         }
-        RpcCommand::GetMessages { id, .. } => (
+        RpcCommand::GetMessages { id, limit } => (
             id.clone(),
             "get_messages",
-            session_read_value(reader, |snapshot| {
+            session_read_with_handle(reader, |reader| {
+                let (messages, older_before) = match limit {
+                    Some(limit) => {
+                        let limit = NonZeroUsize::new(*limit)
+                            .filter(|limit| limit.get() <= MAX_SESSION_HISTORY_PAGE_ENTRIES)
+                            .with_context(|| format!(
+                                "get_messages limit must be between 1 and {MAX_SESSION_HISTORY_PAGE_ENTRIES}"
+                            ))?;
+                        let (snapshot, older_before) =
+                            reader.load_recent_active(limit, TARGET_SESSION_HISTORY_PAGE_BYTES)?;
+                        (snapshot.messages, older_before.map(|id| id.to_string()))
+                    }
+                    None => (reader.load_flat()?.messages, None),
+                };
                 Ok(serde_json::to_value(GetMessagesResult {
-                    messages: pi_agent_messages(snapshot.messages)?,
-                    older_before: None,
+                    messages: pi_agent_messages(messages)?,
+                    older_before,
                 })?)
             }),
         ),

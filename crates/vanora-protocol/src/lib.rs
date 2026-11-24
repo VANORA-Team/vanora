@@ -768,6 +768,9 @@ pub struct GetEntriesResult {
 pub const DEFAULT_SESSION_HISTORY_PAGE_ENTRIES: usize = 50;
 /// Maximum number of entries accepted in a session history page request.
 pub const MAX_SESSION_HISTORY_PAGE_ENTRIES: usize = 200;
+/// Soft byte target for one history page. A single larger entry is still returned
+/// intact so the history cursor can move past it.
+pub const TARGET_SESSION_HISTORY_PAGE_BYTES: usize = 1024 * 1024;
 
 /// Marks a snapshot with only the recent entries on its active branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
