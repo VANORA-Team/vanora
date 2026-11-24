@@ -1,6 +1,12 @@
 //! HTTP webhook front end for Feishu event callbacks.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::SocketAddr,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -17,9 +23,10 @@ use tokio::{
     sync::{
         Semaphore,
         mpsc::{self, OwnedPermit},
+        oneshot,
     },
 };
-use vanora_channel::AdapterRecord;
+use vanora_channel::{AdapterRecord, sdk::lane_key};
 
 use crate::{
     adapter::FeishuAdapter,
@@ -43,7 +50,13 @@ pub struct Webhook {
     adapter: Arc<FeishuAdapter>,
     records: mpsc::Sender<AdapterRecord>,
     permits: Arc<Semaphore>,
+    tails: Arc<Mutex<HashMap<String, LaneTail>>>,
     queue_wait: Duration,
+}
+
+struct LaneTail {
+    id: Arc<()>,
+    written: oneshot::Receiver<()>,
 }
 
 /// Bound concurrent callback downloads so a flood cannot exhaust memory.
@@ -75,6 +88,7 @@ impl Webhook {
             adapter,
             records,
             permits: Arc::new(Semaphore::new(MAX_INFLIGHT_CALLBACKS)),
+            tails: Arc::default(),
             queue_wait,
         })
     }
@@ -151,7 +165,9 @@ impl Webhook {
                 let Some(slot) = self.reserve().await else {
                     return busy();
                 };
-                slot.send(self.adapter.emit_action(*action));
+                let key = lane_key(&action.chat);
+                let adapter = Arc::clone(&self.adapter);
+                self.enqueue(key, slot, async move { adapter.emit_action(*action) });
                 (StatusCode::OK, json!({}))
             }
             Ok(Callback::Ignored(reason)) => {
@@ -173,25 +189,59 @@ impl Webhook {
         if !self.adapter.admits(&message.event) {
             return (StatusCode::OK, json!({}));
         }
-        if message.downloads.is_empty() {
-            let Some(slot) = self.reserve().await else {
+        let download = if message.downloads.is_empty() {
+            None
+        } else {
+            let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
                 return busy();
             };
-            slot.send(self.adapter.emit_message(message).await);
-            return (StatusCode::OK, json!({}));
-        }
-        let Ok(download) = Arc::clone(&self.permits).try_acquire_owned() else {
-            return busy();
+            Some(permit)
         };
         let Some(slot) = self.reserve().await else {
             return busy();
         };
         let adapter = Arc::clone(&self.adapter);
-        tokio::spawn(async move {
+        let key = lane_key(&message.event.chat);
+        self.enqueue(key, slot, async move {
             let _download = download;
-            slot.send(adapter.emit_message(message).await);
+            adapter.emit_message(message).await
         });
         (StatusCode::OK, json!({}))
+    }
+
+    fn enqueue(
+        &self,
+        key: String,
+        slot: OwnedPermit<AdapterRecord>,
+        record: impl Future<Output = AdapterRecord> + Send + 'static,
+    ) {
+        let (report, written) = oneshot::channel();
+        let id = Arc::new(());
+        let tails = Arc::clone(&self.tails);
+        let previous = tails.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            key.clone(),
+            LaneTail {
+                id: id.clone(),
+                written,
+            },
+        );
+        tokio::spawn(async move {
+            // Queue before downloading so later callbacks cannot overtake this
+            // one, but let downloads run in parallel across and within chats.
+            let record = record.await;
+            if let Some(previous) = previous {
+                let _ = previous.written.await;
+            }
+            slot.send(record);
+            let mut tails = tails.lock().unwrap_or_else(PoisonError::into_inner);
+            if tails
+                .get(&key)
+                .is_some_and(|tail| Arc::ptr_eq(&tail.id, &id))
+            {
+                tails.remove(&key);
+            }
+            let _ = report.send(());
+        });
     }
 
     /// A slot in the bridge queue, waiting briefly for one to free up.
@@ -544,6 +594,48 @@ mod tests {
         let (status, _) = webhook.receive(&HeaderMap::new(), &body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_slow_callback_holds_up_only_its_own_chat() {
+        let (webhook, mut received) = webhook(config());
+        let (release, waiting) = oneshot::channel();
+        let notice = |message: &str| {
+            AdapterRecord::Notice(vanora_channel::AdapterNotice {
+                level: vanora_channel::NoticeLevel::Info,
+                message: message.to_owned(),
+                chat: None,
+            })
+        };
+        let first = notice("first");
+        webhook.enqueue(
+            "same-chat".into(),
+            webhook.reserve().await.expect("slot"),
+            async move {
+                waiting.await.expect("release first callback");
+                first
+            },
+        );
+        webhook.enqueue(
+            "same-chat".into(),
+            webhook.reserve().await.expect("slot"),
+            std::future::ready(notice("second")),
+        );
+        webhook.enqueue(
+            "other-chat".into(),
+            webhook.reserve().await.expect("slot"),
+            std::future::ready(notice("other")),
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .expect("unrelated chat is ready"),
+            Some(notice("other")),
+        );
+        assert!(received.try_recv().is_err());
+        release.send(()).expect("release");
+        assert_eq!(received.recv().await, Some(notice("first")));
+        assert_eq!(received.recv().await, Some(notice("second")));
     }
 
     #[tokio::test]
