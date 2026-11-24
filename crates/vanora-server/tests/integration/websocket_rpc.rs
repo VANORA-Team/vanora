@@ -282,6 +282,86 @@ async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
 }
 
 #[tokio::test]
+async fn remote_session_picker_mutations_work_without_reopening_closed_sessions() {
+    let server = TestServer::start().await;
+    let store = SessionStore::project(server.directory.path());
+    let owner = server.client(OWNER_TOKEN);
+    let session = common::saved_session(&store, server.directory.path(), "chat-latest");
+    let id = session.to_string();
+
+    owner
+        .rename_saved_session(&id, "Before reopening")
+        .await
+        .expect("rename closed session");
+    assert_eq!(
+        store
+            .session_summary(session)
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("Before reopening")
+    );
+    let grant = owner
+        .create_session_grant(&id, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let participant = server.client(&grant.bearer_token);
+    for result in [
+        participant.rename_saved_session(&id, "Forbidden").await,
+        participant.delete_saved_session(&id).await,
+    ] {
+        let error = result.expect_err("session-scoped grant lacks host authority");
+        assert_eq!(
+            error
+                .downcast_ref::<RemoteServerHttpError>()
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+
+    let attached = server
+        .sessions
+        .resume_session(session)
+        .await
+        .expect("attach client");
+    owner
+        .rename_saved_session(&id, "While open")
+        .await
+        .expect("rename the live worker");
+    assert_eq!(
+        attached
+            .snapshot()
+            .await
+            .unwrap()
+            .state
+            .session_name
+            .as_deref(),
+        Some("While open")
+    );
+    let error = owner
+        .delete_saved_session(&id)
+        .await
+        .expect_err("open session cannot be deleted");
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .unwrap()
+            .code(),
+        Some(RemoteServerHttpErrorCode::SessionInUse)
+    );
+
+    drop(attached);
+    owner
+        .delete_saved_session(&id)
+        .await
+        .expect("delete immediately after the client detaches");
+    assert!(store.load(session).is_err());
+    assert!(!owner.list_sessions().await.unwrap().contains(&id));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn session_stats_report_an_estimated_context_usage() {
     let server = TestServer::start().await;
     let client = server.client(OWNER_TOKEN);

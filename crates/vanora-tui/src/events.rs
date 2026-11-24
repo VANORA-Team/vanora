@@ -12,6 +12,11 @@ pub(crate) type ResumedSessionResult = std::result::Result<LoadedLocalSession, S
 pub(crate) type BranchedSessionResult =
     std::result::Result<(LoadedLocalSession, BranchPrefill), String>;
 
+pub(crate) enum SavedSessionMutation {
+    Rename(String),
+    Delete,
+}
+
 pub(crate) enum UiEvent {
     HistorySearchReady,
     TuiPluginResult(Box<tui_plugins::ClientResult>),
@@ -53,6 +58,11 @@ pub(crate) enum UiEvent {
         current_dir: Option<PathBuf>,
         current_session: Option<SessionId>,
         result: std::result::Result<Vec<SessionPickerItem>, String>,
+    },
+    SavedSessionMutationFinished {
+        session_id: SessionId,
+        mutation: SavedSessionMutation,
+        result: std::result::Result<(), String>,
     },
     QueueModesInfo {
         steering: Option<QueueMode>,

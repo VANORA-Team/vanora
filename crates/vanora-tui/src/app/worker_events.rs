@@ -80,6 +80,13 @@ impl App {
             } => {
                 self.apply_model_catalog_refresh(request_id, &provider, result);
             }
+            UiEvent::SavedSessionMutationFinished {
+                session_id,
+                mutation,
+                result,
+            } => {
+                finish_saved_session_mutation(self, session_id, mutation, result);
+            }
             UiEvent::QueueModesInfo {
                 steering,
                 follow_up,

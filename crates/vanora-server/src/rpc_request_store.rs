@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS session_requests (
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
     session_id TEXT NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS session_request_tombstones (
+    session_id TEXT NOT NULL PRIMARY KEY
+);
 "#;
 
 /// One process-owned SQLite database shared by every session worker.
@@ -438,6 +441,25 @@ impl RpcRequestStore {
             .optional()?;
         transaction.commit()?;
         Ok(summary)
+    }
+
+    /// Prevent a creation retry from restoring the ID after its file is deleted.
+    pub(super) fn retire_reserved_session(&self, id: SessionId) -> Result<()> {
+        self.connection()?.execute(
+            "INSERT INTO session_request_tombstones (session_id)
+             SELECT session_id FROM session_requests WHERE session_id = ?1
+             ON CONFLICT (session_id) DO NOTHING",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn reserved_session_retired(&self, id: SessionId) -> Result<bool> {
+        Ok(self.connection()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_request_tombstones WHERE session_id = ?1)",
+            params![id.to_string()],
+            |row| row.get(0),
+        )?)
     }
 
     /// Archive a session and return its original archive time on retries.

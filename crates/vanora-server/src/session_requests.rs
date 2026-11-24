@@ -121,6 +121,17 @@ pub(super) async fn request_session(
         false
     };
 
+    if !already_created
+        && sessions
+            .runtime_store()
+            .and_then(|store| store.reserved_session_retired(id))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(SessionHttpError::Access(
+            crate::SessionAccessError::NotFound(id),
+        ));
+    }
+
     let response = match operation {
         SessionOperation::Create => {
             if !already_created {

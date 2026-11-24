@@ -4,6 +4,8 @@ use super::*;
 
 pub(crate) struct SessionPicker {
     pub(crate) remote: bool,
+    pub(crate) can_manage: bool,
+    pub(crate) mutation_pending: bool,
     pub(crate) items: Vec<SessionPickerItem>,
     /// The position in `items` of every row the picker shows, in display order. Rebuilt on open
     /// and whenever the query, scope, filters, sort or items change, never per frame.
@@ -65,6 +67,8 @@ impl SessionPicker {
     ) -> Self {
         let mut picker = Self {
             remote: false,
+            can_manage: true,
+            mutation_pending: false,
             filtered: Vec::new(),
             items,
             selected: 0,
@@ -88,6 +92,7 @@ impl SessionPicker {
     ) -> Self {
         let mut picker = Self::new(items, None, current_session);
         picker.remote = true;
+        picker.can_manage = false;
         if !picker.can_thread() {
             picker.sort = SessionSort::Recent;
             picker.refilter();
@@ -130,6 +135,12 @@ impl SessionPicker {
             .iter()
             .position(|index| self.items[*index].id == id)
             .unwrap_or_else(|| self.selected.min(self.filtered.len().saturating_sub(1)));
+    }
+
+    pub(crate) fn finish_delete(&mut self, id: SessionId) {
+        self.items.retain(|item| item.id != id);
+        self.refilter();
+        self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
     }
 
     /// The item a `filtered` position shows.

@@ -3874,7 +3874,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
-        if !picker.remote && keymap.matches(&key, keymap::SESSION_RENAME) {
+        if picker.can_manage
+            && !picker.mutation_pending
+            && keymap.matches(&key, keymap::SESSION_RENAME)
+        {
             if let Some(item) = picker.filtered_item(picker.selected) {
                 let current_name = if item.name == "(unnamed)" {
                     String::new()
@@ -3930,7 +3933,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         // Ctrl+Backspace is Pi's non-invasive alias: it deletes only while the query is empty, so
         // a search with text keeps the key as a backspace.
-        if !picker.remote
+        if picker.can_manage
+            && !picker.mutation_pending
             && (keymap.matches(&key, keymap::SESSION_DELETE)
                 || (keymap.matches(&key, keymap::SESSION_DELETE_NONINVASIVE)
                     && picker.query.is_empty()))

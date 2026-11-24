@@ -116,6 +116,7 @@ pub enum RemoteServerHttpErrorCode {
     SessionNotFound,
     SessionEntryNotFound,
     SessionArchived,
+    SessionInUse,
     SessionRestoreFailed,
     RequestIdConflict,
 }
@@ -126,6 +127,7 @@ impl RemoteServerHttpErrorCode {
             (StatusCode::NOT_FOUND, "session_not_found") => Some(Self::SessionNotFound),
             (StatusCode::NOT_FOUND, "session_entry_not_found") => Some(Self::SessionEntryNotFound),
             (StatusCode::CONFLICT, "session_archived") => Some(Self::SessionArchived),
+            (StatusCode::CONFLICT, "session_in_use") => Some(Self::SessionInUse),
             (StatusCode::CONFLICT, "request_id_conflict") => Some(Self::RequestIdConflict),
             (StatusCode::SERVICE_UNAVAILABLE, "session_restore_failed") => {
                 Some(Self::SessionRestoreFailed)
@@ -140,6 +142,7 @@ impl RemoteServerHttpErrorCode {
             Self::SessionNotFound => "session_not_found",
             Self::SessionEntryNotFound => "session_entry_not_found",
             Self::SessionArchived => "session_archived",
+            Self::SessionInUse => "session_in_use",
             Self::SessionRestoreFailed => "session_restore_failed",
             Self::RequestIdConflict => "request_id_conflict",
         }
@@ -349,6 +352,25 @@ impl RemoteServerClient {
     /// List archived session metadata using the server's owner bearer token.
     pub async fn list_archived_sessions(&self) -> Result<Vec<SessionListItem>> {
         self.session_summaries(true).await
+    }
+
+    /// Rename a saved conversation using owner or paired-device credentials.
+    pub async fn rename_saved_session(&self, session_id: &str, name: &str) -> Result<()> {
+        let url = self.endpoint(&["v2", "sessions", session_id])?;
+        self.send_request(
+            self.http
+                .patch(url)
+                .json(&serde_json::json!({"name": name})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Delete a closed conversation using owner or paired-device credentials.
+    pub async fn delete_saved_session(&self, session_id: &str) -> Result<()> {
+        let url = self.endpoint(&["v2", "sessions", session_id])?;
+        self.send_request(self.http.delete(url)).await?;
+        Ok(())
     }
 
     /// Archive a session using the server's owner bearer token.

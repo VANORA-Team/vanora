@@ -680,23 +680,90 @@ pub(crate) fn rename_picked_session(
             .set_display_name(id, name)
             .map_err(anyhow::Error::from),
     };
-    let app = &mut tabs[active_tab].app;
-    match result {
-        Ok(()) => {
+    finish_saved_session_mutation(
+        &mut tabs[active_tab].app,
+        id,
+        SavedSessionMutation::Rename(name.to_owned()),
+        result.map_err(|error| format!("{error:#}")),
+    );
+}
+
+pub(crate) fn finish_saved_session_mutation(
+    app: &mut App,
+    id: SessionId,
+    mutation: SavedSessionMutation,
+    result: std::result::Result<(), String>,
+) {
+    if let Some(picker) = app.session_picker.as_mut() {
+        picker.mutation_pending = false;
+    }
+    match (mutation, result) {
+        (SavedSessionMutation::Rename(name), Ok(())) => {
             if let Some(picker) = app.session_picker.as_mut() {
-                picker.finish_rename(id, name);
+                picker.finish_rename(id, &name);
             }
-            app.status = format!("Renamed session {id} to {}", sanitize_terminal_text(name));
+            app.status = format!("Renamed session {id} to {}", sanitize_terminal_text(&name));
         }
-        Err(error) => {
-            let message = format!(
-                "Could not rename session: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
-            );
-            app.status = message.clone();
-            app.set_flash(message, Duration::from_secs(4));
+        (SavedSessionMutation::Delete, Ok(())) => {
+            if let Some(picker) = app.session_picker.as_mut() {
+                picker.finish_delete(id);
+            }
+            app.status = format!("Deleted session {id}");
+        }
+        (mutation, Err(error)) => {
+            let verb = match mutation {
+                SavedSessionMutation::Rename(_) => "rename",
+                SavedSessionMutation::Delete => "delete",
+            };
+            report_resume_error(app, &format!("Could not {verb} session: {error}"));
         }
     }
+}
+
+pub(crate) fn request_remote_saved_session_mutation(
+    tab: &mut Tab,
+    client: &RemoteServerClient,
+    session_id: SessionId,
+    mutation: SavedSessionMutation,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    if let Some(picker) = tab.app.session_picker.as_mut() {
+        picker.mutation_pending = true;
+    }
+    tab.app.status = match &mutation {
+        SavedSessionMutation::Rename(_) => "Renaming session…",
+        SavedSessionMutation::Delete => "Deleting session…",
+    }
+    .to_owned();
+    let tab_id = tab.id;
+    let event_tx = event_tx.clone();
+    let client = client.clone();
+    tokio::spawn(async move {
+        let target = session_id.to_string();
+        let result = match &mutation {
+            SavedSessionMutation::Rename(name) => client.rename_saved_session(&target, name).await,
+            SavedSessionMutation::Delete => client.delete_saved_session(&target).await,
+        }
+        .map_err(|error| {
+            if error
+                .downcast_ref::<vanora_client::RemoteServerHttpError>()
+                .and_then(|error| error.code())
+                == Some(vanora_client::RemoteServerHttpErrorCode::SessionInUse)
+            {
+                "Close all tabs for this session and wait for its work to finish".to_owned()
+            } else {
+                format!("{error:#}")
+            }
+        });
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::SavedSessionMutationFinished {
+                session_id,
+                mutation,
+                result,
+            },
+        ));
+    });
 }
 
 fn rename_open_session(tab: &mut Tab, name: &str, is_active: bool) -> Result<()> {

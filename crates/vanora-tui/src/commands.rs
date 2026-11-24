@@ -793,8 +793,10 @@ pub(crate) fn open_session_picker(
         report_resume_error(app, "No saved sessions found");
         return;
     }
-    app.session_picker = Some(if app.remote_access.is_some() {
-        SessionPicker::new_remote(items, current_session)
+    app.session_picker = Some(if let Some(access) = &app.remote_access {
+        let mut picker = SessionPicker::new_remote(items, current_session);
+        picker.can_manage = access.session_id().is_none();
+        picker
     } else {
         SessionPicker::new(items, current_dir, current_session)
     });

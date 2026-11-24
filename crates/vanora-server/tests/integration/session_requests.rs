@@ -299,6 +299,42 @@ async fn remote_branch_picker_reads_active_choices_and_opens_the_new_session() {
 }
 
 #[tokio::test]
+async fn a_create_retry_cannot_reopen_a_deleted_saved_session() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    let server = TestServer::start(directory.path(), config.clone()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let created = owner
+        .create_session_with_request_id(CREATE_REQUEST)
+        .await
+        .expect("reserve session");
+    let id = created.parse().expect("valid session ID");
+    server.stop().await;
+
+    store
+        .create_with_id(
+            id,
+            SessionMetadata::new(json!({"provider": "openai", "model": MODEL})),
+            None,
+        )
+        .expect("save the reserved session");
+    let server = TestServer::start(directory.path(), config).await;
+    let owner = server.client(OWNER_TOKEN);
+    owner
+        .delete_saved_session(&created)
+        .await
+        .expect("delete the saved session");
+    expect_http(
+        owner.create_session_with_request_id(CREATE_REQUEST).await,
+        404,
+        Some(RemoteServerHttpErrorCode::SessionNotFound),
+    );
+    assert!(!store.session_path(id).exists());
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn retry_finishes_a_reserved_session_after_restart() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let store = SessionStore::project(directory.path());

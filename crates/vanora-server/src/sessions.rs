@@ -89,6 +89,7 @@ pub(crate) struct SessionWorker {
     queue: AgentQueueHandle,
     session_reader: SessionReadHandle,
     bash_control: BashControlHandle,
+    subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     idle_since: Option<Instant>,
@@ -475,6 +476,7 @@ impl SessionSupervisor {
             shutdown: shutdown_receiver.clone(),
         };
         let bash_control = agent.bash_control_handle();
+        let subagent_runs = agent.subscribe_subagent_runs();
         let task = runtime.spawn(run_worker(
             agent,
             command_rx,
@@ -494,6 +496,7 @@ impl SessionSupervisor {
                 queue,
                 session_reader,
                 bash_control,
+                subagent_runs,
                 shutdown,
                 task,
                 idle_since: None,
@@ -539,17 +542,53 @@ impl SessionSupervisor {
     /// Stop one worker while its caller holds the session's attachment gate.
     async fn stop_session(&self, session_id: SessionId) {
         let worker = write_lock(&self.sessions).remove(&session_id);
+        Self::shutdown_session_worker(session_id, worker).await;
+    }
+
+    async fn stop_closed_session(
+        &self,
+        session_id: SessionId,
+    ) -> std::result::Result<(), SessionAccessError> {
+        let worker = {
+            let mut sessions = write_lock(&self.sessions);
+            self.retire_finished_worker(&mut sessions, session_id);
+            if sessions.get(&session_id).is_some_and(|worker| {
+                worker.commands.strong_count() != 1
+                    || worker.commands.capacity() < worker.commands.max_capacity()
+                    || worker.events.events.receiver_count() != 0
+                    || worker.subagent_runs.borrow().iter().any(|run| {
+                        matches!(
+                            run.status,
+                            vanora_core::BackgroundSubagentStatus::Running
+                                | vanora_core::BackgroundSubagentStatus::Cancelling
+                        )
+                    })
+                    || session_is_busy(
+                        worker.queue.status(),
+                        worker.events.is_bash_running(),
+                        worker.events.is_compacting(),
+                    )
+            }) {
+                return Err(SessionAccessError::InUse(session_id));
+            }
+            sessions.remove(&session_id)
+        };
+        Self::shutdown_session_worker(session_id, worker).await;
+        Ok(())
+    }
+
+    async fn shutdown_session_worker(session_id: SessionId, worker: Option<SessionWorker>) {
         let Some(mut worker) = worker else {
             return;
         };
         worker.request_shutdown();
         match tokio::time::timeout(SESSION_WORKER_SHUTDOWN_GRACE, &mut worker.task).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("vanora: join archived session {session_id}: {error}"),
+            Ok(Err(error)) => eprintln!("vanora: join closed session {session_id}: {error}"),
             Err(_) => {
                 worker.task.abort();
                 let _ = worker.task.await;
-                eprintln!("vanora: archived session {session_id} exceeded its shutdown deadline");
+                eprintln!("vanora: closed session {session_id} exceeded its shutdown deadline");
             }
         }
     }
@@ -1342,6 +1381,78 @@ impl SessionManager {
         .map_err(SessionAccessError::Failed)?
     }
 
+    /// Rename a saved session without starting a worker for a closed conversation.
+    pub(crate) async fn rename_saved_session(
+        &self,
+        session_id: SessionId,
+        name: String,
+    ) -> std::result::Result<(), SessionAccessError> {
+        let attach_gate = self.supervisor.attach_gate(session_id);
+        let _attached = attach_gate.lock().await;
+        if self
+            .archived_at(session_id)
+            .map_err(SessionAccessError::Failed)?
+            .is_some()
+        {
+            return Err(SessionAccessError::Archived(session_id));
+        }
+        if let Some(session) = self.supervisor.get(session_id) {
+            return session
+                .set_session_name(&name)
+                .await
+                .map_err(SessionAccessError::Failed);
+        }
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.set_display_name(session_id, name))
+            .await
+            .context("join saved session rename")
+            .map_err(SessionAccessError::Failed)??;
+        Ok(())
+    }
+
+    /// Delete a persisted session after all its clients have detached.
+    pub(crate) async fn delete_saved_session(
+        &self,
+        session_id: SessionId,
+    ) -> std::result::Result<(), SessionAccessError> {
+        let sessions = self.clone();
+        tokio::spawn(async move {
+            let attach_gate = sessions.supervisor.attach_gate(session_id);
+            let _attached = attach_gate.lock().await;
+            if sessions
+                .archived_at(session_id)
+                .map_err(SessionAccessError::Failed)?
+                .is_some()
+            {
+                return Err(SessionAccessError::Archived(session_id));
+            }
+            // The attach gate prevents new clients. A detached worker may
+            // still be busy and must finish before its file can be deleted.
+            sessions.supervisor.stop_closed_session(session_id).await?;
+            let store = sessions.store.clone();
+            let runtime = sessions
+                .runtime_store()
+                .map_err(SessionAccessError::Failed)?;
+            tokio::task::spawn_blocking(move || {
+                store.session_summary(session_id)?;
+                // Record the tombstone before unlinking so a retry cannot
+                // recreate this ID after a crash between the two writes.
+                runtime
+                    .retire_reserved_session(session_id)
+                    .map_err(SessionAccessError::Failed)?;
+                store.delete_session(session_id)?;
+                Ok::<_, SessionAccessError>(())
+            })
+            .await
+            .context("join saved session file deletion")
+            .map_err(SessionAccessError::Failed)??;
+            Ok(())
+        })
+        .await
+        .context("join saved session deletion")
+        .map_err(SessionAccessError::Failed)?
+    }
+
     /// Return the models this server can select using its current provider
     /// credentials and model configuration.
     pub(crate) async fn available_models(&self) -> Result<Vec<ServerModelInfo>> {
@@ -1506,6 +1617,7 @@ impl From<ModelRecord> for ServerModelInfo {
 pub(crate) enum SessionAccessError {
     NotFound(SessionId),
     Archived(SessionId),
+    InUse(SessionId),
     Failed(anyhow::Error),
 }
 
@@ -1604,6 +1716,10 @@ impl std::fmt::Display for SessionAccessError {
         match self {
             Self::NotFound(session_id) => write!(formatter, "session {session_id} does not exist"),
             Self::Archived(session_id) => write!(formatter, "session {session_id} is archived"),
+            Self::InUse(session_id) => write!(
+                formatter,
+                "close all tabs for session {session_id} and wait for its work to finish"
+            ),
             Self::Failed(error) => write!(formatter, "could not attach to session: {error:#}"),
         }
     }
@@ -1612,7 +1728,7 @@ impl std::fmt::Display for SessionAccessError {
 impl std::error::Error for SessionAccessError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotFound(_) | Self::Archived(_) => None,
+            Self::NotFound(_) | Self::Archived(_) | Self::InUse(_) => None,
             Self::Failed(error) => Some(error.as_ref()),
         }
     }

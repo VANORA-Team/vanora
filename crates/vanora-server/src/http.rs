@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use axum::{
     Json, Router, extract::Path, extract::Query, extract::State, http::HeaderMap,
     http::HeaderValue, http::StatusCode, http::header, response::IntoResponse, response::Response,
-    routing::delete, routing::get, routing::post, routing::put,
+    routing::delete, routing::get, routing::patch, routing::post, routing::put,
 };
 use axum_server::tls_rustls::RustlsConfig;
 use serde::Deserialize;
@@ -54,6 +54,7 @@ pub(crate) fn session_access_error_response(error: SessionAccessError) -> Respon
     let (status, code, retryable) = match &error {
         SessionAccessError::NotFound(_) => (StatusCode::NOT_FOUND, "session_not_found", false),
         SessionAccessError::Archived(_) => (StatusCode::CONFLICT, "session_archived", false),
+        SessionAccessError::InUse(_) => (StatusCode::CONFLICT, "session_in_use", false),
         SessionAccessError::Failed(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "session_restore_failed",
@@ -284,6 +285,10 @@ async fn serve_inner(
         .route(
             "/v2/session-requests",
             post(session_requests::request_session),
+        )
+        .route(
+            "/v2/sessions/{session_id}",
+            patch(rename_saved_session).delete(delete_saved_session),
         )
         .route(
             "/v2/sessions/{session_id}/archive",
@@ -599,6 +604,46 @@ pub(crate) fn created_session_response(session_id: SessionId) -> Json<serde_json
         "protocolVersion": PROTOCOL_VERSION,
         "sessionId": session_id.to_string(),
     }))
+}
+
+#[derive(Deserialize)]
+struct RenameSavedSessionRequest {
+    name: String,
+}
+
+async fn rename_saved_session(
+    State(state): State<ServerState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<RenameSavedSessionRequest>,
+) -> Result<StatusCode, SessionHttpError> {
+    authorize_host_session(&headers, &state)?;
+    let id = parse_session_id(&raw_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    let name = request.name.trim();
+    if name.is_empty() || name.contains(['\r', '\n']) {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    state
+        .sessions
+        .rename_saved_session(id, name.to_owned())
+        .await
+        .map_err(SessionHttpError::Access)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_saved_session(
+    State(state): State<ServerState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, SessionHttpError> {
+    authorize_host_session(&headers, &state)?;
+    let id = parse_session_id(&raw_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    state
+        .sessions
+        .delete_saved_session(id)
+        .await
+        .map_err(SessionHttpError::Access)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn archive_session(

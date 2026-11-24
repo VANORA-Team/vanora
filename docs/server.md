@@ -414,6 +414,8 @@ by route.
 | `GET` | `/v2/sessions/{session_id}/snapshot` | Owner or matching grant | Read session state, history, and the cursor for resuming events in one response. |
 | `GET` | `/v2/sessions/{session_id}/snapshot/recent` | Owner or matching grant | Read the current state, recent active-branch entries, and the event cursor. |
 | `GET` | `/v2/sessions/{session_id}/history` | Owner or matching grant | Read the saved ancestors preceding an entry. |
+| `PATCH` | `/v2/sessions/{session_id}` | Owner or paired device | Rename a session using `{"name":"…"}`. |
+| `DELETE` | `/v2/sessions/{session_id}` | Owner or paired device | Delete a saved session after clients detach and active work settles. |
 | `GET` | `/v2/sessions/{session_id}/export.html` | Owner or matching grant | Download the saved session tree as a standalone HTML attachment. |
 | `GET` | `/v2/sessions/{session_id}/export.jsonl` | Owner or paired device | Download the saved session in Vanora's native JSONL format. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
@@ -758,6 +760,14 @@ during direct Bash or manual compaction, and while queued work remains.
 `isCompacting` identifies active manual or automatic compaction.
 `isBashRunning` identifies the direct Bash operation.
 Snapshot-only readers may omit live worker fields.
+
+## Managing saved sessions
+
+The remote `/resume` picker can rename and delete sessions using owner or
+paired-device credentials. Rename updates the live worker when the session
+is open. Delete returns `409 session_in_use` while the session has attached
+clients or active work. Both operations apply to the session on the connected
+Core host.
 
 ## Downloading a session
 

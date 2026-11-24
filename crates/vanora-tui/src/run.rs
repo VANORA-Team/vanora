@@ -1747,47 +1747,45 @@ async fn run_with_args(
                                 session_id,
                                 &name,
                             ),
-                            SessionMode::Remote(_) => {
-                                tabs[active_tab].app.status =
-                                    "Session rename is unavailable for remote tabs".to_owned();
-                            }
+                            SessionMode::Remote(remote) => request_remote_saved_session_mutation(
+                                &mut tabs[active_tab],
+                                &remote.client,
+                                session_id,
+                                SavedSessionMutation::Rename(name),
+                                &event_tx,
+                            ),
                         },
                         Action::DeleteSession(session_id) => match &*mode {
                             SessionMode::Local(local) => {
-                                match local.delete_session(&tabs, session_id) {
-                                    Ok(()) => {
-                                        if let Some(picker) =
-                                            tabs[active_tab].app.session_picker.as_mut()
-                                        {
-                                            if let Some(index) = picker
-                                                .items
-                                                .iter()
-                                                .position(|item| item.id == session_id)
-                                            {
-                                                picker.items.remove(index);
-                                            }
-                                            picker.refilter();
-                                            picker.selected = picker
-                                                .selected
-                                                .min(picker.filtered.len().saturating_sub(1));
-                                        }
-                                        tabs[active_tab].app.status =
-                                            format!("Deleted session {session_id}");
-                                    }
-                                    Err(error) => {
-                                        let message = format!(
-                                            "Could not delete session: {}",
-                                            sanitize_terminal_text(&format!("{error:#}"))
-                                        );
-                                        let app = &mut tabs[active_tab].app;
-                                        app.status = message.clone();
-                                        app.set_flash(message, Duration::from_secs(4));
-                                    }
-                                }
+                                let result = local
+                                    .delete_session(&tabs, session_id)
+                                    .map_err(|error| format!("{error:#}"));
+                                finish_saved_session_mutation(
+                                    &mut tabs[active_tab].app,
+                                    session_id,
+                                    SavedSessionMutation::Delete,
+                                    result,
+                                );
                             }
-                            SessionMode::Remote(_) => {
-                                tabs[active_tab].app.status =
-                                    "Session deletion is unavailable for remote tabs".to_owned();
+                            SessionMode::Remote(remote) => {
+                                let id = session_id.to_string();
+                                if tabs
+                                    .iter()
+                                    .any(|tab| tab.is_remote_session(remote.host.as_deref(), &id))
+                                {
+                                    report_resume_error(
+                                        &mut tabs[active_tab].app,
+                                        "Close the session's tab before deleting it",
+                                    );
+                                } else {
+                                    request_remote_saved_session_mutation(
+                                        &mut tabs[active_tab],
+                                        &remote.client,
+                                        session_id,
+                                        SavedSessionMutation::Delete,
+                                        &event_tx,
+                                    );
+                                }
                             }
                         },
                         Action::SetTreeLabel { target, label } => {

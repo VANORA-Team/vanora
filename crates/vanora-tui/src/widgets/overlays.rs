@@ -1249,7 +1249,7 @@ fn session_picker_hint_runs(app: &App, picker: &SessionPicker, width: u16) -> [V
     }
     first.push((keys(keymap::SESSION_TOGGLE_SORT), "sort"));
     let mut second = vec![(keys(keymap::SELECT_CONFIRM), "open")];
-    if !picker.remote {
+    if picker.can_manage && !picker.mutation_pending {
         first.push((keys(keymap::SESSION_DELETE), "delete"));
         second.push((keys(keymap::SESSION_RENAME), "rename"));
     }
