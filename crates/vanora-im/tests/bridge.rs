@@ -104,13 +104,19 @@ async fn a_prompt_creates_one_session_streams_and_ignores_redelivery() {
             })
         })
         .await;
+    let announced = harness
+        .actions()
+        .into_iter()
+        .find_map(|action| {
+            let text = action["document"]["markdown"].as_str()?;
+            text.strip_prefix("Started session `")?
+                .strip_suffix("`.")
+                .map(str::to_owned)
+        })
+        .expect("the announced draft session ID");
     let sessions = client.list_session_summaries().await.expect("sessions");
-    assert_eq!(sessions.len(), 2, "/new created a session");
-    let rebound = sessions
-        .iter()
-        .map(|session| session.session_id.clone())
-        .find(|session_id| *session_id != first_session)
-        .expect("a new session id");
+    assert_eq!(sessions.len(), 1, "the new draft has no saved messages");
+    assert_eq!(sessions[0].session_id, first_session);
 
     harness.ingest("m3", "Second prompt.").await;
     harness
@@ -119,10 +125,12 @@ async fn a_prompt_creates_one_session_streams_and_ignores_redelivery() {
         })
         .await;
     let sessions = client.list_session_summaries().await.expect("sessions");
+    assert_eq!(sessions.len(), 2, "the second prompt saved the draft");
     let current = sessions
         .iter()
-        .find(|session| session.session_id == rebound)
+        .find(|session| session.session_id != first_session)
         .expect("the rebound session");
+    assert!(current.session_id.starts_with(&announced), "{current:?}");
     assert!(
         current.entry_count > 0,
         "/new rebound the chat to a fresh session: {current:?}"
