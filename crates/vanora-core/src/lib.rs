@@ -211,7 +211,7 @@ pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_
 pub use vanora_session::{
     AppendedSessionEntry, BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND,
     CompactionEntryData, EntryId, SessionEntry, SessionEntryLabel, SessionError, SessionId,
-    SessionMetadata, SessionSnapshot, SessionStore,
+    SessionMetadata, SessionSnapshot, SessionStore, SessionSummary,
 };
 
 /// Parse bounded Pi-style RPC image content while retaining the original

@@ -1147,19 +1147,13 @@ impl SessionManager {
                     continue;
                 }
             };
-            summaries.push(SessionListItem {
-                session_id: session_id.to_string(),
-                created_at_ms: summary.created_at_ms,
-                session_name: summary.display_name,
-                entry_count: summary.entry_count,
-                active_leaf: summary.active_leaf.map(|entry_id| entry_id.to_string()),
-                archived_at_ms,
-            });
+            summaries.push(session_list_item(summary, archived_at_ms));
         }
         summaries.sort_by(|left, right| {
             right
-                .created_at_ms
-                .cmp(&left.created_at_ms)
+                .last_message_at_ms
+                .unwrap_or(right.created_at_ms)
+                .cmp(&left.last_message_at_ms.unwrap_or(left.created_at_ms))
                 .then_with(|| left.session_id.cmp(&right.session_id))
         });
         Ok(summaries)
@@ -1168,14 +1162,7 @@ impl SessionManager {
     /// Return metadata for one persisted session without listing other sessions.
     pub fn session_summary(&self, session_id: SessionId) -> Result<SessionListItem> {
         let summary = self.store.session_summary(session_id)?;
-        Ok(SessionListItem {
-            session_id: summary.id.to_string(),
-            created_at_ms: summary.created_at_ms,
-            session_name: summary.display_name,
-            entry_count: summary.entry_count,
-            active_leaf: summary.active_leaf.map(|entry_id| entry_id.to_string()),
-            archived_at_ms: self.archived_at(session_id)?,
-        })
+        Ok(session_list_item(summary, self.archived_at(session_id)?))
     }
 
     pub(crate) fn runtime_store(&self) -> Result<Arc<RpcRequestStore>> {
@@ -1315,6 +1302,23 @@ impl SessionManager {
                 .get(session_id)
                 .ok_or(SessionAccessError::Failed(error)),
         }
+    }
+}
+
+fn session_list_item(
+    summary: vanora_core::SessionSummary,
+    archived_at_ms: Option<u64>,
+) -> SessionListItem {
+    SessionListItem {
+        session_id: summary.id.to_string(),
+        created_at_ms: summary.created_at_ms,
+        session_name: summary.display_name,
+        last_message_at_ms: summary.last_message_at_ms,
+        first_message_preview: summary.first_message_preview,
+        parent_session: summary.parent_session,
+        entry_count: summary.entry_count,
+        active_leaf: summary.active_leaf.map(|entry_id| entry_id.to_string()),
+        archived_at_ms,
     }
 }
 

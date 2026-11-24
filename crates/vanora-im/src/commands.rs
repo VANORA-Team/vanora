@@ -343,6 +343,9 @@ mod tests {
                 session_name: Some("work".to_owned()),
                 entry_count: 3,
                 active_leaf: None,
+                last_message_at_ms: None,
+                first_message_preview: None,
+                parent_session: None,
                 archived_at_ms: None,
             },
             SessionListItem {
@@ -351,6 +354,9 @@ mod tests {
                 session_name: None,
                 entry_count: 1,
                 active_leaf: None,
+                last_message_at_ms: None,
+                first_message_preview: None,
+                parent_session: None,
                 archived_at_ms: None,
             },
         ];

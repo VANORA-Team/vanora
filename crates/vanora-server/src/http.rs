@@ -525,6 +525,11 @@ async fn list_sessions(
                     Ok(summaries
                         .into_iter()
                         .filter(|summary| summary.archived_at_ms.is_none())
+                        .map(|mut summary| {
+                            // A session grant does not authorize its ancestors.
+                            summary.parent_session = None;
+                            summary
+                        })
                         .collect())
                 }
             }

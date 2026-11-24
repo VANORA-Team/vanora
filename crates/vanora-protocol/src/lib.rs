@@ -728,6 +728,15 @@ pub struct SessionListItem {
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// Timestamp of the newest user or assistant message on the selected branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_at_ms: Option<u64>,
+    /// Short preview used to name untitled sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_message_preview: Option<String>,
+    /// Session this one branched from, when visible to the authenticated principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
     pub entry_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_leaf: Option<String>,
