@@ -247,8 +247,9 @@ fn show_catalog(app: &mut App, action: CatalogAction, result: Result<Vec<LoginPr
                     .collect::<Vec<_>>()
                     .join(", ");
                 app.status = format!(
-                    "Unknown provider {:?}. Providers: {available}",
-                    sanitize_single_line(&reference)
+                    "Unknown provider {:?}. Providers: {}",
+                    sanitize_single_line(&reference),
+                    sanitize_single_line(&available)
                 );
             } else {
                 show_auth_type(app, providers, Some(matches));
@@ -298,18 +299,20 @@ fn show_auth_type(
         let label = match filter.as_ref().filter(|ids| ids.len() == 1) {
             Some(_) => provider
                 .login_label
-                .clone()
+                .as_deref()
+                .map(sanitize_single_line)
                 .unwrap_or_else(|| "Sign in with an account".to_owned()),
             None => "Sign in with an account".to_owned(),
         };
         options.push(AuthOption {
             auth_type: LoginAuthType::OAuth,
             label,
-            description: provider
-                .login_label
-                .as_deref()
-                .unwrap_or("Use a provider subscription account")
-                .to_owned(),
+            description: sanitize_single_line(
+                provider
+                    .login_label
+                    .as_deref()
+                    .unwrap_or("Use a provider subscription account"),
+            ),
         });
     }
     if providers
@@ -1257,12 +1260,12 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
             }
             lines.push(muted_row(status.as_str()));
             if let Some(active) = prompt {
-                lines.push(text_row(active.prompt.message()));
+                lines.push(text_row(sanitize_single_line(active.prompt.message())));
                 match &active.prompt {
                     LoginPrompt::Select { options, .. } => {
                         for (index, option) in options.iter().enumerate() {
                             let marker = if index == active.selected { "›" } else { " " };
-                            let row = format!("{marker} {}", option.label);
+                            let row = format!("{marker} {}", sanitize_single_line(&option.label));
                             lines.push(if index == active.selected {
                                 text_row(row)
                             } else {
