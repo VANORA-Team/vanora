@@ -871,7 +871,14 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     stdin
         .write_all(
             format!(
-                "{}\n",
+                "{}\n{}\n{}\n",
+                json!({"type": "get_state", "id": "state-during-goal"}),
+                json!({
+                    "type": "set_model",
+                    "id": "model-during-goal",
+                    "provider": PROVIDER,
+                    "modelId": MODEL,
+                }),
                 json!({
                     "type": "prompt",
                     "id": "prompt-during-goal",
@@ -882,7 +889,7 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
             .as_bytes(),
         )
         .await
-        .expect("send a prompt during the goal continuation");
+        .expect("send commands during the goal continuation");
 
     let mut records = Vec::new();
     let response = tokio::time::timeout(Duration::from_secs(10), async {
@@ -906,6 +913,12 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     assert_eq!(response["success"], true, "{response}");
     assert_eq!(response["command"], "prompt");
     assert_eq!(response["data"]["disposition"], "queued", "{response}");
+    let state = rpc_response_with_id(&records, "state-during-goal");
+    assert_eq!(state["data"]["isBusy"], true, "{state}");
+    let model = rpc_response_with_id(&records, "model-during-goal");
+    assert_eq!(model["success"], true, "{model}");
+    assert_eq!(model["data"]["id"], MODEL);
+    assert_eq!(model["data"]["pending"], true, "{model}");
     let steering = records
         .iter()
         .find(|record| record["type"] == "queue_update")

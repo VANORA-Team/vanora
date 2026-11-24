@@ -935,7 +935,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
         match input_receiver.recv().await {
             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
-                if let RpcCommand::SwitchSession { id, session_path } = command {
+                let turn = if let RpcCommand::SwitchSession { id, session_path } = command {
                     if respond_switch_session(agent, &switch_context, &output, id, &session_path)
                         .await?
                     {
@@ -948,6 +948,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                         model_snapshot.refresh(agent).await;
                     }
                     session_reader = agent.session_read_handle();
+                    continue;
                 } else if let RpcCommand::Compact {
                     id,
                     custom_instructions,
@@ -973,6 +974,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                     }
                     session_reader = agent.session_read_handle();
                     flush_rpc_bash_results(agent, &output)?;
+                    continue;
                 } else if let RpcCommand::Bash {
                     id,
                     command,
@@ -987,6 +989,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                         command,
                         exclude_from_context,
                     );
+                    continue;
                 } else if let RpcCommand::Prompt {
                     id,
                     message,
@@ -1001,97 +1004,34 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                             continue;
                         }
                     };
-                    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
-                    let (interaction_client, interaction_receiver) =
-                        vanora_core::InteractionClient::channel_with_allocator(
-                            interaction_ids.clone(),
-                        );
-                    agent.set_interaction_client(interaction_client);
-                    spawn_interaction_writer(
-                        interaction_receiver,
-                        Arc::clone(&output),
-                        Arc::clone(&pending),
-                    );
-                    let prompt_result = run_prompt(CliRunPromptParams {
-                        agent,
-                        queue: queue.clone(),
-                        queue_updates: &queue_updates,
-                        prompt: message,
-                        images,
+                    CliRunInput::Prompt {
                         id,
-                        output: Arc::clone(&output),
-                        pending: Arc::clone(&pending),
-                        session_reader: session_reader.clone(),
-                        retry_control: retry_control.clone(),
-                        session_name: session_name.clone(),
-                        bash_control: bash_control.clone(),
-                        bash_executor: bash_executor.clone(),
-                        input_sender: input_sender.clone(),
-                        input: &mut input_receiver,
-                        model_snapshot: &model_snapshot,
-                        notification_mode: switch_context.task_completion_notification_mode,
-                    })
-                    .await;
-                    close_pending_interactions(&pending, &output)?;
-                    agent.clear_interaction_client();
-                    let (eof, new_session, manual_compaction, pending_session_switch) =
-                        prompt_result?;
-                    model_snapshot.refresh_active(agent);
-                    if let Some(new_session) = new_session {
-                        respond_new_session(
-                            agent,
-                            &output,
-                            new_session.id,
-                            new_session.parent_session,
-                            &queue_updates,
-                        )?;
+                        message,
+                        images,
                     }
-                    if let Some(manual_compaction) = manual_compaction {
-                        let compact_eof = run_compact(CliRunCompactParams {
-                            agent,
-                            queue: &queue,
-                            id: manual_compaction.id,
-                            custom_instructions: manual_compaction.custom_instructions,
-                            output: &output,
-                            model_snapshot: &model_snapshot,
-                            session_reader: session_reader.as_ref(),
-                            session_name: &session_name,
-                            bash_control: &bash_control,
-                            bash_executor: bash_executor.clone(),
-                            input_sender: input_sender.clone(),
-                            input: &mut input_receiver,
-                        })
-                        .await?;
-                        if compact_eof {
-                            break;
+                } else if let RpcCommand::SetGoal { id, input } = command {
+                    let starts_goal = matches!(
+                        input.get("action").and_then(serde_json::Value::as_str),
+                        Some("set" | "edit" | "resume")
+                    );
+                    match agent.apply_goal_action(&input) {
+                        Ok(result) => write_response(
+                            &output,
+                            RpcResponse::success(id, "set_goal", Some(json!(result))),
+                        )?,
+                        Err(error) => {
+                            write_failure(&output, id, "set_goal", format!("{error:#}"))?;
+                            continue;
                         }
                     }
-                    if let Some(pending_session_switch) = pending_session_switch
-                        && complete_switch_session(
-                            agent,
-                            &switch_context,
-                            &output,
-                            pending_session_switch.id,
-                            &pending_session_switch.target,
-                            true,
-                        )
-                        .await?
+                    if !starts_goal
+                        || agent.goal_state().active().is_none()
+                        || agent.plan_state().is_active()
                     {
-                        queue = agent.queue_handle();
-                        queue_updates = QueueUpdateEmitter::new(queue.clone());
-                        retry_control = agent.retry_control_handle();
-                        bash_control = agent.bash_control_handle();
-                        bash_executor = agent.rpc_bash_execution_handle();
-                        session_name = agent.session_name_control_handle();
-                        model_snapshot.refresh(agent).await;
+                        continue;
                     }
-                    if eof {
-                        break;
-                    }
-                    flush_rpc_bash_results(agent, &output)?;
-                    session_reader = agent.session_read_handle();
+                    CliRunInput::GoalContinuation
                 } else {
-                    let starts_goal = matches!(&command, RpcCommand::SetGoal { .. });
                     handle_idle_command(
                         command,
                         agent,
@@ -1102,35 +1042,93 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                     )
                     .await?;
                     session_reader = agent.session_read_handle();
-                    // A new or resumed goal starts working without another
-                    // prompt, matching the TUI and server sessions.
-                    if starts_goal && agent.goal_state().active().is_some() {
-                        // A failed automatic turn must not end the JSONL
-                        // session; report it and keep serving commands.
-                        if let Err(error) = run_goal_continuation(
-                            agent,
-                            &interaction_ids,
-                            &output,
-                            &queue_updates,
-                            &queue,
-                            &bash_control,
-                            &input_sender,
-                            &mut input_receiver,
-                            &model_snapshot,
-                        )
-                        .await
-                        {
-                            write_record(
-                                &output,
-                                &RpcOutputRecord::Event(json!({
-                                    "type": "error",
-                                    "message": format!("goal continuation failed: {error:#}"),
-                                })),
-                            )?;
-                        }
-                        session_reader = agent.session_read_handle();
+                    continue;
+                };
+
+                let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+                let (interaction_client, interaction_receiver) =
+                    vanora_core::InteractionClient::channel_with_allocator(interaction_ids.clone());
+                agent.set_interaction_client(interaction_client);
+                spawn_interaction_writer(
+                    interaction_receiver,
+                    Arc::clone(&output),
+                    Arc::clone(&pending),
+                );
+                let turn_result = run_turn(CliRunTurnParams {
+                    agent,
+                    queue: queue.clone(),
+                    queue_updates: &queue_updates,
+                    turn,
+                    output: Arc::clone(&output),
+                    pending: Arc::clone(&pending),
+                    session_reader: session_reader.clone(),
+                    retry_control: retry_control.clone(),
+                    session_name: session_name.clone(),
+                    bash_control: bash_control.clone(),
+                    bash_executor: bash_executor.clone(),
+                    input_sender: input_sender.clone(),
+                    input: &mut input_receiver,
+                    model_snapshot: &model_snapshot,
+                    notification_mode: switch_context.task_completion_notification_mode,
+                })
+                .await;
+                close_pending_interactions(&pending, &output)?;
+                agent.clear_interaction_client();
+                let (eof, new_session, manual_compaction, pending_session_switch) = turn_result?;
+                model_snapshot.refresh_active(agent);
+                if let Some(new_session) = new_session {
+                    respond_new_session(
+                        agent,
+                        &output,
+                        new_session.id,
+                        new_session.parent_session,
+                        &queue_updates,
+                    )?;
+                }
+                if let Some(manual_compaction) = manual_compaction {
+                    let compact_eof = run_compact(CliRunCompactParams {
+                        agent,
+                        queue: &queue,
+                        id: manual_compaction.id,
+                        custom_instructions: manual_compaction.custom_instructions,
+                        output: &output,
+                        model_snapshot: &model_snapshot,
+                        session_reader: session_reader.as_ref(),
+                        session_name: &session_name,
+                        bash_control: &bash_control,
+                        bash_executor: bash_executor.clone(),
+                        input_sender: input_sender.clone(),
+                        input: &mut input_receiver,
+                    })
+                    .await?;
+                    if compact_eof {
+                        break;
                     }
                 }
+                if let Some(pending_session_switch) = pending_session_switch
+                    && complete_switch_session(
+                        agent,
+                        &switch_context,
+                        &output,
+                        pending_session_switch.id,
+                        &pending_session_switch.target,
+                        true,
+                    )
+                    .await?
+                {
+                    queue = agent.queue_handle();
+                    queue_updates = QueueUpdateEmitter::new(queue.clone());
+                    retry_control = agent.retry_control_handle();
+                    bash_control = agent.bash_control_handle();
+                    bash_executor = agent.rpc_bash_execution_handle();
+                    session_name = agent.session_name_control_handle();
+                    model_snapshot.refresh(agent).await;
+                }
+                if eof {
+                    break;
+                }
+                flush_rpc_bash_results(agent, &output)?;
+                session_reader = agent.session_read_handle();
             }
             Some(InputRecord::BashFinished { id, result }) => {
                 flush_rpc_bash_results(agent, &output)?;
@@ -1607,13 +1605,6 @@ async fn handle_idle_command(
             }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
-        RpcCommand::SetGoal { id, input } => match agent.apply_goal_action(&input) {
-            Ok(result) => write_response(
-                output,
-                RpcResponse::success(id, "set_goal", Some(json!(result))),
-            ),
-            Err(error) => write_failure(output, id, "set_goal", format!("{error:#}")),
-        },
         RpcCommand::SetPlan { id, input } => match agent.apply_plan_action(&input) {
             Ok(plan) => write_response(
                 output,
@@ -1741,13 +1732,20 @@ async fn handle_idle_command(
     }
 }
 
-struct CliRunPromptParams<'a> {
+enum CliRunInput {
+    Prompt {
+        id: Option<String>,
+        message: String,
+        images: Vec<RawImageContent>,
+    },
+    GoalContinuation,
+}
+
+struct CliRunTurnParams<'a> {
     agent: &'a mut AgentSession,
     queue: AgentQueueHandle,
     queue_updates: &'a QueueUpdateEmitter,
-    prompt: String,
-    images: Vec<RawImageContent>,
-    id: Option<String>,
+    turn: CliRunInput,
     output: Output,
     pending: PendingInteractions,
     session_reader: Option<SessionReadHandle>,
@@ -1759,126 +1757,6 @@ struct CliRunPromptParams<'a> {
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
-}
-
-/// Run one automatic goal turn in a headless RPC session.
-///
-/// Aborts, interaction replies, and prompts are handled while the turn runs;
-/// prompts are steered or followed up like a prompt turn, and commands that need
-/// an idle session are put back on the input channel and handled after it
-/// settles.
-#[allow(clippy::too_many_arguments)]
-async fn run_goal_continuation(
-    agent: &mut AgentSession,
-    interaction_ids: &InteractionIdAllocator,
-    output: &Output,
-    queue_updates: &QueueUpdateEmitter,
-    queue: &AgentQueueHandle,
-    bash_control: &BashControlHandle,
-    input_sender: &mpsc::UnboundedSender<InputRecord>,
-    input: &mut mpsc::UnboundedReceiver<InputRecord>,
-    model_snapshot: &RpcModelSnapshot,
-) -> Result<()> {
-    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
-    let (interaction_client, interaction_receiver) =
-        vanora_core::InteractionClient::channel_with_allocator(interaction_ids.clone());
-    agent.set_interaction_client(interaction_client);
-    spawn_interaction_writer(
-        interaction_receiver,
-        Arc::clone(output),
-        Arc::clone(&pending),
-    );
-    let cancellation = CancellationToken::new();
-    let mut event_mapper = PiJsonEventMapper::default();
-    let mut input_open = true;
-    let mut abort_ids = Vec::new();
-    // Commands that need an idle session are replayed after this turn in the
-    // order they arrived; end-of-input goes last so they are still answered.
-    let mut deferred = Vec::new();
-    let mut saw_eof = false;
-    let result = {
-        let mut sink = |event: AgentEvent| -> Result<()> {
-            if matches!(&event, AgentEvent::MessageStart { message } if message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
-            {
-                queue_updates.emit_if_changed(output, false)?;
-            }
-            write_session_run_event(output, &mut event_mapper, model_snapshot, event)
-        };
-        let future = agent.continue_goal(&cancellation, &mut sink);
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut future => break result,
-                next = input.recv(), if input_open => {
-                    let Some(record) = next else {
-                        input_open = false;
-                        continue;
-                    };
-                    match record {
-                        InputRecord::Record(RpcInputRecord::InteractionResponse(message)) => {
-                            handle_interaction_response(
-                                message.id,
-                                message.response,
-                                &pending,
-                                output,
-                            )?;
-                        }
-                        InputRecord::Record(RpcInputRecord::Command(RpcCommand::Abort { id })) => {
-                            queue.abort();
-                            abort_ids.push(id);
-                        }
-                        InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortRetry { id })) => {
-                            write_response(output, RpcResponse::success(id, "abort_retry", None))?;
-                        }
-                        InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortBash { id })) => {
-                            bash_control.abort_bash();
-                            write_response(output, RpcResponse::success(id, "abort_bash", None))?;
-                        }
-                        InputRecord::Record(RpcInputRecord::Command(RpcCommand::Prompt {
-                            id,
-                            message,
-                            images,
-                            streaming_behavior,
-                        })) => {
-                            queue_streaming_prompt(
-                                id,
-                                message,
-                                images,
-                                streaming_behavior,
-                                queue,
-                                queue_updates,
-                                output,
-                            )
-                            .await?;
-                        }
-                        InputRecord::Eof => {
-                            saw_eof = true;
-                            input_open = false;
-                        }
-                        InputRecord::ReadError(error) => {
-                            deferred.push(InputRecord::ReadError(error));
-                            input_open = false;
-                        }
-                        record => deferred.push(record),
-                    }
-                }
-            }
-        }
-    };
-    for record in deferred {
-        let _ = input_sender.send(record);
-    }
-    if saw_eof {
-        let _ = input_sender.send(InputRecord::Eof);
-    }
-    for id in abort_ids {
-        write_response(output, RpcResponse::success(id, "abort", None))?;
-    }
-    agent.clear_interaction_client();
-    close_pending_interactions(&pending, output)?;
-    flush_rpc_bash_results(agent, output)?;
-    result.map(|_| ())
 }
 
 fn write_session_run_event(
@@ -1903,21 +1781,19 @@ fn write_session_run_event(
     Ok(())
 }
 
-async fn run_prompt(
-    params: CliRunPromptParams<'_>,
+async fn run_turn(
+    params: CliRunTurnParams<'_>,
 ) -> Result<(
     bool,
     Option<PendingNewSession>,
     Option<PendingManualCompaction>,
     Option<PendingSwitchSession>,
 )> {
-    let CliRunPromptParams {
+    let CliRunTurnParams {
         agent,
         queue,
         queue_updates,
-        prompt,
-        images,
-        id,
+        turn,
         output,
         pending,
         session_reader,
@@ -1934,35 +1810,35 @@ async fn run_prompt(
     let cancellation = CancellationToken::new();
     let mut abort_ids = Vec::new();
     let pending_switch = agent.pending_switch_handle();
+    let prompt = match &turn {
+        CliRunInput::Prompt { id, message, .. } => Some((id.clone(), message.clone())),
+        CliRunInput::GoalContinuation => None,
+    };
     let (result, accepted, eof, new_session, manual_compaction, pending_session_switch) = {
-        let mut accepted = false;
+        let mut accepted = prompt.is_none();
         let mut eof = false;
         let mut new_session = None;
         let mut manual_compaction = None;
         let mut pending_session_switch = None;
-        let prompt_id = id.clone();
-        let notification_prompt = prompt.clone();
         let mut notification = TaskNotificationTracker::default();
         let mut event_mapper = PiJsonEventMapper::default();
         let mut sink = |event: AgentEvent| -> Result<()> {
             notification.observe(&event);
-            if let AgentEvent::AgentSettled { aborted } = &event {
-                notification.notify(
-                    Some(&notification_prompt),
-                    notification_mode,
-                    *aborted,
-                    true,
-                );
+            if let (Some((_, message)), AgentEvent::AgentSettled { aborted }) = (&prompt, &event) {
+                notification.notify(Some(message), notification_mode, *aborted, true);
             }
             if matches!(&event, AgentEvent::MessageStart { message } if message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
             {
                 queue_updates.emit_if_changed(&output, false)?;
             }
-            if !accepted && matches!(&event, AgentEvent::AgentStart) {
+            if !accepted
+                && matches!(&event, AgentEvent::AgentStart)
+                && let Some((id, _)) = &prompt
+            {
                 write_response(
                     &output,
                     RpcResponse::success(
-                        prompt_id.clone(),
+                        id.clone(),
                         "prompt",
                         Some(json!({ "disposition": "started" })),
                     ),
@@ -1973,14 +1849,32 @@ async fn run_prompt(
         };
 
         let result = {
-            let prompt_future =
-                agent.prompt_with_raw_images_with_cancel(prompt, images, &cancellation, &mut sink);
-            tokio::pin!(prompt_future);
+            let turn_future = async {
+                match turn {
+                    CliRunInput::Prompt {
+                        message, images, ..
+                    } => {
+                        agent
+                            .prompt_with_raw_images_with_cancel(
+                                message,
+                                images,
+                                &cancellation,
+                                &mut sink,
+                            )
+                            .await
+                    }
+                    CliRunInput::GoalContinuation => agent
+                        .continue_goal(&cancellation, &mut sink)
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            tokio::pin!(turn_future);
             let mut input_closed = false;
             loop {
                 tokio::select! {
                     biased;
-                    result = &mut prompt_future => break result,
+                    result = &mut turn_future => break result,
                     next = input.recv(), if !input_closed => {
                         match next {
                             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
@@ -2061,14 +1955,24 @@ async fn run_prompt(
     };
 
     queue.wait_for_idle().await;
-    if !accepted {
-        match &result {
-            Ok(()) => write_response(
-                &output,
-                RpcResponse::success(id, "prompt", Some(json!({ "disposition": "started" }))),
-            )?,
-            Err(error) => write_failure(&output, id, "prompt", format!("{error:#}"))?,
+    if let Some((id, _)) = prompt {
+        if !accepted {
+            match &result {
+                Ok(()) => write_response(
+                    &output,
+                    RpcResponse::success(id, "prompt", Some(json!({ "disposition": "started" }))),
+                )?,
+                Err(error) => write_failure(&output, id, "prompt", format!("{error:#}"))?,
+            }
         }
+    } else if let Err(error) = result {
+        write_record(
+            &output,
+            &RpcOutputRecord::Event(json!({
+                "type": "error",
+                "message": format!("goal continuation failed: {error:#}"),
+            })),
+        )?;
     }
     // Reply for this run before the input loop can start another prompt.
     for id in abort_ids {
