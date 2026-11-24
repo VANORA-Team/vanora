@@ -45,7 +45,7 @@ pub enum CodeModeMode {
     /// Keep direct declarations and list only tools without direct exposure.
     #[default]
     On,
-    /// Hide direct declarations and list every callable tool in the CodeMode description.
+    /// Route script-callable tools through CodeMode and keep model-only controls available.
     Only,
 }
 

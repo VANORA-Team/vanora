@@ -375,6 +375,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codemode_only_keeps_model_lifecycle_controls() {
+        let host = TestHost::new();
+        let specs = crate::agent::current_model_tool_specs(
+            &[],
+            &host.mcp,
+            None,
+            None,
+            crate::CodeModeMode::Only,
+            None,
+        )
+        .unwrap();
+        for name in [
+            "codemode",
+            "codemode_wait",
+            "codemode_terminate",
+            "workflow",
+        ] {
+            assert!(specs.iter().any(|tool| tool.name == name), "{name}");
+        }
+        for name in ["agent", "read", "todo"] {
+            assert!(specs.iter().all(|tool| tool.name != name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_yield_returns_a_run_id_for_workflow_controls() {
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"workflow": true, "yield_time_ms": 0, "code": "return 7;"}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        let run_id = started.details.as_ref().unwrap()["run_id"]
+            .as_str()
+            .unwrap();
+        let status = crate::codemode::workflow_status(&session.cells, &json!({"run_id": run_id}));
+        assert!(!status.is_error, "{}", status.content);
+        let wrong_tool =
+            run_codemode_wait(&mut session, run_id, 0, None, PermissionMode::Allow).await;
+        assert!(wrong_tool.content.contains("unknown or expired"));
+    }
+
+    #[tokio::test]
     async fn workflow_scripts_only_see_read_only_tools() {
         set_codemode_worker_limit(16);
         let mut host = TestHost::new();

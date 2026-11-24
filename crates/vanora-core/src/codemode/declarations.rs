@@ -373,14 +373,17 @@ pub(crate) fn apply_model_tool_descriptions(
             tool.description = description.clone();
         }
     }
+    let script_callable = |name: &str| {
+        crate::tools::is_script_tool(name)
+            && (!name.starts_with("mcp__")
+                || mcp.definitions().iter().any(|tool| tool.name == name))
+    };
     if mode == crate::CodeModeMode::Only {
-        tool_specs.retain(|tool| !crate::tools::is_script_tool(&tool.name));
+        tool_specs.retain(|tool| !script_callable(&tool.name));
         return;
     }
     for tool in tool_specs.iter_mut() {
-        if !crate::tools::is_script_tool(&tool.name)
-            || tool.description.contains("Codemode: `tools.")
-        {
+        if !script_callable(&tool.name) || tool.description.contains("Codemode: `tools.") {
             continue;
         }
         let output = describe_output(&tool.name, &tool_output_schema(&tool.name));
