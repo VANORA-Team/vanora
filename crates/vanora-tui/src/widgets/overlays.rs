@@ -1232,14 +1232,11 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
     );
     rows.push(runs_row(query_row_runs(&picker.query, width, true)));
     if let Some(rename) = &picker.rename {
-        let cursor = rename.cursor.min(rename.name.graphemes(true).count());
-        let (before, after) = rename
-            .name
+        let name: &str = &rename.name;
+        let (before, after) = name
             .grapheme_indices(true)
-            .nth(cursor)
-            .map_or((rename.name.as_str(), ""), |(byte, _)| {
-                (&rename.name[..byte], &rename.name[byte..])
-            });
+            .nth(rename.name.cursor)
+            .map_or((name, ""), |(byte, _)| name.split_at(byte));
         rows.push(muted_row(
             "  Rename session · Enter save · esc cancel · Ctrl+U clear",
         ));
@@ -3025,8 +3022,7 @@ mod tests {
                     1,
                     Some(SessionRenameEditor {
                         session_id: SessionId::new(),
-                        name: "release notes".to_owned(),
-                        cursor: 7,
+                        name: LineEditor::at("release notes", 7),
                     }),
                 ));
             }),
@@ -3396,8 +3392,7 @@ mod tests {
                     11,
                     Some(SessionRenameEditor {
                         session_id: SessionId::new(),
-                        name: "renamed".to_owned(),
-                        cursor: 3,
+                        name: LineEditor::at("renamed", 3),
                     }),
                 ));
                 app.branch_picker = Some(BranchPicker {

@@ -28,8 +28,7 @@ pub(crate) struct SessionPicker {
 
 pub(crate) struct SessionRenameEditor {
     pub(crate) session_id: SessionId,
-    pub(crate) name: String,
-    pub(crate) cursor: usize,
+    pub(crate) name: LineEditor,
 }
 
 pub(crate) struct SessionPickerItem {
@@ -117,6 +116,20 @@ impl SessionPicker {
             self.sort,
             self.named_only,
         );
+    }
+
+    pub(crate) fn finish_rename(&mut self, id: SessionId, name: &str) {
+        self.rename = None;
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            item.name = name.to_owned();
+            item.display_name = Some(name.to_owned());
+        }
+        self.refilter();
+        self.selected = self
+            .filtered
+            .iter()
+            .position(|index| self.items[*index].id == id)
+            .unwrap_or_else(|| self.selected.min(self.filtered.len().saturating_sub(1)));
     }
 
     /// The item a `filtered` position shows.

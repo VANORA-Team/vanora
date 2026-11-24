@@ -92,6 +92,7 @@ async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
         autocomplete_root: None,
         git_branch: None,
         session_reader: None,
+        session_name_control: None,
         local_resources: None,
         session_store: None,
         session_id: None,
@@ -147,6 +148,7 @@ async fn detach_tab_returns_without_waiting_for_a_busy_worker() {
         autocomplete_root: None,
         git_branch: None,
         session_reader: None,
+        session_name_control: None,
         local_resources: None,
         session_store: None,
         session_id: None,
@@ -1345,6 +1347,20 @@ fn session_picker_rename_dispatches_for_the_selected_session() {
         ),
         Action::None
     ));
+    assert!(!route_bracketed_paste(&mut app, "中文\r\n#"));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::PasteClipboard
+    ));
+    assert!(!apply_clipboard_paste(
+        &mut app,
+        ClipboardPasteTarget::SessionRename(id),
+        ClipboardPayload::Text(" done".to_owned()),
+    ));
     match handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -1352,10 +1368,45 @@ fn session_picker_rename_dispatches_for_the_selected_session() {
     ) {
         Action::RenameSession { session_id, name } => {
             assert_eq!(session_id, id);
-            assert_eq!(name, "oldx");
+            assert_eq!(name, "oldx中文 # done");
         }
         _ => panic!("session picker rename should dispatch RenameSession"),
     }
+}
+
+#[test]
+fn session_picker_keeps_failed_rename_and_refilters_after_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStore::project(directory.path());
+    let id = SessionId::new();
+    let mut tabs = [test_tab(1)];
+    let mut picker = SessionPicker::new(vec![session_item(id, "old", None)], None, None);
+    picker.query = LineEditor::at_end("old");
+    picker.refilter();
+    picker.rename = Some(SessionRenameEditor {
+        session_id: id,
+        name: LineEditor::at("renamed", 3),
+    });
+    tabs[0].app.session_picker = Some(picker);
+
+    rename_picked_session(&mut tabs, 0, &store, id, "renamed");
+    let app = &tabs[0].app;
+    let picker = app.session_picker.as_ref().unwrap();
+    assert!(app.status.contains("Could not rename session"));
+    let draft = &picker.rename.as_ref().unwrap().name;
+    assert_eq!(draft.as_str(), "renamed");
+    assert_eq!(draft.cursor, 3);
+    assert_eq!(picker.query.as_str(), "old");
+
+    store
+        .create_with_id(id, vanora_core::SessionMetadata::default(), None)
+        .unwrap();
+    rename_picked_session(&mut tabs, 0, &store, id, "renamed");
+    let picker = tabs[0].app.session_picker.as_ref().unwrap();
+    assert!(picker.rename.is_none());
+    assert!(picker.filtered.is_empty());
+    assert_eq!(picker.items[0].display_name.as_deref(), Some("renamed"));
+    assert_eq!(store.load(id).unwrap().display_name(), Some("renamed"));
 }
 
 fn threaded_item(id: SessionId, name: &str, parent: Option<SessionId>) -> SessionPickerItem {
@@ -1641,6 +1692,26 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         Some(previous.path())
     );
     assert_eq!(tabs[active].app.model_label, "gpt-4o-mini");
+
+    tabs[active].app.state = RunState::Running;
+    rename_picked_session(
+        &mut tabs,
+        active,
+        &store,
+        session.id,
+        "blocked while running",
+    );
+    assert_eq!(store.load(session.id).unwrap().display_name(), None);
+    rename_picked_session(&mut tabs, 0, &store, session.id, "renamed from another tab");
+    assert_eq!(
+        tabs[active].app.session_name.as_deref(),
+        Some("renamed from another tab")
+    );
+    assert_eq!(
+        store.load(session.id).unwrap().display_name(),
+        Some("renamed from another tab")
+    );
+    tabs[active].app.state = RunState::Editing;
 
     let loaded_again = mode
         .load_resumed_session(SessionResumeTarget::Id(session.id))

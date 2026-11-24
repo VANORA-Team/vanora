@@ -1578,56 +1578,19 @@ pub async fn run() -> Result<()> {
                             let tab_id = tabs[active_tab].id;
                             handle_prompt_input_copy(&mut tabs[active_tab].app, tab_id, &event_tx);
                         }
-                        Action::RenameSession { session_id, name } => {
-                            if tabs[active_tab].session_id == Some(session_id) {
-                                let command = format!("/name {name}");
-                                let setting_tx = tabs[active_tab].setting_tx.clone();
-                                handle_tui_session_name_command(
-                                    &mut tabs[active_tab].app,
-                                    &setting_tx,
-                                    &command,
-                                );
-                            } else {
-                                match &mode {
-                                    SessionMode::Local(local) => {
-                                        match local
-                                            .settings
-                                            .store
-                                            .set_display_name(session_id, name.clone())
-                                        {
-                                            Ok(()) => {
-                                                if let Some(picker) =
-                                                    tabs[active_tab].app.session_picker.as_mut()
-                                                    && let Some(item) = picker
-                                                        .items
-                                                        .iter_mut()
-                                                        .find(|item| item.id == session_id)
-                                                {
-                                                    item.name = name.clone();
-                                                    item.display_name = Some(name.clone());
-                                                }
-                                                tabs[active_tab].app.status = format!(
-                                                    "Renamed session {} to {}",
-                                                    session_id,
-                                                    sanitize_terminal_text(&name)
-                                                );
-                                            }
-                                            Err(error) => {
-                                                tabs[active_tab].app.status = format!(
-                                                    "Could not rename session: {}",
-                                                    sanitize_terminal_text(&format!("{error:#}"))
-                                                );
-                                            }
-                                        }
-                                    }
-                                    SessionMode::Remote(_) => {
-                                        tabs[active_tab].app.status =
-                                            "Session rename is unavailable for remote tabs"
-                                                .to_owned();
-                                    }
-                                }
+                        Action::RenameSession { session_id, name } => match &mode {
+                            SessionMode::Local(local) => rename_picked_session(
+                                &mut tabs,
+                                active_tab,
+                                &local.settings.store,
+                                session_id,
+                                &name,
+                            ),
+                            SessionMode::Remote(_) => {
+                                tabs[active_tab].app.status =
+                                    "Session rename is unavailable for remote tabs".to_owned();
                             }
-                        }
+                        },
                         Action::DeleteSession(session_id) => match &mode {
                             SessionMode::Local(local) => {
                                 match local.delete_session(&tabs, session_id) {

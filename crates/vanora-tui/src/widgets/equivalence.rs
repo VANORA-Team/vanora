@@ -134,6 +134,7 @@ pub(crate) fn test_tab(id: usize, title: &str, state: crate::RunState) -> crate:
         autocomplete_root: None,
         git_branch: None,
         session_reader: None,
+        session_name_control: None,
         local_resources: None,
         session_store: None,
         session_id: None,

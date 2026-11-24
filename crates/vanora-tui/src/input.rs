@@ -159,7 +159,6 @@ impl TranscriptSearch {
 
 impl LineEditor {
     /// An editor over `query` with the cursor at its end.
-    #[cfg(test)]
     pub(crate) fn at_end(query: impl Into<String>) -> Self {
         let query = query.into();
         Self {
@@ -3625,84 +3624,37 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
 
     if let Some(mut picker) = app.session_picker.take() {
         let key = remap_selection_key(&keymap, &key);
-        if let Some(mut rename) = picker.rename.take() {
-            match key.code {
+        if let Some(rename) = picker.rename.as_mut() {
+            let action = match key.code {
+                _ if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) => Action::PasteClipboard,
                 KeyCode::Esc => {
                     app.status = "Session rename cancelled".to_owned();
-                    app.session_picker = Some(picker);
-                    return Action::None;
+                    picker.rename = None;
+                    Action::None
                 }
                 KeyCode::Enter => {
                     let name = rename.name.trim().to_owned();
                     if name.is_empty() {
-                        picker.rename = Some(rename);
-                        app.session_picker = Some(picker);
                         app.status = "Session name cannot be empty · Esc cancels".to_owned();
-                        return Action::None;
-                    }
-                    app.status = "Saving session name…".to_owned();
-                    return Action::RenameSession {
-                        session_id: rename.session_id,
-                        name,
-                    };
-                }
-                KeyCode::Backspace => {
-                    if rename.cursor > 0 {
-                        let byte_start = rename
-                            .name
-                            .grapheme_indices(true)
-                            .nth(rename.cursor - 1)
-                            .map_or(0, |(byte, _)| byte);
-                        let byte_end = rename
-                            .name
-                            .grapheme_indices(true)
-                            .nth(rename.cursor)
-                            .map_or(rename.name.len(), |(byte, _)| byte);
-                        rename.name.replace_range(byte_start..byte_end, "");
-                        rename.cursor -= 1;
+                        Action::None
+                    } else {
+                        Action::RenameSession {
+                            session_id: rename.session_id,
+                            name,
+                        }
                     }
                 }
-                KeyCode::Delete => {
-                    let byte_start = rename
-                        .name
-                        .grapheme_indices(true)
-                        .nth(rename.cursor)
-                        .map_or(rename.name.len(), |(byte, _)| byte);
-                    let byte_end = rename
-                        .name
-                        .grapheme_indices(true)
-                        .nth(rename.cursor + 1)
-                        .map_or(rename.name.len(), |(byte, _)| byte);
-                    rename.name.replace_range(byte_start..byte_end, "");
-                }
-                KeyCode::Left => rename.cursor = rename.cursor.saturating_sub(1),
-                KeyCode::Right => {
-                    rename.cursor = (rename.cursor + 1).min(rename.name.graphemes(true).count());
-                }
-                KeyCode::Home => rename.cursor = 0,
-                KeyCode::End => rename.cursor = rename.name.graphemes(true).count(),
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     rename.name.clear();
-                    rename.cursor = 0;
+                    Action::None
                 }
-                KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    let byte = rename
-                        .name
-                        .grapheme_indices(true)
-                        .nth(rename.cursor)
-                        .map_or(rename.name.len(), |(byte, _)| byte);
-                    rename.name.insert(byte, character);
-                    rename.cursor += 1;
+                _ => {
+                    edit_query_line(&mut rename.name, &mut app.prompt_kill_ring, &keymap, &key);
+                    Action::None
                 }
-                _ => {}
-            }
-            picker.rename = Some(rename);
+            };
             app.session_picker = Some(picker);
-            return Action::None;
+            return action;
         }
         if let Some(session_id) = picker.pending_delete {
             let plain_n = key.code == KeyCode::Char('n')
@@ -3738,8 +3690,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 };
                 picker.rename = Some(SessionRenameEditor {
                     session_id: item.id,
-                    cursor: current_name.graphemes(true).count(),
-                    name: current_name,
+                    name: LineEditor::at_end(current_name),
                 });
                 app.status = "Rename session".to_owned();
             } else {

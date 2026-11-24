@@ -10,6 +10,7 @@ pub(crate) struct Tab {
     pub(crate) git_branch: Option<String>,
     pub(crate) local_resources: Option<LocalTabResources>,
     pub(crate) session_reader: Option<SessionReadHandle>,
+    pub(crate) session_name_control: Option<vanora_core::SessionNameHandle>,
     pub(crate) session_store: Option<SessionStore>,
     pub(crate) session_id: Option<SessionId>,
     pub(crate) bash_control: BashControlHandle,
@@ -98,6 +99,7 @@ impl Tab {
         let prompt_resource_items =
             resources.autocomplete_items(preferences::current().enable_skill_commands);
         let session_reader = session.session_read_handle();
+        let session_name_control = Some(session.session_name_control_handle());
         let bash_control = session.bash_control_handle();
         let queue_control = Some(session.queue_handle());
         let session_id_value = session.session_id();
@@ -186,6 +188,7 @@ impl Tab {
             git_branch,
             local_resources: Some(resources),
             session_reader,
+            session_name_control,
             session_store,
             session_id: session_id_value,
             bash_control,
@@ -263,6 +266,7 @@ impl Tab {
             git_branch: None,
             local_resources: None,
             session_reader: None,
+            session_name_control: None,
             session_store: None,
             session_id: None,
             bash_control: BashControlHandle::default(),
@@ -604,6 +608,58 @@ pub(crate) fn existing_local_tab(tabs: &[Tab], id: Option<SessionId>) -> Option<
     let id = id?;
     tabs.iter()
         .position(|tab| tab.remote_session_id.is_none() && tab.session_id == Some(id))
+}
+
+pub(crate) fn rename_picked_session(
+    tabs: &mut [Tab],
+    active_tab: usize,
+    store: &SessionStore,
+    id: SessionId,
+    name: &str,
+) {
+    let result = match existing_local_tab(tabs, Some(id)) {
+        Some(position) => {
+            let target = &mut tabs[position];
+            rename_open_session(target, name, position == active_tab)
+        }
+        None => store
+            .set_display_name(id, name)
+            .map_err(anyhow::Error::from),
+    };
+    let app = &mut tabs[active_tab].app;
+    match result {
+        Ok(()) => {
+            if let Some(picker) = app.session_picker.as_mut() {
+                picker.finish_rename(id, name);
+            }
+            app.status = format!("Renamed session {id} to {}", sanitize_terminal_text(name));
+        }
+        Err(error) => {
+            let message = format!(
+                "Could not rename session: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+            app.status = message.clone();
+            app.set_flash(message, Duration::from_secs(4));
+        }
+    }
+}
+
+fn rename_open_session(tab: &mut Tab, name: &str, is_active: bool) -> Result<()> {
+    if tab.app.session_name_pending || (is_active && tab.app.has_pending_session_operation()) {
+        bail!("wait for the current session operation to finish before changing its name");
+    }
+    if is_active && (tab.app.state != RunState::Editing || tab.app.current_interaction().is_some())
+    {
+        bail!("session names can be changed after the current turn settles");
+    }
+    tab.session_name_control
+        .as_ref()
+        .context("session is unavailable")?
+        .set(name)?;
+    tab.app.session_name = Some(name.to_owned());
+    tab.title = tab_title(name, tab.id);
+    Ok(())
 }
 
 fn finish_resume_loading(tabs: &mut [Tab], requester: usize) {

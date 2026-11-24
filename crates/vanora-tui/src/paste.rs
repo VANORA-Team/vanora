@@ -32,11 +32,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.scoped_models_editor.is_some() {
         return BracketedPasteTarget::ScopedModels;
     }
-    if app
-        .session_picker
-        .as_ref()
-        .is_some_and(|picker| picker.rename.is_none())
-    {
+    if app.session_picker.is_some() {
         return BracketedPasteTarget::SessionPicker;
     }
     if app
@@ -51,7 +47,6 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.theme_picker.is_some()
         || app.permission_preset_picker.is_some()
         || app.thinking_picker.is_some()
-        || app.session_picker.is_some()
         || app.settings_picker.is_some()
         || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
@@ -109,9 +104,13 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         BracketedPasteTarget::SessionPicker => {
             let pasted = single_line_paste(text);
             if let Some(picker) = app.session_picker.as_mut() {
-                picker.query.insert(&pasted);
-                picker.refilter();
-                picker.selected = 0;
+                if let Some(rename) = picker.rename.as_mut() {
+                    rename.name.insert(&pasted);
+                } else {
+                    picker.query.insert(&pasted);
+                    picker.refilter();
+                    picker.selected = 0;
+                }
             }
             false
         }

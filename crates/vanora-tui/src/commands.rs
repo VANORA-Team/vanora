@@ -2267,6 +2267,7 @@ pub(crate) enum ClipboardCopySource {
 pub(crate) enum ClipboardPasteTarget {
     Prompt,
     Interaction,
+    SessionRename(SessionId),
 }
 
 #[derive(Clone, Debug)]
@@ -2567,6 +2568,13 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
     if app.is_view_only() {
         return None;
     }
+    if let Some(rename) = app
+        .session_picker
+        .as_ref()
+        .and_then(|picker| picker.rename.as_ref())
+    {
+        return Some(ClipboardPasteTarget::SessionRename(rename.session_id));
+    }
     if is_question_interaction(app) {
         return Some(ClipboardPasteTarget::Interaction);
     }
@@ -2649,7 +2657,7 @@ pub(crate) fn apply_clipboard_paste(
                 app.status = "Clipboard images are disabled by the blockImages setting".to_owned();
                 return false;
             }
-            if target == ClipboardPasteTarget::Interaction {
+            if target != ClipboardPasteTarget::Prompt {
                 app.status = "Clipboard images can only be attached to a prompt".to_owned();
                 return false;
             }
@@ -2667,6 +2675,18 @@ pub(crate) fn apply_clipboard_paste(
                 return false;
             }
             match target {
+                ClipboardPasteTarget::SessionRename(session_id) => {
+                    if let Some(rename) = app
+                        .session_picker
+                        .as_mut()
+                        .and_then(|picker| picker.rename.as_mut())
+                        .filter(|rename| rename.session_id == session_id)
+                    {
+                        rename.name.insert(&text.replace('\n', " "));
+                        app.status = "Pasted clipboard text".to_owned();
+                    }
+                    false
+                }
                 ClipboardPasteTarget::Interaction => {
                     if !is_question_interaction(app) {
                         app.status = "The interaction changed before the clipboard paste completed"
