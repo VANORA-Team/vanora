@@ -632,14 +632,14 @@ fn sandbox_command_parses_its_subcommands() {
 }
 
 #[test]
-fn sandbox_command_refuses_usage_errors_and_remote_tabs_without_running() {
+fn sandbox_command_redirects_host_management_and_requires_a_connected_session() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut app = test_app();
 
     assert!(!handle_tui_sandbox_command(
         &mut app,
         1,
-        false,
+        None,
         &event_tx,
         "/sandboxes"
     ));
@@ -647,22 +647,31 @@ fn sandbox_command_refuses_usage_errors_and_remote_tabs_without_running() {
     assert!(handle_tui_sandbox_command(
         &mut app,
         1,
-        false,
+        None,
         &event_tx,
         "/sandbox frobnicate"
     ));
     assert!(app.status.starts_with("Usage: /sandbox"), "{}", app.status);
     assert!(!app.sandbox_command_pending);
 
+    app.remote_access = Some(RemoteAccess::Owner);
     assert!(handle_tui_sandbox_command(
         &mut app,
         1,
-        true,
+        None,
         &event_tx,
         "/sandbox install"
     ));
-    assert!(app.status.contains("vanora sandbox"), "{}", app.status);
+    assert!(
+        app.status.contains("vanora sandbox install"),
+        "{}",
+        app.status
+    );
     assert!(!app.sandbox_command_pending);
+    assert!(handle_tui_sandbox_command(
+        &mut app, 1, None, &event_tx, "/sandbox"
+    ));
+    assert_eq!(app.status, "No connected Core session for /sandbox");
     assert!(event_rx.try_recv().is_err());
 }
 

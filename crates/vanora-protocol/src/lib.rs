@@ -883,6 +883,13 @@ pub struct SessionListItem {
     pub archived_at_ms: Option<u64>,
 }
 
+/// The host-rendered sandbox report for an attached workspace.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SandboxHostStatus {
+    pub markdown: String,
+    pub headline: String,
+}
+
 /// Result of archiving or restoring a server-owned session.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -120,6 +120,56 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
 }
 
 #[tokio::test]
+async fn sandbox_host_status_uses_the_attached_workspace_and_requires_host_credentials() {
+    let server = TestServer::start().await;
+    let directory = server.directory.path();
+    let workspace = directory.join("separate-sandbox-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = SessionStore::project(directory);
+    let session_id = common::saved_session(&store, &workspace, "chat-latest").to_string();
+    let owner = server.client(OWNER_TOKEN);
+    for permission in [RemoteGrantPermission::View, RemoteGrantPermission::Full] {
+        let grant = owner
+            .create_session_grant(&session_id, permission)
+            .await
+            .unwrap();
+        let guest = server.client(&grant.bearer_token);
+        let error = guest
+            .sandbox_host_status(&session_id)
+            .await
+            .expect_err("session grants may not inspect the Core host");
+        assert_eq!(
+            error
+                .downcast_ref::<RemoteServerHttpError>()
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+
+    let report = owner
+        .sandbox_host_status(&session_id)
+        .await
+        .expect("owner can inspect the sandbox for this workspace");
+    assert!(
+        report.headline.starts_with("Sandbox "),
+        "{}",
+        report.headline
+    );
+    assert!(report.markdown.contains("`/permissions`"));
+    let workspace_row = report
+        .markdown
+        .lines()
+        .find(|line| line.starts_with("| Workspace |"))
+        .unwrap();
+    assert!(
+        workspace_row.contains("separate-sandbox-workspace"),
+        "{workspace_row}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
     use vanora_protocol::{RpcModelScope, RpcScopedModel, RpcThinkingLevel};
 

@@ -3360,6 +3360,18 @@ impl SandboxAction {
         })
     }
 
+    fn host_subcommand(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Install(operation) => operation.as_str(),
+            Self::Uninstall => "uninstall",
+            Self::Sync => "sync",
+            Self::Suggest { add: false } => "suggest",
+            Self::Suggest { add: true } => "suggest --add",
+            Self::Trust => "trust",
+        }
+    }
+
     fn pending_status(self) -> String {
         match self {
             Self::Status => "Checking the sandbox…".to_owned(),
@@ -3372,13 +3384,12 @@ impl SandboxAction {
     }
 }
 
-/// `/sandbox`: shows and manages the OS sandbox on this computer. Every
-/// subcommand runs off the event loop; installs and the uninstall wait for
-/// the user's answer to a Windows UAC prompt.
+/// Show the Core host's sandbox status. Management commands run through the
+/// host's interactive entry point for operations such as Windows elevation.
 pub(crate) fn handle_tui_sandbox_command(
     app: &mut App,
     tab_id: usize,
-    remote: bool,
+    remote: Option<(&RemoteServerClient, &str)>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
@@ -3397,13 +3408,44 @@ pub(crate) fn handle_tui_sandbox_command(
             return true;
         }
     };
-    if remote {
-        app.status = "/sandbox manages the sandbox on this computer, but this tab runs commands on a server; run `vanora sandbox` where the server runs".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    }
     if app.sandbox_command_pending {
         app.status = "A /sandbox command is already running".to_owned();
+        return true;
+    }
+    if app.remote_access.is_some() || remote.is_some() {
+        clear_submitted_command(app, prompt);
+        if app
+            .remote_access
+            .as_ref()
+            .and_then(RemoteAccess::session_id)
+            .is_some()
+        {
+            app.status = "Sandbox host status requires owner or paired-device access".to_owned();
+        } else if action != SandboxAction::Status {
+            app.status = format!(
+                "Run `vanora sandbox {}` in the workspace on the connected Core host",
+                action.host_subcommand(),
+            );
+        } else if let Some((client, session_id)) = remote {
+            app.sandbox_command_pending = true;
+            app.status = action.pending_status();
+            let client = client.clone();
+            let session_id = session_id.to_owned();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                let (markdown, status) = match client.sandbox_host_status(&session_id).await {
+                    Ok(report) => (Some(report.markdown), report.headline),
+                    Err(error) => (
+                        None,
+                        format!("Could not read the Core host's sandbox status: {error:#}"),
+                    ),
+                };
+                let _ =
+                    event_tx.send((tab_id, UiEvent::SandboxCommandFinished { markdown, status }));
+            });
+        } else {
+            app.status = "No connected Core session for /sandbox".to_owned();
+        }
         return true;
     }
     let Some(workspace) = app
@@ -3453,8 +3495,8 @@ async fn run_sandbox_action(
     };
     match action {
         SandboxAction::Status => {
-            let status = admin.status(&workspace).await;
-            (Some(status.to_markdown(COMMAND)), status.headline())
+            let report = admin.status(&workspace).await.report(COMMAND);
+            (Some(report.markdown), report.headline)
         }
         SandboxAction::Install(operation) => {
             match admin.install(operation, &workspace, &mut progress).await {

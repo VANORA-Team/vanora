@@ -390,6 +390,17 @@ impl RemoteServerClient {
         Ok(())
     }
 
+    /// Read the Core host's sandbox status for the attached session's workspace.
+    pub async fn sandbox_host_status(
+        &self,
+        session_id: &str,
+    ) -> Result<vanora_protocol::SandboxHostStatus> {
+        let url = self.endpoint(&["v2", "sessions", session_id, "sandbox", "status"])?;
+        self.get_json(self.http.get(url))
+            .await
+            .context("read sandbox status on the Vanora Core host")
+    }
+
     /// Read path candidates from the attached session's workspace.
     pub async fn complete_workspace_paths(
         &self,

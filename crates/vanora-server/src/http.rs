@@ -326,6 +326,10 @@ async fn serve_inner(
             get(get_project_plugin_trust).put(set_project_plugin_trust),
         )
         .route(
+            "/v2/sessions/{session_id}/sandbox/status",
+            get(get_sandbox_host_status),
+        )
+        .route(
             "/v2/sessions/{session_id}/export.html",
             get(session_export::download_html),
         )
@@ -965,6 +969,23 @@ async fn get_path_completions(
     ensure_active_saved_session(&state.sessions, session.session_id())?;
     let items = items.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(items)).into_response())
+}
+
+async fn get_sandbox_host_status(
+    State(state): State<ServerState>,
+    Path(raw_session_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, SessionHttpError> {
+    let principal = crate::access::authenticate_host(&headers, &state)?;
+    let session = attach_http_session(&state, &principal, &raw_session_id).await?;
+    let report = session.session_reader.sandbox_host_status().await;
+    recheck_session_grant(&principal, session.session_id(), &state.grants)?;
+    ensure_active_saved_session(&state.sessions, session.session_id())?;
+    let report = report.map_err(|error| {
+        eprintln!("vanora: read sandbox host status: {error:#}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response())
 }
 
 async fn get_session_snapshot(

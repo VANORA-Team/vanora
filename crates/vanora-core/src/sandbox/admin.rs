@@ -96,6 +96,7 @@ impl Problem {
 #[derive(Clone, Debug)]
 pub struct SandboxStatus {
     pub target: Option<&'static str>,
+    pub workspace: PathBuf,
     pub settings_file: PathBuf,
     pub enabled: bool,
     pub mode: SandboxMode,
@@ -158,6 +159,7 @@ impl SandboxStatus {
                     None => platform.to_owned(),
                 },
             ),
+            ("Workspace", code(&self.workspace.display().to_string())),
             ("Settings", code(&self.settings_file.display().to_string())),
             (
                 "Enabled",
@@ -251,7 +253,7 @@ impl SandboxStatus {
             };
         }
         if !self.enabled || self.mode == SandboxMode::DangerFullAccess {
-            return "Off: shell commands run with your normal permissions.".to_owned();
+            return "The host sandbox default is off.".to_owned();
         }
         "Host sandbox checks passed for the configured mode.".to_owned()
     }
@@ -259,7 +261,9 @@ impl SandboxStatus {
     /// The status as a Markdown table. `command` is how the user runs
     /// sandbox subcommands here (`/sandbox` or `vanora sandbox`).
     pub fn to_markdown(&self, command: &str) -> String {
-        let mut markdown = String::from("### Sandbox\n\n| | |\n| --- | --- |\n");
+        let mut markdown = String::from(
+            "### Sandbox\n\nHost configuration and readiness for this workspace. `/permissions` shows the session’s active sandbox mode and approval policy.\n\n| | |\n| --- | --- |\n",
+        );
         for (name, value) in self.rows() {
             markdown.push_str(&format!("| {name} | {} |\n", markdown_cell(&value)));
         }
@@ -268,6 +272,14 @@ impl SandboxStatus {
             markdown_cell(&self.verdict(command))
         ));
         markdown
+    }
+
+    /// Build the shared terminal UI report on the machine that performed the checks.
+    pub fn report(&self, command: &str) -> vanora_protocol::SandboxHostStatus {
+        vanora_protocol::SandboxHostStatus {
+            markdown: self.to_markdown(command),
+            headline: self.headline(),
+        }
     }
 
     /// The status as plain lines for a terminal.
@@ -447,6 +459,7 @@ impl SandboxAdmin {
     pub async fn status(&self, workspace: &Path) -> SandboxStatus {
         let mut status = SandboxStatus {
             target: runtime::current_target(),
+            workspace: workspace.to_path_buf(),
             settings_file: self.settings_file.clone(),
             enabled: self.settings.enabled,
             mode: self.settings.mode,
@@ -938,6 +951,7 @@ mod tests {
     fn status_with(problem: Option<Problem>) -> SandboxStatus {
         SandboxStatus {
             target: Some("win32-x64"),
+            workspace: PathBuf::from("workspace"),
             settings_file: PathBuf::from(r"C:\Users\me\.vanora\sandbox.json"),
             enabled: true,
             mode: SandboxMode::WorkspaceWrite,
@@ -954,14 +968,18 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_say_what_fixes_the_sandbox() {
+    fn sandbox_status_reports_say_what_fixes_the_sandbox() {
         let ready = status_with(None);
         assert!(ready.is_ready());
         assert_eq!(
             ready.headline(),
             "Sandbox available (configured mode: workspace-write)"
         );
-        let markdown = ready.to_markdown("/sandbox");
+        let report = ready.report("/sandbox");
+        assert_eq!(report.headline, ready.headline());
+        let markdown = report.markdown;
+        assert!(markdown.contains("| Workspace | `workspace` |"));
+        assert!(markdown.contains("`/permissions`"));
         assert!(
             markdown.contains("| Service | `Svc` · running |"),
             "{markdown}"

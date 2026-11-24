@@ -112,8 +112,15 @@ approve the command. Deny rules and the plan-mode sandbox still apply.
 ## Commands
 
 The same subcommands exist as `vanora sandbox <subcommand>` and, in the TUI,
-`/sandbox <subcommand>`. The TUI runs them for this computer; a tab connected
-to a server refuses them, since that sandbox belongs to the server's machine.
+`/sandbox <subcommand>`. In a remote tab, `/sandbox` and `/sandbox status`
+show sandbox readiness on the connected Core host for that session's
+workspace. Owner and paired-device access can read this report. Run
+management operations in the workspace on that host. Windows installation,
+reinstallation, upgrade and removal use the host's UAC prompt.
+
+Sandbox status describes the host installation and its configured defaults.
+Use `/permissions` to see the sandbox mode and approval policy active in
+the session.
 
 | Subcommand | What it does |
 | --- | --- |

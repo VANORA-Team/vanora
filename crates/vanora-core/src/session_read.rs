@@ -694,6 +694,15 @@ impl SessionReadHandle {
         &self.working_directory
     }
 
+    /// Inspect the Core host's sandbox installation for this session's workspace.
+    pub async fn sandbox_host_status(&self) -> Result<vanora_protocol::SandboxHostStatus> {
+        let admin = crate::sandbox_admin::SandboxAdmin::from_environment()?;
+        Ok(admin
+            .status(self.working_directory())
+            .await
+            .report("vanora sandbox"))
+    }
+
     /// Return shared access to the resizing option, including during a model turn.
     pub fn image_auto_resize(&self) -> &ImageAutoResizeHandle {
         &self.image_auto_resize

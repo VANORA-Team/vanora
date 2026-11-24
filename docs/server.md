@@ -857,6 +857,13 @@ a relative `path` and an `isDirectory` flag. Local and remote completions use
 the same Core ranking, ignore rules, and workspace walk. View-only
 grants cannot request candidates.
 
+## Host sandbox status
+
+`GET /v2/sessions/{session_id}/sandbox/status` returns the connected Core's
+sandbox readiness as a `headline` and `markdown` report for the attached
+session's workspace. Owner and paired-device credentials can use it.
+Host management operations use the `vanora sandbox` command on that machine.
+
 ## Model cycling scope
 
 `get_scoped_models` returns the attached session's ordered `models` and its

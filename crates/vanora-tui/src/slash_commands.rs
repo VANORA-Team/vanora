@@ -48,7 +48,6 @@ pub(crate) struct SlashCommand {
     suggest_during: SuggestDuring,
     allow_view_only: bool,
     allow_pending: bool,
-    local_only: bool,
     requires_host_access: bool,
 }
 
@@ -70,7 +69,6 @@ impl SlashCommand {
             suggest_during: SuggestDuring::Editing,
             allow_view_only: false,
             allow_pending: true,
-            local_only: false,
             requires_host_access: false,
         }
     }
@@ -90,11 +88,6 @@ impl SlashCommand {
         arguments: &'static [(&'static str, &'static [&'static str])],
     ) -> Self {
         self.nested_arguments = arguments;
-        self
-    }
-
-    const fn local_only(mut self) -> Self {
-        self.local_only = true;
         self
     }
 
@@ -142,9 +135,7 @@ impl SlashCommand {
     }
 
     fn unavailable_reason(&self, access: CommandAccess) -> Option<&'static str> {
-        if self.local_only && access.remote {
-            Some("available in local sessions")
-        } else if !self.allow_view_only && access.view_only {
+        if !self.allow_view_only && access.view_only {
             Some("unavailable for view-only guests")
         } else if self.requires_host_access && access.session_grant {
             Some("restricted to Core host access")
@@ -188,7 +179,6 @@ pub(crate) fn find_command(name: &str) -> Option<&'static SlashCommand> {
 #[derive(Clone, Copy)]
 pub(crate) struct CommandAccess {
     state: RunState,
-    remote: bool,
     view_only: bool,
     session_grant: bool,
     pending: bool,
@@ -204,7 +194,6 @@ impl From<RunState> for CommandAccess {
     fn from(state: RunState) -> Self {
         Self {
             state,
-            remote: false,
             view_only: false,
             session_grant: false,
             pending: false,
@@ -216,7 +205,6 @@ impl From<&App> for CommandAccess {
     fn from(app: &App) -> Self {
         Self {
             state: app.state,
-            remote: app.remote_access.is_some(),
             view_only: app.is_view_only(),
             session_grant: app
                 .remote_access
@@ -728,13 +716,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "status|install|upgrade|reinstall|uninstall|sync|suggest [add]|trust",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_sandbox_command(
-                &mut tab.app,
-                tab.id,
-                matches!(ctx.mode, SessionMode::Remote(_)),
-                ctx.event_tx,
-                prompt,
-            )
+            let remote = match &*ctx.mode {
+                SessionMode::Remote(remote) => tab
+                    .remote_session_id
+                    .as_deref()
+                    .map(|session_id| (&remote.client, session_id)),
+                SessionMode::Local(_) => None,
+            };
+            handle_tui_sandbox_command(&mut tab.app, tab.id, remote, ctx.event_tx, prompt)
         }),
     )
     .arguments(Values(&[
@@ -748,7 +737,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "trust",
     ]))
     .nested_arguments(&[("suggest", &["add"])])
-    .local_only(),
+    .requires_host_access(),
     Command::new(
         "scoped-models",
         "Enable or disable models for Ctrl+P cycling",
