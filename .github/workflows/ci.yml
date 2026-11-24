@@ -21,6 +21,10 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      # The sandbox is a private repository. Use the self-hosted runner's
+      # Git credentials for the submodule URL in .gitmodules.
+      - name: Check out the sandbox submodule
+        run: git submodule update --init --recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -35,7 +39,7 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
-      - name: Build Linux release binary
+      - name: Build Linux release binaries
         run: >-
           cargo build --release --locked
           --package vanora-cli
@@ -43,7 +47,7 @@ jobs:
       - name: Package Linux release archive
         run: >-
           tar -czf target/vanora-x86_64-unknown-linux-gnu.tar.gz
-          -C target/release vanora
+          -C target/release vanora linux-sandbox-runner
 
       - name: Upload Linux release archive
         uses: actions/upload-artifact@v4
@@ -83,6 +87,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: Check out the sandbox submodule
+        run: git submodule update --init --recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -124,7 +130,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: >-
           tar -czf "target/vanora-${TARGET}.tar.gz"
-          -C "target/${TARGET}/release" vanora
+          -C "target/${TARGET}/release" vanora linux-sandbox-runner
 
       - name: Upload Linux release archive
         uses: actions/upload-artifact@v4
@@ -142,6 +148,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: Check out the sandbox submodule
+        run: git submodule update --init --recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
