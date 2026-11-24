@@ -341,8 +341,11 @@ pub(crate) fn handle_tui_team_command(
     argument: &str,
 ) -> bool {
     let argument = argument.trim();
-    if let Some(target) = argument.strip_prefix("stop") {
-        let target = target.trim();
+    let (verb, rest) = argument
+        .split_once(char::is_whitespace)
+        .unwrap_or((argument, ""));
+    if verb.eq_ignore_ascii_case("stop") {
+        let target = rest.trim();
         if target.is_empty() {
             app.status = "Usage: /team stop <session>".to_owned();
         } else if let Some(tx) = setting_tx {
@@ -355,8 +358,8 @@ pub(crate) fn handle_tui_team_command(
         } else {
             app.status = "Team control is unavailable in this view.".to_owned();
         }
-    } else if let Some(message) = argument.strip_prefix("message") {
-        let message = message.trim_start();
+    } else if verb.eq_ignore_ascii_case("message") {
+        let message = rest.trim_start();
         let Some((target, text)) = message.split_once(char::is_whitespace) else {
             app.status = "Usage: /team message <session> <text>".to_owned();
             clear_submitted_command(app, prompt);

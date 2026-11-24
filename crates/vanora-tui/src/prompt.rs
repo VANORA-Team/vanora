@@ -96,7 +96,7 @@ pub(crate) enum PromptAutocompleteContext {
     Path,
     FilePath,
     SlashCommand,
-    CommandArgument { command: String },
+    CommandArgument { command: String, preceding: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

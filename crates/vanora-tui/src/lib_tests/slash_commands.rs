@@ -1,7 +1,9 @@
 //! Slash commands: autocomplete, session info, sandbox, trust, goal, plan, export and reload.
 
 use super::*;
-use crate::slash_commands::{COMMANDS, CommandContext, PromptSubmission, find_command};
+use crate::slash_commands::{
+    COMMANDS, CommandAccess, CommandContext, PromptSubmission, SubmissionOutcome, find_command,
+};
 
 #[test]
 fn registered_slash_names_are_unique_and_aliases_share_a_command() {
@@ -23,16 +25,16 @@ fn registered_slash_names_are_unique_and_aliases_share_a_command() {
     assert!(find_command("sidebar-new").is_none());
 
     assert!(matches!(
-        PromptSubmission::new("/new".to_owned()).immediate_action(),
+        PromptSubmission::new("/new".to_owned()).immediate_action(RunState::Editing),
         Some(Action::NewTab)
     ));
     assert!(matches!(
-        PromptSubmission::new("/quit".to_owned()).immediate_action(),
+        PromptSubmission::new("/quit".to_owned()).immediate_action(RunState::Editing),
         Some(Action::Quit)
     ));
     assert!(
         PromptSubmission::new("/new title".to_owned())
-            .immediate_action()
+            .immediate_action(RunState::Editing)
             .is_none()
     );
 }
@@ -64,33 +66,67 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         })
     };
 
-    assert!(dispatch(&mut tabs, "/sidebar"));
+    assert_eq!(dispatch(&mut tabs, "/sidebar"), SubmissionOutcome::Handled);
     assert!(tabs[0].app.sidebar_forced);
-    assert!(dispatch(&mut tabs, "/sidebar close"));
+    assert_eq!(
+        dispatch(&mut tabs, "/sidebar close"),
+        SubmissionOutcome::Handled
+    );
     assert!(!tabs[0].app.sidebar_forced);
-    assert!(dispatch(&mut tabs, "/team message worker one  two"));
+    assert_eq!(
+        dispatch(&mut tabs, "/team message worker one  two"),
+        SubmissionOutcome::Handled
+    );
     assert!(matches!(
         setting_rx.try_recv().unwrap(),
         SessionSettingRequest::TeamMessage { session, message, .. }
             if session == "worker" && message == "one  two"
     ));
-    assert!(dispatch(&mut tabs, "/followup   first  line\nsecond line"));
+    assert_eq!(
+        dispatch(&mut tabs, "/followup   first  line\nsecond line"),
+        SubmissionOutcome::Handled
+    );
     let request = queue_rx.try_recv().unwrap();
     assert!(matches!(request.mode, QueueInputMode::FollowUp));
     assert_eq!(request.message, "first  line\nsecond line");
-    assert!(dispatch(&mut tabs, "/followup"));
+    assert_eq!(dispatch(&mut tabs, "/followup"), SubmissionOutcome::Handled);
     assert!(tabs[0].app.status.contains("Use /follow-up <message>"));
 
     tabs[0].app.model_switch_pending = true;
-    assert!(!dispatch(&mut tabs, "/followup queued"));
+    assert_eq!(
+        dispatch(&mut tabs, "/followup queued"),
+        SubmissionOutcome::Blocked
+    );
     assert!(queue_rx.try_recv().is_err());
-    assert!(dispatch(&mut tabs, "/sidebar"));
+    assert_eq!(dispatch(&mut tabs, "/sidebar"), SubmissionOutcome::Handled);
 
     tabs[0].app.model_switch_pending = false;
     tabs[0].app.state = RunState::Editing;
-    assert!(dispatch(&mut tabs, "/copy"));
+    assert_eq!(dispatch(&mut tabs, "/copy"), SubmissionOutcome::Handled);
     assert_eq!(tabs[0].app.status, "No assistant message to copy");
-    assert!(!dispatch(&mut tabs, "/follow-up idle"));
+    assert_eq!(
+        dispatch(&mut tabs, "/follow-up idle"),
+        SubmissionOutcome::Blocked
+    );
+    for command in ["/new title", "/quit extra", "/steer idle"] {
+        assert_eq!(dispatch(&mut tabs, command), SubmissionOutcome::Blocked);
+    }
+    assert_eq!(
+        dispatch(&mut tabs, "text\n/reload"),
+        SubmissionOutcome::Prompt
+    );
+    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
+    assert_eq!(dispatch(&mut tabs, "/team"), SubmissionOutcome::Blocked);
+    assert_eq!(
+        dispatch(&mut tabs, "/workflows"),
+        SubmissionOutcome::Blocked
+    );
+    let suggestions = prompt_command_suggestions("", CommandAccess::from(&tabs[0].app), &[]);
+    assert!(
+        suggestions
+            .iter()
+            .all(|item| item.value != "team" && item.value != "workflows")
+    );
     assert!(queue_rx.try_recv().is_err());
 
     tabs[0].app.remote_access = Some(RemoteAccess::Grant {
@@ -99,9 +135,12 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         permission: RemoteGrantPermission::View,
         expires_at_ms: None,
     });
-    assert!(!dispatch(&mut tabs, "/team message worker denied"));
+    assert_eq!(
+        dispatch(&mut tabs, "/team message worker denied"),
+        SubmissionOutcome::Blocked
+    );
     assert!(setting_rx.try_recv().is_err());
-    assert!(dispatch(&mut tabs, "/todos"));
+    assert_eq!(dispatch(&mut tabs, "/todos"), SubmissionOutcome::Handled);
 }
 
 #[tokio::test]
@@ -123,9 +162,55 @@ async fn registered_argument_completion_works_for_subcommands_and_aliases() {
     let key = extract_prompt_tab_autocomplete_key("/think ", 7, RunState::Editing).unwrap();
     assert!(matches!(
         key.context,
-        PromptAutocompleteContext::CommandArgument { command } if command == "thinking"
+        PromptAutocompleteContext::CommandArgument { command, .. } if command == "thinking"
     ));
     assert!(extract_prompt_tab_autocomplete_key("/new ", 5, RunState::Editing).is_none());
+}
+
+#[test]
+fn slash_completion_uses_the_whole_draft_and_replaces_only_the_current_word() {
+    let draft = "A regular prompt\n/model";
+    assert!(!matches!(
+        extract_prompt_tab_autocomplete_key(draft, draft.len(), RunState::Editing),
+        Some(PromptAutocompleteKey {
+            context: PromptAutocompleteContext::SlashCommand,
+            ..
+        })
+    ));
+
+    let mut app = test_app();
+    app.set_prompt("/moddel openai/gpt-5".to_owned());
+    let cursor = "/mod".len();
+    let key = extract_prompt_tab_autocomplete_key(&app.prompt, cursor, RunState::Editing).unwrap();
+    let options = prompt_command_suggestions(&key.prefix, RunState::Editing, &[]);
+    let model = options
+        .iter()
+        .find(|candidate| candidate.value == "model")
+        .unwrap();
+    apply_prompt_autocomplete(&mut app, &key, model);
+    assert_eq!(app.prompt, "/model openai/gpt-5");
+}
+
+#[tokio::test]
+async fn slash_completion_follows_a_registered_subcommand() {
+    let mut app = test_app();
+    app.set_prompt("/sandbox suggest a".to_owned());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
+    let (_, event) = time::timeout(Duration::from_secs(2), event_rx.recv())
+        .await
+        .expect("registered argument completion responds")
+        .unwrap();
+    let UiEvent::PromptAutocompleteResults { items, .. } = event else {
+        panic!("expected argument candidates");
+    };
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.value.as_str())
+            .collect::<Vec<_>>(),
+        ["add"]
+    );
 }
 
 #[test]

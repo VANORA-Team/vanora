@@ -3,7 +3,8 @@
 //! autocomplete extraction, ranking, and scheduling.
 
 use crate::slash_commands::{
-    ArgumentCompletion, ArgumentItems, COMMANDS, PromptSubmission, find_command,
+    ArgumentCompletion, ArgumentItems, COMMANDS, CommandAccess, PromptSubmission, find_command,
+    slash_input,
 };
 use crate::*;
 
@@ -1343,48 +1344,38 @@ pub(crate) fn prompt_model_thinking_items(
 fn extract_prompt_slash_key(
     prompt: &str,
     cursor_byte: usize,
-    state: RunState,
+    access: CommandAccess,
 ) -> Option<PromptAutocompleteKey> {
-    let prompt_before_cursor = prompt.get(..cursor_byte)?;
-    let line_start = prompt_before_cursor
-        .rfind('\n')
-        .map_or(0, |index| index + 1);
-    let line = &prompt_before_cursor[line_start..];
-    let leading_bytes = line.len().saturating_sub(line.trim_start().len());
-    let command_text = &line[leading_bytes..];
-    let command_start = line_start + leading_bytes;
-    let command_body = command_text.strip_prefix('/')?;
-
-    let Some(separator_byte) = command_body.find(char::is_whitespace) else {
+    let before_cursor = prompt.get(..cursor_byte)?;
+    let (name, name_end) = slash_input(before_cursor)?;
+    if name_end == cursor_byte {
         return Some(PromptAutocompleteKey {
-            prefix: command_body.to_owned(),
-            replacement_start: command_start + 1,
+            prefix: name.to_owned(),
+            replacement_start: name_end - name.len(),
             cursor_byte,
             context: PromptAutocompleteContext::SlashCommand,
         });
-    };
-
-    let command = find_command(&command_body[..separator_byte])?;
-    if !command.is_suggested(state) {
-        return None;
-    }
-    command.argument_completion?;
-    let after_command = &command_body[separator_byte..];
-    let argument_whitespace_bytes = after_command
-        .len()
-        .saturating_sub(after_command.trim_start().len());
-    let argument_prefix_start = separator_byte + argument_whitespace_bytes;
-    let argument_prefix = &command_body[argument_prefix_start..];
-    if argument_prefix.chars().any(char::is_whitespace) {
-        return None;
     }
 
+    let command = find_command(name)?;
+    if !command.is_suggested(access) {
+        return None;
+    }
+    let arguments = &before_cursor[name_end..];
+    let prefix = arguments
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    let replacement_start = cursor_byte - prefix.len();
+    let preceding = before_cursor[name_end..replacement_start].trim();
+    command.completion_for(preceding)?;
     Some(PromptAutocompleteKey {
-        prefix: argument_prefix.to_owned(),
-        replacement_start: command_start + 1 + argument_prefix_start,
+        prefix: prefix.to_owned(),
+        replacement_start,
         cursor_byte,
         context: PromptAutocompleteContext::CommandArgument {
             command: command.name.to_owned(),
+            preceding: preceding.to_owned(),
         },
     })
 }
@@ -1392,18 +1383,18 @@ fn extract_prompt_slash_key(
 fn extract_prompt_autocomplete_key(
     prompt: &str,
     cursor_byte: usize,
-    state: RunState,
+    access: CommandAccess,
 ) -> Option<PromptAutocompleteKey> {
-    extract_prompt_slash_key(prompt, cursor_byte, state)
+    extract_prompt_slash_key(prompt, cursor_byte, access)
         .or_else(|| extract_prompt_at_prefix(prompt, cursor_byte))
 }
 
 pub(crate) fn extract_prompt_tab_autocomplete_key(
     prompt: &str,
     cursor_byte: usize,
-    state: RunState,
+    access: impl Into<CommandAccess>,
 ) -> Option<PromptAutocompleteKey> {
-    if let Some(key) = extract_prompt_autocomplete_key(prompt, cursor_byte, state) {
+    if let Some(key) = extract_prompt_autocomplete_key(prompt, cursor_byte, access.into()) {
         return Some(key);
     }
 
@@ -1412,7 +1403,7 @@ pub(crate) fn extract_prompt_tab_autocomplete_key(
         .rfind('\n')
         .map_or(0, |index| index + 1);
     let text = &prompt_before_cursor[line_start..];
-    if text.trim_start().starts_with('/') {
+    if prompt_before_cursor.trim_start().starts_with('/') {
         return None;
     }
 
@@ -1499,16 +1490,17 @@ pub(crate) fn rank_prompt_autocomplete_items(
 
 pub(crate) fn prompt_command_suggestions(
     prefix: &str,
-    state: RunState,
+    access: impl Into<CommandAccess>,
     resource_items: &[PromptAutocompleteItem],
 ) -> Vec<PromptAutocompleteItem> {
+    let access = access.into();
     let builtin_values = COMMANDS
         .iter()
         .flat_map(|command| command.names())
         .collect::<HashSet<_>>();
     let items = COMMANDS
         .iter()
-        .filter(|command| command.is_suggested(state))
+        .filter(|command| command.is_suggested(access))
         .flat_map(|command| {
             command.names().map(move |name| {
                 let description = if name == command.name {
@@ -1533,7 +1525,8 @@ pub(crate) fn prompt_command_suggestions(
             resource_items
                 .iter()
                 .filter(|item| {
-                    state != RunState::Running && !builtin_values.contains(item.value.as_str())
+                    access.allows_prompt_resources()
+                        && !builtin_values.contains(item.value.as_str())
                 })
                 .cloned(),
         );
@@ -1542,11 +1535,12 @@ pub(crate) fn prompt_command_suggestions(
 
 fn prompt_command_argument_suggestions(
     command: &str,
+    preceding: &str,
     prefix: &str,
     model_items: &[PromptAutocompleteItem],
     thinking_items: &[PromptAutocompleteItem],
 ) -> Vec<PromptAutocompleteItem> {
-    match find_command(command).and_then(|command| command.argument_completion) {
+    match find_command(command).and_then(|command| command.completion_for(preceding)) {
         Some(ArgumentCompletion::Dynamic(complete)) => complete(
             prefix,
             &ArgumentItems {
@@ -1574,11 +1568,12 @@ pub(crate) fn schedule_prompt_autocomplete(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     explicit_tab: bool,
 ) {
+    let access = CommandAccess::from(&*app);
     let key = if prompt_editor_active(app) && app.theme_picker.is_none() {
         if explicit_tab {
-            extract_prompt_tab_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), app.state)
+            extract_prompt_tab_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), access)
         } else {
-            extract_prompt_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), app.state)
+            extract_prompt_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), access)
         }
     } else {
         None
@@ -1606,7 +1601,6 @@ pub(crate) fn schedule_prompt_autocomplete(
 
     app.cancel_prompt_autocomplete();
     let request_id = app.prompt_autocomplete_request_id;
-    let state = app.state;
     let model_items = app.model_autocomplete_items.clone();
     let thinking_items = app.thinking_autocomplete_items.clone();
     let resource_items = app.prompt_resource_items.clone();
@@ -1624,11 +1618,12 @@ pub(crate) fn schedule_prompt_autocomplete(
                 }
             }
             PromptAutocompleteContext::SlashCommand => {
-                prompt_command_suggestions(&key.prefix, state, &resource_items)
+                prompt_command_suggestions(&key.prefix, access, &resource_items)
             }
-            PromptAutocompleteContext::CommandArgument { command } => {
+            PromptAutocompleteContext::CommandArgument { command, preceding } => {
                 prompt_command_argument_suggestions(
                     command,
+                    preceding,
                     &key.prefix,
                     &model_items,
                     &thinking_items,
@@ -1957,6 +1952,11 @@ pub(crate) fn apply_prompt_autocomplete(
 ) {
     let cursor_byte = key.cursor_byte.min(app.prompt.len());
     let after_cursor = &app.prompt[cursor_byte..];
+    let after_word = || {
+        &after_cursor[after_cursor
+            .find(char::is_whitespace)
+            .unwrap_or(after_cursor.len())..]
+    };
     let (replacement, cursor_offset) = match &key.context {
         PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
             let quote = match &key.context {
@@ -1985,17 +1985,24 @@ pub(crate) fn apply_prompt_autocomplete(
             )
         }
         PromptAutocompleteContext::SlashCommand => {
-            let replacement = format!("{} {after_cursor}", item.value);
-            (replacement, item.value.len() + 1)
+            let rest = after_word();
+            if let Some(separator) = rest.chars().next() {
+                (
+                    format!("{}{rest}", item.value),
+                    item.value.len() + separator.len_utf8(),
+                )
+            } else {
+                (format!("{} ", item.value), item.value.len() + 1)
+            }
         }
         PromptAutocompleteContext::CommandArgument { .. } => {
-            (format!("{}{after_cursor}", item.value), item.value.len())
+            (format!("{}{}", item.value, after_word()), item.value.len())
         }
     };
     app.record_prompt_atomic_edit();
     app.exit_prompt_history_browsing();
     app.prompt
-        .replace_range(key.replacement_start..cursor_byte, &replacement);
+        .replace_range(key.replacement_start.., &replacement);
     app.cursor = app.prompt_cursor_at_byte(key.replacement_start + cursor_offset);
 }
 
@@ -2030,7 +2037,7 @@ fn submit_prompt_action(app: &mut App) -> Action {
         };
     }
     let submission = PromptSubmission::new(prompt);
-    if let Some(action) = submission.immediate_action() {
+    if let Some(action) = submission.immediate_action(CommandAccess::from(&*app)) {
         action
     } else if app.state == RunState::Running {
         // Pi's plain Enter while streaming steers the current turn; slash

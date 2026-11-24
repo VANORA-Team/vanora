@@ -1,5 +1,5 @@
 use super::*;
-use crate::slash_commands::CommandContext;
+use crate::slash_commands::{CommandAccess, CommandContext, SubmissionOutcome};
 
 /// The most worker events one loop iteration applies before it reads terminal input
 /// again. Codex applies one event per select; a bounded batch keeps the per-iteration
@@ -1198,7 +1198,7 @@ pub async fn run() -> Result<()> {
                         && extract_prompt_tab_autocomplete_key(
                             &tabs[active_tab].app.prompt,
                             tabs[active_tab].app.prompt_cursor_byte(),
-                            tabs[active_tab].app.state,
+                            CommandAccess::from(&tabs[active_tab].app),
                         )
                         .is_some_and(|key| {
                             !matches!(
@@ -1254,14 +1254,17 @@ pub async fn run() -> Result<()> {
                                 tabs[active_tab].app.cursor = 0;
                                 continue;
                             }
-                            if submission.dispatch(CommandContext {
+                            let outcome = submission.dispatch(CommandContext {
                                 tabs: &mut tabs,
                                 active_tab,
                                 mode: &mut mode,
                                 event_tx: &event_tx,
                                 next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
-                            }) {
+                            });
+                            if outcome == SubmissionOutcome::Handled {
                                 tabs[active_tab].app.follow_output();
+                            } else if outcome == SubmissionOutcome::Blocked {
+                                clear_submitted_command(&mut tabs[active_tab].app, prompt);
                             } else if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
                                     "Wait for the current session operation to finish before submitting"

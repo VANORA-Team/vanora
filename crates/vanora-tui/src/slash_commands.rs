@@ -37,12 +37,14 @@ pub(crate) struct SlashCommand {
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
     pub(crate) usage: &'static str,
-    pub(crate) argument_completion: Option<ArgumentCompletion>,
+    argument_completion: Option<ArgumentCompletion>,
+    nested_arguments: &'static [(&'static str, &'static [&'static str])],
     aliases: &'static [&'static str],
     handler: Handler,
     suggest_during: SuggestDuring,
     allow_view_only: bool,
     allow_pending: bool,
+    local_only: bool,
 }
 
 impl SlashCommand {
@@ -59,9 +61,11 @@ impl SlashCommand {
             handler,
             aliases: &[],
             argument_completion: None,
+            nested_arguments: &[],
             suggest_during: SuggestDuring::Editing,
             allow_view_only: false,
             allow_pending: true,
+            local_only: false,
         }
     }
 
@@ -73,6 +77,30 @@ impl SlashCommand {
     const fn arguments(mut self, completion: ArgumentCompletion) -> Self {
         self.argument_completion = Some(completion);
         self
+    }
+
+    const fn nested_arguments(
+        mut self,
+        arguments: &'static [(&'static str, &'static [&'static str])],
+    ) -> Self {
+        self.nested_arguments = arguments;
+        self
+    }
+
+    const fn local_only(mut self) -> Self {
+        self.local_only = true;
+        self
+    }
+
+    pub(crate) fn completion_for(&self, preceding: &str) -> Option<ArgumentCompletion> {
+        if preceding.is_empty() {
+            self.argument_completion
+        } else {
+            self.nested_arguments
+                .iter()
+                .find(|(command, _)| command.eq_ignore_ascii_case(preceding))
+                .map(|(_, values)| ArgumentCompletion::Values(values))
+        }
     }
 
     const fn suggest_during(mut self, state: SuggestDuring) -> Self {
@@ -94,7 +122,29 @@ impl SlashCommand {
         std::iter::once(self.name).chain(self.aliases.iter().copied())
     }
 
-    pub(crate) fn is_suggested(&self, state: RunState) -> bool {
+    pub(crate) fn is_suggested(&self, access: CommandAccess) -> bool {
+        self.unavailable_reason(access).is_none()
+    }
+
+    fn unavailable_reason(&self, access: CommandAccess) -> Option<&'static str> {
+        if self.local_only && access.remote {
+            Some("available in local sessions")
+        } else if !self.allow_view_only && access.view_only {
+            Some("unavailable for view-only guests")
+        } else if !self.allow_pending && access.pending {
+            Some("available after the current session operation finishes")
+        } else if self.allows_state(access.state) {
+            None
+        } else {
+            Some(match self.suggest_during {
+                SuggestDuring::Running => "available while an agent is running",
+                SuggestDuring::Editing => "available while the session is idle",
+                SuggestDuring::Both => "available once the session is ready",
+            })
+        }
+    }
+
+    fn allows_state(&self, state: RunState) -> bool {
         matches!(
             (self.suggest_during, state),
             (SuggestDuring::Editing, RunState::Editing)
@@ -110,6 +160,57 @@ pub(crate) fn find_command(name: &str) -> Option<&'static SlashCommand> {
         .find(|command| command.names().any(|candidate| candidate == name))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CommandAccess {
+    state: RunState,
+    remote: bool,
+    view_only: bool,
+    pending: bool,
+}
+
+impl CommandAccess {
+    pub(crate) fn allows_prompt_resources(self) -> bool {
+        self.state == RunState::Editing && !self.view_only && !self.pending
+    }
+}
+
+impl From<RunState> for CommandAccess {
+    fn from(state: RunState) -> Self {
+        Self {
+            state,
+            remote: false,
+            view_only: false,
+            pending: false,
+        }
+    }
+}
+
+impl From<&App> for CommandAccess {
+    fn from(app: &App) -> Self {
+        Self {
+            state: app.state,
+            remote: app.remote_access.is_some(),
+            view_only: app.is_view_only(),
+            pending: app.has_pending_session_operation(),
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum SubmissionOutcome {
+    Prompt,
+    Blocked,
+    Handled,
+}
+
+/// The slash name is the first non-whitespace word of the entire draft.
+/// Keep byte offsets for completion in the original editor contents.
+pub(crate) fn slash_input(prompt: &str) -> Option<(&str, usize)> {
+    let body = prompt.trim_start().strip_prefix('/')?;
+    let end = body.find(char::is_whitespace).unwrap_or(body.len());
+    Some((&body[..end], prompt.len() - body.len() + end))
+}
+
 pub(crate) struct PromptSubmission {
     pub(crate) text: String,
     command: Option<&'static SlashCommand>,
@@ -118,10 +219,8 @@ pub(crate) struct PromptSubmission {
 
 impl PromptSubmission {
     pub(crate) fn new(text: String) -> Self {
-        let (command, argument_start) = text.strip_prefix('/').map_or((None, 0), |body| {
-            let end = body.find(char::is_whitespace).unwrap_or(body.len());
-            (find_command(&body[..end]), end + 1)
-        });
+        let (command, argument_start) =
+            slash_input(&text).map_or((None, 0), |(name, end)| (find_command(name), end));
         Self {
             text,
             command,
@@ -134,36 +233,47 @@ impl PromptSubmission {
         &self.text[self.argument_start..]
     }
 
-    pub(crate) fn immediate_action(&self) -> Option<Action> {
-        let Handler::Immediate(action) = self.command?.handler else {
+    pub(crate) fn immediate_action(&self, access: impl Into<CommandAccess>) -> Option<Action> {
+        let command = self.command?;
+        let Handler::Immediate(action) = command.handler else {
             return None;
         };
-        self.arguments().trim().is_empty().then(action)
+        (command.is_suggested(access.into()) && self.arguments().trim().is_empty()).then(action)
     }
 
     pub(crate) fn allowed_in_view_only(&self) -> bool {
         self.command.is_some_and(|command| command.allow_view_only)
     }
 
-    pub(crate) fn dispatch(&self, mut context: CommandContext<'_>) -> bool {
+    pub(crate) fn dispatch(&self, mut context: CommandContext<'_>) -> SubmissionOutcome {
         let Some(command) = self.command else {
-            return false;
+            return SubmissionOutcome::Prompt;
         };
         let tab = &mut context.tabs[context.active_tab];
-        if (tab.app.is_view_only() && !command.allow_view_only)
-            || (tab.app.has_pending_session_operation() && !command.allow_pending)
-        {
-            return false;
+        if let Some(reason) = command.unavailable_reason(CommandAccess::from(&tab.app)) {
+            tab.app.status = format!("/{} is {reason}", command.name);
+            return SubmissionOutcome::Blocked;
         }
-        match command.handler {
-            Handler::Immediate(_) => false,
+        let handled = match command.handler {
+            Handler::Immediate(_) => false, // A bare immediate command was handled by the editor.
             Handler::App(handle) => handle(&mut tab.app, &self.text),
             Handler::Settings(handle) => handle(&mut tab.app, &tab.setting_tx, &self.text),
             Handler::OptionalSettings(handle) => {
                 handle(&mut tab.app, Some(&tab.setting_tx), &self.text)
             }
             Handler::Session(handle) => handle(&mut context, &self.text, self.arguments()),
+        };
+        if handled {
+            return SubmissionOutcome::Handled;
         }
+
+        let app = &mut context.tabs[context.active_tab].app;
+        app.status = if command.usage.is_empty() {
+            format!("Use /{} without arguments", command.name)
+        } else {
+            format!("Use /{} {}", command.name, command.usage)
+        };
+        SubmissionOutcome::Blocked
     }
 }
 
@@ -302,6 +412,10 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "<objective>|clear|edit|pause|resume",
         OptionalSettings(handle_tui_goal_command),
     )
+    .arguments(Values(&[
+        "clear", "edit", "pause", "resume", "--tokens", "--turns",
+    ]))
+    .nested_arguments(&[("edit", &["--tokens", "--turns"])])
     .view_only(),
     Command::new(
         "hotkeys",
@@ -322,6 +436,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "<path>|clear",
         AppHandler(handle_tui_image_command),
     )
+    .arguments(Values(&["clear"]))
     .requires_settled_session(),
     Command::new(
         "import",
@@ -335,7 +450,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             };
             handle_tui_import_command(&mut tab.app, store, prompt)
         }),
-    ),
+    )
+    .local_only(),
     Command::new(
         "login",
         "Sign in to a provider",
@@ -375,7 +491,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "Start a new session tab",
         "",
         Immediate(|| Action::NewTab),
-    ),
+    )
+    .suggest_during(Both),
     Command::new(
         "permissions",
         "Choose the session permission preset",
@@ -387,8 +504,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "Inspect or change plan mode",
         "[on|off|status|set <plan>]",
         OptionalSettings(handle_tui_plan_command),
-    ),
-    Command::new("quit", "Quit Vanora", "", Immediate(|| Action::Quit)),
+    )
+    .arguments(Values(&["on", "off", "status", "set"])),
+    Command::new("quit", "Quit Vanora", "", Immediate(|| Action::Quit)).suggest_during(Both),
     Command::new(
         "reload",
         "Reload settings, themes, prompts, skills, and keybindings",
@@ -417,7 +535,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                 prompt,
             )
         }),
-    ),
+    )
+    .suggest_during(Both),
     Command::new(
         "sandbox",
         "Show or manage the OS sandbox for shell commands",
@@ -432,7 +551,19 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                 prompt,
             )
         }),
-    ),
+    )
+    .arguments(Values(&[
+        "status",
+        "install",
+        "upgrade",
+        "reinstall",
+        "uninstall",
+        "sync",
+        "suggest",
+        "trust",
+    ]))
+    .nested_arguments(&[("suggest", &["add"])])
+    .local_only(),
     Command::new(
         "scoped-models",
         "Enable or disable models for Ctrl+P cycling",
@@ -500,13 +631,15 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     )
     .arguments(Values(&["message", "stop", "close"]))
-    .suggest_during(Both),
+    .suggest_during(Both)
+    .local_only(),
     Command::new(
         "theme",
         "Choose the TUI theme",
-        "",
+        "[name|current|reload]",
         AppHandler(handle_tui_theme_command),
     )
+    .arguments(Values(&["current", "reload"]))
     .view_only(),
     Command::new(
         "thinking",
@@ -567,7 +700,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     )
     .arguments(Values(&["close"]))
-    .suggest_during(Both),
+    .suggest_during(Both)
+    .local_only(),
 ];
 
 fn agent_setting(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> bool {
