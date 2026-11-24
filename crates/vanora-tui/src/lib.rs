@@ -27,6 +27,7 @@ mod preferences;
 mod program_status;
 mod prompt;
 mod remote_access;
+mod remote_events;
 mod run;
 mod selection;
 mod session;

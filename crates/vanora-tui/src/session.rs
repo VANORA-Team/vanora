@@ -681,6 +681,7 @@ pub(crate) struct RemoteConnectionParams<'a> {
     pub(crate) cancel_event_reported: &'a mut bool,
     pub(crate) ignored_prompt_settlements: &'a mut HashSet<String>,
     pub(crate) pending_settlements: &'a mut HashMap<String, PendingRemoteSettlement>,
+    pub(crate) event_decoder: &'a mut crate::remote_events::RemoteEventDecoder,
     pub(crate) event_cursors: &'a mut HashMap<String, u64>,
     pub(crate) pending_settings: &'a mut HashMap<String, SessionSettingRequest>,
     pub(crate) tracked_queue_inputs: &'a mut Vec<QueuedInputRequest>,

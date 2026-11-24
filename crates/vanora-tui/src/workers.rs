@@ -1,4 +1,5 @@
 use super::*;
+use crate::remote_events::RemoteEventDecoder;
 
 pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<()> {
     let RemoteSessionWorkerParams {
@@ -33,6 +34,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
     let mut cancel_event_reported = false;
     let mut ignored_prompt_settlements = HashSet::new();
     let mut pending_settlements = HashMap::<String, PendingRemoteSettlement>::new();
+    let mut event_decoder = RemoteEventDecoder::default();
     let mut event_cursors = HashMap::<String, u64>::new();
     let mut pending_settings = HashMap::<String, SessionSettingRequest>::new();
     let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
@@ -195,6 +197,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             cancel_event_reported: &mut cancel_event_reported,
             ignored_prompt_settlements: &mut ignored_prompt_settlements,
             pending_settlements: &mut pending_settlements,
+            event_decoder: &mut event_decoder,
             event_cursors: &mut event_cursors,
             pending_settings: &mut pending_settings,
             tracked_queue_inputs: &mut tracked_queue_inputs,
@@ -650,6 +653,7 @@ pub(crate) async fn run_remote_session_connection(
         cancel_event_reported,
         ignored_prompt_settlements,
         pending_settlements,
+        event_decoder,
         event_cursors,
         pending_settings,
         tracked_queue_inputs,
@@ -2392,6 +2396,7 @@ pub(crate) async fn run_remote_session_connection(
                                     event_tx,
                                     ignored_prompt_settlements,
                                     pending_settlements,
+                                    event_decoder,
                                 )?;
                             }
                         }
@@ -2648,6 +2653,7 @@ pub(crate) fn handle_remote_record(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ignored_prompt_settlements: &mut HashSet<String>,
     pending_settlements: &mut HashMap<String, PendingRemoteSettlement>,
+    event_decoder: &mut RemoteEventDecoder,
 ) -> Result<()> {
     match record {
         RpcOutputRecord::Response(response) => {
@@ -2748,6 +2754,7 @@ pub(crate) fn handle_remote_record(
                 event_tx,
                 ignored_prompt_settlements,
                 pending_settlements,
+                event_decoder,
             )?;
         }
         RpcOutputRecord::Event(event) => {
@@ -2997,7 +3004,7 @@ pub(crate) fn handle_remote_record(
                 _ => false,
             };
 
-            match serde_json::from_value::<AgentEvent>(event) {
+            match event_decoder.decode(event) {
                 Ok(AgentEvent::AgentEnd) => {
                     if correlated_to_active_prompt {
                         active_prompt.agent_started = true;
