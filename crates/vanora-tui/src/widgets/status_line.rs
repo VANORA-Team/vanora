@@ -748,10 +748,31 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
             }
         }
     }
+    let name = app.session_name.as_deref().map(sanitize_single_line);
+    let status = sanitize_single_line(&app.status);
+    if !status.is_empty() && !working_label(app).is_some_and(|label| status.starts_with(label)) {
+        let has_activity = !left.is_empty();
+        let separator = if has_activity { " · " } else { " " };
+        let used = left
+            .iter()
+            .map(|span| display_width(&span.content))
+            .sum::<usize>();
+        let reserved_for_name = name
+            .as_ref()
+            .map_or(0, |name| (display_width(name) + 3).min(width / 3));
+        let room = width.saturating_sub(used + display_width(separator) + reserved_for_name);
+        if room >= 4 {
+            left.push(text::span(theme::fg("dim"), separator));
+            left.push(text::span(
+                theme::fg("muted"),
+                truncate_right(&status, room),
+            ));
+        }
+    }
+
     let mut line = text::line(left);
     let used = text::line_width(&line);
-    if let Some(name) = app.session_name.as_deref() {
-        let name = sanitize_single_line(name);
+    if let Some(name) = name {
         let room = width.saturating_sub(used + 3);
         if room >= 6 {
             let name = truncate_right(&name, room);
@@ -800,6 +821,16 @@ mod tests {
             cost: 0.25,
         });
         app
+    }
+
+    #[test]
+    fn working_row_displays_command_feedback_and_keeps_the_session_name() {
+        let mut app = App::new("test", None, "model", String::new(), None);
+        app.status = "Model switch failed: server rejected the selected model".to_owned();
+        app.session_name = Some("Release".to_owned());
+        let row = crate::line_text(&working_row(&app, 60, Instant::now()));
+        assert!(row.contains("Model switch failed"), "{row:?}");
+        assert!(row.contains("Release"), "{row:?}");
     }
 
     #[test]
