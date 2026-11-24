@@ -50,6 +50,23 @@ the same permissions keeps approvals. Resuming a saved session starts with a
 fresh approval lifetime. Background scripts started under previous
 permissions cannot reuse their approvals or apply pending script effects.
 
+For a command prefix that should carry across sessions, add a standing
+`allow` rule to `~/.vanora/permissions.json`. The working-directory
+overlay at `.vanora/permissions.json` can add `deny` and `ask` rules.
+For example, the following user rules cover separate execution tools.
+
+```json
+{
+  "allow": ["Bash(git status:*)", "ProcessStart(cargo test:*)"]
+}
+```
+
+Standing prefix allows cover literal commands. Shell expansions, shell
+operators, and command launchers still follow the ordinary permission
+policy. Protected paths, hard sandbox limits, and explicit `ask` or
+`deny` rules take precedence. Approval buttons only affect the current call
+or session.
+
 The `/permissions` presets expand into both axes and the automatic-review flag:
 
 | Preset | Sandbox mode | Approval policy | Automatic review |

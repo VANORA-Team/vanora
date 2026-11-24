@@ -436,6 +436,8 @@ pub enum RuleMatcher {
     Tool(String),
     /// A tokenized command prefix: `Bash(git status:*)`.
     BashPrefix(Vec<String>),
+    /// A tokenized command prefix for `process start`: `ProcessStart(cargo test:*)`.
+    ProcessStartPrefix(Vec<String>),
     /// A workspace-relative path pattern for a file tool: `Write(src/**)`.
     Path {
         /// Lowercase file tool name (`read`, `write`, or `edit`).
@@ -474,33 +476,41 @@ impl RuleMatcher {
             "permission rule {text:?} is missing an argument"
         );
         match tool.to_ascii_lowercase().as_str() {
-            "bash" => {
-                parse_bash_prefix(argument).with_context(|| format!("permission rule {text:?}"))
-            }
+            "bash" => parse_exec_prefix(argument)
+                .map(Self::BashPrefix)
+                .with_context(|| format!("permission rule {text:?}")),
+            "processstart" => parse_exec_prefix(argument)
+                .map(Self::ProcessStartPrefix)
+                .with_context(|| format!("permission rule {text:?}")),
             "read" | "write" | "edit" => {
                 parse_path_rule(&tool.to_ascii_lowercase(), argument, text)
             }
             "mcp" => parse_mcp_rule(argument).with_context(|| format!("permission rule {text:?}")),
             _ => bail!(
-                "permission rule {text:?} names unsupported tool {tool:?}; expected Bash, Read, Write, Edit, or Mcp"
+                "permission rule {text:?} names unsupported tool {tool:?}; expected Bash, ProcessStart, Read, Write, Edit, or Mcp"
             ),
         }
     }
 
     /// Whether this matcher selects `call` when evaluated as `action`.
     ///
-    /// Bash prefixes only match a compound command when the rule denies or asks;
-    /// an allow rule can never cover a command whose simple parts cannot be
-    /// proven to be the configured prefix.
+    /// An execution prefix can authorize a literal command. A deny or ask
+    /// rule can also select a segment of a compound command.
     pub fn matches(&self, call: &PermissionCall<'_>, action: RuleAction) -> bool {
         match self {
             Self::Tool(tool) => call.name.eq_ignore_ascii_case(tool),
             Self::BashPrefix(prefix) => {
                 call.name.eq_ignore_ascii_case("bash")
-                    && call.command().is_some_and(|command| match action {
-                        RuleAction::Allow => bash_prefix_matches(prefix, command),
-                        RuleAction::Deny | RuleAction::Ask => bash_segment_matches(prefix, command),
-                    })
+                    && call
+                        .command()
+                        .is_some_and(|command| exec_prefix_matches(prefix, command, action))
+            }
+            Self::ProcessStartPrefix(prefix) => {
+                call.name.eq_ignore_ascii_case("process")
+                    && input_action(call.input) == Some("start")
+                    && call
+                        .command()
+                        .is_some_and(|command| exec_prefix_matches(prefix, command, action))
             }
             Self::Path { tool, glob, .. } => {
                 call.name.eq_ignore_ascii_case(tool)
@@ -523,6 +533,9 @@ impl fmt::Display for RuleMatcher {
         match self {
             Self::Tool(tool) => formatter.write_str(tool),
             Self::BashPrefix(prefix) => write!(formatter, "Bash({}:*)", prefix.join(" ")),
+            Self::ProcessStartPrefix(prefix) => {
+                write!(formatter, "ProcessStart({}:*)", prefix.join(" "))
+            }
             Self::Path { tool, pattern, .. } => {
                 write!(formatter, "{}({pattern})", title_case_tool(tool))
             }
@@ -539,22 +552,17 @@ fn title_case_tool(tool: &str) -> String {
     }
 }
 
-fn parse_bash_prefix(argument: &str) -> Result<RuleMatcher> {
+fn parse_exec_prefix(argument: &str) -> Result<Vec<String>> {
     let prefix = argument.strip_suffix(":*").unwrap_or(argument).trim();
-    ensure!(!prefix.is_empty(), "bash rule needs a command prefix");
+    ensure!(!prefix.is_empty(), "execution rule needs a command prefix");
     ensure!(
         !prefix.contains("$(")
             && !prefix
                 .chars()
                 .any(|character| SHELL_BOUNDARY_CHARACTERS.contains(&character)),
-        "bash rule prefix {prefix:?} cannot contain shell operators"
+        "execution rule prefix {prefix:?} cannot contain shell operators"
     );
-    let tokens = prefix
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    ensure!(!tokens.is_empty(), "bash rule needs a command prefix");
-    Ok(RuleMatcher::BashPrefix(tokens))
+    Ok(prefix.split_whitespace().map(str::to_owned).collect())
 }
 
 fn parse_path_rule(tool: &str, argument: &str, text: &str) -> Result<RuleMatcher> {
@@ -685,16 +693,20 @@ fn tokens_match(tokens: &[&str], prefix: &[String]) -> bool {
             .all(|(expected, token)| expected == token)
 }
 
-/// An allow prefix only covers one simple command.
-fn bash_prefix_matches(prefix: &[String], command: &str) -> bool {
-    !bash_is_compound(command) && tokens_match(&bash_tokens(command), prefix)
+fn exec_prefix_matches(prefix: &[String], command: &str, action: RuleAction) -> bool {
+    match action {
+        RuleAction::Allow => {
+            literal_exec_words(command).is_some_and(|words| tokens_match(&words, prefix))
+        }
+        RuleAction::Deny | RuleAction::Ask => bash_segment_matches(prefix, command),
+    }
 }
 
 /// Deny and ask rules also cover any simple command inside a compound command,
 /// so `ls; rm -rf ~` still matches `Bash(rm:*)`.
 fn bash_segment_matches(prefix: &[String], command: &str) -> bool {
     if !bash_is_compound(command) {
-        return bash_prefix_matches(prefix, command);
+        return tokens_match(&bash_tokens(command), prefix);
     }
     command.split(SHELL_BOUNDARY_CHARACTERS).any(|segment| {
         let tokens = bash_tokens(segment);
@@ -1893,6 +1905,70 @@ mod tests {
         assert!(
             decision.reason.contains("read-only sandbox"),
             "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn persistent_permission_grant_respects_tool_scope_and_hard_bounds() {
+        let directory = tempfile::tempdir().unwrap();
+        let user_path = directory.path().join("permissions.json");
+        fs::write(
+            &user_path,
+            r#"{"allow":["Bash(git status:*)","ProcessStart(cargo test:*)"]}"#,
+        )
+        .unwrap();
+        let project = rules(r#"{"ask":["ProcessStart(cargo test --release:*)"]}"#);
+        let rules = load_layers(Some(&user_path), &project).unwrap();
+        let allowed = context(
+            PermissionPreset::AskForApproval,
+            Boundary::OutsideSandbox,
+            &rules,
+        );
+        let bash = json!({"command": "git status --short"});
+        let process = json!({"action": "start", "command": "cargo test --locked"});
+        assert_eq!(
+            decide_for("bash", &bash, &allowed).action,
+            DecisionAction::Allow
+        );
+        assert_eq!(
+            decide_for("process", &process, &allowed).action,
+            DecisionAction::Allow
+        );
+
+        for (tool, input) in [
+            ("bash", json!({"command": "cargo test --locked"})),
+            ("bash", json!({"command": "git status $path"})),
+            (
+                "process",
+                json!({"action": "start", "command": "git status --short"}),
+            ),
+            (
+                "process",
+                json!({"action": "start", "command": "cargo test --release"}),
+            ),
+            (
+                "process",
+                json!({"action": "start", "command": "cargo test; echo done"}),
+            ),
+        ] {
+            assert_eq!(
+                decide_for(tool, &input, &allowed).action,
+                DecisionAction::Ask,
+                "{input}"
+            );
+        }
+        let never = PermissionContext::new(
+            PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never),
+            Boundary::OutsideSandbox,
+            &rules,
+        );
+        assert_eq!(
+            decide_for("bash", &bash, &never).action,
+            DecisionAction::Deny
+        );
+        assert_eq!(
+            decide_for("process", &process, &never).action,
+            DecisionAction::Deny
         );
     }
 
