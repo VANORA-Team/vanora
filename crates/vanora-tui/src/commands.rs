@@ -4026,7 +4026,7 @@ pub(crate) fn scoped_selection_from_scope(
         .map(|model| scoped_model_key(&model.provider, &model.model_id))
         .filter(|key| all_ids.iter().any(|id| id == key))
         .collect::<Vec<_>>();
-    if enabled.len() == all_ids.len() && all_ids.iter().all(|id| enabled.contains(id)) {
+    if enabled == all_ids && scope.iter().all(|model| model.thinking_level.is_none()) {
         None
     } else {
         Some(enabled)
@@ -4105,6 +4105,7 @@ pub(crate) fn scoped_provider_toggle(
 pub(crate) fn scoped_scope_from_selection(
     enabled: Option<&[String]>,
     options: &[ScopedModelOption],
+    pins: &[ScopedModel],
 ) -> Vec<ScopedModel> {
     let Some(ids) = enabled else {
         return Vec::new();
@@ -4115,7 +4116,11 @@ pub(crate) fn scoped_scope_from_selection(
                 (option.key() == *id).then(|| ScopedModel {
                     provider: option.provider.clone(),
                     model_id: option.model_id.clone(),
-                    thinking_level: None,
+                    thinking_level: pins.iter().find_map(|model| {
+                        (model.provider == option.provider && model.model_id == option.model_id)
+                            .then_some(model.thinking_level)
+                            .flatten()
+                    }),
                 })
             })
         })
@@ -4125,29 +4130,19 @@ pub(crate) fn scoped_scope_from_selection(
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ScopedModelsSave {
     Clear,
-    Persist(Vec<String>),
+    Persist(Vec<ScopedModel>),
 }
 
 pub(crate) fn scoped_models_save_action(
     enabled: Option<&[String]>,
     options: &[ScopedModelOption],
+    pins: &[ScopedModel],
 ) -> ScopedModelsSave {
-    let Some(ids) = enabled else {
-        return ScopedModelsSave::Clear;
-    };
-    let patterns = ids
-        .iter()
-        .filter(|id| options.iter().any(|option| option.key() == **id))
-        .cloned()
-        .collect::<Vec<_>>();
-    if patterns.is_empty()
-        || options
-            .iter()
-            .all(|option| patterns.contains(&option.key()))
-    {
+    let scope = scoped_scope_from_selection(enabled, options, pins);
+    if scoped_selection_from_scope(&scope, options).is_none() {
         ScopedModelsSave::Clear
     } else {
-        ScopedModelsSave::Persist(patterns)
+        ScopedModelsSave::Persist(scope)
     }
 }
 
@@ -4158,15 +4153,7 @@ pub(crate) fn scoped_selection_label(enabled: Option<&[String]>, total: usize) -
     }
 }
 
-fn open_scoped_models_editor(app: &mut App) {
-    if app.remote_access.is_some() {
-        app.status = if app.is_view_only() {
-            "Model scope is server-side and unavailable for view-only remote tabs".to_owned()
-        } else {
-            "Model scope is server-side and unavailable from remote tabs".to_owned()
-        };
-        return;
-    }
+pub(crate) fn open_scoped_models_editor(app: &mut App) {
     if app.scoped_model_options.is_empty() {
         app.status = "No authenticated chat models are available for this session".to_owned();
         return;
@@ -4177,6 +4164,7 @@ fn open_scoped_models_editor(app: &mut App) {
         .map(ScopedModelOption::key)
         .collect::<Vec<_>>();
     let enabled_ids = scoped_selection_from_scope(&app.scoped_models, &app.scoped_model_options);
+    app.scoped_model_pins = app.scoped_models.clone();
     let current_model = app.current_model_value.clone();
     let mut items = app
         .scoped_model_options
@@ -4229,11 +4217,28 @@ pub(crate) fn parse_tui_scoped_models_command(
     }
 }
 
-pub(crate) fn handle_tui_scoped_models_command(app: &mut App, prompt: &str) -> bool {
+pub(crate) fn handle_tui_scoped_models_command(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    prompt: &str,
+) -> bool {
     let Some(parsed) = parse_tui_scoped_models_command(prompt) else {
         return false;
     };
     match parsed {
+        Ok(()) if app.is_view_only() => {
+            app.status = "Model scope editing requires write access".to_owned();
+        }
+        Ok(()) if app.remote_access.is_some() => {
+            app.status = if setting_tx
+                .send(SessionSettingRequest::LoadScopedModels)
+                .is_ok()
+            {
+                "Loading model scope from the connected Core…".to_owned()
+            } else {
+                "Model scope unavailable · session disconnected".to_owned()
+            };
+        }
         Ok(()) => open_scoped_models_editor(app),
         Err(message) => app.status = message,
     }

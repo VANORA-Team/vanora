@@ -313,12 +313,7 @@ impl AgentSession {
         ))));
         let runtime_provider_overrides = HashMap::from([(
             config.provider.id().to_owned(),
-            RuntimeProviderOverrides {
-                api_key: config.api_key_override.clone(),
-                base_url: config.base_url_override.clone(),
-                google_cloud_project: config.google_cloud_project.clone(),
-                google_cloud_location: config.google_cloud_location.clone(),
-            },
+            RuntimeProviderOverrides::from(&config),
         )]);
         subagent_config.provider_overrides = runtime_provider_overrides.clone();
         let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());

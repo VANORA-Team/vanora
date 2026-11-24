@@ -1,6 +1,29 @@
 use super::*;
 use crate::remote_events::RemoteEventDecoder;
 
+fn decode_remote_model_scope(
+    response: vanora_protocol::RpcResponse,
+) -> std::result::Result<(Vec<ScopedModel>, RemoteModelCatalog), String> {
+    if !response.success {
+        return Err(response
+            .error
+            .unwrap_or_else(|| "host did not return its model scope".to_owned()));
+    }
+    let result: vanora_protocol::RpcModelScope =
+        serde_json::from_value(response.data.unwrap_or(Value::Null))
+            .map_err(|error| error.to_string())?;
+    let available = result
+        .available
+        .into_iter()
+        .map(serde_json::from_value::<vanora_client::RemoteModel>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok((
+        result.models.into_iter().map(Into::into).collect(),
+        remote_model_catalog(available),
+    ))
+}
+
 pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<()> {
     let RemoteSessionWorkerParams {
         tab_id,
@@ -455,8 +478,33 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 },
                             ));
                         }
+                        SessionSettingRequest::LoadScopedModels => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::RemoteScopedModelsLoaded {
+                                    result: Err(
+                                        "connection lost while loading the model scope".to_owned()
+                                    ),
+                                    open_editor: true,
+                                },
+                            ));
+                        }
+                        SessionSettingRequest::ScopedModels {
+                            models,
+                            save_default,
+                        } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::ScopedModelsFinished {
+                                    result: Err(
+                                        "connection lost before the Core confirmed the model scope"
+                                            .to_owned(),
+                                    ),
+                                    saved: save_default.then_some(models),
+                                },
+                            ));
+                        }
                         SessionSettingRequest::ReloadResources { .. }
-                        | SessionSettingRequest::ScopedModels(_)
                         | SessionSettingRequest::Transport(_)
                         | SessionSettingRequest::InstallTelemetry(_) => {}
                     }
@@ -803,6 +851,11 @@ pub(crate) async fn run_remote_session_connection(
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
             id: Some(initial_state_id),
+        }))
+        .await?;
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetScopedModels {
+            id: None,
         }))
         .await?;
     for sync_id in pending_agent_settings_refreshes
@@ -1157,7 +1210,19 @@ pub(crate) async fn run_remote_session_connection(
                                 announce: true,
                             }));
                         }
-                        SessionSettingRequest::ScopedModels(_) => {}
+                        SessionSettingRequest::LoadScopedModels => {
+                            pending_settings.insert(id.clone(), SessionSettingRequest::LoadScopedModels);
+                            writer.send_record(RpcInputRecord::Command(RpcCommand::GetScopedModels { id: Some(id) })).await?;
+                        }
+                        SessionSettingRequest::ScopedModels { models, save_default } => {
+                            let command = RpcCommand::SetScopedModels {
+                                id: Some(id.clone()),
+                                models: models.iter().map(Into::into).collect(),
+                                save_default,
+                            };
+                            pending_settings.insert(id, SessionSettingRequest::ScopedModels { models, save_default });
+                            writer.send_record(RpcInputRecord::Command(command)).await?;
+                        }
                         // The TUI persists the transport locally for remote tabs
                         // and never asks their server session to change it.
                         SessionSettingRequest::Transport(_) => {}
@@ -1339,6 +1404,17 @@ pub(crate) async fn run_remote_session_connection(
                     RpcOutputRecord::Event(event) => event.get("type").and_then(Value::as_str),
                     _ => None,
                 };
+                if control_type == Some(vanora_protocol::EVENT_SCOPED_MODELS_CHANGED) {
+                    if let RpcOutputRecord::Event(Value::Object(mut event)) = record
+                        && let Some(models) = event.remove("models")
+                        && let Ok(models) = serde_json::from_value::<Vec<vanora_protocol::RpcScopedModel>>(models)
+                    {
+                        event_tx
+                            .send((tab_id, UiEvent::ScopedModelsObserved(models.into_iter().map(Into::into).collect())))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                    continue;
+                }
                 if control_type == Some(vanora_protocol::EVENT_IMAGE_AUTO_RESIZE_CHANGED) {
                     if let RpcOutputRecord::Event(event) = record
                         && let Some(enabled) = event.get("enabled").and_then(Value::as_bool)
@@ -2120,6 +2196,36 @@ pub(crate) async fn run_remote_session_connection(
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == vanora_protocol::COMMAND_GET_SCOPED_MODELS =>
+                    {
+                        let open_editor = response.id.as_deref().is_some_and(|id| {
+                            matches!(pending_settings.remove(id), Some(SessionSettingRequest::LoadScopedModels))
+                        });
+                        let result = decode_remote_model_scope(response);
+                        if open_editor || result.is_ok() {
+                            event_tx.send((tab_id, UiEvent::RemoteScopedModelsLoaded { result, open_editor }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == vanora_protocol::COMMAND_SET_SCOPED_MODELS =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::ScopedModels { models, save_default }) =
+                                pending_settings.remove(id)
+                        {
+                            let result = if response.success { Ok(()) } else {
+                                Err(response.error.unwrap_or_else(|| "host rejected the model scope".to_owned()))
+                            };
+                            let refresh = result.is_err();
+                            event_tx.send((tab_id, UiEvent::ScopedModelsFinished { result, saved: save_default.then_some(models) }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if refresh {
+                                writer.send_record(RpcInputRecord::Command(RpcCommand::GetScopedModels { id: None })).await?;
+                            }
                         }
                     }
                     RpcOutputRecord::Response(response)
@@ -3819,7 +3925,8 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::ReloadWorkspaceResources
-                        | SessionSettingRequest::ImageAutoResize { .. } => {}
+                        | SessionSettingRequest::ImageAutoResize { .. }
+                        | SessionSettingRequest::LoadScopedModels => {}
                         SessionSettingRequest::Transport(transport) => {
                             session.set_preferred_transport(transport);
                             event_tx
@@ -3832,7 +3939,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .send((tab_id, UiEvent::InstallTelemetryFinished { enabled }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::ScopedModels(models) => {
+                        SessionSettingRequest::ScopedModels { models, .. } => {
                             session.set_scoped_models(models);
                         }
                     }

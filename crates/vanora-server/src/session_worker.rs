@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::{VecDeque, hash_map::Entry},
+    collections::{HashSet, VecDeque, hash_map::Entry},
     num::NonZeroUsize,
     sync::Arc,
     sync::Mutex,
@@ -54,6 +54,8 @@ const MAX_DEFERRED_RUNTIME_REQUESTS: usize = 32;
 struct RpcModelSnapshot {
     models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
     thinking_levels: Option<std::result::Result<Vec<String>, String>>,
+    scoped_models: Vec<vanora_protocol::RpcScopedModel>,
+    model_scope_defaults: Option<Arc<crate::sessions::ScopedModelDefaults>>,
 }
 
 impl RpcModelSnapshot {
@@ -65,6 +67,7 @@ impl RpcModelSnapshot {
                 .map(|models| models.into_iter().map(public_model_info).collect())
                 .map_err(|error| format!("{error:#}")),
         );
+        self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
         self.refresh_thinking_levels(agent);
     }
 
@@ -266,6 +269,23 @@ fn public_model_info(model: serde_json::Value) -> serde_json::Value {
 
 fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Option<RpcResponse> {
     match command {
+        RpcCommand::GetScopedModels { id } => Some(match snapshot.models.as_ref() {
+            Some(Ok(available)) => RpcResponse::success(
+                id.clone(),
+                vanora_protocol::COMMAND_GET_SCOPED_MODELS,
+                Some(json!({ "models": snapshot.scoped_models, "available": available })),
+            ),
+            Some(Err(error)) => RpcResponse::failure(
+                id.clone(),
+                vanora_protocol::COMMAND_GET_SCOPED_MODELS,
+                error,
+            ),
+            None => RpcResponse::failure(
+                id.clone(),
+                vanora_protocol::COMMAND_GET_SCOPED_MODELS,
+                "model catalog is not initialized",
+            ),
+        }),
         RpcCommand::GetAvailableModels { id } => Some(match snapshot.models.as_ref() {
             Some(Ok(models)) => RpcResponse::success(
                 id.clone(),
@@ -441,7 +461,7 @@ fn defer_runtime_request(
     request: WorkerRpcRequest,
     deferred: &mut VecDeque<WorkerRpcRequest>,
 ) -> Option<WorkerRpcRequest> {
-    if !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command))
+    if !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command) || matches!(command, RpcCommand::SetScopedModels { .. }))
     {
         return Some(request);
     }
@@ -457,16 +477,29 @@ fn defer_runtime_request(
     None
 }
 
+pub(crate) struct SessionWorkerOptions {
+    pub(crate) operation_gate: Arc<Semaphore>,
+    pub(crate) retirement: Option<SessionWorkerRetirement>,
+    pub(crate) model_scope_defaults: Option<Arc<crate::sessions::ScopedModelDefaults>>,
+}
+
 pub(crate) async fn run_worker(
     mut agent: AgentSession,
     mut commands: mpsc::Receiver<WorkerRequest>,
     events: SessionEventHub,
     pending: PendingInteractionRouter,
     mut shutdown: watch::Receiver<bool>,
-    operation_gate: Arc<Semaphore>,
-    retirement: Option<SessionWorkerRetirement>,
+    options: SessionWorkerOptions,
 ) {
-    let mut model_snapshot = RpcModelSnapshot::default();
+    let SessionWorkerOptions {
+        operation_gate,
+        retirement,
+        model_scope_defaults,
+    } = options;
+    let mut model_snapshot = RpcModelSnapshot {
+        model_scope_defaults,
+        ..Default::default()
+    };
     model_snapshot.refresh(&agent).await;
     let queue = agent.queue_handle();
     let initial_queue = queue.status();
@@ -837,6 +870,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                             | RpcCommand::GetSessionStats { .. }
                             | RpcCommand::GetCommands { .. }
                             | RpcCommand::GetAvailableModels { .. }
+                            | RpcCommand::GetScopedModels { .. }
                             | RpcCommand::GetAvailableThinkingLevels { .. }
                         )) => send_response(
                             request.response,
@@ -1034,6 +1068,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                         | RpcCommand::GetSessionStats { .. }
                         | RpcCommand::GetCommands { .. }
                         | RpcCommand::GetAvailableModels { .. }
+                            | RpcCommand::GetScopedModels { .. }
                         | RpcCommand::GetAvailableThinkingLevels { .. }
                     )) => send_response(
                         request.response,
@@ -1480,7 +1515,14 @@ async fn handle_idle_command(
                 Err(error) => Ok(Some(failure(id, "cycle_model", format!("{error:#}")))),
             }
         }
+        command @ RpcCommand::GetScopedModels { id: Some(_) } => {
+            model_snapshot.refresh(agent).await;
+            Ok(Some(RpcOutputRecord::Response(
+                model_read_response(&command, model_snapshot).expect("model scope read command"),
+            )))
+        }
         command @ (RpcCommand::GetAvailableModels { .. }
+        | RpcCommand::GetScopedModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => Ok(Some(RpcOutputRecord::Response(
             model_read_response(&command, model_snapshot).expect("matched model read command"),
         ))),
@@ -1512,6 +1554,22 @@ async fn handle_idle_command(
                 }
                 Err(error) => Ok(Some(failure(id, "set_auto_retry", format!("{error:#}")))),
             }
+        }
+        RpcCommand::SetScopedModels {
+            id,
+            models,
+            save_default,
+        } => {
+            let result =
+                replace_model_scope(agent, model_snapshot, events, models, save_default).await;
+            Ok(Some(match result {
+                Ok(()) => success(id, vanora_protocol::COMMAND_SET_SCOPED_MODELS, None),
+                Err(error) => failure(
+                    id,
+                    vanora_protocol::COMMAND_SET_SCOPED_MODELS,
+                    format!("{error:#}"),
+                ),
+            }))
         }
         RpcCommand::SetImageAutoResize {
             id,
@@ -2227,6 +2285,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             );
         }
         command @ (RpcCommand::GetAvailableModels { .. }
+        | RpcCommand::GetScopedModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => send_response(
             response,
             model_read_response(&command, model_snapshot).expect("matched model read command"),
@@ -2405,6 +2464,55 @@ fn queue_status_from_snapshot(snapshot: &AgentQueueSnapshot) -> AgentQueueStatus
         steering_mode: snapshot.steering_mode,
         follow_up_mode: snapshot.follow_up_mode,
     }
+}
+
+async fn replace_model_scope(
+    agent: &mut AgentSession,
+    snapshot: &mut RpcModelSnapshot,
+    events: &SessionEventHub,
+    models: Vec<vanora_protocol::RpcScopedModel>,
+    save_default: bool,
+) -> Result<()> {
+    anyhow::ensure!(models.len() <= 4_096, "model scope exceeds 4096 entries");
+    if !models.is_empty() {
+        let available = snapshot
+            .models
+            .as_ref()
+            .context("model catalog is not initialized")?
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let identities = available
+            .iter()
+            .filter_map(|model| Some((model["provider"].as_str()?, model["id"].as_str()?)))
+            .collect::<HashSet<_>>();
+        let mut seen = HashSet::new();
+        for model in &models {
+            let key = (model.provider.as_str(), model.model_id.as_str());
+            anyhow::ensure!(
+                identities.contains(&key),
+                "model is unavailable on this session's Core"
+            );
+            anyhow::ensure!(seen.insert(key), "model scope contains a duplicate model");
+        }
+    }
+    let scope = models.iter().cloned().map(Into::into).collect::<Vec<_>>();
+    if save_default {
+        let defaults = snapshot
+            .model_scope_defaults
+            .clone()
+            .context("host model defaults are unavailable")?;
+        let saved_scope = scope.clone();
+        tokio::task::spawn_blocking(move || defaults.save(&saved_scope)).await??;
+    }
+    if agent.scoped_models() != scope {
+        agent.set_scoped_models(scope);
+        snapshot.scoped_models = models;
+        let _ = events.publish(RpcOutputRecord::Event(json!({
+            "type": vanora_protocol::EVENT_SCOPED_MODELS_CHANGED,
+            "models": snapshot.scoped_models,
+        })));
+    }
+    Ok(())
 }
 
 async fn apply_image_auto_resize(

@@ -857,6 +857,20 @@ a relative `path` and an `isDirectory` flag. Local and remote completions use
 the same Core ranking, ignore rules, and workspace walk. View-only
 grants cannot request candidates.
 
+## Model cycling scope
+
+`get_scoped_models` returns the attached session's ordered `models` and its
+authenticated, credential-free model catalog in `available`.
+`set_scoped_models` accepts an ordered `models` array of `provider`, `modelId`,
+and optional `thinkingLevel`. An empty array restores cycling across every
+authenticated model. Changes take effect when the current turn releases the
+session and publish `scoped_models_changed`.
+
+Owner and paired-device connections can set `saveDefault` to update the Core
+host's `enabledModels` for future sessions. Saving an empty array removes
+that user setting. A writable session grant can change the current session's
+scope and a view-only grant cannot edit it.
+
 ## Model request image resizing
 
 `get_state` and session snapshots report `autoResizeImages`, the active Core

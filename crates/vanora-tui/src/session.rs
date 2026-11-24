@@ -173,6 +173,7 @@ impl PendingLocalSessions {
 pub(crate) struct RemoteModelCatalog {
     pub(crate) items: Vec<PromptAutocompleteItem>,
     pub(crate) fast_models: HashSet<String>,
+    pub(crate) scoped_options: Vec<ScopedModelOption>,
 }
 
 #[derive(Clone)]

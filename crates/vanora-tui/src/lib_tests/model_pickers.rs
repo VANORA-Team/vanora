@@ -378,7 +378,7 @@ fn scoped_model_toggle_enable_all_clear_and_scope_building() {
     let enabled = scoped_selection_toggle(None, &all_ids, &all_ids[1]);
     assert_eq!(enabled, Some(vec![all_ids[0].clone(), all_ids[2].clone()]));
     assert_eq!(
-        scoped_scope_from_selection(enabled.as_deref(), &options),
+        scoped_scope_from_selection(enabled.as_deref(), &options, &[]),
         vec![
             ScopedModel {
                 provider: "anthropic".to_owned(),
@@ -395,7 +395,7 @@ fn scoped_model_toggle_enable_all_clear_and_scope_building() {
 
     let reenabled = scoped_selection_toggle(enabled.as_deref(), &all_ids, &all_ids[1]);
     assert_eq!(reenabled, None);
-    assert!(scoped_scope_from_selection(reenabled.as_deref(), &options).is_empty());
+    assert!(scoped_scope_from_selection(reenabled.as_deref(), &options, &[]).is_empty());
 
     let single = scoped_selection_toggle(Some(&[]), &all_ids, &all_ids[2]);
     assert_eq!(single, Some(vec![all_ids[2].clone()]));
@@ -414,7 +414,7 @@ fn scoped_model_toggle_enable_all_clear_and_scope_building() {
         Some(vec![all_ids[1].clone()])
     );
     assert_eq!(scoped_selection_from_scope(&[], &options), None);
-    assert!(scoped_scope_from_selection(Some(&[]), &options).is_empty());
+    assert!(scoped_scope_from_selection(Some(&[]), &options, &[]).is_empty());
 }
 
 #[test]
@@ -429,27 +429,54 @@ fn scoped_model_save_action_uses_patterns_or_clears_the_scope() {
         .collect::<Vec<_>>();
 
     assert_eq!(
-        scoped_models_save_action(None, &options),
+        scoped_models_save_action(None, &options, &[]),
         ScopedModelsSave::Clear
     );
     assert_eq!(
-        scoped_models_save_action(Some(&[]), &options),
+        scoped_models_save_action(Some(&[]), &options, &[]),
         ScopedModelsSave::Clear
     );
     assert_eq!(
-        scoped_models_save_action(Some(&all_ids), &options),
+        scoped_models_save_action(Some(&all_ids), &options, &[]),
         ScopedModelsSave::Clear
     );
     assert_eq!(
-        scoped_models_save_action(Some(&[all_ids[0].clone()]), &options),
-        ScopedModelsSave::Persist(vec![all_ids[0].clone()])
+        scoped_models_save_action(Some(&[all_ids[0].clone()]), &options, &[]),
+        ScopedModelsSave::Persist(vec![scoped_model("anthropic", "claude-sonnet")])
     );
     assert_eq!(
         scoped_models_save_action(
             Some(&["unavailable/model".to_owned(), all_ids[1].clone()]),
-            &options
+            &options,
+            &[],
         ),
-        ScopedModelsSave::Persist(vec![all_ids[1].clone()])
+        ScopedModelsSave::Persist(vec![scoped_model("openai", "gpt-5")])
+    );
+}
+
+#[test]
+fn scoped_models_save_retains_reasoning_pins_at_all_selected() {
+    let options = vec![
+        scoped_option("anthropic", "claude-sonnet", "Claude Sonnet"),
+        scoped_option("openai", "gpt-5", "GPT-5"),
+    ];
+    let pins = [ScopedModel {
+        provider: "openai".to_owned(),
+        model_id: "gpt-5".to_owned(),
+        thinking_level: Some(ThinkingSelection::Off),
+    }];
+    let ids = options
+        .iter()
+        .map(ScopedModelOption::key)
+        .collect::<Vec<_>>();
+    let expected = vec![scoped_model("anthropic", "claude-sonnet"), pins[0].clone()];
+    assert_eq!(
+        scoped_scope_from_selection(Some(&ids), &options, &pins),
+        expected
+    );
+    assert_eq!(
+        scoped_models_save_action(Some(&ids), &options, &pins),
+        ScopedModelsSave::Persist(expected),
     );
 }
 
@@ -542,8 +569,8 @@ fn scoped_models_editor_reorders_rows_and_saves_that_order() {
         Action::SaveScopedModels(save) => assert_eq!(
             save,
             ScopedModelsSave::Persist(vec![
-                "anthropic/haiku".to_owned(),
-                "anthropic/claude".to_owned(),
+                scoped_model("anthropic", "haiku"),
+                scoped_model("anthropic", "claude"),
             ])
         ),
         _ => panic!("Ctrl+S did not save the model scope"),
@@ -563,8 +590,7 @@ fn scoped_models_editor_reorders_rows_and_saves_that_order() {
         ["anthropic/claude", "anthropic/haiku", "openai/gpt"]
     );
 
-    // Reordering while every model is enabled keeps the new order in the scope, and the save
-    // still clears `enabledModels` because no model is excluded.
+    // Saving an explicit reorder keeps the order even when every model is enabled.
     let mut all_enabled = scoped_editor_app(&[("anthropic", "claude"), ("openai", "gpt")], None);
     handle_key(
         &mut all_enabled,
@@ -584,7 +610,13 @@ fn scoped_models_editor_reorders_rows_and_saves_that_order() {
         80,
     ) {
         Action::SaveScopedModels(save) => {
-            assert_eq!(save, ScopedModelsSave::Clear)
+            assert_eq!(
+                save,
+                ScopedModelsSave::Persist(vec![
+                    scoped_model("openai", "gpt"),
+                    scoped_model("anthropic", "claude"),
+                ])
+            )
         }
         _ => panic!("Ctrl+S did not save the model scope"),
     }

@@ -6,7 +6,7 @@
 //! matched models. The first pattern that resolves a model owns its thinking
 //! level; later duplicates are ignored.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use globset::{GlobBuilder, GlobMatcher};
 
@@ -20,6 +20,65 @@ pub struct ScopedModel {
     /// `None` inherits the session's current thinking level when switching.
     /// `Some(ThinkingSelection::Off)` explicitly disables reasoning.
     pub thinking_level: Option<ThinkingSelection>,
+}
+
+impl From<&ScopedModel> for vanora_protocol::RpcScopedModel {
+    fn from(model: &ScopedModel) -> Self {
+        use vanora_protocol::RpcThinkingLevel;
+        let thinking_level = match model.thinking_level {
+            None | Some(ThinkingSelection::Unspecified) => None,
+            Some(ThinkingSelection::Off) => Some(RpcThinkingLevel::Off),
+            Some(ThinkingSelection::Level(level)) => Some(match level {
+                ThinkingLevel::Minimal => RpcThinkingLevel::Minimal,
+                ThinkingLevel::Low => RpcThinkingLevel::Low,
+                ThinkingLevel::Medium => RpcThinkingLevel::Medium,
+                ThinkingLevel::High => RpcThinkingLevel::High,
+                ThinkingLevel::Xhigh => RpcThinkingLevel::Xhigh,
+                ThinkingLevel::Max => RpcThinkingLevel::Max,
+            }),
+        };
+        Self {
+            provider: model.provider.clone(),
+            model_id: model.model_id.clone(),
+            thinking_level,
+        }
+    }
+}
+
+impl From<vanora_protocol::RpcScopedModel> for ScopedModel {
+    fn from(model: vanora_protocol::RpcScopedModel) -> Self {
+        use vanora_protocol::RpcThinkingLevel;
+        Self {
+            provider: model.provider,
+            model_id: model.model_id,
+            thinking_level: model.thinking_level.map(|level| match level {
+                RpcThinkingLevel::Off => ThinkingSelection::Off,
+                RpcThinkingLevel::Minimal => ThinkingSelection::Level(ThinkingLevel::Minimal),
+                RpcThinkingLevel::Low => ThinkingSelection::Level(ThinkingLevel::Low),
+                RpcThinkingLevel::Medium => ThinkingSelection::Level(ThinkingLevel::Medium),
+                RpcThinkingLevel::High => ThinkingSelection::Level(ThinkingLevel::High),
+                RpcThinkingLevel::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+                RpcThinkingLevel::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+            }),
+        }
+    }
+}
+
+/// Encode a scope in the order the model cycle uses for an enabledModels setting.
+pub fn scoped_model_patterns(models: &[ScopedModel]) -> Vec<String> {
+    models
+        .iter()
+        .map(|model| {
+            let key = format!("{}/{}", model.provider, model.model_id);
+            match model
+                .thinking_level
+                .and_then(crate::model_selection::thinking_selection_level_name)
+            {
+                Some(level) => format!("{key}:{level}"),
+                None => key,
+            }
+        })
+        .collect()
 }
 
 /// Classification of a model scope warning.
@@ -54,6 +113,25 @@ pub struct ModelScopeDiagnostic {
 pub struct ResolvedModelScope {
     pub models: Vec<ScopedModel>,
     pub diagnostics: Vec<ModelScopeDiagnostic>,
+}
+
+impl crate::RunConfig {
+    /// Resolve a startup scope using the same runtime credentials as model cycling.
+    pub async fn resolve_model_scope(
+        &self,
+        patterns: &[String],
+    ) -> anyhow::Result<ResolvedModelScope> {
+        let overrides = HashMap::from([(
+            self.provider.id().to_owned(),
+            crate::session_config::RuntimeProviderOverrides::from(self),
+        )]);
+        let models = crate::model_selection::configured_model_snapshot(&overrides)
+            .await?
+            .into_iter()
+            .flat_map(|provider| provider.models)
+            .collect::<Vec<_>>();
+        Ok(resolve_model_scope(patterns, &models))
+    }
 }
 
 /// Resolve `patterns` against the supplied authenticated models.

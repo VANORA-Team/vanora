@@ -753,7 +753,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "scoped-models",
         "Enable or disable models for Ctrl+P cycling",
         "",
-        AppHandler(handle_tui_scoped_models_command),
+        Settings(handle_tui_scoped_models_command),
     )
     .view_only(),
     // The search reads saved sessions, not this one, so it is offered while the agent works.

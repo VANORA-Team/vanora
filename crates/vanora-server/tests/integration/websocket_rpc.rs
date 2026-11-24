@@ -120,6 +120,147 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
 }
 
 #[tokio::test]
+async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
+    use vanora_protocol::{RpcModelScope, RpcScopedModel, RpcThinkingLevel};
+
+    let server = TestServer::start().await;
+    let owner = server.client(OWNER_TOKEN);
+    let session = owner.create_session().await.unwrap();
+    let (mut writer, mut reader) = owner.connect_session(&session).await.unwrap().into_parts();
+    let catalog = read_remote_scoped_models(&mut writer, &mut reader).await;
+    assert!(catalog.models.is_empty());
+    let mut choices = catalog
+        .available
+        .into_iter()
+        .map(|model| {
+            serde_json::from_value::<vanora_client::RemoteModel>(model).expect("public model info")
+        })
+        .filter(|model| model.provider == "openai");
+    let first = choices.next().expect("first configured model");
+    let second = choices
+        .find(|model| model.id != first.id)
+        .expect("second configured model");
+    let scope = vec![
+        RpcScopedModel {
+            provider: second.provider,
+            model_id: second.id,
+            thinking_level: Some(RpcThinkingLevel::Low),
+        },
+        RpcScopedModel {
+            provider: first.provider,
+            model_id: first.id,
+            thinking_level: Some(RpcThinkingLevel::Off),
+        },
+    ];
+
+    let view = owner
+        .create_session_grant(&session, RemoteGrantPermission::View)
+        .await
+        .unwrap();
+    let full = owner
+        .create_session_grant(&session, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let (mut viewer, mut view_reader) = server
+        .client(&view.bearer_token)
+        .connect_session(&session)
+        .await
+        .unwrap()
+        .into_parts();
+    let (mut editor, mut editor_reader) = server
+        .client(&full.bearer_token)
+        .connect_session(&session)
+        .await
+        .unwrap()
+        .into_parts();
+    let command = |save_default, models| {
+        RpcInputRecord::Command(RpcCommand::SetScopedModels {
+            id: None,
+            models,
+            save_default,
+        })
+    };
+    viewer
+        .send_record(command(false, scope.clone()))
+        .await
+        .unwrap();
+    assert!(!next_response(&mut view_reader).await.success);
+    editor
+        .send_record(command(true, scope.clone()))
+        .await
+        .unwrap();
+    assert!(!next_response(&mut editor_reader).await.success);
+    editor
+        .send_record(command(false, scope.clone()))
+        .await
+        .unwrap();
+    next_success(&mut editor_reader).await;
+    loop {
+        if let RpcOutputRecord::SessionEvent(event) = next_record(&mut reader).await
+            && event.event["type"] == vanora_protocol::EVENT_SCOPED_MODELS_CHANGED
+        {
+            assert_eq!(event.event["models"], json!(scope));
+            break;
+        }
+    }
+    let settings = server.directory.path().join(".vanora/settings.json");
+    assert!(vanora_core::read_settings_value_at(&settings).unwrap()["enabledModels"].is_null());
+    writer.close().await.unwrap();
+    let (mut writer, mut reader) = owner.connect_session(&session).await.unwrap().into_parts();
+    assert_eq!(
+        read_remote_scoped_models(&mut writer, &mut reader)
+            .await
+            .models,
+        scope
+    );
+
+    writer
+        .send_record(command(true, scope.clone()))
+        .await
+        .unwrap();
+    next_success(&mut reader).await;
+    assert_eq!(
+        vanora_core::read_settings_value_at(&settings).unwrap()["enabledModels"],
+        json!([
+            format!("{}/{}:low", scope[0].provider, scope[0].model_id),
+            format!("{}/{}:off", scope[1].provider, scope[1].model_id),
+        ]),
+    );
+    let new_session = owner.create_session().await.unwrap();
+    let (mut next_writer, mut next_reader) = owner
+        .connect_session(&new_session)
+        .await
+        .unwrap()
+        .into_parts();
+    let next: RpcModelScope = read_remote_scoped_models(&mut next_writer, &mut next_reader).await;
+    assert_eq!(next.models, scope);
+
+    writer.send_record(command(true, Vec::new())).await.unwrap();
+    next_success(&mut reader).await;
+    assert!(
+        read_remote_scoped_models(&mut writer, &mut reader)
+            .await
+            .models
+            .is_empty()
+    );
+    assert!(vanora_core::read_settings_value_at(&settings).unwrap()["enabledModels"].is_null());
+    server.stop().await;
+}
+
+async fn read_remote_scoped_models(
+    writer: &mut vanora_client::RemoteSessionWriter,
+    reader: &mut RemoteSessionReader,
+) -> vanora_protocol::RpcModelScope {
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetScopedModels {
+            id: None,
+        }))
+        .await
+        .unwrap();
+    serde_json::from_value(next_success(reader).await.data.unwrap()).expect("scoped model catalog")
+}
+
+#[tokio::test]
 async fn remote_image_auto_resize_respects_session_and_host_setting_boundaries() {
     let server = TestServer::start().await;
     let settings_path = server.directory.path().join(".vanora/settings.json");

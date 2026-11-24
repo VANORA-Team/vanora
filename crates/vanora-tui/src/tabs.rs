@@ -239,6 +239,7 @@ impl Tab {
             .clone();
         app.model_autocomplete_items = model_catalog.items.clone();
         app.remote_fast_models = model_catalog.fast_models.clone();
+        app.scoped_model_options = model_catalog.scoped_options.clone();
         if matches!(
             remote.access,
             vanora_client::RemoteAccess::Owner | vanora_client::RemoteAccess::Paired { .. }

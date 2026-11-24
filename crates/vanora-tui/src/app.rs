@@ -397,6 +397,7 @@ pub(crate) struct App {
     pub(crate) warnings_picker: Option<WarningsPicker>,
     pub(crate) trust_picker: Option<TrustPicker>,
     pub(crate) scoped_models: Vec<ScopedModel>,
+    pub(crate) scoped_model_pins: Vec<ScopedModel>,
     pub(crate) scoped_model_options: Vec<ScopedModelOption>,
     pub(crate) scoped_models_editor: Option<ScopedModelsEditor>,
     /// The scoped-models editor's search row; `/scoped-models` resets it on open.
@@ -702,6 +703,7 @@ impl App {
             warnings_picker: None,
             trust_picker: None,
             scoped_models: Vec::new(),
+            scoped_model_pins: Vec::new(),
             scoped_model_options: Vec::new(),
             scoped_models_editor: None,
             scoped_models_query: LineEditor::default(),
@@ -744,6 +746,12 @@ impl App {
             bash_running: false,
             live_bash: None,
         }
+    }
+
+    pub(crate) fn can_save_model_scope(&self) -> bool {
+        self.remote_access
+            .as_ref()
+            .is_none_or(|access| access.session_id().is_none())
     }
 
     pub(crate) fn is_view_only(&self) -> bool {

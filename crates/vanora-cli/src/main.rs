@@ -17,14 +17,14 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use vanora_core::{
     AgentEvent, AgentSession, DEFAULT_SESSION_SEARCH_LIMIT, InteractionClient, InteractionEvent,
-    InteractionKind, InteractionReceiver, InteractionResponse, McpConfig, ModelConfig, ModelRecord,
+    InteractionKind, InteractionReceiver, InteractionResponse, McpConfig, ModelConfig,
     PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
-    RawImageContent, RunConfig, ScopedModel, SessionId, SessionStore, SkillCatalog,
+    RawImageContent, RunConfig, SessionId, SessionStore, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
     ToolExecutionMode, VanoraSettings, authenticated_provider_ids, login_providers,
     notify_task_completion,
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
-    resolve_model_scope, search_session_history,
+    search_session_history,
 };
 
 mod json_events;
@@ -2075,12 +2075,6 @@ async fn build_run_config(
                 .ok()
                 .filter(|value| !value.is_empty())
         });
-    let scoped_models = match configured_model_patterns(args, settings) {
-        Some(patterns) if !patterns.is_empty() => {
-            resolve_cli_model_scope(&patterns, &model_config).await?
-        }
-        _ => Vec::new(),
-    };
     let project_root = tool_dir
         .canonicalize()
         .with_context(|| format!("resolve tool directory {}", tool_dir.display()))?;
@@ -2093,7 +2087,7 @@ async fn build_run_config(
                 .then(|| settings.default_thinking_selection_for_model(provider.id(), &model))?
         })
         .unwrap_or(ThinkingSelection::Unspecified);
-    Ok(RunConfig {
+    let mut config = RunConfig {
         provider,
         api: args.api,
         model,
@@ -2138,14 +2132,24 @@ async fn build_run_config(
             RunConfigMode::Headless { load_mcp: false } => McpConfig::default(),
             _ => McpConfig::load_for_project(&project_root)?,
         },
-        scoped_models,
+        scoped_models: Vec::new(),
         auto_resize_images: vanora_core::image_auto_resize_default_at(
             &user_config_dir.join("settings.json"),
         )
         .ok()
         .flatten()
         .unwrap_or(true),
-    })
+    };
+    if let Some(patterns) = configured_model_patterns(args, settings)
+        && !patterns.is_empty()
+    {
+        let resolved = config.resolve_model_scope(&patterns).await?;
+        for diagnostic in &resolved.diagnostics {
+            eprintln!("vanora: warning: {}", diagnostic.message);
+        }
+        config.scoped_models = resolved.models;
+    }
+    Ok(config)
 }
 
 fn split_model_patterns(value: &str) -> Vec<String> {
@@ -2164,24 +2168,6 @@ fn configured_model_patterns(args: &RuntimeArgs, settings: &VanoraSettings) -> O
         .last()
         .map(|patterns| split_model_patterns(patterns))
         .or_else(|| settings.enabled_models.clone())
-}
-
-async fn resolve_cli_model_scope(
-    patterns: &[String],
-    model_config: &ModelConfig,
-) -> Result<Vec<ScopedModel>> {
-    let providers =
-        vanora_core::configured_chat_models_with_config(None, None, None, None, Some(model_config))
-            .await?;
-    let models: Vec<ModelRecord> = providers
-        .into_iter()
-        .flat_map(|provider| provider.models)
-        .collect();
-    let resolved = resolve_model_scope(patterns, &models);
-    for diagnostic in &resolved.diagnostics {
-        eprintln!("vanora: warning: {}", diagnostic.message);
-    }
-    Ok(resolved.models)
 }
 
 fn resolve_prompt_input(input: &str, description: &str) -> String {

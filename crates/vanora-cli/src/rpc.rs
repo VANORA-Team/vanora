@@ -1414,6 +1414,14 @@ async fn handle_idle_command(
     model_snapshot: &mut RpcModelSnapshot,
 ) -> Result<()> {
     match command {
+        command @ (RpcCommand::GetScopedModels { .. } | RpcCommand::SetScopedModels { .. }) => {
+            write_failure(
+                output,
+                command.id().map(str::to_owned),
+                command.command_name(),
+                "model scope RPC commands require a server session",
+            )
+        }
         RpcCommand::Steer {
             id,
             message,
@@ -2092,6 +2100,14 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         pending_switch,
     } = params;
     match command {
+        command @ (RpcCommand::GetScopedModels { .. } | RpcCommand::SetScopedModels { .. }) => {
+            write_failure(
+                output,
+                command.id().map(str::to_owned),
+                command.command_name(),
+                "model scope RPC commands require a server session",
+            )
+        }
         RpcCommand::ReplyInteraction {
             id,
             interaction_id,

@@ -2643,59 +2643,61 @@ async fn run_with_args(
                                 SessionMode::Local(_) => {}
                             },
                         },
-                        Action::ApplyScopedModels(models) => match &*mode {
-                            SessionMode::Local(_) => {
-                                if tabs[active_tab]
-                                    .setting_tx
-                                    .send(SessionSettingRequest::ScopedModels(models))
-                                    .is_err()
-                                {
-                                    tabs[active_tab].app.status =
-                                        "Session unavailable · model scope was not applied"
-                                            .to_owned();
-                                }
+                        Action::ApplyScopedModels(models) => {
+                            let tab = &mut tabs[active_tab];
+                            if tab
+                                .setting_tx
+                                .send(SessionSettingRequest::ScopedModels {
+                                    models,
+                                    save_default: false,
+                                })
+                                .is_err()
+                            {
+                                tab.app.status =
+                                    "Session unavailable · model scope was not applied".to_owned();
                             }
-                            SessionMode::Remote(_) => {
-                                tabs[active_tab].app.status =
-                                    "Model scope is server-side and unavailable from remote tabs"
-                                        .to_owned();
-                            }
-                        },
+                        }
                         Action::SaveScopedModels(save) => {
-                            let result = match &save {
-                                ScopedModelsSave::Clear => vanora_core::clear_enabled_models(),
-                                ScopedModelsSave::Persist(patterns) => {
-                                    vanora_core::persist_enabled_models(patterns)
-                                }
+                            let tab = &mut tabs[active_tab];
+                            let app = &mut tab.app;
+                            let models = match save {
+                                ScopedModelsSave::Clear => Vec::new(),
+                                ScopedModelsSave::Persist(models) => models,
                             };
-                            match result {
-                                Ok(()) => {
-                                    if let Some(editor) =
-                                        tabs[active_tab].app.scoped_models_editor.as_mut()
-                                    {
-                                        editor.dirty = false;
-                                    }
-                                    if let SessionMode::Local(local) = mode {
-                                        local.settings.scoped_models =
-                                            tabs[active_tab].app.scoped_models.clone();
-                                    }
-                                    tabs[active_tab].app.status = match &save {
-                                        ScopedModelsSave::Clear => {
-                                            "Model scope cleared · all authenticated models are available"
-                                                .to_owned()
-                                        }
-                                        ScopedModelsSave::Persist(patterns) => format!(
-                                            "Model scope saved · {} pattern(s)",
-                                            patterns.len()
-                                        ),
-                                    };
+                            if app.remote_access.is_some() {
+                                if !app.can_save_model_scope() {
+                                    app.status = "Model scope applies to this session".to_owned();
+                                } else if tab
+                                    .setting_tx
+                                    .send(SessionSettingRequest::ScopedModels {
+                                        models,
+                                        save_default: true,
+                                    })
+                                    .is_ok()
+                                {
+                                    app.status =
+                                        "Saving model scope on the connected Core…".to_owned();
+                                } else {
+                                    app.status = "Session unavailable · model scope was not saved"
+                                        .to_owned();
                                 }
-                                Err(error) => {
-                                    tabs[active_tab].app.status = format!(
-                                        "Could not save model scope: {}",
-                                        sanitize_terminal_text(&format!("{error:#}"))
-                                    );
+                            } else {
+                                let result = if models.is_empty() {
+                                    vanora_core::clear_enabled_models()
+                                } else {
+                                    vanora_core::persist_enabled_models(
+                                        &vanora_core::scoped_model_patterns(&models),
+                                    )
+                                };
+                                if result.is_ok()
+                                    && let SessionMode::Local(local) = mode
+                                {
+                                    local.settings.scoped_models = models.clone();
                                 }
+                                app.handle_worker_event(UiEvent::ScopedModelsFinished {
+                                    result: result.map_err(|error| format!("{error:#}")),
+                                    saved: Some(models),
+                                });
                             }
                         }
                         Action::Durable(action) => match &*mode {

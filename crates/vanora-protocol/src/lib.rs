@@ -77,6 +77,12 @@ pub const COMMAND_SET_MODEL: &str = "set_model";
 pub const COMMAND_CYCLE_MODEL: &str = "cycle_model";
 /// Read the authenticated chat models available to the session.
 pub const COMMAND_GET_AVAILABLE_MODELS: &str = "get_available_models";
+/// Read the session model scope and its authenticated catalog.
+pub const COMMAND_GET_SCOPED_MODELS: &str = "get_scoped_models";
+/// Replace the session model scope.
+pub const COMMAND_SET_SCOPED_MODELS: &str = "set_scoped_models";
+/// The session's ordered model scope changed.
+pub const EVENT_SCOPED_MODELS_CHANGED: &str = "scoped_models_changed";
 /// Cycle to the next reasoning level supported by the selected model.
 pub const COMMAND_CYCLE_THINKING_LEVEL: &str = "cycle_thinking_level";
 /// Read the reasoning levels supported by the selected model.
@@ -290,6 +296,17 @@ pub enum RpcCommand {
     GetAvailableModels {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+    },
+    GetScopedModels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    SetScopedModels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        models: Vec<RpcScopedModel>,
+        #[serde(default, rename = "saveDefault", skip_serializing_if = "is_false")]
+        save_default: bool,
     },
     CycleThinkingLevel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,6 +576,8 @@ impl RpcCommand {
             | Self::SetModel { id, .. }
             | Self::CycleModel { id, .. }
             | Self::GetAvailableModels { id }
+            | Self::GetScopedModels { id }
+            | Self::SetScopedModels { id, .. }
             | Self::CycleThinkingLevel { id }
             | Self::GetAvailableThinkingLevels { id }
             | Self::SetAutoCompaction { id, .. }
@@ -719,6 +738,24 @@ pub struct NewSessionResult {
 pub struct SwitchSessionResult {
     #[serde(default)]
     pub cancelled: bool,
+}
+
+/// A model in the session's cycling order, with an optional pinned reasoning level.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcScopedModel {
+    pub provider: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<RpcThinkingLevel>,
+}
+
+/// Model scope and the redacted, authenticated model catalog for the same session.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcModelScope {
+    pub models: Vec<RpcScopedModel>,
+    pub available: Vec<Value>,
 }
 
 /// The current headless session state exposed by Vanora's Rust runtime.

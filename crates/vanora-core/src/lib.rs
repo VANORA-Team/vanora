@@ -135,7 +135,7 @@ pub use model_config::{
 };
 pub use model_scope::{
     ModelScopeDiagnostic, ModelScopeDiagnosticCode, ResolvedModelScope, ScopedModel,
-    resolve_model_scope,
+    resolve_model_scope, scoped_model_patterns,
 };
 pub(crate) use model_selection::apply_thinking_selection;
 pub use model_selection::{PersistedModelSelection, persisted_model_selection};

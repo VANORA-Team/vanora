@@ -816,6 +816,54 @@ impl App {
                     }
                 }
             }
+            UiEvent::RemoteScopedModelsLoaded {
+                result,
+                open_editor,
+            } => match result {
+                Ok((models, catalog)) => {
+                    self.scoped_models = models;
+                    self.scoped_model_options = catalog.scoped_options;
+                    self.model_autocomplete_items = catalog.items;
+                    self.remote_fast_models = catalog.fast_models;
+                    if open_editor {
+                        open_scoped_models_editor(self);
+                    }
+                }
+                Err(error) => {
+                    self.status = format!(
+                        "Model scope unavailable · {}",
+                        sanitize_terminal_text(&error)
+                    )
+                }
+            },
+            UiEvent::ScopedModelsObserved(models) => self.scoped_models = models,
+            UiEvent::ScopedModelsFinished { result, saved } => match result {
+                Ok(()) => {
+                    if let Some(models) = saved {
+                        let saved = if models.is_empty() {
+                            ScopedModelsSave::Clear
+                        } else {
+                            ScopedModelsSave::Persist(models)
+                        };
+                        if let Some(editor) = self.scoped_models_editor.as_mut()
+                            && scoped_models_save_action(
+                                editor.enabled_ids.as_deref(),
+                                &self.scoped_model_options,
+                                &self.scoped_model_pins,
+                            ) == saved
+                        {
+                            editor.dirty = false;
+                        }
+                        self.status = "Model scope saved".to_owned();
+                    }
+                }
+                Err(error) => {
+                    self.status = format!(
+                        "Could not update model scope · {}",
+                        sanitize_terminal_text(&error)
+                    );
+                }
+            },
             UiEvent::RemoteImageAutoResizeInfo(enabled) => {
                 self.remote_image_auto_resize_known = enabled.is_some();
                 if let Some(enabled) = enabled {

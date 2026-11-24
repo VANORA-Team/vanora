@@ -1249,6 +1249,11 @@ pub(crate) fn remote_model_catalog(
                 catalog.fast_models.insert(item.value.clone());
             }
             catalog.items.push(item);
+            catalog.scoped_options.push(ScopedModelOption {
+                provider: model.provider,
+                model_id: model.id,
+                name: model.name,
+            });
         }
     }
     catalog
@@ -2791,9 +2796,22 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             .collect::<Vec<_>>();
         let filtered = filtered_scoped_models_indices(&editor.items, &app.scoped_models_query);
 
+        let switching_to_all_keeps_scope = app
+            .scoped_model_pins
+            .iter()
+            .any(|model| model.thinking_level.is_some())
+            || !app
+                .scoped_model_options
+                .iter()
+                .map(ScopedModelOption::key)
+                .eq(row_ids.iter().cloned());
+
         if keymap.matches(&action_key, keymap::MODELS_SAVE) {
-            let save =
-                scoped_models_save_action(editor.enabled_ids.as_deref(), &app.scoped_model_options);
+            let save = scoped_models_save_action(
+                editor.enabled_ids.as_deref(),
+                &app.scoped_model_options,
+                &app.scoped_model_pins,
+            );
             app.scoped_models_editor = Some(editor);
             return Action::SaveScopedModels(save);
         }
@@ -2827,11 +2845,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     .collect::<Vec<_>>();
                 let toggle =
                     scoped_provider_toggle(editor.enabled_ids.as_deref(), &row_ids, &provider_ids);
-                editor.enabled_ids = toggle.enabled_ids;
+                editor.enabled_ids = toggle
+                    .enabled_ids
+                    .or_else(|| switching_to_all_keeps_scope.then(|| row_ids.clone()));
                 editor.dirty = true;
                 let scope = scoped_scope_from_selection(
                     editor.enabled_ids.as_deref(),
                     &app.scoped_model_options,
+                    &app.scoped_model_pins,
                 );
                 app.scoped_models = scope.clone();
                 app.status = format!(
@@ -2880,6 +2901,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 let scope = scoped_scope_from_selection(
                     editor.enabled_ids.as_deref(),
                     &app.scoped_model_options,
+                    &app.scoped_model_pins,
                 );
                 app.scoped_models = scope.clone();
                 app.status = format!(
@@ -2895,7 +2917,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         match key.code {
             KeyCode::Esc => {
                 app.scoped_models_query.clear();
-                app.status = if editor.dirty {
+                app.status = if editor.dirty && app.can_save_model_scope() {
                     format!(
                         "Closed model scope editor · session changes are active but not saved with {}",
                         keymap.display_keys(keymap::MODELS_SAVE)
@@ -2929,11 +2951,13 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 };
                 let key = editor.items[item_index].key.clone();
                 editor.enabled_ids =
-                    scoped_editor_toggle(editor.enabled_ids.as_deref(), &row_ids, &key);
+                    scoped_editor_toggle(editor.enabled_ids.as_deref(), &row_ids, &key)
+                        .or_else(|| switching_to_all_keeps_scope.then(|| row_ids.clone()));
                 editor.dirty = true;
                 let scope = scoped_scope_from_selection(
                     editor.enabled_ids.as_deref(),
                     &app.scoped_model_options,
+                    &app.scoped_model_pins,
                 );
                 app.scoped_models = scope.clone();
                 app.status = format!(

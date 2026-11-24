@@ -2702,6 +2702,9 @@ fn model_picker_refresh_status(app: &App) -> Option<ModelPickerRefreshStatus<'_>
 
 /// The scoped-models editor's subtitle: what the list edits, without repeating the footer keys.
 fn scoped_models_subtitle(app: &App) -> String {
+    if !app.can_save_model_scope() {
+        return "  Applies to this session.".to_owned();
+    }
     format!(
         "  Session-only. {} to save to settings.",
         app.keymap.current().display_keys(keymap::MODELS_SAVE)
@@ -2784,19 +2787,19 @@ fn scoped_models_enabled_count(editor: &ScopedModelsEditor) -> String {
 fn scoped_models_footer_runs(app: &App, editor: &ScopedModelsEditor, width: u16) -> Vec<RowRun> {
     let content = format!(
         "{} · {}",
-        hint_content(app, &scoped_models_hints()),
+        hint_content(app, &scoped_models_hints(app.can_save_model_scope())),
         scoped_models_enabled_count(editor)
     );
     let mut runs = vec![row_run(Some("dim"), content)];
-    if editor.dirty {
+    if editor.dirty && app.can_save_model_scope() {
         runs.push(row_run(Some("warning"), " (unsaved)"));
     }
     clip_runs(runs, usize::from(width.max(1)))
 }
 
 /// The scoped-models editor footer: toggle rows, bulk-select, reorder, save, and close.
-fn scoped_models_hints() -> Vec<PickerHint> {
-    vec![
+fn scoped_models_hints(can_save: bool) -> Vec<PickerHint> {
+    let mut hints: Vec<PickerHint> = vec![
         (&[keymap::SELECT_CONFIRM], "toggle"),
         (&[keymap::MODELS_ENABLE_ALL], "all"),
         (&[keymap::MODELS_CLEAR_ALL], "clear"),
@@ -2805,9 +2808,12 @@ fn scoped_models_hints() -> Vec<PickerHint> {
             &[keymap::MODELS_REORDER_UP, keymap::MODELS_REORDER_DOWN],
             "reorder",
         ),
-        (&[keymap::MODELS_SAVE], "save"),
-        (&[keymap::SELECT_CANCEL], "close"),
-    ]
+    ];
+    if can_save {
+        hints.push((&[keymap::MODELS_SAVE], "save"));
+    }
+    hints.push((&[keymap::SELECT_CANCEL], "close"));
+    hints
 }
 
 #[cfg(test)]

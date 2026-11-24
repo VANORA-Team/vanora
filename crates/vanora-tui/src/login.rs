@@ -732,6 +732,7 @@ fn apply_remote_model_catalog(app: &mut App) {
     if !Arc::ptr_eq(&auth.applied_catalog, &catalog) {
         app.model_autocomplete_items = catalog.items.clone();
         app.remote_fast_models = catalog.fast_models.clone();
+        app.scoped_model_options = catalog.scoped_options.clone();
         auth.applied_catalog = Arc::clone(&catalog);
     }
 }

@@ -254,6 +254,15 @@ pub(crate) enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    RemoteScopedModelsLoaded {
+        result: Result<(Vec<ScopedModel>, RemoteModelCatalog), String>,
+        open_editor: bool,
+    },
+    ScopedModelsObserved(Vec<ScopedModel>),
+    ScopedModelsFinished {
+        result: Result<(), String>,
+        saved: Option<Vec<ScopedModel>>,
+    },
     RemoteImageAutoResizeInfo(Option<bool>),
     ImageAutoResizeFinished {
         enabled: Option<bool>,
@@ -620,7 +629,11 @@ pub(crate) enum SessionSettingRequest {
         templates: Arc<PromptTemplates>,
         skills: Arc<SkillCatalog>,
     },
-    ScopedModels(Vec<ScopedModel>),
+    LoadScopedModels,
+    ScopedModels {
+        models: Vec<ScopedModel>,
+        save_default: bool,
+    },
     /// Toggle model-specific image resizing in the owning session.
     ImageAutoResize {
         enabled: bool,

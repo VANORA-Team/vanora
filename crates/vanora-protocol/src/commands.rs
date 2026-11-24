@@ -37,6 +37,8 @@ rpc_command_names! {
     SetModel => COMMAND_SET_MODEL,
     CycleModel => COMMAND_CYCLE_MODEL,
     GetAvailableModels => COMMAND_GET_AVAILABLE_MODELS,
+    GetScopedModels => COMMAND_GET_SCOPED_MODELS,
+    SetScopedModels => COMMAND_SET_SCOPED_MODELS,
     CycleThinkingLevel => COMMAND_CYCLE_THINKING_LEVEL,
     GetAvailableThinkingLevels => COMMAND_GET_AVAILABLE_THINKING_LEVELS,
     SetAutoCompaction => COMMAND_SET_AUTO_COMPACTION,

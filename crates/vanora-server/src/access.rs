@@ -279,6 +279,8 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SetModel { .. }
             | RpcCommand::CycleModel { .. }
             | RpcCommand::GetAvailableModels { .. }
+            | RpcCommand::GetScopedModels { .. }
+            | RpcCommand::SetScopedModels { .. }
             | RpcCommand::GetAvailableThinkingLevels { .. }
             | RpcCommand::CycleThinkingLevel { .. }
             | RpcCommand::SetAutoCompaction { .. }

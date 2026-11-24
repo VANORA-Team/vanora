@@ -397,6 +397,17 @@ pub(crate) struct RuntimeProviderOverrides {
     pub(crate) google_cloud_location: Option<String>,
 }
 
+impl From<&RunConfig> for RuntimeProviderOverrides {
+    fn from(config: &RunConfig) -> Self {
+        Self {
+            api_key: config.api_key_override.clone(),
+            base_url: config.base_url_override.clone(),
+            google_cloud_project: config.google_cloud_project.clone(),
+            google_cloud_location: config.google_cloud_location.clone(),
+        }
+    }
+}
+
 /// Provider and discovery settings inherited by native child agents.
 #[derive(Clone)]
 pub(crate) struct SubagentConfig {
