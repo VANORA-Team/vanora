@@ -145,11 +145,38 @@ pub async fn complete_workspace_paths(
             &right.3.path,
         ))
     });
-    Ok(matches
-        .into_iter()
-        .take(MAX_SUGGESTIONS)
-        .map(|(_, _, _, entry)| entry)
-        .collect())
+    if matches.is_empty() {
+        return Ok(Vec::new());
+    }
+    matches.truncate(MAX_SUGGESTIONS);
+    let root = root.to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || {
+        matches
+            .into_iter()
+            .filter_map(|(_, _, _, entry)| verify_candidate(&root, entry))
+            .collect()
+    })
+    .await?)
+}
+
+fn verify_candidate(
+    root: &Path,
+    mut entry: WorkspacePathCompletion,
+) -> Option<WorkspacePathCompletion> {
+    // The walk and cache are name indexes. Resolve the few selected paths
+    // before returning them, since a directory can move during a walk.
+    let candidate = root.join(&entry.path);
+    let canonical = candidate.canonicalize().ok()?;
+    let canonical_relative = canonical.strip_prefix(root).ok()?;
+    if canonical_relative != candidate.strip_prefix(root).ok()? {
+        return None;
+    }
+    let kind = std::fs::symlink_metadata(&candidate).ok()?.file_type();
+    if !kind.is_dir() && !kind.is_file() {
+        return None;
+    }
+    entry.is_directory = kind.is_dir();
+    Some(entry)
 }
 
 #[cfg(test)]
@@ -223,6 +250,30 @@ mod tests {
         std::fs::write(outside.join("private"), "")?;
         symlink(&outside, root.join("shortcut"))?;
         assert!(complete_workspace_paths(&root, "").await?.is_empty());
+        let cached = root.join("cached");
+        std::fs::write(&cached, "")?;
+        // Populate a fresh index and then replace its only candidate with a
+        // link before the next query can use that index.
+        let other = tempfile::tempdir()?;
+        let other_root = other.path().canonicalize()?;
+        assert!(
+            complete_workspace_paths(&other_root, "cached")
+                .await?
+                .is_empty()
+        );
+        assert_eq!(complete_workspace_paths(&root, "cached").await?.len(), 1);
+        let candidate = WorkspacePathCompletion {
+            path: "cached".to_owned(),
+            is_directory: false,
+        };
+        assert_eq!(
+            verify_candidate(&root, candidate.clone()),
+            Some(candidate.clone())
+        );
+        std::fs::remove_file(&cached)?;
+        symlink(outside.join("private"), &cached)?;
+        assert_eq!(verify_candidate(&root, candidate), None);
+        assert!(complete_workspace_paths(&root, "cached").await?.is_empty());
         std::fs::rename(&root, root.with_extension("old"))?;
         symlink(outside, &root)?;
         assert!(complete_workspace_paths(&root, "").await.is_err());
