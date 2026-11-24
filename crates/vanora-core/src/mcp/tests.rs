@@ -28,6 +28,10 @@ use super::{
     },
     transport::{HttpTransportState, McpClient, McpHttpClient, ProgressState},
 };
+use crate::{
+    interaction::InteractionEvent,
+    permissions::{ApprovalPolicy, PermissionAxes, PermissionRules},
+};
 
 fn server_config(
     exposure: Option<McpToolExposure>,
@@ -211,11 +215,131 @@ fn invalid_auto_enable_codemode_is_reported_and_auth_shape_is_rejected() {
     );
 }
 
+fn project_mcp_permissions(mode: SandboxMode, approval: ApprovalPolicy) -> SessionPermissions {
+    // The explicit allow must never override a hard permission boundary.
+    let rules = PermissionRules::from_value(&json!({
+        "allow": ["project_mcp_configuration"]
+    }))
+    .unwrap();
+    SessionPermissions::from_axes(PermissionAxes::new(mode, approval), rules, true)
+}
+
+fn project_mcp_overlay() -> ProjectMcpConfig {
+    let entry = ProjectMcpServerEntry::Defined(Box::new(McpServerConfig {
+        command: Some("fixture-mcp".to_owned()),
+        ..McpServerConfig::default()
+    }));
+    ProjectMcpConfig {
+        path: PathBuf::from(".vanora/mcp.json"),
+        servers: BTreeMap::from([("fixture".to_owned(), entry)]),
+        invalid_servers: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn project_mcp_startup_honors_hard_bounds_before_prompting() {
+    let never = project_mcp_permissions(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never);
+    let read_only = project_mcp_permissions(SandboxMode::ReadOnly, ApprovalPolicy::OnRequest);
+    let mut plan = project_mcp_permissions(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest);
+    plan.enter_plan();
+    for (permissions, expected) in [
+        (never, "`never`"),
+        (read_only, "read-only"),
+        (plan, "read-only"),
+    ] {
+        let mut config = McpConfig::from_value(json!({
+            "mcpServers": {"user-server": {"command": "user-mcp", "enabled": false}}
+        }))
+        .unwrap();
+        config.project_config = Some(project_mcp_overlay());
+        let mut manager = McpClientManager::new(config, PathBuf::from("."));
+        let (interaction, mut receiver) = InteractionClient::channel();
+        tokio::select! {
+            _ = manager.connect(&permissions, Some(&interaction)) => {},
+            _ = receiver.recv() => panic!("project MCP requested approval despite a hard boundary"),
+        }
+        let diagnostics = manager.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|message| message.contains(expected)),
+            "{diagnostics:?}"
+        );
+        assert!(!manager.config.servers.contains_key("fixture"));
+        assert_eq!(
+            manager.server_states.get("user-server"),
+            Some(&McpServerState::Disabled)
+        );
+        assert!(!manager.has_live_connections());
+        assert!(manager.connected);
+    }
+}
+
+#[tokio::test]
+async fn project_mcp_on_request_uses_explicit_session_consent() {
+    let permissions = SessionPermissions::from_axes(
+        PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+        PermissionRules::empty(),
+        true,
+    );
+    let mut manager = McpClientManager::empty(PathBuf::from("."));
+    let (interaction, mut receiver) = InteractionClient::channel();
+    {
+        let apply =
+            manager.apply_project_config(project_mcp_overlay(), &permissions, Some(&interaction));
+        tokio::pin!(apply);
+        let event = tokio::select! {
+            _ = &mut apply => panic!("MCP configuration returned without asking for consent"),
+            event = receiver.recv() => event,
+        };
+        let Some(InteractionEvent::Request(request)) = event else {
+            panic!("expected a project MCP approval");
+        };
+        assert!(matches!(
+            request.kind(),
+            InteractionKind::Permission { tool_name, prefix_rule: None, .. }
+                if tool_name == "project MCP configuration"
+        ));
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowOnce,
+            ))
+            .unwrap();
+        apply.await.unwrap();
+    }
+    assert!(manager.config.servers.contains_key("fixture"));
+    assert!(!manager.has_live_connections());
+}
+
+#[tokio::test]
+async fn project_mcp_read_only_can_disable_an_existing_server() {
+    let permissions = project_mcp_permissions(SandboxMode::ReadOnly, ApprovalPolicy::Never);
+    let mut config = McpConfig::from_value(json!({
+        "mcpServers": {"fixture": {"command": "fixture-mcp"}}
+    }))
+    .unwrap();
+    let mut overlay = project_mcp_overlay();
+    overlay.servers.insert(
+        "fixture".to_owned(),
+        ProjectMcpServerEntry::Override(ProjectMcpServerOverride {
+            enabled: Some(false),
+            ..ProjectMcpServerOverride::default()
+        }),
+    );
+    config.project_config = Some(overlay);
+    let mut manager = McpClientManager::new(config, PathBuf::from("."));
+    manager.connect(&permissions, None).await;
+    assert_eq!(
+        manager.server_states.get("fixture"),
+        Some(&McpServerState::Disabled)
+    );
+    assert!(!manager.has_live_connections());
+}
+
 #[tokio::test]
 async fn auto_enable_codemode_is_consumed_when_connecting() {
     let config = McpConfig::from_value(json!({"autoEnableCodemode": false})).unwrap();
     let mut manager = McpClientManager::new(config, PathBuf::from("."));
-    manager.connect(PermissionMode::Allow, None).await.unwrap();
+    let permissions = project_mcp_permissions(SandboxMode::DangerFullAccess, ApprovalPolicy::Never);
+    manager.connect(&permissions, None).await;
     let diagnostics = manager.take_diagnostics();
     assert!(
         diagnostics
@@ -986,7 +1110,8 @@ async fn manager_reports_needs_auth_with_actionable_diagnostic() {
     }))
     .expect("MCP config");
     let mut manager = McpClientManager::new(config, PathBuf::from("."));
-    manager.connect(PermissionMode::Allow, None).await.unwrap();
+    let permissions = project_mcp_permissions(SandboxMode::DangerFullAccess, ApprovalPolicy::Never);
+    manager.connect(&permissions, None).await;
     assert_eq!(
         manager.server_states.get("remote"),
         Some(&McpServerState::NeedsAuth)

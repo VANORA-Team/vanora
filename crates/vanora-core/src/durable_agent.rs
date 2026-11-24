@@ -224,7 +224,8 @@ impl Runtime {
         let messages = transcript_messages(&request.transcript)?;
         // MCP definitions are only known after the connection attempt, so the
         // tool loadout is computed afterwards, matching the interactive loop.
-        state.mcp.connect(self.permission_mode, None).await?;
+        let state = &mut *state;
+        state.mcp.connect(&state.permission, None).await;
         let tool_specs = agent::current_model_tool_specs(
             &messages,
             &state.mcp,
@@ -348,8 +349,8 @@ impl Runtime {
         let mut state = conversation.lock().await;
         // A restart can resume directly on a tool task, so MCP definitions must
         // be available before dispatch rather than only after a generation pass.
-        state.mcp.connect(self.permission_mode, None).await?;
         let state = &mut *state;
+        state.mcp.connect(&state.permission, None).await;
         let tool_call = model::ToolCall {
             id: call.id,
             name: call.name,

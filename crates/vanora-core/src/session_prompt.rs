@@ -471,7 +471,6 @@ impl AgentSession {
                 retry_excluded_messages,
                 persistence,
                 session_search_enabled,
-                permission_mode,
                 permission,
                 tool_execution_mode,
                 interaction,
@@ -501,7 +500,7 @@ impl AgentSession {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {},
-                result = mcp.connect(*permission_mode, interaction.as_ref()) => result?,
+                _ = mcp.connect(permission, interaction.as_ref()) => {},
             }
             for message in mcp.take_diagnostics() {
                 tracked_sink(AgentEvent::Warning { message })?;
@@ -1012,11 +1011,13 @@ impl AgentSession {
                 let _ = self.mcp.take_diagnostics();
                 anyhow::bail!("Compaction cancelled");
             }
-            result = self
+            _ = self
                 .mcp
-                .connect(self.permission_mode, self.interaction.as_ref()) => result?,
+                .connect(&self.permission, self.interaction.as_ref()) => {},
             }
-            let _ = self.mcp.take_diagnostics();
+            for message in self.mcp.take_diagnostics() {
+                sink(AgentEvent::Warning { message })?;
+            }
             let persistence = self.persistence.as_ref();
             let read_snapshot = &self.read_snapshot;
             let message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;

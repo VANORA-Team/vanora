@@ -42,7 +42,12 @@ use tokio::{
 
 use crate::{
     CancellationToken, ConstrainedSampling, InteractionClient, InteractionKind,
-    InteractionResponse, PermissionDecision, PermissionMode, model::ToolSpec, tools::ToolResult,
+    InteractionResponse, PermissionDecision,
+    model::ToolSpec,
+    permissions::{
+        Boundary, DecisionAction, PermissionCall, SandboxMode, SessionPermissions, decide,
+    },
+    tools::ToolResult,
 };
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -104,12 +109,6 @@ struct ProjectMcpServerOverride {
     enabled: Option<bool>,
     exposure: Option<McpToolExposure>,
     tool_exposure: Option<IndexMap<String, McpToolExposure>>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProjectMcpPolicy {
-    Allow,
-    ReadOnly,
 }
 
 impl ProjectMcpServerEntry {
@@ -518,13 +517,13 @@ impl McpClientManager {
 
     pub(crate) async fn connect(
         &mut self,
-        permission_mode: PermissionMode,
+        permissions: &SessionPermissions,
         interaction: Option<&InteractionClient>,
-    ) -> Result<()> {
+    ) {
         if self.connected {
             self.finish_background_servers().await;
             self.sync_http_notifications().await;
-            return Ok(());
+            return;
         }
         self.diagnostics.append(&mut self.config.diagnostics);
         if !self.config.auto_enable_codemode {
@@ -534,8 +533,12 @@ impl McpClientManager {
             );
         }
         if let Some(project) = self.config.project_config.clone() {
-            self.apply_project_config(project, permission_mode, interaction)
-                .await?;
+            if let Err(error) = self
+                .apply_project_config(project, permissions, interaction)
+                .await
+            {
+                self.diagnostics.push(format!("{error:#}"));
+            }
             self.config.project_config = None;
         }
 
@@ -613,7 +616,6 @@ impl McpClientManager {
         if changed {
             self.rebuild_definitions();
         }
-        Ok(())
     }
 
     fn finish_connect_result(
@@ -883,7 +885,7 @@ impl McpClientManager {
     async fn apply_project_config(
         &mut self,
         project: ProjectMcpConfig,
-        permission_mode: PermissionMode,
+        permissions: &SessionPermissions,
         interaction: Option<&InteractionClient>,
     ) -> Result<()> {
         if project.servers.is_empty() {
@@ -891,64 +893,7 @@ impl McpClientManager {
             return Ok(());
         }
 
-        let policy = match permission_mode {
-            PermissionMode::Allow => ProjectMcpPolicy::Allow,
-            PermissionMode::Ask => {
-                let Some(interaction) = interaction else {
-                    bail!(
-                        "project MCP overlay {} was rejected because no interaction frontend is connected; attach an interactive frontend or use `--permission-mode allow`",
-                        project.path.display()
-                    );
-                };
-                let servers = project
-                    .servers
-                    .iter()
-                    .map(|(name, entry)| {
-                        entry.permission_summary(name, self.config.servers.get(name))
-                    })
-                    .collect::<Vec<_>>();
-                match interaction
-                    .request(InteractionKind::Permission {
-                        tool_name: "project MCP configuration".to_owned(),
-                        reason: Some("This project can change the session's MCP tools and start its configured servers.".to_owned()),
-                        prefix_rule: None,
-                        input: json!({
-                            "path": &project.path,
-                            "servers": servers,
-                            "message": "Allow this project MCP configuration to change MCP tools and start its configured servers for this session?",
-                        }),
-                    })
-                    .await
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "project MCP overlay {} could not obtain permission: {error:#}; attach an interactive frontend or use `--permission-mode allow`",
-                            project.path.display()
-                        )
-                    })? {
-                    InteractionResponse::Permission(
-                        PermissionDecision::AllowOnce | PermissionDecision::AllowSession,
-                    ) => ProjectMcpPolicy::Allow,
-                    InteractionResponse::Permission(PermissionDecision::Deny) => {
-                        bail!(
-                            "project MCP overlay {} was denied; project-defined servers and overrides were not applied",
-                            project.path.display()
-                        );
-                    }
-                    InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
-                        bail!("a command prefix cannot approve project MCP configuration")
-                    }
-                    InteractionResponse::Answer(_) => {
-                        bail!("project MCP permission request received a non-permission response");
-                    }
-                    InteractionResponse::Plan(_) => {
-                        bail!("project MCP permission request received a plan decision");
-                    }
-                }
-            }
-            PermissionMode::ReadOnly => ProjectMcpPolicy::ReadOnly,
-        };
-
-        if policy == ProjectMcpPolicy::ReadOnly {
+        if permissions.effective_sandbox_mode() == SandboxMode::ReadOnly {
             let rejected = project
                 .servers
                 .iter()
@@ -956,11 +901,14 @@ impl McpClientManager {
                 .collect::<Vec<_>>();
             if !rejected.is_empty() {
                 bail!(
-                    "project MCP overlay {} was rejected in read-only mode because it would start or enable project servers: {}; use `--permission-mode ask` with an interaction frontend or `--permission-mode allow`",
+                    "project MCP overlay {} was rejected in read-only mode because it would start or enable project servers: {}",
                     project.path.display(),
                     rejected.join(", ")
                 );
             }
+        } else {
+            self.authorize_project_config(&project, permissions, interaction)
+                .await?;
         }
 
         self.push_project_config_errors(&project);
@@ -990,6 +938,75 @@ impl McpClientManager {
             }
         }
         Ok(())
+    }
+
+    async fn authorize_project_config(
+        &self,
+        project: &ProjectMcpConfig,
+        permissions: &SessionPermissions,
+        interaction: Option<&InteractionClient>,
+    ) -> Result<()> {
+        let servers = project
+            .servers
+            .iter()
+            .map(|(name, entry)| entry.permission_summary(name, self.config.servers.get(name)))
+            .collect::<Vec<_>>();
+        let input = json!({
+            "path": &project.path,
+            "servers": servers,
+            "message": "Allow this project MCP configuration to change MCP tools and start its configured servers for this session?",
+        });
+        let call = PermissionCall::new("project_mcp_configuration", &input);
+        let decision = decide(&call, &permissions.context(Boundary::OutsideSandbox));
+        match decision.action {
+            DecisionAction::Allow => return Ok(()),
+            DecisionAction::Deny => bail!(
+                "project MCP overlay {} was rejected: {}",
+                project.path.display(),
+                decision.reason
+            ),
+            DecisionAction::Ask | DecisionAction::Review => {}
+        }
+
+        // Trust in a project's MCP configuration remains an explicit human
+        // decision even when automatic review is enabled for model tool calls.
+        let interaction = interaction.with_context(|| {
+            format!(
+                "project MCP overlay {} requires approval ({}), but no interaction frontend is connected",
+                project.path.display(),
+                decision.reason
+            )
+        })?;
+        match interaction
+            .request(InteractionKind::Permission {
+                tool_name: "project MCP configuration".to_owned(),
+                reason: Some(format!(
+                    "This project can change the session's MCP tools and start its configured servers. Permission policy: {}",
+                    decision.reason
+                )),
+                prefix_rule: None,
+                input,
+            })
+            .await
+            .with_context(|| format!("could not obtain permission for project MCP overlay {}", project.path.display()))?
+        {
+            InteractionResponse::Permission(
+                PermissionDecision::AllowOnce | PermissionDecision::AllowSession,
+            ) => Ok(()),
+            InteractionResponse::Permission(PermissionDecision::Deny) => bail!(
+                "project MCP overlay {} was denied; project-defined servers and overrides were not applied",
+                project.path.display()
+            ),
+            InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
+                bail!("a command prefix cannot approve project MCP configuration")
+            }
+            InteractionResponse::Answer(_) => {
+                bail!("project MCP permission request received a non-permission response")
+            }
+            InteractionResponse::Plan(_) => {
+                bail!("project MCP permission request received a plan decision")
+            }
+        }
     }
 
     fn push_project_config_errors(&mut self, project: &ProjectMcpConfig) {

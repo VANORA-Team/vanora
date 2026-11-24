@@ -2,9 +2,15 @@
 
 Vanora loads user-level MCP servers from `~/.vanora/mcp.json`. A missing file
 disables MCP. A project may add or override servers in
-`<working-directory>/.vanora/mcp.json`; the overlay is applied only after the
-normal permission gate (or with `--permission-mode allow`). Each server can use
-stdio or Streamable HTTP:
+`<working-directory>/.vanora/mcp.json`. The session's effective permissions
+govern the overlay. Workspace-write sessions require consent under
+`on-request` unless a rule authorizes it, and refuse the overlay under
+`never`. Read-only sessions, including active plan mode, refuse overlays
+that start or enable a server.
+Full-access sessions can apply the overlay subject to explicit permission
+rules. When the overlay is denied, the session continues with user-level MCP
+servers and their original settings. Start a new session to reconsider the
+overlay. Each server can use stdio or Streamable HTTP:
 
 ```json
 {
