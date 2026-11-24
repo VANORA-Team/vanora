@@ -512,25 +512,12 @@ async fn list_sessions(
                     .session_summaries_for(query.archived)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
                 AuthenticatedPrincipal::Grant { bearer_token, .. } => {
-                    let summaries = grants
+                    let session_ids = grants
                         .list_session_ids_for_token(&bearer_token)
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                        .into_iter()
-                        .map(|session_id| {
-                            sessions
-                                .session_summary(session_id)
-                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-                        })
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    Ok(summaries
-                        .into_iter()
-                        .filter(|summary| summary.archived_at_ms.is_none())
-                        .map(|mut summary| {
-                            // A session grant does not authorize its ancestors.
-                            summary.parent_session = None;
-                            summary
-                        })
-                        .collect())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    sessions
+                        .granted_session_summaries(session_ids)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                 }
             }
         },

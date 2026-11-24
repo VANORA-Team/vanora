@@ -306,6 +306,30 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
 }
 
 #[tokio::test]
+async fn a_missing_or_unreadable_granted_session_is_omitted_from_listings() {
+    let server = TestServer::start().await;
+    let owner = server.client(OWNER_TOKEN);
+    let session = owner.create_session().await.expect("create session");
+    let grant = owner
+        .create_session_grant(&session, RemoteGrantPermission::View)
+        .await
+        .expect("issue view grant");
+    let viewer = server.client(&grant.bearer_token);
+    assert_eq!(
+        viewer.list_sessions().await.unwrap(),
+        std::slice::from_ref(&session)
+    );
+
+    let store = SessionStore::project(server.directory.path());
+    let id = session.parse().unwrap();
+    std::fs::write(store.session_path(id), b"invalid session\n").unwrap();
+    assert!(viewer.list_sessions().await.unwrap().is_empty());
+    store.delete_session(id).unwrap();
+    assert!(viewer.list_sessions().await.unwrap().is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn shared_session_grants_enforce_access_and_replay_updates() {
     let server = TestServer::start().await;
     let owner = server.client(OWNER_TOKEN);

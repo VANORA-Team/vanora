@@ -579,6 +579,7 @@ Owners can inspect the archived list with `GET /v2/sessions?archived=true`.
 Archived summaries include `archivedAtMs`. Snapshot, WebSocket, and fork
 requests for an archived session return `409 session_archived` after access
 checks. A grant's active list is empty while the session is archived.
+Missing or unreadable saved sessions are also omitted from the list.
 
 Use `DELETE /v2/sessions/{session_id}/archive` to restore the same session.
 A successful response contains `protocolVersion` and `sessionId`. Restore

@@ -1208,16 +1208,9 @@ impl SessionManager {
             }
             // A summary validates the session like a load but skips entry
             // payloads, so listing long sessions stays cheap.
-            let summary = match self.store.session_summary(session_id) {
-                Ok(summary) => summary,
-                Err(error) => {
-                    eprintln!(
-                        "vanora: skip unreadable session {session_id} in session list: {error:#}"
-                    );
-                    continue;
-                }
-            };
-            summaries.push(session_list_item(summary, archived_at_ms));
+            if let Some(summary) = self.read_list_summary(session_id, archived_at_ms) {
+                summaries.push(summary);
+            }
         }
         summaries.sort_by(|left, right| {
             right
@@ -1233,6 +1226,41 @@ impl SessionManager {
     pub fn session_summary(&self, session_id: SessionId) -> Result<SessionListItem> {
         let summary = self.store.session_summary(session_id)?;
         Ok(session_list_item(summary, self.archived_at(session_id)?))
+    }
+
+    /// List only the active sessions covered by the grant, keeping their given order.
+    pub(crate) fn granted_session_summaries(
+        &self,
+        session_ids: Vec<SessionId>,
+    ) -> Result<Vec<SessionListItem>> {
+        let mut summaries = Vec::new();
+        for session_id in session_ids {
+            let summary = self.read_list_summary(session_id, None);
+            if self.archived_at(session_id)?.is_none()
+                && let Some(mut summary) = summary
+            {
+                // A session grant does not authorize its ancestors.
+                summary.parent_session = None;
+                summaries.push(summary);
+            }
+        }
+        Ok(summaries)
+    }
+
+    fn read_list_summary(
+        &self,
+        session_id: SessionId,
+        archived_at_ms: Option<u64>,
+    ) -> Option<SessionListItem> {
+        match self.store.session_summary(session_id) {
+            Ok(summary) => Some(session_list_item(summary, archived_at_ms)),
+            Err(error) => {
+                eprintln!(
+                    "vanora: skip unreadable session {session_id} in session list: {error:#}"
+                );
+                None
+            }
+        }
     }
 
     pub(crate) fn runtime_store(&self) -> Result<Arc<RpcRequestStore>> {
