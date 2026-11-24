@@ -3331,6 +3331,31 @@ fn fork_picker_enter_still_opens_a_branched_tab() {
 }
 
 #[test]
+fn remote_shell_submissions_preserve_context_mode_and_require_write_access() {
+    let mut app = test_app();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for access in [None, Some(RemoteAccess::Owner)] {
+        app.remote_access = access;
+        for (draft, excluded) in [("!echo hello", false), ("!!echo hello", true)] {
+            app.set_prompt(draft.to_owned());
+            assert!(matches!(
+                handle_key(&mut app, enter, 80),
+                Action::SubmitBash { command, exclude_from_context }
+                    if command == "echo hello" && exclude_from_context == excluded
+            ));
+        }
+    }
+    app.remote_access = Some(RemoteAccess::Grant {
+        grant_id: "grant".to_owned(),
+        session_id: SessionId::new().to_string(),
+        permission: RemoteGrantPermission::View,
+        expires_at_ms: None,
+    });
+    assert!(matches!(handle_key(&mut app, enter, 80), Action::None));
+    assert_eq!(app.status, "View-only guest · prompts are disabled");
+}
+
+#[test]
 fn two_steering_submissions_are_accepted_before_the_first_is_acknowledged() {
     let (queue_tx, mut queue_rx) = mpsc::unbounded_channel();
     let mut app = test_app();

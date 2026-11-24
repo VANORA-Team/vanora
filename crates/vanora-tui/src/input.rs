@@ -2111,8 +2111,8 @@ fn submit_prompt_action(app: &mut App) -> Action {
     if app.state == RunState::Editing
         && let Some(bash) = parse_bash_prompt(&prompt)
     {
-        if app.remote_access.is_some() {
-            app.status = "Bash mode is available for local tabs".to_owned();
+        if app.is_view_only() {
+            app.status = "Shell commands require write access".to_owned();
             return Action::None;
         }
         if app.bash_running {

@@ -365,11 +365,12 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 command,
                                 result: None,
                                 error: Some(
-                                    "connection was lost while running the command; reconnect and run it again"
+                                    "Connection lost while running the command · the result is unknown"
                                         .to_owned(),
                                 ),
                             }));
                         }
+                        SessionSettingRequest::AbortBash => {}
                         SessionSettingRequest::Compact(request) => {
                             let _ = event_tx.send((tab_id, UiEvent::ManualCompactionFinished {
                                 command: request.command,
@@ -1160,12 +1161,30 @@ pub(crate) async fn run_remote_session_connection(
                                 ))
                                 .await?;
                         }
-                        SessionSettingRequest::Bash { command, .. } => {
-                            let _ = event_tx.send((tab_id, UiEvent::BashFinished {
-                                command,
-                                result: None,
-                                error: Some("Bash mode is available for local tabs".to_owned()),
-                            }));
+                        SessionSettingRequest::Bash { command, exclude_from_context } => {
+                            let id = format!("{prompt_id_namespace}-{id}");
+                            pending_settings.insert(id.clone(), SessionSettingRequest::Bash {
+                                command: command.clone(),
+                                exclude_from_context,
+                            });
+                            event_tx.send((tab_id, UiEvent::BashStarted {
+                                command: command.clone(),
+                                exclude_from_context,
+                            })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::Bash {
+                                    id: Some(id),
+                                    command,
+                                    exclude_from_context,
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::AbortBash => {
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::AbortBash {
+                                    id: Some(id),
+                                }))
+                                .await?;
                         }
                         SessionSettingRequest::Compact(request) => {
                             pending_settings.insert(
@@ -1309,6 +1328,17 @@ pub(crate) async fn run_remote_session_connection(
                     {
                         event_tx
                             .send((tab_id, UiEvent::EntryLabelObserved(label)))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                    continue;
+                }
+                if control_type == Some("bash_execution_update") {
+                    if let RpcOutputRecord::Event(event) = record
+                        && let Some(id) = event.get("id").and_then(Value::as_str)
+                        && matches!(pending_settings.get(id), Some(SessionSettingRequest::Bash { .. }))
+                        && let Some(delta) = event.get("delta").and_then(Value::as_str)
+                    {
+                        event_tx.send((tab_id, UiEvent::BashOutput { chunk: delta.to_owned() }))
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                     }
                     continue;
@@ -2231,6 +2261,26 @@ pub(crate) async fn run_remote_session_connection(
                                     error,
                                     uncertain,
                                 }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == vanora_protocol::COMMAND_BASH =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::Bash { command, .. }) =
+                                pending_settings.remove(id)
+                        {
+                            let result = remote_response_data::<BashExecutionResult>(response);
+                            let (result, error) = match result {
+                                Ok(mut result) => {
+                                    // The Core owns the transcript and its overflow files.
+                                    result.full_output_path = None;
+                                    (Some(result), None)
+                                }
+                                Err(error) => (None, Some(error)),
+                            };
+                            event_tx.send((tab_id, UiEvent::BashFinished { command, result, error }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
@@ -3575,6 +3625,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::AbortBash => {
+                            session.bash_control_handle().abort_bash();
                         }
                         SessionSettingRequest::Bash {
                             command,

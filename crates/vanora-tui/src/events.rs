@@ -578,6 +578,7 @@ pub(crate) enum SessionSettingRequest {
         command: String,
         exclude_from_context: bool,
     },
+    AbortBash,
     Name(SessionNameRequest),
     EntryLabel {
         target: EntryId,

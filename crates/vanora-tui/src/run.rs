@@ -1537,10 +1537,22 @@ async fn run_with_args(
                                 tabs[active_tab].app.status =
                                     "View-only guest · cancellation is disabled".to_owned();
                             } else if tabs[active_tab].app.bash_running {
-                                tabs[active_tab].bash_control.abort_bash();
-                                // Keep the exit hint visible through the abort.
-                                tabs[active_tab].app.status =
-                                    "Interrupting command · Ctrl+C again to exit".to_owned();
+                                let tab = &mut tabs[active_tab];
+                                let sent = match mode {
+                                    SessionMode::Local(_) => {
+                                        tab.bash_control.abort_bash();
+                                        true
+                                    }
+                                    SessionMode::Remote(_) => tab
+                                        .setting_tx
+                                        .send(SessionSettingRequest::AbortBash)
+                                        .is_ok(),
+                                };
+                                tab.app.status = if sent {
+                                    "Interrupting command · Ctrl+C again to exit".to_owned()
+                                } else {
+                                    "Session unavailable · interrupt was not sent".to_owned()
+                                };
                             } else if tabs[active_tab].cancel_tx.send_replace(CancelCommand::User)
                                 != CancelCommand::Shutdown
                             {
