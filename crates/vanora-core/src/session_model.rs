@@ -43,23 +43,28 @@ impl ModelSpeed {
     }
 }
 
-/// Models that advertise the priority tier in the OpenAI Codex model catalog.
+/// The Fast option's description from the [OpenAI Codex model catalog].
+///
+/// [OpenAI Codex model catalog]: https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json
+pub fn codex_model_fast_description(provider_id: &str, model_id: &str) -> Option<&'static str> {
+    if provider_id != "openai-codex" {
+        return None;
+    }
+    match model_id {
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" => {
+            Some("2x speed, increased usage")
+        }
+        "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-terra" => Some("1.5x speed"),
+        "gpt-5.5" | "gpt-5.6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra" => {
+            Some("1.5x speed, increased usage")
+        }
+        _ => None,
+    }
+}
+
+/// Whether the OpenAI Codex model catalog advertises the priority tier for the model.
 pub fn codex_model_supports_fast(provider_id: &str, model_id: &str) -> bool {
-    provider_id == "openai-codex"
-        && matches!(
-            model_id,
-            "gpt-5.5"
-                | "gpt-5.6-luna"
-                | "gpt-5.6-sol"
-                | "gpt-5.6-terra"
-                | "gpt-6-astra"
-                | "gpt-6-luna"
-                | "gpt-6-sol"
-                | "gpt-6.1-sol"
-                | "gpt-6.1-terra"
-                | "gpt-6.2-astra"
-                | "gpt-6.2-sol"
-        )
+    codex_model_fast_description(provider_id, model_id).is_some()
 }
 
 impl ModelRecord {

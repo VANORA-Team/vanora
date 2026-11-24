@@ -2397,7 +2397,10 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
             header_row("Select speed"),
             muted_row(format!("  {}", sanitize_single_line(&speed.value))),
         ]);
-        for (index, (label, description)) in [("Standard", "default"), ("Fast", "increased usage")]
+        let (provider, model_id) = model_picker_identity(&speed.value);
+        let fast_description = vanora_core::codex_model_fast_description(provider, model_id)
+            .unwrap_or("increased usage");
+        for (index, (label, description)) in [("Standard", "default"), ("Fast", fast_description)]
             .into_iter()
             .enumerate()
         {
@@ -4144,6 +4147,37 @@ mod tests {
             0,
             "the footer sits before the block's trailing blank row"
         );
+    }
+
+    #[test]
+    fn model_speed_picker_uses_the_selected_codex_models_description() {
+        for (value, description) in [
+            ("openai-codex/gpt-6.2-sol", "2x speed, increased usage"),
+            ("openai-codex/gpt-6.1-terra", "1.5x speed"),
+            ("openai-codex/gpt-5.6-sol", "1.5x speed, increased usage"),
+            ("openai-codex/future-model", "increased usage"),
+            ("openai/gpt-6.2-sol", "increased usage"),
+        ] {
+            let app = app_with(|app| {
+                let mut picker = app.model_picker_with(Vec::new(), LineEditor::default(), 0);
+                picker.speed = Some(crate::ModelSpeedPicker {
+                    value: value.to_owned(),
+                    selected: 0,
+                });
+                app.model_picker = Some(picker);
+            });
+            let rows = model_picker(&app, 80);
+            let fast_row = rows
+                .iter()
+                .map(row_text)
+                .find(|row| row.trim_start().starts_with("Fast"))
+                .expect("the speed picker displays a Fast row");
+            assert_eq!(
+                fast_row.trim_start().strip_prefix("Fast").unwrap().trim(),
+                description,
+                "{value}"
+            );
+        }
     }
 
     #[test]
