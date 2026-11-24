@@ -818,6 +818,7 @@ pub async fn run() -> Result<()> {
                 login_model: None,
                 cli_plugins: (!args.no_plugins).then(|| args.plugins.clone()),
                 closing_sessions: Arc::default(),
+                pending_sessions: Arc::default(),
             })),
             tab,
             resumed_transcript,
@@ -949,7 +950,7 @@ pub async fn run() -> Result<()> {
         let mut changed = false;
         let more_worker_events =
             drain_worker_events(&mut deferred_events, &mut event_rx, |tab_id, event| {
-                if let UiEvent::TabResumed { result } = event {
+                if let UiEvent::TabResumed { result, .. } = event {
                     place_loaded_resume(
                         &mut tabs,
                         &mut active_tab,
@@ -961,7 +962,7 @@ pub async fn run() -> Result<()> {
                     );
                 } else if let UiEvent::RemoteTabResumed { result } = event {
                     place_remote_resumed_tab(&mut tabs, &mut active_tab, tab_id, *result);
-                } else if let UiEvent::BranchedTabReady { result, prompt } = event {
+                } else if let UiEvent::BranchedTabReady { result, prompt, .. } = event {
                     place_branched_tab(
                         &mut tabs,
                         &mut active_tab,
@@ -1629,7 +1630,7 @@ pub async fn run() -> Result<()> {
                         }
                         Action::DeleteSession(session_id) => match &mode {
                             SessionMode::Local(local) => {
-                                match local.settings.store.delete_session(session_id) {
+                                match local.delete_session(&tabs, session_id) {
                                     Ok(()) => {
                                         if let Some(picker) =
                                             tabs[active_tab].app.session_picker.as_mut()
@@ -1650,10 +1651,13 @@ pub async fn run() -> Result<()> {
                                             format!("Deleted session {session_id}");
                                     }
                                     Err(error) => {
-                                        tabs[active_tab].app.status = format!(
+                                        let message = format!(
                                             "Could not delete session: {}",
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         );
+                                        let app = &mut tabs[active_tab].app;
+                                        app.status = message.clone();
+                                        app.set_flash(message, Duration::from_secs(4));
                                     }
                                 }
                             }
@@ -2593,25 +2597,13 @@ pub async fn run() -> Result<()> {
                     if let Some((source_id, point, prompt)) =
                         tabs[active_tab].app.pending_branch.take()
                     {
-                        // The store parses and copies the session file, so the branch is
-                        // created off the event loop and the tab is built from the reply.
-                        tabs[active_tab].app.status = "Opening branch…".to_owned();
-                        let mode = mode.clone();
-                        let event_tx = event_tx.clone();
-                        let requester = tabs[active_tab].id;
-                        tokio::spawn(async move {
-                            let result = mode
-                                .create_branched_session(source_id, point)
-                                .await
-                                .map_err(|error| format!("{error:#}"));
-                            let _ = event_tx.send((
-                                requester,
-                                UiEvent::BranchedTabReady {
-                                    result: Box::new(result),
-                                    prompt,
-                                },
-                            ));
-                        });
+                        mode.request_branch(
+                            &mut tabs[active_tab],
+                            source_id,
+                            point,
+                            prompt,
+                            &event_tx,
+                        );
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
@@ -3304,7 +3296,7 @@ pub async fn run() -> Result<()> {
             () = std::future::ready(()), if more_worker_events => {}
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
-                    if let UiEvent::TabResumed { result } = event {
+                    if let UiEvent::TabResumed { result, .. } = event {
                         place_loaded_resume(
                             &mut tabs,
                             &mut active_tab,
@@ -3316,7 +3308,7 @@ pub async fn run() -> Result<()> {
                         );
                     } else if let UiEvent::RemoteTabResumed { result } = event {
                         place_remote_resumed_tab(&mut tabs, &mut active_tab, tab_id, *result);
-                    } else if let UiEvent::BranchedTabReady { result, prompt } = event {
+                    } else if let UiEvent::BranchedTabReady { result, prompt, .. } = event {
                         place_branched_tab(
                             &mut tabs,
                             &mut active_tab,

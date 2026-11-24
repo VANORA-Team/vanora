@@ -24,6 +24,7 @@ pub(crate) enum UiEvent {
     /// A stored session loaded off the event loop, ready to become a tab.
     TabResumed {
         result: Box<ResumedSessionResult>,
+        _reservation: Arc<SessionResumeTarget>,
     },
     /// A server-backed session connected off the event loop, ready to become a tab.
     RemoteTabResumed {
@@ -33,6 +34,7 @@ pub(crate) enum UiEvent {
     BranchedTabReady {
         result: Box<ResumedSessionResult>,
         prompt: Option<String>,
+        _reservations: [Arc<SessionResumeTarget>; 2],
     },
     /// The `/resume` picker rows listed off the event loop.
     SessionsLoaded {

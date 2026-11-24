@@ -1545,6 +1545,7 @@ fn a_loaded_resume_becomes_one_active_tab_with_the_next_id() {
 
 #[tokio::test]
 async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
+    widgets::init_test_theme();
     let workspace = tempfile::tempdir().unwrap();
     let previous = tempfile::tempdir().unwrap();
     let store = SessionStore::project(workspace.path());
@@ -1576,6 +1577,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         login_model: None,
         cli_plugins: None,
         closing_sessions: Arc::default(),
+        pending_sessions: Arc::default(),
         settings: SessionSettings {
             provider,
             api: Some(ProviderApi::OpenAiResponses),
@@ -1669,6 +1671,12 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     assert_eq!(active, 1);
     assert_eq!(next, 3);
 
+    let SessionMode::Local(local) = &mode else {
+        unreachable!();
+    };
+    assert!(local.delete_session(&tabs, session.id).is_err());
+    assert!(store.load(session.id).is_ok());
+
     let mut closing = tabs.pop().unwrap();
     let (finish_worker, worker_shutdown) = tokio::sync::oneshot::channel();
     closing.worker = Some(tokio::spawn(async move {
@@ -1688,6 +1696,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         .err()
         .expect("a detached worker still owns the session");
     assert!(error.to_string().contains("still closing"));
+    assert!(local.delete_session(&tabs, session.id).is_err());
 
     finish_worker.send(()).unwrap();
     time::timeout(Duration::from_secs(1), async {
@@ -1697,9 +1706,30 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     })
     .await
     .unwrap();
-    mode.load_resumed_session(SessionResumeTarget::Id(session.id))
-        .await
-        .unwrap();
+    let prefix = session.id.to_string()[..8].to_ascii_uppercase();
+    active = 0;
+    mode.request_resume(
+        &mut tabs,
+        &mut active,
+        SessionResumeTarget::Prefix(prefix),
+        &mut next,
+        &event_tx,
+    );
+    assert!(local.delete_session(&tabs, session.id).is_err());
+    let (_, response) = time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = event_rx.recv().await.unwrap();
+            if matches!(event.1, UiEvent::TabResumed { .. }) {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(local.delete_session(&tabs, session.id).is_err());
+    drop(response);
+    local.delete_session(&tabs, session.id).unwrap();
+    assert!(store.load(session.id).is_err());
 }
 
 #[test]

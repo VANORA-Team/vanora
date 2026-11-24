@@ -107,6 +107,7 @@ pub(crate) struct LocalSessionMode {
     pub(crate) login_model: Option<String>,
     pub(crate) cli_plugins: Option<Vec<PathBuf>>,
     pub(crate) closing_sessions: Arc<ClosingLocalSessions>,
+    pub(crate) pending_sessions: Arc<PendingLocalSessions>,
 }
 
 /// A detached local worker can still persist until its shutdown finishes.
@@ -136,6 +137,35 @@ impl ClosingLocalSessions {
     }
 }
 
+/// A task opening a session keeps its reservation until the UI handles the result.
+#[derive(Default)]
+pub(crate) struct PendingLocalSessions(Mutex<Vec<std::sync::Weak<SessionResumeTarget>>>);
+
+impl PendingLocalSessions {
+    fn reserve(&self, target: SessionResumeTarget) -> Arc<SessionResumeTarget> {
+        let target = Arc::new(target);
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.retain(|entry| entry.strong_count() > 0);
+        pending.push(Arc::downgrade(&target));
+        target
+    }
+
+    fn contains(&self, id: SessionId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|target| match target.as_ref() {
+                SessionResumeTarget::Id(target_id) => *target_id == id,
+                SessionResumeTarget::Prefix(prefix) => id.to_string().starts_with(prefix),
+            })
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RemoteModelCatalog {
     pub(crate) items: Vec<PromptAutocompleteItem>,
@@ -161,6 +191,18 @@ pub(crate) struct LoadedLocalSession {
 }
 
 impl LocalSessionMode {
+    pub(crate) fn delete_session(&self, tabs: &[Tab], id: SessionId) -> Result<()> {
+        if existing_local_tab(tabs, Some(id)).is_some() {
+            bail!("close the session's tab before deleting it");
+        }
+        self.closing_sessions.check(id)?;
+        if self.pending_sessions.contains(id) {
+            bail!("the session is still opening");
+        }
+        self.settings.store.delete_session(id)?;
+        Ok(())
+    }
+
     async fn resume_snapshot(
         &self,
         snapshot: vanora_core::SessionSnapshot,
@@ -248,7 +290,7 @@ impl LocalSessionMode {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SessionResumeTarget {
     Id(SessionId),
     Prefix(String),
@@ -406,16 +448,24 @@ impl SessionMode {
         let mode = self.clone();
         let event_tx = event_tx.clone();
         match self {
-            Self::Local(_) => {
+            Self::Local(local) => {
+                let target = match target {
+                    SessionResumeTarget::Prefix(prefix) => {
+                        SessionResumeTarget::Prefix(prefix.to_ascii_lowercase())
+                    }
+                    target => target,
+                };
+                let reservation = local.pending_sessions.reserve(target);
                 tokio::spawn(async move {
                     let result = mode
-                        .load_resumed_session(target)
+                        .load_resumed_session(reservation.as_ref().clone())
                         .await
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send((
                         requester,
                         UiEvent::TabResumed {
                             result: Box::new(result),
+                            _reservation: reservation,
                         },
                     ));
                 });
@@ -473,12 +523,53 @@ impl SessionMode {
         }
     }
 
-    /// Creates the branch and loads it. The store parses and copies the session file, so
-    /// callers run this in the blocking pool and build the tab from the result.
-    pub(crate) async fn create_branched_session(
+    pub(crate) fn request_branch(
+        &self,
+        tab: &mut Tab,
+        source_id: SessionId,
+        point: BranchPoint,
+        prompt: Option<String>,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        let Self::Local(local) = self else {
+            tab.app.status = "Branch selection is unavailable for remote tabs".to_owned();
+            return;
+        };
+        let branch_id = SessionId::new();
+        let reservations = [
+            local
+                .pending_sessions
+                .reserve(SessionResumeTarget::Id(source_id)),
+            local
+                .pending_sessions
+                .reserve(SessionResumeTarget::Id(branch_id)),
+        ];
+        tab.app.status = "Opening branch…".to_owned();
+        let requester = tab.id;
+        let mode = self.clone();
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            let result = mode
+                .create_branched_session(source_id, point, branch_id)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = event_tx.send((
+                requester,
+                UiEvent::BranchedTabReady {
+                    result: Box::new(result),
+                    prompt,
+                    _reservations: reservations,
+                },
+            ));
+        });
+    }
+
+    /// The store parses and copies the session file, so the branch is created off the event loop.
+    async fn create_branched_session(
         &self,
         source_id: SessionId,
         point: BranchPoint,
+        branch_id: SessionId,
     ) -> Result<LoadedLocalSession> {
         let Self::Local(local) = self else {
             bail!("branch selection is not available for remote tabs");
@@ -489,7 +580,7 @@ impl SessionMode {
                 BranchPoint::Current => store.load(source_id)?.active_leaf,
                 BranchPoint::At(entry) => entry,
             };
-            store.create_branch(source_id, at)
+            store.create_branch_with_id(source_id, at, branch_id, None)
         })
         .await??;
         local.resume_snapshot(branch).await
