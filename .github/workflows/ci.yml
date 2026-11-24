@@ -21,10 +21,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      # The sandbox is a private repository. Use the self-hosted runner's
-      # Git credentials for the submodule URL in .gitmodules.
-      - name: Check out the sandbox submodule
-        run: git submodule update --init --recursive
+      - uses: ./.github/actions/checkout-sandbox
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -87,8 +84,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the sandbox submodule
-        run: git submodule update --init --recursive
+      - uses: ./.github/actions/checkout-sandbox
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -148,8 +144,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the sandbox submodule
-        run: git submodule update --init --recursive
+      - uses: ./.github/actions/checkout-sandbox
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
