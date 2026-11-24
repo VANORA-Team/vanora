@@ -741,7 +741,7 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
     let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
     let model_routes = Router::new().route(
         "/v1/chat/completions",
-        post(|| std::future::pending::<axum::http::StatusCode>()),
+        post(std::future::pending::<axum::http::StatusCode>),
     );
     let model = tokio::spawn(async move { axum::serve(model_listener, model_routes).await });
     let server = TestServer::start_with_config(|directory| {
