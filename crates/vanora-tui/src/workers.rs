@@ -3119,8 +3119,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     let mut setting_channel_open = true;
     loop {
         let run = tokio::select! {
-            // This loop drives a remote session: prompts arrive on the remote channel below, so
-            // there is no local prompt receiver to select on here.
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow_and_update() == CancelCommand::Shutdown {
+                    return Ok(());
+                }
+                None
+            },
             changed = runs_rx.changed(), if runs_channel_open => {
                 if changed.is_ok() {
                     let runs = runs_rx.borrow_and_update().clone();

@@ -1819,7 +1819,38 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     .await
     .unwrap();
     assert!(local.delete_session(&tabs, session.id).is_err());
-    drop(response);
+    let UiEvent::TabResumed {
+        result,
+        _reservation: reservation,
+    } = response
+    else {
+        unreachable!("waited for a resume reply");
+    };
+    place_loaded_resume(
+        &mut tabs,
+        &mut active,
+        &mut next,
+        &mode,
+        &event_tx,
+        1,
+        *result,
+    );
+    drop(reservation);
+    let closing = tabs.pop().unwrap();
+    let worker = closing.worker.as_ref().unwrap().abort_handle();
+    detach_tab(
+        closing,
+        mode.closing_local_sessions(),
+        &mut event_rx,
+        &mut VecDeque::new(),
+    );
+    time::timeout(Duration::from_secs(1), async {
+        while !worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the actual idle worker stops after detaching");
     local.delete_session(&tabs, session.id).unwrap();
     assert!(store.load(session.id).is_err());
 }
