@@ -222,7 +222,7 @@ impl SandboxExecutorConfig {
         }
     }
 
-    fn validate(&self, mode: SandboxMode) -> Result<()> {
+    fn sdk_config(&self, mode: SandboxMode) -> Result<SandboxConfig> {
         if !self.workspace_root.is_absolute() {
             bail!(
                 "sandbox workspace must be an absolute path: {}",
@@ -235,30 +235,15 @@ impl SandboxExecutorConfig {
                 "sandbox mode `danger-full-access` does not isolate commands; use the local command executor instead"
             );
         }
-        #[cfg(target_os = "linux")]
-        {
-            let runner = self.runner.as_deref().context(
-                "cannot locate the sandbox runner; set runnerPath or VANORA_SANDBOX_RUNNER",
-            )?;
-            if !runner.is_absolute() {
-                bail!("sandbox runner path must be absolute: {}", runner.display());
-            }
-            let metadata = std::fs::metadata(runner).with_context(|| {
-                format!(
-                    "sandbox runner {} is not usable; set runnerPath or VANORA_SANDBOX_RUNNER",
-                    runner.display()
-                )
-            })?;
-            if !metadata.is_file() {
-                bail!("sandbox runner {} is not a file", runner.display());
-            }
-            use std::os::unix::fs::PermissionsExt as _;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                bail!("sandbox runner {} is not executable", runner.display());
-            }
-            agent_sandbox::platform::namespaces_available().map_err(anyhow::Error::msg)?;
+        let mut config = SandboxConfig::new(sandbox_path(&self.workspace_root))
+            .read_only(mode == SandboxMode::ReadOnly);
+        if let Some(runner) = &self.runner {
+            config = config.runner(runner);
         }
-        Ok(())
+        if let Some(pipe) = &self.settings.pipe_name {
+            config = config.broker_pipe(pipe);
+        }
+        Ok(config)
     }
 
     fn ensure_enabled(&self) -> Result<()> {
@@ -598,16 +583,8 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
 }
 
 fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sandbox> {
-    config.validate(mode)?;
-    let mut sandbox = SandboxConfig::new(sandbox_path(&config.workspace_root))
-        .read_only(mode == SandboxMode::ReadOnly);
-    if let Some(runner) = &config.runner {
-        sandbox = sandbox.runner(runner);
-    }
-    if let Some(pipe) = &config.settings.pipe_name {
-        sandbox = sandbox.broker_pipe(pipe);
-    }
-    Sandbox::open(sandbox).map_err(|error| host_error("cannot open the OS sandbox", error))
+    Sandbox::open(config.sdk_config(mode)?)
+        .map_err(|error| host_error("cannot open the OS sandbox", error))
 }
 
 fn sandbox_command(
@@ -1291,6 +1268,27 @@ impl Utf8StreamDecoder {
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn real_runner_path() -> Option<PathBuf> {
+    let runner = find_test_runner();
+    let Some(runner) = runner else {
+        eprintln!(
+            "skipping: linux-sandbox-runner not found; set VANORA_SANDBOX_RUNNER or build it"
+        );
+        return None;
+    };
+    let config =
+        SandboxConfig::new(std::env::current_dir().expect("test workspace")).runner(&runner);
+    match Sandbox::probe(&config) {
+        Ok(_) => Some(runner),
+        Err(error) if error.stage == HostErrorStage::BrokerUnavailable => {
+            eprintln!("skipping: {error}");
+            None
+        }
+        Err(error) => panic!("probe the test sandbox: {error}"),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn find_test_runner() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("VANORA_SANDBOX_RUNNER") {
         let path = PathBuf::from(path);
         if path.is_file() {
@@ -1551,12 +1549,7 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
     fn sandboxed_bash_is_authorized_without_an_approval() -> Result<()> {
-        if agent_sandbox::platform::namespaces_available().is_err() {
-            eprintln!("skipping: unprivileged user namespaces are unavailable");
-            return Ok(());
-        }
         let Some(runner) = real_runner_path() else {
-            eprintln!("skipping: linux-sandbox-runner not found");
             return Ok(());
         };
         let dir = tempfile::tempdir()?;
@@ -1607,14 +1600,7 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
     fn executes_a_command_in_a_real_linux_sandbox() -> Result<()> {
-        if agent_sandbox::platform::namespaces_available().is_err() {
-            eprintln!("skipping: unprivileged user namespaces are unavailable");
-            return Ok(());
-        }
         let Some(runner) = real_runner_path() else {
-            eprintln!(
-                "skipping: linux-sandbox-runner not found; set VANORA_SANDBOX_RUNNER or build it"
-            );
             return Ok(());
         };
         let dir = tempfile::tempdir()?;
@@ -1647,14 +1633,7 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
     fn runs_a_pty_session_in_a_real_linux_sandbox() -> Result<()> {
-        if agent_sandbox::platform::namespaces_available().is_err() {
-            eprintln!("skipping: unprivileged user namespaces are unavailable");
-            return Ok(());
-        }
         let Some(runner) = real_runner_path() else {
-            eprintln!(
-                "skipping: linux-sandbox-runner not found; set VANORA_SANDBOX_RUNNER or build it"
-            );
             return Ok(());
         };
         let dir = tempfile::tempdir()?;

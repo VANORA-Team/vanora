@@ -2575,12 +2575,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
     async fn a_sandboxed_subagent_uses_git_in_its_worktree_and_nothing_outside_it() {
-        if agent_sandbox::platform::namespaces_available().is_err() {
-            eprintln!("skipped: unprivileged user namespaces are unavailable");
-            return;
-        }
         let Some(runner) = crate::sandbox::real_runner_path() else {
-            eprintln!("skipped: linux-sandbox-runner not found; set VANORA_SANDBOX_RUNNER");
             return;
         };
         let Some(scratch) = ScratchDirectory::new() else {

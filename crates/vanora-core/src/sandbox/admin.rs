@@ -13,8 +13,12 @@
 //! `install` hands them to the provisioner, which stages its own copies.
 //! `VANORA_SANDBOX_BIN_DIR` names another folder holding them.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
+use agent_sandbox::{Sandbox, SandboxProbe};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Map, Value};
 
@@ -34,6 +38,7 @@ use crate::permissions::SandboxMode;
 /// Every folder that may hold a tool-root grant, so later syncs and the
 /// uninstall can revoke it. The provisioner protects the folder it is in.
 const TOOL_ROOTS_RECORD_FILE: &str = "sandbox-tool-roots.json";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl InstallOperation {
     /// The operation a subcommand names: `install`, `reinstall` or `upgrade`.
@@ -456,22 +461,38 @@ impl SandboxAdmin {
             problem: None,
         };
         if cfg!(windows) {
-            self.windows_status(workspace, &mut status).await;
+            self.windows_installation_status(workspace, &mut status)
+                .await;
         } else if cfg!(target_os = "linux") {
-            self.linux_status(workspace, &mut status).await;
-        } else {
-            status.problem = Some(Problem::new(
-                "the OS sandbox is available only on Windows and Linux",
-                None,
-            ));
+            status.programs_path = self
+                .overrides
+                .linux_runner(&self.settings, self.exe_dir.as_deref());
+            if status.programs_path.as_deref().is_some_and(Path::is_file) {
+                status.programs = RuntimeStatus::Installed;
+            }
         }
-        if !status.enabled {
+        if !status.enabled || status.mode == SandboxMode::DangerFullAccess {
             status.problem = None;
+        } else if status.problem.is_none() {
+            match self.probe(workspace).await {
+                Ok(probe) if probe.supports_read_only() => {
+                    status.features.push("read-only".to_owned());
+                }
+                Ok(_) if status.mode == SandboxMode::ReadOnly => {
+                    let repair = status.service.is_some().then_some(Repair::Upgrade);
+                    status.problem = Some(Problem::new(
+                        "the installed sandbox does not support read-only mode",
+                        repair,
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => status.problem = Some(Problem::new(format!("{error:#}"), None)),
+            }
         }
         status
     }
 
-    async fn windows_status(&self, workspace: &Path, status: &mut SandboxStatus) {
+    async fn windows_installation_status(&self, workspace: &Path, status: &mut SandboxStatus) {
         let folder = self.programs_dir();
         status.programs = runtime::programs_status(folder.as_deref(), &WINDOWS_PROGRAMS);
         status.programs_path = folder;
@@ -481,7 +502,7 @@ impl SandboxAdmin {
         let state = windows::query_service(&service, &self.install_root()).await;
         // Commands reach the installed service; the programs next to vanora
         // matter only for installing, upgrading and tool roots.
-        let mut problem = match &state {
+        status.problem = match &state {
             ServiceState::Running => None,
             ServiceState::NotInstalled => Some(match &status.programs {
                 RuntimeStatus::Installed => Problem::new(
@@ -499,66 +520,25 @@ impl SandboxAdmin {
                 Some(Problem::new(reason.clone(), None))
             }
         };
-        if problem.is_none() {
-            let probe = windows::probe_service(&self.pipe_name()).await;
-            if probe.ok {
-                status.features = probe.features;
-            } else {
-                problem = Some(Problem::new(
-                    format!(
-                        "the sandbox service does not answer ({})",
-                        probe.reason.unwrap_or_else(|| "no reason given".to_owned())
-                    ),
-                    None,
-                ));
-            }
-        }
-        if problem.is_none()
-            && status.mode == SandboxMode::ReadOnly
-            && let Some(reason) = windows::read_only_problem(&status.features)
-        {
-            problem = Some(Problem::new(reason, Some(Repair::Upgrade)));
-        }
         status.service = Some((service, state));
-        status.problem = problem;
     }
 
-    async fn linux_status(&self, workspace: &Path, status: &mut SandboxStatus) {
-        let workspace = match std::path::absolute(workspace) {
-            Ok(workspace) => workspace,
-            Err(error) => {
-                status.problem = Some(Problem::new(
-                    format!("resolve sandbox workspace: {error}"),
-                    None,
-                ));
-                return;
-            }
-        };
+    async fn probe(&self, workspace: &Path) -> Result<SandboxProbe> {
         let config = SandboxExecutorConfig::from_settings(
-            workspace,
+            std::path::absolute(workspace).context("resolve sandbox workspace")?,
             self.settings.clone(),
             &self.overrides,
             self.exe_dir.as_deref(),
-        );
-        status.programs = match &config.runner {
-            Some(path) if path.is_file() => RuntimeStatus::Installed,
-            _ => RuntimeStatus::Missing,
-        };
-        status.programs_path = config.runner.clone();
-        if status.enabled && status.mode != SandboxMode::DangerFullAccess {
-            let mode = status.mode;
-            // Opening the backend runs recovery on its state directory. Check readiness
-            // with the executor's preflight so status does not open a workspace.
-            let result = tokio::task::spawn_blocking(move || config.validate(mode)).await;
-            status.problem = match result {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(Problem::new(format!("{error:#}"), None)),
-                Err(error) => Some(Problem::new(
-                    format!("sandbox probe task failed: {error}"),
-                    None,
-                )),
-            };
-        }
+        )
+        .sdk_config(self.settings.mode)?;
+        tokio::time::timeout(
+            PROBE_TIMEOUT,
+            tokio::task::spawn_blocking(move || Sandbox::probe(&config)),
+        )
+        .await
+        .context("sandbox readiness check timed out")?
+        .context("sandbox probe task failed")?
+        .map_err(anyhow::Error::new)
     }
 
     /// Installs, reinstalls or upgrades the Windows broker service with the
@@ -1028,7 +1008,7 @@ mod tests {
             );
             let error = super::super::SandboxCommandExecutor::with_config(config)
                 .expect_err("the same runner must fail executor construction");
-            assert_eq!(problem.reason, format!("{error:#}"));
+            assert!(format!("{error:#}").ends_with(&problem.reason), "{error:#}");
             std::fs::write(&runner, b"runner")?;
         }
         Ok(())

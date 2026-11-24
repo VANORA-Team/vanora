@@ -4,9 +4,8 @@
 //! On Windows, sandboxed commands run as a separate, locked-down local
 //! account, and a broker service owns its logons, file permissions, firewall
 //! filters, desktops and Job objects. Vanora is the service's client: it
-//! talks to it in-process through the sandbox library, to run commands and
-//! to ask what it supports ([`probe_service`]). What needs another identity
-//! runs in a program of its own:
+//! uses the sandbox library to run commands and discover the capabilities
+//! of the installed service. What needs another identity runs separately:
 //!
 //! - `sandbox-provisioner.exe`, shipped next to `vanora.exe`, installs,
 //!   upgrades and removes the account and the service. It runs elevated,
@@ -40,7 +39,6 @@ const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 const ERROR_SERVICE_NEVER_STARTED: u64 = 1077;
 
 const SERVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The first grant on a large tree propagates to every file below it.
 const TOOL_ROOT_SYNC_TIMEOUT: Duration = Duration::from_secs(600);
 const TOOL_ROOT_SUGGEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -158,89 +156,6 @@ pub(crate) async fn query_service(service: &str, install_root: &Path) -> Service
             ))
         }
     }
-}
-
-/// What the broker service answers on its control pipe.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WindowsProbe {
-    /// False when the service could not be reached on the pipe or refused
-    /// this caller.
-    pub ok: bool,
-    /// Why not, when `ok` is false.
-    pub reason: Option<String>,
-    /// The optional features the service and this build's client both
-    /// support, such as `read-only`.
-    pub features: Vec<String>,
-}
-
-impl WindowsProbe {
-    fn failed(reason: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            reason: Some(reason.into()),
-            features: Vec::new(),
-        }
-    }
-}
-
-/// The features of `broker` that this client implements too. A request
-/// field works only when both sides know it.
-pub(crate) fn usable_features(broker: &[String], client: &[&str]) -> Vec<String> {
-    client
-        .iter()
-        .filter(|feature| broker.iter().any(|listed| listed == *feature))
-        .map(|feature| (*feature).to_owned())
-        .collect()
-}
-
-/// Asks the broker on `pipe` which features it supports: the hello every
-/// control connection starts with, made in this process through the
-/// sandbox library. It creates no session.
-pub(crate) async fn probe_service(pipe: &str) -> WindowsProbe {
-    let pipe = pipe.to_owned();
-    let answer = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        tokio::task::spawn_blocking(move || connect_control(&pipe)),
-    )
-    .await;
-    match answer {
-        Ok(Ok(probe)) => probe,
-        Ok(Err(error)) => WindowsProbe::failed(format!("the probe task failed: {error}")),
-        Err(_) => WindowsProbe::failed(format!(
-            "the service did not answer within {} seconds",
-            PROBE_TIMEOUT.as_secs()
-        )),
-    }
-}
-
-#[cfg(windows)]
-fn connect_control(pipe: &str) -> WindowsProbe {
-    use agent_sandbox::platform::{
-        WindowsControlPipeTransport, WindowsControlTransport, control::CONTROL_FEATURES,
-    };
-    match WindowsControlPipeTransport::connect(pipe) {
-        Ok(transport) => WindowsProbe {
-            ok: true,
-            reason: None,
-            features: usable_features(transport.features(), CONTROL_FEATURES),
-        },
-        // The service is stopped or not installed, or refuses this caller.
-        Err(error) => WindowsProbe::failed(error.to_string()),
-    }
-}
-
-#[cfg(not(windows))]
-fn connect_control(_pipe: &str) -> WindowsProbe {
-    WindowsProbe::failed("the broker service exists only on Windows")
-}
-
-/// Why the installed sandbox cannot run a read-only session, or `None` when
-/// it can. A mode the sandbox cannot enforce counts as no sandbox, never as a
-/// weaker one.
-pub(crate) fn read_only_problem(features: &[String]) -> Option<&'static str> {
-    (!features.iter().any(|feature| feature == "read-only")).then_some(
-        "the installed sandbox does not support read-only mode; run `vanora sandbox upgrade`",
-    )
 }
 
 /// What installing does to an existing installation.
@@ -738,20 +653,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_features_both_sides_know_are_usable() {
-        let broker = ["read-only".to_owned(), "future-thing".to_owned()];
-        assert_eq!(usable_features(&broker, &["read-only"]), ["read-only"]);
-        assert!(usable_features(&[], &["read-only"]).is_empty());
-        assert!(usable_features(&broker, &[]).is_empty());
-    }
-
-    #[test]
-    fn read_only_needs_the_feature() {
-        assert!(read_only_problem(&[]).is_some());
-        assert_eq!(read_only_problem(&["read-only".to_owned()]), None);
-    }
-
     fn paths<'a>(workspace: &'a Path) -> ProvisionPaths<'a> {
         ProvisionPaths {
             broker: Path::new(r"C:\rt\sandbox-broker.exe"),
@@ -1053,25 +954,6 @@ mod tests {
         assert!(
             format!("{error:#}").contains("tool root refused"),
             "{error:#}"
-        );
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn probing_a_pipe_nobody_serves_fails_in_process() {
-        let probe = probe_service(&format!(
-            r"\\.\pipe\vanora-sandbox-test-{}",
-            uuid::Uuid::new_v4()
-        ))
-        .await;
-        assert!(!probe.ok, "{probe:?}");
-        assert!(probe.features.is_empty());
-        assert!(
-            probe
-                .reason
-                .as_deref()
-                .is_some_and(|reason| !reason.is_empty()),
-            "{probe:?}"
         );
     }
 

@@ -14,9 +14,10 @@ mechanisms each operating system offers:
 
 When the sandbox cannot start, Vanora runs commands with the local executor
 instead, under the session's approval rules. `vanora sandbox status` (or
-`/sandbox` in the TUI) checks the host against the configured default mode and
-reports how to fix known startup failures. A session can use a different mode
-through its permission preset or explicit overrides.
+`/sandbox` in the TUI) uses the `agent-sandbox` readiness probe for the
+configured default mode without opening a workspace. It reports how to fix
+known startup failures. A session can use a different mode through its
+permission preset or explicit overrides.
 
 ## Permissions
 
