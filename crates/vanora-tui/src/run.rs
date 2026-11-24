@@ -1747,6 +1747,16 @@ async fn run_with_args(
                             let tab_id = tabs[active_tab].id;
                             handle_prompt_input_copy(&mut tabs[active_tab].app, tab_id, &event_tx);
                         }
+                        Action::SaveRemoteProjectPluginTrust(update) => {
+                            if let SessionMode::Remote(remote) = &*mode {
+                                request_remote_project_plugin_trust(
+                                    &mut tabs[active_tab],
+                                    &remote.client,
+                                    Some(update),
+                                    &event_tx,
+                                );
+                            }
+                        }
                         Action::RenameSession { session_id, name } => match &*mode {
                             SessionMode::Local(local) => rename_picked_session(
                                 &mut tabs,

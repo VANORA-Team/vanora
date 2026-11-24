@@ -1,16 +1,115 @@
 //! Deterministic plugin package hashing for project trust.
 
 use std::{
-    collections::HashMap,
-    fs,
+    collections::{BTreeMap, HashMap},
+    fmt, fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use vanora_protocol::ProjectPluginTrust;
 
+use super::discovery::project_plugin_hashes_uncached;
 use super::{PluginError, PluginErrorCode, PluginResult};
+use crate::settings::{edit_settings_value_at, read_settings_value_at};
+
+const TRUSTED_PLUGINS: &str = "trustedPlugins";
+
+pub fn trusted_plugin_hashes(path: &Path) -> Result<BTreeMap<String, String>> {
+    let settings = read_settings_value_at(path)?;
+    match settings.get(TRUSTED_PLUGINS) {
+        None => Ok(BTreeMap::new()),
+        Some(trusted) => serde_json::from_value(trusted.clone())
+            .context("Vanora trustedPlugins setting must map plugin names to hashes"),
+    }
+}
+
+/// Save explicitly approved hashes while preserving unrelated entries.
+pub fn merge_trusted_plugins(path: &Path, plugins: &[(String, String)]) -> Result<()> {
+    edit_settings_value_at(path, TRUSTED_PLUGINS, |trusted| {
+        let trusted = trusted
+            .get_or_insert_with(|| json!({}))
+            .as_object_mut()
+            .context("Vanora trustedPlugins setting must contain a JSON object")?;
+        for (name, hash) in plugins {
+            trusted.insert(name.clone(), Value::String(hash.clone()));
+        }
+        Ok(())
+    })
+}
+
+pub fn remove_trusted_plugins(path: &Path, names: &[String]) -> Result<()> {
+    edit_settings_value_at(path, TRUSTED_PLUGINS, |trusted| {
+        if let Some(trusted) = trusted {
+            let trusted = trusted
+                .as_object_mut()
+                .context("Vanora trustedPlugins setting must contain a JSON object")?;
+            for name in names {
+                trusted.remove(name);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[derive(Debug)]
+pub struct ProjectPluginTrustChanged;
+
+impl fmt::Display for ProjectPluginTrustChanged {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Project plugins changed. Open /trust to review them again")
+    }
+}
+
+impl std::error::Error for ProjectPluginTrustChanged {}
+
+pub fn project_plugin_trust(workspace: &Path, settings_path: &Path) -> Result<ProjectPluginTrust> {
+    let plugins = project_plugin_hashes_uncached(workspace).context("hash project plugins")?;
+    let saved = if plugins.is_empty() {
+        BTreeMap::new()
+    } else {
+        trusted_plugin_hashes(settings_path)?
+    };
+    let trusted = plugins
+        .iter()
+        .filter(|(name, hash)| saved.get(name) == Some(hash))
+        .cloned()
+        .collect();
+    Ok(ProjectPluginTrust {
+        workspace: workspace.to_string_lossy().into_owned(),
+        plugins,
+        trusted,
+    })
+}
+
+/// Recheck the review against the actual workspace before saving the decision.
+pub fn update_project_plugin_trust(
+    workspace: &Path,
+    settings_path: &Path,
+    reviewed: &[(String, String)],
+    trusted: bool,
+) -> Result<usize> {
+    let authoritative = project_plugin_hashes_uncached(workspace)?;
+    if authoritative != reviewed {
+        return Err(ProjectPluginTrustChanged.into());
+    }
+    if !authoritative.is_empty() {
+        if trusted {
+            merge_trusted_plugins(settings_path, &authoritative)?;
+        } else {
+            let names = authoritative
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            remove_trusted_plugins(settings_path, &names)?;
+        }
+    }
+    Ok(authoritative.len())
+}
 
 /// One regular file's identity inside a plugin tree.
 #[derive(Clone, Eq, Hash, PartialEq)]

@@ -1100,6 +1100,12 @@ impl SessionManager {
         self
     }
 
+    pub(crate) fn plugin_trust_settings_path(&self) -> PathBuf {
+        self.workspace_resource_options
+            .user_config_dir
+            .join("settings.json")
+    }
+
     async fn scoped_workspace_resources(
         &self,
         snapshot: &vanora_core::SessionSnapshot,

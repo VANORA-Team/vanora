@@ -19,6 +19,10 @@ use vanora_core::{
     set_settings_value_at,
 };
 
+pub(crate) use vanora_core::plugins::merge_trusted_plugins;
+#[cfg(test)]
+use vanora_core::plugins::{remove_trusted_plugins, trusted_plugin_hashes};
+
 use crate::SessionTreeFilter;
 
 const EDITOR_PADDING_X: &str = "editorPaddingX";
@@ -26,7 +30,6 @@ const OUTPUT_PAD: &str = "outputPad";
 const DEFAULT_MODEL: &str = "defaultModel";
 const AUTOCOMPLETE_MAX_VISIBLE: &str = "autocompleteMaxVisible";
 const NOTIFICATIONS: &str = "notifications";
-const TRUSTED_PLUGINS: &str = "trustedPlugins";
 const TASK_COMPLETION: &str = "taskCompletion";
 const HIDE_THINKING_BLOCK: &str = "hideThinkingBlock";
 const SHOW_CACHE_MISS_NOTICES: &str = "showCacheMissNotices";
@@ -790,50 +793,6 @@ pub(crate) fn default_model(path: &Path) -> Option<String> {
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_owned)
-}
-
-/// The saved `trustedPlugins` map: plugin names to the hashes the user trusted.
-pub(crate) fn trusted_plugin_hashes(
-    path: &Path,
-) -> Result<std::collections::BTreeMap<String, String>> {
-    let settings = read_settings_value_at(path)?;
-    match settings.get(TRUSTED_PLUGINS) {
-        None => Ok(std::collections::BTreeMap::new()),
-        Some(trusted) => serde_json::from_value(trusted.clone())
-            .context("Vanora trustedPlugins setting must map plugin names to hashes"),
-    }
-}
-
-/// Merge project plugin trust hashes into the user settings file, preserving
-/// unrelated settings and plugins trusted previously.
-pub(crate) fn merge_trusted_plugins(path: &Path, plugins: &[(String, String)]) -> Result<()> {
-    edit_settings_value_at(path, TRUSTED_PLUGINS, |trusted| {
-        let trusted = trusted.get_or_insert_with(|| json!({}));
-        let trusted = trusted
-            .as_object_mut()
-            .context("Vanora trustedPlugins setting must contain a JSON object")?;
-        for (name, hash) in plugins {
-            trusted.insert(name.clone(), Value::String(hash.clone()));
-        }
-        Ok(())
-    })
-}
-
-/// Remove the named plugins from the saved `trustedPlugins` map, preserving
-/// unrelated settings and every other plugin's trust entry.
-pub(crate) fn remove_trusted_plugins(path: &Path, names: &[String]) -> Result<()> {
-    edit_settings_value_at(path, TRUSTED_PLUGINS, |trusted| {
-        let Some(trusted) = trusted else {
-            return Ok(());
-        };
-        let trusted = trusted
-            .as_object_mut()
-            .context("Vanora trustedPlugins setting must contain a JSON object")?;
-        for name in names {
-            trusted.remove(name);
-        }
-        Ok(())
-    })
 }
 
 /// Merge one nested settings key path such as `compaction.enabled` into the

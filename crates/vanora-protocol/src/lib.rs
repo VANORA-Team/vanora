@@ -840,6 +840,24 @@ pub struct WorkspacePathCompletion {
     pub is_directory: bool,
 }
 
+/// The attached workspace's reviewable plugin hashes and matching saved trust.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPluginTrust {
+    pub workspace: String,
+    pub plugins: Vec<(String, String)>,
+    pub trusted: std::collections::BTreeMap<String, String>,
+}
+
+/// An explicit decision about the exact package hashes displayed to the user.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectPluginTrustUpdate {
+    pub workspace: String,
+    pub reviewed: Vec<(String, String)>,
+    pub trusted: bool,
+}
+
 /// Persisted session metadata for a server's session-list response.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

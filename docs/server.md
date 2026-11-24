@@ -1235,6 +1235,18 @@ Owner, paired-device, and full-session access can request the reload after
 the session settles. The TUI also refreshes its local themes and keybindings.
 Settings and Core plugin registrations are captured when the session opens.
 
+From a remote TUI tab, `/trust` shows plugins in the attached Core workspace.
+Owner and paired-device access can save the decision to the Core user's
+`trustedPlugins` settings. The Core rehashes the project packages before
+saving. If the reviewed workspace or package hashes changed, open `/trust`
+again. The Core uses the new decision when it next loads plugins. Restart
+the Core to refresh plugins loaded at startup.
+
+The session-bound `GET /v2/sessions/{session_id}/project-plugin-trust` route
+returns the workspace, the ordered plugin name and hash pairs, and matching
+saved trust. `PUT` on that route accepts `workspace`, the same pairs as
+`reviewed`, and the boolean `trusted`. A changed review returns HTTP 409.
+
 `get_commands` lists the server's Markdown prompt templates and skills.
 The server loads user prompt templates, `<tool-dir>/.vanora/prompts/`, and any
 paths specified on `vanora serve` with `--prompt-template` or the settings

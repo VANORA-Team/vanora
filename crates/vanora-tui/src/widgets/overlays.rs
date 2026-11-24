@@ -1976,11 +1976,19 @@ fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
             ),
             columns,
         )),
-        muted_row(text::clip_text(
-            &format!("Current session: {session}"),
-            columns,
-        )),
-        dim_row("Changes apply to future sessions."),
+        if app.remote_access.is_some() {
+            muted_row("Core plugin trust is checked when plugins load")
+        } else {
+            muted_row(text::clip_text(
+                &format!("Current session: {session}"),
+                columns,
+            ))
+        },
+        dim_row(if app.remote_access.is_some() {
+            "Restart the Core to refresh startup plugins."
+        } else {
+            "Changes apply to future sessions."
+        }),
         blank_row(),
     ]);
     for plugin in &picker.plugins {

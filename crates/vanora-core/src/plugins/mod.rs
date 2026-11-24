@@ -24,6 +24,10 @@ mod trust;
 pub(crate) use actions::PluginActions;
 pub use discovery::project_plugin_hashes;
 pub(crate) use hooks::HookBus;
+pub use trust::{
+    ProjectPluginTrustChanged, merge_trusted_plugins, project_plugin_trust, remove_trusted_plugins,
+    trusted_plugin_hashes, update_project_plugin_trust,
+};
 
 /// Stable plugin identifier.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]

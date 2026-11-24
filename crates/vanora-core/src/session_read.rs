@@ -689,6 +689,11 @@ impl Projection {
 }
 
 impl SessionReadHandle {
+    /// The Core workspace captured by this session.
+    pub fn working_directory(&self) -> &Path {
+        &self.working_directory
+    }
+
     /// Return shared access to the resizing option, including during a model turn.
     pub fn image_auto_resize(&self) -> &ImageAutoResizeHandle {
         &self.image_auto_resize

@@ -201,6 +201,13 @@ pub(crate) enum UiEvent {
     RemoteWorkspaceReloadFinished(
         std::result::Result<vanora_protocol::ReloadWorkspaceResourcesResult, String>,
     ),
+    RemoteProjectPluginTrustLoaded(
+        std::result::Result<vanora_protocol::ProjectPluginTrust, String>,
+    ),
+    RemoteProjectPluginTrustSaved {
+        trusted: bool,
+        result: std::result::Result<usize, String>,
+    },
     ModelInfo(serde_json::Value),
     ModelSwitchFinished {
         command: String,
@@ -701,6 +708,7 @@ pub(crate) enum Action {
         name: String,
     },
     DeleteSession(SessionId),
+    SaveRemoteProjectPluginTrust(vanora_protocol::ProjectPluginTrustUpdate),
     CopyLastMessage,
     CopyTranscriptSelection,
     /// Copies the text selected inside a card's viewport.

@@ -23,7 +23,8 @@ use vanora_core::{
     EntryId, ImageContent, SessionForkPosition, SessionId, SessionSnapshot, SessionStore,
 };
 use vanora_protocol::{
-    MAX_SESSION_IMPORT_BYTES, PROTOCOL_VERSION, SessionArchiveResponse, SessionListItem,
+    MAX_SESSION_IMPORT_BYTES, PROTOCOL_VERSION, ProjectPluginTrust, ProjectPluginTrustUpdate,
+    SessionArchiveResponse, SessionListItem,
 };
 
 use crate::access::{AuthenticatedPrincipal, active_grant_for_connection, authorize_host_session};
@@ -319,6 +320,10 @@ async fn serve_inner(
         .route(
             "/v2/sessions/{session_id}/path-completions",
             get(get_path_completions),
+        )
+        .route(
+            "/v2/sessions/{session_id}/project-plugin-trust",
+            get(get_project_plugin_trust).put(set_project_plugin_trust),
         )
         .route(
             "/v2/sessions/{session_id}/export.html",
@@ -819,6 +824,7 @@ pub(crate) fn parse_session_id(raw_session_id: &str) -> Result<SessionId, Status
 pub(crate) enum SessionHttpError {
     InvalidSessionId,
     EntryNotFound,
+    ProjectPluginTrustChanged,
     Status(StatusCode),
     Access(SessionAccessError),
 }
@@ -844,10 +850,92 @@ impl IntoResponse for SessionHttpError {
                 "The history cursor was not found in this session",
                 false,
             ),
+            Self::ProjectPluginTrustChanged => session_http_error_response(
+                StatusCode::CONFLICT,
+                "project_plugin_trust_changed",
+                &vanora_core::plugins::ProjectPluginTrustChanged.to_string(),
+                false,
+            ),
             Self::Status(status) => status.into_response(),
             Self::Access(error) => session_access_error_response(error),
         }
     }
+}
+
+async fn get_project_plugin_trust(
+    State(state): State<ServerState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, SessionHttpError> {
+    let trust: ProjectPluginTrust = project_plugin_trust_operation(
+        &state,
+        &headers,
+        &raw_id,
+        vanora_core::plugins::project_plugin_trust,
+    )
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(trust)).into_response())
+}
+
+async fn set_project_plugin_trust(
+    State(state): State<ServerState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    Json(update): Json<ProjectPluginTrustUpdate>,
+) -> Result<Json<usize>, SessionHttpError> {
+    let count =
+        project_plugin_trust_operation(&state, &headers, &raw_id, move |workspace, settings| {
+            if workspace.to_string_lossy() != update.workspace {
+                return Err(vanora_core::plugins::ProjectPluginTrustChanged.into());
+            }
+            vanora_core::plugins::update_project_plugin_trust(
+                workspace,
+                settings,
+                &update.reviewed,
+                update.trusted,
+            )
+        })
+        .await?;
+    Ok(Json(count))
+}
+
+async fn project_plugin_trust_operation<T: Send + 'static>(
+    state: &ServerState,
+    headers: &HeaderMap,
+    raw_id: &str,
+    operation: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<T> + Send + 'static,
+) -> Result<T, SessionHttpError> {
+    authorize_host_session(headers, state)?;
+    let id = parse_session_id(raw_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    state
+        .sessions
+        .attach_session(id)
+        .await
+        .map_err(SessionHttpError::Access)?;
+    let attached = state.sessions.supervisor.attach_gate(id).lock_owned().await;
+    ensure_active_saved_session(&state.sessions, id)?;
+    let session = state
+        .sessions
+        .supervisor
+        .get(id)
+        .ok_or(SessionHttpError::Access(SessionAccessError::NotFound(id)))?;
+    let workspace = session.session_reader.working_directory().to_path_buf();
+    let settings = state.sessions.plugin_trust_settings_path();
+    let result = tokio::task::spawn_blocking(move || {
+        let _attached = attached;
+        operation(&workspace, &settings)
+    })
+    .await
+    .context("join project plugin trust operation")
+    .flatten();
+    result.map_err(|error| {
+        if error.is::<vanora_core::plugins::ProjectPluginTrustChanged>() {
+            SessionHttpError::ProjectPluginTrustChanged
+        } else {
+            eprintln!("vanora: project plugin trust: {error:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into()
+        }
+    })
 }
 
 #[derive(Deserialize)]

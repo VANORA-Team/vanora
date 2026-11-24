@@ -34,6 +34,118 @@ const SELECTED_TEXT: &str = "Explain the selected draft.";
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_reviews() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let startup = directory.path();
+    let workspace = startup.join("workspace");
+    let plugin = workspace.join(".vanora/plugins/demo");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.json"),
+        r#"{"apiVersion":1,"name":"demo","version":"0.1.0","tui":{"entry":"tui.js"}}"#,
+    )
+    .unwrap();
+    let code = plugin.join("tui.js");
+    fs::write(&code, "module.exports = () => 1;").unwrap();
+    fs::write(
+        workspace.join(".vanora/settings.json"),
+        r#"{"trustedPlugins":{"demo":"project-supplied"}}"#,
+    )
+    .unwrap();
+    let user_dir = startup.join("user");
+    fs::create_dir(&user_dir).unwrap();
+    let settings = user_dir.join("settings.json");
+    let original = r#"{"theme":"light","trustedPlugins":{"other":"previously-approved"}}"#;
+    fs::write(&settings, original).unwrap();
+    let mut config = test_config(startup, MODEL, ThinkingSelection::Unspecified);
+    config.agent_user_dir = user_dir.join("agents");
+    let store = SessionStore::project(startup);
+    let id = common::saved_session(&store, &workspace, MODEL).to_string();
+    let server = TestServer::start(startup, config).await;
+    let owner = server.client(OWNER_TOKEN);
+    let initial = owner.project_plugin_trust(&id).await.unwrap();
+    assert_eq!(
+        Path::new(&initial.workspace),
+        workspace.canonicalize().unwrap()
+    );
+    assert_eq!(initial.plugins.len(), 1);
+    assert_eq!(initial.plugins[0].0, "demo");
+    assert!(initial.trusted.is_empty());
+
+    let mut update = vanora_protocol::ProjectPluginTrustUpdate {
+        workspace: initial.workspace.clone(),
+        reviewed: initial.plugins.clone(),
+        trusted: true,
+    };
+    update.reviewed[0].1 = "client-supplied".to_owned();
+    expect_http(
+        owner.update_project_plugin_trust(&id, &update).await,
+        409,
+        Some(RemoteServerHttpErrorCode::ProjectPluginTrustChanged),
+    );
+    update.reviewed = initial.plugins;
+    let modified = fs::metadata(&code).unwrap().modified().unwrap();
+    fs::write(&code, "module.exports = () => 2;").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&code)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    expect_http(
+        owner.update_project_plugin_trust(&id, &update).await,
+        409,
+        Some(RemoteServerHttpErrorCode::ProjectPluginTrustChanged),
+    );
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+
+    let fresh = owner.project_plugin_trust(&id).await.unwrap();
+    update.reviewed = fresh.plugins;
+    update.workspace = startup.to_string_lossy().into_owned();
+    expect_http(
+        owner.update_project_plugin_trust(&id, &update).await,
+        409,
+        Some(RemoteServerHttpErrorCode::ProjectPluginTrustChanged),
+    );
+    update.workspace = fresh.workspace;
+    let grant = owner
+        .create_session_grant(&id, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let guest = server.client(&grant.bearer_token);
+    expect_http(guest.project_plugin_trust(&id).await, 401, None);
+    expect_http(
+        guest.update_project_plugin_trust(&id, &update).await,
+        401,
+        None,
+    );
+
+    assert_eq!(
+        owner
+            .update_project_plugin_trust(&id, &update)
+            .await
+            .unwrap(),
+        1
+    );
+    let saved = owner.project_plugin_trust(&id).await.unwrap();
+    assert_eq!(saved.trusted.get("demo"), Some(&update.reviewed[0].1));
+    update.trusted = false;
+    assert_eq!(
+        owner
+            .update_project_plugin_trust(&id, &update)
+            .await
+            .unwrap(),
+        1
+    );
+    let saved = vanora_core::read_settings_value_at(&settings).unwrap();
+    assert_eq!(
+        saved,
+        json!({"theme":"light","trustedPlugins":{"other":"previously-approved"}})
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn remote_session_import_preserves_history_and_serializes_the_destination_id() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let host = directory.path().join("host");

@@ -27,8 +27,9 @@ use tokio_tungstenite::{
 };
 use vanora_protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_SESSION_IMPORT_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
-    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    SessionArchiveResponse, SessionListItem, WorkspacePathCompletion, serialized_json_size,
+    PROTOCOL_VERSION, ProjectPluginTrust, ProjectPluginTrustUpdate, RpcCommand, RpcInputRecord,
+    RpcOutputRecord, RpcRequestEnvelope, SessionArchiveResponse, SessionListItem,
+    WorkspacePathCompletion, serialized_json_size,
 };
 
 mod coordinator;
@@ -115,6 +116,7 @@ impl Error for RemoteServerHttpError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RemoteServerHttpErrorCode {
+    ProjectPluginTrustChanged,
     SessionAlreadyExists,
     SessionImportInvalid,
     SessionRetired,
@@ -129,6 +131,9 @@ pub enum RemoteServerHttpErrorCode {
 impl RemoteServerHttpErrorCode {
     fn from_wire(status: StatusCode, code: &str) -> Option<Self> {
         match (status, code) {
+            (StatusCode::CONFLICT, "project_plugin_trust_changed") => {
+                Some(Self::ProjectPluginTrustChanged)
+            }
             (StatusCode::CONFLICT, "session_already_exists") => Some(Self::SessionAlreadyExists),
             (StatusCode::BAD_REQUEST, "session_import_invalid") => Some(Self::SessionImportInvalid),
             (StatusCode::CONFLICT, "session_retired") => Some(Self::SessionRetired),
@@ -147,6 +152,7 @@ impl RemoteServerHttpErrorCode {
     /// The stable JSON/HTTP header spelling of this error code.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ProjectPluginTrustChanged => "project_plugin_trust_changed",
             Self::SessionAlreadyExists => "session_already_exists",
             Self::SessionImportInvalid => "session_import_invalid",
             Self::SessionRetired => "session_retired",
@@ -395,6 +401,24 @@ impl RemoteServerClient {
         self.get_json(self.http.get(url))
             .await
             .context("complete paths on the Vanora Core host")
+    }
+
+    pub async fn project_plugin_trust(&self, session_id: &str) -> Result<ProjectPluginTrust> {
+        let url = self.endpoint(&["v2", "sessions", session_id, "project-plugin-trust"])?;
+        self.get_json(self.http.get(url))
+            .await
+            .context("read Core project plugin trust")
+    }
+
+    pub async fn update_project_plugin_trust(
+        &self,
+        session_id: &str,
+        update: &ProjectPluginTrustUpdate,
+    ) -> Result<usize> {
+        let url = self.endpoint(&["v2", "sessions", session_id, "project-plugin-trust"])?;
+        self.get_json(self.http.put(url).json(update))
+            .await
+            .context("save Core project plugin trust")
     }
 
     /// Archive a session using the server's owner bearer token.

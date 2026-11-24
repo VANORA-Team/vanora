@@ -822,6 +822,32 @@ fn trust_command_opens_the_picker_without_saving() {
 }
 
 #[test]
+fn remote_project_plugin_trust_reuses_the_picker_and_submits_the_review() {
+    let mut app = test_app();
+    app.remote_access = Some(RemoteAccess::Owner);
+    let snapshot = vanora_protocol::ProjectPluginTrust {
+        workspace: "/core/workspace".to_owned(),
+        plugins: vec![("demo".to_owned(), "sha256:host".to_owned())],
+        trusted: BTreeMap::new(),
+    };
+    app.handle_worker_event(UiEvent::RemoteProjectPluginTrustLoaded(
+        Ok(snapshot.clone()),
+    ));
+    let picker = app
+        .trust_picker
+        .as_mut()
+        .expect("same project trust picker opens");
+    assert_eq!(picker.workspace, PathBuf::from(&snapshot.workspace));
+    picker.selected = 0;
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80),
+        Action::SaveRemoteProjectPluginTrust(update)
+            if update.workspace == snapshot.workspace && update.reviewed == snapshot.plugins && update.trusted
+    ));
+    assert!(app.trust_picker.is_none());
+}
+
+#[test]
 fn trust_command_trust_option_saves_every_project_hash() {
     let workspace = tempfile::tempdir().unwrap();
     write_test_project_plugin(workspace.path(), "demo");

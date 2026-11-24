@@ -3248,32 +3248,84 @@ pub(crate) fn handle_tui_trust_command(app: &mut App, settings_path: &Path, prom
         clear_submitted_command(app, prompt);
         return true;
     };
-    match vanora_core::plugins::project_plugin_hashes(workspace) {
-        Ok(plugins) if plugins.is_empty() => {
-            app.status = "No project plugins to trust".to_owned();
-        }
-        Ok(plugins) => match preferences::trusted_plugin_hashes(settings_path) {
-            Ok(trusted) => {
-                app.trust_picker =
-                    Some(TrustPicker::new(workspace.to_path_buf(), plugins, &trusted));
-                app.scroll_from_bottom = 0;
-            }
-            Err(error) => {
-                app.status = format!(
-                    "Could not read project trust: {}",
-                    sanitize_terminal_text(&format!("{error:#}"))
-                );
-            }
-        },
+    let workspace = workspace.to_path_buf();
+    match vanora_core::plugins::project_plugin_trust(&workspace, settings_path) {
+        Ok(snapshot) => open_project_plugin_trust_picker(app, workspace, snapshot),
         Err(error) => {
             app.status = format!(
-                "Could not hash project plugins: {}",
+                "Could not read project trust: {}",
                 sanitize_terminal_text(&format!("{error:#}"))
             );
         }
     }
     clear_submitted_command(app, prompt);
     true
+}
+
+pub(crate) fn open_project_plugin_trust_picker(
+    app: &mut App,
+    workspace: PathBuf,
+    snapshot: vanora_protocol::ProjectPluginTrust,
+) {
+    if snapshot.plugins.is_empty() {
+        app.status = "No project plugins to trust".to_owned();
+        return;
+    }
+    app.trust_picker = Some(TrustPicker::new(
+        workspace,
+        snapshot.plugins,
+        &snapshot.trusted,
+    ));
+    app.scroll_from_bottom = 0;
+}
+
+pub(crate) fn request_remote_project_plugin_trust(
+    tab: &mut Tab,
+    client: &RemoteServerClient,
+    update: Option<vanora_protocol::ProjectPluginTrustUpdate>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let Some(session_id) = tab.remote_session_id.clone() else {
+        tab.app.status = "Core session is unavailable".to_owned();
+        return;
+    };
+    tab.app.status = if update.is_some() {
+        "Saving Core project trust…".to_owned()
+    } else {
+        "Reading Core project trust…".to_owned()
+    };
+    let tab_id = tab.id;
+    let client = client.clone();
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let event = if let Some(update) = update {
+            let result = client
+                .update_project_plugin_trust(&session_id, &update)
+                .await
+                .map_err(|error| {
+                    if error
+                        .downcast_ref::<vanora_client::RemoteServerHttpError>()
+                        .and_then(|error| error.code())
+                        == Some(vanora_client::RemoteServerHttpErrorCode::ProjectPluginTrustChanged)
+                    {
+                        "Core project plugins changed. Open /trust to review them again".to_owned()
+                    } else {
+                        format!("{error:#}")
+                    }
+                });
+            UiEvent::RemoteProjectPluginTrustSaved {
+                trusted: update.trusted,
+                result,
+            }
+        } else {
+            let result = client
+                .project_plugin_trust(&session_id)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            UiEvent::RemoteProjectPluginTrustLoaded(result)
+        };
+        let _ = event_tx.send((tab_id, event));
+    });
 }
 
 const SANDBOX_USAGE: &str =

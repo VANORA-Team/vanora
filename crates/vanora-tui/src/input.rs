@@ -3103,6 +3103,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::Home => picker.selected = 0,
             KeyCode::End => picker.selected = TRUST_PICKER_OPTIONS.len() - 1,
             KeyCode::Enter => {
+                if app.remote_access.is_some() {
+                    app.scroll_from_bottom = 0;
+                    return Action::SaveRemoteProjectPluginTrust(picker.update());
+                }
                 match picker.save(&theme::settings_path()) {
                     Ok(status) => app.status = status,
                     Err(error) => {

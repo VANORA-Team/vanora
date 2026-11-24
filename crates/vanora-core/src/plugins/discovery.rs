@@ -300,6 +300,12 @@ pub fn project_plugin_hashes(workspace: &Path) -> PluginResult<Vec<(String, Stri
     project_plugin_hashes_with(workspace, compute_plugin_hash)
 }
 
+pub(super) fn project_plugin_hashes_uncached(
+    workspace: &Path,
+) -> PluginResult<Vec<(String, String)>> {
+    project_plugin_hashes_with(workspace, compute_plugin_hash_uncached)
+}
+
 fn project_plugin_hashes_with(
     workspace: &Path,
     hash: impl Fn(&Path) -> PluginResult<String>,

@@ -883,14 +883,30 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "trust",
         "Save project trust decision for future sessions",
         "",
-        Session(|ctx, prompt, _| {
-            handle_tui_trust_command(
-                &mut ctx.tabs[ctx.active_tab].app,
-                &theme::settings_path(),
-                prompt,
-            )
+        Session(|ctx, prompt, argument| {
+            let tab = &mut ctx.tabs[ctx.active_tab];
+            match ctx.mode {
+                SessionMode::Local(_) => {
+                    handle_tui_trust_command(&mut tab.app, &theme::settings_path(), prompt)
+                }
+                SessionMode::Remote(remote) => {
+                    if argument.trim().is_empty() {
+                        request_remote_project_plugin_trust(
+                            tab,
+                            &remote.client,
+                            None,
+                            ctx.event_tx,
+                        );
+                    } else {
+                        tab.app.status = "Use /trust without arguments".to_owned();
+                    }
+                    clear_submitted_command(&mut tab.app, prompt);
+                    true
+                }
+            }
         }),
-    ),
+    )
+    .requires_host_access(),
     Command::new(
         "usage",
         "Show the session's tokens, cache, token speed and spend",

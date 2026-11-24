@@ -427,6 +427,33 @@ impl App {
                     }
                 }
             }
+            UiEvent::RemoteProjectPluginTrustLoaded(result) => match result {
+                Ok(snapshot) => {
+                    self.status.clear();
+                    let workspace = PathBuf::from(&snapshot.workspace);
+                    open_project_plugin_trust_picker(self, workspace, snapshot);
+                }
+                Err(error) => {
+                    self.status = format!(
+                        "Could not read Core project trust · {}",
+                        sanitize_terminal_text(&error)
+                    );
+                }
+            },
+            UiEvent::RemoteProjectPluginTrustSaved { trusted, result } => {
+                self.status = match result {
+                    Ok(count) => {
+                        let label = if trusted { "Trusted" } else { "Untrusted" };
+                        format!(
+                            "{label} {count} Core project plugin(s) · restart the Core to refresh startup plugins"
+                        )
+                    }
+                    Err(error) => format!(
+                        "Could not save Core project trust · {}",
+                        sanitize_terminal_text(&error)
+                    ),
+                };
+            }
             UiEvent::RemoteWorkspaceReloadFinished(result) => match result {
                 Ok(result) => {
                     self.prompt_resource_items =

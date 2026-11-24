@@ -379,28 +379,32 @@ impl TrustPicker {
 
     /// Save the selected option and return the receipt for the status row.
     pub(crate) fn save(&self, settings_path: &Path) -> Result<String> {
-        if self.selected == 0 {
-            let hashes = self
+        let update = self.update();
+        let count = vanora_core::plugins::update_project_plugin_trust(
+            &self.workspace,
+            settings_path,
+            &update.reviewed,
+            update.trusted,
+        )?;
+        let label = if update.trusted {
+            "Trusted"
+        } else {
+            "Untrusted"
+        };
+        Ok(format!(
+            "{label} {count} project plugin(s) for future sessions"
+        ))
+    }
+
+    pub(crate) fn update(&self) -> vanora_protocol::ProjectPluginTrustUpdate {
+        vanora_protocol::ProjectPluginTrustUpdate {
+            workspace: self.workspace.to_string_lossy().into_owned(),
+            reviewed: self
                 .plugins
                 .iter()
                 .map(|plugin| (plugin.name.clone(), plugin.hash.clone()))
-                .collect::<Vec<_>>();
-            preferences::merge_trusted_plugins(settings_path, &hashes)?;
-            Ok(format!(
-                "Trusted {} project plugin(s) for future sessions",
-                hashes.len()
-            ))
-        } else {
-            let names = self
-                .plugins
-                .iter()
-                .map(|plugin| plugin.name.clone())
-                .collect::<Vec<_>>();
-            preferences::remove_trusted_plugins(settings_path, &names)?;
-            Ok(format!(
-                "Untrusted {} project plugin(s) for future sessions",
-                names.len()
-            ))
+                .collect(),
+            trusted: self.selected == 0,
         }
     }
 }
