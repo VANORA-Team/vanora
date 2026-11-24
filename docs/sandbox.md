@@ -14,7 +14,9 @@ mechanisms each operating system offers:
 
 When the sandbox cannot start, Vanora runs commands with the local executor
 instead, under the session's approval rules. `vanora sandbox status` (or
-`/sandbox` in the TUI) says which case applies and what fixes it.
+`/sandbox` in the TUI) checks the host against the configured default mode and
+reports how to fix known startup failures. A session can use a different mode
+through its permission preset or explicit overrides.
 
 ## Permissions
 
@@ -76,7 +78,7 @@ is unset.
 | --- | --- | --- |
 | `enabled` | `true` | `false` runs commands with the local executor. |
 | `mode` | `workspace-write` | `workspace-write`, `read-only` or `danger-full-access`. The session's sandbox mode chooses the mode in effect; a permission preset expands into it. |
-| `networkAccess` | `false` | Whether sandboxed commands may reach the network. |
+| `networkAccess` | `false` | Request network access for sandboxed commands. The backend policy can require offline execution. |
 | `runnerPath` | | Linux: the `linux-sandbox-runner` to use (`VANORA_SANDBOX_RUNNER`). |
 | `toolRoots` | `[]` | Folders whose tools sandboxed commands may run. `~` expands to the home folder. |
 | `installRoot` | `C:\ProgramData\Vanora\Sandbox` | Windows: the machine-managed provisioning folder (`VANORA_SANDBOX_INSTALL_ROOT`). Never put it in a source checkout. |

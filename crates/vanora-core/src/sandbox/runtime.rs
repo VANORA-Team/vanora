@@ -1,4 +1,4 @@
-//! The Windows sandbox's service-side programs on disk.
+//! Shared runtime locations for the executor and sandbox administration.
 //!
 //! `vanora` talks to the broker service in-process through `agent-sandbox`.
 //! The service itself runs three programs that ship next to `vanora.exe`,
@@ -7,7 +7,12 @@
 //! as the sandbox account) and the provisioner (install, upgrade, removal and
 //! tool-root grants). Nothing is downloaded.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+use super::{SandboxSettings, windows::DEFAULT_PIPE_NAME};
 
 pub(crate) const WINDOWS_BROKER: &str = "sandbox-broker.exe";
 pub(crate) const WINDOWS_RUNNER: &str = "sandbox-runner.exe";
@@ -15,6 +20,67 @@ pub(crate) const WINDOWS_PROVISIONER: &str = "sandbox-provisioner.exe";
 /// Every program the Windows service needs.
 pub(crate) const WINDOWS_PROGRAMS: [&str; 3] =
     [WINDOWS_BROKER, WINDOWS_RUNNER, WINDOWS_PROVISIONER];
+pub(crate) const LINUX_RUNNER: &str = "linux-sandbox-runner";
+
+/// Environment overrides shared by provisioning, status, and command execution.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Overrides {
+    pub(super) bin_dir: Option<PathBuf>,
+    pub(super) install_root: Option<PathBuf>,
+    pub(super) pipe: Option<String>,
+    pub(super) service: Option<String>,
+    pub(super) runner: Option<PathBuf>,
+}
+
+impl Overrides {
+    pub(super) fn from_environment() -> Self {
+        Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    pub(super) fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Self {
+        let text = |name: &str| {
+            var(name)
+                .and_then(|value| value.into_string().ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let path = |name: &str| text(name).map(PathBuf::from);
+        Self {
+            bin_dir: path("VANORA_SANDBOX_BIN_DIR"),
+            install_root: path("VANORA_SANDBOX_INSTALL_ROOT"),
+            pipe: text("VANORA_SANDBOX_PIPE"),
+            service: text("VANORA_SANDBOX_SERVICE"),
+            runner: var("VANORA_SANDBOX_RUNNER")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+        }
+    }
+
+    pub(super) fn pipe_name(&self, settings: &SandboxSettings) -> String {
+        self.pipe
+            .as_ref()
+            .or(settings.pipe_name.as_ref())
+            .map_or_else(|| DEFAULT_PIPE_NAME.to_owned(), Clone::clone)
+    }
+
+    pub(super) fn linux_runner(
+        &self,
+        settings: &SandboxSettings,
+        exe_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        self.runner
+            .as_ref()
+            .or(settings.runner_path.as_ref())
+            .cloned()
+            .or_else(|| exe_dir.map(|dir| dir.join(LINUX_RUNNER)))
+    }
+}
+
+pub(super) fn executable_directory() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+}
 
 /// The artifact name of this platform (`win32-x64`, `linux-x64`,
 /// `linux-arm64`), or `None` where the sandbox has no backend.

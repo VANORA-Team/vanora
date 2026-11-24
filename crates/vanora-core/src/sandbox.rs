@@ -52,6 +52,7 @@ const SESSION_TERMINATE_WAIT: Duration = Duration::from_secs(5);
 const SESSION_WRITE_WAIT: Duration = Duration::from_secs(5);
 
 use crate::permissions::SandboxMode;
+use runtime::Overrides;
 
 /// `~/.vanora/sandbox.json` as read by this executor.
 ///
@@ -187,26 +188,41 @@ pub struct SandboxExecutorConfig {
 
 impl SandboxExecutorConfig {
     pub fn from_environment(workspace_root: impl Into<PathBuf>) -> Result<Self> {
-        let paths = SandboxPaths::from_environment()?;
-        let (settings, _settings_file) = SandboxSettings::load_from_paths(&paths)?;
-        let runner = std::env::var_os("VANORA_SANDBOX_RUNNER")
-            .map(PathBuf::from)
-            .or_else(|| settings.runner_path.clone());
-        let workspace_root = workspace_root.into();
+        let (settings, _) = SandboxSettings::load()?;
+        Ok(Self::from_settings(
+            workspace_root.into(),
+            settings,
+            &Overrides::from_environment(),
+            runtime::executable_directory().as_deref(),
+        ))
+    }
+
+    fn from_settings(
+        workspace_root: PathBuf,
+        mut settings: SandboxSettings,
+        overrides: &Overrides,
+        exe_dir: Option<&Path>,
+    ) -> Self {
+        let runner = if cfg!(target_os = "linux") {
+            overrides.linux_runner(&settings, exe_dir)
+        } else {
+            None
+        };
         let git_safe_directories = if cfg!(windows) {
+            settings.pipe_name = Some(overrides.pipe_name(&settings));
             trusted_git_safe_directories(&workspace_root, &settings.git_trusted_folders)
         } else {
             Vec::new()
         };
-        Ok(Self {
+        Self {
             workspace_root,
             settings,
             runner,
             git_safe_directories,
-        })
+        }
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, mode: SandboxMode) -> Result<()> {
         if !self.workspace_root.is_absolute() {
             bail!(
                 "sandbox workspace must be an absolute path: {}",
@@ -214,12 +230,16 @@ impl SandboxExecutorConfig {
             );
         }
         self.ensure_enabled()?;
-        if self.settings.mode == SandboxMode::DangerFullAccess {
+        if mode == SandboxMode::DangerFullAccess {
             bail!(
                 "sandbox mode `danger-full-access` does not isolate commands; use the local command executor instead"
             );
         }
-        if let Some(runner) = &self.runner {
+        #[cfg(target_os = "linux")]
+        {
+            let runner = self.runner.as_deref().context(
+                "cannot locate the sandbox runner; set runnerPath or VANORA_SANDBOX_RUNNER",
+            )?;
             if !runner.is_absolute() {
                 bail!("sandbox runner path must be absolute: {}", runner.display());
             }
@@ -232,6 +252,11 @@ impl SandboxExecutorConfig {
             if !metadata.is_file() {
                 bail!("sandbox runner {} is not a file", runner.display());
             }
+            use std::os::unix::fs::PermissionsExt as _;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                bail!("sandbox runner {} is not executable", runner.display());
+            }
+            agent_sandbox::platform::namespaces_available().map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }
@@ -264,7 +289,6 @@ impl SandboxCommandExecutor {
     }
 
     pub fn with_config(config: SandboxExecutorConfig) -> Result<Self> {
-        config.validate()?;
         // Probe the platform backend once so a missing runner or unavailable
         // sandbox falls back to the local executor at session construction.
         build_sandbox(&config, config.settings.mode)?;
@@ -574,12 +598,13 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
 }
 
 fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sandbox> {
+    config.validate(mode)?;
     let mut sandbox = SandboxConfig::new(sandbox_path(&config.workspace_root))
         .read_only(mode == SandboxMode::ReadOnly);
     if let Some(runner) = &config.runner {
         sandbox = sandbox.runner(runner);
     }
-    if let Some(pipe) = broker_pipe(&config.settings) {
+    if let Some(pipe) = &config.settings.pipe_name {
         sandbox = sandbox.broker_pipe(pipe);
     }
     Sandbox::open(sandbox).map_err(|error| host_error("cannot open the OS sandbox", error))
@@ -648,16 +673,6 @@ fn start_error(error: HostError) -> anyhow::Error {
         );
     }
     host_error("cannot start the sandboxed command", error)
-}
-
-/// The Windows broker pipe to connect to instead of the default
-/// installation's: `VANORA_SANDBOX_PIPE`, then `pipeName`.
-fn broker_pipe(settings: &SandboxSettings) -> Option<String> {
-    std::env::var("VANORA_SANDBOX_PIPE")
-        .ok()
-        .map(|pipe| pipe.trim().to_owned())
-        .filter(|pipe| !pipe.is_empty())
-        .or_else(|| settings.pipe_name.clone())
 }
 
 /// The user's home folder: `HOME`, or `USERPROFILE` when it is unset.
@@ -1473,6 +1488,7 @@ mod tests {
         assert_eq!(sandbox_path(&path), path);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn missing_runner_is_reported_by_the_constructor() {
         let dir = tempfile::tempdir().expect("tempdir");

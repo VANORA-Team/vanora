@@ -13,10 +13,7 @@
 //! `install` hands them to the provisioner, which stages its own copies.
 //! `VANORA_SANDBOX_BIN_DIR` names another folder holding them.
 
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Map, Value};
@@ -26,8 +23,10 @@ pub use super::windows::{
     ProvisionOperation as InstallOperation, ServiceState, ToolRootSuggestion, ToolRootSync,
 };
 use super::{
-    SandboxPaths, SandboxSettings,
-    runtime::{self, WINDOWS_BROKER, WINDOWS_PROGRAMS, WINDOWS_PROVISIONER, WINDOWS_RUNNER},
+    SandboxExecutorConfig, SandboxPaths, SandboxSettings,
+    runtime::{
+        self, Overrides, WINDOWS_BROKER, WINDOWS_PROGRAMS, WINDOWS_PROVISIONER, WINDOWS_RUNNER,
+    },
     windows::{self, ProvisionPaths},
 };
 use crate::permissions::SandboxMode;
@@ -35,7 +34,6 @@ use crate::permissions::SandboxMode;
 /// Every folder that may hold a tool-root grant, so later syncs and the
 /// uninstall can revoke it. The provisioner protects the folder it is in.
 const TOOL_ROOTS_RECORD_FILE: &str = "sandbox-tool-roots.json";
-const LINUX_RUNNER: &str = "linux-sandbox-runner";
 
 impl InstallOperation {
     /// The operation a subcommand names: `install`, `reinstall` or `upgrade`.
@@ -53,35 +51,6 @@ impl InstallOperation {
             Self::Install => "install",
             Self::Reinstall => "reinstall",
             Self::Upgrade => "upgrade",
-        }
-    }
-}
-
-/// The settings that environment variables override, read once.
-#[derive(Clone, Debug, Default)]
-struct Overrides {
-    bin_dir: Option<PathBuf>,
-    install_root: Option<PathBuf>,
-    pipe: Option<String>,
-    service: Option<String>,
-    runner: Option<PathBuf>,
-}
-
-impl Overrides {
-    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Self {
-        let text = |name: &str| {
-            var(name)
-                .and_then(|value| value.into_string().ok())
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
-        let path = |name: &str| text(name).map(PathBuf::from);
-        Self {
-            bin_dir: path("VANORA_SANDBOX_BIN_DIR"),
-            install_root: path("VANORA_SANDBOX_INSTALL_ROOT"),
-            pipe: text("VANORA_SANDBOX_PIPE"),
-            service: text("VANORA_SANDBOX_SERVICE"),
-            runner: path("VANORA_SANDBOX_RUNNER"),
         }
     }
 }
@@ -150,7 +119,7 @@ fn code(text: &str) -> String {
 }
 
 impl SandboxStatus {
-    /// Whether shell commands run in the sandbox.
+    /// Whether the host sandbox passes the checks for the configured mode.
     pub fn is_ready(&self) -> bool {
         self.problem.is_none() && self.enabled && self.mode != SandboxMode::DangerFullAccess
     }
@@ -166,7 +135,7 @@ impl SandboxStatus {
         if self.mode == SandboxMode::DangerFullAccess {
             return "Sandbox off (danger-full-access)".to_owned();
         }
-        format!("Sandbox ready ({})", self.mode)
+        format!("Sandbox available (configured mode: {})", self.mode)
     }
 
     fn rows(&self) -> Vec<(&'static str, String)> {
@@ -189,11 +158,11 @@ impl SandboxStatus {
                 "Enabled",
                 if self.enabled { "yes" } else { "no" }.to_owned(),
             ),
-            ("Mode", self.mode.to_string()),
+            ("Configured mode", self.mode.to_string()),
             (
-                "Network",
+                "Network request",
                 if self.network_access {
-                    "allowed"
+                    "access requested"
                 } else {
                     "off"
                 }
@@ -279,7 +248,7 @@ impl SandboxStatus {
         if !self.enabled || self.mode == SandboxMode::DangerFullAccess {
             return "Off: shell commands run with your normal permissions.".to_owned();
         }
-        "Ready: shell commands run in the sandbox.".to_owned()
+        "Host sandbox checks passed for the configured mode.".to_owned()
     }
 
     /// The status as a Markdown table. `command` is how the user runs
@@ -395,10 +364,8 @@ impl SandboxAdmin {
             settings,
             settings_file,
             paths,
-            overrides: Overrides::from_vars(|name| std::env::var_os(name)),
-            exe_dir: std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf)),
+            overrides: Overrides::from_environment(),
+            exe_dir: runtime::executable_directory(),
         })
     }
 
@@ -428,11 +395,7 @@ impl SandboxAdmin {
     }
 
     fn pipe_name(&self) -> String {
-        self.overrides
-            .pipe
-            .clone()
-            .or_else(|| self.settings.pipe_name.clone())
-            .unwrap_or_else(|| windows::DEFAULT_PIPE_NAME.to_owned())
+        self.overrides.pipe_name(&self.settings)
     }
 
     fn record_path(&self) -> PathBuf {
@@ -495,7 +458,7 @@ impl SandboxAdmin {
         if cfg!(windows) {
             self.windows_status(workspace, &mut status).await;
         } else if cfg!(target_os = "linux") {
-            self.linux_status(&mut status);
+            self.linux_status(workspace, &mut status).await;
         } else {
             status.problem = Some(Problem::new(
                 "the OS sandbox is available only on Windows and Linux",
@@ -560,32 +523,42 @@ impl SandboxAdmin {
         status.problem = problem;
     }
 
-    fn linux_status(&self, status: &mut SandboxStatus) {
-        let configured = self
-            .overrides
-            .runner
-            .clone()
-            .or_else(|| self.settings.runner_path.clone());
-        let runner = configured.clone().or_else(|| {
-            self.exe_dir
-                .as_ref()
-                .map(|dir| dir.join(LINUX_RUNNER))
-                .filter(|path| path.is_file())
-        });
-        status.programs = match &runner {
+    async fn linux_status(&self, workspace: &Path, status: &mut SandboxStatus) {
+        let workspace = match std::path::absolute(workspace) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                status.problem = Some(Problem::new(
+                    format!("resolve sandbox workspace: {error}"),
+                    None,
+                ));
+                return;
+            }
+        };
+        let config = SandboxExecutorConfig::from_settings(
+            workspace,
+            self.settings.clone(),
+            &self.overrides,
+            self.exe_dir.as_deref(),
+        );
+        status.programs = match &config.runner {
             Some(path) if path.is_file() => RuntimeStatus::Installed,
             _ => RuntimeStatus::Missing,
         };
-        if let Some(path) = configured.filter(|path| !path.is_file()) {
-            status.problem = Some(Problem::new(
-                format!(
-                    "the configured sandbox runner {} does not exist",
-                    path.display()
-                ),
-                None,
-            ));
+        status.programs_path = config.runner.clone();
+        if status.enabled && status.mode != SandboxMode::DangerFullAccess {
+            let mode = status.mode;
+            // Opening the backend runs recovery on its state directory. Check readiness
+            // with the executor's preflight so status does not open a workspace.
+            let result = tokio::task::spawn_blocking(move || config.validate(mode)).await;
+            status.problem = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(Problem::new(format!("{error:#}"), None)),
+                Err(error) => Some(Problem::new(
+                    format!("sandbox probe task failed: {error}"),
+                    None,
+                )),
+            };
         }
-        status.programs_path = runner;
     }
 
     /// Installs, reinstalls or upgrades the Windows broker service with the
@@ -1004,14 +977,20 @@ mod tests {
     fn status_reports_say_what_fixes_the_sandbox() {
         let ready = status_with(None);
         assert!(ready.is_ready());
-        assert_eq!(ready.headline(), "Sandbox ready (workspace-write)");
+        assert_eq!(
+            ready.headline(),
+            "Sandbox available (configured mode: workspace-write)"
+        );
         let markdown = ready.to_markdown("/sandbox");
         assert!(
             markdown.contains("| Service | `Svc` · running |"),
             "{markdown}"
         );
         assert!(markdown.contains("a\\|b"), "{markdown}");
-        assert!(markdown.contains("Ready"), "{markdown}");
+        assert!(
+            markdown.contains("Host sandbox checks passed"),
+            "{markdown}"
+        );
 
         let missing = status_with(Some(Problem::new(
             "sandbox service Svc is not installed",
@@ -1024,6 +1003,35 @@ mod tests {
             "{text}"
         );
         assert!(missing.headline().starts_with("Sandbox unavailable"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_status_and_executor_reject_a_missing_or_non_executable_runner() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut admin = admin_in(directory.path(), "{}");
+        admin.exe_dir = Some(directory.path().to_owned());
+        let runner = directory.path().join(runtime::LINUX_RUNNER);
+
+        for message in ["not usable", "not executable"] {
+            let status = admin.status(directory.path()).await;
+            assert_eq!(status.programs_path.as_deref(), Some(runner.as_path()));
+            assert!(!status.is_ready());
+            let problem = status.problem.expect("the runner failed preflight");
+            assert!(problem.reason.contains(message), "{problem:?}");
+
+            let config = SandboxExecutorConfig::from_settings(
+                directory.path().to_owned(),
+                admin.settings.clone(),
+                &admin.overrides,
+                admin.exe_dir.as_deref(),
+            );
+            let error = super::super::SandboxCommandExecutor::with_config(config)
+                .expect_err("the same runner must fail executor construction");
+            assert_eq!(problem.reason, format!("{error:#}"));
+            std::fs::write(&runner, b"runner")?;
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
