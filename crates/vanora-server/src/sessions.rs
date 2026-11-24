@@ -1119,10 +1119,28 @@ impl SessionManager {
 
     async fn start_config(&self) -> Result<SessionStartConfig> {
         let mut config = self.base_run_config();
+        let mut defaults = self.session_defaults;
         if self.refresh_provider_auth {
-            config.refresh_provider_auth().await?;
+            if vanora_core::is_signed_out_model(config.provider.id(), &config.model) {
+                if config.select_model_after_sign_in(&self.settings).await? {
+                    defaults = self
+                        .settings
+                        .session_defaults_for_model(config.provider.id(), &config.model);
+                    if config.thinking_selection == ThinkingSelection::Unspecified {
+                        config.thinking_selection = self
+                            .settings
+                            .default_thinking_selection_for_model(
+                                config.provider.id(),
+                                &config.model,
+                            )
+                            .unwrap_or(ThinkingSelection::Unspecified);
+                    }
+                }
+            } else {
+                config.refresh_provider_auth().await?;
+            }
         }
-        Ok(config.with_session_defaults(self.session_defaults))
+        Ok(config.with_session_defaults(defaults))
     }
 
     pub(crate) fn register(&self, agent: AgentSession) -> Result<SessionHandle> {

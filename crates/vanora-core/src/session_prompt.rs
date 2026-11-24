@@ -317,6 +317,10 @@ impl AgentSession {
         // once and its future stays `Send` for spawned sessions.
         F: FnMut(AgentEvent) -> Result<()> + Send,
     {
+        let (provider, _, model) = self.provider.history_identity();
+        if crate::is_signed_out_model(provider, model) {
+            anyhow::bail!("No model is selected. Sign in to a provider and select a model first.");
+        }
         // Model goal actions may create state the session cannot persist (an
         // ephemeral --no-session run) or exceed a configured budget cap.
         self.goal.policy = GoalPolicy {

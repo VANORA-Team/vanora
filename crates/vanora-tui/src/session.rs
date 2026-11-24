@@ -874,29 +874,11 @@ pub(crate) fn default_model_identity(value: &str) -> Option<(Option<&str>, &str)
 }
 
 /// The footer's model label while no provider is signed in, as Pi shows it.
-pub(crate) const SIGNED_OUT_MODEL_LABEL: &str = "no-model";
+pub(crate) const SIGNED_OUT_MODEL_LABEL: &str = vanora_core::SIGNED_OUT_MODEL_ID;
 
 /// What a signed-out tab says when it opens and when it holds a prompt back.
 pub(crate) const SIGNED_OUT_STATUS: &str =
     "Not signed in · run /login to sign in to a provider, or set a provider API key and restart";
-
-/// The provider a signed-out session is created on. Its chat API accepts a client without a
-/// credential, so the session can exist before any login.
-const SIGNED_OUT_PROVIDER: &str = "anthropic";
-
-/// The model id a signed-out session is created with. It names no catalog model, so it never
-/// equals a model a login makes available: switching to any real model after `/login` replaces
-/// the session's credential-less provider client instead of keeping it as the same model.
-const SIGNED_OUT_MODEL: &str = "no-model";
-
-/// The provider and model a TUI with no signed-in provider starts its sessions on. Prompts are
-/// held back while a tab uses it, so no request ever reaches the provider with it.
-pub(crate) fn signed_out_placeholder_model() -> Result<(ProviderKind, String)> {
-    Ok((
-        SIGNED_OUT_PROVIDER.parse::<ProviderKind>()?,
-        SIGNED_OUT_MODEL.to_owned(),
-    ))
-}
 
 /// Prefer the configured `defaultModel` over Pi's initial-model pick when it names an
 /// authenticated model. A bare model ID keeps the provider Pi's resolver selected.

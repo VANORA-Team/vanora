@@ -505,7 +505,7 @@ async fn run_with_args(
                 // Nothing is signed in yet: open the TUI anyway so `/login` can fix that.
                 None => {
                     signed_out = true;
-                    let (provider, model) = signed_out_placeholder_model()?;
+                    let (provider, model) = vanora_core::signed_out_placeholder_model()?;
                     (
                         provider,
                         model,
@@ -1006,6 +1006,14 @@ async fn run_with_args(
         for tab in &mut tabs {
             let login_open = tab.app.login.is_some() || crate::im_setup::is_animating(&tab.app);
             login::poll(&mut tab.app);
+            if tab.app.state == RunState::Editing
+                && !tab.app.has_pending_session_operation()
+                && tab.app.current_interaction().is_none()
+                && let Some(model) = tab.app.pending_login_model.take()
+            {
+                select_tui_model(&mut tab.app, &tab.setting_tx, &model, ModelSpeed::Standard);
+                changed = true;
+            }
             if crate::im_setup::poll(&mut tab.app) {
                 changed = true;
             }
@@ -1428,6 +1436,9 @@ async fn run_with_args(
                             } else if tabs[active_tab].app.is_view_only() {
                                 tabs[active_tab].app.status =
                                     "View-only guest · prompts are disabled".to_owned();
+                            } else if tabs[active_tab].app.needs_login {
+                                let app = &mut tabs[active_tab].app;
+                                app.status = app.signed_out_status().to_owned();
                             } else if tabs[active_tab].app.state == RunState::Running {
                                 tabs[active_tab].app.status =
                                     "While running, use /steer <message> or /follow-up <message>"

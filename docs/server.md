@@ -140,9 +140,12 @@ Core machine. Prepare those credentials on the host first.
 
 Credential changes apply to newly started workers. Active sessions retain
 the credentials they already loaded. Environment variables and explicit
-server startup credentials still apply to new sessions. To start a Core
-before signing in, select the startup provider and model explicitly with
-`--provider` and `--model`.
+server startup credentials still apply to new sessions.
+
+On a host with no authenticated providers, `vanora remote-control start --lan`
+can start with an unconfigured session. Pair from your TUI and complete the login
+panel to choose a model. Explicit startup provider and model choices retain their
+normal validation.
 
 ### Keep a host online in the background
 

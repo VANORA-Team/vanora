@@ -886,8 +886,15 @@ async fn run_agent(
     }
     let user_config_dir = user_config_dir()?;
     let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
-    let mut config =
-        build_run_config(&args.runtime, &settings, &user_config_dir, relay.is_none()).await?;
+    let mut config = build_run_config(
+        &args.runtime,
+        &settings,
+        &user_config_dir,
+        RunConfigMode::Headless {
+            load_mcp: relay.is_none(),
+        },
+    )
+    .await?;
     refresh_model_catalog_for_run_config(&config).await;
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
 
@@ -1640,7 +1647,13 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     }
     let plugin_manager = Arc::new(plugin_manager);
     vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
-    let mut config = build_run_config(&args.runtime, &settings, &user_config_dir, true).await?;
+    let mut config = build_run_config(
+        &args.runtime,
+        &settings,
+        &user_config_dir,
+        RunConfigMode::CoreHost,
+    )
+    .await?;
     // The Vertex client resolves non-explicit project and location from each
     // worker's provider environment, including credentials added after startup.
     if config.provider.id() == "google-vertex" {
@@ -1913,11 +1926,17 @@ fn validate_session_name(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum RunConfigMode {
+    Headless { load_mcp: bool },
+    CoreHost,
+}
+
 async fn build_run_config(
     args: &RuntimeArgs,
     settings: &VanoraSettings,
     user_config_dir: &Path,
-    load_mcp: bool,
+    mode: RunConfigMode,
 ) -> Result<RunConfig> {
     let tool_dir = args.tool_dir();
     let model_config = ModelConfig::load_default()?;
@@ -1966,40 +1985,44 @@ async fn build_run_config(
             Some(&model_config),
         )
         .await?;
-        let preferred = settings
-            .default_provider
-            .as_deref()
-            .zip(settings.default_model.as_deref())
-            .and_then(|(provider_id, model_id)| {
-                let provider = candidates
-                    .iter()
-                    .find(|entry| entry.provider.id() == provider_id)?;
-                let model = provider.models.iter().find(|model| model.id == model_id)?;
-                Some((provider, model))
-            });
-        let (selected_provider, selected_model) = preferred
-            .or_else(|| vanora_core::select_configured_chat_model(&candidates))
-            .with_context(|| {
+        match vanora_core::select_host_chat_model(&candidates, settings) {
+            Some((selected_provider, selected_model)) => {
+                let auth = vanora_core::apply_configured_model_auth(
+                    &selected_provider.provider,
+                    &selected_model.id,
+                    selected_provider.auth.clone(),
+                )
+                .await?;
+                (
+                    selected_provider.provider.clone(),
+                    selected_model.id.clone(),
+                    auth,
+                )
+            }
+            None if matches!(mode, RunConfigMode::CoreHost)
+                && requested_provider.is_none()
+                && args.api.is_none()
+                && env::var_os("VANORA_API_KEY").is_none() =>
+            {
+                let (provider, model) = vanora_core::signed_out_placeholder_model()?;
+                (
+                    provider,
+                    model,
+                    vanora_core::ResolvedProviderAuth::default(),
+                )
+            }
+            None => {
                 if let Some(requested_provider) = &requested_provider {
-                    format!(
+                    bail!(
                         "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
                         requested_provider.id()
-                    )
-                } else {
-                    "no authenticated provider chat model is available; run vanora in a terminal and sign in with /login, set a provider API key, or pass --provider and --model".to_owned()
+                    );
                 }
-            })?;
-        let auth = vanora_core::apply_configured_model_auth(
-            &selected_provider.provider,
-            &selected_model.id,
-            selected_provider.auth.clone(),
-        )
-        .await?;
-        (
-            selected_provider.provider.clone(),
-            selected_model.id.clone(),
-            auth,
-        )
+                bail!(
+                    "no authenticated provider chat model is available; run vanora in a terminal and sign in with /login, set a provider API key, or pass --provider and --model"
+                );
+            }
+        }
     };
     let base_url = args.base_url.clone().or(auth.base_url);
     let api_key = auth.api_key;
@@ -2111,10 +2134,9 @@ async fn build_run_config(
         approval_policy: args.approval_policy,
         auto_review: args.auto_review.then_some(true),
         tool_execution_mode: ToolExecutionMode::Parallel,
-        mcp: if load_mcp {
-            McpConfig::load_for_project(&project_root)?
-        } else {
-            McpConfig::default()
+        mcp: match mode {
+            RunConfigMode::Headless { load_mcp: false } => McpConfig::default(),
+            _ => McpConfig::load_for_project(&project_root)?,
         },
         scoped_models,
         auto_resize_images: vanora_core::image_auto_resize_default_at(
@@ -2604,7 +2626,9 @@ fn apply_resumed_session_working_directory(
 /// Best-effort startup refresh for the selected built-in provider. Failures
 /// are reported by the shared helper and never block session creation.
 async fn refresh_model_catalog_for_run_config(config: &RunConfig) {
-    if !config.provider.is_builtin() {
+    if !config.provider.is_builtin()
+        || vanora_core::is_signed_out_model(config.provider.id(), &config.model)
+    {
         return;
     }
     vanora_core::refresh_provider_model_catalog(

@@ -744,6 +744,12 @@ fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<
     };
     app.status = match models {
         Ok(models) => {
+            if app.needs_login {
+                app.pending_login_model = models
+                    .iter()
+                    .find(|model| model.provider == outcome.provider_id)
+                    .map(|model| format!("{}/{}", model.provider, model.id));
+            }
             let count = models
                 .iter()
                 .filter(|model| model.provider == outcome.provider_id)
@@ -769,6 +775,12 @@ fn finish(app: &mut App, provider: &str, completion: LoginCompletion) {
         app.status = "Login finished without a credential".to_owned();
         return;
     };
+    if app.needs_login {
+        app.pending_login_model = completion
+            .models
+            .first()
+            .map(|model| format!("{}/{}", model.provider, model.id));
+    }
     let mut items = completion
         .models
         .iter()
@@ -2672,6 +2684,35 @@ mod tests {
             "/logout openai"
         ));
         assert_eq!(app.status, "Provider credentials require host access");
+    }
+
+    #[tokio::test]
+    async fn signed_out_remote_owner_can_open_login_and_a_grant_cannot() {
+        let placeholder =
+            serde_json::json!({"provider": "anthropic", "id": vanora_core::SIGNED_OUT_MODEL_ID});
+        let mut owner = App::new("Remote", None, "host model", String::new(), None);
+        owner.remote_access = Some(vanora_client::RemoteAccess::Owner);
+        owner.remote_provider_auth = Some(RemoteProviderAuth::new(
+            RemoteServerClient::new("http://127.0.0.1:1", "test-owner").unwrap(),
+            Default::default(),
+            Default::default(),
+        ));
+        owner.update_model_info(&placeholder);
+        assert!(owner.needs_login && owner.login.is_some());
+        handle_key(&mut owner, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        owner.update_model_info(&serde_json::json!({"provider": "openai", "id": "gpt-5"}));
+        assert!(!owner.needs_login);
+        assert_eq!(owner.current_model_value.as_deref(), Some("openai/gpt-5"));
+
+        let mut guest = App::new("Remote", None, "host model", String::new(), None);
+        guest.remote_access = Some(vanora_client::RemoteAccess::Grant {
+            grant_id: "guest".to_owned(),
+            session_id: "session".to_owned(),
+            permission: vanora_client::RemoteGrantPermission::Full,
+            expires_at_ms: None,
+        });
+        guest.update_model_info(&placeholder);
+        assert!(guest.needs_login && guest.login.is_none());
     }
 
     #[test]

@@ -781,6 +781,14 @@ impl App {
             || self.branch_picker.is_some()
     }
 
+    pub(crate) fn signed_out_status(&self) -> &'static str {
+        if self.remote_access.is_some() && self.remote_provider_auth.is_none() {
+            "No model selected · ask the Core host owner to sign in"
+        } else {
+            SIGNED_OUT_STATUS
+        }
+    }
+
     /// Put a tab whose session runs on the signed-out placeholder model into the signed-out
     /// state. With a model an earlier login in this TUI selected, the main loop switches the tab
     /// to it; otherwise the login panel opens so the first thing on screen is a way to sign in.
@@ -790,23 +798,36 @@ impl App {
         self.model_speed = None;
         self.current_model_value = None;
         self.thinking_autocomplete_items = prompt_model_thinking_items(false, None);
-        self.status = SIGNED_OUT_STATUS.to_owned();
+        self.status = self.signed_out_status().to_owned();
+        if self.remote_access.is_some() && self.remote_provider_auth.is_none() {
+            return;
+        }
         match login_model {
             Some(model) => self.pending_login_model = Some(model),
-            None => login::open(self),
+            None if self.login.is_none() => login::open(self),
+            None => {}
         }
     }
 
     pub(crate) fn update_model_info(&mut self, model_info: &serde_json::Value) {
-        // The placeholder model is not a model the user can chat with, so the footer, the model
-        // picker and the thinking levels keep the signed-out state until a real switch lands.
-        if self.needs_login {
-            return;
-        }
         let provider = model_info
             .get("provider")
             .and_then(serde_json::Value::as_str);
         let model = model_info.get("id").and_then(serde_json::Value::as_str);
+        if let Some((provider, model)) = provider.zip(model) {
+            if vanora_core::is_signed_out_model(provider, model) {
+                if !self.needs_login {
+                    let available = self
+                        .model_autocomplete_items
+                        .first()
+                        .map(|item| item.value.clone());
+                    self.enter_signed_out(available);
+                }
+                return;
+            }
+            self.needs_login = false;
+            self.pending_login_model = None;
+        }
         self.model_speed = match model_info
             .get("modelSpeed")
             .and_then(serde_json::Value::as_str)

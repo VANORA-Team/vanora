@@ -280,7 +280,75 @@ pub struct SessionStartConfig {
     pub(crate) defaults: SessionDefaults,
 }
 
+/// The model ID reserved for a Core that is waiting for its first provider.
+pub const SIGNED_OUT_MODEL_ID: &str = "no-model";
+const SIGNED_OUT_PROVIDER_ID: &str = "anthropic";
+
+/// Build an unconfigured session using a provider client that permits an empty key.
+pub fn signed_out_placeholder_model() -> anyhow::Result<(ProviderKind, String)> {
+    Ok((
+        SIGNED_OUT_PROVIDER_ID.parse()?,
+        SIGNED_OUT_MODEL_ID.to_owned(),
+    ))
+}
+
+/// Identify a session that can administer credentials before it has a model.
+pub fn is_signed_out_model(provider: &str, model: &str) -> bool {
+    provider == SIGNED_OUT_PROVIDER_ID && model == SIGNED_OUT_MODEL_ID
+}
+
+/// Prefer the host's configured default when it is available with current authentication.
+pub fn select_host_chat_model<'a>(
+    providers: &'a [crate::ConfiguredProviderModels],
+    settings: &crate::VanoraSettings,
+) -> Option<(&'a crate::ConfiguredProviderModels, &'a crate::ModelRecord)> {
+    let preferred = settings
+        .default_provider
+        .as_deref()
+        .zip(settings.default_model.as_deref())
+        .and_then(|(provider_id, model_id)| {
+            let provider = providers
+                .iter()
+                .find(|entry| entry.provider.id() == provider_id)?;
+            let model = provider.models.iter().find(|model| model.id == model_id)?;
+            Some((provider, model))
+        });
+    preferred.or_else(|| crate::select_configured_chat_model(providers))
+}
+
 impl RunConfig {
+    /// Resolve an authenticated startup model for a host originally started without credentials.
+    /// A host that still has no usable provider can continue accepting credential administration.
+    pub async fn select_model_after_sign_in(
+        &mut self,
+        settings: &crate::VanoraSettings,
+    ) -> anyhow::Result<bool> {
+        let model_config = crate::ModelConfig::load_default_shared()?;
+        let providers =
+            crate::configured_chat_models_with_config(None, None, None, None, Some(&model_config))
+                .await?;
+        let Some((provider, model)) = select_host_chat_model(&providers, settings) else {
+            return Ok(false);
+        };
+        let auth = crate::apply_configured_model_auth(
+            &provider.provider,
+            &model.id,
+            provider.auth.clone(),
+        )
+        .await?;
+        self.provider = provider.provider.clone();
+        self.model = model.id.clone();
+        self.api_key = auth.api_key;
+        self.base_url = auth.base_url;
+        self.google_cloud_project = None;
+        self.google_cloud_location = None;
+        self.request_options = crate::model_selection::merge_provider_request_options(
+            &self.request_options,
+            auth.request_options,
+        );
+        Ok(true)
+    }
+
     /// Refresh stored, environment, and model-configured authentication for a new worker.
     /// Callers' explicit endpoint and credential overrides take precedence.
     pub async fn refresh_provider_auth(&mut self) -> anyhow::Result<()> {

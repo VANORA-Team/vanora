@@ -12,6 +12,153 @@ use vanora_core::{EntryId, SessionId, SessionMetadata, SessionSnapshot, SessionS
 const PROVIDER: &str = "headless-session-fixture";
 const MODEL: &str = "fixture-model";
 
+#[tokio::test]
+async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_credentials() {
+    use vanora_client::RemoteServerClient;
+    use vanora_protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
+
+    struct Daemon<'a>(&'a TestProject);
+    impl Daemon<'_> {
+        fn command(&self) -> Command {
+            let mut command = self.0.binary_command();
+            command
+                .env("VANORA_DAEMON_FILE", self.0.0.join("daemon.json"))
+                .env("AWS_EC2_METADATA_DISABLED", "true");
+            command
+        }
+    }
+    impl Drop for Daemon<'_> {
+        fn drop(&mut self) {
+            let _ = self.command().args(["remote-control", "stop"]).output();
+        }
+    }
+
+    let project = TestProject::new();
+    let daemon = Daemon(&project);
+    let rejected = daemon
+        .command()
+        .args([
+            "remote-control",
+            "start",
+            "--listen",
+            "127.0.0.1:0",
+            "--provider",
+            "anthropic",
+            "--tool-dir",
+        ])
+        .arg(&project.0)
+        .output()
+        .expect("run explicit provider startup");
+    assert!(
+        !rejected.status.success(),
+        "an explicitly selected provider must have a model"
+    );
+    let output = daemon
+        .command()
+        .args([
+            "remote-control",
+            "start",
+            "--listen",
+            "127.0.0.1:0",
+            "--tool-dir",
+        ])
+        .arg(&project.0)
+        .output()
+        .expect("start remote control");
+    assert!(
+        output.status.success(),
+        "daemon failed to start: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let endpoint = vanora_core::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))
+        .expect("read endpoint")
+        .expect("published endpoint");
+    let owner =
+        RemoteServerClient::new(&endpoint.url, endpoint.token).expect("configure Core client");
+
+    let model = newly_created_remote_model(&owner).await;
+    assert_eq!(model["provider"], "anthropic");
+    assert_eq!(model["id"], vanora_core::SIGNED_OUT_MODEL_ID);
+    assert!(
+        owner
+            .list_sessions()
+            .await
+            .expect("list saved sessions")
+            .is_empty()
+    );
+
+    let mut login = owner
+        .login_provider("openai", LoginAuthType::ApiKey)
+        .await
+        .expect("start login");
+    let prompt = login.receive_event().await.expect("receive login prompt");
+    let ProviderAuthEvent::Prompt {
+        id,
+        prompt: LoginPrompt::Secret { .. },
+    } = prompt
+    else {
+        panic!("API key login must prompt for a masked answer");
+    };
+    login
+        .answer(id, "host-login-test-key".to_owned())
+        .await
+        .expect("submit fixture key");
+    let event = login.receive_event().await.expect("read login result");
+    assert!(
+        matches!(event, ProviderAuthEvent::LoggedIn { outcome } if outcome.provider_id == "openai")
+    );
+
+    let model = newly_created_remote_model(&owner).await;
+    assert_eq!(model["provider"], "openai");
+    assert_ne!(model["id"], vanora_core::SIGNED_OUT_MODEL_ID);
+    assert!(
+        owner
+            .logout_provider("openai")
+            .await
+            .expect("remove fixture key")
+    );
+
+    let model = newly_created_remote_model(&owner).await;
+    assert_eq!(model["id"], vanora_core::SIGNED_OUT_MODEL_ID);
+}
+
+async fn newly_created_remote_model(owner: &vanora_client::RemoteServerClient) -> Value {
+    use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+
+    let id = owner
+        .create_session()
+        .await
+        .expect("create a remote session");
+    let (mut writer, mut reader) = owner
+        .connect_session(&id)
+        .await
+        .expect("connect to the session")
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+            id: Some("model-state".to_owned()),
+        }))
+        .await
+        .expect("request model state");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = reader
+                .receive_record()
+                .await
+                .expect("read model state")
+                .expect("session still connected");
+            if let RpcOutputRecord::Response(response) = record
+                && response.id.as_deref() == Some("model-state")
+            {
+                assert!(response.success, "state request failed");
+                return response.data.expect("state result")["model"].clone();
+            }
+        }
+    })
+    .await
+    .expect("wait for model state")
+}
+
 #[test]
 fn lists_saved_sessions_without_provider_configuration() {
     let project = TestProject::new();
