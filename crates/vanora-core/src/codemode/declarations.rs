@@ -214,7 +214,7 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
 }
 
 const CODEMODE_DESCRIPTION_INTRO: &str = concat!(
-    "Run JavaScript that calls other tools. Call this tool with a JSON object whose `code` field is a string containing the JavaScript source (not a code fence). The source runs as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.\n",
+    "Run JavaScript in a sandbox to combine tool calls, filter or aggregate their output, or use one result to decide the next call. Call this tool with a JSON object whose `code` field is a string containing the JavaScript source (not a code fence). The source runs as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.\n",
     "- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n",
     "- Optional first line of `code`: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n",
     "- Optional `yield_time_ms`: return a running cell with a `cell_id` after that many milliseconds instead of waiting for completion. Use `codemode_wait` with the id to collect the final result, or `codemode_terminate` to cancel it.",

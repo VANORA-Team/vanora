@@ -472,16 +472,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent".to_owned(),
             description: concat!(
-                "Track outstanding deliverables across the conversation. When several substantial tasks are requested together or arrive in later steering turns, identify dependencies and delegate independent work early. ",
-                "Keep in-flight work active when a user adds an independent task. Redirect only the affected lane when the user changes it, and stop a lane when the user cancels it. ",
-                "Use one `tasks` batch for independent investigations or edits to disjoint paths so the subagents start together. ",
-                "Give each lane its deliverable and verification criteria, and set `owns` on writing lanes. ",
-                "Use `chain` for simple ordered handoffs and `workflow` for several stages with dependencies or fan-in. ",
-                "Use shared Team tasks when active independent sessions need ongoing coordination across turns. ",
-                "Handle trivial changes and tightly coupled same-file edits directly. ",
-                "Each run gets an isolated Git worktree unless the definition is read-only with isolation=none. ",
-                "Use task_list/task_get to collect results, task_stop to cancel, and send_message to steer. ",
-                "The parent reviews and integrates the results. Project-defined agents require confirmation; child agents cannot spawn agents."
+                "Delegate a bounded task to a subagent. Use list_agents to find a suitable role. ",
+                "Use one tasks batch for independent work with separate write scopes, or chain for ordered handoffs. ",
+                "Give each task its own deliverable and verification criteria. Set owns for edits. ",
+                "When you need the result before you can proceed, pass background: false. ",
+                "Background runs return a taskId for task_get, send_message, and task_stop. ",
+                "Keep working on independent steps while they run, then review and integrate the results. ",
+                "Runs use isolated Git worktrees unless the role is read-only with isolation=none. ",
+                "Project-defined roles require confirmation. Child agents cannot spawn agents."
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
@@ -509,14 +507,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_list".to_owned(),
-            description: "List subagent runs in this session.".to_owned(),
+            description: "List runs started in this session and their status. Use task_get with the taskId when you need a particular result.".to_owned(),
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "task_get".to_owned(),
-            description: "Get one subagent run by taskId, including its output.".to_owned(),
+            description: "Check a subagent run by taskId and read available output. A running status means the result is still pending. Continue independent work and check again when a step needs the result.".to_owned(),
             input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1}},"required":["taskId"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -530,7 +528,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_message".to_owned(),
-            description: "Queue steering or follow-up input. Use taskId for a running subagent, or session for an independent Team session. Defaults to steer for either target.".to_owned(),
+            description: "Queue input for a running subagent (taskId) or an independent Team session (session from team_session_list). Steer redirects at a turn boundary and is the default. Use follow_up for work that should follow the current task. An idle Team session reads messages on its next run.".to_owned(),
             input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"session":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"],"default":"steer"}},"required":["message"],"oneOf":[{"required":["taskId"]},{"required":["session"]}],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -579,7 +577,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "team_task_create".to_owned(),
-            description: "Create a shared task for multi-turn work across active independent Team sessions. Record dependencies with depends_on, use team_session_list to find teammates, and coordinate with send_message(session). Track ownership and completion with team_task_* tools. Use agent or workflow for bounded work inside one session.".to_owned(),
+            description: "Create a shared task for coordination across independent Team sessions. Use depends_on for prerequisite task IDs. Find teammates with team_session_list and coordinate through send_message with session. Teammates can claim ready tasks with team_task_claim and report completion with team_task_update.".to_owned(),
             input_schema: json!({"type":"object","properties":{"title":{"type":"string","minLength":1},"details":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -607,7 +605,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workflow".to_owned(),
-            description: "Coordinate several subagent stages in one session. Use parallel for independent lanes and pipeline or phase when later work depends on their results. Start with a single agent tasks batch for flat independent work. Scripts receive args and can use agent, parallel, pipeline, phase, and read-only file tools. Scripts cannot write files or run shell commands. start returns a run id for status, result, and cancel.".to_owned(),
+            description: "Run a multi-stage subagent workflow in this session. Use agent.tasks for a single independent batch or chain for a simple handoff. The workflow script receives args. Await parallel for independent calls and use pipeline to run a mapper in order. phase labels the output. The script has read-only file and web tools. Delegate edits to agents with explicit write scopes. If start yields, use its run_id with status, result, or cancel.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -644,7 +642,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode_wait".to_owned(),
-            description: "Wait for a background CodeMode cell started by codemode with `yield_time_ms`. Returns the final script result, or a running result with the output produced so far when the yield window expires. Use the `cell_id` from the running result.".to_owned(),
+            description: "Collect a background CodeMode result when you need it. Pass the cell_id returned by codemode in this session. If the wait expires, the cell keeps running and the response includes its output so far. Use codemode_terminate when its work is no longer needed.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -673,7 +671,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tool_search".to_owned(),
-            description: "Search deferred tool metadata with BM25 and expose matching tools for your next model call. Use this for MCP tools that were not included in the initial tool list. Newly loaded tools are not callable until the next model request.".to_owned(),
+            description: "Find an MCP tool when you know the action you need and its tool is missing from the current list. Describe the action or search by tool name. Matching tools can be called from the next model request. For a known MCP resource URI, use read_mcp_resource when available.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{

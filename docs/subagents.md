@@ -62,8 +62,8 @@ verification criteria, and disjoint ownership for edits. Use `chain` for simple
 ordered handoffs, or `workflow` when parallel stages feed a later stage.
 
 Use Team tasks when active independent sessions need to share ownership,
-dependencies, and updates over multiple turns. The top-level agent reviews
-and integrates the results from the lanes it starts.
+dependencies, and updates over multiple turns. The top-level agent advances independent work while delegated tasks run,
+then reviews and integrates their results when the work needs them.
 
 ## Team sessions
 
