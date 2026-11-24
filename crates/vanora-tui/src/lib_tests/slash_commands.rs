@@ -50,7 +50,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
-        model_autocomplete_items: Vec::new(),
+        model_catalog: RemoteModelCatalog::default(),
         keymap: keymap::KeymapCell::new(None),
     }));
     let (event_tx, _) = mpsc::unbounded_channel();

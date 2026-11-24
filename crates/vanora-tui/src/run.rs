@@ -297,12 +297,12 @@ pub async fn run() -> Result<()> {
         let session_id =
             choose_remote_session(&client, &access, args.session.as_deref(), args.new_session)
                 .await?;
-        let model_autocomplete_items = if access.is_view_only() {
-            Vec::new()
+        let model_catalog = if access.is_view_only() {
+            RemoteModelCatalog::default()
         } else {
             match time::timeout(Duration::from_secs(5), client.list_models()).await {
-                Ok(Ok(models)) => remote_model_autocomplete_items(models),
-                Ok(Err(_)) | Err(_) => Vec::new(),
+                Ok(Ok(models)) => remote_model_catalog(models),
+                Ok(Err(_)) | Err(_) => RemoteModelCatalog::default(),
             }
         };
         let connection = client.connect_session(&session_id).await?;
@@ -311,7 +311,7 @@ pub async fn run() -> Result<()> {
             connection,
             client.clone(),
             access.clone(),
-            model_autocomplete_items.clone(),
+            model_catalog.clone(),
             keymap.clone(),
             event_tx.clone(),
         );
@@ -319,7 +319,7 @@ pub async fn run() -> Result<()> {
             SessionMode::Remote(Box::new(RemoteSessionMode {
                 client,
                 access,
-                model_autocomplete_items,
+                model_catalog,
                 keymap,
             })),
             tab,

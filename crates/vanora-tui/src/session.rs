@@ -108,11 +108,17 @@ pub(crate) struct LocalSessionMode {
     pub(crate) cli_plugins: Option<Vec<PathBuf>>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RemoteModelCatalog {
+    pub(crate) items: Vec<PromptAutocompleteItem>,
+    pub(crate) fast_models: HashSet<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct RemoteSessionMode {
     pub(crate) client: RemoteServerClient,
     pub(crate) access: RemoteAccess,
-    pub(crate) model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    pub(crate) model_catalog: RemoteModelCatalog,
     pub(crate) keymap: keymap::KeymapCell,
 }
 
@@ -274,7 +280,7 @@ impl SessionMode {
                     connection,
                     remote.client.clone(),
                     remote.access.clone(),
-                    remote.model_autocomplete_items.clone(),
+                    remote.model_catalog.clone(),
                     remote.keymap.clone(),
                     event_tx,
                 ))
@@ -334,7 +340,7 @@ impl SessionMode {
                     connection,
                     remote.client.clone(),
                     remote.access.clone(),
-                    remote.model_autocomplete_items.clone(),
+                    remote.model_catalog.clone(),
                     remote.keymap.clone(),
                     event_tx,
                 ))

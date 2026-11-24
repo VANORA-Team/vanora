@@ -36,6 +36,32 @@ fn codex_model_picker_requires_an_explicit_fast_choice() {
 }
 
 #[test]
+fn remote_speed_choices_describe_the_target_model_catalog_entry() {
+    let mut app = test_app();
+    app.remote_access = Some(RemoteAccess::Owner);
+    let model = "openai-codex/gpt-6.2-sol";
+    app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
+        "openai-codex",
+        "gpt-6.2-sol",
+        None,
+    )];
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+    app.model_speed = Some(ModelSpeed::Fast);
+    open_model_picker(&mut app);
+    assert!(matches!(
+        handle_key(&mut app, enter, 80),
+        Action::SelectModel { value, speed: ModelSpeed::Standard } if value == model
+    ));
+
+    app.model_speed = None;
+    app.remote_fast_models.insert(model.to_owned());
+    open_model_picker(&mut app);
+    assert!(matches!(handle_key(&mut app, enter, 80), Action::None));
+    assert!(app.model_picker.as_ref().unwrap().speed.is_some());
+}
+
+#[test]
 fn the_same_model_id_from_another_provider_has_no_speed_picker() {
     let mut app = test_app();
     app.model_autocomplete_items = vec![prompt_model_autocomplete_item(

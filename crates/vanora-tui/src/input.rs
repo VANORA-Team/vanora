@@ -1193,18 +1193,21 @@ pub(crate) fn prompt_model_autocomplete_item(
     }
 }
 
-pub(crate) fn remote_model_autocomplete_items(
+pub(crate) fn remote_model_catalog(
     models: impl IntoIterator<Item = RemoteModel>,
-) -> Vec<PromptAutocompleteItem> {
+) -> RemoteModelCatalog {
+    let mut catalog = RemoteModelCatalog::default();
     let mut seen = HashSet::new();
-    models
-        .into_iter()
-        .filter_map(|model| {
-            let item =
-                prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name));
-            seen.insert(item.value.clone()).then_some(item)
-        })
-        .collect()
+    for model in models {
+        let item = prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name));
+        if seen.insert(item.value.clone()) {
+            if model.supports_fast {
+                catalog.fast_models.insert(item.value.clone());
+            }
+            catalog.items.push(item);
+        }
+    }
+    catalog
 }
 
 pub(crate) fn prompt_resource_autocomplete_items<'a>(
@@ -3194,9 +3197,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     let value = item.value.clone();
                     app.cancel_model_catalog_refresh();
                     let (provider, model_id) = model_picker_identity(&value);
-                    if vanora_core::codex_model_supports_fast(provider, model_id)
-                        && (app.remote_access.is_none() || app.model_speed.is_some())
-                    {
+                    let supports_fast = if app.remote_access.is_some() {
+                        app.remote_fast_models.contains(&value)
+                    } else {
+                        vanora_core::codex_model_supports_fast(provider, model_id)
+                    };
+                    if supports_fast {
                         picker.speed = Some(ModelSpeedPicker { value, selected: 0 });
                         app.model_picker = Some(picker);
                         return Action::None;

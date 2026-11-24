@@ -207,7 +207,7 @@ impl Tab {
         connection: RemoteSessionConnection,
         client: RemoteServerClient,
         access: RemoteAccess,
-        model_autocomplete_items: Vec<PromptAutocompleteItem>,
+        model_catalog: RemoteModelCatalog,
         keymap: keymap::KeymapCell,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
@@ -220,7 +220,8 @@ impl Tab {
             Some(session_id.clone()),
         );
         app.keymap = keymap;
-        app.model_autocomplete_items = model_autocomplete_items;
+        app.model_autocomplete_items = model_catalog.items;
+        app.remote_fast_models = model_catalog.fast_models;
         app.remote_access = Some(access);
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
