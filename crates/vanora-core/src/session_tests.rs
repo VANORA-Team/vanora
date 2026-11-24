@@ -1730,6 +1730,20 @@ module.exports = function (vanora) {
         assert_eq!(pending.take().model.unwrap().speed, ModelSpeed::Standard);
     }
 
+    #[test]
+    fn pending_switch_keeps_an_idle_session_from_being_reopened() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = AgentSession::new(run_config(directory.path())).unwrap();
+        assert!(!session.has_nonpersistent_runtime_state());
+
+        let pending = session.pending_switch_handle();
+        pending.request_thinking(ThinkingSelection::Off);
+        assert!(session.has_nonpersistent_runtime_state());
+
+        pending.take();
+        assert!(!session.has_nonpersistent_runtime_state());
+    }
+
     #[tokio::test]
     async fn pending_model_switch_clamps_and_persists_the_effective_thinking_level() {
         let directory = tempfile::tempdir().unwrap();

@@ -1238,6 +1238,7 @@ impl AgentSession {
     /// live work, session tool approvals, or runtime-only provider options.
     pub fn has_nonpersistent_runtime_state(&self) -> bool {
         !self.session_allowed_tools.is_empty()
+            || self.pending_switch.has_pending()
             || self.background_subagents.active_count() != 0
             || self.request_options.model_speed == Some(ModelSpeed::Fast)
             || self.mcp.has_live_connections()
