@@ -37,6 +37,7 @@ pub struct AgentSession {
     pub(crate) compaction_active: Arc<AtomicBool>,
     pub(crate) retry_excluded_messages: std::collections::HashSet<usize>,
     pub(crate) persistence: Option<Persistence>,
+    pub(crate) session_search_enabled: bool,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) permission: SessionPermissions,
     pub(crate) tool_execution_mode: ToolExecutionMode,
@@ -326,6 +327,7 @@ impl AgentSession {
             compaction_active: Arc::new(AtomicBool::new(false)),
             retry_excluded_messages: std::collections::HashSet::new(),
             persistence: None,
+            session_search_enabled: false,
             permission_mode: legacy_permission_mode,
             permission,
             tool_execution_mode: config.tool_execution_mode,
@@ -691,6 +693,12 @@ impl AgentSession {
                 None,
                 self.subagent_config.codemode_mode,
                 self.subagent_config.codemode_inline_budget,
+                self.session_search_enabled
+                    && self.persistence.is_some()
+                    && self
+                        .tool_allowlist
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(tools::SESSION_SEARCH_TOOL_NAME)),
             )
             .ok()?
         };
@@ -963,6 +971,14 @@ impl AgentSession {
     /// Limit model tool use to the named tools for this session. An empty list disables tools.
     pub fn set_tool_allowlist(&mut self, tools: std::collections::HashSet<String>) {
         self.tool_allowlist = Some(tools);
+        self.invalidate_context_usage();
+    }
+
+    /// Give a local session's model read-only access to saved history in its
+    /// working directory. Hosted or shared runtimes should leave this disabled.
+    /// Search results become part of the current conversation.
+    pub fn enable_session_search(&mut self) {
+        self.session_search_enabled = true;
         self.invalidate_context_usage();
     }
 

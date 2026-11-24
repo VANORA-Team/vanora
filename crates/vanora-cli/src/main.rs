@@ -13,18 +13,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use vanora_core::{
-    AgentEvent, AgentSession, InteractionClient, InteractionEvent, InteractionKind,
-    InteractionReceiver, InteractionResponse, McpConfig, ModelConfig, ModelRecord,
+    AgentEvent, AgentSession, DEFAULT_SESSION_SEARCH_LIMIT, InteractionClient, InteractionEvent,
+    InteractionKind, InteractionReceiver, InteractionResponse, McpConfig, ModelConfig, ModelRecord,
     PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
     RawImageContent, RunConfig, ScopedModel, SessionId, SessionStore, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
     ToolExecutionMode, VanoraSettings, authenticated_provider_ids, login_providers,
     notify_task_completion,
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
-    resolve_model_scope,
+    resolve_model_scope, search_session_history,
 };
 
 mod json_events;
@@ -210,7 +210,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -253,6 +253,23 @@ struct Args {
     /// Initial prompt. If omitted, read it from stdin.
     #[arg(value_name = "PROMPT", num_args = 0..)]
     prompt: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vanora search",
+    bin_name = "vanora search",
+    version,
+    about = "Browse saved conversations or search them without starting an agent"
+)]
+struct SearchArgs {
+    /// Working directory to search. Defaults to the current directory.
+    #[arg(long, value_name = "PATH")]
+    tool_dir: Option<PathBuf>,
+
+    /// Literal text to find. Results are written as JSONL. Omit to open the history browser.
+    #[arg(value_name = "QUERY")]
+    query: Vec<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -720,6 +737,11 @@ async fn run_cli() -> Result<ExitCode> {
         return Box::pin(run_sandbox_command(args)).await;
     }
 
+    if argv.get(1).is_some_and(|argument| argument == "search") {
+        let args = SearchArgs::parse_from(argv.into_iter().skip(1));
+        return Box::pin(run_search(args)).await;
+    }
+
     if should_launch_tui(&argv) {
         vanora_tui::run(|directory| Box::pin(remote_control::start_lan_and_invite(directory)))
             .await?;
@@ -770,6 +792,41 @@ async fn run_cli() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     run_agent(args, store, None).await
+}
+
+async fn run_search(args: SearchArgs) -> Result<ExitCode> {
+    let browse = args.query.is_empty();
+    ensure!(
+        !browse || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+        "provide a query to search without an interactive terminal"
+    );
+    let tool_dir = args.tool_dir.unwrap_or_else(|| PathBuf::from("."));
+    let settings = VanoraSettings::load(&tool_dir, &user_config_dir()?);
+    let store = settings
+        .session_store()
+        .context("locate the session store")?;
+    if browse {
+        if let Some(id) = vanora_tui::run_history_search(store, tool_dir.clone())? {
+            vanora_tui::resume_local_session(id, tool_dir, |directory| {
+                Box::pin(remote_control::start_lan_and_invite(directory))
+            })
+            .await?;
+        }
+    } else {
+        let query = args.query.join(" ");
+        let hits = search_session_history(
+            &store,
+            &tool_dir,
+            &query,
+            DEFAULT_SESSION_SEARCH_LIMIT,
+            None,
+        )?;
+        let mut output = io::stdout().lock();
+        for hit in hits {
+            write_json_line(&mut output, &hit)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn run_agent(
@@ -881,6 +938,7 @@ async fn run_agent(
         prompt_templates: Arc::clone(&templates),
         skill_catalog: Arc::clone(&skills),
         task_completion_notification_mode: settings.task_completion_notification_mode,
+        session_search_enabled: relay.is_none(),
     };
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(session_defaults))?
@@ -902,6 +960,9 @@ async fn run_agent(
             session_store.clone(),
         )?
     };
+    if switch_context.session_search_enabled {
+        agent.enable_session_search();
+    }
     agent.set_plugins(plugin_manager);
     agent.set_settings(Arc::new(settings.clone()));
     agent.set_prompt_templates(templates);

@@ -282,6 +282,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "grep"
         | "find"
         | "ls"
+        | crate::tools::SESSION_SEARCH_TOOL_NAME
         | "ask"
         | "lsp"
         | "lsp_diagnostics"

@@ -228,18 +228,26 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
 }
 
 pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
-    let mut args = Args::parse();
+    run_with_args(Args::parse(), start_lan_host).await
+}
+
+/// Resume a session chosen in the local history browser.
+pub async fn resume_local_session(
+    id: SessionId,
+    tool_dir: PathBuf,
+    start_lan_host: hosts::StartLanHost,
+) -> Result<()> {
+    let mut args = Args::try_parse_from(["vanora"])?;
+    args.resume = Some(id);
+    args.tool_dir = Some(tool_dir);
+    run_with_args(args, start_lan_host).await
+}
+
+async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> Result<()> {
     if args.daemon {
         attach_to_daemon(&mut args)?;
     }
-    // The palette query owns stdin briefly. Run it before the alternate screen
-    // and before crossterm's keyboard-enhancement query, then restore raw mode.
-    match terminal_colors::query() {
-        Some(palette) => {
-            theme::initialize_with_palette(args.use_theme.as_deref(), Some(palette))?;
-        }
-        None => theme::initialize(args.use_theme.as_deref())?,
-    }
+    theme::initialize_for_terminal(args.use_theme.as_deref())?;
     preferences::initialize(theme::settings_path());
     // The first markdown render asks whether links can be hyperlinks, which inside tmux waits up
     // to a second for `tmux display-message`, and the first mermaid fence needs the diagram
@@ -1123,6 +1131,30 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                     &tabs[active_tab].app,
                     &last_rows.transcript,
                 );
+            let app = &mut tabs[active_tab].app;
+            if matches!(
+                &terminal_event,
+                Event::Key(_) | Event::Mouse(_) | Event::Paste(_)
+            ) && let Some(browser) = &mut app.history_search
+            {
+                match browser.handle_event(terminal_event, &app.keymap.current()) {
+                    history_search::BrowserAction::Continue => {}
+                    history_search::BrowserAction::Close => app.history_search = None,
+                    history_search::BrowserAction::Resume(id) => {
+                        app.history_search = None;
+                        let mode = hosts.mode(&tabs[active_tab]);
+                        mode.request_resume(
+                            &mut tabs,
+                            &mut active_tab,
+                            SessionResumeTarget::Id(id),
+                            &mut next_tab_id,
+                            &event_tx,
+                        );
+                    }
+                }
+                changed = true;
+                continue;
+            }
             tui_plugins::bind(&mut tabs[active_tab], &tui_plugin_catalog);
             if tui_plugins::dispatch(&mut tabs[active_tab].app, &terminal_event) {
                 continue;
@@ -1160,6 +1192,18 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
+                    let tab = &mut tabs[active_tab];
+                    if tab.session_store.is_some()
+                        && prompt_editor_active(&tab.app)
+                        && tab
+                            .app
+                            .keymap
+                            .current()
+                            .matches(&key, keymap::HISTORY_SEARCH)
+                    {
+                        history_search::open(tab, &event_tx);
+                        continue;
+                    }
                     if !Arc::ptr_eq(
                         &tabs[active_tab].app.host_autocomplete_items,
                         &hosts.autocomplete,
@@ -2706,6 +2750,12 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                             // rule is a click target, so no text selection starts on it.
                         } else if mouse.row == 0
                             && last_rows
+                                .history_search
+                                .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
+                        {
+                            history_search::open(&mut tabs[active_tab], &event_tx);
+                        } else if mouse.row == 0
+                            && last_rows
                                 .new_tab
                                 .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
                         {
@@ -3167,7 +3217,7 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                 },
                 |frame| {
                     let mut rows = draw(app, &tabs, active_tab, frame, image_protocol);
-                    if tui_plugins::is_open(app) {
+                    if app.history_search.is_none() && tui_plugins::is_open(app) {
                         tui_plugins::draw(app, frame);
                         rows.images.clear();
                     }
@@ -3183,10 +3233,12 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
                 }
                 let mut frame_feedback_changed = false;
                 // Remember the frame's geometry so input scrolls from the position it painted.
-                if !matches!(
-                    tabs[active_tab].app.host_picker,
-                    Some(hosts::HostPicker::ShowInvitation(_))
-                ) {
+                if tabs[active_tab].app.history_search.is_none()
+                    && !matches!(
+                        tabs[active_tab].app.host_picker,
+                        Some(hosts::HostPicker::ShowInvitation(_))
+                    )
+                {
                     let app = &mut tabs[active_tab].app;
                     app.record_transcript_geometry(last_rows.document_rows, last_rows.painted_rows);
                     // A reveal of the focused tool card, or a card toggled in place, moved the

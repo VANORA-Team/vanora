@@ -86,6 +86,7 @@ impl Tab {
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
         let git_branch = read_git_branch(&settings.tool_dir);
         let session_store = Some(settings.store.clone());
+        session.enable_session_search();
         session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
         session.set_skill_catalog(Arc::clone(&settings.skills));
         let resources = LocalTabResources {

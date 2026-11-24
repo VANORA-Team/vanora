@@ -673,6 +673,10 @@ pub(crate) fn draw(
     frame: &mut Frame,
     image_protocol: ImageProtocol,
 ) -> DrawnRows {
+    if let Some(browser) = &app.history_search {
+        browser.draw(frame);
+        return DrawnRows::default();
+    }
     if hosts::draw_invitation(app, frame) {
         return DrawnRows::default();
     }
@@ -884,8 +888,26 @@ pub(crate) fn draw(
     // row and the status band follow them directly.
     let chat_bottom_row = dock_overlay_start_row.saturating_sub(1);
     let keymap = app.keymap.current();
-    let (tab_strip, tab_hits, new_tab) =
-        widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
+    const HISTORY_LABEL: &str = "  Search history";
+    let history_width = display_width(HISTORY_LABEL);
+    let show_history = safe_width >= history_width + 10
+        && tabs
+            .get(active_tab)
+            .is_some_and(|tab| tab.session_store.is_some());
+    let tab_width = if show_history {
+        safe_width - history_width
+    } else {
+        safe_width
+    };
+    let (mut tab_strip, tab_hits, new_tab) =
+        widgets::tab_strip::tab_strip(tabs, active_tab, tab_width, app.spinner_frame);
+    let history_search = show_history.then(|| {
+        let start = text::line_width(&tab_strip);
+        tab_strip
+            .spans
+            .push(text::span(theme::fg("accent"), HISTORY_LABEL));
+        (start as u16, (start + history_width - 1) as u16)
+    });
     paint_line(frame, 0, tab_strip);
     let document_prefix = document_opening(app, output_width);
     // The transcript owns the rows between the tab strip and the dock.
@@ -1258,6 +1280,7 @@ pub(crate) fn draw(
         autocomplete: autocomplete_hits,
         plan_rule: (plan_rows > 0).then(|| plan_start_row.min(usize::from(u16::MAX)) as u16),
         new_tab,
+        history_search,
         plan_quota: plan_quota_hit,
     }
 }

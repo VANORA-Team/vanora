@@ -119,6 +119,7 @@ pub(crate) const CLIPBOARD_PASTE_IMAGE: &str = "app.clipboard.pasteImage";
 pub(crate) const EDITOR_EXTERNAL: &str = "app.editor.external";
 pub(crate) const SUSPEND: &str = "app.suspend";
 pub(crate) const TAB_NEW: &str = "vanora.tab.new";
+pub(crate) const HISTORY_SEARCH: &str = "vanora.historySearch";
 pub(crate) const TAB_CLOSE: &str = "vanora.tab.close";
 pub(crate) const TAB_NEXT: &str = "vanora.tab.next";
 pub(crate) const TAB_PREVIOUS: &str = "vanora.tab.previous";
@@ -644,6 +645,11 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
             action: TAB_NEW,
             description: "Open a new tab",
             default_keys: vec!["ctrl+shift+n"],
+        },
+        KeyBindingDefinition {
+            action: HISTORY_SEARCH,
+            description: "Search saved conversations",
+            default_keys: vec!["ctrl+shift+h"],
         },
         KeyBindingDefinition {
             action: TAB_CLOSE,
@@ -1509,6 +1515,7 @@ mod tests {
         assert_eq!(keymap.action_keys(MESSAGE_COPY), ["Ctrl+X"]);
         assert_eq!(keymap.action_keys(EDITOR_EXTERNAL), ["Ctrl+G"]);
         assert_eq!(keymap.action_keys(TAB_NEW), ["Ctrl+Shift+N"]);
+        assert_eq!(keymap.action_keys(HISTORY_SEARCH), ["Ctrl+Shift+H"]);
         assert_eq!(keymap.action_keys(PROGRESS_TOGGLE), ["Alt+O"]);
         assert_eq!(keymap.action_keys(ACCESS_TOGGLE), ["Ctrl+Shift+A"]);
         assert!(keymap.diagnostics().is_empty());

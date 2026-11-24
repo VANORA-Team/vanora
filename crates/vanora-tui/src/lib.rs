@@ -9,6 +9,7 @@ mod cli;
 mod commands;
 mod draw;
 mod events;
+mod history_search;
 mod hosts;
 mod hyperlinks;
 mod im_setup;
@@ -144,9 +145,10 @@ use vanora_tui_sdk::{FrameClock, main_screen};
 use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
 pub(crate) use draw::*;
+pub use history_search::run_history_search;
 pub use pairing_qr::PairingQr;
 pub(crate) use pickers::{permission_settings, permission_settings_description};
-pub use run::run;
+pub use run::{resume_local_session, run};
 /// Whether `grapheme` is one of the characters that keep a double-click selection in one word.
 pub(crate) use selection::*;
 pub(crate) use session_transcript::*;

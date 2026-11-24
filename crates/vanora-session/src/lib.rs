@@ -119,6 +119,15 @@ impl SessionMetadata {
     pub fn empty() -> Self {
         Self(Value::Object(Default::default()))
     }
+
+    /// Working directory recorded when the session was created.
+    pub fn cwd(&self) -> Option<&Path> {
+        self.0
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.trim().is_empty())
+            .map(Path::new)
+    }
 }
 
 impl Default for SessionMetadata {
@@ -420,14 +429,7 @@ impl SessionSnapshot {
     ///
     /// Sessions written before the field existed return `None`.
     pub fn cwd(&self) -> Option<&Path> {
-        let cwd = self
-            .metadata
-            .0
-            .as_object()?
-            .get("cwd")?
-            .as_str()
-            .filter(|cwd| !cwd.trim().is_empty())?;
-        Some(Path::new(cwd))
+        self.metadata.cwd()
     }
 
     /// Return a short preview of the first user or assistant message on the
@@ -1246,8 +1248,14 @@ impl SessionStore {
         });
         Ok(candidates
             .into_iter()
-            .find(|(_, path, id)| has_session_header(path, *id))
+            .find(|(_, path, id)| scan_session_metadata(path, *id).is_some())
             .map(|(_, _, id)| id))
+    }
+
+    /// Read only the header for discovery. If it could not be scanned,
+    /// callers can still use `load` to validate the full file.
+    pub fn scan_session_metadata(&self, id: SessionId) -> Option<SessionMetadata> {
+        scan_session_metadata(&self.session_path(id), id)
     }
 
     /// List persisted session IDs without loading or validating their
@@ -1927,27 +1935,30 @@ fn session_id_from_path(path: &Path) -> Option<SessionId> {
         .ok()
 }
 
-fn has_session_header(path: &Path, expected_id: SessionId) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
+fn scan_session_metadata(path: &Path, expected_id: SessionId) -> Option<SessionMetadata> {
+    let file = File::open(path).ok()?;
     // The extra byte distinguishes a header at the limit from a truncated one.
     let mut reader = BufReader::new(file).take(MAX_SESSION_HEADER_SCAN_BYTES + 1);
     let mut line = String::new();
     while let Ok(1..) = reader.read_line(&mut line) {
         if reader.limit() == 0 {
-            return false;
+            return None;
         }
         if line.trim().is_empty() {
             line.clear();
             continue;
         }
-        return matches!(
-            serde_json::from_str(&line),
-            Ok(DiskRecord::Header { version: SESSION_SCHEMA_VERSION, id, .. }) if id == expected_id
-        );
+        return match serde_json::from_str(&line).ok()? {
+            DiskRecord::Header {
+                version: SESSION_SCHEMA_VERSION,
+                id,
+                metadata,
+                ..
+            } if id == expected_id => Some(metadata),
+            _ => None,
+        };
     }
-    false
+    None
 }
 
 #[derive(Debug)]

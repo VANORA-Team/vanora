@@ -45,6 +45,7 @@ mod session_model;
 mod session_prompt;
 mod session_read;
 pub mod session_rpc;
+mod session_search;
 mod session_tree;
 mod settings;
 mod skills;
@@ -174,6 +175,10 @@ pub(crate) use session_read::{CompactionActivityGuard, SessionReadSource};
 pub use session_read::{
     SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionStatsSnapshot,
     SessionStatsTokens, SessionTokenSpeed, SessionTreeOrder,
+};
+pub use session_search::{
+    DEFAULT_SESSION_SEARCH_LIMIT, SessionSearchContext, SessionSearchEntry, SessionSearchHit,
+    SessionSearchRole, read_session_history_for_search, search_session_history,
 };
 pub use session_tree::*;
 pub use settings::{

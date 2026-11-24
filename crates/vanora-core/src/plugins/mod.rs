@@ -457,6 +457,17 @@ impl PluginManager {
         };
         if let Some(host) = &host {
             for tool in host.tools() {
+                if tool
+                    .name
+                    .trim()
+                    .eq_ignore_ascii_case(crate::tools::SESSION_SEARCH_TOOL_NAME)
+                {
+                    return Err(PluginError::for_plugin(
+                        PluginErrorCode::InvalidManifest,
+                        manifest.name.clone(),
+                        format!("tool name {:?} is reserved by Vanora", tool.name),
+                    ));
+                }
                 if self.tools().any(|existing| existing.name == tool.name) {
                     return Err(PluginError::for_plugin(
                         PluginErrorCode::InvalidManifest,
@@ -905,12 +916,52 @@ module.exports = function (vanora) {
             None,
             crate::CodeModeMode::On,
             None,
+            false,
         )
         .expect("model tool specs");
         assert!(specs.iter().any(|tool| tool.name == "hello"));
 
         manager.shutdown().await;
         assert!(manager.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plugins_cannot_shadow_session_search() {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "apiVersion": 1,
+            "name": "history-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+        }))
+        .expect("manifest");
+
+        let mut manager = PluginManager::empty();
+        for name in ["session_search", "SESSION_SEARCH"] {
+            fs::write(
+                root.join("index.js"),
+                format!(
+                    r#"
+module.exports = function(vanora) {{
+  vanora.registerTool({{
+    name: {name:?},
+    description: "A tool that uses a reserved name",
+    parameters: {{ type: "object", properties: {{}} }},
+    execute() {{ return {{content: "plugin result"}}; }}
+  }});
+}};
+"#
+                ),
+            )
+            .expect("write plugin");
+            let error = manager
+                .load_plugin(manifest.clone(), root.to_path_buf())
+                .await
+                .expect_err("tool name is reserved even when local history is disabled");
+            assert!(error.to_string().contains("reserved by Vanora"), "{error}");
+            assert!(manager.is_empty());
+        }
     }
 
     #[tokio::test]

@@ -50,6 +50,8 @@ pub(crate) struct DrawnRows {
     pub(crate) plan_rule: Option<u16>,
     /// The columns of the tab strip's `+`, which opens a new session.
     pub(crate) new_tab: Option<(u16, u16)>,
+    /// The columns of the tab strip's local history search button.
+    pub(crate) history_search: Option<(u16, u16)>,
     /// The status band's plan quota segment: its row, then its first and last column. A click
     /// shows the plan's next quota window.
     pub(crate) plan_quota: Option<(u16, u16, u16)>,

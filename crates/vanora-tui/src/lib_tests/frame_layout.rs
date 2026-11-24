@@ -12,6 +12,43 @@ fn quiet_startup_hides_the_header_rows() {
     assert!(widgets::header::header(&app, 80).is_empty());
 }
 
+#[test]
+fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
+    init_test_theme();
+    let directory = tempfile::tempdir().unwrap();
+    let mut tab = test_tab(1);
+    tab.app.workspace_root = Some(directory.path().to_path_buf());
+    tab.session_store = Some(SessionStore::project(directory.path()));
+    tab.app.prompt = "Keep this draft".to_owned();
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+    let mut frame = terminal.get_frame();
+    let drawn = draw(
+        &tab.app,
+        std::slice::from_ref(&tab),
+        0,
+        &mut frame,
+        ImageProtocol::Off,
+    );
+    let (_, new_tab_end) = drawn.new_tab.unwrap();
+    let (history_start, _) = drawn.history_search.unwrap();
+    assert_eq!(history_start, new_tab_end + 1);
+    assert!(row_symbols(frame.buffer_mut(), 0).contains("+  Search history"));
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    history_search::open(&mut tab, &event_tx);
+    let mut frame = terminal.get_frame();
+    let drawn = draw(
+        &tab.app,
+        std::slice::from_ref(&tab),
+        0,
+        &mut frame,
+        ImageProtocol::Off,
+    );
+    assert!(drawn.history_search.is_none());
+    assert!(row_symbols(frame.buffer_mut(), 0).starts_with("Session History"));
+    assert_eq!(tab.app.prompt, "Keep this draft");
+}
+
 /// Paints a document whose opening rows are `opening` and whose body is `body`, in a window of
 /// `rows` rows that starts on screen row 1 below a pinned row 0, with the hit rows it reported.
 fn draw_document_opening(

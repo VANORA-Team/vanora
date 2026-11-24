@@ -360,6 +360,17 @@ pub fn initialize(theme_override: Option<&str>) -> Result<()> {
     initialize_with_palette(theme_override, None)
 }
 
+pub(crate) fn initialize_for_terminal(theme_override: Option<&str>) -> Result<()> {
+    if theme_override.is_none() && THEME_MANAGER.get().is_some() {
+        return Ok(());
+    }
+    // The palette probe temporarily owns stdin, so it precedes terminal input setup.
+    match crate::terminal_colors::query() {
+        Some(palette) => initialize_with_palette(theme_override, Some(palette)),
+        None => initialize(theme_override),
+    }
+}
+
 /// Initialize themes with the colors the terminal reported at startup.
 ///
 /// The palette decides the `system` theme's generated colors and the derived

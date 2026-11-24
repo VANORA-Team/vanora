@@ -232,6 +232,7 @@ impl Runtime {
             None,
             crate::CodeModeMode::On,
             None,
+            false,
         )?;
 
         let mut cancellation = request.cancellation.clone();
@@ -428,6 +429,7 @@ impl Runtime {
                 execution_started_at: &mut execution_started_at,
                 plugins: None,
                 session_id: "",
+                session_search: None,
                 plugin_actions: None,
             });
             tokio::pin!(execution);

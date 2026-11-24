@@ -298,6 +298,8 @@ pub(crate) struct App {
     pub(crate) transcript_last_click: Option<TranscriptClick>,
     /// The open transcript search, `None` while the prompt editor owns the keys.
     pub(crate) search: Option<TranscriptSearch>,
+    /// The standalone project history page displayed in this tab.
+    pub(crate) history_search: Option<history_search::Browser>,
     /// Set when the search opens before the frame that reports the text it matches against.
     pub(crate) search_pending_refresh: bool,
     /// The plain text of every transcript document row the last painted frame drew from, which is
@@ -605,6 +607,7 @@ impl App {
             transcript_autoscroll: None,
             transcript_last_click: None,
             search: None,
+            history_search: None,
             search_pending_refresh: false,
             last_transcript_text: TranscriptText::default(),
             debug_log_pending: false,

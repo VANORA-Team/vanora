@@ -54,6 +54,60 @@ fn lists_saved_sessions_without_provider_configuration() {
 }
 
 #[test]
+fn searches_saved_conversations_in_the_tool_directory_without_a_provider() {
+    let project = TestProject::new();
+    let store = project.store();
+    let query = "saved conversation search marker";
+    assert!(successful_stdout(project.offline_search_output(&[query])).is_empty());
+    assert!(!store.sessions_dir().exists());
+
+    let old = create_session(&store, None);
+    append_message(&store, old.id, query);
+    let another_directory = project.0.join("nested");
+    fs::create_dir(&another_directory).expect("create another working directory");
+    let outside = store
+        .create(SessionMetadata::new(json!({ "cwd": another_directory })))
+        .expect("create a session in another working directory");
+    append_message(&store, outside.id, query);
+
+    let session = store
+        .create(SessionMetadata::new(json!({
+            "cwd": project.0.canonicalize().expect("resolve project directory"),
+            "name": "Project session",
+        })))
+        .expect("create a session in the tool directory");
+    let entry_id = append_message(&store, session.id, &format!("Before the {query}."));
+
+    let output =
+        successful_stdout(project.offline_search_output(&["saved conversation", "search marker"]));
+    let hits: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON hit per line"))
+        .collect();
+    assert_eq!(hits.len(), 1, "{output}");
+    let hit = &hits[0];
+    assert_eq!(hit["sessionId"], json!(session.id));
+    assert_eq!(hit["entryId"], json!(entry_id));
+    assert_eq!(hit["sessionName"], "Project session");
+    assert_eq!(hit["role"], "user");
+    assert!(hit["createdAtMs"].is_u64());
+    assert!(hit["snippet"].as_str().unwrap().contains(query));
+}
+
+#[test]
+fn search_without_a_query_requires_an_interactive_terminal() {
+    let project = TestProject::new();
+    let output = project.offline_search_output(&[]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("provide a query to search without an interactive terminal")
+    );
+    assert!(!project.store().sessions_dir().exists());
+}
+
+#[test]
 fn exports_the_saved_session_tree_without_provider_configuration() {
     let project = TestProject::new();
     let store = project.store();
@@ -217,26 +271,43 @@ impl TestProject {
     }
 
     fn command(&self) -> Command {
+        let mut command = self.binary_command();
+        command.arg("--tool-dir").arg(&self.0);
+        command
+    }
+
+    fn binary_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vanora"));
         command
             .env_clear()
             .env("HOME", &self.1)
             .env("USERPROFILE", &self.1)
-            .current_dir(env!("CARGO_TARGET_TMPDIR"))
-            .arg("--tool-dir")
-            .arg(&self.0);
+            .current_dir(env!("CARGO_TARGET_TMPDIR"));
         command
     }
 
     fn offline_output(&self, args: &[&str]) -> Output {
-        let unavailable_config = self.0.join("invalid-models.json");
-        fs::write(&unavailable_config, "{")
-            .expect("write deliberately invalid model configuration");
-        self.command()
-            .env("VANORA_MODELS_PATH", unavailable_config)
+        self.offline_command(self.command())
             .args(args)
             .output()
             .expect("run local session command")
+    }
+
+    fn offline_search_output(&self, query: &[&str]) -> Output {
+        self.offline_command(self.binary_command())
+            .args(["search", "--tool-dir"])
+            .arg(&self.0)
+            .args(query)
+            .output()
+            .expect("run local search command")
+    }
+
+    fn offline_command(&self, mut command: Command) -> Command {
+        let unavailable_config = self.0.join("invalid-models.json");
+        fs::write(&unavailable_config, "{")
+            .expect("write deliberately invalid model configuration");
+        command.env("VANORA_MODELS_PATH", unavailable_config);
+        command
     }
 
     fn write_model_config(&self) -> PathBuf {

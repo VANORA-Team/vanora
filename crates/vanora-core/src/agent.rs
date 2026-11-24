@@ -724,7 +724,8 @@ pub(super) async fn compact_manually(
     message_entry_ids: &[crate::EntryId],
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::ManualCompactionResult> {
-    let tool_specs = current_model_tool_specs(messages, mcp, None, None, CodeModeMode::On, None)?;
+    let tool_specs =
+        current_model_tool_specs(messages, mcp, None, None, CodeModeMode::On, None, false)?;
     let details = compaction::compact_manually(
         provider,
         messages,
@@ -856,6 +857,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) mcp: &'a mut McpClientManager,
     pub(crate) plugins: Option<&'a PluginManager>,
     pub(crate) session_id: &'a str,
+    pub(crate) session_search: Option<(&'a crate::SessionStore, crate::SessionId)>,
     pub(crate) plugin_actions: Option<&'a Arc<PluginActions>>,
     pub(crate) goal: &'a mut GoalState,
     pub(crate) todos: &'a mut TodoState,
@@ -964,6 +966,7 @@ pub(crate) async fn run_prompt(
         mcp,
         plugins,
         session_id,
+        session_search: None,
         plugin_actions,
         goal,
         todos,
@@ -1057,6 +1060,7 @@ async fn run_prompt_inner(
         mcp,
         plugins,
         session_id,
+        session_search,
         plugin_actions,
         goal,
         todos,
@@ -1114,6 +1118,7 @@ async fn run_prompt_inner(
         allowed_tools,
         subagent_config.codemode_mode,
         subagent_config.codemode_inline_budget,
+        session_search.is_some(),
     )?;
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
@@ -2169,6 +2174,7 @@ async fn run_prompt_inner(
                         execution_started_at: &mut tool_execution_started_at,
                         plugins,
                         session_id,
+                        session_search,
                         plugin_actions: plugin_actions.cloned(),
                     });
                     tokio::pin!(tool_execution);
@@ -2458,8 +2464,10 @@ pub(crate) fn current_model_tool_specs(
     allowed_tools: Option<&HashSet<String>>,
     codemode_mode: CodeModeMode,
     codemode_inline_budget: Option<usize>,
+    session_search_enabled: bool,
 ) -> Result<Vec<crate::model::ToolSpec>> {
-    let mut tool_specs = tools::definitions_for_with_plugins(allowed_tools, plugins)?;
+    let mut tool_specs =
+        tools::definitions_for_with_plugins(allowed_tools, plugins, session_search_enabled)?;
     let scripts_only = codemode_mode == CodeModeMode::Only
         && tool_specs.iter().any(|tool| tool.name == "codemode");
     let tool_search_spec = tool_specs

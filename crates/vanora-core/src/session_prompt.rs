@@ -470,6 +470,7 @@ impl AgentSession {
                 compaction_active,
                 retry_excluded_messages,
                 persistence,
+                session_search_enabled,
                 permission_mode,
                 permission,
                 tool_execution_mode,
@@ -506,6 +507,9 @@ impl AgentSession {
                 tracked_sink(AgentEvent::Warning { message })?;
             }
             let persistence = persistence.as_ref();
+            let session_search = persistence
+                .filter(|_| *session_search_enabled)
+                .map(|persistence| (&persistence.store, persistence.id));
             let read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>> = read_snapshot;
             let initial_message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
             let session_message_entry_ids = Mutex::new(initial_message_entry_ids);
@@ -654,6 +658,7 @@ impl AgentSession {
                         mcp,
                         plugins: Some(self.plugins.as_ref()),
                         session_id: &session_id,
+                        session_search,
                         plugin_actions: Some(&plugin_actions),
                         goal,
                         todos,

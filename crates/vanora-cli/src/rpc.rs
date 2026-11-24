@@ -114,6 +114,7 @@ pub(crate) struct SessionSwitchContext {
     pub prompt_templates: Arc<PromptTemplates>,
     pub skill_catalog: Arc<SkillCatalog>,
     pub task_completion_notification_mode: TaskCompletionNotificationMode,
+    pub session_search_enabled: bool,
 }
 
 struct SwitchTarget {
@@ -329,6 +330,9 @@ async fn prepare_switched_agent(
         .with_context(|| format!("load Vanora session {}", target.id))?;
     let config = vanora_core::restore_session_run_config(&context.config, &snapshot).await?;
     let mut agent = AgentSession::resume(config, target.store.clone(), target.id)?;
+    if context.session_search_enabled {
+        agent.enable_session_search();
+    }
     agent.set_prompt_templates(Arc::clone(&context.prompt_templates));
     agent.set_skill_catalog(Arc::clone(&context.skill_catalog));
     Ok(agent)

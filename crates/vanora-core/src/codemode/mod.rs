@@ -384,6 +384,7 @@ mod tests {
             None,
             crate::CodeModeMode::Only,
             None,
+            false,
         )
         .unwrap();
         for name in [

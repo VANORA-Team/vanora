@@ -34,6 +34,8 @@ working directory, and `parentSession` metadata instead of regenerating them.
 
 ```sh
 vanora --list-sessions --tool-dir /path/to/project
+vanora search --tool-dir /path/to/project
+vanora search 'build timeout' --tool-dir /path/to/project
 vanora --continue --print --tool-dir /path/to/project 'Summarize where we left off'
 vanora --continue --mode rpc --tool-dir /path/to/project
 vanora --export SESSION_ID history.html --tool-dir /path/to/project
@@ -50,6 +52,29 @@ or a session file path. Pass a listed ID to resume a specific session, or to
 `--export` in place of `SESSION_ID`. `--export` prints
 `Exported to: <path>`.
 
+`vanora search QUERY` searches the active branches of saved sessions whose
+recorded working directory matches `--tool-dir` (the current directory by
+default). It matches a case-insensitive literal phrase in user messages,
+assistant replies, and compaction summaries. Each JSONL result contains
+`sessionId`, `entryId`, `sessionName`, `createdAtMs`, `role`, and `snippet`.
+The query reads saved sessions on demand and returns up to 30 results, newest
+entry first. Sessions without a recorded working directory are skipped.
+
+`vanora search` opens the interactive history search in a terminal. In a local
+TUI session, click **Search history** next to the new-session **+** or press
+**Ctrl+Shift+H** to open the same page. Set `vanora.historySearch` to change
+the shortcut.
+Enter submits the query and opens the selected result in a read-only reader.
+Esc goes back to the results or closes the page. Press `r` in the reader to
+resume the source session. The reader preserves the source session's active
+branch.
+
+Local agents can use the read-only `session_search` tool to query other saved
+sessions from the current working directory. The tool accepts `query` and an
+optional `limit` from 1 to 10, with a default of 5. Results from tool calls are
+saved in the calling conversation. The tool is available in local CLI and
+TUI sessions with persistence enabled.
+
 `--continue` (`-c`) resumes the most recently modified session in
 `~/.vanora/sessions`, or in the directory configured by `sessionDir`. It starts
 a fresh session if there is no saved session to continue. `--tool-dir` still
@@ -61,7 +86,7 @@ project settings, MCP configuration, and resource discovery. Pass `--tool-dir`
 explicitly to override the recorded directory. Sessions written before the
 working directory was recorded keep the current directory and print a warning.
 
-Listing and exporting read `~/.vanora/sessions/` (or the configured
+Listing, searching, and exporting read `~/.vanora/sessions/` (or the configured
 `sessionDir`) and work without provider credentials or a network connection.
 An export writes the complete session tree as standalone HTML and prints
 `Exported to: <path>`. Relative output paths are resolved under `--tool-dir`;

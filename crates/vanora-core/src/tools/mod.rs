@@ -7,6 +7,7 @@ mod grep;
 mod ls;
 mod process;
 mod read;
+mod session_search;
 mod web;
 mod write;
 
@@ -53,6 +54,7 @@ use std::{
 use tempfile::Builder as TempFileBuilder;
 
 pub(crate) use self::bash::run_rpc_bash;
+pub(crate) use self::session_search::SESSION_SEARCH_TOOL_NAME;
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -723,20 +725,24 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
         .collect())
 }
 
-/// Merge plugin tools into the built-in catalog.
+/// Combine the built-in catalog with tools available only in the current session.
 ///
 /// Plugin tools are model-visible only in the top-level session; callers that
 /// run codemode or a subagent pass `None` (ADR-024).
 pub(crate) fn definitions_for_with_plugins(
     allowed_tools: Option<&HashSet<String>>,
     plugins: Option<&PluginManager>,
+    session_search_enabled: bool,
 ) -> Result<Vec<ToolSpec>> {
-    let Some(plugins) = plugins else {
+    if plugins.is_none() && !session_search_enabled {
         return definitions_for(allowed_tools);
-    };
+    }
 
     let mut definitions = definitions();
-    for tool in plugins.tools() {
+    if session_search_enabled {
+        definitions.push(session_search::definition());
+    }
+    for tool in plugins.into_iter().flat_map(PluginManager::tools) {
         if definitions
             .iter()
             .any(|existing| existing.name == tool.name)
@@ -798,6 +804,7 @@ pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
     pub execution_started_at: &'a mut Option<Instant>,
     pub plugins: Option<&'a PluginManager>,
     pub session_id: &'a str,
+    pub session_search: Option<(&'a crate::SessionStore, crate::SessionId)>,
     pub plugin_actions: Option<Arc<PluginActions>>,
 }
 
@@ -838,6 +845,7 @@ where
         execution_started_at,
         plugins,
         session_id,
+        session_search,
         plugin_actions,
     } = context;
 
@@ -855,9 +863,10 @@ where
         ));
     }
 
-    let is_known_tool = definitions()
-        .iter()
-        .any(|tool| tool.name.as_str() == call.name)
+    let is_known_tool = (call.name == SESSION_SEARCH_TOOL_NAME && session_search.is_some())
+        || definitions()
+            .iter()
+            .any(|tool| tool.name.as_str() == call.name)
         || mcp
             .definitions()
             .iter()
@@ -950,6 +959,14 @@ where
     }
 
     let result = match call.name.as_str() {
+        SESSION_SEARCH_TOOL_NAME => {
+            let Some((store, current_session)) = session_search else {
+                return error_result(
+                    "tool error: session_search is unavailable in this session".to_owned(),
+                );
+            };
+            session_search::execute(&call.input, store, root, current_session).await
+        }
         "exit_plan_mode" => {
             let plan = match string_arg(&call.input, "plan") {
                 Ok(plan) => plan,
@@ -2071,6 +2088,7 @@ fn is_side_effecting(call: &ToolCall) -> bool {
         | "grep"
         | "find"
         | "ls"
+        | SESSION_SEARCH_TOOL_NAME
         | "ask"
         | "goal"
         | "todo"
