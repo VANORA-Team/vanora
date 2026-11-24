@@ -2952,9 +2952,25 @@ fn attach_clipboard_image(app: &mut App, png: Vec<u8>) -> bool {
     }
 }
 
+pub(crate) fn copy_tab_last_assistant(
+    tab: &mut Tab,
+    prompt: &str,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> bool {
+    handle_tui_copy_command(
+        &mut tab.app,
+        tab.session_reader.as_ref(),
+        tab.remote_session_id.as_ref().map(|_| &tab.setting_tx),
+        prompt,
+        tab.id,
+        event_tx,
+    )
+}
+
 pub(crate) fn handle_tui_copy_command(
     app: &mut App,
     session_reader: Option<&SessionReadHandle>,
+    remote: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
     prompt: &str,
     tab_id: usize,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -2962,10 +2978,26 @@ pub(crate) fn handle_tui_copy_command(
     if prompt.trim() != "/copy" {
         return false;
     }
+    clear_submitted_command(app, prompt);
+    if let Some(remote) = remote {
+        app.status = if remote
+            .send(SessionSettingRequest::CopyLastAssistant)
+            .is_ok()
+        {
+            "Reading the last assistant message…".to_owned()
+        } else {
+            "Could not read the last message: connection closed".to_owned()
+        };
+        return true;
+    }
     let cached_text = app.last_assistant_text.clone();
     let Some(reader) = session_reader else {
-        offer_last_assistant_copy(app, event_tx, tab_id, cached_text, None);
-        clear_submitted_command(app, prompt);
+        if let Some(text) = cached_text.filter(|text| !text.trim().is_empty()) {
+            app.status = "Copying last assistant message…".to_owned();
+            finish_last_assistant_copy(event_tx, tab_id, Ok(Some(text)));
+        } else {
+            app.status = "No assistant message to copy".to_owned();
+        }
         return true;
     };
     // The reader parses the whole session file for one message, so the read runs off
@@ -2973,64 +3005,46 @@ pub(crate) fn handle_tui_copy_command(
     let reader = reader.clone();
     let event_tx = event_tx.clone();
     app.status = "Reading the last assistant message…".to_owned();
-    clear_submitted_command(app, prompt);
     tokio::spawn(async move {
-        let read = tokio::task::spawn_blocking(move || reader.load_flat()).await;
-        let (text, read_error) = match read {
-            Ok(Ok(snapshot)) => (snapshot.last_assistant_text, None),
-            Ok(Err(error)) => (None, Some(format!("{error:#}"))),
-            Err(error) => (None, Some(format!("session reader task failed: {error}"))),
+        let read = tokio::task::spawn_blocking(move || reader.load_last_assistant_text()).await;
+        let result = match read {
+            Ok(result) => result.map_err(|error| format!("{error:#}")),
+            Err(error) => Err(format!("session reader task failed: {error}")),
         };
-        let text = if read_error.is_some() {
-            cached_text
-        } else {
-            text
+        let result = match result {
+            Err(_) if cached_text.is_some() => Ok(cached_text),
+            result => result,
         };
-        match text.filter(|text| !text.trim().is_empty()) {
-            Some(mut text) => {
-                let truncated = truncate_clipboard_text(&mut text);
-                spawn_clipboard_copy(
-                    &event_tx,
-                    tab_id,
-                    text,
-                    truncated,
-                    ClipboardCopySource::AssistantMessage,
-                );
-            }
-            None => {
-                let _ = event_tx.send((
-                    tab_id,
-                    UiEvent::AssistantCopyUnavailable { error: read_error },
-                ));
-            }
-        }
+        finish_last_assistant_copy(&event_tx, tab_id, result);
     });
     true
 }
 
-fn offer_last_assistant_copy(
-    app: &mut App,
+pub(crate) fn finish_last_assistant_copy(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     tab_id: usize,
-    text: Option<String>,
-    read_error: Option<String>,
+    result: std::result::Result<Option<String>, String>,
 ) {
-    let Some(mut text) = text.filter(|text| !text.trim().is_empty()) else {
-        app.status = match read_error {
-            Some(error) => format!("Could not read the last message: {error}"),
-            None => "No assistant message to copy".to_owned(),
-        };
-        return;
-    };
-    let truncated = truncate_clipboard_text(&mut text);
-    app.status = "Copying last assistant message…".to_owned();
-    spawn_clipboard_copy(
-        event_tx,
-        tab_id,
-        text,
-        truncated,
-        ClipboardCopySource::AssistantMessage,
-    );
+    match result {
+        Ok(Some(mut text)) if !text.trim().is_empty() => {
+            let truncated = truncate_clipboard_text(&mut text);
+            spawn_clipboard_copy(
+                event_tx,
+                tab_id,
+                text,
+                truncated,
+                ClipboardCopySource::AssistantMessage,
+            );
+        }
+        result => {
+            let _ = event_tx.send((
+                tab_id,
+                UiEvent::AssistantCopyUnavailable {
+                    error: result.err(),
+                },
+            ));
+        }
+    }
 }
 
 pub(crate) fn handle_prompt_input_copy(

@@ -469,14 +469,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "Copy the last assistant message",
         "",
         Session(|ctx, prompt, _| {
-            let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_copy_command(
-                &mut tab.app,
-                tab.session_reader.as_ref(),
-                prompt,
-                tab.id,
-                ctx.event_tx,
-            )
+            copy_tab_last_assistant(&mut ctx.tabs[ctx.active_tab], prompt, ctx.event_tx)
         }),
     )
     .requires_settled_session(),

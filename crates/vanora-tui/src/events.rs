@@ -293,7 +293,6 @@ pub(crate) enum UiEvent {
     },
     RemoteInteractionResolved(u64),
     RemoteHistoryLoaded(Transcript),
-    LastAssistantText(String),
     ClipboardPasteFinished {
         target: ClipboardPasteTarget,
         payload: ClipboardPayload,
@@ -600,6 +599,7 @@ pub(crate) enum SessionSettingRequest {
         custom_instructions: Option<String>,
     },
     LoadTree,
+    CopyLastAssistant,
     LoadForkTargets(SessionId),
     ReloadWorkspaceResources,
     SessionInfo(SessionInfoRequest),

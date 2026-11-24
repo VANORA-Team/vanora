@@ -3,27 +3,24 @@
 use super::*;
 
 #[test]
-fn remote_history_exposes_last_assistant_text_for_copy() {
-    let entries = vec![
-        json!({"type": "user", "payload": "hello"}),
-        json!({"type": "assistant", "payload": {"content": [{"type": "text", "text": "first"}]}}),
-        json!({"type": "assistant", "payload": {"replay": {"content": [
-            {"type": "thinking", "thinking": "hidden"},
-            {"type": "text", "text": "second"}
-        ]}}}),
-        json!({"type": "assistant", "payload": {"content": [{"type": "thinking", "thinking": "only"}]}}),
-    ];
-    assert_eq!(
-        last_assistant_text_from_entries(&entries).as_deref(),
-        Some("second")
-    );
-
-    let entries = vec![json!({"type": "assistant", "payload": {"text": "fallback"}})];
-    assert_eq!(
-        last_assistant_text_from_entries(&entries).as_deref(),
-        Some("fallback")
-    );
-    assert_eq!(last_assistant_text_from_entries(&[]), None);
+fn remote_copy_reads_the_core_even_when_a_reply_is_cached() {
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    app.last_assistant_text = Some("A reply from the previous branch".to_owned());
+    assert!(handle_tui_copy_command(
+        &mut app,
+        None,
+        Some(&setting_tx),
+        "/copy",
+        4,
+        &event_tx,
+    ));
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::CopyLastAssistant)
+    ));
+    assert!(event_rx.try_recv().is_err());
 }
 
 #[test]
@@ -3124,7 +3121,7 @@ fn copying_without_an_assistant_message_reports_it_after_the_read() {
     let mut app = test_app();
     let runtime = test_runtime();
     assert!(runtime.block_on(async {
-        handle_tui_copy_command(&mut app, Some(&reader), "/copy", 4, &event_tx)
+        handle_tui_copy_command(&mut app, Some(&reader), None, "/copy", 4, &event_tx)
     }));
     assert_eq!(app.status, "Reading the last assistant message…");
 

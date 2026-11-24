@@ -1624,15 +1624,7 @@ async fn run_with_args(
                             }
                         }
                         Action::CopyLastMessage => {
-                            let tab_id = tabs[active_tab].id;
-                            let session_reader = tabs[active_tab].session_reader.clone();
-                            handle_tui_copy_command(
-                                &mut tabs[active_tab].app,
-                                session_reader.as_ref(),
-                                "/copy",
-                                tab_id,
-                                &event_tx,
-                            );
+                            copy_tab_last_assistant(&mut tabs[active_tab], "/copy", &event_tx);
                         }
                         Action::CopyTranscriptSelection => {
                             let tab_id = tabs[active_tab].id;
@@ -1660,12 +1652,9 @@ async fn run_with_args(
                                 // The selection outlived the rows it was dragged over, so the key
                                 // falls back to the message it copies without a selection.
                                 None => {
-                                    let session_reader = tabs[active_tab].session_reader.clone();
-                                    handle_tui_copy_command(
-                                        &mut tabs[active_tab].app,
-                                        session_reader.as_ref(),
+                                    copy_tab_last_assistant(
+                                        &mut tabs[active_tab],
                                         "/copy",
-                                        tab_id,
                                         &event_tx,
                                     );
                                 }
@@ -1734,12 +1723,9 @@ async fn run_with_args(
                                 // The selection covered no text, so the key falls back to the
                                 // message it copies without a selection.
                                 None => {
-                                    let session_reader = tabs[active_tab].session_reader.clone();
-                                    handle_tui_copy_command(
-                                        &mut tabs[active_tab].app,
-                                        session_reader.as_ref(),
+                                    copy_tab_last_assistant(
+                                        &mut tabs[active_tab],
                                         "/copy",
-                                        tab_id,
                                         &event_tx,
                                     );
                                 }

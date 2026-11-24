@@ -1111,10 +1111,6 @@ impl App {
             }
             UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
             UiEvent::InteractionWithdrawn(id) => self.resolve_local_interaction(id),
-            UiEvent::LastAssistantText(text) => {
-                self.last_assistant_text = Some(text);
-                self.notification_assistant_text = self.last_assistant_text.clone();
-            }
             UiEvent::ClipboardPasteFinished { target, payload } => {
                 apply_clipboard_paste(self, target, payload);
             }

@@ -414,6 +414,13 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 ),
                             }));
                         }
+                        SessionSettingRequest::CopyLastAssistant => {
+                            finish_last_assistant_copy(
+                                &event_tx,
+                                tab_id,
+                                Err("Connection lost before the Core replied".to_owned()),
+                            );
+                        }
                         SessionSettingRequest::LoadForkTargets(session_id) => {
                             let _ = event_tx.send((
                                 tab_id,
@@ -974,6 +981,14 @@ pub(crate) async fn run_remote_session_connection(
                                 }))
                                 .await?;
                         }
+                        SessionSettingRequest::CopyLastAssistant => {
+                            pending_settings.insert(id.clone(), setting);
+                            writer
+                                .send_record(RpcInputRecord::Command(
+                                    RpcCommand::GetLastAssistantText { id: Some(id) },
+                                ))
+                                .await?;
+                        }
                         SessionSettingRequest::LoadForkTargets(session_id) => {
                             pending_settings.insert(id.clone(), SessionSettingRequest::LoadForkTargets(session_id));
                             writer
@@ -1429,12 +1444,7 @@ pub(crate) async fn run_remote_session_connection(
                             match response.data.as_ref() {
                                 Some(data) => remote_history_messages(client, session_id, data)
                                     .await
-                                    .map(|messages| {
-                                        (
-                                            remote_transcript_from_messages(&messages),
-                                            last_assistant_text_from_entries(&messages),
-                                        )
-                                    }),
+                                    .map(|messages| remote_transcript_from_messages(&messages)),
                                 None => Err(anyhow::anyhow!(
                                     "server returned an unsupported get_messages response"
                                 )),
@@ -1446,28 +1456,14 @@ pub(crate) async fn run_remote_session_connection(
                             ))
                         };
                         let recovery_history_succeeded = history.is_ok();
-                        let (history_event, last_assistant_text) = match history {
-                            Ok((history, last_assistant_text)) if *history_loaded_once => (
-                                UiEvent::RemoteHistoryReloaded(history),
-                                last_assistant_text,
-                            ),
-                            Ok((history, last_assistant_text)) => (
-                                UiEvent::RemoteHistoryLoaded(history),
-                                last_assistant_text,
-                            ),
-                            Err(error) => (
-                                UiEvent::RemoteHistoryFailed(format!("{error:#}")),
-                                None,
-                            ),
+                        let history_event = match history {
+                            Ok(history) if *history_loaded_once => UiEvent::RemoteHistoryReloaded(history),
+                            Ok(history) => UiEvent::RemoteHistoryLoaded(history),
+                            Err(error) => UiEvent::RemoteHistoryFailed(format!("{error:#}")),
                         };
                         event_tx
                             .send((tab_id, history_event))
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        if let Some(last_assistant_text) = last_assistant_text {
-                            event_tx
-                                .send((tab_id, UiEvent::LastAssistantText(last_assistant_text)))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
                         request_remote_session_stats(
                             tab_id,
                             &mut writer,
@@ -2350,6 +2346,16 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
+                        if response.command == vanora_protocol::COMMAND_GET_LAST_ASSISTANT_TEXT =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && matches!(pending_settings.remove(id), Some(SessionSettingRequest::CopyLastAssistant))
+                        {
+                            let result = remote_response_data::<vanora_protocol::GetLastAssistantTextResult>(response);
+                            finish_last_assistant_copy(&event_tx, tab_id, result.map(|reply| reply.text));
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
                         if response.command == "get_tree" =>
                     {
                         let requested = response.id.as_deref().is_some_and(|id| {
@@ -2605,43 +2611,6 @@ pub(crate) async fn run_remote_session_connection(
             }
         }
     }
-}
-
-pub(crate) fn last_assistant_text_from_entries(messages: &[serde_json::Value]) -> Option<String> {
-    let mut last_text = None;
-    for message in messages {
-        if message.get("type").and_then(serde_json::Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let Some(payload) = message.get("payload") else {
-            continue;
-        };
-        let text = payload
-            .get("replay")
-            .and_then(|replay| replay.get("content"))
-            .or_else(|| payload.get("content"))
-            .and_then(serde_json::Value::as_array)
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|block| {
-                        block.get("type").and_then(serde_json::Value::as_str) == Some("text")
-                    })
-                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .or_else(|| {
-                payload
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            });
-        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-            last_text = Some(text);
-        }
-    }
-    last_text
 }
 
 /// Read the active-branch transcript, fetching older pages while the server
@@ -3531,7 +3500,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 send_agent_state(tab_id, &session, &event_tx)?;
                             }
                         }
-                        SessionSettingRequest::LoadTree | SessionSettingRequest::LoadForkTargets(_) => {}
+                        SessionSettingRequest::LoadTree
+                        | SessionSettingRequest::LoadForkTargets(_)
+                        | SessionSettingRequest::CopyLastAssistant => {}
                         SessionSettingRequest::SessionInfo(_request) => {
                             let reader = session.session_read_handle();
                             let session_file = reader
