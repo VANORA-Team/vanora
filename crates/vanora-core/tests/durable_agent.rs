@@ -342,7 +342,15 @@ async fn ask_permission_runs_a_confined_write_but_refuses_an_unconfined_call() {
                 "write",
                 json!({ "path": "written.txt", "content": "confined" }),
             ),
-            tool_calls_step("call-2", "bash", json!({ "command": "touch escaped.txt" })),
+            tool_calls_step(
+                "call-2",
+                "bash",
+                json!({
+                    "command": "touch escaped.txt",
+                    "sandboxPermissions": "require_escalated",
+                    "justification": "Verify escalated execution without a frontend is denied",
+                }),
+            ),
             answer_step("finished"),
         ],
         None,

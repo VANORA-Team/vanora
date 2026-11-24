@@ -211,6 +211,32 @@ pub(crate) fn rebuild_command_executor_for_session(
     sandbox_mode
 }
 
+pub(crate) struct SessionToolRuntime {
+    pub(crate) workspace: ToolWorkspace,
+    pub(crate) command_executor: Arc<dyn ToolCommandExecutor>,
+    pub(crate) permissions: SessionPermissions,
+}
+
+impl SessionToolRuntime {
+    pub(crate) fn new(tool_dir: &Path, axes: crate::permissions::PermissionAxes) -> Result<Self> {
+        let workspace = ToolWorkspace::local(tool_dir)?;
+        let rules = PermissionRules::load_project(tool_dir)?;
+        let command_executor = build_command_executor(tool_dir, axes.sandbox_mode);
+        let permissions = SessionPermissions::from_axes(
+            axes,
+            rules,
+            command_executor.confinement().is_sandboxed(),
+        );
+        let access = permissions.file_access();
+        workspace.set_file_access(access.read_outside, access.write_outside);
+        Ok(Self {
+            workspace,
+            command_executor,
+            permissions,
+        })
+    }
+}
+
 impl AgentSession {
     /// Construct a new in-memory conversation using explicit credentials and settings.
     pub fn new(config: impl Into<SessionStartConfig>) -> Result<Self> {
@@ -234,17 +260,11 @@ impl AgentSession {
                 config.tool_dir.display()
             )
         })?;
-        let tool_workspace = ToolWorkspace::local(&tool_dir)?;
-        let permission_axes = permission_axes_for_config(&config);
-        let permission_rules = PermissionRules::load_project(&tool_dir)?;
-        let command_executor = build_command_executor(&tool_dir, permission_axes.sandbox_mode);
-        let permission = SessionPermissions::from_axes(
-            permission_axes,
-            permission_rules,
-            command_executor.confinement().is_sandboxed(),
-        );
-        let access = permission.file_access();
-        tool_workspace.set_file_access(access.read_outside, access.write_outside);
+        let SessionToolRuntime {
+            workspace: tool_workspace,
+            command_executor,
+            permissions: permission,
+        } = SessionToolRuntime::new(&tool_dir, permission_axes_for_config(&config))?;
         let legacy_permission_mode = crate::tools::permission_mode_for(&permission);
         config.permission_mode = legacy_permission_mode;
         let context_files_enabled = !config.no_context_files;

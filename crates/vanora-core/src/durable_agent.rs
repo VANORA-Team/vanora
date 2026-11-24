@@ -47,11 +47,12 @@ use vanora_durable::{
 };
 
 use crate::{
-    AgentEvent, CancellationToken, GoalState, LocalToolCommandExecutor, PermissionMode,
-    ProviderRequestOptions, RunConfig, SubagentConfig, TodoState, ToolCommandExecutor,
-    ToolWorkspace, agent, codemode, context_files, mcp, model,
-    permissions::{DecisionAction, PermissionRules, PlanState, SessionPermissions},
-    provider, tools,
+    AgentEvent, CancellationToken, GoalState, PermissionMode, ProviderRequestOptions, RunConfig,
+    SubagentConfig, TodoState, agent, codemode, context_files, mcp, model,
+    permissions::{AutoReviewer, PermissionAxes, PlanState},
+    provider,
+    session::{SessionToolRuntime, active_system_prompt},
+    tools,
 };
 
 /// Entry kind holding one ordinary Vanora agent message.
@@ -88,11 +89,9 @@ pub struct DurableAgentBackend {
 
 struct Runtime {
     tool_dir: PathBuf,
-    tool_workspace: ToolWorkspace,
-    command_executor: Arc<dyn ToolCommandExecutor>,
     system_prompt: String,
     permission_mode: PermissionMode,
-    permission: SessionPermissions,
+    permission_axes: PermissionAxes,
     request_options: ProviderRequestOptions,
     subagent_config: SubagentConfig,
     mcp_config: mcp::McpConfig,
@@ -109,7 +108,7 @@ struct ConversationState {
     codemode_store: codemode::CodeModeStore,
     codemode_cells: codemode::CellRegistry,
     session_allowed_tools: HashSet<String>,
-    permission: SessionPermissions,
+    tool_runtime: SessionToolRuntime,
 }
 
 impl DurableAgentBackend {
@@ -128,9 +127,11 @@ impl DurableAgentBackend {
                 config.tool_dir.display()
             )
         })?;
-        let tool_workspace = ToolWorkspace::local(&tool_dir)?;
-        let command_executor: Arc<dyn ToolCommandExecutor> =
-            Arc::new(LocalToolCommandExecutor::default());
+        anyhow::ensure!(
+            tool_dir.is_dir(),
+            "tool directory is not a directory: {}",
+            tool_dir.display()
+        );
         let context_files = if config.no_context_files {
             Vec::new()
         } else {
@@ -151,25 +152,13 @@ impl DurableAgentBackend {
             .provider_client(None)?
             .model_image_resize()
             .cloned();
-        // The durable runtime always runs commands through the local executor,
-        // so `sandbox_active` stays false: the axes describe intent, not a
-        // confinement that is actually in force. The file tools still honor the
-        // axes the caller asked for.
-        let permission = SessionPermissions::from_axes(
-            crate::permission_axes_for_config(&config),
-            PermissionRules::load_project(&tool_dir)?,
-            false,
-        );
-        let access = permission.file_access();
-        tool_workspace.set_file_access(access.read_outside, access.write_outside);
+        let permission_axes = crate::permission_axes_for_config(&config);
         Ok(Self {
             runtime: Arc::new(Runtime {
                 tool_dir,
-                tool_workspace,
-                command_executor,
                 system_prompt,
                 permission_mode: config.permission_mode,
-                permission,
+                permission_axes,
                 request_options: config.request_options,
                 subagent_config,
                 mcp_config: config.mcp,
@@ -179,7 +168,7 @@ impl DurableAgentBackend {
         })
     }
 
-    /// The permission mode every Durable agent tool call is authorized with.
+    /// The server's legacy startup permission mode.
     pub fn permission_mode(&self) -> PermissionMode {
         self.runtime.permission_mode
     }
@@ -210,7 +199,7 @@ impl Runtime {
             codemode_store: codemode::CodeModeStore::default(),
             codemode_cells: codemode::CellRegistry::default(),
             session_allowed_tools: HashSet::new(),
-            permission: self.permission.clone(),
+            tool_runtime: SessionToolRuntime::new(&self.tool_dir, self.permission_axes)?,
         }));
         let mut conversations = self.conversations.lock().await;
         Ok(Arc::clone(conversations.entry(id).or_insert(state)))
@@ -225,7 +214,10 @@ impl Runtime {
         // MCP definitions are only known after the connection attempt, so the
         // tool loadout is computed afterwards, matching the interactive loop.
         let state = &mut *state;
-        state.mcp.connect(&state.permission, None).await;
+        state
+            .mcp
+            .connect(&state.tool_runtime.permissions, None)
+            .await;
         let tool_specs = agent::current_model_tool_specs(
             &messages,
             &state.mcp,
@@ -236,6 +228,8 @@ impl Runtime {
             false,
         )?;
 
+        let system_prompt =
+            active_system_prompt(&self.system_prompt, &state.tool_runtime.permissions);
         let mut cancellation = request.cancellation.clone();
         let started = Instant::now();
         let mut streamed_text = String::new();
@@ -247,7 +241,7 @@ impl Runtime {
             };
             let completion = state.provider.complete(
                 &messages,
-                &self.system_prompt,
+                &system_prompt,
                 &tool_specs,
                 &self.request_options,
                 &mut on_text,
@@ -350,7 +344,10 @@ impl Runtime {
         // A restart can resume directly on a tool task, so MCP definitions must
         // be available before dispatch rather than only after a generation pass.
         let state = &mut *state;
-        state.mcp.connect(&state.permission, None).await;
+        state
+            .mcp
+            .connect(&state.tool_runtime.permissions, None)
+            .await;
         let tool_call = model::ToolCall {
             id: call.id,
             name: call.name,
@@ -360,42 +357,10 @@ impl Runtime {
         let image_resize = self.image_resize.clone();
         let cancellation = CancellationToken::new();
         let mut abort = context.cancellation.clone();
-        // No frontend is attached to a Durable task, and this dispatch has no
-        // reviewer, so anything the policy does not allow outright fails closed
-        // instead of being auto-approved.
-        let boundary = crate::tools::permission_boundary(&tool_call, &state.permission);
-        let permission_call =
-            crate::permissions::PermissionCall::new(&tool_call.name, &tool_call.input);
-        let decision =
-            crate::permissions::decide(&permission_call, &state.permission.context(boundary));
-        if !decision.is_allowed() {
-            let reason = match decision.action {
-                DecisionAction::Deny => format!(
-                    "permission policy refused tool {:?}: {}",
-                    tool_call.name, decision.reason
-                ),
-                DecisionAction::Allow => unreachable!("an allowed decision is handled above"),
-                DecisionAction::Ask | DecisionAction::Review => format!(
-                    "tool {:?} requires permission ({}), but a Durable task has no frontend to ask",
-                    tool_call.name, decision.reason
-                ),
-            };
-            let message = agent::tool_result_message_with_blocks_and_details(
-                &tool_call,
-                reason,
-                true,
-                None,
-                Vec::new(),
-                None,
-                None,
-                None,
-            );
-            return Ok(DurableToolResult {
-                output: json!({ "details": null, "durationMs": null, "aborted": false }),
-                is_error: true,
-                model: vec![serde_json::to_value(&message)?],
-            });
-        }
+        // Human approvals still require a connected frontend. The shared
+        // authorization path can use an automatic reviewer if policy enables it.
+        let reviewer =
+            crate::auto_review::ProviderAutoReviewer::new(&state.provider, &self.request_options);
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_goal = |_goal: &GoalState| Ok(());
         let mut persist_todos = |_todos: &TodoState| Ok(());
@@ -406,10 +371,10 @@ impl Runtime {
             let execution = tools::execute(tools::ToolExecuteContext {
                 call: &tool_call,
                 root: &self.tool_dir,
-                workspace: &self.tool_workspace,
-                command_executor: &self.command_executor,
-                permissions: &mut state.permission,
-                reviewer: None,
+                workspace: &state.tool_runtime.workspace,
+                command_executor: &state.tool_runtime.command_executor,
+                permissions: &mut state.tool_runtime.permissions,
+                reviewer: Some(&reviewer),
                 interaction: None,
                 session_allowed_tools: &mut state.session_allowed_tools,
                 mcp: &mut state.mcp,
@@ -472,6 +437,7 @@ impl Runtime {
                 "details": result.details,
                 "durationMs": duration_ms,
                 "aborted": aborted,
+                "reviewUsage": reviewer.take_usage(),
             }),
             is_error: result.is_error,
             model: vec![serde_json::to_value(&message)?],
