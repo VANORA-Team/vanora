@@ -565,3 +565,16 @@ fn debug_log_lists_rendered_rows_with_widths_and_the_session_state() {
     assert!(log.contains("[1] (w=4) \"世界\""), "{log}");
     assert!(log.contains("Model: openai/gpt-5"), "{log}");
 }
+
+#[test]
+fn debug_requests_fresh_transcript_rows_without_opening_search() {
+    let mut app = test_app();
+    app.transcript.push_str("Latest diagnostic text\n");
+    let (_, ordinary_frame) = draw_rows(&app, &[], 80, 24);
+    assert!(ordinary_frame.transcript_text.is_none());
+
+    assert!(commands::handle_tui_debug_command(&mut app, "/debug"));
+    let (_, debug_frame) = draw_rows(&app, &[], 80, 24);
+    app.last_transcript_text = debug_frame.transcript_text.unwrap();
+    assert!(commands::debug_log_contents(&app, 80, 24).contains("Latest diagnostic text"));
+}

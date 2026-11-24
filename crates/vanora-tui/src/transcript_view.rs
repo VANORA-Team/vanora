@@ -783,9 +783,9 @@ impl<'a> TranscriptLines<'a> {
 /// the frame already has instead of walking the transcript again.
 #[derive(Clone, Default)]
 pub(crate) struct TranscriptText {
-    pub(crate) prefix: Vec<String>,
-    pub(crate) cached: Arc<Vec<String>>,
-    pub(crate) extra: Vec<String>,
+    prefix: Vec<String>,
+    cached: Arc<PlainRowSnapshot>,
+    extra: Vec<String>,
 }
 
 impl TranscriptText {
@@ -800,7 +800,7 @@ impl TranscriptText {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.prefix.is_empty() && self.cached.is_empty() && self.extra.is_empty()
+        self.prefix.is_empty() && self.cached.len() == 0 && self.extra.is_empty()
     }
 
     /// Whether `other` holds the same rows, without comparing the whole document.
@@ -814,12 +814,39 @@ impl TranscriptText {
             && self.extra == other.extra
     }
 
+    pub(crate) fn common_prefix_rows(&self, other: &Self) -> usize {
+        if self.prefix != other.prefix {
+            return self
+                .prefix
+                .iter()
+                .zip(&other.prefix)
+                .take_while(|(left, right)| left == right)
+                .count();
+        }
+        let cached = if Arc::ptr_eq(&self.cached, &other.cached) {
+            self.cached.len()
+        } else {
+            self.cached.common_prefix(&other.cached)
+        };
+        let stable = self.prefix.len() + cached;
+        if cached != self.cached.len() || cached != other.cached.len() {
+            return stable;
+        }
+        stable
+            + self
+                .extra
+                .iter()
+                .zip(&other.extra)
+                .take_while(|(left, right)| left == right)
+                .count()
+    }
+
     /// Builds the text of a document from its rows, for tests that do not paint a frame.
     #[cfg(test)]
     pub(crate) fn from_rows(rows: Vec<String>) -> Self {
         Self {
             prefix: Vec::new(),
-            cached: Arc::new(Vec::new()),
+            cached: Arc::default(),
             extra: rows,
         }
     }
@@ -834,9 +861,14 @@ impl TranscriptText {
     pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
         self.prefix
             .iter()
-            .chain(self.cached.iter())
-            .chain(self.extra.iter())
             .map(String::as_str)
+            .chain(self.cached.lines())
+            .chain(self.extra.iter().map(String::as_str))
+    }
+
+    pub(crate) fn lines_from(&self, start: usize) -> impl Iterator<Item = &str> {
+        let len = self.prefix.len() + self.cached.len() + self.extra.len();
+        (start..len).filter_map(|index| self.line(index))
     }
 
     /// The text of one document row, or `None` when the document has no such row.
@@ -846,7 +878,7 @@ impl TranscriptText {
         }
         let index = index - self.prefix.len();
         if index < self.cached.len() {
-            return self.cached.get(index).map(String::as_str);
+            return self.cached.line(index);
         }
         self.extra
             .get(index - self.cached.len())

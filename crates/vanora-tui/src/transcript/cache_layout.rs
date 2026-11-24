@@ -287,9 +287,76 @@ pub(crate) struct TranscriptLayout {
 /// from the first block that changed onwards.
 #[derive(Default)]
 pub(crate) struct PlainRows {
-    pub(crate) rows: Arc<Vec<String>>,
+    rows: Arc<PlainRowSnapshot>,
     /// How many leading entries of `rows` still hold the text of the rows laid out now.
     pub(crate) valid: usize,
+}
+
+const PLAIN_ROW_CHUNK: usize = 128;
+
+/// An immutable view of the plain rows. A new tail shares the old stable chunks.
+#[derive(Clone, Default)]
+pub(crate) struct PlainRowSnapshot {
+    chunks: Vec<Arc<Vec<String>>>,
+    len: usize,
+}
+
+impl PlainRowSnapshot {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn line(&self, index: usize) -> Option<&str> {
+        self.chunks
+            .get(index / PLAIN_ROW_CHUNK)?
+            .get(index % PLAIN_ROW_CHUNK)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().map(String::as_str))
+    }
+
+    pub(crate) fn common_prefix(&self, other: &Self) -> usize {
+        let mut rows = 0;
+        for (left, right) in self.chunks.iter().zip(&other.chunks) {
+            if Arc::ptr_eq(left, right) {
+                rows += left.len();
+            } else {
+                let equal = left
+                    .iter()
+                    .zip(right.iter())
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                rows += equal;
+                if equal != PLAIN_ROW_CHUNK {
+                    break;
+                }
+            }
+        }
+        rows
+    }
+
+    fn replace_tail(&mut self, valid: usize, rows: impl IntoIterator<Item = String>) {
+        let chunks = valid / PLAIN_ROW_CHUNK;
+        let tail = valid % PLAIN_ROW_CHUNK;
+        self.chunks.truncate(chunks + usize::from(tail != 0));
+        if tail != 0 {
+            Arc::make_mut(&mut self.chunks[chunks]).truncate(tail);
+        }
+        self.len = valid;
+        for row in rows {
+            if self.len.is_multiple_of(PLAIN_ROW_CHUNK) {
+                self.chunks
+                    .push(Arc::new(Vec::with_capacity(PLAIN_ROW_CHUNK)));
+            }
+            let index = self.len / PLAIN_ROW_CHUNK;
+            Arc::make_mut(&mut self.chunks[index]).push(row);
+            self.len += 1;
+        }
+    }
 }
 
 impl TranscriptLayout {
@@ -528,14 +595,15 @@ impl RenderedTranscript<'_> {
 
     /// The visible text of every row, `line_count` entries, extracting only the rows that changed
     /// since a frame last asked for it.
-    pub(crate) fn plain_rows(&self) -> Arc<Vec<String>> {
+    pub(crate) fn plain_rows(&self) -> Arc<PlainRowSnapshot> {
         let mut plain = self.plain.borrow_mut();
         let rows = self.line_count();
         if plain.valid < rows || plain.rows.len() != rows {
             let valid = plain.valid.min(rows).min(plain.rows.len());
-            let text = Arc::make_mut(&mut plain.rows);
-            text.truncate(valid);
-            text.extend((valid..rows).map(|index| widgets::text::copy_row_text(self.line(index))));
+            Arc::make_mut(&mut plain.rows).replace_tail(
+                valid,
+                (valid..rows).map(|index| widgets::text::copy_row_text(self.line(index))),
+            );
             plain.valid = rows;
         }
         Arc::clone(&plain.rows)

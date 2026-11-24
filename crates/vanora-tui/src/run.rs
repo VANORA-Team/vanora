@@ -3201,6 +3201,7 @@ pub async fn run() -> Result<()> {
                     tabs[active_tab].app.transcript_selection = None;
                     tabs[active_tab].app.transcript_autoscroll = None;
                 }
+                let mut frame_feedback_changed = false;
                 // Remember the frame's geometry so input scrolls from the position it painted.
                 {
                     let app = &mut tabs[active_tab].app;
@@ -3231,12 +3232,22 @@ pub async fn run() -> Result<()> {
                     if app.search.is_some() && app.search_pending_refresh {
                         app.search_pending_refresh = false;
                         input::refresh_transcript_search(app);
+                        frame_feedback_changed = true;
+                    } else if input::refresh_transcript_search_document(app) {
+                        frame_feedback_changed = true;
+                    }
+                    if std::mem::take(&mut app.debug_log_pending) {
+                        finish_tui_debug_log(app, width, height);
+                        frame_feedback_changed = true;
+                    }
+                    if app.search.is_none() {
+                        app.last_transcript_text = TranscriptText::default();
                     }
                     app.last_user_prompt_rows = std::mem::take(&mut last_rows.user_prompt_rows);
                     app.last_hyperlink_hits = std::mem::take(&mut last_rows.hyperlinks);
                 }
                 clock.mark(Instant::now());
-                dirty = false;
+                dirty = frame_feedback_changed;
                 if tui_mode == preferences::TuiMode::Fullscreen {
                     // The graphics sequences follow the frame, under the lock that makes the frame
                     // atomic: they have to land on the rows ratatui just painted, and must not be

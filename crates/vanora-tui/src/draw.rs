@@ -343,9 +343,9 @@ pub(crate) fn draw_transcript_lines(
     // Only an open search and a live selection read the document text. The cached rows already
     // carry theirs, so the frame reports the search's copy and keeps the selection's copy beside
     // the window geometry, which is what a copy reads.
-    if app.search.is_some() || selection.is_some() {
+    if app.search.is_some() || selection.is_some() || app.debug_log_pending {
         let text = TranscriptText::from_lines(lines);
-        if app.search.is_some() {
+        if app.search.is_some() || app.debug_log_pending {
             hits.transcript_text = Some(text.clone());
         }
         if selection.is_some() {

@@ -96,6 +96,8 @@ pub(crate) struct TranscriptSearch {
 pub(crate) struct CachedSearchCorpus {
     source: TranscriptText,
     corpus: SearchCorpus,
+    query: String,
+    offsets: Vec<(usize, usize)>,
 }
 
 /// The search reads as its query line: `search.query` and its editing methods are the editor's.
@@ -380,9 +382,8 @@ struct SearchCorpus {
     text: String,
     /// `text` with its ASCII letters lowercased, so every byte offset is the same as in `text`.
     folded: String,
-    /// Whether `text` holds the Kelvin sign, the one non-ASCII character that lowercases to an
-    /// ASCII letter; an ASCII query is matched against `folded` only when it does not.
-    has_kelvin_sign: bool,
+    /// The Kelvin sign is the only non-ASCII character that lowercases to ASCII.
+    kelvin_signs: usize,
     spans: Vec<SearchSpan>,
 }
 
@@ -502,9 +503,38 @@ fn build_search_corpus<'a>(lines: impl Iterator<Item = &'a str>) -> SearchCorpus
     }
     SearchCorpus {
         folded: text.to_ascii_lowercase(),
-        has_kelvin_sign: text.contains(KELVIN_SIGN),
+        kelvin_signs: text.matches(KELVIN_SIGN).count(),
         text,
         spans,
+    }
+}
+
+impl SearchCorpus {
+    /// Rebuild the changed rows and return the byte length that stayed stable.
+    fn replace_suffix(&mut self, source: &TranscriptText, stable_rows: usize) -> usize {
+        let first_changed_span = self.spans.partition_point(|span| span.row < stable_rows);
+        self.spans.truncate(first_changed_span);
+        let stable_bytes = self.spans.last().map_or(0, |span| span.text_end);
+        self.kelvin_signs -= self.text[stable_bytes..].matches(KELVIN_SIGN).count();
+        self.text.truncate(stable_bytes);
+        self.folded.truncate(stable_bytes);
+
+        let suffix = build_search_corpus(source.lines_from(stable_rows));
+        self.kelvin_signs += suffix.kelvin_signs;
+        if !self.text.is_empty() && !suffix.text.is_empty() {
+            self.text.push(' ');
+            self.folded.push(' ');
+        }
+        let offset = self.text.len();
+        self.text.push_str(&suffix.text);
+        self.folded.push_str(&suffix.folded);
+        self.spans.extend(suffix.spans.into_iter().map(|mut span| {
+            span.text_start += offset;
+            span.text_end += offset;
+            span.row += stable_rows;
+            span
+        }));
+        stable_bytes
     }
 }
 
@@ -530,15 +560,25 @@ fn close_search_run(
 }
 
 /// The non-overlapping occurrences of the normalised `query` in `corpus`.
+#[cfg(test)]
 fn find_search_corpus_matches(corpus: &SearchCorpus, query: &str) -> Vec<TranscriptSearchMatch> {
     let mut matches = Vec::new();
-    let mut from = 0usize;
-    let mut span_index = 0usize;
+    search_corpus_from(corpus, query, 0, |_, _, found| matches.push(found));
+    matches
+}
+
+fn search_corpus_from(
+    corpus: &SearchCorpus,
+    query: &str,
+    mut from: usize,
+    mut push: impl FnMut(usize, usize, TranscriptSearchMatch),
+) {
+    let mut span_index = corpus.spans.partition_point(|span| span.text_end <= from);
     // An ASCII query character only matches an ASCII character ignoring case, the Kelvin sign
     // aside, so without one in the corpus a plain search of the folded text finds the same
     // occurrences at the same offsets as comparing character by character.
     let folded_query =
-        (query.is_ascii() && !corpus.has_kelvin_sign).then(|| query.to_ascii_lowercase());
+        (query.is_ascii() && corpus.kelvin_signs == 0).then(|| query.to_ascii_lowercase());
     let next_match = |from: usize| match &folded_query {
         Some(needle) => corpus.folded[from..]
             .find(needle.as_str())
@@ -584,11 +624,10 @@ fn find_search_corpus_matches(corpus: &SearchCorpus, query: &str) -> Vec<Transcr
             span_index += 1;
         }
         if !segments.is_empty() {
-            matches.push(TranscriptSearchMatch { segments });
+            push(start, end, TranscriptSearchMatch { segments });
         }
         from = end;
     }
-    matches
 }
 
 /// The first occurrence of `needle` at or after byte `from` in `haystack`, ignoring case, as the
@@ -620,35 +659,77 @@ fn match_ignore_case_at(haystack: &str, start: usize, needle: &str) -> Option<us
 /// Recomputes the open search's matches from the last painted transcript rows and moves the
 /// transcript to the first occurrence.
 pub(crate) fn refresh_transcript_search(app: &mut App) {
+    if let Some(search) = app.search.as_mut() {
+        update_search_matches(search, &app.last_transcript_text);
+        search.current = 0;
+        scroll_to_transcript_search_match(app);
+    }
+}
+
+/// Refresh streaming or reflowed text without moving the reader to the first match.
+pub(crate) fn refresh_transcript_search_document(app: &mut App) -> bool {
     let Some(search) = app.search.as_mut() else {
-        return;
+        return false;
     };
+    if search.query.is_empty() {
+        return false;
+    }
+    let changed = update_search_matches(search, &app.last_transcript_text);
+    search.current = search.current.min(search.matches.len().saturating_sub(1));
+    changed
+}
+
+fn update_search_matches(search: &mut TranscriptSearch, text: &TranscriptText) -> bool {
     let query = normalize_search_query(&search.query);
-    search.matches = if query.is_empty() {
-        Vec::new()
+    if query.is_empty() {
+        let changed = !search.matches.is_empty();
+        search.matches.clear();
+        search.corpus = None;
+        return changed;
+    }
+    let cached = search.corpus.get_or_insert_with(|| CachedSearchCorpus {
+        source: text.clone(),
+        corpus: build_search_corpus(text.lines()),
+        query: String::new(),
+        offsets: Vec::new(),
+    });
+    let same_rows = cached.source.same_rows(text);
+    if same_rows && cached.query == query {
+        return false;
+    }
+    let stable_bytes = if same_rows {
+        cached.corpus.text.len()
     } else {
-        // The corpus is as long as the whole document, so it is built again only when the frame
-        // reported different text than the corpus was built from.
-        let text = &app.last_transcript_text;
-        if !search
-            .corpus
-            .as_ref()
-            .is_some_and(|cached| cached.source.same_rows(text))
-        {
-            search.corpus = Some(CachedSearchCorpus {
-                source: text.clone(),
-                corpus: build_search_corpus(text.lines()),
-            });
-        }
-        let corpus = &search
-            .corpus
-            .as_ref()
-            .expect("the corpus was just built")
-            .corpus;
-        find_search_corpus_matches(corpus, &query)
+        let stable_rows = cached.source.common_prefix_rows(text);
+        let stable = cached.corpus.replace_suffix(text, stable_rows);
+        cached.source = text.clone();
+        stable
     };
-    search.current = 0;
-    scroll_to_transcript_search_match(app);
+    let from = if cached.query == query {
+        // A match that crosses the first changed byte can start at most four
+        // UTF-8 bytes per query character before it, including Unicode case folds.
+        let mut scan = stable_bytes.saturating_sub(query.chars().count().saturating_mul(4));
+        while !cached.corpus.text.is_char_boundary(scan) {
+            scan -= 1;
+        }
+        let keep = cached.offsets.partition_point(|(start, _)| *start < scan);
+        cached.offsets.truncate(keep);
+        search.matches.truncate(keep);
+        cached
+            .offsets
+            .last()
+            .map_or(scan, |(_, end)| scan.max(*end))
+    } else {
+        cached.offsets.clear();
+        search.matches.clear();
+        cached.query = query.clone();
+        0
+    };
+    search_corpus_from(&cached.corpus, &query, from, |start, end, found| {
+        cached.offsets.push((start, end));
+        search.matches.push(found);
+    });
+    true
 }
 
 /// Scrolls the transcript so the current match sits in the middle of the window.
@@ -4755,9 +4836,9 @@ mod search_corpus_tests {
             "lo wor",
         ];
         let folded = corpus(&rows);
-        assert!(!folded.has_kelvin_sign);
+        assert_eq!(folded.kelvin_signs, 0);
         let mut by_character = corpus(&rows);
-        by_character.has_kelvin_sign = true;
+        by_character.kelvin_signs = 1;
         for query in [
             "hello",
             "HELLO",
@@ -4783,7 +4864,7 @@ mod search_corpus_tests {
     #[test]
     fn an_ascii_query_still_matches_the_kelvin_sign() {
         let corpus = corpus(&["\u{212a}elvin kelvin KELVIN"]);
-        assert!(corpus.has_kelvin_sign);
+        assert_eq!(corpus.kelvin_signs, 1);
         assert_eq!(find_search_corpus_matches(&corpus, "kelvin").len(), 3);
     }
 
@@ -4833,5 +4914,43 @@ mod search_corpus_tests {
             1,
             "the new rows are searched"
         );
+    }
+
+    #[test]
+    fn streaming_search_matches_equal_a_full_scan_without_restarting_at_the_first_hit() {
+        let mut search = TranscriptSearch::new();
+        search.editor.query = "kelvin kelvin".to_owned();
+        let initial = TranscriptText::from_rows(vec![
+            "\u{212a}elvin kelvin".to_owned(),
+            "kelvin kelvin".to_owned(),
+            "kelvin kel".to_owned(),
+        ]);
+        assert!(update_search_matches(&mut search, &initial));
+        let stable = search.matches[1].clone();
+        search.current = 1;
+        let streamed = TranscriptText::from_rows(vec![
+            "\u{212a}elvin kelvin".to_owned(),
+            "kelvin kelvin".to_owned(),
+            "kelvin kelvin".to_owned(),
+            "kelvin".to_owned(),
+            "kelvin".to_owned(),
+        ]);
+        assert!(update_search_matches(&mut search, &streamed));
+        assert_eq!(
+            search.matches,
+            transcript_search_matches(&search.query, &streamed)
+        );
+        assert_eq!(search.matches[search.current], stable);
+        let reflowed = TranscriptText::from_rows(vec![
+            "not a match".to_owned(),
+            "kelvin".to_owned(),
+            "kelvin kelvin".to_owned(),
+        ]);
+        assert!(update_search_matches(&mut search, &reflowed));
+        assert_eq!(
+            search.matches,
+            transcript_search_matches(&search.query, &reflowed)
+        );
+        assert!(!update_search_matches(&mut search, &reflowed));
     }
 }

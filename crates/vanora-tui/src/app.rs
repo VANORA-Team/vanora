@@ -288,6 +288,8 @@ pub(crate) struct App {
     /// The plain text of every transcript document row the last painted frame drew from, which is
     /// what an open search matches against.
     pub(crate) last_transcript_text: TranscriptText,
+    /// The next frame should collect fresh transcript rows for /debug.
+    pub(crate) debug_log_pending: bool,
     /// The document rows the last painted frame drew from, which is what a prompt jump measures by
     /// and does not need the plain text for.
     pub(crate) document_rows: usize,
@@ -580,6 +582,7 @@ impl App {
             search: None,
             search_pending_refresh: false,
             last_transcript_text: TranscriptText::default(),
+            debug_log_pending: false,
             document_rows: 0,
             last_user_prompt_rows: Vec::new(),
             last_hyperlink_hits: Vec::new(),

@@ -3042,13 +3042,23 @@ fn write_debug_log(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, debug_log_contents(app, width, height))
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(debug_log_contents(app, width, height).as_bytes())?;
+    staged.persist(path)?;
+    Ok(())
 }
 
 pub(crate) fn handle_tui_debug_command(app: &mut App, prompt: &str) -> bool {
     if prompt.trim() != "/debug" {
         return false;
     }
+    app.debug_log_pending = true;
+    clear_submitted_command(app, prompt);
+    true
+}
+
+pub(crate) fn finish_tui_debug_log(app: &mut App, width: u16, height: u16) {
     let path = match user_config_dir() {
         Ok(directory) => directory.join("vanora-debug.log"),
         Err(error) => {
@@ -3056,15 +3066,12 @@ pub(crate) fn handle_tui_debug_command(app: &mut App, prompt: &str) -> bool {
                 "Could not locate the debug log: {}",
                 sanitize_terminal_text(&format!("{error:#}"))
             );
-            clear_submitted_command(app, prompt);
-            return true;
+            return;
         }
     };
-    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
     match write_debug_log(&path, app, width, height) {
         Ok(()) => {
             app.status = format!("Debug log written: {}", path.display());
-            app.follow_output();
         }
         Err(error) => {
             app.status = format!(
@@ -3073,8 +3080,6 @@ pub(crate) fn handle_tui_debug_command(app: &mut App, prompt: &str) -> bool {
             );
         }
     }
-    clear_submitted_command(app, prompt);
-    true
 }
 
 pub(crate) fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
