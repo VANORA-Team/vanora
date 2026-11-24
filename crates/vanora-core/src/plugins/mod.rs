@@ -4,8 +4,6 @@
 //! manager used when plugins are disabled, and the types the tool execution
 //! seam needs. The QuickJS backend and discovery/trust land in later slices.
 
-#![allow(dead_code)]
-
 use std::{
     error::Error as StdError,
     fmt,
@@ -259,11 +257,7 @@ pub async fn load_plugins(
     discovery::load_plugins(manager, &discovery).await
 }
 
-/// Process-wide plugin manager.
-///
-/// S0 only had the empty form. S1 adds loading one or more in-process QuickJS
-/// plugins and routing tool/command/event calls to them. Discovery, trust, and
-/// session action bridges are added by later slices.
+/// Loaded plugins and their registered tools, commands, hooks, and resources.
 #[derive(Default)]
 pub struct PluginManager {
     plugins: Vec<LoadedPlugin>,
@@ -365,6 +359,7 @@ impl RuntimeHost {
         }
     }
 
+    #[cfg(test)]
     async fn shutdown(&mut self) {
         match self {
             Self::QuickJs(host) => host.shutdown().await,
@@ -392,10 +387,6 @@ impl PluginManager {
 
     pub(crate) fn bus_with_actions(&self, actions: Option<Arc<PluginActions>>) -> HookBus<'_> {
         HookBus::new(self, actions)
-    }
-
-    pub(crate) fn bus(&self) -> HookBus<'_> {
-        HookBus::new(self, None)
     }
 
     pub fn tools(&self) -> impl Iterator<Item = &PluginToolSpec> {
@@ -544,46 +535,7 @@ impl PluginManager {
             .await
     }
 
-    /// Dispatch a notification/gate event to every subscribed plugin.
-    ///
-    /// S1 returns the first non-empty response in load order. Full handler
-    /// composition (`block`/transform chaining across plugins) lands with the
-    /// HookBus slice.
-    pub(crate) async fn dispatch_with_actions(
-        &self,
-        event: PluginEventName,
-        payload: Value,
-        cwd: &std::path::Path,
-        session_id: &str,
-        actions: Option<Arc<PluginActions>>,
-    ) -> PluginResult<Value> {
-        for plugin in &self.plugins {
-            let Some(host) = plugin.host.as_ref() else {
-                continue;
-            };
-            if !host.events().contains(&event) {
-                continue;
-            }
-            let response = host
-                .dispatch_with_actions(
-                    event,
-                    payload.clone(),
-                    cwd,
-                    session_id,
-                    actions.clone(),
-                    plugin.manifest.permissions.clone(),
-                )
-                .await?;
-            if response
-                .as_object()
-                .is_some_and(|object| !object.is_empty())
-            {
-                return Ok(response);
-            }
-        }
-        Ok(Value::Object(Default::default()))
-    }
-
+    #[cfg(test)]
     pub(crate) async fn shutdown(&mut self) {
         for plugin in &mut self.plugins {
             if let Some(host) = plugin.host.as_mut() {
@@ -636,46 +588,6 @@ impl PluginManager {
                 })
             })
             .collect()
-    }
-
-    pub(crate) async fn execute_tool(
-        &self,
-        name: &str,
-        args: Value,
-        cwd: &std::path::Path,
-        session_id: &str,
-    ) -> PluginResult<crate::tools::ToolResult> {
-        self.execute_tool_with_actions(name, args, cwd, session_id, None)
-            .await
-    }
-
-    pub(crate) async fn execute_command(
-        &self,
-        name: &str,
-        args: &str,
-        cwd: &std::path::Path,
-        session_id: &str,
-    ) -> PluginResult<CommandOutcome> {
-        self.execute_command_with_actions(name, args, cwd, session_id, None)
-            .await
-    }
-
-    pub(crate) async fn dispatch(
-        &self,
-        event: PluginEventName,
-        payload: Value,
-        cwd: &std::path::Path,
-        session_id: &str,
-    ) -> PluginResult<Value> {
-        self.dispatch_with_actions(event, payload, cwd, session_id, None)
-            .await
-    }
-
-    pub(crate) fn root_of(&self, name: &str) -> Option<&std::path::Path> {
-        self.plugins
-            .iter()
-            .find(|plugin| plugin.manifest.name == name)
-            .map(|plugin| plugin.root.as_path())
     }
 }
 
@@ -905,30 +817,33 @@ module.exports = function (vanora) {
         assert_eq!(manager.len(), 1);
         assert_eq!(manager.tools().count(), 1);
         assert_eq!(manager.commands().count(), 1);
-        assert_eq!(manager.root_of("manager-plugin"), Some(root));
+        assert_eq!(manager.entries()[0].root, root);
 
         let result = manager
-            .execute_tool("hello", serde_json::json!({ "name": "Ada" }), root, "s1")
+            .execute_tool_with_actions(
+                "hello",
+                serde_json::json!({ "name": "Ada" }),
+                root,
+                "s1",
+                None,
+            )
             .await
             .expect("tool");
         assert_eq!(result.content, "Hello, Ada");
 
         let command = manager
-            .execute_command("greet", "Ada", root, "s1")
+            .execute_command_with_actions("greet", "Ada", root, "s1", None)
             .await
             .expect("command");
         assert_eq!(command.prompt.as_deref(), Some("Greet Ada"));
 
-        let event = manager
-            .dispatch(
-                PluginEventName::ToolCall,
-                serde_json::json!({ "toolName": "bash", "input": {} }),
-                root,
-                "s1",
-            )
+        let mut call = serde_json::json!({ "toolName": "bash", "input": {} });
+        let decision = manager
+            .bus_with_actions(None)
+            .tool_call(&mut call, root, "s1")
             .await
-            .expect("event");
-        assert_eq!(event.get("block"), Some(&serde_json::json!(true)));
+            .expect("tool_call hook");
+        assert!(decision.block);
 
         let mut result = serde_json::json!({
             "toolCallId": "c1",
@@ -938,7 +853,7 @@ module.exports = function (vanora) {
             "isError": false
         });
         manager
-            .bus()
+            .bus_with_actions(None)
             .tool_result(&mut result, root, "s1")
             .await
             .expect("tool_result hook");
@@ -947,7 +862,7 @@ module.exports = function (vanora) {
 
         let mut input = serde_json::json!({ "text": "hello", "source": "interactive" });
         manager
-            .bus()
+            .bus_with_actions(None)
             .input(&mut input, root, "s1")
             .await
             .expect("input hook");
@@ -955,14 +870,14 @@ module.exports = function (vanora) {
 
         let mut handled = serde_json::json!({ "text": "handled", "source": "interactive" });
         manager
-            .bus()
+            .bus_with_actions(None)
             .input(&mut handled, root, "s1")
             .await
             .expect("handled input");
         assert_eq!(handled["action"], serde_json::json!("handled"));
 
         let appended = manager
-            .bus()
+            .bus_with_actions(None)
             .before_agent_start("prompt", "system", root, "s1")
             .await
             .expect("before_agent_start hook");

@@ -369,6 +369,7 @@ impl ProcessHost {
         write_message(io, &response).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn shutdown(&mut self) {
         let mut io = self.io.lock().await;
         let id = next_id(&mut io);

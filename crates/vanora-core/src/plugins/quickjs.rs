@@ -4,8 +4,6 @@
 //! commands, and event handlers. Session action bridges (`ctx.tools`,
 //! `ctx.session`, `ctx.fs`, ...) are added by later slices.
 
-#![allow(dead_code)]
-
 use std::{
     collections::HashSet,
     fs,
@@ -44,6 +42,7 @@ const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENT_TIMEOUT: Duration = Duration::from_millis(200);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A loaded in-process QuickJS plugin.
@@ -55,7 +54,6 @@ pub(crate) struct QuickJsHost {
     commands: Vec<PluginCommandSpec>,
     events: Vec<PluginEventName>,
     interrupt: Arc<AtomicBool>,
-    action_sender: mpsc::Sender<ActionRequest>,
     current_actions: ActionBridge,
     command_lock: tokio::sync::Mutex<()>,
 }
@@ -137,7 +135,7 @@ impl QuickJsHost {
                 manifest: manifest.clone(),
                 root: root.to_path_buf(),
                 source,
-                action_sender: action_sender.clone(),
+                action_sender,
                 current_actions: Arc::clone(&current_actions),
                 reply,
             })
@@ -175,12 +173,12 @@ impl QuickJsHost {
             commands: registrations.commands,
             events: registrations.events,
             interrupt,
-            action_sender,
             current_actions,
             command_lock: tokio::sync::Mutex::new(()),
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn plugin(&self) -> &PluginId {
         &self.plugin
     }
@@ -331,6 +329,7 @@ impl QuickJsHost {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute_tool(
         &self,
         name: &str,
@@ -349,6 +348,7 @@ impl QuickJsHost {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute_command(
         &self,
         name: &str,
@@ -367,6 +367,7 @@ impl QuickJsHost {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn dispatch(
         &self,
         event: PluginEventName,
@@ -405,6 +406,7 @@ impl QuickJsHost {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn shutdown(&mut self) {
         self.interrupt.store(true, Ordering::Release);
         let (reply, response) = oneshot::channel();
