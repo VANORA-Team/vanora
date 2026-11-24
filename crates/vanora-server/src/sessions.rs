@@ -1386,7 +1386,12 @@ fn session_list_item(
         session_name: summary.display_name,
         last_message_at_ms: summary.last_message_at_ms,
         first_message_preview: summary.first_message_preview,
-        parent_session: summary.parent_session,
+        // Imported session metadata can contain a local file path. Only
+        // publish parent IDs that a remote client can actually resolve.
+        parent_session: summary
+            .parent_session
+            .and_then(|parent| parent.parse::<SessionId>().ok())
+            .map(|parent| parent.to_string()),
         entry_count: summary.entry_count,
         active_leaf: summary.active_leaf.map(|entry_id| entry_id.to_string()),
         archived_at_ms,
