@@ -33,6 +33,10 @@ automatic review when automatic review is enabled; with `never`, it is refused
 instead of approved. `danger-full-access` has no confinement to leave, so
 every call is allowed except protected paths and deny rules.
 
+When approval is needed, the Core sends its policy reason to the frontend.
+The approval panel also shows the justification requested by the tool when
+one is supplied.
+
 The `/permissions` presets expand into both axes and the automatic-review flag:
 
 | Preset | Sandbox mode | Approval policy | Automatic review |

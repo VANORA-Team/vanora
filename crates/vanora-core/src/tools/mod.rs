@@ -1958,6 +1958,7 @@ async fn request_permission(
     let permission_request = interaction.request(InteractionKind::Permission {
         tool_name: call.name.clone(),
         input: call.input.clone(),
+        reason: Some(reason.to_owned()),
     });
     // Every permission prompt is cancellable. write/edit settle after
     // cancellation, so an uncancellable prompt would keep an aborted turn
@@ -3301,6 +3302,7 @@ async fn confirm_project_agents(
         .request(InteractionKind::Permission {
             tool_name: "project subagent".to_owned(),
             input: json!({"agents": ungranted_names, "invocation": invocation}),
+            reason: Some("Project-defined agents require approval before they can run.".to_owned()),
         })
         .await
         .context("project subagent confirmation failed; refusing to run project definitions")?;

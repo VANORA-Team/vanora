@@ -2726,21 +2726,12 @@ pub(crate) fn handle_remote_record(
             }
         }
         RpcOutputRecord::InteractionRequest(request) => {
-            let kind = match request.kind {
-                RpcInteractionKind::Question { question, choices } => {
-                    InteractionKind::Question { question, choices }
-                }
-                RpcInteractionKind::Permission { tool_name, input } => {
-                    InteractionKind::Permission { tool_name, input }
-                }
-                RpcInteractionKind::PlanApproval { plan } => InteractionKind::PlanApproval { plan },
-            };
             event_tx
                 .send((
                     tab_id,
                     UiEvent::Interaction(UiInteractionRequest::Remote {
                         id: request.id,
-                        kind,
+                        kind: request.kind,
                     }),
                 ))
                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;

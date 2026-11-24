@@ -494,6 +494,7 @@ fn program_status_reports_a_waiting_dialog_and_returns_to_the_run() {
         .push_back(UiInteractionRequest::Remote {
             id: 3,
             kind: InteractionKind::Permission {
+                reason: None,
                 tool_name: "bash".to_owned(),
                 input: json!({ "command": "ls" }),
             },

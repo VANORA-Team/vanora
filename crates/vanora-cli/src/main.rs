@@ -2301,11 +2301,18 @@ fn print_interaction_prompt(kind: &InteractionKind) -> bool {
             }
             eprint!("Answer: ");
         }
-        InteractionKind::Permission { tool_name, input } => {
+        InteractionKind::Permission {
+            tool_name,
+            input,
+            reason,
+        } => {
             eprintln!(
                 "\nPermission request: {}",
                 sanitize_terminal_text(tool_name)
             );
+            if let Some(reason) = reason {
+                eprintln!("Reason: {}", sanitize_terminal_text(reason));
+            }
             eprintln!("Input: {input}");
             eprint!("[a]llow once, [s]ession, [d]eny: ");
         }
@@ -2698,6 +2705,7 @@ mod tests {
     #[test]
     fn plan_approval_does_not_reuse_permission_keys() {
         let permission = InteractionKind::Permission {
+            reason: None,
             tool_name: "bash".to_owned(),
             input: serde_json::json!({ "command": "ls" }),
         };

@@ -240,7 +240,11 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             .join(" · ")
     };
     let (title, body, hint, border) = match kind {
-        InteractionKind::Permission { tool_name, input } => {
+        InteractionKind::Permission {
+            tool_name,
+            input,
+            reason,
+        } => {
             let detail = crate::ToolCallDetails {
                 name: tool_name.clone(),
                 input: input.clone(),
@@ -256,6 +260,29 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             };
             let call = crate::tool_call_title(&detail, app.workspace_root.as_deref());
             let mut body = capped_rows(&[call], inner, PANEL_TEXT_ROWS);
+            if let Some(reason) = reason {
+                body.extend(capped_rows(
+                    &[Line::from(format!(
+                        "Reason: {}",
+                        sanitize_single_line(reason)
+                    ))],
+                    inner,
+                    PANEL_TEXT_ROWS,
+                ));
+            }
+            if let Some(justification) = input
+                .get("justification")
+                .and_then(serde_json::Value::as_str)
+            {
+                body.extend(capped_rows(
+                    &[Line::from(format!(
+                        "Justification: {}",
+                        sanitize_single_line(justification)
+                    ))],
+                    inner,
+                    PANEL_TEXT_ROWS,
+                ));
+            }
             body.push(text::line(Vec::new()));
             body.push(option_row(
                 &[
@@ -1114,6 +1141,7 @@ mod tests {
             .push_back(UiInteractionRequest::Remote {
                 id: 1,
                 kind: InteractionKind::Permission {
+                    reason: None,
                     tool_name: "bash".to_owned(),
                     input: json!({ "command": "ls" }),
                 },
@@ -1325,6 +1353,7 @@ mod tests {
     fn a_permission_panel_names_the_call_and_frames_its_answers() {
         init_test_theme();
         let mut app = waiting_on(InteractionKind::Permission {
+            reason: None,
             tool_name: "bash".to_owned(),
             input: json!({ "command": "cargo test" }),
         });
@@ -1425,6 +1454,7 @@ mod tests {
     fn a_short_terminal_gets_the_compact_interaction_rows() {
         init_test_theme();
         let app = waiting_on(InteractionKind::Permission {
+            reason: None,
             tool_name: "bash".to_owned(),
             input: json!({ "command": "ls" }),
         });

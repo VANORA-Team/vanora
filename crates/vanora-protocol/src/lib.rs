@@ -1204,6 +1204,9 @@ pub enum InteractionKind {
         tool_name: String,
         #[serde(default)]
         input: Value,
+        /// Why the Core requires approval for this call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     PlanApproval {
         plan: String,

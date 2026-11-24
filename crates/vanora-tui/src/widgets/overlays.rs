@@ -3528,6 +3528,7 @@ mod tests {
                     .push_back(UiInteractionRequest::Remote {
                         id: 3,
                         kind: InteractionKind::Permission {
+                            reason: None,
                             tool_name: "write_file".to_owned(),
                             input: serde_json::json!({
                                 "path": "src/main.rs",
@@ -3613,6 +3614,7 @@ mod tests {
                     .push_back(UiInteractionRequest::Remote {
                         id: 5,
                         kind: InteractionKind::Permission {
+                            reason: None,
                             tool_name: "bash".to_owned(),
                             input: serde_json::json!({ "command": "cargo test" }),
                         },

@@ -10,16 +10,15 @@ use vanora_core::session_rpc::{SessionHistoryFormat, session_history_response};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
     BashControlHandle, CancellationToken, InteractionClient, InteractionEvent,
-    InteractionIdAllocator, InteractionKind, InteractionReceiver, InteractionRequest,
+    InteractionIdAllocator, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelCycleDirection,
     PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, SessionNameHandle,
     SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
     pi_events::PiJsonEventMapper,
 };
 use vanora_protocol::{
-    CompactResult, GetEntriesResult, InteractionKind as ProtocolInteractionKind,
-    InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
-    InteractionResolvedMessage, InteractionResolvedType,
+    CompactResult, GetEntriesResult, InteractionReplyStatus, InteractionRequestMessage,
+    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
     InteractionResponse as ProtocolInteractionResponse, PROTOCOL_VERSION, RpcCommand,
     RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
     RpcThinkingLevel, SessionBashSummary, SessionRecentHistory, SessionRunOutcome,
@@ -306,19 +305,7 @@ fn emit_interaction(
     request: InteractionRequest,
 ) {
     let id = request.id();
-    let kind = match request.kind() {
-        InteractionKind::Question { question, choices } => ProtocolInteractionKind::Question {
-            question: question.clone(),
-            choices: choices.clone(),
-        },
-        InteractionKind::Permission { tool_name, input } => ProtocolInteractionKind::Permission {
-            tool_name: tool_name.clone(),
-            input: input.clone(),
-        },
-        InteractionKind::PlanApproval { plan } => {
-            ProtocolInteractionKind::PlanApproval { plan: plan.clone() }
-        }
-    };
+    let kind = request.kind().clone();
     let mut pending = mutex_lock(pending);
     if pending.closed {
         return;

@@ -137,13 +137,17 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
 
     let permission = view.interaction().await;
     assert_ne!(permission.id, question.id);
-    assert_eq!(
-        permission.kind,
-        InteractionKind::Permission {
-            tool_name: "write".to_owned(),
-            input: json!({ "path": FILE_NAME, "content": ANSWER }),
-        }
-    );
+    let InteractionKind::Permission {
+        tool_name,
+        input,
+        reason,
+    } = &permission.kind
+    else {
+        panic!("expected permission request, got {:?}", permission.kind);
+    };
+    assert_eq!(tool_name, "write");
+    assert_eq!(*input, json!({ "path": FILE_NAME, "content": ANSWER }));
+    assert!(reason.as_ref().is_some_and(|reason| !reason.is_empty()));
     assert!(!file.try_exists().expect("check pending file"));
 
     full.disconnect().await;

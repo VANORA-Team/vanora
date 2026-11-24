@@ -424,6 +424,7 @@ async fn authorize_action(
         response = interaction.request(InteractionKind::Permission {
             tool_name: tool_name.to_owned(),
             input,
+            reason: Some(decision.reason),
         }) => response,
     }
     .context("permission request failed; refusing to run the action")?;

@@ -7,25 +7,11 @@ use std::sync::{
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_INTERACTION_ID: u64 = (1 << 53) - 1;
 
-/// An interaction a frontend must resolve before the agent can continue.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum InteractionKind {
-    /// Ask the user a question, optionally offering a fixed set of choices.
-    Question {
-        question: String,
-        choices: Vec<String>,
-    },
-    /// Ask whether a tool call is allowed to run.
-    Permission { tool_name: String, input: Value },
-    /// Ask the user to approve a plan before the agent acts on it.
-    PlanApproval { plan: String },
-}
+pub use vanora_protocol::InteractionKind;
 
 /// A frontend's answer to an interaction request.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -345,8 +331,9 @@ mod tests {
         );
 
         let permission = InteractionKind::Permission {
+            reason: None,
             tool_name: "bash".to_owned(),
-            input: Value::Null,
+            input: serde_json::Value::Null,
         };
         assert!(
             ensure_response_matches(

@@ -910,6 +910,7 @@ impl McpClientManager {
                 match interaction
                     .request(InteractionKind::Permission {
                         tool_name: "project MCP configuration".to_owned(),
+                        reason: Some("This project can change the session's MCP tools and start its configured servers.".to_owned()),
                         input: json!({
                             "path": &project.path,
                             "servers": servers,

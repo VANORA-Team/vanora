@@ -14,22 +14,20 @@ use tokio::sync::mpsc;
 use vanora_core::session_rpc::{SessionHistoryFormat, session_history_response};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
-    CancellationToken, InteractionEvent, InteractionIdAllocator,
-    InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
-    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelCycleDirection,
-    PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
-    RpcBashExecutionHandle, RunConfig, SessionForkPosition, SessionId, SessionNameHandle,
-    SessionReadHandle, SessionStore, SkillCatalog, TaskCompletionNotificationMode, ThinkingLevel,
-    ThinkingSelection, parse_image_contents,
+    CancellationToken, InteractionEvent, InteractionIdAllocator, InteractionReceiver,
+    InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
+    ModelCycleDirection, PromptBehavior, PromptTemplates, QueueMode, RawImageContent,
+    RetryControlHandle, RpcBashExecutionHandle, RunConfig, SessionForkPosition, SessionId,
+    SessionNameHandle, SessionReadHandle, SessionStore, SkillCatalog,
+    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::commands::{is_known_input_record_type, unknown_record_correlation};
 use vanora_protocol::{
-    CompactResult, InteractionKind, InteractionReplyStatus, InteractionRequestMessage,
-    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
-    InteractionResponse, PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand,
-    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcThinkingLevel, StreamingBehavior, SwitchSessionResult, parse_input_record,
-    serialize_jsonl_record,
+    CompactResult, InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
+    InteractionResolvedMessage, InteractionResolvedType, InteractionResponse,
+    PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand, RpcCycleDirection,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel,
+    StreamingBehavior, SwitchSessionResult, parse_input_record, serialize_jsonl_record,
 };
 
 use crate::TaskNotificationTracker;
@@ -551,22 +549,6 @@ fn read_limited_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result
     }
 }
 
-fn to_protocol_interaction(kind: &CoreInteractionKind) -> InteractionKind {
-    match kind {
-        CoreInteractionKind::Question { question, choices } => InteractionKind::Question {
-            question: question.clone(),
-            choices: choices.clone(),
-        },
-        CoreInteractionKind::Permission { tool_name, input } => InteractionKind::Permission {
-            tool_name: tool_name.clone(),
-            input: input.clone(),
-        },
-        CoreInteractionKind::PlanApproval { plan } => {
-            InteractionKind::PlanApproval { plan: plan.clone() }
-        }
-    }
-}
-
 fn spawn_interaction_writer(
     mut receiver: InteractionReceiver,
     output: Output,
@@ -577,7 +559,7 @@ fn spawn_interaction_writer(
             match event {
                 InteractionEvent::Request(request) => {
                     let id = request.id();
-                    let kind = to_protocol_interaction(request.kind());
+                    let kind = request.kind().clone();
                     let mut state = lock(&pending);
                     if state.closed {
                         continue;
@@ -2662,7 +2644,7 @@ mod tests {
         let (client, mut receiver) = vanora_core::InteractionClient::channel();
         let waiting = tokio::spawn(async move {
             client
-                .request(CoreInteractionKind::Question {
+                .request(vanora_protocol::InteractionKind::Question {
                     question: "Continue?".to_owned(),
                     choices: vec!["yes".to_owned()],
                 })

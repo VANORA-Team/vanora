@@ -135,8 +135,7 @@ use vanora_core::{
     plugins::{PluginCommandSpec, PluginLoadConfig, PluginManager, load_plugins},
 };
 use vanora_protocol::{
-    CompactResult, InteractionKind as RpcInteractionKind,
-    InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
+    CompactResult, InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_SESSION_HISTORY_PAGE_ENTRIES, MAX_WEBSOCKET_MESSAGE_BYTES,
     PermissionDecision as RpcPermissionDecision, PermissionPreset as RpcPermissionPreset,
     PermissionSettings as RpcPermissionSettings, PlanDecision as RpcPlanDecision,

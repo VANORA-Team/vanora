@@ -379,16 +379,25 @@ pub fn describe(kind: &InteractionKind) -> String {
             }
             body
         }
-        InteractionKind::Permission { tool_name, input } => {
+        InteractionKind::Permission {
+            tool_name,
+            input,
+            reason,
+        } => {
+            let heading = if let Some(reason) = reason {
+                format!("**Permission required: {tool_name}**\n\n{reason}")
+            } else {
+                format!("**Permission required: {tool_name}**")
+            };
             let full = serde_json::to_string_pretty(input).unwrap_or_default();
             let length = measure_text(&full, vanora_channel::LengthUnit::Chars);
             if length <= INPUT_PREVIEW_CHARS {
-                return format!("**Permission required: {tool_name}**\n\n```json\n{full}\n```");
+                return format!("{heading}\n\n```json\n{full}\n```");
             }
             let preview: String = full.chars().take(INPUT_PREVIEW_CHARS).collect();
             let hidden = length - INPUT_PREVIEW_CHARS;
             format!(
-                "**Permission required: {tool_name}**\n\n```json\n{preview}…\n```\n\n\
+                "{heading}\n\n```json\n{preview}…\n```\n\n\
                  **The input is cut off: {hidden} more characters are not shown.** \
                  Approve only if you expect what the rest may contain."
             )
@@ -481,6 +490,7 @@ mod tests {
 
     fn permission() -> InteractionKind {
         InteractionKind::Permission {
+            reason: None,
             tool_name: "write".to_owned(),
             input: serde_json::json!({"path": "a.txt"}),
         }
@@ -492,6 +502,7 @@ mod tests {
         assert!(!short.contains("cut off"), "{short}");
 
         let long = InteractionKind::Permission {
+            reason: None,
             tool_name: "bash".to_owned(),
             input: serde_json::json!({"command": "x".repeat(INPUT_PREVIEW_CHARS + 500)}),
         };
