@@ -215,7 +215,7 @@ pub(crate) fn plan_quota_spans(quota: &vanora_core::PlanQuota, now: i64) -> Vec<
 }
 
 /// How long until a quota window resets: `45m`, `2h 14m`, `3d 4h`; `now` once it is due.
-fn format_reset_in(seconds: i64) -> String {
+pub(crate) fn format_reset_in(seconds: i64) -> String {
     if seconds <= 0 {
         return "now".to_owned();
     }

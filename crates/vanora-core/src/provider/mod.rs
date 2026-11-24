@@ -225,8 +225,12 @@ impl FromStr for ProviderKind {
     }
 }
 
+/// A client for the session's model. Clones share one adapter, so a request made on the side of
+/// the conversation (a `/btw` question) uses the same connection pool and credentials as the turn
+/// it runs beside.
+#[derive(Clone)]
 pub(crate) struct ProviderClient {
-    adapter: ProviderAdapter,
+    adapter: std::sync::Arc<ProviderAdapter>,
     model_cost: Option<ModelCost>,
     model_reasoning: bool,
     model_thinking_level_map: Option<BTreeMap<String, Option<String>>>,
@@ -563,7 +567,7 @@ impl ProviderClient {
             }
         };
         Ok(Self {
-            adapter: provider,
+            adapter: std::sync::Arc::new(provider),
             model_cost,
             model_reasoning,
             model_thinking_level_map,
@@ -636,7 +640,7 @@ impl ProviderClient {
     /// an adapter does not consume are listed here so configuration shared by
     /// every provider cannot make an otherwise valid request fail.
     fn supported_request_option_names(&self) -> &'static [&'static str] {
-        match &self.adapter {
+        match self.adapter.as_ref() {
             ProviderAdapter::OpenAiResponses(_) => &[
                 "api_key",
                 "env",
@@ -886,6 +890,30 @@ impl ProviderClient {
     /// implements the preference.
     const PREFERENCE_REQUEST_OPTIONS: &'static [&'static str] = &["transport"];
 
+    /// The options for a request made on the side of the conversation, from the conversation's
+    /// own: no tool may be called, and no provider-side continuation state is read or written,
+    /// so the side request neither joins the conversation nor disturbs the turn it runs beside.
+    /// The session ID stays, so the request shares the conversation's prompt cache.
+    pub(crate) fn side_request_options(
+        &self,
+        conversation: &ProviderRequestOptions,
+    ) -> ProviderRequestOptions {
+        let mut options = conversation.clone();
+        options.tool_choice = Some(ToolChoice::None);
+        options.mid_convo = None;
+        options.deferred = None;
+        // A WebSocket keeps one conversation's continuation; plain SSE is stateless. Adapters
+        // without a transport choice ignore the preference.
+        options.transport = Some(PreferredTransport::Sse);
+        if self
+            .supported_request_option_names()
+            .contains(&"disable_continuation")
+        {
+            options.disable_continuation = Some(true);
+        }
+        options
+    }
+
     fn ensure_supported_request_options(&self, options: &ProviderRequestOptions) -> Result<()> {
         let supported = self.supported_request_option_names();
         let unsupported = options
@@ -911,7 +939,7 @@ impl ProviderClient {
         &self,
         options: &ProviderRequestOptions,
     ) -> Option<String> {
-        match &self.adapter {
+        match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(provider) => {
                 provider.configuration_update_effort(options)
             }
@@ -925,7 +953,7 @@ impl ProviderClient {
     /// Starts fetching the account's plan quota when the provider reads one from an endpoint of
     /// its own and the last fetch has gone stale; the fetch runs in the background.
     pub(crate) fn refresh_plan_quota(&self) {
-        if let ProviderAdapter::OpenAiCodexResponses(provider) = &self.adapter {
+        if let ProviderAdapter::OpenAiCodexResponses(provider) = self.adapter.as_ref() {
             provider.refresh_plan_quota();
         }
     }
@@ -936,7 +964,7 @@ impl ProviderClient {
     pub(crate) fn plan_quota_fetch(
         &self,
     ) -> Option<futures_util::future::BoxFuture<'static, Option<crate::PlanQuota>>> {
-        match &self.adapter {
+        match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(provider) => provider.plan_quota_fetch(),
             _ => None,
         }
@@ -946,7 +974,7 @@ impl ProviderClient {
     /// read one. Providers that report the quota in their response headers are read by the
     /// agent from those instead.
     pub(crate) fn plan_quota(&self) -> Option<crate::PlanQuota> {
-        match &self.adapter {
+        match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(provider) => provider.plan_quota(),
             _ => None,
         }
@@ -972,7 +1000,7 @@ impl ProviderClient {
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
     ) -> Result<Option<CodexServerCompaction>> {
-        match &self.adapter {
+        match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(provider) => {
                 let mut on_text = |_text: &str| Ok(());
                 provider
@@ -1130,7 +1158,7 @@ impl ProviderClient {
         let options = &effective_options;
         self.ensure_supported_request_options(options)?;
 
-        let completion = match &self.adapter {
+        let completion = match self.adapter.as_ref() {
             ProviderAdapter::OpenAiResponses(provider) => {
                 provider
                     .complete_with_stream_events(
@@ -1273,7 +1301,7 @@ impl ProviderClient {
                 return Err(error);
             }
         };
-        let fallback_cost = match &self.adapter {
+        let fallback_cost = match self.adapter.as_ref() {
             ProviderAdapter::Anthropic(provider) => completion
                 .response_model
                 .as_deref()
@@ -1320,7 +1348,7 @@ impl ProviderClient {
     }
 
     fn api_name(&self) -> &'static str {
-        match &self.adapter {
+        match self.adapter.as_ref() {
             ProviderAdapter::OpenAiResponses(_) => "openai-responses",
             ProviderAdapter::OpenAiCompletions(_) => "openai-completions",
             ProviderAdapter::OpenAiCodexResponses(_) => "openai-codex-responses",

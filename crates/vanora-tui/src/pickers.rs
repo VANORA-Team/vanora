@@ -48,6 +48,9 @@ pub(crate) struct ModelPicker {
 pub(crate) struct ModelSpeedPicker {
     pub(crate) value: String,
     pub(crate) selected: usize,
+    /// Opened on its own (from the status band's token speed) rather than after picking a
+    /// model, so Esc closes the picker instead of stepping back to the model list.
+    pub(crate) standalone: bool,
 }
 
 impl ModelPicker {
@@ -438,6 +441,8 @@ pub(crate) enum PickerMouseTarget {
     Trust,
     Model,
     ScopedModels,
+    SideQuestions,
+    CompactConfirm,
 }
 
 /// What a press on a picker's already-selected row does, which is what its confirm key does.

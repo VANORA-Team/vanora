@@ -161,6 +161,14 @@ impl SlashCommand {
     }
 }
 
+/// Why `/name` cannot run in `app` now, worded the way a submission of it reports it.
+pub(crate) fn command_blocked(name: &str, app: &App) -> Option<String> {
+    let command = find_command(name)?;
+    command
+        .unavailable_reason(CommandAccess::from(app))
+        .map(|reason| format!("/{} is {reason}", command.name))
+}
+
 pub(crate) fn find_command(name: &str) -> Option<&'static SlashCommand> {
     COMMANDS
         .iter()
@@ -404,6 +412,26 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .arguments(Values(&["on", "off"]))
     .view_only()
     .requires_settled_session(),
+    // A side question is answered beside a running turn, not after it, so it is offered while the
+    // agent works and never waits for the session to settle.
+    Command::new(
+        "btw",
+        "Ask a side question without adding it to the conversation, or list earlier ones",
+        "[question]",
+        Session(|ctx, prompt, arguments| {
+            let tab = &mut ctx.tabs[ctx.active_tab];
+            handle_tui_btw_command(
+                &mut tab.app,
+                tab.id,
+                &tab.setting_tx,
+                ctx.event_tx,
+                prompt,
+                arguments,
+            )
+        }),
+    )
+    .suggest_during(Both)
+    .local_only(),
     Command::new(
         "compact",
         "Manually compact the session context",

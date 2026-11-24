@@ -328,8 +328,8 @@ impl App {
     pub(crate) fn scroll_with_wheel(&mut self, direction: i8, fast: bool) {
         let target = if self.show_todos {
             TranscriptScroll::Todos
-        } else if self.show_usage {
-            TranscriptScroll::Usage
+        } else if self.show_info_page {
+            TranscriptScroll::InfoPage
         } else if self.show_goal {
             TranscriptScroll::Goal
         } else {

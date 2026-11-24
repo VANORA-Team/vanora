@@ -145,9 +145,8 @@ impl<'a> MarkdownSource<'a> {
 
 /// The rows of one markdown segment, wrapped to `width`.
 ///
-/// The transcript renders through [`MarkdownSource`], which it prepares once per segment; the
-/// tests and the benchmark render a whole segment at once with this.
-#[cfg(test)]
+/// The transcript renders through [`MarkdownSource`], which it prepares once per segment; a short
+/// text rendered whole (a `/btw` answer, the tests, the benchmark) renders at once with this.
 pub(crate) fn markdown_lines(
     text: &str,
     layout: &mut MarkdownLayout,

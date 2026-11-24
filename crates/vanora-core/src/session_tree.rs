@@ -858,8 +858,9 @@ mod session_tree_tests {
     }
 }
 
+/// Also the fixtures of other session tests that need a provider answering offline.
 #[cfg(test)]
-mod branch_navigation_tests {
+pub(crate) mod branch_navigation_tests {
     use std::collections::BTreeMap;
     use std::future::Future;
     use std::pin::Pin;
@@ -874,7 +875,7 @@ mod branch_navigation_tests {
         ProviderTransport,
     };
 
-    fn run_config(directory: &Path) -> RunConfig {
+    pub(crate) fn run_config(directory: &Path) -> RunConfig {
         RunConfig {
             provider: "openai".parse().unwrap(),
             api: Some(ProviderApi::OpenAiResponses),
@@ -944,13 +945,14 @@ mod branch_navigation_tests {
         body
     }
 
-    struct SummaryTransport {
-        requests: Mutex<Vec<ProviderHttpRequest>>,
+    /// A provider transport that answers every request with `summary` and keeps the requests.
+    pub(crate) struct SummaryTransport {
+        pub(crate) requests: Mutex<Vec<ProviderHttpRequest>>,
         body: Vec<u8>,
     }
 
     impl SummaryTransport {
-        fn new(summary: &str) -> Self {
+        pub(crate) fn new(summary: &str) -> Self {
             Self {
                 requests: Mutex::new(Vec::new()),
                 body: summary_sse(summary).into_bytes(),
@@ -987,7 +989,10 @@ mod branch_navigation_tests {
         }
     }
 
-    fn append_message(session: &mut AgentSession, message: model::Message) -> SessionEntry {
+    pub(crate) fn append_message(
+        session: &mut AgentSession,
+        message: model::Message,
+    ) -> SessionEntry {
         let entry = append_session_entry_with_trigger(
             session.persistence.as_ref(),
             &session.read_snapshot,
@@ -1000,14 +1005,14 @@ mod branch_navigation_tests {
         entry
     }
 
-    fn user(text: &str, timestamp: u64) -> model::Message {
+    pub(crate) fn user(text: &str, timestamp: u64) -> model::Message {
         model::Message::UserAt {
             text: text.to_owned(),
             timestamp,
         }
     }
 
-    fn assistant(text: &str, _timestamp: u64) -> model::Message {
+    pub(crate) fn assistant(text: &str, _timestamp: u64) -> model::Message {
         model::Message::Assistant {
             text: text.to_owned(),
             tool_calls: Vec::new(),

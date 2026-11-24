@@ -1,43 +1,46 @@
-//! The welcome block that opens the transcript document: the Vanora mark and wordmark, the
-//! version, the onboarding line, the global key hints, and the resources the session loaded.
+//! The welcome block that opens the transcript document: Vix, the Vanora mascot, beside the
+//! wordmark, the version, the onboarding line and the global key hints, then the resources the
+//! session loaded.
+
+use std::time::Instant;
 
 use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
 
-use crate::{App, display_width, keymap, theme, widgets::text};
+use crate::{
+    App, display_width, keymap, theme,
+    widgets::{mascot, text},
+};
 
-/// The Vanora mark: a "V" drawn in half blocks, three rows tall.
-const MARK: [&str; 3] = ["██     ██", " ▀█▄ ▄█▀ ", "   ▀█▀   "];
-/// The columns the mark takes, gap included, in front of the text beside it.
-const MARK_WIDTH: usize = 9 + 3;
-/// The narrowest document the mark is drawn in; a narrower one gets the text alone.
-const MARK_MIN_WIDTH: usize = 48;
-/// The theme ramp the mark is tinted with, from its top-left to its bottom-right corner.
-const MARK_RAMP: [&str; 4] = [
-    "thinkingLow",
-    "thinkingMedium",
-    "thinkingHigh",
-    "thinkingXhigh",
-];
+/// The columns the mascot takes, gap included, in front of the text beside it.
+const MARK_WIDTH: usize = mascot::COLUMNS + 3;
+/// The narrowest document the mascot is drawn in; a narrower one gets the text alone.
+pub(crate) const MARK_MIN_WIDTH: usize = 48;
 /// The column the resource names start in, so the group labels line up.
 const RESOURCE_LABEL_WIDTH: usize = 10;
 
-/// One row of the mark, each cell tinted by its distance along the diagonal.
-fn mark_row(row: usize) -> Vec<Span<'static>> {
-    let cells = MARK[row].chars().collect::<Vec<_>>();
-    let span_count = cells.len() + MARK.len();
-    cells
+/// The mascot beside `text_rows`: its ears rise above the text and its face runs beside it, so
+/// the first text row sits next to the top of the head.
+fn beside_mascot(
+    pose: mascot::Pose,
+    text_rows: Vec<Vec<Span<'static>>>,
+) -> Vec<Vec<Span<'static>>> {
+    let mut text_rows = text_rows.into_iter();
+    mascot::rows(pose)
         .into_iter()
         .enumerate()
-        .map(|(column, cell)| {
-            let step = (column + row * 2) * MARK_RAMP.len() / span_count;
-            let token = MARK_RAMP[step.min(MARK_RAMP.len() - 1)];
-            text::span(
-                theme::fg(token).add_modifier(Modifier::BOLD),
-                cell.to_string(),
-            )
+        .map(|(row, art)| {
+            let mut line = vec![text::plain(" ")];
+            line.extend(art);
+            if row > 0
+                && let Some(spans) = text_rows.next()
+            {
+                line.push(text::plain(" ".repeat(MARK_WIDTH - mascot::COLUMNS)));
+                line.extend(spans);
+            }
+            line
         })
         .collect()
 }
@@ -65,17 +68,18 @@ fn key_hints(app: &App) -> Vec<Span<'static>> {
 
 /// The rows that open the transcript.
 ///
-/// A blank row, then the mark with the wordmark and version, the onboarding line and the key hints
+/// A blank row, then Vix with the wordmark and version, the onboarding line and the key hints
 /// beside it, a blank row, one row per non-empty startup resource group (its label, then its
-/// names), and a closing blank row. `quietStartup` returns no rows at all, the blank rows
-/// included, so the transcript follows the tab strip directly.
+/// names), and a closing blank row. Vix strikes the pose the tab's state calls for at this moment.
+/// `quietStartup` returns no rows at all, the blank rows included, so the transcript follows the
+/// tab strip directly.
 pub(crate) fn header(app: &App, width: usize) -> Vec<Line<'static>> {
     if app.quiet_startup {
         return Vec::new();
     }
     let version = env!("CARGO_PKG_VERSION");
     let with_mark = width >= MARK_MIN_WIDTH;
-    let text_rows: [Vec<Span<'static>>; 3] = [
+    let text_rows = vec![
         vec![
             text::span(theme::fg("text").add_modifier(Modifier::BOLD), "Vanora"),
             text::span(theme::fg("dim"), format!("  v{version}")),
@@ -87,14 +91,15 @@ pub(crate) fn header(app: &App, width: usize) -> Vec<Line<'static>> {
         key_hints(app),
     ];
     let mut lines = vec![text::line(Vec::new())];
-    for (row, spans) in text_rows.into_iter().enumerate() {
-        let mut line = vec![text::plain(" ")];
-        if with_mark {
-            line.extend(mark_row(row));
-            line.push(text::plain(" ".repeat(MARK_WIDTH - 9)));
-        }
-        line.extend(spans);
-        lines.push(text::line(line));
+    if with_mark {
+        let pose = mascot::current_pose(app, Instant::now());
+        lines.extend(beside_mascot(pose, text_rows).into_iter().map(text::line));
+    } else {
+        lines.extend(text_rows.into_iter().map(|spans| {
+            let mut line = vec![text::plain(" ")];
+            line.extend(spans);
+            text::line(line)
+        }));
     }
     let groups = app
         .startup_resources
@@ -121,10 +126,11 @@ pub(crate) fn header(app: &App, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// What a fullscreen exit leaves in the terminal: the mark with the wordmark and version beside
-/// it, and the command that resumes the session (or why there is none to resume).
+/// What a fullscreen exit leaves in the terminal: Vix at rest with the wordmark and version beside
+/// it, and the command that resumes the session (or why there is none to resume). The banner
+/// stays in the scrollback, so Vix holds still there.
 ///
-/// A terminal narrower than the mark gets the two text rows alone.
+/// A terminal narrower than the mascot gets the two text rows alone.
 pub(crate) fn exit_banner(session_id: Option<&str>, width: usize) -> Vec<Line<'static>> {
     let version = env!("CARGO_PKG_VERSION");
     let resume = match session_id {
@@ -140,25 +146,23 @@ pub(crate) fn exit_banner(session_id: Option<&str>, width: usize) -> Vec<Line<'s
             "This session was not saved, so there is nothing to resume.",
         )],
     };
-    let text_rows: [Vec<Span<'static>>; 3] = [
+    let text_rows = vec![
         vec![
             text::span(theme::fg("text").add_modifier(Modifier::BOLD), "Vanora"),
             text::span(theme::fg("dim"), format!("  v{version}")),
         ],
         resume,
-        Vec::new(),
     ];
-    let with_mark = width >= MARK_MIN_WIDTH;
+    if width >= MARK_MIN_WIDTH {
+        return beside_mascot(mascot::Pose::STILL, text_rows)
+            .into_iter()
+            .map(text::line)
+            .collect();
+    }
     text_rows
         .into_iter()
-        .enumerate()
-        .filter(|(row, spans)| with_mark || !spans.is_empty() || *row == 0)
-        .map(|(row, spans)| {
+        .map(|spans| {
             let mut line = vec![text::plain(" ")];
-            if with_mark {
-                line.extend(mark_row(row));
-                line.push(text::plain(" ".repeat(MARK_WIDTH - 9)));
-            }
             line.extend(spans);
             text::line(line)
         })
@@ -219,30 +223,46 @@ mod tests {
         let lines = header(&test_app(), 100);
         assert_eq!(
             lines.len(),
-            5,
-            "a blank row above and below the three mark rows"
+            6,
+            "a blank row above and below the mascot's four rows"
         );
         assert!(is_blank(&lines[0]));
-        assert!(is_blank(&lines[4]));
-        assert!(row_text(&lines[1]).contains("Vanora"));
-        assert!(row_text(&lines[1]).contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
-        assert!(row_text(&lines[3]).contains("commands"));
+        assert!(is_blank(&lines[5]));
+        assert_eq!(
+            row_text(&lines[1]),
+            " █▄         ▄█",
+            "the ears rise above the text"
+        );
+        assert!(row_text(&lines[2]).contains("Vanora"));
+        assert!(row_text(&lines[2]).contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(row_text(&lines[4]).contains("commands"));
         assert!(
-            row_text(&lines[1]).starts_with(" ██"),
-            "the mark leads the wordmark: {:?}",
-            row_text(&lines[1])
+            row_text(&lines[2]).starts_with(" ███▄▄▄▄▄▄▄███   Vanora"),
+            "the head leads the wordmark: {:?}",
+            row_text(&lines[2])
         );
     }
 
     #[test]
-    fn a_narrow_document_drops_the_mark_but_keeps_the_text() {
+    fn a_narrow_document_drops_the_mascot_but_keeps_the_text() {
         init_test_theme();
         let lines = header(&test_app(), 40);
+        assert_eq!(lines.len(), 5);
         assert_eq!(
             row_text(&lines[1]).trim_start(),
             format!("Vanora  v{}", env!("CARGO_PKG_VERSION"))
         );
         assert!(!lines.iter().any(|line| row_text(line).contains('█')));
+    }
+
+    #[test]
+    fn the_mascot_strikes_the_pose_of_the_moment() {
+        init_test_theme();
+        let mut app = test_app();
+        // Just short of an idle blink's end: the eyes are closed.
+        app.mascot_epoch = Instant::now() - std::time::Duration::from_millis(4_620);
+        let eye_row = row_text(&header(&app, 100)[3]);
+        assert!(eye_row.starts_with(" ▀███▀▀▀▀▀███▀"), "{eye_row:?}");
     }
 
     #[test]
@@ -266,18 +286,27 @@ mod tests {
             ("Themes", vec!["dark".to_owned()]),
         ]);
         let lines = header(&app, 100);
-        assert_eq!(lines.len(), 5 + 1 + 3, "a separator and one row per group");
-        let rows = lines[5..8].iter().map(row_text).collect::<Vec<_>>();
+        assert_eq!(lines.len(), 6 + 1 + 3, "a separator and one row per group");
+        let rows = lines[6..9].iter().map(row_text).collect::<Vec<_>>();
         assert_eq!(rows[0].trim(), "context   AGENTS.md");
         assert_eq!(rows[1].trim(), "skills    alpha, beta");
         assert_eq!(rows[2].trim(), "themes    dark");
-        let label = lines[5]
+        let column = |row: &str, word: &str| {
+            row.find(word)
+                .map(|index| crate::display_width(&row[..index]))
+        };
+        assert_eq!(
+            column(&rows[0], "context"),
+            column(&row_text(&lines[2]), "Vanora"),
+            "the groups line up with the text beside the mascot"
+        );
+        let label = lines[6]
             .spans
             .iter()
             .find(|span| span.content == "context")
             .expect("the group label");
         assert_eq!(label.style.fg, theme::fg("mdHeading").fg);
-        assert!(is_blank(&lines[8]), "the transcript follows a blank row");
+        assert!(is_blank(&lines[9]), "the transcript follows a blank row");
     }
 
     #[test]
@@ -285,7 +314,7 @@ mod tests {
         init_test_theme();
         let app = app_with_resources(vec![("Skills", names(40))]);
         let lines = header(&app, 100);
-        let list = &lines[5];
+        let list = &lines[6];
         let full = row_text(list);
         assert!(full.ends_with("name-39"));
         assert!(crate::display_width(&full) > 100);
@@ -312,21 +341,26 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             rows.len(),
-            3,
-            "the mark's three rows and nothing else: {rows:?}"
+            4,
+            "the mascot's four rows and nothing else: {rows:?}"
         );
-        assert!(rows[0].starts_with(" ██"), "{rows:?}");
-        assert!(rows[0].contains(&format!("Vanora  v{}", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(rows[0], " █▄         ▄█", "{rows:?}");
+        assert!(rows[1].contains(&format!("Vanora  v{}", env!("CARGO_PKG_VERSION"))));
         assert!(
-            rows[1].contains("Resume with vanora --resume 0198-abcd"),
+            rows[2].contains("Resume with vanora --resume 0198-abcd"),
             "{rows:?}"
         );
+        assert!(
+            rows[2].starts_with(" ▀█▄▄▀▀▀▀▀▄▄█▀"),
+            "the scrollback keeps Vix still, eyes open: {rows:?}"
+        );
+        assert_eq!(rows[3], "   ▀▀██▀██▀▀  ");
 
         let unsaved = exit_banner(None, 100)
             .iter()
             .map(row_text)
             .collect::<Vec<_>>();
-        assert!(unsaved[1].contains("not saved"), "{unsaved:?}");
+        assert!(unsaved[2].contains("not saved"), "{unsaved:?}");
 
         let narrow = exit_banner(Some("0198-abcd"), 30)
             .iter()

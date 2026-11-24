@@ -303,49 +303,64 @@ fn plugin_commands_join_slash_autocomplete() {
     );
 }
 
-fn without_theme_markers(text: &str) -> String {
-    let mut plain = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find('\u{e000}') {
-        plain.push_str(&rest[..start]);
-        let Some(end) = rest[start..].find('\u{e001}') else {
-            return plain;
-        };
-        rest = &rest[start + end + '\u{e001}'.len_utf8()..];
-    }
-    plain.push_str(rest);
-    plain
+/// The `/session` page's rows for `stats`, read at `width` columns.
+fn session_page_rows(
+    app: &mut App,
+    file: Option<&str>,
+    stats: vanora_core::SessionStatsSnapshot,
+    width: usize,
+) -> Vec<String> {
+    init_test_theme();
+    app.finish_session_page(None, file.map(PathBuf::from), Some(stats), None);
+    render_session_panel(app, width)
+        .iter()
+        .map(line_text)
+        .collect()
+}
+
+fn row_with<'a>(rows: &'a [String], label: &str) -> &'a str {
+    rows.iter()
+        .find(|row| row.trim_start_matches(['└', ' ']).starts_with(label))
+        .map_or_else(|| panic!("no {label:?} row in {rows:?}"), String::as_str)
 }
 
 #[test]
-fn session_info_reports_the_session_file_or_in_memory_storage() {
+fn session_page_names_the_session_file_or_in_memory_storage() {
+    let mut app = test_app();
+    app.session_name = Some("demo".to_owned());
     let stats = vanora_core::SessionStatsSnapshot {
         session_id: Some("session-1".to_owned()),
         ..vanora_core::SessionStatsSnapshot::default()
     };
-    let mut transcript = Transcript::default();
-    append_session_info(
-        &mut transcript,
-        Some("demo"),
-        Some(Path::new("/sessions/session-1.jsonl")),
-        &stats,
+    let rows = session_page_rows(&mut app, Some("/sessions/session-1.jsonl"), stats, 100);
+    assert_eq!(rows[0], "• Session");
+    assert!(row_with(&rows, "Name").ends_with("demo"), "{rows:?}");
+    assert!(row_with(&rows, "ID").ends_with("session-1"), "{rows:?}");
+    assert!(
+        row_with(&rows, "File").ends_with("/sessions/session-1.jsonl"),
+        "{rows:?}"
     );
-    let text = without_theme_markers(&transcript.text);
-    assert!(text.contains("File: /sessions/session-1.jsonl"), "{text}");
 
-    let mut transcript = Transcript::default();
-    append_session_info(
-        &mut transcript,
+    let mut app = test_app();
+    let rows = session_page_rows(
+        &mut app,
         None,
-        None,
-        &vanora_core::SessionStatsSnapshot::default(),
+        vanora_core::SessionStatsSnapshot::default(),
+        100,
     );
-    let text = without_theme_markers(&transcript.text);
-    assert!(text.contains("File: In-memory"), "{text}");
+    assert!(
+        row_with(&rows, "File").ends_with("kept in memory, not saved"),
+        "{rows:?}"
+    );
+    assert!(
+        row_with(&rows, "Name").ends_with("unnamed · /name names it"),
+        "{rows:?}"
+    );
 }
 
 #[test]
-fn session_info_splits_the_prompt_into_cached_and_uncached_tokens_and_reports_cost() {
+fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
+    let mut app = test_app();
     let stats = vanora_core::SessionStatsSnapshot {
         tokens: vanora_core::SessionStatsTokens {
             input: 1_000,
@@ -354,45 +369,56 @@ fn session_info_splits_the_prompt_into_cached_and_uncached_tokens_and_reports_co
             cache_write: 100,
             total: 1_900,
         },
+        user_messages: 3,
+        assistant_messages: 4,
+        total_messages: 7,
+        tool_calls: 5,
+        tool_results: 5,
         cost: 1.5,
         ..vanora_core::SessionStatsSnapshot::default()
     };
-    let mut transcript = Transcript::default();
-    append_session_info(&mut transcript, None, None, &stats);
-
-    let text = without_theme_markers(&transcript.text);
-    assert!(text.contains("Input: 1,700"), "{text}");
-    assert!(text.contains("  Cached: 600 (35.3%)"), "{text}");
+    let rows = session_page_rows(&mut app, None, stats, 100);
     assert!(
-        text.contains("  Uncached: 1,100 (100 written to cache)"),
-        "{text}"
+        row_with(&rows, "Prompt").ends_with("1,700 · 600 from the cache (35%)"),
+        "{rows:?}"
     );
-    assert!(text.contains("Output: 200"), "{text}");
-    assert!(text.contains("Cost\nTotal: $1.500"), "{text}");
+    assert!(row_with(&rows, "Cache write").ends_with("100"), "{rows:?}");
+    assert!(row_with(&rows, "Output").ends_with("200"), "{rows:?}");
+    assert!(row_with(&rows, "Total").ends_with("1,900"), "{rows:?}");
+    assert!(
+        row_with(&rows, "Messages").ends_with("7 · 3 from you · 4 from the agent"),
+        "{rows:?}"
+    );
+    assert!(
+        row_with(&rows, "Tools").ends_with("5 calls · 5 results"),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|row| row == "• Cost · $1.500"), "{rows:?}");
 
-    // A free session reports no cost section, and without a cache there is no
-    // cached/uncached split.
-    let mut transcript = Transcript::default();
-    append_session_info(
-        &mut transcript,
+    // A free session has no cost section, and without a cache no cache share.
+    let mut app = test_app();
+    let rows = session_page_rows(
+        &mut app,
         None,
-        None,
-        &vanora_core::SessionStatsSnapshot {
+        vanora_core::SessionStatsSnapshot {
             tokens: vanora_core::SessionStatsTokens {
                 input: 40,
                 ..vanora_core::SessionStatsTokens::default()
             },
             ..vanora_core::SessionStatsSnapshot::default()
         },
+        100,
     );
-    let text = transcript.text.as_str();
-    assert!(!text.contains("Cost"), "{text}");
-    assert!(!text.contains("  Cached:"), "{text}");
-    assert!(!text.contains("  Uncached:"), "{text}");
+    assert!(!rows.iter().any(|row| row.contains("Cost")), "{rows:?}");
+    assert!(row_with(&rows, "Prompt").ends_with("40"), "{rows:?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("Cache write")),
+        "{rows:?}"
+    );
 }
 
 #[test]
-fn session_info_lists_cost_per_model_and_hides_cache_rebilled_without_data() {
+fn session_page_lists_cost_per_model_and_a_rebilled_cache_only_when_recorded() {
     let mut stats = vanora_core::SessionStatsSnapshot {
         cost: 2.25,
         ..vanora_core::SessionStatsSnapshot::default()
@@ -401,42 +427,163 @@ fn session_info_lists_cost_per_model_and_hides_cache_rebilled_without_data() {
         .cost_by_model
         .insert("anthropic/claude".to_owned(), 2.0);
     stats.cost_by_model.insert("openai/gpt".to_owned(), 0.25);
-    let mut transcript = Transcript::default();
-    append_session_info(&mut transcript, None, None, &stats);
-
-    let text = without_theme_markers(&transcript.text);
-    // Ascending provider/model order, indented like the cached/uncached rows.
+    let rows = session_page_rows(&mut test_app(), None, stats.clone(), 100);
+    let cost = rows
+        .iter()
+        .position(|row| row == "• Cost · $2.250")
+        .expect("the cost heading");
+    // Ascending provider/model order, the amounts in one column.
+    assert_eq!(rows[cost + 1], "  └ anthropic/claude  $2.000");
+    assert_eq!(rows[cost + 2], "    openai/gpt        $0.250");
     assert!(
-        text.contains("Cost\nTotal: $2.250\n  anthropic/claude: $2.000\n  openai/gpt: $0.250\n"),
-        "{text}"
+        !rows.iter().any(|row| row.contains("re-billed")),
+        "{rows:?}"
     );
-    assert!(!text.contains("Cache Re-billed"), "{text}");
 
-    // A re-billed cache cost appears only when the session recorded one.
     let stats = vanora_core::SessionStatsSnapshot {
         cache_rebilled: 0.125,
         ..stats
     };
-    let mut transcript = Transcript::default();
-    append_session_info(&mut transcript, None, None, &stats);
-    let text = without_theme_markers(&transcript.text);
-    assert!(text.contains("\n  openai/gpt: $0.250\n"), "{text}");
-    assert!(text.contains("Cache Re-billed: $0.125\n"), "{text}");
-
-    // A cost without a model breakdown keeps the total as the only cost row.
-    let mut transcript = Transcript::default();
-    append_session_info(
-        &mut transcript,
-        None,
-        None,
-        &vanora_core::SessionStatsSnapshot {
-            cost: 0.5,
-            ..vanora_core::SessionStatsSnapshot::default()
-        },
+    let rows = session_page_rows(&mut test_app(), None, stats, 100);
+    assert!(
+        rows.iter().any(|row| row == "    Cache re-billed   $0.125"),
+        "{rows:?}"
     );
-    let text = without_theme_markers(&transcript.text);
-    assert!(text.contains("Cost\nTotal: $0.500\n"), "{text}");
-    assert!(!text.lines().any(|line| line.starts_with("  ")), "{text}");
+}
+
+#[test]
+fn session_page_shows_each_plan_quota_window_and_the_context_as_bars() {
+    let mut app = test_app();
+    app.context_window = Some(200_000);
+    app.context_percent = Some(39.0);
+    let now = i64::try_from(unix_now_ms() / 1_000).unwrap();
+    app.plan_quota = Some(vanora_core::PlanQuota {
+        plan: Some("pro".to_owned()),
+        windows: vec![
+            vanora_core::PlanQuotaWindow {
+                used_percent: 25.0,
+                window_minutes: Some(300),
+                resets_at: Some(now + 2 * 3_600 + 14 * 60),
+            },
+            vanora_core::PlanQuotaWindow {
+                used_percent: 92.0,
+                window_minutes: Some(10_080),
+                resets_at: None,
+            },
+        ],
+    });
+    let rows = session_page_rows(
+        &mut app,
+        None,
+        vanora_core::SessionStatsSnapshot::default(),
+        100,
+    );
+    assert!(
+        rows.iter().any(|row| row == "• Plan quota · pro"),
+        "{rows:?}"
+    );
+    // At 100 columns the bars are 32 wide; a quarter of the 5h window is used.
+    let five_hours = row_with(&rows, "5h window");
+    let expected = format!(
+        "{}{}  75% left · resets in 2h 14m",
+        "━".repeat(8),
+        "─".repeat(24)
+    );
+    assert!(five_hours.ends_with(&expected), "{five_hours:?}");
+    let week = row_with(&rows, "7d window");
+    assert!(week.ends_with("  8% left"), "{week:?}");
+    let in_use = row_with(&rows, "In use");
+    assert!(in_use.ends_with("39% of 200,000 tokens"), "{in_use:?}");
+    assert!(in_use.contains('━') && in_use.contains('─'), "{in_use:?}");
+
+    // A provider without a quota shows no quota section.
+    app.plan_quota = None;
+    let rows = render_session_panel(&app, 100)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>();
+    assert!(
+        !rows.iter().any(|row| row.contains("Plan quota")),
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_opens_a_page_that_esc_closes_and_leaves_nothing_in_the_conversation() {
+    init_test_theme();
+    let mut app = test_app();
+    app.transcript.push_str("hello\n");
+    let before = app.transcript.text.clone();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    app.set_prompt("/session".to_owned());
+    assert!(handle_tui_session_info_command(
+        &mut app,
+        1,
+        None,
+        &setting_tx,
+        &event_tx,
+        "/session"
+    ));
+    assert!(app.show_info_page && app.info_page == InfoPage::Session);
+    assert!(app.prompt.is_empty());
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::SessionInfo(_))
+    ));
+    // While the statistics load, the page says so.
+    let rows = render_session_panel(&app, 100)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>();
+    assert!(
+        rows.iter()
+            .any(|row| row.trim() == "Reading session information…"),
+        "{rows:?}"
+    );
+
+    app.handle_worker_event(UiEvent::SessionInfoFinished {
+        session_name: Some("demo".to_owned()),
+        session_file: None,
+        stats: Some(vanora_core::SessionStatsSnapshot {
+            total_messages: 2,
+            ..vanora_core::SessionStatsSnapshot::default()
+        }),
+        error: None,
+        uncertain: false,
+    });
+    assert_eq!(
+        app.transcript.text, before,
+        "nothing joins the conversation"
+    );
+    assert!(app.show_info_page);
+
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    handle_key(&mut app, esc, 80);
+    assert!(!app.show_info_page);
+    assert_eq!(app.status, "Closed session");
+    assert_eq!(app.transcript.text, before);
+
+    // A failed read shows on the page instead of in the conversation.
+    app.open_session_page();
+    app.handle_worker_event(UiEvent::SessionInfoFinished {
+        session_name: None,
+        session_file: None,
+        stats: None,
+        error: Some("disk unplugged".to_owned()),
+        uncertain: false,
+    });
+    let rows = render_session_panel(&app, 100)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>();
+    assert!(
+        rows.iter().any(|row| row
+            .trim()
+            .starts_with("Could not read session information: disk unplugged")),
+        "{rows:?}"
+    );
+    assert_eq!(app.transcript.text, before);
 }
 
 #[test]
@@ -1125,9 +1272,9 @@ fn goal_and_todos_panels_are_mutually_exclusive() {
     assert!(!app.show_todos);
 
     assert!(handle_tui_usage_command(&mut app, "/usage", ""));
-    assert!(app.show_usage && !app.show_goal && !app.show_todos);
+    assert!(app.show_info_page && !app.show_goal && !app.show_todos);
     assert!(handle_tui_todos_command(&mut app, "/todos"));
-    assert!(app.show_todos && !app.show_usage, "one page at a time");
+    assert!(app.show_todos && !app.show_info_page, "one page at a time");
 }
 
 #[test]
@@ -1156,9 +1303,9 @@ fn the_usage_page_holds_the_token_details_the_band_leaves_out() {
         !handle_tui_usage_command(&mut app, "/usage tokens", "tokens"),
         "an argument leaves the dispatcher to say /usage takes none"
     );
-    assert!(!app.show_usage);
+    assert!(!app.show_info_page);
     assert!(handle_tui_usage_command(&mut app, "/usage", ""));
-    assert!(app.show_usage);
+    assert!(app.show_info_page);
     let rows = render_usage_panel(&app)
         .iter()
         .map(line_text)
@@ -1239,7 +1386,7 @@ fn the_usage_page_holds_the_token_details_the_band_leaves_out() {
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         80,
     );
-    assert!(!app.show_usage);
+    assert!(!app.show_info_page);
 }
 
 #[test]

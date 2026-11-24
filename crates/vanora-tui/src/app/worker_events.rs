@@ -208,36 +208,28 @@ impl App {
                 uncertain,
             } => {
                 self.session_info_pending = false;
-                if let Some(error) = error {
-                    self.status = format!(
-                        "{}: {}",
-                        if uncertain {
-                            "Session information result is uncertain"
-                        } else {
-                            "Could not read session information"
-                        },
-                        sanitize_terminal_text(&error)
-                    );
-                } else if let Some(stats) = stats {
-                    self.apply_context_usage(&stats);
-                    self.session_usage = Some(session_usage_totals(&stats));
-                    append_session_info(
-                        &mut self.transcript,
-                        session_name.as_deref(),
-                        session_file.as_deref(),
-                        &stats,
-                    );
-                    self.status = "Session information".to_owned();
-                    self.follow_stream_output();
-                } else {
-                    self.status =
-                        "Could not read session information: server returned no statistics"
-                            .to_owned();
-                }
+                // The page shows what was read; nothing goes into the conversation.
+                let error = error.map(|error| {
+                    if uncertain {
+                        format!("the result is uncertain: {error}")
+                    } else {
+                        error
+                    }
+                });
+                self.finish_session_page(session_name, session_file, stats, error);
             }
+            UiEvent::SideQuestionSource(source) => self.side_question_source = Some(source),
+            UiEvent::SideQuestionHistory { session, records } => {
+                self.load_side_question_history(session, records);
+            }
+            UiEvent::SideQuestionText { id, text } => self.push_side_question_text(id, &text),
+            UiEvent::SideQuestionFinished { id, result } => self.finish_side_question(id, result),
             UiEvent::ExportFinished { result } => {
                 match result {
                     Ok(path) => {
+                        // The export resolves its destination, which on Windows carries the
+                        // verbatim `\\?\` prefix; the reader gets the path as they would type it.
+                        let path = widgets::status_line::strip_verbatim_prefix(&path);
                         self.status = format!("Exported session to {}", path.display());
                         self.transcript
                             .push_str(&format!("\n[session exported: {}]\n", path.display()));

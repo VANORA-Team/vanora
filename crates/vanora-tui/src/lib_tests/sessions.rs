@@ -1708,9 +1708,11 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         1,
         Ok(loaded),
     );
+    // The tab resolves its root, so it names the saved directory by its canonical path: Windows
+    // adds the `\\?\` prefix and macOS resolves the temporary directory's symlink.
     assert_eq!(
         tabs[active].autocomplete_root.as_deref(),
-        Some(previous.path())
+        Some(previous.path().canonicalize().unwrap().as_path())
     );
     assert_eq!(tabs[active].app.model_label, "gpt-4o-mini");
 

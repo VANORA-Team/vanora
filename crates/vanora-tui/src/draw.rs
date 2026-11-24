@@ -277,8 +277,8 @@ pub(crate) fn draw_transcript_lines(
         TranscriptScroll::Workflows
     } else if app.show_todos {
         TranscriptScroll::Todos
-    } else if app.show_usage {
-        TranscriptScroll::Usage
+    } else if app.show_info_page {
+        TranscriptScroll::InfoPage
     } else if app.show_goal {
         TranscriptScroll::Goal
     } else {
@@ -699,7 +699,7 @@ pub(crate) fn draw(
         && app.scoped_models_editor.is_none()
         && app.durable_panel.is_none()
         && !app.show_todos
-        && !app.show_usage
+        && !app.show_info_page
         && !app.show_goal
         && !app.is_view_only()
         && !app.has_pending_session_operation();
@@ -728,7 +728,7 @@ pub(crate) fn draw(
         && app.scoped_models_editor.is_none()
         && app.durable_panel.is_none()
         && !app.show_todos
-        && !app.show_usage
+        && !app.show_info_page
         && !app.show_goal
         && !app.is_view_only()
         && app
@@ -839,7 +839,7 @@ pub(crate) fn draw(
     // An open access or durable panel takes precedence over the TODO panel; input handling keeps
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
-    let usage_body = app.show_usage && app.durable_panel.is_none() && !todos_body;
+    let usage_body = app.show_info_page && app.durable_panel.is_none() && !todos_body;
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body && !usage_body;
     let tasks_body = app.show_tasks && app.durable_panel.is_none();
     let workflows_body = app.show_workflows && app.durable_panel.is_none();
@@ -867,16 +867,28 @@ pub(crate) fn draw(
         && !tasks_body
         && !workflows_body
         && !team_body;
-    let plan_lines = if transcript_body && dock_overlay.is_empty() {
+    // A `/btw` card sits closest to the editor it was asked from, under the plan, and leaves the
+    // transcript the same few rows; an answer taller than two fifths of the screen scrolls.
+    let side_question_lines = if transcript_body && dock_overlay.is_empty() {
         let room =
             pending_start_row.saturating_sub(transcript_start + MIN_TRANSCRIPT_ROWS_UNDER_PLAN);
+        let cap = (usize::from(safe_height) * 2 / 5).max(2);
+        widgets::side_question::side_question_dock(app, output_width, room.min(cap))
+    } else {
+        Vec::new()
+    };
+    let side_question_rows = side_question_lines.len();
+    let side_question_start_row = pending_start_row.saturating_sub(side_question_rows);
+    let plan_lines = if transcript_body && dock_overlay.is_empty() {
+        let room = side_question_start_row
+            .saturating_sub(transcript_start + MIN_TRANSCRIPT_ROWS_UNDER_PLAN);
         let cap = (usize::from(safe_height) / 4).max(1);
         widgets::plan::plan_dock(app, output_width, room.min(cap))
     } else {
         Vec::new()
     };
     let plan_rows = plan_lines.len();
-    let plan_start_row = pending_start_row.saturating_sub(plan_rows);
+    let plan_start_row = side_question_start_row.saturating_sub(plan_rows);
     let dock_overlay_rows = dock_overlay
         .len()
         .min(plan_start_row.saturating_sub(transcript_start + 1));
@@ -1010,9 +1022,17 @@ pub(crate) fn draw(
             },
         )
     } else if usage_body {
+        // A page stands on its own: the transcript's welcome block and progress summary stay with
+        // the transcript, and the page opens one row below the tab strip.
         let lines = TranscriptLines::from_text(
-            document_prefix,
-            widgets::text::wrap_lines(&render_usage_panel(app), output_width),
+            vec![widgets::text::line(Vec::new())],
+            widgets::text::wrap_lines(
+                &match app.info_page {
+                    InfoPage::Usage => render_usage_panel(app),
+                    InfoPage::Session => render_session_panel(app, output_width),
+                },
+                output_width,
+            ),
         );
         draw_transcript_lines(
             frame,
@@ -1129,6 +1149,14 @@ pub(crate) fn draw(
         }
         paint_line(frame, plan_start_row.saturating_add(offset), line);
     }
+    for (offset, line) in side_question_lines.into_iter().enumerate() {
+        let mut line = line;
+        if output_padding > 0 {
+            line.spans
+                .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
+        }
+        paint_line(frame, side_question_start_row.saturating_add(offset), line);
+    }
     for (offset, line) in pending_lines.into_iter().enumerate() {
         paint_line(frame, pending_start_row.saturating_add(offset), line);
     }
@@ -1143,7 +1171,7 @@ pub(crate) fn draw(
             widgets::status_line::working_row(app, safe_width, Instant::now()),
         );
     }
-    let mut plan_quota_hit = None;
+    let mut band_hits = None;
     if band_rows > 0 {
         let tab = tabs.get(active_tab);
         let band = widgets::status_line::status_band_layout(
@@ -1156,7 +1184,7 @@ pub(crate) fn draw(
             safe_width,
         );
         let row = band_row.min(usize::from(u16::MAX)) as u16;
-        plan_quota_hit = band.quota_columns.map(|(start, end)| (row, start, end));
+        band_hits = Some((row, band.hits));
         paint_line(frame, band_row, band.line);
     }
 
@@ -1279,8 +1307,12 @@ pub(crate) fn draw(
         tool_cards,
         autocomplete: autocomplete_hits,
         plan_rule: (plan_rows > 0).then(|| plan_start_row.min(usize::from(u16::MAX)) as u16),
+        side_question: (side_question_rows > 0).then(|| {
+            let first = side_question_start_row.min(usize::from(u16::MAX)) as u16;
+            (first, first.saturating_add(side_question_rows as u16 - 1))
+        }),
         new_tab,
         history_search,
-        plan_quota: plan_quota_hit,
+        band: band_hits,
     }
 }

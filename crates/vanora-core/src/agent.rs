@@ -2457,6 +2457,18 @@ pub(crate) fn compaction_entry_message(data: &Value) -> Result<Message> {
     compaction::compaction_entry_message(data)
 }
 
+/// The messages a request for `identity` sends from `messages`: the newest compaction checkpoint
+/// that applies in place of what it summarized, without the messages a retry excluded.
+pub(crate) fn request_context_messages(
+    messages: &[Message],
+    identity: (&str, &str, &str),
+    excluded_messages: &HashSet<usize>,
+) -> Vec<Message> {
+    compaction::ContextView::new(messages, identity, excluded_messages)
+        .request_messages(messages)
+        .into_owned()
+}
+
 pub(crate) fn current_model_tool_specs(
     messages: &[Message],
     mcp: &McpClientManager,

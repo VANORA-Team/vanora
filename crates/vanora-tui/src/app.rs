@@ -5,11 +5,13 @@ use super::*;
 mod agent_events;
 mod model_catalog;
 mod prompt_edit;
+mod side_question;
 mod view_state;
 mod worker_events;
 
 pub(crate) use agent_events::*;
 pub(crate) use model_catalog::*;
+pub(crate) use side_question::*;
 
 /// Pi's warning when an Anthropic subscription credential may bill extra usage.
 pub(crate) const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Disable this warning in /settings.";
@@ -249,9 +251,13 @@ pub(crate) struct App {
     pub(crate) plan_collapsed: bool,
     pub(crate) show_todos: bool,
     pub(crate) todos_scroll_from_bottom: usize,
-    /// The `/usage` page: the session's token and spend details in place of the transcript.
-    pub(crate) show_usage: bool,
-    pub(crate) usage_scroll_from_bottom: usize,
+    /// The info page shown in place of the transcript, `/usage` or `/session`: one page at a time,
+    /// closed by Esc like the other panels, and never written into the conversation.
+    pub(crate) show_info_page: bool,
+    pub(crate) info_page: InfoPage,
+    pub(crate) info_page_scroll_from_bottom: usize,
+    /// What the `/session` page shows, from the last time it was read.
+    pub(crate) session_page: Option<SessionPage>,
     pub(crate) show_goal: bool,
     pub(crate) goal_scroll_from_bottom: usize,
     pub(crate) expanded_tool_details: HashSet<u64>,
@@ -273,6 +279,26 @@ pub(crate) struct App {
     pub(crate) card_autoscroll: Option<(u64, i8, Instant)>,
     /// A copy-on-select copy waiting for the selection that made it to settle.
     pub(crate) pending_selection_copy: Option<PendingSelectionCopy>,
+    /// What `/btw` asks with; `None` until the session worker offers it, and always for a remote
+    /// session.
+    pub(crate) side_question_source: Option<Arc<vanora_core::SideQuestionSource>>,
+    /// The tab's side questions, oldest first: the ones asked here and the ones its session kept.
+    pub(crate) side_questions: Vec<SideQuestion>,
+    /// The side question the card above the editor shows, until Esc closes it.
+    pub(crate) shown_side_question_id: Option<u64>,
+    /// The `/btw` history list, while it is open.
+    pub(crate) side_question_picker: Option<SideQuestionPicker>,
+    /// The session whose kept side questions the history was loaded from.
+    pub(crate) side_question_history_session: Option<String>,
+    /// The full working directory a press on the status band's path selected, highlighted there
+    /// until it is copied or another press drops it.
+    pub(crate) band_path_selection: Option<String>,
+    /// The "Compact the context?" confirmation the band's compaction icon opens: the option it
+    /// selects, compacting first.
+    pub(crate) compact_confirm: Option<usize>,
+    /// When the tab opened: the mascot's poses are timed from it.
+    pub(crate) mascot_epoch: Instant,
+    pub(crate) next_side_question_id: u64,
     pub(crate) show_streaming_tool_details: bool,
     pub(crate) scroll_from_bottom: usize,
     /// The document row the frozen window starts on, held still while new output grows the
@@ -584,8 +610,10 @@ impl App {
             plan_collapsed: false,
             show_todos: false,
             todos_scroll_from_bottom: 0,
-            show_usage: false,
-            usage_scroll_from_bottom: 0,
+            show_info_page: false,
+            info_page: InfoPage::Usage,
+            info_page_scroll_from_bottom: 0,
+            session_page: None,
             show_goal: false,
             goal_scroll_from_bottom: 0,
             expanded_tool_details: HashSet::new(),
@@ -598,6 +626,15 @@ impl App {
             card_scrollbar_drag: None,
             card_autoscroll: None,
             pending_selection_copy: None,
+            side_question_source: None,
+            side_questions: Vec::new(),
+            shown_side_question_id: None,
+            side_question_picker: None,
+            side_question_history_session: None,
+            band_path_selection: None,
+            compact_confirm: None,
+            mascot_epoch: Instant::now(),
+            next_side_question_id: 0,
             show_streaming_tool_details: false,
             scroll_from_bottom: 0,
             transcript_frozen_row: None,
@@ -719,6 +756,8 @@ impl App {
             || self.settings_picker.is_some()
             || self.warnings_picker.is_some()
             || self.trust_picker.is_some()
+            || self.side_question_picker.is_some()
+            || self.compact_confirm.is_some()
             || self.scoped_models_editor.is_some()
             || self.branch_picker.is_some()
     }

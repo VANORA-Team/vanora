@@ -4,10 +4,43 @@
 use super::*;
 
 #[test]
+fn the_info_pages_leave_the_welcome_block_to_the_transcript() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    let (rows, _) = draw_rows(&app, &tabs, 100, 30);
+    assert!(
+        rows.iter().any(|row| row.contains("Ask it how to use")),
+        "the transcript opens on the welcome block: {rows:?}"
+    );
+
+    app.open_session_page();
+    let (rows, _) = draw_rows(&app, &tabs, 100, 30);
+    assert!(
+        !rows.iter().any(|row| row.contains("Ask it how to use")),
+        "{rows:?}"
+    );
+    assert!(rows[1].trim().is_empty(), "{rows:?}");
+    assert!(rows[2].trim_start().starts_with("• Session"), "{rows:?}");
+
+    app.info_page = InfoPage::Usage;
+    let (rows, _) = draw_rows(&app, &tabs, 100, 30);
+    assert!(
+        !rows.iter().any(|row| row.contains("Ask it how to use")),
+        "{rows:?}"
+    );
+    assert!(rows[2].trim_start().starts_with("• Usage"), "{rows:?}");
+}
+
+#[test]
 fn quiet_startup_hides_the_header_rows() {
     init_test_theme();
     let mut app = test_app();
-    assert_eq!(widgets::header::header(&app, 80).len(), 5);
+    assert_eq!(widgets::header::header(&app, 80).len(), 6);
     app.quiet_startup = true;
     assert!(widgets::header::header(&app, 80).is_empty());
 }
@@ -714,6 +747,74 @@ fn the_plan_is_pinned_between_the_transcript_and_the_working_row() {
     app.model_picker = Some(model_picker_state(0));
     let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
     assert_eq!(drawn.plan_rule, None, "the open picker has the rows");
+}
+
+#[test]
+fn a_side_question_docks_under_the_plan_above_the_editor() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Running,
+    )];
+    let mut app = scrollable_app();
+    app.state = RunState::Running;
+    app.todo_state
+        .execute(&json!({"todos": [
+            {"title": "read the loader", "status": "in_progress"},
+            {"title": "update the tests", "status": "pending"},
+        ]}))
+        .expect("the plan steps");
+    let (_, with_plan) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(with_plan.side_question, None, "no question, no card");
+
+    let (id, _) = app.open_side_question("what does the loader read first?");
+    app.push_side_question_text(id, "It reads `config.toml` first.");
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let (first, last) = drawn.side_question.expect("the card shows");
+    let (first, last) = (usize::from(first), usize::from(last));
+    assert!(
+        rows[first].contains("btw · what does the loader read first?"),
+        "{rows:?}"
+    );
+    assert!(rows[first].contains("esc close"), "{rows:?}");
+    assert!(
+        rows[first + 1].contains("It reads config.toml first."),
+        "{rows:?}"
+    );
+    let rule = usize::from(drawn.plan_rule.expect("the plan stays pinned"));
+    assert!(rule < first, "the plan sits above the card: {rows:?}");
+    let (editor_top, _) = editor_box_rows(&rows);
+    assert!(
+        last < editor_top,
+        "the card sits above the editor: {rows:?}"
+    );
+    assert_eq!(
+        drawn.painted_rows + (last - first + 1),
+        with_plan.painted_rows,
+        "the card's rows come out of the transcript"
+    );
+
+    // A full-screen panel hides the card without closing it.
+    app.show_info_page = true;
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.side_question, None);
+    app.show_info_page = false;
+    assert!(app.shown_side_question().is_some());
+
+    // The `/btw` list takes the dock's rows while it is open, and the card waits under it.
+    assert!(app.open_side_question_picker());
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.side_question, None);
+    assert!(
+        rows.iter().any(|row| row.contains("Side questions · 1")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("→ what does the loader read first?")),
+        "{rows:?}"
+    );
 }
 
 #[test]

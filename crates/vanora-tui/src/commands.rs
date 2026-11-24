@@ -275,11 +275,43 @@ pub(crate) fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
             app.todos_scroll_from_bottom = 0;
             app.show_goal = false;
             app.goal_scroll_from_bottom = 0;
-            app.show_usage = false;
+            app.show_info_page = false;
             app.status = "TODO list · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
         Err(message) => app.status = message,
     }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+/// `/btw <question>` asks a side question about the conversation and answers it in a card above
+/// the editor, while the agent keeps working; neither the question nor the answer joins the
+/// conversation. `/btw` alone lists the earlier questions to reopen one, and with none yet leaves
+/// the dispatcher to say what the command takes.
+pub(crate) fn handle_tui_btw_command(
+    app: &mut App,
+    tab_id: usize,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    prompt: &str,
+    argument: &str,
+) -> bool {
+    let question = argument.trim();
+    if question.is_empty() {
+        if !app.open_side_question_picker() {
+            return false;
+        }
+        app.status = format!(
+            "Side questions · {} asked · Enter reopens one",
+            app.side_questions.len()
+        );
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    app.status = match ask_side_question(app, tab_id, setting_tx, event_tx, question) {
+        Ok(()) => "Side question · Esc close".to_owned(),
+        Err(reason) => reason.to_owned(),
+    };
     clear_submitted_command(app, prompt);
     true
 }
@@ -291,8 +323,9 @@ pub(crate) fn handle_tui_usage_command(app: &mut App, prompt: &str, argument: &s
     if !argument.trim().is_empty() {
         return false;
     }
-    app.show_usage = true;
-    app.usage_scroll_from_bottom = 0;
+    app.show_info_page = true;
+    app.info_page = InfoPage::Usage;
+    app.info_page_scroll_from_bottom = 0;
     (app.show_todos, app.show_goal) = (false, false);
     app.status = "Usage · ↑/↓ scroll · Esc close".to_owned();
     clear_submitted_command(app, prompt);
@@ -313,7 +346,7 @@ pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str, argument: &s
         app.unread_subagent_runs.clear();
         app.tasks_scroll_from_bottom = 0;
         app.show_todos = false;
-        app.show_usage = false;
+        app.show_info_page = false;
         app.show_goal = false;
         app.status = "Subagent runs · ↑/↓ scroll · Esc close".to_owned();
     } else {
@@ -341,7 +374,7 @@ pub(crate) fn handle_tui_sidebar_command(app: &mut App, prompt: &str, argument: 
         app.show_workflows = false;
         app.show_team = false;
         app.show_todos = false;
-        app.show_usage = false;
+        app.show_info_page = false;
         app.show_goal = false;
         app.status =
             "Subagent sidebar · ↑/↓ select · Enter preview · s steer · Esc close".to_owned();
@@ -406,7 +439,7 @@ pub(crate) fn handle_tui_team_command(
         app.show_tasks = false;
         app.show_workflows = false;
         app.show_todos = false;
-        app.show_usage = false;
+        app.show_info_page = false;
         app.show_goal = false;
         app.team_scroll_from_bottom = 0;
         app.status = "Team · ↑/↓ scroll · Esc close".to_owned();
@@ -435,7 +468,7 @@ pub(crate) fn handle_tui_workflows_command(
         app.show_workflows = true;
         app.show_tasks = false;
         app.show_todos = false;
-        app.show_usage = false;
+        app.show_info_page = false;
         app.show_goal = false;
         app.workflows_scroll_from_bottom = 0;
         app.status = "Workflow cells · ↑/↓ scroll · Esc close".to_owned();
@@ -637,7 +670,7 @@ pub(crate) fn handle_tui_goal_command(
             app.show_goal = true;
             app.goal_scroll_from_bottom = 0;
             app.show_todos = false;
-            app.show_usage = false;
+            app.show_info_page = false;
             app.todos_scroll_from_bottom = 0;
             app.status = "Goal · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
@@ -2614,6 +2647,8 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
         || app.model_picker.is_some()
         || app.theme_picker.is_some()
         || app.thinking_picker.is_some()
+        || app.side_question_picker.is_some()
+        || app.compact_confirm.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
         || app.warnings_picker.is_some()
@@ -2622,7 +2657,7 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
         || app.branch_picker.is_some()
         || app.tool_detail_focus.is_some()
         || app.show_todos
-        || app.show_usage
+        || app.show_info_page
         || app.show_goal
     {
         return None;
@@ -4784,8 +4819,10 @@ pub(crate) fn handle_tui_session_info_command(
     if prompt.trim() != "/session" {
         return false;
     }
+    // The page opens at once, showing what it last read until the fresh read arrives.
+    app.open_session_page();
     if app.session_info_pending {
-        app.status = "Session information is already being loaded".to_owned();
+        clear_submitted_command(app, prompt);
         return true;
     }
 
@@ -4796,7 +4833,6 @@ pub(crate) fn handle_tui_session_info_command(
         let event_tx = event_tx.clone();
         let session_file = reader.session_file();
         app.session_info_pending = true;
-        app.status = "Reading session information…".to_owned();
         clear_submitted_command(app, prompt);
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || reader.load_flat()).await;
@@ -4829,12 +4865,15 @@ pub(crate) fn handle_tui_session_info_command(
         match setting_tx.send(SessionSettingRequest::SessionInfo(request)) {
             Ok(()) => {
                 app.session_info_pending = true;
-                app.status = "Reading remote session information…".to_owned();
                 clear_submitted_command(app, prompt);
             }
             Err(_) => {
-                app.status =
-                    "Session unavailable · session information request was not sent".to_owned();
+                app.finish_session_page(
+                    None,
+                    None,
+                    None,
+                    Some("the session is unavailable, so the request was not sent".to_owned()),
+                );
             }
         }
     }

@@ -673,6 +673,17 @@ impl SessionReadHandle {
         ))
     }
 
+    /// The conversation as the agent holds it now, including a turn still in progress: the
+    /// messages of the active branch and the indices a retry excluded from requests.
+    pub(crate) fn conversation_messages(
+        &self,
+    ) -> Result<(Vec<model::Message>, std::collections::HashSet<usize>)> {
+        self.read_session(|snapshot| {
+            let (messages, excluded, ..) = crate::persistence::decode_persisted_session(snapshot)?;
+            Ok((messages, excluded))
+        })
+    }
+
     /// Run a short read against the latest draft or saved session.
     fn read_session<T>(
         &self,

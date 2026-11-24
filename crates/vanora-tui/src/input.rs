@@ -26,6 +26,8 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.settings_picker.is_some()
         || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
+        || app.side_question_picker.is_some()
+        || app.compact_confirm.is_some()
         || app.branch_picker.is_some()
         || app.branch_summary_picker.is_some()
         || app.branch_summary_editor.is_some()
@@ -1030,6 +1032,9 @@ pub(crate) fn selection_copy_action(app: &App) -> Option<Action> {
         .is_some_and(|selection| selection.dragged)
     {
         return Some(Action::CopyTranscriptSelection);
+    }
+    if app.band_path_selection.is_some() {
+        return Some(Action::CopyPathSelection);
     }
     None
 }
@@ -2223,6 +2228,12 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
     if app.thinking_picker.is_some() {
         return Some(PickerMouseTarget::Thinking);
     }
+    if app.side_question_picker.is_some() {
+        return Some(PickerMouseTarget::SideQuestions);
+    }
+    if app.compact_confirm.is_some() {
+        return Some(PickerMouseTarget::CompactConfirm);
+    }
     if app.session_picker.is_some() {
         return Some(PickerMouseTarget::Session);
     }
@@ -2269,6 +2280,11 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .scoped_models_editor
             .as_mut()
             .map(|editor| &mut editor.selected),
+        PickerMouseTarget::SideQuestions => app
+            .side_question_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
+        PickerMouseTarget::CompactConfirm => app.compact_confirm.as_mut(),
     }
 }
 
@@ -2304,6 +2320,11 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
         PickerMouseTarget::ScopedModels => app.scoped_models_editor.as_ref().map(|editor| {
             filtered_scoped_models_indices(&editor.items, &app.scoped_models_query).len()
         }),
+        PickerMouseTarget::SideQuestions => app
+            .side_question_picker
+            .as_ref()
+            .map(|_| app.side_questions.len()),
+        PickerMouseTarget::CompactConfirm => app.compact_confirm.map(|_| 2),
     }
 }
 
@@ -2594,16 +2615,20 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    if app.show_usage {
+    if app.show_info_page {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
-            app.show_usage = false;
-            app.usage_scroll_from_bottom = 0;
-            app.status = "Closed usage".to_owned();
+            app.show_info_page = false;
+            app.info_page_scroll_from_bottom = 0;
+            app.status = match app.info_page {
+                InfoPage::Usage => "Closed usage",
+                InfoPage::Session => "Closed session",
+            }
+            .to_owned();
             return Action::None;
         }
-        let scroll = &mut app.usage_scroll_from_bottom;
+        let scroll = &mut app.info_page_scroll_from_bottom;
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_add(1),
             KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_sub(1),
@@ -3179,6 +3204,13 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         speed: ModelSpeed::from_fast(speed.selected == 1),
                     };
                 }
+                // Opened from a model, Esc steps back to the model list; opened on its own from
+                // the status band, it leaves the speed as it was.
+                KeyCode::Esc if speed.standalone => {
+                    app.cancel_model_catalog_refresh();
+                    app.status = "Speed unchanged".to_owned();
+                    return Action::None;
+                }
                 KeyCode::Esc => {
                     app.model_picker = Some(picker);
                     return Action::None;
@@ -3273,7 +3305,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         vanora_core::codex_model_supports_fast(provider, model_id)
                     };
                     if supports_fast {
-                        picker.speed = Some(ModelSpeedPicker { value, selected: 0 });
+                        picker.speed = Some(ModelSpeedPicker {
+                            value,
+                            selected: 0,
+                            standalone: false,
+                        });
                         app.model_picker = Some(picker);
                         return Action::None;
                     }
@@ -3659,6 +3695,56 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             preview_theme_selection(app, setting);
         }
         app.theme_picker = Some(picker);
+        return Action::None;
+    }
+
+    // "Compact the context?" from the band's compaction icon: compacting is the first choice, and
+    // Y and N answer it straight away.
+    if let Some(mut selected) = app.compact_confirm.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('k') | KeyCode::Char('j') => {
+                selected = 1 - selected.min(1);
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => return Action::RunCommand("/compact"),
+            KeyCode::Enter if selected == 0 => return Action::RunCommand("/compact"),
+            KeyCode::Enter
+            | KeyCode::Esc
+            | KeyCode::Char('n')
+            | KeyCode::Char('N')
+            | KeyCode::Char('q') => {
+                app.status = "Context left as it is".to_owned();
+                return Action::None;
+            }
+            _ => {}
+        }
+        app.compact_confirm = Some(selected);
+        return Action::None;
+    }
+
+    // The `/btw` list walks the tab's side questions, newest first, and reopens one in the card.
+    if let Some(mut picker) = app.side_question_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        let last = app.side_questions.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => picker.selected = (picker.selected + 1).min(last),
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(5),
+            KeyCode::PageDown => picker.selected = (picker.selected + 5).min(last),
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = last,
+            KeyCode::Enter => {
+                app.side_question_picker = Some(picker);
+                app.confirm_side_question_picker();
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Closed side questions".to_owned();
+                return Action::None;
+            }
+            _ => {}
+        }
+        app.side_question_picker = Some(picker);
         return Action::None;
     }
 
@@ -4137,6 +4223,23 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
     }
 
+    // An open `/btw` card with more answer than it shows takes the page keys, the way it takes
+    // Esc: it is what the reader is looking at. A card whose answer fits leaves them to the
+    // transcript.
+    if !prompt_overlay_open(app)
+        && let Some(page) = app.side_question_page()
+    {
+        let page = isize::try_from(page).unwrap_or(isize::MAX);
+        if keymap.matches(&key, keymap::ALT_SCREEN_PAGE_UP) {
+            app.scroll_side_question(-page);
+            return Action::None;
+        }
+        if keymap.matches(&key, keymap::ALT_SCREEN_PAGE_DOWN) {
+            app.scroll_side_question(page);
+            return Action::None;
+        }
+    }
+
     // Tab and global shortcuts only apply to the base prompt editor. Panels,
     // pickers, login, and interactions handle their own keys below.
     if prompt_editor_active(app) {
@@ -4376,6 +4479,17 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         if keymap.matches(&key, keymap::MODEL_CYCLE_BACKWARD) {
             return Action::CycleModel(ModelCycleDirection::Backward);
         }
+    }
+
+    // An open `/btw` card takes the interrupt key before the run does, the way the topmost thing
+    // closes first: the first press closes the card (stopping an answer still being written), the
+    // next one interrupts the agent.
+    if keymap.matches(&key, keymap::APP_INTERRUPT)
+        && !prompt_overlay_open(app)
+        && app.close_side_question()
+    {
+        app.status = "Closed side question".to_owned();
+        return Action::None;
     }
 
     if app.state == RunState::Running && app.has_pending_session_operation() {

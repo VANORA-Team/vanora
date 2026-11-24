@@ -48,13 +48,30 @@ pub(crate) struct DrawnRows {
     pub(crate) autocomplete: Vec<(u16, usize)>,
     /// The screen row of the pinned plan's rule, which a click folds or unfolds.
     pub(crate) plan_rule: Option<u16>,
+    /// The first and last screen row of the `/btw` card: a click on its rule closes it, and the
+    /// wheel over it scrolls its answer.
+    pub(crate) side_question: Option<(u16, u16)>,
     /// The columns of the tab strip's `+`, which opens a new session.
     pub(crate) new_tab: Option<(u16, u16)>,
     /// The columns of the tab strip's local history search button.
     pub(crate) history_search: Option<(u16, u16)>,
-    /// The status band's plan quota segment: its row, then its first and last column. A click
-    /// shows the plan's next quota window.
-    pub(crate) plan_quota: Option<(u16, u16, u16)>,
+    /// The status band's row and its click targets: the model, the path, the compaction icon,
+    /// the cache rate, the token speed and the plan quota.
+    pub(crate) band: Option<(u16, Vec<widgets::status_line::BandHit>)>,
+}
+
+impl DrawnRows {
+    /// The status band target under a press at `row` and `column`.
+    pub(crate) fn band_target(
+        &self,
+        row: u16,
+        column: u16,
+    ) -> Option<widgets::status_line::BandTarget> {
+        self.band
+            .as_ref()
+            .filter(|(band_row, _)| *band_row == row)
+            .and_then(|(_, hits)| widgets::status_line::band_target_at(hits, column))
+    }
 }
 
 /// The cells of the jump-to-latest label the frame painted, so a press on it scrolls to the end
@@ -422,7 +439,8 @@ pub(crate) struct TranscriptRows {
 pub(crate) enum TranscriptScroll {
     Transcript,
     Todos,
-    Usage,
+    /// The `/usage` or `/session` page.
+    InfoPage,
     Goal,
     Tasks,
     Workflows,
@@ -435,7 +453,7 @@ impl TranscriptScroll {
         match self {
             Self::Transcript => app.scroll_from_bottom,
             Self::Todos => app.todos_scroll_from_bottom,
-            Self::Usage => app.usage_scroll_from_bottom,
+            Self::InfoPage => app.info_page_scroll_from_bottom,
             Self::Goal => app.goal_scroll_from_bottom,
             Self::Tasks => app.tasks_scroll_from_bottom,
             Self::Workflows => app.workflows_scroll_from_bottom,
@@ -448,7 +466,7 @@ impl TranscriptScroll {
         match self {
             Self::Transcript => app.set_transcript_scroll(rows),
             Self::Todos => app.todos_scroll_from_bottom = rows,
-            Self::Usage => app.usage_scroll_from_bottom = rows,
+            Self::InfoPage => app.info_page_scroll_from_bottom = rows,
             Self::Goal => app.goal_scroll_from_bottom = rows,
             Self::Tasks => app.tasks_scroll_from_bottom = rows,
             Self::Workflows => app.workflows_scroll_from_bottom = rows,

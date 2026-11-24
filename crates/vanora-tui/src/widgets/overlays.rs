@@ -232,6 +232,22 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
     push_picker_block(
         lines,
         &mut rows,
+        PickerMouseTarget::SideQuestions,
+        PickerMouseActivate::Select,
+        side_question_picker_block(app, width),
+        width,
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::CompactConfirm,
+        PickerMouseActivate::Select,
+        compact_confirm_block(app, width),
+        width,
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
         PickerMouseTarget::Theme,
         PickerMouseActivate::Select,
         theme_picker_block(app, width),
@@ -712,6 +728,178 @@ fn thinking_picker_block(app: &App, width: u16) -> PickerBlock {
         );
     }
     rows.push(hint_row(app, width, &thinking_picker_hints()));
+    rows
+}
+
+/// The `/btw` list footer: walk the questions, reopen one, leave.
+fn side_question_picker_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::SELECT_CONFIRM], "reopen"),
+        (&[keymap::SELECT_CANCEL], "close"),
+    ]
+}
+
+/// The most side questions the `/btw` list shows at once; a longer history scrolls with the
+/// selection.
+const SIDE_QUESTION_PICKER_ITEMS: usize = 6;
+
+/// How long ago `elapsed_ms` was, the short way a list row says it.
+fn side_question_age(elapsed_ms: u64) -> String {
+    let minutes = elapsed_ms / 60_000;
+    match minutes {
+        0 => "just now".to_owned(),
+        1..=59 => format!("{minutes}m ago"),
+        60..=1_439 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1_440),
+    }
+}
+
+/// One side question's two rows in the `/btw` list: the question with when it was asked, then the
+/// start of its answer.
+fn side_question_item_rows(
+    question: &crate::SideQuestion,
+    selected: bool,
+    now_ms: u64,
+    width: u16,
+) -> [Line<'static>; 2] {
+    let columns = usize::from(width.max(1));
+    let prefix = if selected { SELECT_CURSOR } else { "  " };
+    let when = match &question.status {
+        crate::SideQuestionStatus::Asking => "answering…".to_owned(),
+        crate::SideQuestionStatus::Failed(_) => "failed".to_owned(),
+        crate::SideQuestionStatus::Answered { .. } => {
+            side_question_age(now_ms.saturating_sub(question.asked_at_ms))
+        }
+    };
+    let room = columns.saturating_sub(display_width(prefix) + display_width(&when) + 2);
+    let title = text::clip_text(&question.question, room);
+    let gap = " ".repeat(
+        columns
+            .saturating_sub(display_width(prefix) + display_width(&title) + display_width(&when)),
+    );
+    let preview = question
+        .answer
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(sanitize_single_line)
+        .unwrap_or_default();
+    let preview = format!(
+        "    {}",
+        text::clip_text(&preview, columns.saturating_sub(4))
+    );
+    if selected {
+        let row = theme::style(Some("text"), Some("selectedBg"));
+        let muted = theme::style(Some("muted"), Some("selectedBg"));
+        [
+            text::pad(
+                text::line(vec![
+                    text::span(row.add_modifier(Modifier::BOLD), format!("{prefix}{title}")),
+                    text::span(muted, format!("{gap}{when}")),
+                ]),
+                width.max(1),
+            ),
+            text::pad(text::line(vec![text::span(muted, preview)]), width.max(1)),
+        ]
+    } else {
+        [
+            text::line(vec![
+                text::plain(prefix),
+                text::span(theme::fg("text"), title),
+                text::plain(gap),
+                text::span(theme::fg("dim"), when),
+            ]),
+            text::line(vec![text::span(theme::fg("muted"), preview)]),
+        ]
+    }
+}
+
+/// The `/btw` list: the tab's side questions newest first, a window of them around the selection
+/// when there are more than fit.
+fn side_question_picker_block(app: &App, width: u16) -> PickerBlock {
+    let Some(picker) = &app.side_question_picker else {
+        return PickerBlock::default();
+    };
+    let total = app.side_questions.len();
+    let mut rows = PickerBlock::new([header_row(format!("Side questions · {total}"))]);
+    let start = picker
+        .selected
+        .saturating_sub(SIDE_QUESTION_PICKER_ITEMS / 2)
+        .min(total.saturating_sub(SIDE_QUESTION_PICKER_ITEMS));
+    let now = unix_now_ms();
+    for (index, question) in app
+        .side_questions_newest_first()
+        .enumerate()
+        .skip(start)
+        .take(SIDE_QUESTION_PICKER_ITEMS)
+    {
+        rows.push_item(
+            side_question_item_rows(question, index == picker.selected, now, width),
+            index,
+        );
+    }
+    if total > SIDE_QUESTION_PICKER_ITEMS {
+        let end = (start + SIDE_QUESTION_PICKER_ITEMS).min(total);
+        rows.push(text::line(vec![text::span(
+            theme::fg("dim"),
+            format!("  {}–{end} of {total}", start + 1),
+        )]));
+    }
+    rows.push(hint_row(app, width, &side_question_picker_hints()));
+    rows
+}
+
+/// The "Compact the context?" footer: choose, confirm, keep the context.
+fn compact_confirm_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::SELECT_CONFIRM], "confirm"),
+        (&[keymap::SELECT_CANCEL], "keep"),
+    ]
+}
+
+/// The confirmation the status band's compaction icon opens: what compacting does, how full the
+/// context is, and the two answers, compacting first.
+fn compact_confirm_block(app: &App, width: u16) -> PickerBlock {
+    let Some(selected) = app.compact_confirm else {
+        return PickerBlock::default();
+    };
+    let columns = usize::from(width.max(1));
+    let used = match (app.context_percent, app.context_window) {
+        (Some(percent), Some(window)) => format!(
+            "{percent:.0}% of {} tokens in use",
+            crate::format_token_count(window)
+        ),
+        _ => "Context use not reported yet".to_owned(),
+    };
+    let automatic = if app.auto_compaction_enabled {
+        "automatic compaction on"
+    } else {
+        "automatic compaction off"
+    };
+    let mut rows = PickerBlock::new([
+        header_row("Compact the context?"),
+        muted_row(text::clip_text(
+            "Summarizes the conversation so far, so the model keeps working with more room.",
+            columns,
+        )),
+        dim_row(text::clip_text(&format!("{used} · {automatic}"), columns)),
+        blank_row(),
+    ]);
+    for (index, (label, description)) in [
+        ("Compact now", "summarize the history and continue"),
+        ("Not now", "keep the context as it is"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push_item(
+            [select_row(label, description, index == selected, width)],
+            index,
+        );
+    }
+    rows.push(hint_row(app, width, &compact_confirm_hints()));
     rows
 }
 
@@ -4163,6 +4351,7 @@ mod tests {
                 picker.speed = Some(crate::ModelSpeedPicker {
                     value: value.to_owned(),
                     selected: 0,
+                    standalone: false,
                 });
                 app.model_picker = Some(picker);
             });

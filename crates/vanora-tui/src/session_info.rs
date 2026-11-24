@@ -1,6 +1,73 @@
-//! The `/session` info report.
+//! The `/session` page: the session's identity, its plan quota and context as progress bars, its
+//! conversation and its tokens and spend, shown in place of the transcript until Esc closes it,
+//! like the other pages, and never written into the conversation.
 
 use super::*;
+
+/// Which page the info page shows in place of the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InfoPage {
+    /// `/usage`: what the status band sums up.
+    Usage,
+    /// `/session`: the session's details.
+    Session,
+}
+
+/// What the `/session` page shows: the session's identity and statistics as last read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionPage {
+    pub(crate) name: Option<String>,
+    pub(crate) file: Option<PathBuf>,
+    /// The statistics read; `None` while they load or when reading them failed.
+    pub(crate) stats: Option<vanora_core::SessionStatsSnapshot>,
+    pub(crate) error: Option<String>,
+}
+
+impl App {
+    /// Shows the `/session` page in place of the transcript, with what it last read until the
+    /// fresh read arrives.
+    pub(crate) fn open_session_page(&mut self) {
+        self.show_info_page = true;
+        self.info_page = InfoPage::Session;
+        self.info_page_scroll_from_bottom = 0;
+        (self.show_todos, self.show_goal) = (false, false);
+        let page = self.session_page.get_or_insert_with(SessionPage::default);
+        page.error = None;
+        self.status = "Session · ↑/↓ scroll · Esc close".to_owned();
+    }
+
+    /// Takes a finished `/session` read: the statistics fill the page and the usage the band
+    /// shows; an error is shown on the page instead.
+    pub(crate) fn finish_session_page(
+        &mut self,
+        name: Option<String>,
+        file: Option<PathBuf>,
+        stats: Option<vanora_core::SessionStatsSnapshot>,
+        error: Option<String>,
+    ) {
+        match (stats, error) {
+            (Some(stats), None) => {
+                self.apply_context_usage(&stats);
+                self.session_usage = Some(session_usage_totals(&stats));
+                self.session_page = Some(SessionPage {
+                    name,
+                    file,
+                    stats: Some(stats),
+                    error: None,
+                });
+            }
+            (_, error) => {
+                let error = sanitize_single_line(
+                    &error.unwrap_or_else(|| "the server returned no statistics".to_owned()),
+                );
+                self.status = format!("Could not read session information: {error}");
+                self.session_page
+                    .get_or_insert_with(SessionPage::default)
+                    .error = Some(error);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SessionUsageTotals {
@@ -27,147 +94,332 @@ pub(crate) fn session_usage_totals(
     }
 }
 
-pub(crate) fn append_session_info(
-    transcript: &mut Transcript,
-    session_name: Option<&str>,
-    session_file: Option<&Path>,
-    stats: &vanora_core::SessionStatsSnapshot,
-) {
-    fn line(transcript: &mut Transcript, label: &str, value: &str) {
-        transcript.begin_theme_style("dim", None);
-        transcript.push_str(label);
-        transcript.end_theme_style();
-        transcript.push(' ');
-        transcript.push_str(value);
-        transcript.push('\n');
-    }
+/// The columns a page row's label takes, so the values line up.
+const LABEL_WIDTH: usize = 13;
+/// The narrowest and widest a progress bar on the page gets.
+const BAR_MIN: usize = 10;
+const BAR_MAX: usize = 32;
 
-    if !transcript.is_empty() && !transcript.ends_with('\n') {
-        transcript.push('\n');
-    }
-    transcript.push('\n');
-    transcript.begin_theme_style("accent", None);
-    transcript.push_str("Session Info");
-    transcript.end_theme_style();
-    transcript.push_str("\n\n");
-    if let Some(name) = session_name.filter(|name| !name.is_empty()) {
-        line(transcript, "Name:", &sanitize_single_line(name));
-    }
-    if let Some(path) = session_file {
-        line(
-            transcript,
-            "File:",
-            &sanitize_single_line(&path.display().to_string()),
-        );
-    } else if let Some(path) = stats.session_file.as_deref() {
-        line(transcript, "File:", &sanitize_single_line(path));
-    } else {
-        line(transcript, "File:", "In-memory");
-    }
-    if let Some(id) = stats.session_id.as_deref() {
-        line(transcript, "ID:", &sanitize_single_line(id));
-    }
-
-    transcript.push('\n');
-    transcript.begin_theme_style("accent", None);
-    transcript.push_str("Messages");
-    transcript.end_theme_style();
-    transcript.push('\n');
-    line(
-        transcript,
-        "Total:",
-        &format_session_integer(stats.total_messages as u64),
-    );
-    line(
-        transcript,
-        "User:",
-        &format_session_integer(stats.user_messages as u64),
-    );
-    line(
-        transcript,
-        "Assistant:",
-        &format_session_integer(stats.assistant_messages as u64),
-    );
-    line(
-        transcript,
-        "Tools:",
-        &format!(
-            "{} calls, {} results",
-            format_session_integer(stats.tool_calls as u64),
-            format_session_integer(stats.tool_results as u64)
+/// A section heading: a dim bullet and the title in bold.
+fn heading(title: &str, note: Option<Span<'static>>) -> Line<'static> {
+    let mut spans = vec![
+        text::span(theme::fg("dim"), "•"),
+        text::plain(" "),
+        text::span(
+            theme::fg("text").add_modifier(Modifier::BOLD),
+            title.to_owned(),
         ),
-    );
+    ];
+    if let Some(note) = note {
+        spans.push(text::span(theme::fg("dim"), " · "));
+        spans.push(note);
+    }
+    text::line(spans)
+}
 
-    let prompt_tokens = stats
-        .tokens
-        .input
-        .saturating_add(stats.tokens.cache_read)
-        .saturating_add(stats.tokens.cache_write);
-    transcript.push('\n');
-    transcript.begin_theme_style("accent", None);
-    transcript.push_str("Tokens");
-    transcript.end_theme_style();
-    transcript.push('\n');
-    line(transcript, "Input:", &format_session_integer(prompt_tokens));
-    if prompt_tokens > 0 && (stats.tokens.cache_read > 0 || stats.tokens.cache_write > 0) {
-        let cache_rate = (stats.tokens.cache_read as f64 / prompt_tokens as f64) * 100.0;
-        line(
-            transcript,
-            "  Cached:",
-            &format!(
-                "{} ({cache_rate:.1}%)",
-                format_session_integer(stats.tokens.cache_read)
-            ),
-        );
-        let uncached = stats.tokens.input.saturating_add(stats.tokens.cache_write);
-        let written = if stats.tokens.cache_write > 0 {
-            format!(
-                " ({} written to cache)",
-                format_session_integer(stats.tokens.cache_write)
-            )
+/// A row of a section: the tree mark on its first row, the dim label, then `value`.
+fn row(first: bool, label: &str, value: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = vec![
+        if first {
+            text::span(theme::fg("dim"), "  └ ")
         } else {
-            String::new()
-        };
-        line(
-            transcript,
-            "  Uncached:",
-            &format!("{}{written}", format_session_integer(uncached)),
-        );
+            text::plain("    ")
+        },
+        text::span(theme::fg("dim"), format!("{label:<LABEL_WIDTH$}")),
+    ];
+    spans.extend(value);
+    text::line(spans)
+}
+
+fn value(token: &str, content: impl Into<String>) -> Span<'static> {
+    text::span(theme::fg(token), content.into())
+}
+
+/// A progress bar `width` columns wide, `filled` of it (0 to 1) in `token`, the rest in the
+/// rule colour.
+fn bar(filled: f64, width: usize, token: &str) -> Vec<Span<'static>> {
+    let used = ((width as f64) * filled.clamp(0.0, 1.0)).round() as usize;
+    let used = used.min(width);
+    vec![
+        text::span(theme::fg(token), "━".repeat(used)),
+        text::span(theme::fg("borderMuted"), "─".repeat(width - used)),
+        text::plain("  "),
+    ]
+}
+
+/// The colour a share left of an allowance reads in: red when nearly gone, yellow when low.
+fn remaining_token(left: f64) -> &'static str {
+    if left <= 10.0 {
+        "error"
+    } else if left <= 30.0 {
+        "warning"
+    } else {
+        "success"
     }
-    line(
-        transcript,
-        "Output:",
-        &format_session_integer(stats.tokens.output),
-    );
-    line(
-        transcript,
-        "Total:",
-        &format_session_integer(stats.tokens.total),
-    );
+}
+
+/// The `/session` page at `width` columns: the session, its plan quota and context as progress
+/// bars, the conversation, the tokens and the spend. While the statistics load, or when reading
+/// them failed, the page says so under the session's name.
+pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>> {
+    let page = app.session_page.clone().unwrap_or_default();
+    // The bars take what the label and the text after them leave, within bounds.
+    let bar_width = width
+        .saturating_sub(4 + LABEL_WIDTH + 34)
+        .clamp(BAR_MIN, BAR_MAX);
+    let mut lines = Vec::new();
+
+    // The session: its name, identity, file and model.
+    lines.push(heading("Session", None));
+    let name = page
+        .name
+        .clone()
+        .or_else(|| app.session_name.clone())
+        .filter(|name| !name.trim().is_empty());
+    let mut rows = vec![(
+        "Name",
+        vec![match name {
+            Some(name) => value("text", sanitize_single_line(&name)),
+            None => value("muted", "unnamed · /name names it"),
+        }],
+    )];
+    if let Some(id) = page
+        .stats
+        .as_ref()
+        .and_then(|stats| stats.session_id.as_deref())
+    {
+        rows.push(("ID", vec![value("text", sanitize_single_line(id))]));
+    }
+    let file = page
+        .file
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .or_else(|| page.stats.as_ref()?.session_file.clone());
+    rows.push((
+        "File",
+        vec![match file {
+            Some(file) => value("muted", sanitize_single_line(&file)),
+            None => value("muted", "kept in memory, not saved"),
+        }],
+    ));
+    let model = app
+        .current_model_value
+        .as_deref()
+        .map_or_else(|| sanitize_single_line(&app.model_label), model_value_label);
+    rows.push(("Model", vec![value("text", model)]));
+    for (index, (label, spans)) in rows.into_iter().enumerate() {
+        lines.push(row(index == 0, label, spans));
+    }
+
+    if let Some(error) = &page.error {
+        lines.push(text::line(Vec::new()));
+        lines.push(text::line(vec![
+            text::plain("  "),
+            value(
+                "error",
+                format!("Could not read session information: {error}"),
+            ),
+        ]));
+        return lines;
+    }
+    let Some(stats) = page.stats.as_ref() else {
+        lines.push(text::line(Vec::new()));
+        lines.push(text::line(vec![
+            text::plain("  "),
+            text::span(
+                theme::fg("dim").add_modifier(Modifier::ITALIC),
+                "Reading session information…",
+            ),
+        ]));
+        return lines;
+    };
+
+    // The plan's quota, one bar per window, filled with what is used, when the provider reports
+    // it.
+    if let Some(quota) = app
+        .plan_quota
+        .as_ref()
+        .filter(|quota| !quota.windows.is_empty())
+    {
+        lines.push(text::line(Vec::new()));
+        let plan = quota
+            .plan
+            .as_deref()
+            .map(|plan| value("muted", sanitize_single_line(plan)));
+        lines.push(heading("Plan quota", plan));
+        let now = i64::try_from(unix_now_ms() / 1_000).unwrap_or(i64::MAX);
+        for (index, window) in quota.windows.iter().enumerate() {
+            let left = window.remaining_percent();
+            let token = remaining_token(left);
+            let mut spans = bar(window.used_percent / 100.0, bar_width, token);
+            spans.push(value(token, format!("{left:.0}% left")));
+            if let Some(resets_at) = window.resets_at {
+                spans.push(value(
+                    "muted",
+                    format!(
+                        " · resets in {}",
+                        format_reset_in(resets_at.saturating_sub(now))
+                    ),
+                ));
+            }
+            lines.push(row(
+                index == 0,
+                &format!("{} window", window.label()),
+                spans,
+            ));
+        }
+    }
+
+    // The context, as full as the last request left it.
+    lines.push(text::line(Vec::new()));
+    lines.push(heading("Context", None));
+    let mut in_use = match app.context_percent {
+        Some(percent) => {
+            let token = if percent > 90.0 {
+                "error"
+            } else if percent > 70.0 {
+                "warning"
+            } else {
+                "borderAccent"
+            };
+            let mut spans = bar(percent / 100.0, bar_width, token);
+            spans.push(value("text", format!("{percent:.0}%")));
+            spans
+        }
+        None => vec![value("muted", "not reported yet")],
+    };
+    if let Some(window) = app.context_window {
+        in_use.push(value(
+            "muted",
+            format!(" of {} tokens", format_session_integer(window)),
+        ));
+    }
+    lines.push(row(true, "In use", in_use));
+    lines.push(row(
+        false,
+        "Compaction",
+        vec![value(
+            "muted",
+            if app.auto_compaction_enabled {
+                "automatic · /compact compacts now"
+            } else {
+                "manual · /compact compacts now"
+            },
+        )],
+    ));
+
+    // The conversation.
+    lines.push(text::line(Vec::new()));
+    lines.push(heading("Conversation", None));
+    lines.push(row(
+        true,
+        "Messages",
+        vec![
+            value("text", format_session_integer(stats.total_messages as u64)),
+            value(
+                "muted",
+                format!(
+                    " · {} from you · {} from the agent",
+                    format_session_integer(stats.user_messages as u64),
+                    format_session_integer(stats.assistant_messages as u64)
+                ),
+            ),
+        ],
+    ));
+    lines.push(row(
+        false,
+        "Tools",
+        vec![
+            value("text", format_session_integer(stats.tool_calls as u64)),
+            value(
+                "muted",
+                format!(
+                    " calls · {} results",
+                    format_session_integer(stats.tool_results as u64)
+                ),
+            ),
+        ],
+    ));
+
+    // The tokens: the prompt with the share the cache served, then the output.
+    lines.push(text::line(Vec::new()));
+    lines.push(heading("Tokens", None));
+    let tokens = &stats.tokens;
+    let prompt = tokens
+        .input
+        .saturating_add(tokens.cache_read)
+        .saturating_add(tokens.cache_write);
+    let mut prompt_spans = vec![value("text", format_session_integer(prompt))];
+    if prompt > 0 && tokens.cache_read > 0 {
+        let rate = tokens.cache_read as f64 / prompt as f64 * 100.0;
+        prompt_spans.push(value(
+            "muted",
+            format!(
+                " · {} from the cache ({rate:.0}%)",
+                format_session_integer(tokens.cache_read)
+            ),
+        ));
+    }
+    lines.push(row(true, "Prompt", prompt_spans));
+    if tokens.cache_write > 0 {
+        lines.push(row(
+            false,
+            "Cache write",
+            vec![value("text", format_session_integer(tokens.cache_write))],
+        ));
+    }
+    lines.push(row(
+        false,
+        "Output",
+        vec![value("text", format_session_integer(tokens.output))],
+    ));
+    lines.push(row(
+        false,
+        "Total",
+        vec![value("text", format_session_integer(tokens.total))],
+    ));
+
+    // The spend, by model in ascending `provider/model` order so it reads the same every time.
     if stats.cost.is_finite() && stats.cost > 0.0 {
-        transcript.push('\n');
-        transcript.begin_theme_style("accent", None);
-        transcript.push_str("Cost");
-        transcript.end_theme_style();
-        transcript.push('\n');
-        line(transcript, "Total:", &format!("${:.3}", stats.cost));
-        // Ascending `provider/model` order keeps the breakdown stable across runs.
-        for (model, cost) in &stats.cost_by_model {
-            line(
-                transcript,
-                &format!("  {}:", sanitize_single_line(model)),
-                &format!("${cost:.3}"),
-            );
-        }
+        lines.push(text::line(Vec::new()));
+        lines.push(heading(
+            "Cost",
+            Some(value("warning", format!("${:.3}", stats.cost))),
+        ));
+        let models = stats
+            .cost_by_model
+            .iter()
+            .map(|(model, cost)| (sanitize_single_line(model), *cost))
+            .collect::<Vec<_>>();
+        let label_width = models
+            .iter()
+            .map(|(model, _)| display_width(model))
+            .chain(std::iter::once(display_width("Cache re-billed")))
+            .max()
+            .unwrap_or(0);
+        let mut cost_rows = models;
         if stats.cache_rebilled.is_finite() && stats.cache_rebilled > 0.0 {
-            line(
-                transcript,
-                "Cache Re-billed:",
-                &format!("${:.3}", stats.cache_rebilled),
-            );
+            cost_rows.push(("Cache re-billed".to_owned(), stats.cache_rebilled));
+        }
+        for (index, (label, cost)) in cost_rows.into_iter().enumerate() {
+            lines.push(text::line(vec![
+                if index == 0 {
+                    text::span(theme::fg("dim"), "  └ ")
+                } else {
+                    text::plain("    ")
+                },
+                text::span(
+                    theme::fg("dim"),
+                    format!(
+                        "{label}{}",
+                        " ".repeat(label_width.saturating_sub(display_width(&label)) + 2)
+                    ),
+                ),
+                value("text", format!("${cost:.3}")),
+            ]));
         }
     }
-    transcript.push('\n');
+    lines
 }
 
 pub(crate) fn format_session_integer(value: u64) -> String {

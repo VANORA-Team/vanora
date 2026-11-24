@@ -224,7 +224,9 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                 for (_, request) in pending_settings.drain() {
                     match request {
                         // Remote tabs submit prompts on their own channel.
-                        SessionSettingRequest::Prompt(_) => {}
+                        // A remote session never offers `/btw`, so it has no answer to record.
+                        SessionSettingRequest::Prompt(_)
+                        | SessionSettingRequest::RecordSideQuestion(_) => {}
                         SessionSettingRequest::Workflows => {
                             let _ = event_tx.send((tab_id, UiEvent::WorkflowCells(Vec::new())));
                         }
@@ -828,7 +830,9 @@ pub(crate) async fn run_remote_session_connection(
                     *next_command_id += 1;
                     match setting {
                         // Remote tabs submit prompts on their own channel.
-                        SessionSettingRequest::Prompt(_) => {}
+                        // A remote session never offers `/btw`, so it has no answer to record.
+                        SessionSettingRequest::Prompt(_)
+                        | SessionSettingRequest::RecordSideQuestion(_) => {}
                         SessionSettingRequest::Workflows => {
                             let _ = event_tx
                                 .send((tab_id, UiEvent::WorkflowCells(Vec::new())));
@@ -3172,6 +3176,18 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                         SessionSettingRequest::Prompt(prompt) => {
                             queued_prompt = Some(prompt);
                         }
+                        SessionSettingRequest::RecordSideQuestion(answer) => {
+                            // A record that cannot be written costs only the spend's accuracy;
+                            // the answer was already shown.
+                            if session.record_side_question(&answer).is_ok() {
+                                event_tx
+                                    .send((
+                                        tab_id,
+                                        UiEvent::SessionStats(Some(session.session_stats())),
+                                    ))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
+                        }
                         SessionSettingRequest::Workflows => {
                             let cells = session.workflow_cells();
                             event_tx
@@ -3681,6 +3697,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         if *cancel_rx.borrow_and_update() == CancelCommand::Shutdown {
             return Ok(());
         }
+        // The run borrows the session until it ends, so `/btw` asks with what the session holds
+        // as the run starts.
+        send_side_question_source(tab_id, &session, &event_tx)?;
         let sink_tx = event_tx.clone();
         let mut sink = move |event| {
             sink_tx
@@ -4069,6 +4088,21 @@ pub(crate) fn clear_local_queue(
     restore
 }
 
+/// Hands the tab what `/btw` asks with. A session that cannot build it (its tools failed to
+/// load) leaves the tab's last one, or none, and `/btw` says so when asked.
+pub(crate) fn send_side_question_source(
+    tab_id: usize,
+    session: &AgentSession,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> Result<()> {
+    if let Ok(source) = session.side_question_source() {
+        event_tx
+            .send((tab_id, UiEvent::SideQuestionSource(Arc::new(source))))
+            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn send_agent_state(
     tab_id: usize,
     session: &AgentSession,
@@ -4094,6 +4128,16 @@ pub(crate) fn send_agent_state(
     let stats = Some(session.session_stats());
     event_tx
         .send((tab_id, UiEvent::SessionStats(stats)))
+        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+    send_side_question_source(tab_id, session, event_tx)?;
+    event_tx
+        .send((
+            tab_id,
+            UiEvent::SideQuestionHistory {
+                session: session.session_id().map(|id| id.to_string()),
+                records: session.side_question_history(),
+            },
+        ))
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
     // The plan's quota shows as soon as the session opens rather than after the first message:
     // a provider that reads it from an endpoint of its own fetches it now, off the worker's loop.

@@ -36,6 +36,7 @@ mod session_info;
 mod session_picker;
 mod session_transcript;
 mod slash_commands;
+mod status_band;
 mod tabs;
 mod terminal_colors;
 mod terminal_io;
@@ -223,7 +224,7 @@ pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
         && app.durable_panel.is_none()
         && app.access_panel.is_none()
         && !app.show_todos
-        && !app.show_usage
+        && !app.show_info_page
         && !app.show_goal
         && !app.show_workflows
         && !app.show_tasks

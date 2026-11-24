@@ -128,6 +128,24 @@ pub(crate) enum UiEvent {
     ExportFinished {
         result: std::result::Result<PathBuf, String>,
     },
+    /// What `/btw` asks with, refreshed by the session worker whenever the session's model,
+    /// prompt or tools may have changed, so a side question can be asked while a turn runs.
+    SideQuestionSource(Arc<vanora_core::SideQuestionSource>),
+    /// The side questions session `session` kept, for `/btw`'s history.
+    SideQuestionHistory {
+        session: Option<String>,
+        records: Vec<vanora_core::SideQuestionRecord>,
+    },
+    /// More of the answer to side question `id`.
+    SideQuestionText {
+        id: u64,
+        text: String,
+    },
+    /// Side question `id` was answered (`Ok(Some)`), stopped (`Ok(None)`) or failed.
+    SideQuestionFinished {
+        id: u64,
+        result: std::result::Result<Option<vanora_core::SideAnswer>, String>,
+    },
     SessionNameFinished {
         command: String,
         name: Option<String>,
@@ -566,6 +584,9 @@ pub(crate) enum SessionSettingRequest {
     /// worker applies every submission in the order it was sent; the TUI never has to
     /// wait for one submission before accepting the next.
     Prompt(TuiPrompt),
+    /// Record what a `/btw` answer cost. It waits behind a running turn like any setting; the
+    /// answer itself never joins the conversation.
+    RecordSideQuestion(vanora_core::SideAnswer),
     Model(ModelSwitchRequest),
     CycleModel(ModelCycleDirection),
     PromptCommands,
@@ -673,7 +694,13 @@ pub(crate) enum Action {
     /// Copies the text selected inside a card's viewport.
     CopyCardSelection,
     CopyPromptSelection,
+    /// Copies the working directory selected on the status band.
+    CopyPathSelection,
     CopyPromptInput,
+    /// Runs a slash command the way a submitted one runs, without adding it to the prompt
+    /// history: a control that stands for a command (the band's compaction icon) answers the way
+    /// the command does.
+    RunCommand(&'static str),
     SetTreeLabel {
         target: EntryId,
         label: Option<String>,

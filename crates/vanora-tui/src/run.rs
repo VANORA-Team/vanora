@@ -1,5 +1,5 @@
 use super::*;
-use crate::slash_commands::{CommandAccess, CommandContext, SubmissionOutcome};
+use crate::slash_commands::{CommandAccess, CommandContext, PromptSubmission, SubmissionOutcome};
 
 /// The most worker events one loop iteration applies before it reads terminal input
 /// again. Codex applies one event per select; a bounded batch keeps the per-iteration
@@ -909,7 +909,7 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
         tabs[active_tab].app.scroll_from_bottom,
         tabs[active_tab].app.todos_scroll_from_bottom,
         tabs[active_tab].app.goal_scroll_from_bottom,
-        tabs[active_tab].app.usage_scroll_from_bottom,
+        tabs[active_tab].app.info_page_scroll_from_bottom,
     );
     let mut seen_generation = terminal_io.generation();
     // The environment does not change while the TUI runs, so the protocol is detected once and
@@ -1650,6 +1650,30 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                             }
                             // A copied selection is done with: its highlight goes.
                             tabs[active_tab].app.card_selection = None;
+                        }
+                        Action::CopyPathSelection => {
+                            let tab_id = tabs[active_tab].id;
+                            let app = &mut tabs[active_tab].app;
+                            app.pending_selection_copy = None;
+                            if let Some(path) = app.band_path_selection.take() {
+                                app.status = "Copying path…".to_owned();
+                                spawn_clipboard_copy(
+                                    &event_tx,
+                                    tab_id,
+                                    path,
+                                    false,
+                                    ClipboardCopySource::TranscriptSelection,
+                                );
+                            }
+                        }
+                        Action::RunCommand(command) => {
+                            PromptSubmission::new(command.to_owned()).dispatch(CommandContext {
+                                tabs: &mut tabs,
+                                active_tab,
+                                mode,
+                                event_tx: &event_tx,
+                                next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
+                            });
                         }
                         Action::CopyPromptSelection => {
                             let tab_id = tabs[active_tab].id;
@@ -2697,6 +2721,7 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                         tabs[active_tab].app.card_selection = None;
                         tabs[active_tab].app.card_scrollbar_drag = None;
                         tabs[active_tab].app.card_autoscroll = None;
+                        tabs[active_tab].app.band_path_selection = None;
                         // A docked picker keeps a press on its own rows: the press selected the
                         // row, or it is the picker's confirm key, which runs through the key path
                         // on the next turn so the mouse and the keyboard share one activation.
@@ -2723,16 +2748,35 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                             }
                             terminal_events
                                 .defer(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
-                        } else if last_rows.plan_quota.is_some_and(|(row, start, end)| {
-                            mouse.row == row && (start..=end).contains(&mouse.column)
-                        }) {
-                            // The band's plan quota shows the plan's next window.
-                            tabs[active_tab].app.cycle_plan_quota_window();
+                        } else if let Some(target) = last_rows.band_target(mouse.row, mouse.column)
+                        {
+                            // A segment of the status band opens what it names; see
+                            // `status_band`.
+                            let mode = hosts.mode_mut(&tabs[active_tab]);
+                            crate::status_band::press_band_target(
+                                target,
+                                CommandContext {
+                                    tabs: &mut tabs,
+                                    active_tab,
+                                    mode,
+                                    event_tx: &event_tx,
+                                    next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
+                                },
+                                Instant::now(),
+                            );
                             changed = true;
                         } else if last_rows.plan_rule == Some(mouse.row) {
                             // The pinned plan's rule folds or unfolds its steps, the way a card's
                             // top border expands the card.
                             tabs[active_tab].app.toggle_pinned_plan();
+                            changed = true;
+                        } else if last_rows
+                            .side_question
+                            .is_some_and(|(first, _)| first == mouse.row)
+                        {
+                            // The `/btw` card's rule names the key that closes it; a click on it
+                            // closes it too.
+                            tabs[active_tab].app.close_side_question();
                             changed = true;
                         } else if jump_to_latest_press(
                             &mut tabs[active_tab].app,
@@ -3005,6 +3049,11 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                                 .app
                                 .selected_card_text()
                                 .map(|text| (text, "Copying card selection…")),
+                            Some(Action::CopyPathSelection) => tabs[active_tab]
+                                .app
+                                .band_path_selection
+                                .clone()
+                                .map(|path| (path, "Copying path…")),
                             Some(_) => tabs[active_tab]
                                 .app
                                 .transcript_selection
@@ -3027,6 +3076,7 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                             tabs[active_tab].app.transcript_selection = None;
                             tabs[active_tab].app.prompt_selection = None;
                             tabs[active_tab].app.card_selection = None;
+                            tabs[active_tab].app.band_path_selection = None;
                         } else {
                             tabs[active_tab].app.prompt_selection = None;
                             request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
@@ -3066,8 +3116,19 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
                             .is_some_and(|((first, _), (last, _))| {
                                 mouse.row >= *first && mouse.row <= last.saturating_add(1)
                             });
+                        // The wheel over the `/btw` card scrolls its answer, three rows a notch.
+                        let over_side_question = last_rows
+                            .side_question
+                            .is_some_and(|(first, last)| (first..=last).contains(&mouse.row));
                         if over_card {
                             if tabs[active_tab].app.scroll_card_viewport(direction) {
+                                changed = true;
+                            }
+                        } else if over_side_question {
+                            if tabs[active_tab]
+                                .app
+                                .scroll_side_question(isize::from(direction) * 3)
+                            {
                                 changed = true;
                             }
                         } else if over_autocomplete {
@@ -3162,7 +3223,7 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
             tabs[active_tab].app.scroll_from_bottom,
             tabs[active_tab].app.todos_scroll_from_bottom,
             tabs[active_tab].app.goal_scroll_from_bottom,
-            tabs[active_tab].app.usage_scroll_from_bottom,
+            tabs[active_tab].app.info_page_scroll_from_bottom,
         );
         if scroll != painted_scroll {
             painted_scroll = scroll;
@@ -3315,12 +3376,21 @@ async fn run_with_args(mut args: Args, start_lan_host: hosts::StartLanHost) -> R
             .filter_map(|tab| tab.app.pending_selection_copy.as_ref())
             .map(|copy| copy.due)
             .fold(wake_at, Instant::min);
+        // The mascot moves only while the welcome rows are on screen, and the loop wakes just for
+        // its next pose rather than ticking.
+        let mascot_due =
+            widgets::mascot::on_screen(&tabs[active_tab].app, usize::from(width.max(1)))
+                .then(|| widgets::mascot::next_pose_at(&tabs[active_tab].app, Instant::now()));
+        let wake_at = mascot_due.map_or(wake_at, |due| wake_at.min(due));
 
         tokio::select! {
             _ = time::sleep_until(wake_at.into()) => {
                 // The frame deadline can wake the loop every 16 ms during an input
                 // burst, so the spinner keeps its own 50 ms cadence.
                 let now = Instant::now();
+                if mascot_due.is_some_and(|due| now >= due) {
+                    dirty = true;
+                }
                 if now.saturating_duration_since(last_animation) >= TICK
                     && widgets::tab_strip::frame_is_animated(&tabs, active_tab, usize::from(width.max(1)))
                 {

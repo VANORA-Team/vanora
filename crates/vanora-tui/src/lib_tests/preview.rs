@@ -383,6 +383,44 @@ fn preview_gallery() {
     let welcome = base_app();
     sections.push(("Welcome · 110×34", render(&welcome, 110, 34)));
 
+    // Vix's poses, each caught at its moment: a blink, a glance while the agent works, and an ear
+    // flick while the tab waits.
+    for (title, state, at) in [
+        ("Vix blinking (idle) · 110×12", RunState::Editing, 4_620),
+        ("Vix reading (working) · 110×12", RunState::Running, 600),
+        (
+            "Vix glancing right (working) · 110×12",
+            RunState::Running,
+            1_600,
+        ),
+        (
+            "Vix flicking an ear (waiting) · 110×12",
+            RunState::AwaitingInteraction,
+            1_800,
+        ),
+    ] {
+        let mut posed = base_app();
+        posed.state = state;
+        posed.mascot_epoch = Instant::now() - std::time::Duration::from_millis(at);
+        sections.push((title, render(&posed, 110, 12)));
+    }
+
+    let mut compact = conversation_app();
+    compact.state = RunState::Editing;
+    compact.prompt.clear();
+    compact.cursor = 0;
+    compact.context_window = Some(200_000);
+    compact.context_percent = Some(82.0);
+    crate::status_band::open_compact_confirm(&mut compact);
+    sections.push((
+        "Compact confirmation (band icon) · 110×30",
+        render(&compact, 110, 30),
+    ));
+
+    let mut path = conversation_app();
+    path.band_path_selection = Some("F:/Data/codes/vanora/vanora".to_owned());
+    sections.push(("Path selected on the band · 110×16", render(&path, 110, 16)));
+
     let conversation = conversation_app();
     sections.push((
         "Conversation, running · 110×56",
@@ -391,10 +429,184 @@ fn preview_gallery() {
 
     let mut usage = conversation_app();
     usage.state = RunState::Editing;
-    usage.show_usage = true;
+    usage.show_info_page = true;
     usage.prompt.clear();
     usage.cursor = 0;
     sections.push(("Usage page · 110×30", render(&usage, 110, 30)));
+
+    let mut session = conversation_app();
+    session.state = RunState::Editing;
+    session.prompt.clear();
+    session.cursor = 0;
+    session.context_window = Some(200_000);
+    session.context_percent = Some(39.0);
+    let now = i64::try_from(crate::unix_now_ms() / 1_000).unwrap_or_default();
+    session.plan_quota = Some(vanora_core::PlanQuota {
+        plan: Some("pro".to_owned()),
+        windows: vec![
+            vanora_core::PlanQuotaWindow {
+                used_percent: 38.0,
+                window_minutes: Some(300),
+                resets_at: Some(now + 2 * 3_600 + 14 * 60),
+            },
+            vanora_core::PlanQuotaWindow {
+                used_percent: 74.0,
+                window_minutes: Some(10_080),
+                resets_at: Some(now + 3 * 86_400 + 4 * 3_600),
+            },
+        ],
+    });
+    let mut stats = vanora_core::SessionStatsSnapshot {
+        session_id: Some("0198d2c4-7a1e-7c3b-9f20-5be1c8a04d11".to_owned()),
+        total_messages: 128,
+        user_messages: 42,
+        assistant_messages: 86,
+        tool_calls: 311,
+        tool_results: 309,
+        tokens: vanora_core::SessionStatsTokens {
+            input: 174_600,
+            output: 48_200,
+            cache_read: 2_219_300,
+            cache_write: 18_400,
+            total: 2_460_500,
+        },
+        cost: 3.412,
+        cache_rebilled: 0.21,
+        ..vanora_core::SessionStatsSnapshot::default()
+    };
+    stats
+        .cost_by_model
+        .insert("anthropic/claude-opus-4-5".to_owned(), 3.1);
+    stats.cost_by_model.insert("openai/gpt-5".to_owned(), 0.312);
+    session.open_session_page();
+    session.finish_session_page(
+        Some("Fix the footer layout".to_owned()),
+        Some(PathBuf::from(
+            "~/.vanora/sessions/2026-11/0198d2c4-7a1e-7c3b-9f20-5be1c8a04d11.jsonl",
+        )),
+        Some(stats),
+        None,
+    );
+    sections.push(("/session page · 110×44", render(&session, 110, 44)));
+
+    let mut asking = conversation_app();
+    asking.prompt.clear();
+    asking.cursor = 0;
+    let (id, _) = asking.open_side_question("why did you skip the integration tests?");
+    asking.push_side_question_text(
+        id,
+        "They need a running **Postgres**, and the sandbox blocks the network, so I ran the unit \
+         tests instead",
+    );
+    sections.push((
+        "/btw streaming while the agent works · 110×40",
+        render(&asking, 110, 40),
+    ));
+
+    // An idle conversation whose session kept two earlier side questions.
+    let with_history = || {
+        let mut app = conversation_app();
+        app.state = RunState::Editing;
+        app.prompt.clear();
+        app.cursor = 0;
+        app.load_side_question_history(
+            Some("preview".to_owned()),
+            [
+                (
+                    "why did you skip the integration tests?",
+                    "They need a running Postgres, and the sandbox blocks the network.",
+                    42,
+                ),
+                (
+                    "is the footer change backwards compatible?",
+                    "Yes: the old keys still parse, and the new one is optional.",
+                    14,
+                ),
+            ]
+            .into_iter()
+            .map(
+                |(question, answer, minutes)| vanora_core::SideQuestionRecord {
+                    question: question.to_owned(),
+                    answer: answer.to_owned(),
+                    usage: None,
+                    recorded_at_ms: crate::unix_now_ms().saturating_sub(minutes * 60_000),
+                },
+            )
+            .collect(),
+        );
+        app
+    };
+    let mut answered = with_history();
+    let (id, _) = answered.open_side_question("which files did you change so far?");
+    answered.push_side_question_text(
+        id,
+        "So far I changed three files:\n\n- `src/loader.rs`: reads `config.toml` before the \
+         defaults\n- `src/config.rs`: the new `retries` key\n- `tests/loader.rs`: covers a \
+         missing file\n\nNothing is committed yet.",
+    );
+    answered.finish_side_question(
+        id,
+        Ok(Some(vanora_core::SideAnswer {
+            question: "which files did you change so far?".to_owned(),
+            text: String::new(),
+            usage: Some(vanora_core::ProviderUsage {
+                input_tokens: 2_900,
+                output_tokens: 180,
+                cache_read_tokens: 26_400,
+                total_tokens: 29_480,
+                cost: Some(vanora_core::ProviderUsageCost {
+                    total: 0.0041,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            provider: "anthropic".to_owned(),
+            model: "claude-opus-4-5".to_owned(),
+        })),
+    );
+    sections.push(("/btw answered · 110×36", render(&answered, 110, 36)));
+
+    let mut history = with_history();
+    let (id, _) = history.open_side_question("which files did you change so far?");
+    history.push_side_question_text(id, "So far I changed three files.");
+    history.finish_side_question(
+        id,
+        Ok(Some(vanora_core::SideAnswer {
+            question: "which files did you change so far?".to_owned(),
+            text: String::new(),
+            usage: None,
+            provider: "anthropic".to_owned(),
+            model: "claude-opus-4-5".to_owned(),
+        })),
+    );
+    history.close_side_question();
+    history.open_side_question_picker();
+    sections.push(("/btw history list · 110×36", render(&history, 110, 36)));
+
+    let mut long = with_history();
+    let (id, _) = long.open_side_question("walk me through the retry logic");
+    long.push_side_question_text(
+        id,
+        &(1..=14)
+            .map(|step| format!("{step}. Step {step} of the retry loop, explained in a sentence."))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    long.finish_side_question(
+        id,
+        Ok(Some(vanora_core::SideAnswer {
+            question: "walk me through the retry logic".to_owned(),
+            text: String::new(),
+            usage: None,
+            provider: "anthropic".to_owned(),
+            model: "claude-opus-4-5".to_owned(),
+        })),
+    );
+    long.reopen_side_question(id);
+    sections.push((
+        "/btw long answer, scrollable · 110×32",
+        render(&long, 110, 32),
+    ));
 
     let mut autocomplete = base_app();
     autocomplete.quiet_startup = true;

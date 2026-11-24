@@ -1565,6 +1565,8 @@ fn ctrl_x_copies_the_prompt_selection_when_copy_on_select_is_off() {
     );
 }
 
+// Mouse tracking sequences are written on Unix only; Windows reads the console's mouse input.
+#[cfg(unix)]
 #[test]
 fn mouse_tracking_reports_every_pointer_move_outside_a_multiplexer() {
     assert_eq!(
@@ -1574,11 +1576,13 @@ fn mouse_tracking_reports_every_pointer_move_outside_a_multiplexer() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn mouse_tracking_turns_all_motion_off_on_exit() {
     assert_eq!(MOUSE_TRACKING_OFF, "\x1b[?1003l");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_terminal_multiplexer_keeps_button_mouse_tracking() {
     for (tmux, zellij, sty, term) in [

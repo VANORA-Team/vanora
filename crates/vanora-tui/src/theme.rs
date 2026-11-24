@@ -726,6 +726,18 @@ pub(crate) fn bg(token: &str) -> Style {
     Style::new().bg(color(token).unwrap_or(Color::Reset))
 }
 
+/// A colour written the way a theme file writes one in OKHSL (`okhsl(232 45% 54%)`), fixed
+/// rather than taken from the active theme: for brand colours that look the same whatever theme
+/// or terminal palette is in use.
+pub(crate) fn fixed_color(spec: &str) -> Option<Color> {
+    parse_okhsl(spec).ok().and_then(TerminalColor::cell_color)
+}
+
+/// Whether the active theme is drawn on a light background.
+pub(crate) fn is_light() -> bool {
+    manager_read().active.appearance == Appearance::Light
+}
+
 fn active_color(token: &str) -> TerminalColor {
     manager_read()
         .active

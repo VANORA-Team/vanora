@@ -797,6 +797,79 @@ impl AgentSession {
         self.provider.plan_quota_fetch()
     }
 
+    /// What a side question (`/btw`) needs to ask about this conversation, captured now and
+    /// usable while a turn runs: the session's model, and the system prompt and tools its
+    /// requests carry, so the question reuses the conversation's cached prompt.
+    pub fn side_question_source(&self) -> Result<SideQuestionSource> {
+        // A prompt stores its system prompt with what plugins appended; until one has run, the
+        // stored prompt is the bare base, so the skills and the subagent catalog are added here.
+        let with_skills = self.system_prompt_with_skills();
+        let base = if self.subagent_config.system_prompt.starts_with(&with_skills) {
+            self.subagent_config.system_prompt.clone()
+        } else {
+            with_skills
+        };
+        let mut system_prompt = active_system_prompt(&base, &self.permission);
+        if let Some(goal) = self.goal.active() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&crate::goal::goal_context(goal));
+        }
+        let tools = agent::current_model_tool_specs(
+            &self.messages,
+            &self.mcp,
+            Some(self.plugins.as_ref()),
+            self.tool_allowlist.as_ref(),
+            self.subagent_config.codemode_mode,
+            self.subagent_config.codemode_inline_budget,
+            self.session_search_enabled && self.persistence.is_some(),
+        )?;
+        let reader = self
+            .session_read_handle()
+            .context("the session has no reader for its conversation")?;
+        Ok(SideQuestionSource {
+            provider: self.provider.clone(),
+            system_prompt,
+            tools,
+            request_options: self.request_options.clone(),
+            reader,
+        })
+    }
+
+    /// Records an answered side question beside the conversation: its tokens count toward the
+    /// session's usage and spend, and its text is kept for `/btw`'s history. No request sends it
+    /// to the model.
+    pub fn record_side_question(&mut self, answer: &SideAnswer) -> Result<()> {
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            crate::session_read::MODEL_USAGE_ENTRY_KIND,
+            serde_json::json!({
+                "provider": answer.provider,
+                "modelId": answer.model,
+                "reason": crate::side_question::SIDE_QUESTION_USAGE_REASON,
+                "usage": answer.usage,
+                "question": answer.question,
+                "answer": answer.text,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// The side questions this session recorded on its active branch, oldest first.
+    pub fn side_question_history(&self) -> Vec<SideQuestionRecord> {
+        let snapshot = match &self.persistence {
+            Some(persistence) => persistence.snapshot(&self.read_snapshot).ok(),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            self.read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
+        crate::side_question::side_question_history(&snapshot)
+    }
+
     /// Session statistics with the current context estimate attached.
     pub fn session_stats(&self) -> SessionStatsSnapshot {
         let (snapshot, session_id) = match &self.persistence {

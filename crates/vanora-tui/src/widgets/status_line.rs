@@ -252,7 +252,7 @@ pub(crate) fn display_path(root: Option<&Path>) -> String {
 
 /// `path` without the `\\?\` prefix a canonicalized Windows path carries (`\\?\UNC\` becomes
 /// `\\`), which only tells Windows APIs to skip path parsing and means nothing to the reader.
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))
@@ -542,17 +542,27 @@ fn group_width(segments: &[Segment], separator: &str) -> usize {
     2 + separators + segments.iter().map(Segment::width).sum::<usize>()
 }
 
-/// The context gauge for a gap of `width` columns.
-fn gauge_spans(app: &App, width: usize) -> Vec<Span<'static>> {
+/// The compaction icon after the window size: in the accent while automatic compaction is on, dim
+/// while it is off. Either way a click on it offers to compact now.
+fn compact_icon(app: &App) -> Span<'static> {
+    let token = if app.auto_compaction_enabled {
+        "accent"
+    } else {
+        "dim"
+    };
+    text::span(theme::fg(token), format!(" {AUTO_ICON}"))
+}
+
+/// The context gauge for a gap of `width` columns, and the column of its compaction icon from the
+/// gauge's start, when it has room for one.
+fn gauge_spans(app: &App, width: usize) -> (Vec<Span<'static>>, Option<usize>) {
     if width == 0 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let window = app.context_window.unwrap_or(0);
-    let window_label = if app.auto_compaction_enabled {
-        format!(" {} {AUTO_ICON}", format_token_count(window))
-    } else {
-        format!(" {}", format_token_count(window))
-    };
+    let window_label = format!(" {}", format_token_count(window));
+    let icon = compact_icon(app);
+    let icon_width = display_width(&icon.content);
     let percent = app.context_percent;
     let percent_label = match percent {
         Some(percent) => format!(" {percent:.0}% "),
@@ -569,33 +579,118 @@ fn gauge_spans(app: &App, width: usize) -> Vec<Span<'static>> {
         Some(percent) if percent > 70.0 => fill_token,
         _ => "muted",
     });
-    let fixed = display_width(&percent_label) + display_width(&window_label);
+    let fixed = display_width(&percent_label) + display_width(&window_label) + icon_width;
     if width < MIN_GAUGE_WIDTH || width < fixed + 4 {
-        // Too narrow for a rule: the bare numbers, right-aligned in the gap.
+        // Too narrow for a rule: the bare numbers, right-aligned in the gap, the icon after them
+        // while it fits.
         let compact = match percent {
             Some(percent) => format!("{percent:.0}%/{}", format_token_count(window)),
             None => format!("?/{}", format_token_count(window)),
         };
-        if display_width(&compact) + 1 > width {
-            return vec![text::plain(" ".repeat(width))];
+        let compact_width = display_width(&compact);
+        if compact_width + icon_width < width {
+            return (
+                vec![
+                    text::plain(" ".repeat(width - compact_width - icon_width - 1)),
+                    text::span(label_style, compact),
+                    icon,
+                    text::plain(" "),
+                ],
+                Some(width - 2),
+            );
         }
-        return vec![
-            text::plain(" ".repeat(width - display_width(&compact) - 1)),
-            text::span(label_style, compact),
-            text::plain(" "),
-        ];
+        if compact_width + 1 > width {
+            return (vec![text::plain(" ".repeat(width))], None);
+        }
+        return (
+            vec![
+                text::plain(" ".repeat(width - compact_width - 1)),
+                text::span(label_style, compact),
+                text::plain(" "),
+            ],
+            None,
+        );
     }
     let rule = width - fixed;
     let used = percent.map_or(0, |percent| {
         ((rule as f64) * (percent / 100.0).clamp(0.0, 1.0)).round() as usize
     });
     let used = used.min(rule);
-    vec![
-        text::span(fill, GAUGE_USED.repeat(used)),
-        text::span(label_style, percent_label),
-        text::span(free, GAUGE_FREE.repeat(rule - used)),
-        text::span(theme::fg("dim"), window_label),
-    ]
+    (
+        vec![
+            text::span(fill, GAUGE_USED.repeat(used)),
+            text::span(label_style, percent_label),
+            text::span(free, GAUGE_FREE.repeat(rule - used)),
+            text::span(theme::fg("dim"), window_label),
+            icon,
+        ],
+        Some(width - 1),
+    )
+}
+
+/// What a click on the status band can land on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BandTarget {
+    /// The model: opens the model picker, as `/model` does.
+    Model,
+    /// The working directory: selects it to copy.
+    Path,
+    /// The compaction icon after the context size: asks whether to compact now.
+    Compact,
+    /// The cache hit rate: opens the session details, as `/session` does.
+    Cache,
+    /// The token speed: opens the speed picker, when the model has speeds to pick from.
+    Speed,
+    /// The plan quota: shows the plan's next window.
+    Quota,
+}
+
+/// One click target on the band: its first and last column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BandHit {
+    pub(crate) target: BandTarget,
+    pub(crate) start: u16,
+    pub(crate) end: u16,
+}
+
+/// The click target a segment of `kind` is, when it is one.
+fn band_target(kind: SegmentKind) -> Option<BandTarget> {
+    match kind {
+        SegmentKind::Model => Some(BandTarget::Model),
+        SegmentKind::Path => Some(BandTarget::Path),
+        SegmentKind::Cache => Some(BandTarget::Cache),
+        SegmentKind::Speed => Some(BandTarget::Speed),
+        SegmentKind::Quota => Some(BandTarget::Quota),
+        SegmentKind::Mark | SegmentKind::Git | SegmentKind::Runs | SegmentKind::Cost => None,
+    }
+}
+
+/// The click targets among `segments`, laid out the way [`group_spans`] lays them out from
+/// column `group_start`.
+fn segment_hits(segments: &[Segment], separator: &str, group_start: usize) -> Vec<BandHit> {
+    let column = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
+    // The group opens with a space.
+    let mut start = group_start + 1;
+    let mut hits = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            start += if segments[index - 1].kind == SegmentKind::Mark {
+                1
+            } else {
+                display_width(separator) + 2
+            };
+        }
+        let width = segment.width();
+        if let Some(target) = band_target(segment.kind).filter(|_| width > 0) {
+            hits.push(BandHit {
+                target,
+                start: column(start),
+                end: column(start + width - 1),
+            });
+        }
+        start += width;
+    }
+    hits
 }
 
 /// The status band for `app` at `width` columns; the frame paints [`status_band_layout`], which
@@ -605,11 +700,34 @@ pub(crate) fn status_band(app: &App, context: &BandContext<'_>, width: usize) ->
     status_band_layout(app, context, width).line
 }
 
-/// The status band and the columns of its plan quota segment, which a click cycles.
+/// The status band and the columns a click on it can land on.
 pub(crate) struct StatusBand {
     pub(crate) line: Line<'static>,
-    /// The first and last column of the plan quota segment, when the band shows one.
-    pub(crate) quota_columns: Option<(u16, u16)>,
+    pub(crate) hits: Vec<BandHit>,
+}
+
+impl StatusBand {
+    /// The target under `column`, when there is one.
+    #[cfg(test)]
+    pub(crate) fn target_at(&self, column: u16) -> Option<BandTarget> {
+        band_target_at(&self.hits, column)
+    }
+
+    /// The columns of `target`, when the band shows it.
+    #[cfg(test)]
+    pub(crate) fn columns(&self, target: BandTarget) -> Option<(u16, u16)> {
+        self.hits
+            .iter()
+            .find(|hit| hit.target == target)
+            .map(|hit| (hit.start, hit.end))
+    }
+}
+
+/// The target of `hits` under `column`.
+pub(crate) fn band_target_at(hits: &[BandHit], column: u16) -> Option<BandTarget> {
+    hits.iter()
+        .find(|hit| (hit.start..=hit.end).contains(&column))
+        .map(|hit| hit.target)
 }
 
 /// [`status_band`] with the columns a click on the band can land on.
@@ -617,7 +735,7 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
     if width == 0 {
         return StatusBand {
             line: Line::default(),
-            quota_columns: None,
+            hits: Vec::new(),
         };
     }
     let symbols = symbols();
@@ -630,13 +748,20 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
     let round_close = cap_style.and(symbols.round_close);
 
     let mut path = display_path(context.root);
+    // A selected path is highlighted the way a transcript selection is, until it is copied or
+    // another press drops it.
+    let path_style = if app.band_path_selection.is_some() {
+        surface.patch(theme::selection_style())
+    } else {
+        surface.patch(theme::fg("text"))
+    };
     let mut left = vec![mark_segment(app, surface)];
     let model_index = left.len();
     left.push(model_segment(app, surface, true, width));
     let path_index = left.len();
     left.push(Segment::new(
         SegmentKind::Path,
-        vec![text::span(surface.patch(theme::fg("text")), path.clone())],
+        vec![text::span(path_style, path.clone())],
     ));
     if let Some(branch) = context.git_branch {
         left.push(Segment::new(
@@ -678,7 +803,7 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
             .iter_mut()
             .find(|segment| segment.kind == SegmentKind::Path)
         {
-            segment.spans = vec![text::span(surface.patch(theme::fg("text")), path.clone())];
+            segment.spans = vec![text::span(path_style, path.clone())];
         }
         true
     };
@@ -715,6 +840,11 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
     if let (Some(open), Some(cap)) = (round_open, cap_style) {
         spans.push(text::span(cap, open));
     }
+    let mut hits = segment_hits(
+        &left,
+        symbols.left_separator,
+        text::line_width(&text::line(spans.clone())),
+    );
     spans.extend(group_spans(&left, symbols.left_separator, surface));
     if let Some(cap) = cap_style {
         spans.push(text::span(cap, symbols.left_cap));
@@ -723,38 +853,37 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
     let gap = width.saturating_sub(used);
     if gap >= 2 {
         spans.push(text::plain(" "));
-        spans.extend(gauge_spans(app, gap - 2));
+        let gauge_start = text::line_width(&text::line(spans.clone()));
+        let (gauge, icon) = gauge_spans(app, gap - 2);
+        spans.extend(gauge);
+        if let Some(offset) = icon {
+            let column = u16::try_from(gauge_start + offset).unwrap_or(u16::MAX);
+            hits.push(BandHit {
+                target: BandTarget::Compact,
+                start: column,
+                end: column,
+            });
+        }
         spans.push(text::plain(" "));
     } else {
         spans.push(text::plain(" ".repeat(gap)));
     }
-    let mut quota_columns = None;
     if !right.is_empty() {
         if let Some(cap) = cap_style {
             spans.push(text::span(cap, symbols.right_cap));
         }
-        // The right group opens with a space, and a separator with a space on either side parts
-        // its segments; the quota segment starts after the ones before it.
         let group_start = text::line_width(&text::line(spans.clone()));
-        let separator = display_width(symbols.right_separator) + 2;
-        if let Some(index) = right
-            .iter()
-            .position(|segment| segment.kind == SegmentKind::Quota)
-        {
-            let before = right[..index].iter().map(Segment::width).sum::<usize>();
-            let start = group_start + 1 + before + index * separator;
-            let end = start + right[index].width().saturating_sub(1);
-            let column = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
-            quota_columns = (end < width).then(|| (column(start), column(end)));
-        }
+        hits.extend(segment_hits(&right, symbols.right_separator, group_start));
         spans.extend(group_spans(&right, symbols.right_separator, surface));
         if let (Some(close), Some(cap)) = (round_close, cap_style) {
             spans.push(text::span(cap, close));
         }
     }
+    // A target the clip cut off is no target.
+    hits.retain(|hit| usize::from(hit.end) < width);
     StatusBand {
         line: text::clip(text::line(spans), u16::try_from(width).unwrap_or(u16::MAX)),
-        quota_columns,
+        hits,
     }
 }
 
@@ -818,11 +947,17 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
                 .first()
                 .cloned();
             if let Some(key) = key {
+                // An open `/btw` card takes the key first, so the row says what it does now.
+                let action = if app.shown_side_question().is_some() {
+                    " to close btw"
+                } else {
+                    " to interrupt"
+                };
                 left.push(text::span(theme::fg("dim"), " · "));
                 left.push(text::span(theme::fg("muted"), key.to_lowercase()));
                 left.push(text::span(
                     theme::fg("dim").add_modifier(Modifier::ITALIC),
-                    " to interrupt",
+                    action,
                 ));
             }
         }
@@ -1028,7 +1163,9 @@ mod tests {
             sidebar_visible: false,
         };
         let band = status_band_layout(&app, &context, 120);
-        let (start, end) = band.quota_columns.expect("the quota is a click target");
+        let (start, end) = band
+            .columns(BandTarget::Quota)
+            .expect("the quota is a click target");
         let text = crate::line_text(&band.line);
         assert_eq!(
             crate::slice_display_columns(&text, usize::from(start), usize::from(end)),
@@ -1056,10 +1193,61 @@ mod tests {
 
         app.plan_quota = None;
         assert_eq!(
-            status_band_layout(&app, &context, 120).quota_columns,
+            status_band_layout(&app, &context, 120).columns(BandTarget::Quota),
             None,
             "the spend is no click target"
         );
+    }
+
+    #[test]
+    fn every_band_target_covers_the_text_it_names() {
+        init_test_theme();
+        let mut app = usage_app();
+        app.context_window = Some(200_000);
+        app.context_percent = Some(39.0);
+        app.auto_compaction_enabled = true;
+        let context = BandContext {
+            root: Some(Path::new("/work/vanora")),
+            git_branch: Some("main"),
+            sidebar_visible: false,
+        };
+        let band = status_band_layout(&app, &context, 140);
+        let text = crate::line_text(&band.line);
+        let covered = |target| {
+            let (start, end) = band
+                .columns(target)
+                .unwrap_or_else(|| panic!("{target:?} is a target in {text:?}"));
+            crate::slice_display_columns(&text, usize::from(start), usize::from(end))
+        };
+        assert!(
+            covered(BandTarget::Model).contains("claude-opus"),
+            "{text:?}"
+        );
+        assert_eq!(covered(BandTarget::Path), "/work/vanora");
+        assert_eq!(covered(BandTarget::Compact), AUTO_ICON);
+        assert!(covered(BandTarget::Cache).starts_with("cache "), "{text:?}");
+        assert!(
+            covered(BandTarget::Speed).starts_with(SPEED_ICON),
+            "{text:?}"
+        );
+        let (start, _) = band.columns(BandTarget::Compact).unwrap();
+        assert_eq!(band.target_at(start), Some(BandTarget::Compact));
+        assert_eq!(band.target_at(0), None, "the activity mark is no target");
+
+        // The icon stays while automatic compaction is off, so compaction is a click away.
+        app.auto_compaction_enabled = false;
+        let band = status_band_layout(&app, &context, 140);
+        assert!(band.columns(BandTarget::Compact).is_some());
+        // A narrow band keeps the icon after the bare numbers.
+        let band = status_band_layout(&app, &context, 60);
+        let text = crate::line_text(&band.line);
+        if let Some((start, end)) = band.columns(BandTarget::Compact) {
+            assert_eq!(
+                crate::slice_display_columns(&text, usize::from(start), usize::from(end)),
+                AUTO_ICON,
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

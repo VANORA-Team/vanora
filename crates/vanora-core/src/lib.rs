@@ -48,6 +48,7 @@ pub mod session_rpc;
 mod session_search;
 mod session_tree;
 mod settings;
+mod side_question;
 mod skills;
 pub mod subagent_request;
 pub mod subagent_runtime;
@@ -191,6 +192,7 @@ pub use settings::{
     read_model_thinking_levels_at, read_preferred_transport_at, read_settings_value_at,
     set_settings_value_at, user_settings_path,
 };
+pub use side_question::{SideAnswer, SideQuestionRecord, SideQuestionSource};
 pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentContext, SubagentInvocation, SubagentTask,
