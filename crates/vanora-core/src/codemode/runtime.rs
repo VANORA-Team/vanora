@@ -385,32 +385,37 @@ async fn authorize_action(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<()> {
+    if permissions.approval_lifetime.is_cancelled() {
+        bail!("the session's permission settings changed");
+    }
     let permission_call = PermissionCall::new(tool_name, &input);
     let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
         DecisionAction::Allow => return Ok(()),
         DecisionAction::Deny => bail!("{}", decision.reason),
-        DecisionAction::Ask => {}
-        DecisionAction::Review => {
-            // Foreground CodeMode cells receive the session reviewer. The
-            // background cell path passes `None` because its `'static` task
-            // cannot hold the session's borrowed reviewer, so a review there
-            // falls back to human approval and fails closed without a frontend.
-            if let Some(reviewer) = reviewer {
-                let request =
-                    ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
-                match reviewer.review(&request).await {
-                    ReviewDecision::Allow => return Ok(()),
-                    ReviewDecision::Ask => {}
-                    ReviewDecision::Deny => bail!("automatic review denied the tool call"),
-                }
-            }
-        }
+        DecisionAction::Ask | DecisionAction::Review => {}
     }
     if permissions.rules.ask_match(&permission_call).is_none()
         && session_allowed_tools.contains(permission_key)
     {
         return Ok(());
+    }
+    if decision.action == DecisionAction::Review
+        && let Some(reviewer) = reviewer
+    {
+        let request = ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
+        let review = tokio::select! {
+            biased;
+            _ = permissions.approval_lifetime.cancelled() => {
+                bail!("the session's permission settings changed");
+            }
+            review = reviewer.review(&request) => review,
+        };
+        match review {
+            ReviewDecision::Allow => return Ok(()),
+            ReviewDecision::Ask => {}
+            ReviewDecision::Deny => bail!("automatic review denied the tool call"),
+        }
     }
     let interaction = interaction.ok_or_else(|| {
         anyhow::anyhow!(
@@ -421,6 +426,9 @@ async fn authorize_action(
     let response = tokio::select! {
         biased;
         _ = cancellation.cancelled() => bail!("Operation aborted"),
+        _ = permissions.approval_lifetime.cancelled() => {
+            bail!("the session's permission settings changed");
+        }
         response = interaction.request(InteractionKind::Permission {
             tool_name: tool_name.to_owned(),
             input,
@@ -450,9 +458,11 @@ async fn authorize_action(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authorize_model_call(
     operation: &str,
     arguments: &Value,
+    root: &std::path::Path,
     permissions: &SessionPermissions,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -472,9 +482,18 @@ async fn authorize_model_call(
         "operation": operation,
         "model": model,
     });
+    let tool = format!("models.{operation}");
+    let key = tools::grant_key(
+        "exact",
+        &tool,
+        root,
+        permissions,
+        Boundary::OutsideSandbox,
+        arguments,
+    );
     authorize_action(
-        &format!("models.{operation}"),
-        &format!("models.{operation}"),
+        &key,
+        &tool,
         input,
         permissions,
         Boundary::OutsideSandbox,
@@ -1080,6 +1099,9 @@ async fn consume_cell_outcome(
             return error_result(format!("could not emit CodeMode output: {error:#}"));
         }
     }
+    if permissions.approval_lifetime.is_cancelled() {
+        return result;
+    }
     session_allowed_tools.extend(grants);
 
     let next_goal = match goal_update {
@@ -1253,10 +1275,16 @@ async fn run_cell<S: CellEventSink>(
     let mut model_running: FuturesUnordered<ModelCallFuture<'_>> = FuturesUnordered::new();
     let mut model_call_count = 0usize;
     let mut model_usage: Option<ProviderUsage> = None;
+    let approval_lifetime = job.permissions.approval_lifetime.clone();
 
     let response = loop {
         tokio::select! {
             biased;
+            _ = approval_lifetime.cancelled() => {
+                job.cancellation.cancel();
+                stop_runtime(&runtime_stopped, &mut stop_sender);
+                break Err(ScriptFailure::Sandbox("the session's permission settings changed".to_owned()));
+            }
             output = output_receiver.recv(), if output_receiver_open => {
                 match output {
                     Some(output) => {
@@ -1355,6 +1383,7 @@ async fn run_cell<S: CellEventSink>(
                     if let Err(error) = authorize_model_call(
                         &model.operation,
                         &model.arguments,
+                        &job.root,
                         &job.permissions,
                         job.interaction.as_ref(),
                         &mut job.session_allowed_tools,
@@ -1493,10 +1522,7 @@ async fn run_cell<S: CellEventSink>(
                         let config = job.subagent_config.clone();
                         let background = job.background_subagents.clone();
                         let cancellation = job.cancellation.clone();
-                        let subagent_permission = crate::tools::ChildPermission {
-                            axes: job.permissions.effective_axes(),
-                            rules: job.permissions.rules.clone(),
-                        };
+                        let subagent_permission = crate::tools::ChildPermission::inherit(&job.permissions);
                         subagent_running.push(Box::pin(async move {
                             let (result, grants) = tools::execute_subagent_nested(
                                 call,

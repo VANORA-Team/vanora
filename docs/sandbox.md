@@ -44,6 +44,12 @@ permission settings, confinement, and escalation scope. The frontend shows
 the words to be approved. Compound commands and explicit ask rules keep
 their usual approval behavior.
 
+Session approvals expire when effective permissions change, plan mode is
+entered or left, or the workspace or command executor is replaced. Reapplying
+the same permissions keeps approvals. Resuming a saved session starts with a
+fresh approval lifetime. Background scripts started under previous
+permissions cannot reuse their approvals or apply pending script effects.
+
 The `/permissions` presets expand into both axes and the automatic-review flag:
 
 | Preset | Sandbox mode | Approval policy | Automatic review |

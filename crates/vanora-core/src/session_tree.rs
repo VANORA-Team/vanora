@@ -423,7 +423,8 @@ impl AgentSession {
         self.sync_command_executor();
         self.codemode_store.clear();
         self.codemode_cells.clear();
-        self.session_allowed_tools.clear();
+        self.permission
+            .revoke_session_grants(&mut self.session_allowed_tools);
         self.invalidate_context_usage();
         *self
             .read_snapshot
@@ -577,7 +578,8 @@ impl AgentSession {
             reserve_tokens: settings.compaction_reserve_tokens,
             keep_recent_tokens: settings.compaction_keep_recent_tokens,
         };
-        self.session_allowed_tools.clear();
+        self.permission
+            .revoke_session_grants(&mut self.session_allowed_tools);
         self.pending_switch.take();
         self.queue.clear_queue();
         self.queue.restore_modes(settings);

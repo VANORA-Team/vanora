@@ -738,6 +738,51 @@ module.exports = function (vanora) {
         );
     }
 
+    #[test]
+    fn permission_grants_survive_no_ops_and_expire_on_effective_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::ReadOnly);
+        let mut session = AgentSession::new(config).unwrap();
+        let axes = session.permission_axes();
+        let outside_plan = session.permission.approval_lifetime.clone();
+        session.session_allowed_tools.insert("approved".to_owned());
+
+        session.set_permission_axes(axes).unwrap();
+        session
+            .apply_plan_action(&json!({"action": "off"}))
+            .unwrap();
+        assert!(!outside_plan.is_cancelled());
+        assert!(session.session_allowed_tools.contains("approved"));
+
+        session.apply_plan_action(&json!({"action": "on"})).unwrap();
+        assert_eq!(session.permission_axes(), axes);
+        assert!(outside_plan.is_cancelled());
+        assert!(session.session_allowed_tools.is_empty());
+
+        let in_plan = session.permission.approval_lifetime.clone();
+        session
+            .session_allowed_tools
+            .insert("another approval".to_owned());
+        session
+            .apply_plan_action(&json!({"action": "on", "plan": "inspect"}))
+            .unwrap();
+        assert!(!in_plan.is_cancelled());
+        assert!(session.session_allowed_tools.contains("another approval"));
+
+        let changed = crate::permissions::PermissionAxes {
+            approval: crate::permissions::ApprovalPolicy::Never,
+            ..axes
+        };
+        session.set_permission_axes(changed).unwrap();
+        assert!(in_plan.is_cancelled());
+        assert!(session.session_allowed_tools.is_empty());
+
+        session.set_permission_axes(axes).unwrap();
+        assert!(session.session_allowed_tools.is_empty());
+        assert!(!session.permission.approval_lifetime.is_cancelled());
+    }
+
     #[tokio::test]
     async fn workspace_write_with_never_axes_denies_an_outside_write_without_a_prompt() {
         let directory = tempfile::tempdir().unwrap();

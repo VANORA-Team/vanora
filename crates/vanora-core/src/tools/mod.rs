@@ -1009,12 +1009,15 @@ where
             };
             match decision {
                 PlanDecision::Execute => {
+                    let previous = permissions.clone();
                     permissions.leave_plan();
                     if let Err(error) = persist_plan(&permissions.plan) {
+                        *permissions = previous;
                         return error_result(format!(
                             "tool error: could not persist plan state: {error:#}"
                         ));
                     }
+                    permissions.revoke_session_grants(session_allowed_tools);
                     return finalize_tool_result(ToolResult::text(
                         "Plan approved. Plan mode is off; continue with the work.".to_owned(),
                         false,
@@ -1210,10 +1213,7 @@ where
                 root,
                 workspace,
                 command_executor,
-                ChildPermission {
-                    axes: permissions.effective_axes(),
-                    rules: permissions.rules.clone(),
-                },
+                ChildPermission::inherit(permissions),
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1235,10 +1235,7 @@ where
                 root,
                 workspace,
                 command_executor,
-                ChildPermission {
-                    axes: permissions.effective_axes(),
-                    rules: permissions.rules.clone(),
-                },
+                ChildPermission::inherit(permissions),
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1260,10 +1257,7 @@ where
                 root,
                 workspace,
                 command_executor,
-                ChildPermission {
-                    axes: permissions.effective_axes(),
-                    rules: permissions.rules.clone(),
-                },
+                ChildPermission::inherit(permissions),
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1324,10 +1318,7 @@ where
                 root,
                 workspace,
                 command_executor,
-                ChildPermission {
-                    axes: permissions.effective_axes(),
-                    rules: permissions.rules.clone(),
-                },
+                ChildPermission::inherit(permissions),
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1349,10 +1340,7 @@ where
                 root,
                 workspace,
                 command_executor,
-                ChildPermission {
-                    axes: permissions.effective_axes(),
-                    rules: permissions.rules.clone(),
-                },
+                ChildPermission::inherit(permissions),
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1374,10 +1362,7 @@ where
                 root,
                 workspace,
                 command_executor,
-                ChildPermission {
-                    axes: permissions.effective_axes(),
-                    rules: permissions.rules.clone(),
-                },
+                ChildPermission::inherit(permissions),
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1557,6 +1542,11 @@ pub(crate) async fn execute_parallel_tool(
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> ToolResult {
+    if authorized.approval_lifetime.is_cancelled() {
+        return error_result(
+            "tool permission error: the session's permission settings changed".to_owned(),
+        );
+    }
     let call = authorized.call();
     if let Some(message) = call.arguments_error_message() {
         return error_result(message);
@@ -1837,6 +1827,7 @@ async fn dispatch_stateless(
 /// require it before any tool can run.
 pub(crate) struct AuthorizedCall {
     call: ToolCall,
+    approval_lifetime: CancellationToken,
 }
 
 impl AuthorizedCall {
@@ -1858,6 +1849,35 @@ pub(crate) async fn authorize(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<AuthorizedCall> {
+    let approval_lifetime = permissions.approval_lifetime.clone();
+    tokio::select! {
+        biased;
+        _ = approval_lifetime.cancelled() => bail!("the session's permission settings changed"),
+        result = authorize_current(
+            call,
+            root,
+            permissions,
+            interaction,
+            session_allowed_tools,
+            cancellation,
+            reviewer,
+        ) => result?,
+    }
+    Ok(AuthorizedCall {
+        call: call.clone(),
+        approval_lifetime,
+    })
+}
+
+async fn authorize_current(
+    call: &ToolCall,
+    root: &Path,
+    permissions: &SessionPermissions,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
+    reviewer: Option<&dyn AutoReviewer>,
+) -> Result<()> {
     if call.input.get("sandboxPermissions").is_some()
         && matches!(call.name.as_str(), "bash" | "process")
     {
@@ -1871,7 +1891,7 @@ pub(crate) async fn authorize(
         if !permissions.plan.is_active() {
             bail!("exit_plan_mode is only available while plan mode is active");
         }
-        return Ok(AuthorizedCall { call: call.clone() });
+        return Ok(());
     }
     // CodeMode gates every nested tool, model call, and store write with this
     // same permission state, so the outer script container itself is not a
@@ -1897,14 +1917,14 @@ pub(crate) async fn authorize(
             )
             .await;
         }
-        return Ok(AuthorizedCall { call: call.clone() });
+        return Ok(());
     }
 
     let permission_call = PermissionCall::new(&call.name, &call.input);
     let boundary = permission_boundary(call, permissions);
     let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
-        DecisionAction::Allow => return Ok(AuthorizedCall { call: call.clone() }),
+        DecisionAction::Allow => return Ok(()),
         DecisionAction::Deny => bail!("{}", decision.reason),
         DecisionAction::Ask | DecisionAction::Review => {}
     }
@@ -1920,7 +1940,7 @@ pub(crate) async fn authorize(
                 .as_ref()
                 .is_some_and(|scope| scope.is_granted(session_allowed_tools))
         {
-            return Ok(AuthorizedCall { call: call.clone() });
+            return Ok(());
         }
         prefix = scope.and_then(|scope| scope.proposed_grant(&call.input));
     }
@@ -1930,7 +1950,7 @@ pub(crate) async fn authorize(
     {
         let request = ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
         match reviewer.review(&request).await {
-            ReviewDecision::Allow => return Ok(AuthorizedCall { call: call.clone() }),
+            ReviewDecision::Allow => return Ok(()),
             ReviewDecision::Ask => {}
             ReviewDecision::Deny => bail!("automatic review denied the tool call"),
         }
@@ -2026,7 +2046,7 @@ async fn request_permission(
     cancellation: &CancellationToken,
     reason: &str,
     prefix: Option<ProposedExecGrant>,
-) -> Result<AuthorizedCall> {
+) -> Result<()> {
     let interaction = interaction.ok_or_else(|| {
         anyhow::anyhow!(
             "tool {:?} requires permission ({reason}), but no interaction frontend is connected",
@@ -2050,17 +2070,15 @@ async fn request_permission(
     .context("permission request failed; refusing to run the tool")?;
 
     match response {
-        InteractionResponse::Permission(PermissionDecision::AllowOnce) => {
-            Ok(AuthorizedCall { call: call.clone() })
-        }
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
             session_allowed_tools.insert(permission_key.to_owned());
-            Ok(AuthorizedCall { call: call.clone() })
+            Ok(())
         }
         InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
             let grant = prefix.context("this approval did not offer a command prefix")?;
             session_allowed_tools.insert(grant.key);
-            Ok(AuthorizedCall { call: call.clone() })
+            Ok(())
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
             format!("user denied permission to run tool {:?}", call.name),
@@ -2224,7 +2242,7 @@ fn session_permission_key(
     grant_key("exact", &call.name, root, permissions, boundary, &input)
 }
 
-fn grant_key(
+pub(crate) fn grant_key(
     kind: &str,
     tool: &str,
     root: &Path,
@@ -2486,8 +2504,19 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
 /// sandbox but somebody else's policy.
 #[derive(Clone)]
 pub(crate) struct ChildPermission {
-    pub axes: crate::permissions::PermissionAxes,
-    pub rules: PermissionRules,
+    axes: crate::permissions::PermissionAxes,
+    rules: PermissionRules,
+    approval_lifetime: CancellationToken,
+}
+
+impl ChildPermission {
+    pub(crate) fn inherit(permissions: &SessionPermissions) -> Self {
+        Self {
+            axes: permissions.effective_axes(),
+            rules: permissions.rules.clone(),
+            approval_lifetime: permissions.approval_lifetime.clone(),
+        }
+    }
 }
 
 /// A child's permissions: the parent's axes and rules, with `sandbox_active`
@@ -2496,11 +2525,13 @@ fn child_session_permissions(
     permission: &ChildPermission,
     command_executor: &dyn ToolCommandExecutor,
 ) -> SessionPermissions {
-    SessionPermissions::from_axes(
+    let mut child = SessionPermissions::from_axes(
         permission.axes,
         permission.rules.clone(),
         command_executor.confinement().is_sandboxed(),
-    )
+    );
+    child.approval_lifetime = permission.approval_lifetime.clone();
+    child
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2516,6 +2547,9 @@ async fn run_subagents(
     background_subagents: Option<&BackgroundSubagentManager>,
     cancellation: &CancellationToken,
 ) -> Result<(String, bool)> {
+    if permission.approval_lifetime.is_cancelled() {
+        bail!("the session's permission settings changed");
+    }
     let action = input.get("action").and_then(Value::as_str);
     match action {
         Some("list") => return list_subagents(input, config),
@@ -5149,6 +5183,7 @@ mod tool_alignment_tests {
             axes,
             rules: PermissionRules::from_json(r#"{"allow": ["Bash(make:*)"]}"#)
                 .expect("permission rules"),
+            approval_lifetime: CancellationToken::new(),
         };
         let make = json!({"command": "make test"});
 
@@ -5651,7 +5686,7 @@ mod tool_alignment_tests {
     }
 
     #[tokio::test]
-    async fn exact_session_grant_binds_working_directory_and_execution_boundary() {
+    async fn permission_grant_exact_binds_working_directory_and_execution_boundary() {
         let mut permissions = test_permissions(PermissionMode::Ask);
         let call = tool_call("bash", json!({"command": "echo approved"}));
         let mut allowed = HashSet::from([session_permission_key(
@@ -5701,6 +5736,40 @@ mod tool_alignment_tests {
                 .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn permission_grant_revocation_cancels_a_pending_approval_on_an_old_snapshot() {
+        let mut current = test_permissions(PermissionMode::Ask);
+        let mut snapshot = current.clone();
+        let call = tool_call("bash", json!({"command": "echo waiting"}));
+        let (interaction, mut receiver) = InteractionClient::channel();
+        let cancellation = CancellationToken::new();
+        let mut old_grants = HashSet::new();
+        {
+            let approval = authorize(
+                &call,
+                Path::new("."),
+                &mut snapshot,
+                Some(&interaction),
+                &mut old_grants,
+                &cancellation,
+                None,
+            );
+            tokio::pin!(approval);
+            let pending = tokio::select! {
+                event = receiver.recv() => event,
+                _ = &mut approval => panic!("approval finished before the user responded"),
+            };
+            assert!(matches!(pending, Some(InteractionEvent::Request(_))));
+            current.revoke_session_grants(&mut HashSet::new());
+            let error = approval.await.err().expect("stale approval was accepted");
+            assert!(
+                error.to_string().contains("permission settings changed"),
+                "{error:#}"
+            );
+        }
+        assert!(old_grants.is_empty());
     }
 }
 
@@ -6089,6 +6158,7 @@ mod subagent_sync_tests {
             super::ChildPermission {
                 axes: crate::permissions::PermissionPreset::FullAccess.axes(),
                 rules: PermissionRules::empty(),
+                approval_lifetime: CancellationToken::new(),
             },
             None,
             &mut HashSet::new(),

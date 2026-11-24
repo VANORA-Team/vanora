@@ -11,6 +11,7 @@
 //! `<project>/.vanora/permissions.json` for a deny/ask-only project overlay.
 
 use std::{
+    collections::HashSet,
     fmt, fs,
     future::Future,
     path::{Component, Path, PathBuf},
@@ -22,6 +23,8 @@ use anyhow::{Context, Result, bail, ensure};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::CancellationToken;
 
 /// Characters that separate one simple shell command from the next. A command
 /// containing any of them (or `$(`) is compound and cannot be proven to be a
@@ -987,6 +990,8 @@ pub struct SessionPermissions {
     pub plan: PlanState,
     pub rules: PermissionRules,
     pub sandbox_active: bool,
+    /// Permission snapshots captured by background work share this signal.
+    pub(crate) approval_lifetime: CancellationToken,
 }
 
 /// Filesystem reach derived from the effective sandbox mode and approval
@@ -1010,6 +1015,7 @@ impl SessionPermissions {
             plan: PlanState::default(),
             rules,
             sandbox_active,
+            approval_lifetime: CancellationToken::new(),
         }
     }
 
@@ -1022,7 +1028,14 @@ impl SessionPermissions {
             plan: PlanState::default(),
             rules,
             sandbox_active,
+            approval_lifetime: CancellationToken::new(),
         }
+    }
+
+    /// Start a new approval lifetime and retire snapshots of the previous one.
+    pub(crate) fn revoke_session_grants(&mut self, grants: &mut HashSet<String>) {
+        std::mem::take(&mut self.approval_lifetime).cancel();
+        grants.clear();
     }
 
     /// Replace the axes and keep the bundle label truthful.

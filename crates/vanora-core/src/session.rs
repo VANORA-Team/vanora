@@ -1040,6 +1040,8 @@ impl AgentSession {
     pub fn set_tool_workspace(&mut self, mut workspace: ToolWorkspace) {
         workspace.set_skill_catalog(self.queue.prompt_resources().skills);
         self.tool_workspace = workspace;
+        self.permission
+            .revoke_session_grants(&mut self.session_allowed_tools);
     }
 
     /// Limit model tool use to the named tools for this session. An empty list disables tools.
@@ -1061,9 +1063,16 @@ impl AgentSession {
     /// The executor may run processes locally or through a headless runtime.
     /// Pi's bash output formatting remains in the shared core.
     pub fn set_tool_command_executor(&mut self, executor: Arc<dyn ToolCommandExecutor>) {
+        let sandbox_active = executor.confinement().is_sandboxed();
+        if !Arc::ptr_eq(&self.command_executor, &executor)
+            || self.permission.sandbox_active != sandbox_active
+        {
+            self.permission
+                .revoke_session_grants(&mut self.session_allowed_tools);
+        }
         self.command_executor = executor;
         self.command_executor_sandbox_mode = self.permission.effective_sandbox_mode();
-        self.permission.sandbox_active = self.command_executor.confinement().is_sandboxed();
+        self.permission.sandbox_active = sandbox_active;
     }
 
     /// Rebuild the command executor for the session's effective sandbox mode.
@@ -1125,22 +1134,25 @@ impl AgentSession {
     /// The axes are saved with the session so a resume does not silently fall
     /// back to the preset the caller started with.
     pub fn set_permission_axes(&mut self, axes: crate::permissions::PermissionAxes) -> Result<()> {
-        let previous_axes = self.permission.axes;
-        let previous_mode = self.permission_mode;
-        self.permission.set_axes(axes);
-        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
-        self.sync_command_executor();
-        if let Err(error) = append_session_entry(
+        if self.permission.axes == axes {
+            return Ok(());
+        }
+        append_session_entry(
             self.persistence.as_ref(),
             &self.read_snapshot,
             "permission_state",
-            serde_json::to_value(self.permission.axes)?,
-        ) {
-            self.permission.set_axes(previous_axes);
-            self.permission_mode = previous_mode;
-            self.sync_command_executor();
-            return Err(error.context("could not persist permission axes"));
+            serde_json::to_value(axes)?,
+        )
+        .context("could not persist permission axes")?;
+
+        let previous_axes = self.permission.effective_axes();
+        self.permission.set_axes(axes);
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        if self.permission.effective_axes() != previous_axes {
+            self.permission
+                .revoke_session_grants(&mut self.session_allowed_tools);
         }
+        self.sync_command_executor();
         Ok(())
     }
 
@@ -1163,7 +1175,7 @@ impl AgentSession {
         let previous_plan = self.permission.plan.clone();
         let previous_axes = self.permission.axes;
         let previous_mode = self.permission_mode;
-        let changed = match action {
+        match action {
             "on" | "enter" | "start" => {
                 if !self.permission.plan.is_active() {
                     self.permission.enter_plan();
@@ -1171,13 +1183,11 @@ impl AgentSession {
                 if let Some(plan) = plan_text {
                     self.permission.plan.set_plan(plan);
                 }
-                true
             }
             "off" | "exit" | "stop" => {
                 if self.permission.plan.is_active() {
                     self.permission.leave_plan();
                 }
-                true
             }
             "set" | "update" => {
                 if !self.permission.plan.is_active() {
@@ -1185,13 +1195,12 @@ impl AgentSession {
                 }
                 let plan = plan_text.context("plan text must not be empty")?;
                 self.permission.plan.set_plan(plan);
-                true
             }
-            "status" | "" => false,
+            "status" | "" => {}
             other => bail!("unknown plan action {other:?}; expected on, off, set, or status"),
-        };
+        }
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
-        if changed
+        if self.permission.plan != previous_plan
             && let Err(error) = append_session_entry(
                 self.persistence.as_ref(),
                 &self.read_snapshot,
@@ -1204,6 +1213,10 @@ impl AgentSession {
             self.permission_mode = previous_mode;
             self.sync_command_executor();
             return Err(error.context("could not persist plan state"));
+        }
+        if self.permission.plan.is_active() != previous_plan.is_active() {
+            self.permission
+                .revoke_session_grants(&mut self.session_allowed_tools);
         }
         self.sync_command_executor();
         Ok(self.permission.plan.clone())
