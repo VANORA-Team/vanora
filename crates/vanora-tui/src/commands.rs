@@ -3090,6 +3090,9 @@ pub(crate) fn handle_tui_logout_command(app: &mut App, prompt: &str) -> bool {
     let Some(parsed) = parse_logout_command(prompt) else {
         return false;
     };
+    if login::reject_remote_credential_command(app, prompt) {
+        return true;
+    }
     if app.login.is_some() {
         app.status = "Finish or cancel the current login first".to_owned();
         clear_submitted_command(app, prompt);

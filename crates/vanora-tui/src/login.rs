@@ -116,19 +116,27 @@ enum LoginInput {
     Cancelled,
 }
 
+/// Credential management acts on the Core host's credential store.
+pub(super) fn reject_remote_credential_command(app: &mut App, prompt: &str) -> bool {
+    if app.remote_access.is_none() {
+        return false;
+    }
+    app.status = "Manage provider credentials on the Core host".to_owned();
+    clear_submitted_command(app, prompt);
+    true
+}
+
 /// Parse `/login`/`/logout` and open the first selector. Returns false when `prompt` is neither:
 /// `/logout <provider>` stays with `commands::handle_tui_logout_command`, which removes one named
 /// credential without a picker.
 pub(super) fn handle_login_command(app: &mut App, prompt: &str) -> bool {
     if prompt.trim() == "/logout" {
-        return show_logout_picker(app, prompt);
+        return reject_remote_credential_command(app, prompt) || show_logout_picker(app, prompt);
     }
     let Some(parsed) = parse_login_command(prompt) else {
         return false;
     };
-    if app.remote_access.is_some() {
-        app.status = "Login is available for local tabs".to_owned();
-        clear_submitted_command(app, prompt);
+    if reject_remote_credential_command(app, prompt) {
         return true;
     }
     if app.login.is_some() {
@@ -2465,6 +2473,24 @@ mod tests {
             app.status,
             "Select provider to logout · type to search · ↑/↓ select · Enter confirm · Esc cancel"
         );
+    }
+
+    #[test]
+    fn remote_credentials_commands_leave_the_client_store_alone() {
+        init_theme();
+        let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
+        app.remote_access = Some(vanora_client::RemoteAccess::Owner);
+        for prompt in ["/login", "/logout"] {
+            assert!(handle_login_command(&mut app, prompt));
+            assert_eq!(app.status, "Manage provider credentials on the Core host");
+            assert!(app.login.is_none());
+        }
+        app.status.clear();
+        assert!(crate::commands::handle_tui_logout_command(
+            &mut app,
+            "/logout openai"
+        ));
+        assert_eq!(app.status, "Manage provider credentials on the Core host");
     }
 
     #[test]
