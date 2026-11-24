@@ -141,15 +141,18 @@ fn settings_theme_submenu_receives_keys_until_it_closes() {
 #[test]
 fn image_auto_resize_request_and_completion_update_status() {
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
-    assert!(send_image_auto_resize_request(&setting_tx, false));
+    assert!(send_image_auto_resize_request(&setting_tx, false, true));
     assert!(matches!(
         setting_rx.try_recv(),
-        Ok(SessionSettingRequest::ImageAutoResize(false))
+        Ok(SessionSettingRequest::ImageAutoResize {
+            enabled: false,
+            save_default: true
+        })
     ));
 
     let (closed_tx, closed_rx) = mpsc::unbounded_channel();
     drop(closed_rx);
-    assert!(!send_image_auto_resize_request(&closed_tx, true));
+    assert!(!send_image_auto_resize_request(&closed_tx, true, true));
 
     let mut app = test_app();
     app.handle_worker_event(UiEvent::ImageAutoResizeFinished {
@@ -164,6 +167,29 @@ fn image_auto_resize_request_and_completion_update_status() {
         error: Some("session unavailable".to_owned()),
     });
     assert!(app.status.contains("session unavailable"), "{}", app.status);
+}
+
+#[test]
+fn remote_image_auto_resize_renders_the_connected_core_value() {
+    let mut app = test_app();
+    app.remote_access = Some(vanora_client::RemoteAccess::Owner);
+    app.auto_resize_images = false;
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::AutoResizeImages),
+        "Unavailable"
+    );
+
+    app.handle_worker_event(UiEvent::RemoteImageAutoResizeInfo(Some(true)));
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::AutoResizeImages),
+        "true"
+    );
+
+    app.handle_worker_event(UiEvent::RemoteImageAutoResizeInfo(Some(false)));
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::AutoResizeImages),
+        "false"
+    );
 }
 
 #[test]

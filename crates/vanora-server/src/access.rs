@@ -249,6 +249,10 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SwitchSession { .. }
             | RpcCommand::SetPermissionPreset { .. }
             | RpcCommand::SetPermissions { .. }
+            | RpcCommand::SetImageAutoResize {
+                save_default: true,
+                ..
+            }
     ) {
         return Ok(RpcAccess::Forbidden);
     }
@@ -279,6 +283,7 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::CycleThinkingLevel { .. }
             | RpcCommand::SetAutoCompaction { .. }
             | RpcCommand::SetAutoRetry { .. }
+            | RpcCommand::SetImageAutoResize { .. }
             | RpcCommand::AbortRetry { .. }
             | RpcCommand::ReplyInteraction { .. }
             | RpcCommand::Bash { .. }

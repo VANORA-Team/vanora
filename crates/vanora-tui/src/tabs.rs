@@ -164,6 +164,7 @@ impl Tab {
         app.steering_mode = queue_status.steering_mode;
         app.follow_up_mode = queue_status.follow_up_mode;
         app.update_thinking_selection(session.thinking_selection());
+        app.auto_resize_images = session.auto_resize_images();
         app.update_agent_settings(
             session.auto_compaction_enabled(),
             session.auto_retry_enabled(),
@@ -325,9 +326,13 @@ fn host_tab_title(host: Option<&str>, title: String) -> String {
 pub(crate) fn send_image_auto_resize_request(
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
     enabled: bool,
+    save_default: bool,
 ) -> bool {
     setting_tx
-        .send(SessionSettingRequest::ImageAutoResize(enabled))
+        .send(SessionSettingRequest::ImageAutoResize {
+            enabled,
+            save_default,
+        })
         .is_ok()
 }
 

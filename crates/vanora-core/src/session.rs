@@ -64,7 +64,7 @@ pub struct AgentSession {
     pub(crate) auto_retry_enabled: bool,
     /// Runtime-toggleable model image resizing; shared so a setting update can
     /// take effect without rebuilding the session.
-    pub(crate) auto_resize_images: Arc<AtomicBool>,
+    pub(crate) auto_resize_images: ImageAutoResizeHandle,
     pub(crate) retry_policy: agent::RetryPolicy,
     pub(crate) compaction_settings: agent::CompactionSettings,
     pub(crate) retry_control: RetryControlHandle,
@@ -373,7 +373,13 @@ impl AgentSession {
             scoped_models: config.scoped_models,
             auto_compaction_enabled: defaults.auto_compaction_enabled,
             auto_retry_enabled: defaults.auto_retry_enabled,
-            auto_resize_images: Arc::new(AtomicBool::new(config.auto_resize_images)),
+            auto_resize_images: ImageAutoResizeHandle::new(
+                config.auto_resize_images,
+                config
+                    .agent_user_dir
+                    .parent()
+                    .map(|path| path.join("settings.json")),
+            ),
             retry_policy: agent::RetryPolicy {
                 max_retries: defaults.retry_max_retries,
                 base_delay_ms: defaults.retry_base_delay_ms,
@@ -551,13 +557,18 @@ impl AgentSession {
 
     /// Whether images are resized to the active model's configured limits.
     pub fn auto_resize_images(&self) -> bool {
-        self.auto_resize_images.load(Ordering::Relaxed)
+        self.auto_resize_images.enabled()
     }
 
     /// Enable or disable model-specific image resizing for this session. The
     /// switch is runtime-only; frontends persist their own preference.
     pub fn set_auto_resize_images(&self, enabled: bool) {
-        self.auto_resize_images.store(enabled, Ordering::Relaxed);
+        self.auto_resize_images.set_enabled(enabled);
+    }
+
+    /// Return shared access to the image resizing option used by provider requests.
+    pub fn image_auto_resize(&self) -> &ImageAutoResizeHandle {
+        &self.auto_resize_images
     }
 
     pub(crate) fn image_resize_options(&self) -> Option<&crate::ModelImageResizeOptions> {
@@ -1050,6 +1061,7 @@ impl AgentSession {
             source,
             working_directory: self.tool_dir.clone(),
             compaction_active: Arc::clone(&self.compaction_active),
+            image_auto_resize: self.auto_resize_images.clone(),
         })
     }
 

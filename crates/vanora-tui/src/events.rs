@@ -254,6 +254,7 @@ pub(crate) enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    RemoteImageAutoResizeInfo(Option<bool>),
     ImageAutoResizeFinished {
         enabled: Option<bool>,
         error: Option<String>,
@@ -621,7 +622,10 @@ pub(crate) enum SessionSettingRequest {
     },
     ScopedModels(Vec<ScopedModel>),
     /// Toggle model-specific image resizing in the owning session.
-    ImageAutoResize(bool),
+    ImageAutoResize {
+        enabled: bool,
+        save_default: bool,
+    },
     /// Select the transport for subsequent local-session provider requests.
     Transport(PreferredTransport),
     /// Add or remove Vanora's install-telemetry attribution on the owning

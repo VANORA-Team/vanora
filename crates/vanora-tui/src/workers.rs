@@ -443,7 +443,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 )),
                             ));
                         }
-                        SessionSettingRequest::ImageAutoResize(_) => {
+                        SessionSettingRequest::ImageAutoResize { .. } => {
                             let _ = event_tx.send((
                                 tab_id,
                                 UiEvent::ImageAutoResizeFinished {
@@ -1164,14 +1164,11 @@ pub(crate) async fn run_remote_session_connection(
                         // The TUI persists install telemetry locally for remote
                         // tabs and never asks their server session to change it.
                         SessionSettingRequest::InstallTelemetry(_) => {}
-                        SessionSettingRequest::ImageAutoResize(_) => {
-                            let _ = event_tx.send((tab_id, UiEvent::ImageAutoResizeFinished {
-                                enabled: None,
-                                error: Some(
-                                    "Auto-resize images is only available for local tabs"
-                                        .to_owned(),
-                                ),
-                            }));
+                        request @ SessionSettingRequest::ImageAutoResize { enabled, save_default } => {
+                            pending_settings.insert(id.clone(), request);
+                            writer.send_record(RpcInputRecord::Command(RpcCommand::SetImageAutoResize {
+                                id: Some(id), enabled, save_default,
+                            })).await?;
                         }
                         SessionSettingRequest::CycleThinkingLevel => {
                             pending_settings
@@ -1342,6 +1339,16 @@ pub(crate) async fn run_remote_session_connection(
                     RpcOutputRecord::Event(event) => event.get("type").and_then(Value::as_str),
                     _ => None,
                 };
+                if control_type == Some(vanora_protocol::EVENT_IMAGE_AUTO_RESIZE_CHANGED) {
+                    if let RpcOutputRecord::Event(event) = record
+                        && let Some(enabled) = event.get("enabled").and_then(Value::as_bool)
+                    {
+                        event_tx
+                            .send((tab_id, UiEvent::RemoteImageAutoResizeInfo(Some(enabled))))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                    continue;
+                }
                 if control_type == Some(vanora_protocol::EVENT_SUBAGENT_RUNS) {
                     if let RpcOutputRecord::Event(Value::Object(mut event)) = record
                         && let Some(runs) = event.remove("runs")
@@ -1641,6 +1648,10 @@ pub(crate) async fn run_remote_session_connection(
                                     tab_id,
                                     UiEvent::ThinkingInfo(rpc_thinking_selection(thinking_level)),
                                 ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            let auto_resize = data.get("autoResizeImages").and_then(Value::as_bool);
+                            event_tx
+                                .send((tab_id, UiEvent::RemoteImageAutoResizeInfo(auto_resize)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             let auto_compaction_enabled = data
                                 .get("autoCompactionEnabled")
@@ -2109,6 +2120,19 @@ pub(crate) async fn run_remote_session_connection(
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == vanora_protocol::COMMAND_SET_IMAGE_AUTO_RESIZE =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::ImageAutoResize { enabled, .. }) =
+                                pending_settings.remove(id)
+                        {
+                            event_tx.send((tab_id, UiEvent::ImageAutoResizeFinished {
+                                enabled: response.success.then_some(enabled),
+                                error: response.error,
+                            })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
                     RpcOutputRecord::Response(response)
@@ -3795,7 +3819,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::ReloadWorkspaceResources => {}
-                        SessionSettingRequest::ImageAutoResize(enabled) => {
+                        SessionSettingRequest::ImageAutoResize { enabled, .. } => {
                             session.set_auto_resize_images(enabled);
                             event_tx
                                 .send((tab_id, UiEvent::ImageAutoResizeFinished {

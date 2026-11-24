@@ -2117,7 +2117,12 @@ async fn build_run_config(
             McpConfig::default()
         },
         scoped_models,
-        auto_resize_images: true,
+        auto_resize_images: vanora_core::image_auto_resize_default_at(
+            &user_config_dir.join("settings.json"),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(true),
     })
 }
 

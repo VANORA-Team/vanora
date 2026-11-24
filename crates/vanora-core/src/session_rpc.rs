@@ -657,6 +657,7 @@ mod tests {
             },
             working_directory: Default::default(),
             compaction_active: Default::default(),
+            image_auto_resize: crate::ImageAutoResizeHandle::new(true, None),
         };
         let command = RpcCommand::GetTree {
             id: Some("tree-request".to_owned()),

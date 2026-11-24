@@ -837,6 +837,16 @@ a relative `path` and an `isDirectory` flag. Local and remote completions use
 the same Core ranking, ignore rules, and workspace walk. View-only
 grants cannot request candidates.
 
+## Model request image resizing
+
+`get_state` and session snapshots report `autoResizeImages`, the active Core
+session's setting for resizing images to the model's limits. A switch via
+`set_image_auto_resize` with `enabled` publishes `image_auto_resize_changed`
+to other subscribers. Writable session grants can change the attached
+session. Owner and paired-device credentials can also pass `saveDefault: true`
+to persist `images.autoResize` in the Core host's user settings for future
+sessions. A read-only grant can see the active setting.
+
 ## Team and workflow views
 
 The `get_team` and `send_team_message` commands require owner or paired-device

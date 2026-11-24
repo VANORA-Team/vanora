@@ -67,6 +67,7 @@ struct JsonlRpcSessionState {
     // Vanora-specific state extensions retained for existing clients.
     is_busy: bool,
     auto_retry_enabled: bool,
+    auto_resize_images: bool,
     goal: serde_json::Value,
     todos: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1560,6 +1561,17 @@ async fn handle_idle_command(
                 }
             }
         }
+        RpcCommand::SetImageAutoResize {
+            id,
+            enabled,
+            save_default,
+        } => write_image_auto_resize_response(
+            output,
+            Some(agent.image_auto_resize()),
+            id,
+            enabled,
+            save_default,
+        ),
         RpcCommand::SetAutoRetry { id, enabled } => match agent.set_auto_retry_enabled(enabled) {
             Ok(()) => write_response(output, RpcResponse::success(id, "set_auto_retry", None)),
             Err(error) => write_failure(output, id, "set_auto_retry", format!("{error:#}")),
@@ -2041,6 +2053,23 @@ async fn queue_streaming_prompt(
     }
 }
 
+fn write_image_auto_resize_response(
+    output: &Output,
+    control: Option<&vanora_core::ImageAutoResizeHandle>,
+    id: Option<String>,
+    enabled: bool,
+    save_default: bool,
+) -> Result<()> {
+    let command = vanora_protocol::COMMAND_SET_IMAGE_AUTO_RESIZE;
+    let result = control
+        .context("image resizing requires a live session")
+        .and_then(|control| control.set(enabled, save_default));
+    match result {
+        Ok(_) => write_response(output, RpcResponse::success(id, command, None)),
+        Err(error) => write_failure(output, id, command, format!("{error:#}")),
+    }
+}
+
 async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Result<()> {
     let CliHandleRunningCommandParams {
         command,
@@ -2293,6 +2322,17 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                 RpcResponse::success(id, "set_auto_compaction", None),
             )
         }
+        RpcCommand::SetImageAutoResize {
+            id,
+            enabled,
+            save_default,
+        } => write_image_auto_resize_response(
+            output,
+            session_reader.map(SessionReadHandle::image_auto_resize),
+            id,
+            enabled,
+            save_default,
+        ),
         RpcCommand::SetAutoRetry { id, enabled } => {
             pending_switch.request_auto_retry(enabled);
             write_response(output, RpcResponse::success(id, "set_auto_retry", None))
@@ -2467,6 +2507,7 @@ fn session_read_response(
                         pending_message_count,
                         is_busy,
                         auto_retry_enabled: snapshot.auto_retry_enabled,
+                        auto_resize_images: reader.image_auto_resize().enabled(),
                         goal: snapshot.goal,
                         todos: snapshot.todos,
                         permission_preset,

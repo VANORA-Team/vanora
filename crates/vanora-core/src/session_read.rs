@@ -34,6 +34,45 @@ pub struct SessionReadHandle {
     pub(crate) source: SessionReadSource,
     pub(crate) working_directory: PathBuf,
     pub(crate) compaction_active: Arc<AtomicBool>,
+    pub(crate) image_auto_resize: ImageAutoResizeHandle,
+}
+
+/// Shared control of image resizing for one session's provider requests.
+#[derive(Clone)]
+pub struct ImageAutoResizeHandle {
+    pub(crate) enabled: Arc<AtomicBool>,
+    settings_path: Option<PathBuf>,
+}
+
+impl ImageAutoResizeHandle {
+    pub(crate) fn new(enabled: bool, settings_path: Option<PathBuf>) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+            settings_path,
+        }
+    }
+
+    /// Read the setting used by the current session.
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Apply a session change and optionally save the Core user's default.
+    /// A failed save leaves the session value intact.
+    pub fn set(&self, enabled: bool, save_default: bool) -> Result<bool> {
+        if save_default {
+            let path = self
+                .settings_path
+                .as_deref()
+                .context("could not locate the Core user settings file")?;
+            crate::settings::set_image_auto_resize_default_at(path, enabled)?;
+        }
+        Ok(self.set_enabled(enabled))
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) -> bool {
+        self.enabled.swap(enabled, Ordering::Relaxed) != enabled
+    }
 }
 
 pub(crate) struct CompactionActivityGuard<'a> {
@@ -650,6 +689,11 @@ impl Projection {
 }
 
 impl SessionReadHandle {
+    /// Return shared access to the resizing option, including during a model turn.
+    pub fn image_auto_resize(&self) -> &ImageAutoResizeHandle {
+        &self.image_auto_resize
+    }
+
     /// Complete a path relative to this session's actual working directory.
     pub async fn complete_workspace_paths(
         &self,
@@ -1311,6 +1355,7 @@ mod tests {
                 source,
                 working_directory: directory.path().to_path_buf(),
                 compaction_active: Arc::new(AtomicBool::new(false)),
+                image_auto_resize: crate::ImageAutoResizeHandle::new(true, None),
             };
             for path in [&session_path, &session_path.with_extension("lock")] {
                 let error = reader.export_html(path.to_str()).unwrap_err();
@@ -1350,6 +1395,7 @@ mod tests {
             },
             working_directory: directory.path().to_path_buf(),
             compaction_active: Arc::new(AtomicBool::new(false)),
+            image_auto_resize: crate::ImageAutoResizeHandle::new(true, None),
         };
 
         let path = reader.export_jsonl(Some("export.jsonl")).unwrap();
@@ -1391,6 +1437,7 @@ mod tests {
             },
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
+            image_auto_resize: crate::ImageAutoResizeHandle::new(true, None),
         };
 
         let error = reader.export_jsonl(Some("export.jsonl")).unwrap_err();
@@ -1457,6 +1504,7 @@ mod tests {
             },
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
+            image_auto_resize: crate::ImageAutoResizeHandle::new(true, None),
         };
 
         let full = reader.load_flat().unwrap();

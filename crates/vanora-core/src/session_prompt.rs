@@ -368,7 +368,7 @@ impl AgentSession {
         let retry_control = self.retry_control.clone();
         let retry_policy = self.retry_policy;
         let compaction_settings = self.compaction_settings;
-        let auto_resize_images = Arc::clone(&self.auto_resize_images);
+        let auto_resize_images = Arc::clone(&self.auto_resize_images.enabled);
         let sink_failed = AtomicBool::new(false);
         let pass_turns = AtomicUsize::new(0);
         let pass_trailing_empty = AtomicUsize::new(0);

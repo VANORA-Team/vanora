@@ -1235,6 +1235,23 @@ pub fn read_settings_value_at(path: &Path) -> Result<Value> {
     parse_settings_object(split_settings_bom(&text).1, path).map(Value::Object)
 }
 
+/// Read the Core's user default for resizing images before provider requests.
+pub fn image_auto_resize_default_at(path: &Path) -> Result<Option<bool>> {
+    Ok(read_settings_value_at(path)?["images"]["autoResize"].as_bool())
+}
+
+/// Persist the Core's image auto-resize default without changing other image preferences.
+pub fn set_image_auto_resize_default_at(path: &Path, enabled: bool) -> Result<()> {
+    edit_settings_value_at(path, "images", |current| {
+        current
+            .get_or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .context("Vanora settings images must contain a JSON object")?
+            .insert("autoResize".to_owned(), Value::Bool(enabled));
+        Ok(())
+    })
+}
+
 /// Read, edit, and atomically persist a top-level settings member under one file lock.
 /// Assigning None removes that member. Other top-level values are preserved.
 pub fn edit_settings_value_at<T>(

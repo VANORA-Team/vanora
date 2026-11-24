@@ -1513,6 +1513,22 @@ async fn handle_idle_command(
                 Err(error) => Ok(Some(failure(id, "set_auto_retry", format!("{error:#}")))),
             }
         }
+        RpcCommand::SetImageAutoResize {
+            id,
+            enabled,
+            save_default,
+        } => {
+            let result = apply_image_auto_resize(
+                Some(agent.image_auto_resize()),
+                enabled,
+                save_default,
+                events,
+            )
+            .await;
+            Ok(Some(RpcOutputRecord::Response(image_auto_resize_response(
+                id, result,
+            ))))
+        }
         RpcCommand::AbortRetry { id } => {
             agent.retry_control_handle().abort_retry();
             Ok(Some(success(id, "abort_retry", None)))
@@ -1648,6 +1664,7 @@ async fn handle_idle_command(
                 thinking_level: rpc_thinking_level(agent.thinking_selection()),
                 auto_compaction_enabled: agent.auto_compaction_enabled(),
                 auto_retry_enabled: agent.auto_retry_enabled(),
+                auto_resize_images: Some(agent.auto_resize_images()),
                 goal: serde_json::to_value(agent.goal_state())
                     .map_err(|error| format!("serialize session state: {error}"))?,
                 todos: serde_json::to_value(agent.todo_state())
@@ -2246,6 +2263,20 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                 ),
             );
         }
+        RpcCommand::SetImageAutoResize {
+            id,
+            enabled,
+            save_default,
+        } => {
+            let result = apply_image_auto_resize(
+                session_reader.map(SessionReadHandle::image_auto_resize),
+                enabled,
+                save_default,
+                events,
+            )
+            .await;
+            send_response(response, image_auto_resize_response(id, result));
+        }
         RpcCommand::ReloadWorkspaceResources { id } => send_failure(
             response,
             id,
@@ -2340,6 +2371,7 @@ pub(crate) fn capture_session_snapshot(
         activity.active_bash.is_some(),
         activity.active_compaction.is_some(),
         activity.model_speed,
+        reader.image_auto_resize().enabled(),
     );
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
@@ -2375,12 +2407,40 @@ fn queue_status_from_snapshot(snapshot: &AgentQueueSnapshot) -> AgentQueueStatus
     }
 }
 
+async fn apply_image_auto_resize(
+    control: Option<&vanora_core::ImageAutoResizeHandle>,
+    enabled: bool,
+    save_default: bool,
+    events: &SessionEventHub,
+) -> Result<()> {
+    let control = control.context("image resizing requires a live session")?;
+    let changed = if save_default {
+        let control = control.clone();
+        tokio::task::spawn_blocking(move || control.set(enabled, true)).await??
+    } else {
+        control.set(enabled, false)?
+    };
+    if changed {
+        events.publish_image_auto_resize(enabled);
+    }
+    Ok(())
+}
+
+fn image_auto_resize_response(id: Option<String>, result: Result<()>) -> RpcResponse {
+    let command = vanora_protocol::COMMAND_SET_IMAGE_AUTO_RESIZE;
+    match result {
+        Ok(()) => RpcResponse::success(id, command, None),
+        Err(error) => RpcResponse::failure(id, command, format!("{error:#}")),
+    }
+}
+
 fn session_state_from_snapshot(
     snapshot: &SessionReadSnapshot,
     queue: Option<&AgentQueueSnapshot>,
     bash_running: bool,
     compacting: bool,
     model_speed: vanora_core::ModelSpeed,
+    auto_resize_images: bool,
 ) -> RpcSessionState {
     let queue_status = queue.map(queue_status_from_snapshot);
     RpcSessionState {
@@ -2408,6 +2468,7 @@ fn session_state_from_snapshot(
         thinking_level: rpc_thinking_level(snapshot.thinking_selection),
         auto_compaction_enabled: snapshot.auto_compaction_enabled,
         auto_retry_enabled: snapshot.auto_retry_enabled,
+        auto_resize_images: Some(auto_resize_images),
         goal: snapshot.goal.clone(),
         todos: snapshot.todos.clone(),
         plan: snapshot.plan.clone(),
@@ -2454,6 +2515,7 @@ fn session_read_response(
                     events.is_bash_running(),
                     events.is_compacting(),
                     events.model_speed(),
+                    reader.image_auto_resize().enabled(),
                 ))?)
             }),
         ),

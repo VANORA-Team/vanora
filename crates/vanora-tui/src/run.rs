@@ -2334,26 +2334,45 @@ async fn run_with_args(
                                     };
                                 }
                                 SettingsRow::AutoResizeImages => {
-                                    let value = app_tui_preferences(&tabs[active_tab].app)
-                                        .next_auto_resize_images();
                                     let app = &mut tabs[active_tab].app;
-                                    app.auto_resize_images = value;
-                                    let saved = preferences::set_auto_resize_images(value);
-                                    let sent = send_image_auto_resize_request(&setting_tx, value);
-                                    app.status = match (saved, sent) {
-                                        (Ok(()), true) => {
-                                            format!("Auto-resize images: {}", bool_value(value))
-                                        }
-                                        (Ok(()), false) => format!(
-                                            "Auto-resize images: {} · session unavailable",
-                                            bool_value(value)
-                                        ),
-                                        (Err(error), _) => format!(
-                                            "Auto-resize images: {} · could not save: {}",
-                                            bool_value(value),
-                                            sanitize_terminal_text(&format!("{error:#}"))
-                                        ),
-                                    };
+                                    let value = app_tui_preferences(app).next_auto_resize_images();
+                                    if let Some(access) = &app.remote_access {
+                                        app.status = if access.is_view_only()
+                                            || !app.remote_image_auto_resize_known
+                                        {
+                                            "Auto-resize images: unavailable".to_owned()
+                                        } else if send_image_auto_resize_request(
+                                            &setting_tx,
+                                            value,
+                                            access.session_id().is_none(),
+                                        ) {
+                                            "Updating auto-resize images…".to_owned()
+                                        } else {
+                                            "Auto-resize images: session unavailable".to_owned()
+                                        };
+                                    } else {
+                                        app.auto_resize_images = value;
+                                        let saved = preferences::set_auto_resize_images(value);
+                                        let sent = send_image_auto_resize_request(
+                                            &setting_tx,
+                                            value,
+                                            false,
+                                        );
+                                        app.status = match (saved, sent) {
+                                            (Ok(()), true) => {
+                                                format!("Auto-resize images: {}", bool_value(value))
+                                            }
+                                            (Ok(()), false) => format!(
+                                                "Auto-resize images: {} · session unavailable",
+                                                bool_value(value)
+                                            ),
+                                            (Err(error), _) => format!(
+                                                "Auto-resize images: {} · could not save: {}",
+                                                bool_value(value),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                    }
                                 }
                                 SettingsRow::BlockImages => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)

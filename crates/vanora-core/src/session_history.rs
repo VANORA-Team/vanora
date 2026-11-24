@@ -217,6 +217,7 @@ mod tests {
             },
             working_directory: PathBuf::new(),
             compaction_active: Arc::new(false.into()),
+            image_auto_resize: crate::ImageAutoResizeHandle::new(true, None),
         };
 
         let full = reader.load_flat().unwrap();

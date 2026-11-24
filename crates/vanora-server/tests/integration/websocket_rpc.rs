@@ -120,6 +120,116 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
 }
 
 #[tokio::test]
+async fn remote_image_auto_resize_respects_session_and_host_setting_boundaries() {
+    let server = TestServer::start().await;
+    let settings_path = server.directory.path().join(".vanora/settings.json");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings_path,
+        r#"{"images":{"autoResize":false,"blockImages":true}}"#,
+    )
+    .unwrap();
+    let owner = server.client(OWNER_TOKEN);
+    let session_id = owner.create_session().await.unwrap();
+    assert_eq!(
+        owner
+            .session_snapshot(&session_id)
+            .await
+            .unwrap()
+            .state
+            .auto_resize_images,
+        Some(false),
+    );
+
+    let full = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let view = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::View)
+        .await
+        .unwrap();
+    let full = server.client(&full.bearer_token);
+    let view = server.client(&view.bearer_token);
+    let (mut owner_writer, mut owner_reader) = owner
+        .connect_session(&session_id)
+        .await
+        .unwrap()
+        .into_parts();
+    let (mut full_writer, mut full_reader) = full
+        .connect_session(&session_id)
+        .await
+        .unwrap()
+        .into_parts();
+    let (mut view_writer, mut view_reader) = view
+        .connect_session(&session_id)
+        .await
+        .unwrap()
+        .into_parts();
+    let request = |save_default| {
+        RpcInputRecord::Command(RpcCommand::SetImageAutoResize {
+            id: Some("image-auto-resize".to_owned()),
+            enabled: true,
+            save_default,
+        })
+    };
+
+    view_writer.send_record(request(false)).await.unwrap();
+    assert!(!next_response(&mut view_reader).await.success);
+    full_writer.send_record(request(true)).await.unwrap();
+    assert!(!next_response(&mut full_reader).await.success);
+    full_writer.send_record(request(false)).await.unwrap();
+    assert!(next_response(&mut full_reader).await.success);
+    loop {
+        if let RpcOutputRecord::SessionEvent(event) = next_record(&mut owner_reader).await
+            && event.event["type"] == vanora_protocol::EVENT_IMAGE_AUTO_RESIZE_CHANGED
+        {
+            let mut state = vanora_protocol::RpcSessionState::default();
+            event.state_change().unwrap().unwrap().apply_to(&mut state);
+            assert_eq!(state.auto_resize_images, Some(true));
+            break;
+        }
+    }
+    assert_eq!(
+        owner
+            .session_snapshot(&session_id)
+            .await
+            .unwrap()
+            .state
+            .auto_resize_images,
+        Some(true),
+    );
+    assert_eq!(
+        vanora_core::image_auto_resize_default_at(&settings_path).unwrap(),
+        Some(false)
+    );
+
+    owner_writer.send_record(request(true)).await.unwrap();
+    assert!(next_response(&mut owner_reader).await.success);
+    assert_eq!(
+        vanora_core::read_settings_value_at(&settings_path).unwrap()["images"],
+        json!({"autoResize": true, "blockImages": true}),
+    );
+    view_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetState { id: None }))
+        .await
+        .unwrap();
+    let state = next_success(&mut view_reader).await;
+    assert_eq!(state.data.unwrap()["autoResizeImages"], true);
+    let next_session = owner.create_session().await.unwrap();
+    assert_eq!(
+        owner
+            .session_snapshot(&next_session)
+            .await
+            .unwrap()
+            .state
+            .auto_resize_images,
+        Some(true),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn remote_subagent_snapshots_are_opt_in_and_require_write_access() {
     let server = TestServer::start().await;
     let owner = server.client(OWNER_TOKEN);

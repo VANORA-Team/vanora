@@ -873,6 +873,13 @@ impl SessionEventHub {
         );
     }
 
+    pub(crate) fn publish_image_auto_resize(&self, enabled: bool) {
+        self.publish_state_change(
+            SessionStateChange::ImageAutoResize { enabled },
+            ActivityUpdate::Unchanged,
+        );
+    }
+
     pub(crate) fn publish_queue_state(&self, queue: AgentQueueStatus) {
         let (steering, follow_up) = (queue.steering_count, queue.follow_up_count);
         let is_busy = {
@@ -1098,8 +1105,19 @@ impl SessionManager {
         }
     }
 
-    async fn start_config(&self) -> Result<SessionStartConfig> {
+    fn base_run_config(&self) -> RunConfig {
         let mut config = self.config.as_ref().clone();
+        if let Some(user_dir) = config.agent_user_dir.parent()
+            && let Ok(Some(enabled)) =
+                vanora_core::image_auto_resize_default_at(&user_dir.join("settings.json"))
+        {
+            config.auto_resize_images = enabled;
+        }
+        config
+    }
+
+    async fn start_config(&self) -> Result<SessionStartConfig> {
+        let mut config = self.base_run_config();
         if self.refresh_provider_auth {
             config.refresh_provider_auth().await?;
         }
@@ -1135,9 +1153,7 @@ impl SessionManager {
     /// Start a live session that saves its first conversation entry on demand.
     pub fn create_session(&self) -> Result<SessionHandle> {
         let config = self
-            .config
-            .as_ref()
-            .clone()
+            .base_run_config()
             .with_session_defaults(self.session_defaults);
         self.start_worker(SessionId::new(), None, config)
     }
@@ -1230,7 +1246,7 @@ impl SessionManager {
             .scoped_workspace_resources(&source)
             .await
             .map_err(ForkSessionError::Failed)?;
-        let mut base = self.config.as_ref().clone();
+        let mut base = self.base_run_config();
         if let Some(resources) = &resources {
             base.mcp = resources.mcp.clone();
         }
@@ -1558,7 +1574,7 @@ impl SessionManager {
                 // Startup thinking selection configures new sessions. An
                 // existing branch restores its persisted selection instead of
                 // appending an override entry when a client reopens it.
-                let mut base = self.config.as_ref().clone();
+                let mut base = self.base_run_config();
                 base.thinking_selection = ThinkingSelection::Unspecified;
                 vanora_core::restore_session_run_config_with_auth(
                     &base,

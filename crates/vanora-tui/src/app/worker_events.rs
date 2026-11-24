@@ -816,6 +816,12 @@ impl App {
                     }
                 }
             }
+            UiEvent::RemoteImageAutoResizeInfo(enabled) => {
+                self.remote_image_auto_resize_known = enabled.is_some();
+                if let Some(enabled) = enabled {
+                    self.auto_resize_images = enabled;
+                }
+            }
             UiEvent::ImageAutoResizeFinished { enabled, error } => {
                 if let Some(enabled) = enabled {
                     self.auto_resize_images = enabled;

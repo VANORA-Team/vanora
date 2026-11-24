@@ -3873,7 +3873,13 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::SkillCommands => bool_value(app.enable_skill_commands).to_owned(),
         SettingsRow::ShowImages => bool_value(app.show_images).to_owned(),
         SettingsRow::ImageWidth => app.image_width_cells.to_string(),
-        SettingsRow::AutoResizeImages => bool_value(app.auto_resize_images).to_owned(),
+        SettingsRow::AutoResizeImages => {
+            if app.remote_access.is_some() && !app.remote_image_auto_resize_known {
+                "Unavailable".to_owned()
+            } else {
+                bool_value(app.auto_resize_images).to_owned()
+            }
+        }
         SettingsRow::BlockImages => bool_value(app.block_images).to_owned(),
         SettingsRow::HardwareCursor => bool_value(app.show_hardware_cursor).to_owned(),
         SettingsRow::TerminalProgress => bool_value(app.show_terminal_progress).to_owned(),

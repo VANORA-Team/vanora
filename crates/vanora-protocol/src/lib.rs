@@ -83,6 +83,10 @@ pub const COMMAND_GET_AVAILABLE_THINKING_LEVELS: &str = "get_available_thinking_
 pub const COMMAND_SET_AUTO_COMPACTION: &str = "set_auto_compaction";
 /// Enable or disable automatic retries after transient provider failures.
 pub const COMMAND_SET_AUTO_RETRY: &str = "set_auto_retry";
+/// Set model request image resizing for the active Core session.
+pub const COMMAND_SET_IMAGE_AUTO_RESIZE: &str = "set_image_auto_resize";
+/// The session's model request image resizing changed.
+pub const EVENT_IMAGE_AUTO_RESIZE_CHANGED: &str = "image_auto_resize_changed";
 /// Cancel a pending automatic retry without aborting the current prompt.
 pub const COMMAND_ABORT_RETRY: &str = "abort_retry";
 /// Answer a pending question or tool permission request and confirm delivery.
@@ -302,6 +306,13 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         enabled: bool,
+    },
+    SetImageAutoResize {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        enabled: bool,
+        #[serde(default, rename = "saveDefault", skip_serializing_if = "is_false")]
+        save_default: bool,
     },
     AbortRetry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,6 +561,7 @@ impl RpcCommand {
             | Self::GetAvailableThinkingLevels { id }
             | Self::SetAutoCompaction { id, .. }
             | Self::SetAutoRetry { id, .. }
+            | Self::SetImageAutoResize { id, .. }
             | Self::AbortRetry { id }
             | Self::ReplyInteraction { id, .. }
             | Self::Bash { id, .. }
@@ -765,6 +777,9 @@ pub struct RpcSessionState {
     /// Whether automatic transient-error retries are enabled for this session.
     #[serde(default = "default_true")]
     pub auto_retry_enabled: bool,
+    /// Whether model request images are resized. Absent on older Cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resize_images: Option<bool>,
     #[serde(default)]
     pub goal: Value,
     #[serde(default)]
@@ -1443,9 +1458,11 @@ impl SessionEventEnvelope {
     /// Other event types return `None`.
     pub fn state_change(&self) -> serde_json::Result<Option<SessionStateChange>> {
         match self.event.get("type").and_then(Value::as_str) {
-            Some("session_settings_changed" | "session_queue_changed") => {
-                SessionStateChange::deserialize(&self.event).map(Some)
-            }
+            Some(
+                "session_settings_changed"
+                | "session_queue_changed"
+                | EVENT_IMAGE_AUTO_RESIZE_CHANGED,
+            ) => SessionStateChange::deserialize(&self.event).map(Some),
             _ => Ok(None),
         }
     }
@@ -1470,6 +1487,8 @@ pub enum SessionStateChange {
         #[serde(flatten)]
         change: SessionSettingChange,
     },
+    #[serde(rename = "image_auto_resize_changed")]
+    ImageAutoResize { enabled: bool },
     #[serde(rename = "session_queue_changed")]
     Queue {
         steering_count: usize,
@@ -1492,6 +1511,9 @@ impl SessionStateChange {
                     state.auto_retry_enabled = enabled;
                 }
             },
+            Self::ImageAutoResize { enabled } => {
+                state.auto_resize_images = Some(enabled);
+            }
             Self::Queue {
                 steering_count,
                 follow_up_count,
