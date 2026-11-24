@@ -297,6 +297,13 @@ pub struct TeamTask {
     pub updated_at: u64,
 }
 
+/// The team sessions and task list presented by a frontend.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TeamSnapshot {
+    pub sessions: Vec<TeamSession>,
+    pub tasks: Vec<TeamTask>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct TaskStore {
     next_id: u64,

@@ -86,6 +86,60 @@ pub async fn session_tree_mutation_response(
     })
 }
 
+/// Whether a request needs access to the idle agent's team or workflow state.
+pub fn is_session_runtime_request(command: &RpcCommand) -> bool {
+    matches!(
+        command,
+        RpcCommand::GetTeam { .. }
+            | RpcCommand::GetWorkflows { .. }
+            | RpcCommand::SendTeamMessage { .. }
+            | RpcCommand::SendSubagentMessage { .. }
+    )
+}
+
+/// Read a runtime view or deliver a message through the connected Core.
+pub fn session_runtime_response(
+    command: &RpcCommand,
+    session: &crate::AgentSession,
+) -> Option<RpcResponse> {
+    let result = match command {
+        RpcCommand::GetTeam { .. } => {
+            serde_json::to_value(session.team_snapshot()).map_err(anyhow::Error::from)
+        }
+        RpcCommand::GetWorkflows { .. } => {
+            serde_json::to_value(session.workflow_cells()).map_err(anyhow::Error::from)
+        }
+        RpcCommand::SendTeamMessage {
+            session: target,
+            message,
+            mode,
+            ..
+        } => session
+            .team_message_receipt(target, message, mode)
+            .and_then(|message| {
+                Ok(serde_json::to_value(
+                    vanora_protocol::SessionMessageReply { message },
+                )?)
+            }),
+        RpcCommand::SendSubagentMessage {
+            task_id, message, ..
+        } => session
+            .subagent_message_receipt(task_id, message.as_str())
+            .and_then(|message| {
+                Ok(serde_json::to_value(
+                    vanora_protocol::SessionMessageReply { message },
+                )?)
+            }),
+        _ => return None,
+    };
+    let id = command.id().map(str::to_owned);
+    let name = command.command_name();
+    Some(match result {
+        Ok(data) => RpcResponse::success(id, name, Some(data)),
+        Err(error) => RpcResponse::failure(id, name, format!("{error:#}")),
+    })
+}
+
 /// Publish the effect of a committed tree mutation to other session observers.
 pub fn session_tree_change_event(response: &RpcResponse) -> Option<Value> {
     let data = response.data.as_ref().filter(|_| response.success)?;

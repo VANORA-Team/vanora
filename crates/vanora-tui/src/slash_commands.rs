@@ -48,6 +48,7 @@ pub(crate) struct SlashCommand {
     allow_view_only: bool,
     allow_pending: bool,
     local_only: bool,
+    requires_host_access: bool,
 }
 
 impl SlashCommand {
@@ -69,6 +70,7 @@ impl SlashCommand {
             allow_view_only: false,
             allow_pending: true,
             local_only: false,
+            requires_host_access: false,
         }
     }
 
@@ -92,6 +94,11 @@ impl SlashCommand {
 
     const fn local_only(mut self) -> Self {
         self.local_only = true;
+        self
+    }
+
+    const fn requires_host_access(mut self) -> Self {
+        self.requires_host_access = true;
         self
     }
 
@@ -138,6 +145,8 @@ impl SlashCommand {
             Some("available in local sessions")
         } else if !self.allow_view_only && access.view_only {
             Some("unavailable for view-only guests")
+        } else if self.requires_host_access && access.session_grant {
+            Some("restricted to Core host access")
         } else if !self.allow_pending && access.pending {
             Some("available after the current session operation finishes")
         } else if self.allows_state(access.state) {
@@ -180,6 +189,7 @@ pub(crate) struct CommandAccess {
     state: RunState,
     remote: bool,
     view_only: bool,
+    session_grant: bool,
     pending: bool,
 }
 
@@ -195,6 +205,7 @@ impl From<RunState> for CommandAccess {
             state,
             remote: false,
             view_only: false,
+            session_grant: false,
             pending: false,
         }
     }
@@ -206,6 +217,10 @@ impl From<&App> for CommandAccess {
             state: app.state,
             remote: app.remote_access.is_some(),
             view_only: app.is_view_only(),
+            session_grant: app
+                .remote_access
+                .as_ref()
+                .is_some_and(|access| access.session_id().is_some()),
             pending: app.has_pending_session_operation(),
         }
     }
@@ -805,7 +820,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .arguments(Values(&["message", "stop", "close"]))
     .suggest_during(Both)
-    .local_only(),
+    .requires_host_access(),
     Command::new(
         "theme",
         "Choose the TUI theme",
@@ -882,8 +897,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     )
     .arguments(Values(&["close"]))
-    .suggest_during(Both)
-    .local_only(),
+    .suggest_during(Both),
 ];
 
 fn agent_setting(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> bool {

@@ -3,12 +3,17 @@
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
-use std::{collections::hash_map::Entry, num::NonZeroUsize, sync::Arc, sync::Mutex};
+use std::{
+    collections::{VecDeque, hash_map::Entry},
+    num::NonZeroUsize,
+    sync::Arc,
+    sync::Mutex,
+};
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
 use vanora_core::session_rpc::{
-    SessionHistoryFormat, session_history_response, session_tree_change_event,
-    session_tree_mutation_response,
+    SessionHistoryFormat, is_session_runtime_request, session_history_response,
+    session_runtime_response, session_tree_change_event, session_tree_mutation_response,
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
@@ -42,6 +47,7 @@ use anyhow::Context;
 
 const RPC_ACTIVITY_ID_BYTES: usize = 1024;
 const BASH_ACTIVITY_ERROR_BYTES: usize = 8 * 1024;
+const MAX_DEFERRED_RUNTIME_REQUESTS: usize = 32;
 
 #[derive(Default)]
 struct RpcModelSnapshot {
@@ -428,6 +434,28 @@ fn reject_worker_request(request: WorkerRequest, reason: &str) {
     }
 }
 
+// Local TUI settings wait for the current turn to release the session. Keep
+// the same ordering for remote views and cross-session messages.
+fn defer_runtime_request(
+    request: WorkerRpcRequest,
+    deferred: &mut VecDeque<WorkerRpcRequest>,
+) -> Option<WorkerRpcRequest> {
+    if !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command))
+    {
+        return Some(request);
+    }
+    deferred.retain(|pending| !pending.response.is_closed());
+    if deferred.len() == MAX_DEFERRED_RUNTIME_REQUESTS {
+        reject_worker_request(
+            WorkerRequest::Rpc(request),
+            "too many queued session requests",
+        );
+    } else if !request.response.is_closed() {
+        deferred.push_back(request);
+    }
+    None
+}
+
 pub(crate) async fn run_worker(
     mut agent: AgentSession,
     mut commands: mpsc::Receiver<WorkerRequest>,
@@ -446,6 +474,7 @@ pub(crate) async fn run_worker(
     let session_name = agent.session_name_control_handle();
     let session_reader = agent.session_read_handle();
     let interaction_ids = InteractionIdAllocator::for_remote(Uuid::new_v4().as_u128() as u64);
+    let mut deferred_runtime = VecDeque::<WorkerRpcRequest>::new();
     loop {
         let request = tokio::select! {
             biased;
@@ -454,10 +483,19 @@ pub(crate) async fn run_worker(
                 queue.abort();
                 bash_control.abort_bash();
                 commands.close();
+                for request in deferred_runtime.drain(..) {
+                    reject_worker_request(WorkerRequest::Rpc(request), "server is shutting down");
+                }
                 while let Some(request) = commands.recv().await {
                     reject_worker_request(request, "server is shutting down");
                 }
                 break;
+            }
+            request = async { deferred_runtime.pop_front() }, if !deferred_runtime.is_empty() => {
+                let Some(request) = request.filter(|request| !request.response.is_closed()) else {
+                    continue;
+                };
+                WorkerRequest::Rpc(request)
             }
             request = commands.recv() => {
                 let Some(request) = request else {
@@ -507,6 +545,7 @@ pub(crate) async fn run_worker(
                     exclude_from_context,
                     response: request.response,
                     commands: &mut commands,
+                    deferred_runtime: &mut deferred_runtime,
                     events: &events,
                     session_reader: session_reader.as_ref(),
                     queue: &queue,
@@ -550,6 +589,7 @@ pub(crate) async fn run_worker(
                     custom_instructions,
                     response: request.response,
                     commands: &mut commands,
+                    deferred_runtime: &mut deferred_runtime,
                     events: &events,
                     session_reader: session_reader.as_ref(),
                     session_name: &session_name,
@@ -603,6 +643,7 @@ pub(crate) async fn run_worker(
             queue: &queue,
             run,
             commands: &mut commands,
+            deferred_runtime: &mut deferred_runtime,
             events: &events,
             pending_router: &pending,
             interaction_ids: &interaction_ids,
@@ -631,6 +672,7 @@ pub(crate) async fn run_worker(
                     custom_instructions: pending.custom_instructions,
                     response: pending.response,
                     commands: &mut commands,
+                    deferred_runtime: &mut deferred_runtime,
                     events: &events,
                     session_reader: session_reader.as_ref(),
                     session_name: &session_name,
@@ -655,6 +697,7 @@ struct RunBashParams<'a> {
     exclude_from_context: bool,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &'a mut mpsc::Receiver<WorkerRequest>,
+    deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
     events: &'a SessionEventHub,
     session_reader: Option<&'a SessionReadHandle>,
     queue: &'a AgentQueueHandle,
@@ -673,6 +716,7 @@ async fn run_bash(params: RunBashParams<'_>) {
         exclude_from_context,
         response,
         commands,
+        deferred_runtime,
         events,
         session_reader,
         queue,
@@ -741,7 +785,8 @@ async fn run_bash(params: RunBashParams<'_>) {
                         bash_control.abort_bash();
                         continue;
                     };
-                    let Some(request) = request.handle_snapshot(session_reader, queue, events) else {
+                    let Some(request) = request.handle_snapshot(session_reader, queue, events)
+                        .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                         continue;
                     };
                     match request.record {
@@ -858,6 +903,7 @@ struct RunCompactParams<'a> {
     custom_instructions: Option<String>,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &'a mut mpsc::Receiver<WorkerRequest>,
+    deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
     events: &'a SessionEventHub,
     session_reader: Option<&'a SessionReadHandle>,
     session_name: &'a SessionNameHandle,
@@ -874,6 +920,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
         custom_instructions,
         response,
         commands,
+        deferred_runtime,
         events,
         session_reader,
         session_name,
@@ -921,7 +968,8 @@ async fn run_compact(params: RunCompactParams<'_>) {
                     queue.abort();
                     continue;
                 };
-                let Some(request) = request.handle_snapshot(session_reader, queue, events) else {
+                let Some(request) = request.handle_snapshot(session_reader, queue, events)
+                        .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                     continue;
                 };
                 match request.record {
@@ -1484,6 +1532,9 @@ async fn handle_idle_command(
             }
             Err(error) => Ok(Some(failure(id, "set_session_name", format!("{error:#}")))),
         },
+        command if is_session_runtime_request(&command) => Ok(Some(RpcOutputRecord::Response(
+            session_runtime_response(&command, agent).expect("matched session runtime command"),
+        ))),
         command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
             let response = session_tree_mutation_response(&command, agent)
                 .await
@@ -1648,6 +1699,7 @@ struct RunSessionParams<'a> {
     queue: &'a AgentQueueHandle,
     run: RunInput,
     commands: &'a mut mpsc::Receiver<WorkerRequest>,
+    deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
     events: &'a SessionEventHub,
     pending_router: &'a PendingInteractionRouter,
     interaction_ids: &'a InteractionIdAllocator,
@@ -1671,6 +1723,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         queue,
         run,
         commands,
+        deferred_runtime,
         events,
         pending_router,
         interaction_ids,
@@ -1806,7 +1859,8 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         continue;
                     };
                     let Some(WorkerRpcRequest { record, response }) =
-                        request.handle_snapshot(session_reader, queue, events) else {
+                        request.handle_snapshot(session_reader, queue, events)
+                        .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                             continue;
                         };
                     match record {

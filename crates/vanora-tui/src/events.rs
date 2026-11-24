@@ -68,7 +68,8 @@ pub(crate) enum UiEvent {
     },
     Agent(AgentEvent),
     WorkflowCells(Vec<WorkflowCellSnapshot>),
-    SubagentMessageResult(String),
+    SessionMessageResult(String),
+    SessionRuntimeError(String),
     SubagentRuns(Vec<BackgroundSubagentSnapshot>),
     TeamSnapshot {
         sessions: Vec<TeamSession>,

@@ -160,17 +160,23 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         SubmissionOutcome::Prompt
     );
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
-    assert_eq!(dispatch(&mut tabs, "/team"), SubmissionOutcome::Blocked);
+    assert_eq!(dispatch(&mut tabs, "/team"), SubmissionOutcome::Handled);
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Team)
+    ));
     assert_eq!(
         dispatch(&mut tabs, "/workflows"),
-        SubmissionOutcome::Blocked
+        SubmissionOutcome::Handled
     );
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Workflows)
+    ));
     let suggestions = prompt_command_suggestions("", CommandAccess::from(&tabs[0].app), &[]);
-    assert!(
-        suggestions
-            .iter()
-            .all(|item| item.value != "team" && item.value != "workflows")
-    );
+    for name in ["team", "workflows"] {
+        assert!(suggestions.iter().any(|item| item.value == name));
+    }
     assert!(queue_rx.try_recv().is_err());
 
     tabs[0].app.remote_access = Some(RemoteAccess::Grant {

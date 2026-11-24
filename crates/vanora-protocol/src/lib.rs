@@ -98,6 +98,14 @@ pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
 pub const COMMAND_SET_ENTRY_LABEL: &str = "set_entry_label";
 /// Move the active session to another entry without creating a new session.
 pub const COMMAND_NAVIGATE_TREE: &str = "navigate_tree";
+/// Read the connected host's registered team sessions and shared tasks.
+pub const COMMAND_GET_TEAM: &str = "get_team";
+/// Read workflow cells owned by the active session.
+pub const COMMAND_GET_WORKFLOWS: &str = "get_workflows";
+/// Queue a message for another team session on the same host.
+pub const COMMAND_SEND_TEAM_MESSAGE: &str = "send_team_message";
+/// Send steering input to a background subagent task.
+pub const COMMAND_SEND_SUBAGENT_MESSAGE: &str = "send_subagent_message";
 /// The active branch changed and subscribers need a fresh history snapshot.
 pub const EVENT_SESSION_HISTORY_CHANGED: &str = "session_history_changed";
 /// A label on a session entry changed.
@@ -345,6 +353,28 @@ pub enum RpcCommand {
         #[serde(default)]
         options: NavigateTreeOptions,
     },
+    GetTeam {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    GetWorkflows {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    SendTeamMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        session: String,
+        message: String,
+        mode: String,
+    },
+    SendSubagentMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "taskId")]
+        task_id: String,
+        message: String,
+    },
     SetGoal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -509,6 +539,10 @@ impl RpcCommand {
             | Self::SetSessionName { id, .. }
             | Self::SetEntryLabel { id, .. }
             | Self::NavigateTree { id, .. }
+            | Self::GetTeam { id }
+            | Self::GetWorkflows { id }
+            | Self::SendTeamMessage { id, .. }
+            | Self::SendSubagentMessage { id, .. }
             | Self::SetGoal { id, .. }
             | Self::SetPlan { id, .. }
             | Self::SetPermissionPreset { id, .. }
@@ -820,6 +854,12 @@ pub struct EntryLabelResult {
     pub entry_id: String,
     pub label: Option<String>,
     pub label_timestamp: Option<String>,
+}
+
+/// Receipt for dispatching a team or subagent message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMessageReply {
+    pub message: String,
 }
 
 /// The result of moving within a session tree.

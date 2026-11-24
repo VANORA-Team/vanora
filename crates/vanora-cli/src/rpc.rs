@@ -12,8 +12,8 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::session_rpc::{
-    SessionHistoryFormat, session_history_response, session_tree_change_event,
-    session_tree_mutation_response,
+    SessionHistoryFormat, session_history_response, session_runtime_response,
+    session_tree_change_event, session_tree_mutation_response,
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
@@ -1577,6 +1577,13 @@ async fn handle_idle_command(
             }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
+        command @ (RpcCommand::GetTeam { .. }
+        | RpcCommand::GetWorkflows { .. }
+        | RpcCommand::SendTeamMessage { .. }
+        | RpcCommand::SendSubagentMessage { .. }) => write_response(
+            output,
+            session_runtime_response(&command, agent).expect("matched session runtime command"),
+        ),
         command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
             let response = session_tree_mutation_response(&command, agent)
                 .await
@@ -2157,6 +2164,15 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
+        command @ (RpcCommand::GetTeam { .. }
+        | RpcCommand::GetWorkflows { .. }
+        | RpcCommand::SendTeamMessage { .. }
+        | RpcCommand::SendSubagentMessage { .. }) => write_failure(
+            output,
+            command.id().map(str::to_owned),
+            command.command_name(),
+            "finish the current turn before requesting session runtime data",
+        ),
         command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
             write_failure(
                 output,

@@ -224,36 +224,16 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                 for (_, request) in pending_settings.drain() {
                     match request {
                         // Remote tabs submit prompts on their own channel.
-                        // A remote session never offers `/btw`, so it has no answer to record.
                         SessionSettingRequest::Prompt(_)
                         | SessionSettingRequest::RecordSideQuestion(_) => {}
-                        SessionSettingRequest::Workflows => {
-                            let _ = event_tx.send((tab_id, UiEvent::WorkflowCells(Vec::new())));
-                        }
-                        SessionSettingRequest::TeamMessage { .. } => {
+                        SessionSettingRequest::Workflows
+                        | SessionSettingRequest::Team
+                        | SessionSettingRequest::TeamMessage { .. }
+                        | SessionSettingRequest::SubagentMessage { .. } => {
                             let _ = event_tx.send((
                                 tab_id,
-                                UiEvent::SubagentMessageResult(
-                                    "Connection was lost before the team message was sent."
-                                        .to_owned(),
-                                ),
-                            ));
-                        }
-                        SessionSettingRequest::Team => {
-                            let _ = event_tx.send((
-                                tab_id,
-                                UiEvent::TeamSnapshot {
-                                    sessions: Vec::new(),
-                                    tasks: Vec::new(),
-                                },
-                            ));
-                        }
-                        SessionSettingRequest::SubagentMessage { .. } => {
-                            let _ = event_tx.send((
-                                tab_id,
-                                UiEvent::SubagentMessageResult(
-                                    "Connection was lost before the subagent message was sent."
-                                        .to_owned(),
+                                UiEvent::SessionRuntimeError(
+                                    "Connection lost before the Core replied".to_owned(),
                                 ),
                             ));
                         }
@@ -488,6 +468,55 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             }
         }
     }
+}
+
+fn remote_runtime_command(id: String, request: &SessionSettingRequest) -> Option<RpcCommand> {
+    let id = Some(id);
+    Some(match request {
+        SessionSettingRequest::Team => RpcCommand::GetTeam { id },
+        SessionSettingRequest::Workflows => RpcCommand::GetWorkflows { id },
+        SessionSettingRequest::TeamMessage {
+            session,
+            message,
+            mode,
+        } => RpcCommand::SendTeamMessage {
+            id,
+            session: session.clone(),
+            message: message.clone(),
+            mode: mode.clone(),
+        },
+        SessionSettingRequest::SubagentMessage { task_id, message } => {
+            RpcCommand::SendSubagentMessage {
+                id,
+                task_id: task_id.clone(),
+                message: message.clone(),
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn remote_runtime_event(
+    request: SessionSettingRequest,
+    response: vanora_protocol::RpcResponse,
+) -> UiEvent {
+    let result = match request {
+        SessionSettingRequest::Team => remote_response_data::<vanora_core::TeamSnapshot>(response)
+            .map(|team| UiEvent::TeamSnapshot {
+                sessions: team.sessions,
+                tasks: team.tasks,
+            }),
+        SessionSettingRequest::Workflows => {
+            remote_response_data::<Vec<WorkflowCellSnapshot>>(response).map(UiEvent::WorkflowCells)
+        }
+        SessionSettingRequest::TeamMessage { .. }
+        | SessionSettingRequest::SubagentMessage { .. } => {
+            remote_response_data::<vanora_protocol::SessionMessageReply>(response)
+                .map(|reply| UiEvent::SessionMessageResult(reply.message))
+        }
+        _ => return UiEvent::SessionRuntimeError("Unexpected session response".to_owned()),
+    };
+    result.unwrap_or_else(UiEvent::SessionRuntimeError)
 }
 
 fn remote_response_data<T: serde::de::DeserializeOwned>(
@@ -857,38 +886,16 @@ pub(crate) async fn run_remote_session_connection(
                     *next_command_id += 1;
                     match setting {
                         // Remote tabs submit prompts on their own channel.
-                        // A remote session never offers `/btw`, so it has no answer to record.
                         SessionSettingRequest::Prompt(_)
                         | SessionSettingRequest::RecordSideQuestion(_) => {}
-                        SessionSettingRequest::Workflows => {
-                            let _ = event_tx
-                                .send((tab_id, UiEvent::WorkflowCells(Vec::new())));
-                        }
-                        SessionSettingRequest::Team => {
-                            let _ = event_tx.send((
-                                tab_id,
-                                UiEvent::TeamSnapshot {
-                                    sessions: Vec::new(),
-                                    tasks: Vec::new(),
-                                },
-                            ));
-                        }
-                        SessionSettingRequest::TeamMessage { .. } => {
-                            let _ = event_tx.send((
-                                tab_id,
-                                UiEvent::SubagentMessageResult(
-                                    "Team messaging is unavailable in remote sessions.".to_owned(),
-                                ),
-                            ));
-                        }
-                        SessionSettingRequest::SubagentMessage { .. } => {
-                            let _ = event_tx.send((
-                                tab_id,
-                                UiEvent::SubagentMessageResult(
-                                    "Subagent messaging is unavailable in remote sessions."
-                                        .to_owned(),
-                                ),
-                            ));
+                        request @ (SessionSettingRequest::Workflows
+                        | SessionSettingRequest::Team
+                        | SessionSettingRequest::TeamMessage { .. }
+                        | SessionSettingRequest::SubagentMessage { .. }) => {
+                            let command = remote_runtime_command(id.clone(), &request)
+                                .expect("matched session runtime request");
+                            pending_settings.insert(id, request);
+                            writer.send_record(RpcInputRecord::Command(command)).await?;
                         }
                         SessionSettingRequest::RefreshAgentSettings { sync_id } => {
                             request_agent_settings_refresh(
@@ -2285,6 +2292,21 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
+                        if matches!(response.command.as_str(),
+                            vanora_protocol::COMMAND_GET_TEAM
+                            | vanora_protocol::COMMAND_GET_WORKFLOWS
+                            | vanora_protocol::COMMAND_SEND_TEAM_MESSAGE
+                            | vanora_protocol::COMMAND_SEND_SUBAGENT_MESSAGE) =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(request) = pending_settings.remove(id)
+                        {
+                            let event = remote_runtime_event(request, response);
+                            event_tx.send((tab_id, event))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
                         if response.command == vanora_protocol::COMMAND_SET_ENTRY_LABEL =>
                     {
                         if let Some(id) = response.id.as_deref()
@@ -3354,14 +3376,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::Team => {
+                            let snapshot = session.team_snapshot();
                             event_tx
-                                .send((
-                                    tab_id,
-                                    UiEvent::TeamSnapshot {
-                                        sessions: session.team_sessions(),
-                                        tasks: session.team_tasks(),
-                                    },
-                                ))
+                                .send((tab_id, UiEvent::TeamSnapshot {
+                                    sessions: snapshot.sessions,
+                                    tasks: snapshot.tasks,
+                                }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::TeamMessage {
@@ -3369,32 +3389,19 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             message,
                             mode,
                         } => {
-                            let result = session
-                                .send_team_message(&target, &message, &mode)
-                                .map(|()| format!("Queued a message for team session {target}."))
+                            let result = session.team_message_receipt(&target, &message, &mode)
                                 .unwrap_or_else(|error| format!("Team message failed: {error:#}"));
                             event_tx
-                                .send((tab_id, UiEvent::SubagentMessageResult(result)))
+                                .send((tab_id, UiEvent::SessionMessageResult(result)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::SubagentMessage { task_id, message } => {
-                            let result = match session.message_subagent_run(&task_id, message) {
-                                Ok(vanora_core::BackgroundSubagentMessageOutcome::Accepted) => {
-                                    "Subagent message queued.".to_owned()
-                                }
-                                Ok(vanora_core::BackgroundSubagentMessageOutcome::NotRunning(
-                                    status,
-                                )) => format!("Subagent task is {status:?}."),
-                                Ok(vanora_core::BackgroundSubagentMessageOutcome::Interrupted) => {
-                                    "Subagent task was interrupted.".to_owned()
-                                }
-                                Err(error) => format!("Subagent message failed: {error:#}"),
-                            };
+                            let result = session.subagent_message_receipt(&task_id, message)
+                                .unwrap_or_else(|error| format!("Subagent message failed: {error:#}"));
                             event_tx
-                                .send((tab_id, UiEvent::SubagentMessageResult(result)))
+                                .send((tab_id, UiEvent::SessionMessageResult(result)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-
                         SessionSettingRequest::Name(request) => {
                             let changed = request.name.is_some();
                             let result = if let Some(name) = request.name.as_deref() {

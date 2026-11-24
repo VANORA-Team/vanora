@@ -792,6 +792,15 @@ grant for another session returns `403`. A revoked or expired grant returns
 `401` on the next request. The server rechecks the grant after reading the
 snapshot and before streaming. An authorized transfer can finish once started.
 
+## Team and workflow views
+
+The `get_team` and `send_team_message` commands require owner or paired-device
+credentials. Team operations use the registry on the connected Core host.
+`get_workflows` lists workflow cells owned by the attached session, and
+`send_subagent_message` sends input to that session's background task.
+These session-scoped commands require write access. The Core services these
+requests when the current action releases the session.
+
 ## Loading recent session history
 
 Use `GET /v2/sessions/{session_id}/snapshot/recent?limit=50` to open a

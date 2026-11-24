@@ -108,7 +108,10 @@ impl App {
             }
             UiEvent::Agent(event) => self.handle_agent_event(event),
             UiEvent::WorkflowCells(cells) => self.workflow_cells = cells,
-            UiEvent::SubagentMessageResult(message) => self.status = message,
+            UiEvent::SessionMessageResult(message) => {
+                self.status = sanitize_terminal_text(&message)
+            }
+            UiEvent::SessionRuntimeError(error) => self.status = sanitize_terminal_text(&error),
             UiEvent::TeamSnapshot { sessions, tasks } => {
                 self.team_sessions = sessions;
                 self.team_tasks = tasks;

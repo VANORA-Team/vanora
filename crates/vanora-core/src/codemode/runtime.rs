@@ -272,7 +272,8 @@ impl CellRegistry {
 }
 
 /// One running or finished background codemode cell, for `/workflows`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkflowCellSnapshot {
     pub id: String,
     pub running: bool,

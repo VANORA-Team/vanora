@@ -1492,6 +1492,37 @@ impl AgentSession {
             .unwrap_or_default()
     }
 
+    /// Read the team view for the connected Core host.
+    pub fn team_snapshot(&self) -> crate::team::TeamSnapshot {
+        crate::team::TeamSnapshot {
+            sessions: self.team_sessions(),
+            tasks: self.team_tasks(),
+        }
+    }
+
+    /// Queue a team message and return a receipt for the caller.
+    pub fn team_message_receipt(&self, target: &str, message: &str, mode: &str) -> Result<String> {
+        self.send_team_message(target, message, mode)?;
+        Ok(format!("Queued a message for team session {target}."))
+    }
+
+    /// Return the outcome of steering a background task.
+    pub fn subagent_message_receipt(
+        &self,
+        task_id: &str,
+        message: impl Into<String>,
+    ) -> Result<String> {
+        Ok(match self.message_subagent_run(task_id, message)? {
+            BackgroundSubagentMessageOutcome::Accepted => "Subagent message queued.".to_owned(),
+            BackgroundSubagentMessageOutcome::NotRunning(status) => {
+                format!("Subagent task is {status:?}.")
+            }
+            BackgroundSubagentMessageOutcome::Interrupted => {
+                "Subagent task was interrupted.".to_owned()
+            }
+        })
+    }
+
     /// Return the current session's workflow runs for the `/workflows` view.
     pub fn workflow_cells(&self) -> Vec<crate::codemode::WorkflowCellSnapshot> {
         crate::codemode::workflow_cells(&self.codemode_cells)

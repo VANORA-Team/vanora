@@ -237,6 +237,51 @@ async fn writable_tree_updates_the_session_and_notifies_viewers() {
 }
 
 #[tokio::test]
+async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
+    let server = TestServer::start().await;
+    let store = SessionStore::project(server.directory.path());
+    let owner = server.client(OWNER_TOKEN);
+    let first = common::saved_session(&store, server.directory.path(), "chat-latest").to_string();
+    let second = common::saved_session(&store, server.directory.path(), "chat-latest").to_string();
+    for id in [&first, &second] {
+        let (mut writer, mut reader) = owner.connect_session(id).await.unwrap().into_parts();
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::GetTeam { id: None }))
+            .await
+            .unwrap();
+        let reply = next_success(&mut reader).await;
+        let snapshot: vanora_core::TeamSnapshot =
+            serde_json::from_value(reply.data.unwrap()).unwrap();
+        assert!(snapshot.sessions.iter().any(|session| &session.id == id));
+        if id == &second {
+            assert!(snapshot.sessions.iter().any(|session| session.id == first));
+        }
+        writer.close().await.unwrap();
+    }
+
+    let grant = owner
+        .create_session_grant(&second, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let client = server.client(&grant.bearer_token);
+    let (mut writer, mut reader) = client.connect_session(&second).await.unwrap().into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetTeam { id: None }))
+        .await
+        .unwrap();
+    assert!(!next_response(&mut reader).await.success);
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetWorkflows {
+            id: None,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(next_success(&mut reader).await.data, Some(json!([])));
+    writer.close().await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn session_stats_report_an_estimated_context_usage() {
     let server = TestServer::start().await;
     let client = server.client(OWNER_TOKEN);
@@ -370,6 +415,12 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
         .await
         .expect("send duplicate bash");
     writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetWorkflows {
+            id: Some("workflows".to_owned()),
+        }))
+        .await
+        .expect("queue workflow view until Bash releases the session");
+    writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
             id: Some("state".to_owned()),
         }))
@@ -386,11 +437,12 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
         .await
         .expect("abort through the same socket");
     let mut replies = HashMap::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let reply = next_success(&mut reader).await;
         replies.insert(reply.id.clone().expect("correlation ID"), reply);
     }
     assert_eq!(replies["abort"].command, "abort_bash");
+    assert_eq!(replies["workflows"].data, Some(json!([])));
     let first_bash = replies["bash-first"].data.as_ref().expect("bash result");
     assert_eq!(first_bash["cancelled"], true);
     assert_eq!(replies["bash-retry"].data.as_ref(), Some(first_bash));

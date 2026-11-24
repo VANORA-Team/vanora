@@ -232,6 +232,8 @@ pub(crate) fn authorize_rpc_input(
     if matches!(
         command,
         RpcCommand::ExportHtml { .. }
+            | RpcCommand::GetTeam { .. }
+            | RpcCommand::SendTeamMessage { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
             | RpcCommand::Clone { .. }
@@ -274,6 +276,10 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SetSessionName { .. }
             | RpcCommand::SetEntryLabel { .. }
             | RpcCommand::NavigateTree { .. }
+            | RpcCommand::GetTeam { .. }
+            | RpcCommand::GetWorkflows { .. }
+            | RpcCommand::SendTeamMessage { .. }
+            | RpcCommand::SendSubagentMessage { .. }
             | RpcCommand::SetGoal { .. }
             | RpcCommand::SetPlan { .. }
             | RpcCommand::SetPermissionPreset { .. }
