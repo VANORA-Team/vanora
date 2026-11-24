@@ -2545,15 +2545,14 @@ mod tests {
         );
     }
 
-    /// Runs `command` with `executor` in `cwd` and returns its exit code and
-    /// combined output.
+    /// Runs `command` in `cwd`, propagating executor rejections.
     #[cfg(target_os = "linux")]
     async fn run_sandboxed(
         executor: &dyn ToolCommandExecutor,
         cwd: &Path,
         command: &str,
-    ) -> (Option<i32>, String) {
-        let working_directory = executor.working_directory(cwd).await.unwrap();
+    ) -> Result<(Option<i32>, String)> {
+        let working_directory = executor.working_directory(cwd).await?;
         let output = executor
             .execute(crate::tool_command::ToolCommandRequest {
                 command: command.to_owned(),
@@ -2561,14 +2560,13 @@ mod tests {
                 timeout: Some(std::time::Duration::from_secs(60)),
                 sandbox_permissions: crate::tool_command::SandboxPermissions::UseDefault,
             })
-            .await
-            .unwrap();
+            .await?;
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        (output.exit_code, text)
+        Ok((output.exit_code, text))
     }
 
     #[cfg(target_os = "linux")]
@@ -2612,7 +2610,8 @@ mod tests {
             &cwd,
             "git status --short --branch && git log --format=%s && git diff --name-only HEAD~1 && git show --stat --format=%H HEAD",
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(code, Some(0), "{output}");
         assert!(output.contains(&format!("## {branch}")), "{output}");
         assert!(
@@ -2624,43 +2623,54 @@ mod tests {
 
         // The worktree is writable; the parent checkout and the worktree's
         // Git metadata are not.
-        let (code, output) = run_sandboxed(child, &cwd, "printf child > child.txt").await;
+        let (code, output) = run_sandboxed(child, &cwd, "printf child > child.txt")
+            .await
+            .unwrap();
         assert_eq!(code, Some(0), "{output}");
         assert_eq!(
             fs::read_to_string(worktree.join("child.txt")).unwrap(),
             "child"
         );
         let escape = repo.join("escaped.txt");
-        let (_, output) = run_sandboxed(
+        let error = run_sandboxed(
             child,
             &cwd,
             &format!("printf escaped > '{}'", escape.display()),
         )
-        .await;
-        assert!(
-            !escape.exists(),
-            "the subagent wrote the parent checkout: {output}"
-        );
+        .await
+        .expect_err("the executor must reject access to the parent checkout");
+        assert!(error.to_string().contains("parent checkout"), "{error:#}");
+        assert!(!escape.exists());
         let config_before = fs::read(worktree.join(".git").join("config")).unwrap();
         let (code, output) = run_sandboxed(
             child,
             &cwd,
             "printf '[core]\\n\\tfsmonitor = true\\n' >> .git/config",
         )
-        .await;
+        .await
+        .unwrap();
         assert_ne!(code, Some(0), "{output}");
         assert_eq!(
             fs::read(worktree.join(".git").join("config")).unwrap(),
             config_before
         );
-        let (code, output) = run_sandboxed(child, &cwd, "git add child.txt").await;
+        let (code, output) = run_sandboxed(child, &cwd, "git add child.txt")
+            .await
+            .unwrap();
         assert_ne!(code, Some(0), "Git wrote the read-only index: {output}");
 
         let delivery = isolated.finish().await.unwrap();
         assert!(delivery.contains("child.txt"), "{delivery}");
         // The sandbox's placeholders for protected paths are gone.
         assert!(!delivery.contains(".env"), "{delivery}");
-        assert_eq!(run_git(&repo, &["rev-parse", &branch]).trim(), snapshot);
+        assert_eq!(
+            run_git(&repo, &["rev-parse", &format!("{branch}^")]).trim(),
+            snapshot
+        );
+        assert_eq!(
+            run_git(&repo, &["show", &format!("{branch}:child.txt")]),
+            "child"
+        );
         assert_eq!(
             run_git(&repo, &["status", "--porcelain"]),
             " M top.txt\n",
