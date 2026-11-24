@@ -25,6 +25,7 @@ use vanora_client::{RemoteServerClient, RemoteSessionCoordinator, RemoteSessionU
 use vanora_protocol::{
     InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionResponse,
     ReplyInteractionResult, RpcCommand, RpcOutputRecord, RpcResponse, SessionListItem,
+    StreamingBehavior,
 };
 
 use crate::{
@@ -32,7 +33,7 @@ use crate::{
     interactions::{self, InteractionCommand, PendingInteractions, TokenRegistry},
     pacing::{ChatPacer, PaceKind},
     render::{self, Renderer, chunk_document},
-    state::{OutboxEntry, State},
+    state::{InboundRequest, OutboxEntry, State},
     supervisor::{Channel, InboundRecord, OutcomeUnknown},
 };
 
@@ -461,15 +462,10 @@ fn is_idempotent(record: &BridgeRecord) -> bool {
 /// Which reply a sent RPC command is waiting for.
 #[derive(Clone, Debug)]
 enum RequestKind {
-    Prompt,
-    Steer {
-        message: String,
-        images: Vec<Value>,
+    Inbound {
         event_id: String,
-        retried: bool,
-    },
-    Interaction {
-        interaction_id: u64,
+        interaction_id: Option<u64>,
+        run_observed: bool,
     },
     Query,
 }
@@ -563,6 +559,8 @@ struct BindingActor {
     session_ready: bool,
     busy: bool,
     run: Option<RunState>,
+    /// An acknowledged prompt whose first run event has not arrived yet.
+    accepted_prompt: Option<String>,
     next_run_id: u64,
     tokens: TokenRegistry,
     pending: PendingInteractions,
@@ -594,6 +592,7 @@ impl BindingActor {
             session_ready: false,
             busy: false,
             run: None,
+            accepted_prompt: None,
             next_run_id: 1,
             tokens: TokenRegistry::new(),
             pending: PendingInteractions::new(),
@@ -674,7 +673,7 @@ impl BindingActor {
                     }
                     self.flush(false).await;
                 }
-                Polled::CoordinatorClosed => self.coordinator = None,
+                Polled::CoordinatorClosed => self.forget_coordinator(),
                 Polled::ReceiverClosed => break,
                 Polled::Idle if retire(&self.receiver) => break,
                 Polled::Idle => idle_since = Instant::now(),
@@ -721,16 +720,17 @@ impl BindingActor {
         {
             return;
         }
-        let fresh = self
-            .state
-            .mark_seen(&self.key.instance, &message.event_id)
-            .unwrap_or(true);
-        if !fresh {
-            return;
+        match self.replay_inbound(&message.event_id, None).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                self.post_text(&format!("Could not deliver the message: {error:#}"));
+                return;
+            }
         }
 
         if let Some(command) = commands::parse(&message.text) {
-            if let Err(error) = self.on_command(command).await {
+            if let Err(error) = self.on_command(command, &message.event_id).await {
                 self.post_text(&format!("Command failed: {error:#}"));
             }
             return;
@@ -750,10 +750,7 @@ impl BindingActor {
         if prompt.trim().is_empty() {
             return;
         }
-        if let Err(error) = self
-            .send_prompt(prompt, images, &message.event_id, false)
-            .await
-        {
+        if let Err(error) = self.send_prompt(prompt, images, &message.event_id).await {
             self.post_text(&format!("Could not reach the session: {error:#}"));
         }
     }
@@ -762,14 +759,15 @@ impl BindingActor {
         if action.sender.is_bot || !self.is_owner(&action.sender.id) {
             return;
         }
-        let fresh = self
-            .state
-            .mark_seen(&self.key.instance, &action.event_id)
-            .unwrap_or(true);
-        if !fresh {
-            return;
-        }
         self.chat = action.chat.clone();
+        match self.replay_inbound(&action.event_id, Some(&action)).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                self.post_text(&format!("Could not deliver the answer: {error:#}"));
+                return;
+            }
+        }
         let reply = self.tokens.resolve(&action.value).cloned();
         match reply {
             Some(reply) => {
@@ -801,8 +799,7 @@ impl BindingActor {
     async fn apply_update(&mut self, update: RemoteSessionUpdate) {
         match update {
             RemoteSessionUpdate::Connection(status) => match status {
-                vanora_client::RemoteSessionConnectionStatus::Connected { .. }
-                | vanora_client::RemoteSessionConnectionStatus::Ready { .. } => {
+                vanora_client::RemoteSessionConnectionStatus::Ready { .. } => {
                     self.session_ready = true;
                 }
                 vanora_client::RemoteSessionConnectionStatus::Rejected { error } => {
@@ -810,7 +807,8 @@ impl BindingActor {
                     eprintln!("vanora im: session access rejected: {error}");
                     self.post_text(&format!("Session access rejected: {error}"));
                 }
-                vanora_client::RemoteSessionConnectionStatus::Connecting { .. }
+                vanora_client::RemoteSessionConnectionStatus::Connected { .. }
+                | vanora_client::RemoteSessionConnectionStatus::Connecting { .. }
                 | vanora_client::RemoteSessionConnectionStatus::Resyncing { .. }
                 | vanora_client::RemoteSessionConnectionStatus::Disconnected { .. } => {
                     self.session_ready = false;
@@ -830,16 +828,16 @@ impl BindingActor {
             }
             RemoteSessionUpdate::RequestOutcomeUnknown {
                 request_id,
+                command_id,
                 command,
-                ..
             } => {
+                self.requests.remove(&command_id);
                 eprintln!(
                     "vanora im: request {} ({command}) has an unknown outcome",
                     request_id.unwrap_or_default()
                 );
                 self.post_text(
-                    "The last request may not have been processed. \
-                     Check `/status` before sending it again.",
+                    "The last request may have reached the server. Check `/status` or the session history before sending it as a new message.",
                 );
             }
             RemoteSessionUpdate::Record(record) => self.on_record(record).await,
@@ -870,6 +868,35 @@ impl BindingActor {
             }
             Some("session_settings_changed") => return,
             _ => {}
+        }
+        // Events and replies travel on separate server queues. Either can
+        // arrive first, and a queued prompt never has its own run events.
+        if let Some(prompt_id) = event.get("promptId").and_then(Value::as_str)
+            && matches!(
+                event.get("type").and_then(Value::as_str),
+                Some("agent_start" | "turn_start" | "message_start")
+            )
+        {
+            let accepted = self.accepted_prompt.as_deref() == Some(prompt_id);
+            let first_event = match self.requests.get_mut(prompt_id) {
+                Some(RequestKind::Inbound {
+                    interaction_id: None,
+                    run_observed,
+                    ..
+                }) => !std::mem::replace(run_observed, true),
+                _ => false,
+            };
+            if accepted {
+                self.accepted_prompt = None;
+            }
+            if (accepted || first_event)
+                && self
+                    .run
+                    .as_ref()
+                    .is_none_or(|run| run.prompt_id != prompt_id)
+            {
+                self.start_run(prompt_id);
+            }
         }
         let matches_run = self.run.as_ref().is_some_and(|run| {
             event.get("promptId").and_then(Value::as_str) == Some(run.prompt_id.as_str())
@@ -1065,40 +1092,22 @@ impl BindingActor {
             return;
         };
         match kind {
-            RequestKind::Prompt => {
-                if !response.success {
-                    self.busy = false;
-                    self.run = None;
-                    self.post_text(&format!(
-                        "Could not start the run: {}",
-                        response.error.unwrap_or_else(|| "unknown error".to_owned())
-                    ));
-                }
-            }
-            RequestKind::Steer {
-                message,
-                images,
+            RequestKind::Inbound {
                 event_id,
-                retried,
+                interaction_id,
+                run_observed,
             } => {
-                if response.success {
-                    return;
+                if !run_observed
+                    && interaction_id.is_none()
+                    && response.success
+                    && response
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["disposition"] == "started")
+                {
+                    self.accepted_prompt = Some(id);
                 }
-                let error = response.error.unwrap_or_default();
-                let no_active_run = error.to_ascii_lowercase().contains("no active run");
-                if no_active_run && !retried {
-                    self.busy = false;
-                    if let Err(error) =
-                        Box::pin(self.send_prompt(message, images, &event_id, true)).await
-                    {
-                        self.post_text(&format!("Could not start the run: {error:#}"));
-                    }
-                } else {
-                    self.post_text(&format!("Could not deliver the message: {error}"));
-                }
-            }
-            RequestKind::Interaction { interaction_id } => {
-                self.on_interaction_response(interaction_id, response).await
+                self.finish_inbound(&event_id, interaction_id, response);
             }
             RequestKind::Query => {
                 self.responses.insert(id, response);
@@ -1150,29 +1159,49 @@ impl BindingActor {
         self.rewrite_interaction(interaction_id, "resolved");
     }
 
-    async fn on_interaction_response(&mut self, interaction_id: u64, response: RpcResponse) {
-        let status = response.data.as_ref().and_then(|data| {
-            serde_json::from_value::<ReplyInteractionResult>(data.clone())
-                .ok()
-                .map(|result| result.status)
-        });
-        let note = match (response.success, status) {
-            (true, _) => "done",
-            (false, Some(InteractionReplyStatus::NotPending)) => "expired",
-            (false, Some(InteractionReplyStatus::WrongKind)) => "rejected: wrong reply kind",
-            (false, _) => "rejected",
-        };
-        self.tokens.forget_interaction(interaction_id);
-        self.pending.remove(interaction_id);
-        self.rewrite_interaction(interaction_id, note);
-        if note.starts_with("rejected")
-            && let Some(error) = response.error.as_deref()
-        {
-            self.post_text(&format!(
-                "Interaction reply failed: {}",
-                truncate(error, NOTICE_LIMIT_CHARS)
-            ));
+    fn finish_inbound(
+        &mut self,
+        event_id: &str,
+        interaction_id: Option<u64>,
+        response: RpcResponse,
+    ) {
+        let interaction_status = response
+            .data
+            .as_ref()
+            .and_then(|data| serde_json::from_value::<ReplyInteractionResult>(data.clone()).ok())
+            .map(|result| result.status);
+        if response.success || interaction_status == Some(InteractionReplyStatus::NotPending) {
+            if let Err(error) = self.state.mark_seen(&self.key.instance, event_id) {
+                eprintln!("vanora im: could not record the acknowledged delivery: {error:#}");
+                self.post_text(
+                    "The server acknowledged the request, but recording it locally failed.",
+                );
+            }
+            if let Some(interaction_id) = interaction_id {
+                self.tokens.forget_interaction(interaction_id);
+                self.pending.remove(interaction_id);
+                let note = if response.success { "done" } else { "expired" };
+                self.rewrite_interaction(interaction_id, note);
+            }
+            return;
         }
+
+        if let Some(id) = response.id.as_deref()
+            && self.run.as_ref().is_some_and(|run| run.prompt_id == id)
+        {
+            self.busy = false;
+            self.run = None;
+        }
+        let error = response.error.as_deref().unwrap_or("unknown error");
+        let what = if interaction_id.is_some() {
+            "answer"
+        } else {
+            "message"
+        };
+        self.post_text(&format!(
+            "Could not confirm delivery of the {what}: {}",
+            truncate(error, NOTICE_LIMIT_CHARS)
+        ));
     }
 
     /// Replace the last posted chunk of an interaction with its resolved state.
@@ -1393,7 +1422,13 @@ impl BindingActor {
         }
     }
 
-    async fn on_command(&mut self, command: ChatCommand) -> Result<()> {
+    async fn on_command(&mut self, command: ChatCommand, event_id: &str) -> Result<()> {
+        // Immediate bridge commands consume the platform event in the actor.
+        if !matches!(&command, ChatCommand::Interaction(_))
+            && !self.state.mark_seen(&self.key.instance, event_id)?
+        {
+            return Ok(());
+        }
         match command {
             ChatCommand::Help => self.post_text(commands::HELP),
             ChatCommand::New => self.new_session().await?,
@@ -1406,7 +1441,7 @@ impl BindingActor {
             ChatCommand::Status => self.show_status().await?,
             ChatCommand::Abort => self.abort().await?,
             ChatCommand::Model(argument) => self.model(argument.as_deref()).await?,
-            ChatCommand::Interaction(command) => self.reply_command(command).await?,
+            ChatCommand::Interaction(command) => self.reply_command(command, event_id).await?,
             ChatCommand::Invalid(usage) => self.post_text(&format!("Usage: {usage}")),
             ChatCommand::Unknown(name) => {
                 self.post_text(&format!("Unknown command `/{name}`. Try `/help`."))
@@ -1474,6 +1509,8 @@ impl BindingActor {
                 let _ = previous.close().await;
             });
         }
+        self.forget_coordinator();
+        self.session_id = Some(session_id.to_owned());
         self.coordinator = Some(
             RemoteSessionCoordinator::spawn_recent(
                 self.client.clone(),
@@ -1483,14 +1520,20 @@ impl BindingActor {
             )
             .context("open the session stream")?,
         );
-        self.session_id = Some(session_id.to_owned());
+        Ok(())
+    }
+
+    fn forget_coordinator(&mut self) {
+        self.coordinator = None;
+        self.requests.clear();
+        self.responses.clear();
         self.session_ready = false;
         self.busy = false;
         self.run = None;
+        self.accepted_prompt = None;
         self.tokens = TokenRegistry::new();
         self.pending.clear();
         self.interactions.clear();
-        Ok(())
     }
 
     async fn show_status(&mut self) -> Result<()> {
@@ -1594,11 +1637,10 @@ impl BindingActor {
         }
     }
 
-    async fn reply_command(&mut self, command: InteractionCommand) -> Result<()> {
+    async fn reply_command(&mut self, command: InteractionCommand, event_id: &str) -> Result<()> {
         let (interaction_id, response) =
             interactions::resolve_command(&self.pending, &command).map_err(anyhow::Error::msg)?;
-        let event_id = format!("command-{}", Uuid::new_v4());
-        self.reply_interaction(interaction_id, response, &event_id)
+        self.reply_interaction(interaction_id, response, event_id)
             .await
     }
 
@@ -1608,30 +1650,98 @@ impl BindingActor {
         response: InteractionResponse,
         event_id: &str,
     ) -> Result<()> {
-        let command_id = format!("im-{}", Uuid::new_v4());
-        let request_id = format!(
-            "im-reply-{}",
-            sha256_hex(&format!("{}|{}", self.key.instance, event_id))
-        );
-        self.requests.insert(
-            command_id.clone(),
-            RequestKind::Interaction { interaction_id },
-        );
-        self.await_ready().await?;
-        let Some(session) = self.coordinator.as_mut() else {
-            bail!("no session is active");
+        self.submit_inbound(
+            event_id,
+            RpcCommand::ReplyInteraction {
+                id: Some(format!("im-{}", Uuid::new_v4())),
+                interaction_id,
+                response,
+            },
+        )
+        .await
+    }
+
+    /// Consume duplicates only after the server confirmed the original delivery.
+    /// A platform redelivery in the replay window uses the original session
+    /// and command, even when the session now has a different busy state.
+    async fn replay_inbound(
+        &mut self,
+        event_id: &str,
+        action: Option<&ActionEvent>,
+    ) -> Result<bool> {
+        if self.state.was_seen(&self.key.instance, event_id)? {
+            if let Some(action) = action {
+                self.acknowledge(action, None);
+            }
+            return Ok(true);
+        }
+        let Some(request) = self.state.pending_inbound(&self.key.instance, event_id)? else {
+            return Ok(false);
         };
+        if let Some(action) = action {
+            self.acknowledge(action, None);
+        }
+        self.send_inbound(event_id, request).await?;
+        Ok(true)
+    }
+
+    async fn submit_inbound(&mut self, event_id: &str, command: RpcCommand) -> Result<()> {
+        let session_id = self.ensure_session().await?;
+        let request = InboundRequest::new(session_id, command);
+        self.state
+            .stage_inbound(&self.key.instance, event_id, &request)?;
+        self.send_inbound(event_id, request).await
+    }
+
+    async fn send_inbound(&mut self, event_id: &str, request: InboundRequest) -> Result<()> {
+        let command_id = request
+            .command
+            .id()
+            .context("inbound delivery has no RPC correlation ID")?
+            .to_owned();
+        if self.requests.contains_key(&command_id) {
+            return Ok(());
+        }
+        if !request.can_replay() {
+            bail!(
+                "the retry window expired; inspect the session before sending it as a new message"
+            );
+        }
+        let session_id = self.ensure_session().await?;
+        if session_id != request.session_id {
+            bail!(
+                "the original delivery belongs to another session; check that session before sending again"
+            );
+        }
+        self.await_ready().await?;
+        if !request.can_replay() {
+            bail!(
+                "the retry window expired while connecting; inspect the session before sending it as a new message"
+            );
+        }
+        let (operation, interaction_id) = match &request.command {
+            RpcCommand::Prompt { .. } => ("prompt", None),
+            RpcCommand::ReplyInteraction { interaction_id, .. } => ("reply", Some(*interaction_id)),
+            _ => bail!("unsupported inbound delivery command"),
+        };
+        let request_id = format!(
+            "im-{operation}-{}",
+            sha256_hex(&format!("{}|{event_id}", self.key.instance))
+        );
+        let session = self.coordinator.as_mut().context("no session is active")?;
         session
-            .send_request(
-                request_id,
-                RpcCommand::ReplyInteraction {
-                    id: Some(command_id),
-                    interaction_id,
-                    response,
-                },
-            )
+            .send_request(request_id, request.command)
             .await
-            .context("send the interaction reply")
+            .context("send the recorded delivery")?;
+        self.requests.insert(
+            command_id,
+            RequestKind::Inbound {
+                event_id: event_id.to_owned(),
+                interaction_id,
+                run_observed: false,
+            },
+        );
+        Ok(())
     }
 
     async fn ensure_session(&mut self) -> Result<String> {
@@ -1699,7 +1809,7 @@ impl BindingActor {
                 SessionPoll::Update(update) => self.apply_update(update).await,
                 SessionPoll::Timeout => bail!("the session did not connect in time"),
                 SessionPoll::Closed => {
-                    self.coordinator = None;
+                    self.forget_coordinator();
                     bail!("the session stream closed");
                 }
             }
@@ -1712,58 +1822,17 @@ impl BindingActor {
         message: String,
         images: Vec<Value>,
         event_id: &str,
-        retried: bool,
     ) -> Result<()> {
-        self.ensure_session().await?;
-        self.await_ready().await?;
-        let hashed = sha256_hex(&format!("{}|{}", self.key.instance, event_id));
-        let command_id = format!("im-{}", Uuid::new_v4());
-        if self.busy {
-            let request_id = format!("im-steer-{hashed}");
-            self.requests.insert(
-                command_id.clone(),
-                RequestKind::Steer {
-                    message: message.clone(),
-                    images: images.clone(),
-                    event_id: event_id.to_owned(),
-                    retried,
-                },
-            );
-            let Some(session) = self.coordinator.as_mut() else {
-                bail!("no session is active");
-            };
-            return session
-                .send_request(
-                    request_id,
-                    RpcCommand::Steer {
-                        id: Some(command_id),
-                        message,
-                        images,
-                    },
-                )
-                .await
-                .context("send the steering message");
-        }
-        let request_id = format!("im-prompt-{hashed}");
-        self.requests
-            .insert(command_id.clone(), RequestKind::Prompt);
-        let Some(session) = self.coordinator.as_mut() else {
-            bail!("no session is active");
-        };
-        session
-            .send_request(
-                request_id,
-                RpcCommand::Prompt {
-                    id: Some(command_id.clone()),
-                    message,
-                    images,
-                    streaming_behavior: None,
-                },
-            )
-            .await
-            .context("send the prompt")?;
-        self.start_run(&command_id);
-        Ok(())
+        self.submit_inbound(
+            event_id,
+            RpcCommand::Prompt {
+                id: Some(format!("im-{}", Uuid::new_v4())),
+                message,
+                images,
+                streaming_behavior: Some(StreamingBehavior::Steer),
+            },
+        )
+        .await
     }
 
     fn start_run(&mut self, prompt_id: &str) {
@@ -1833,9 +1902,7 @@ impl BindingActor {
                     bail!("timed out waiting for the session");
                 }
                 SessionPoll::Closed => {
-                    self.coordinator = None;
-                    self.requests.remove(&id);
-                    self.responses.remove(&id);
+                    self.forget_coordinator();
                     bail!("the session stream closed");
                 }
             }
@@ -2330,6 +2397,87 @@ mod tests {
             .expect("binding stops without an outbound sender ownership cycle")
             .expect("worker exits");
         assert_eq!(Arc::strong_count(&state), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_and_uncertain_inbound_requests_remain_pending_until_acknowledged() {
+        let (directory, state) = test_state();
+        let (channel, _) =
+            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                state: state.clone(),
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+        );
+        let command_id = "rpc-a".to_owned();
+        let event_id = "event-a";
+        let request = InboundRequest::new(
+            "session-a".to_owned(),
+            RpcCommand::Prompt {
+                id: Some(command_id.clone()),
+                message: "original text".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: Some(StreamingBehavior::Steer),
+            },
+        );
+        state
+            .stage_inbound("test", event_id, &request)
+            .expect("stage delivery");
+        let kind = RequestKind::Inbound {
+            event_id: event_id.to_owned(),
+            interaction_id: None,
+            run_observed: false,
+        };
+
+        actor.requests.insert(command_id.clone(), kind.clone());
+        actor
+            .on_response(RpcResponse::failure(
+                Some(command_id.clone()),
+                "prompt",
+                "rejected",
+            ))
+            .await;
+        assert!(outgoing.try_recv().is_ok(), "report the rejected delivery");
+        assert!(!state.was_seen("test", event_id).expect("seen"));
+
+        actor.requests.insert(command_id.clone(), kind.clone());
+        actor
+            .apply_update(RemoteSessionUpdate::RequestOutcomeUnknown {
+                request_id: Some("idempotency-key".to_owned()),
+                command_id: command_id.clone(),
+                command: "prompt".to_owned(),
+            })
+            .await;
+        assert!(outgoing.try_recv().is_ok(), "report the uncertain delivery");
+        assert!(!actor.requests.contains_key(&command_id));
+        assert!(!state.was_seen("test", event_id).expect("seen"));
+        assert_eq!(
+            state.pending_inbound("test", event_id).expect("load"),
+            Some(request)
+        );
+
+        actor.requests.insert(command_id.clone(), kind);
+        actor
+            .on_response(RpcResponse::success(
+                Some(command_id),
+                "prompt",
+                Some(serde_json::json!({"disposition": "steered"})),
+            ))
+            .await;
+        assert!(state.was_seen("test", event_id).expect("seen"));
+        assert_eq!(state.pending_inbound("test", event_id).expect("load"), None);
     }
 
     #[tokio::test]

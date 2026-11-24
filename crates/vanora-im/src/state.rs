@@ -9,8 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use vanora_channel::BridgeRecord;
+use vanora_protocol::RpcCommand;
 
 /// How long an inbound event ID is remembered for redelivery suppression.
 pub const SEEN_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -32,6 +34,13 @@ CREATE TABLE IF NOT EXISTS seen (
     at_ms INTEGER NOT NULL,
     PRIMARY KEY (instance, event_id)
 );
+CREATE TABLE IF NOT EXISTS inbound_requests (
+    instance TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (instance, event_id)
+);
 CREATE TABLE IF NOT EXISTS outbox (
     action_id TEXT PRIMARY KEY,
     instance TEXT NOT NULL,
@@ -46,6 +55,30 @@ pub struct OutboxEntry {
     pub action_id: String,
     pub payload: String,
     pub created_ms: i64,
+}
+
+/// The original wire command and session for an unacknowledged inbound event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct InboundRequest {
+    pub(crate) session_id: String,
+    pub(crate) command: RpcCommand,
+    pub(crate) first_attempt_ms: i64,
+}
+
+impl InboundRequest {
+    pub(crate) fn new(session_id: String, command: RpcCommand) -> Self {
+        Self {
+            session_id,
+            command,
+            first_attempt_ms: now_ms(),
+        }
+    }
+
+    pub(crate) fn can_replay(&self) -> bool {
+        // Leave margin within the server's 15-minute idempotency window.
+        let age = now_ms().saturating_sub(self.first_attempt_ms);
+        (0..14 * 60 * 1000).contains(&age)
+    }
 }
 
 /// SQLite state shared by every binding actor.
@@ -266,6 +299,12 @@ impl State {
                 params![now_ms() - SEEN_RETENTION_MS],
             )
             .context("prune IM seen events")?;
+        connection
+            .execute(
+                "DELETE FROM inbound_requests WHERE created_ms < ?1",
+                params![now_ms().saturating_sub(SEEN_RETENTION_MS)],
+            )
+            .context("prune IM inbound requests")?;
         let outbox_connection = Connection::open(path)
             .with_context(|| format!("open IM state database {}", path.display()))?;
         configure(&outbox_connection)?;
@@ -315,15 +354,69 @@ impl State {
         Ok(())
     }
 
-    /// Record an inbound event ID. Returns `false` when it was already seen.
-    pub fn mark_seen(&self, instance: &str, event_id: &str) -> Result<bool> {
+    pub(crate) fn was_seen(&self, instance: &str, event_id: &str) -> Result<bool> {
         let connection = self.connection();
-        let inserted = connection
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM seen WHERE instance = ?1 AND event_id = ?2)",
+                params![instance, event_id],
+                |row| row.get(0),
+            )
+            .context("check whether the IM event was delivered")
+    }
+
+    pub(crate) fn pending_inbound(
+        &self,
+        instance: &str,
+        event_id: &str,
+    ) -> Result<Option<InboundRequest>> {
+        let connection = self.connection();
+        let payload = connection
+            .query_row(
+                "SELECT payload FROM inbound_requests WHERE instance = ?1 AND event_id = ?2",
+                params![instance, event_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .context("read the previous IM delivery attempt")?;
+        payload
+            .map(|payload| serde_json::from_str(&payload).context("decode IM delivery"))
+            .transpose()
+    }
+
+    pub(crate) fn stage_inbound(
+        &self,
+        instance: &str,
+        event_id: &str,
+        request: &InboundRequest,
+    ) -> Result<()> {
+        let payload = serde_json::to_string(request).context("encode IM delivery")?;
+        self.connection()
+            .execute(
+                "INSERT INTO inbound_requests (instance, event_id, created_ms, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![instance, event_id, request.first_attempt_ms, payload],
+            )
+            .context("record IM delivery before sending")?;
+        Ok(())
+    }
+
+    /// Record a handled inbound event, clearing any attempt in the same transaction.
+    pub fn mark_seen(&self, instance: &str, event_id: &str) -> Result<bool> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction().context("settle IM delivery")?;
+        let inserted = transaction
             .execute(
                 "INSERT OR IGNORE INTO seen (instance, event_id, at_ms) VALUES (?1, ?2, ?3)",
                 params![instance, event_id, now_ms()],
             )
-            .context("record IM seen event")?;
+            .context("record handled IM event")?;
+        transaction
+            .execute(
+                "DELETE FROM inbound_requests WHERE instance = ?1 AND event_id = ?2",
+                params![instance, event_id],
+            )
+            .context("clear settled IM delivery")?;
+        transaction.commit().context("commit IM delivery")?;
         Ok(inserted == 1)
     }
 
@@ -508,6 +601,43 @@ mod tests {
         let pending = state.pending_outbox("echo").await.expect("pending");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].action_id, "a2");
+    }
+
+    #[test]
+    fn inbound_delivery_survives_reopening_until_acknowledged() {
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("state.sqlite");
+        let request = InboundRequest::new(
+            "session-a".to_owned(),
+            RpcCommand::Prompt {
+                id: Some("im-rpc".to_owned()),
+                message: "original text".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: Some(vanora_protocol::StreamingBehavior::Steer),
+            },
+        );
+        {
+            let state = State::open(&path).expect("open state");
+            state
+                .stage_inbound("echo", "event-a", &request)
+                .expect("stage delivery");
+        }
+
+        let state = State::open(&path).expect("reopen state");
+        assert!(!state.was_seen("echo", "event-a").expect("seen"));
+        let staged = state
+            .pending_inbound("echo", "event-a")
+            .expect("load delivery")
+            .expect("unacknowledged delivery");
+        assert_eq!(staged, request);
+        assert!(staged.can_replay());
+
+        state.mark_seen("echo", "event-a").expect("acknowledge");
+        assert!(state.was_seen("echo", "event-a").expect("seen"));
+        assert_eq!(
+            state.pending_inbound("echo", "event-a").expect("load"),
+            None
+        );
     }
 
     #[test]
