@@ -18,7 +18,9 @@ use tokio::{
 };
 use vanora_channel::{
     ActionError, AdapterSession, BridgeRecord, error_code,
-    sdk::{self, InboundFilter, Performed, Platform, ServeOptions},
+    sdk::{
+        self, DURABLE_INBOUND, InboundFilter, InboundJournal, Performed, Platform, ServeOptions,
+    },
 };
 
 /// Adapter records waiting for the writer.
@@ -39,15 +41,14 @@ const BOT_INFO_MAX_RETRY: Duration = Duration::from_secs(300);
 /// the channel.
 pub async fn run() -> Result<()> {
     let config = FeishuConfig::from_env()?;
-    let session =
-        AdapterSession::start(BufReader::new(stdin()), stdout(), channel_hello(&config)).await?;
+    let mut hello = channel_hello(&config);
+    hello
+        .capabilities
+        .extensions
+        .insert(DURABLE_INBOUND.into(), true.into());
+    let session = AdapterSession::start(BufReader::new(stdin()), stdout(), hello).await?;
     let hello_ok = session.hello_ok().clone();
-    std::fs::create_dir_all(&hello_ok.spool_dir).with_context(|| {
-        format!(
-            "create the bridge spool directory {}",
-            hello_ok.spool_dir.display()
-        )
-    })?;
+    let journal = InboundJournal::open(&hello_ok.spool_dir, &config.instance)?;
 
     let api = FeishuApi::new(&config)?;
     let filter = InboundFilter::new(&config.instance, &hello_ok);
@@ -59,10 +60,13 @@ pub async fn run() -> Result<()> {
         }
     }
     let (records, inbox) = mpsc::channel(RECORD_CAPACITY);
-    let webhook = Webhook::new(config, Arc::clone(&adapter), records);
+    let webhook = Webhook::durable(config, Arc::clone(&adapter), records, journal);
 
     tokio::select! {
-        result = server::serve(webhook) => result,
+        result = async {
+            webhook.recover().await.context("recover Feishu callbacks")?;
+            server::serve(webhook).await
+        } => result,
         result = sdk::serve(session, adapter, inbox, serve_options()) => result,
     }
 }

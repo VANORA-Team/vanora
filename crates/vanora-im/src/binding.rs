@@ -699,6 +699,7 @@ impl BindingActor {
 
     async fn on_message(&mut self, message: MessageEvent) {
         if message.sender.is_bot {
+            self.channel.complete_inbound(&message.event_id);
             return;
         }
         if !self.is_owner(&message.sender.id) {
@@ -706,6 +707,7 @@ impl BindingActor {
                 "vanora im: ignoring message from {} in {}: not an owner",
                 message.sender.id, message.chat.id
             );
+            self.channel.complete_inbound(&message.event_id);
             return;
         }
         self.chat = message.chat.clone();
@@ -718,6 +720,7 @@ impl BindingActor {
             && !message.mention
             && !message.text.trim_start().starts_with('/')
         {
+            self.channel.complete_inbound(&message.event_id);
             return;
         }
         match self.replay_inbound(&message.event_id, None).await {
@@ -748,6 +751,7 @@ impl BindingActor {
             }
         }
         if prompt.trim().is_empty() {
+            self.channel.complete_inbound(&message.event_id);
             return;
         }
         if let Err(error) = self.send_prompt(prompt, images, &message.event_id).await {
@@ -757,6 +761,7 @@ impl BindingActor {
 
     async fn on_action(&mut self, action: ActionEvent) {
         if action.sender.is_bot || !self.is_owner(&action.sender.id) {
+            self.channel.complete_inbound(&action.event_id);
             return;
         }
         self.chat = action.chat.clone();
@@ -781,6 +786,7 @@ impl BindingActor {
             }
             None => {
                 self.acknowledge(&action, Some("This request is no longer active."));
+                self.channel.complete_inbound(&action.event_id);
             }
         }
     }
@@ -1171,7 +1177,7 @@ impl BindingActor {
             .and_then(|data| serde_json::from_value::<ReplyInteractionResult>(data.clone()).ok())
             .map(|result| result.status);
         if response.success || interaction_status == Some(InteractionReplyStatus::NotPending) {
-            if let Err(error) = self.state.mark_seen(&self.key.instance, event_id) {
+            if let Err(error) = self.complete_inbound(event_id) {
                 eprintln!("vanora im: could not record the acknowledged delivery: {error:#}");
                 self.post_text(
                     "The server acknowledged the request, but recording it locally failed.",
@@ -1423,15 +1429,9 @@ impl BindingActor {
     }
 
     async fn on_command(&mut self, command: ChatCommand, event_id: &str) -> Result<()> {
-        // Immediate bridge commands consume the platform event in the actor.
-        if !matches!(&command, ChatCommand::Interaction(_))
-            && !self.state.mark_seen(&self.key.instance, event_id)?
-        {
-            return Ok(());
-        }
         match command {
             ChatCommand::Help => self.post_text(commands::HELP),
-            ChatCommand::New => self.new_session().await?,
+            ChatCommand::New => self.new_session(event_id).await?,
             ChatCommand::Use(prefix) => self.use_session(&prefix).await?,
             ChatCommand::Sessions => {
                 let current = self.session_id.clone();
@@ -1439,19 +1439,22 @@ impl BindingActor {
                 self.post_text(&commands::sessions_text(current.as_deref(), &sessions));
             }
             ChatCommand::Status => self.show_status().await?,
-            ChatCommand::Abort => self.abort().await?,
+            ChatCommand::Abort => self.abort(event_id).await?,
             ChatCommand::Model(argument) => self.model(argument.as_deref()).await?,
-            ChatCommand::Interaction(command) => self.reply_command(command, event_id).await?,
+            ChatCommand::Interaction(command) => {
+                return self.reply_command(command, event_id).await;
+            }
             ChatCommand::Invalid(usage) => self.post_text(&format!("Usage: {usage}")),
             ChatCommand::Unknown(name) => {
                 self.post_text(&format!("Unknown command `/{name}`. Try `/help`."))
             }
         }
+        self.complete_inbound(event_id)?;
         Ok(())
     }
 
-    async fn new_session(&mut self) -> Result<()> {
-        let request_id = format!("im-session-new-{}", Uuid::new_v4());
+    async fn new_session(&mut self, event_id: &str) -> Result<()> {
+        let request_id = self.inbound_request_id("session-new", event_id);
         let session_id = self
             .client
             .create_session_with_request_id(&request_id)
@@ -1548,14 +1551,20 @@ impl BindingActor {
         Ok(())
     }
 
-    async fn abort(&mut self) -> Result<()> {
-        if self.coordinator.is_none() {
+    async fn abort(&mut self, event_id: &str) -> Result<()> {
+        if self.session_id.is_none()
+            && self
+                .state
+                .binding(&self.key.instance, &self.key.chat_id, self.key.thread())?
+                .is_none()
+        {
             self.post_text("No session is active.");
             return Ok(());
         }
+        self.ensure_session().await?;
         let response = self
             .query(RpcCommand::Abort {
-                id: Some(format!("im-query-{}", Uuid::new_v4())),
+                id: Some(self.inbound_request_id("abort", event_id)),
             })
             .await?;
         if response.success {
@@ -1639,7 +1648,13 @@ impl BindingActor {
 
     async fn reply_command(&mut self, command: InteractionCommand, event_id: &str) -> Result<()> {
         let (interaction_id, response) =
-            interactions::resolve_command(&self.pending, &command).map_err(anyhow::Error::msg)?;
+            match interactions::resolve_command(&self.pending, &command) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    self.complete_inbound(event_id)?;
+                    return Err(anyhow::Error::msg(error));
+                }
+            };
         self.reply_interaction(interaction_id, response, event_id)
             .await
     }
@@ -1661,6 +1676,17 @@ impl BindingActor {
         .await
     }
 
+    fn complete_inbound(&self, event_id: &str) -> Result<()> {
+        self.state.mark_seen(&self.key.instance, event_id)?;
+        self.channel.complete_inbound(event_id);
+        Ok(())
+    }
+
+    fn inbound_request_id(&self, operation: &str, event_id: &str) -> String {
+        let key = sha256_hex(&format!("{}|{event_id}", self.key.instance));
+        format!("im-{operation}-{key}")
+    }
+
     /// Consume duplicates only after the server confirmed the original delivery.
     /// A platform redelivery in the replay window uses the original session
     /// and command, even when the session now has a different busy state.
@@ -1673,6 +1699,7 @@ impl BindingActor {
             if let Some(action) = action {
                 self.acknowledge(action, None);
             }
+            self.channel.complete_inbound(event_id);
             return Ok(true);
         }
         let Some(request) = self.state.pending_inbound(&self.key.instance, event_id)? else {
@@ -1724,10 +1751,7 @@ impl BindingActor {
             RpcCommand::ReplyInteraction { interaction_id, .. } => ("reply", Some(*interaction_id)),
             _ => bail!("unsupported inbound delivery command"),
         };
-        let request_id = format!(
-            "im-{operation}-{}",
-            sha256_hex(&format!("{}|{event_id}", self.key.instance))
-        );
+        let request_id = self.inbound_request_id(operation, event_id);
         self.requests.insert(
             command_id.clone(),
             RequestKind::Inbound {
@@ -2428,8 +2452,13 @@ mod tests {
     #[tokio::test]
     async fn failed_and_uncertain_inbound_requests_remain_pending_until_acknowledged() {
         let (directory, state) = test_state();
-        let (channel, _) =
-            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let mut capabilities = editable_capabilities();
+        capabilities
+            .extensions
+            .insert(vanora_channel::sdk::DURABLE_INBOUND.into(), true.into());
+        let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
+        let journal = vanora_channel::sdk::InboundJournal::open(directory.path(), "test")
+            .expect("open adapter journal");
         let (_sender, receiver) = mpsc::unbounded_channel();
         let (outbound, mut outgoing) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
@@ -2449,6 +2478,9 @@ mod tests {
         );
         let command_id = "rpc-a".to_owned();
         let event_id = "event-a";
+        journal
+            .stage(event_id, &"original text")
+            .expect("stage adapter event");
         let request = InboundRequest::new(
             "session-a".to_owned(),
             RpcCommand::Prompt {
@@ -2490,6 +2522,10 @@ mod tests {
         assert!(!actor.requests.contains_key(&command_id));
         assert!(!state.was_seen("test", event_id).expect("seen"));
         assert_eq!(
+            journal.pending::<String>().expect("pending adapter events"),
+            ["original text"]
+        );
+        assert_eq!(
             state.pending_inbound("test", event_id).expect("load"),
             Some(request)
         );
@@ -2504,6 +2540,12 @@ mod tests {
             .await;
         assert!(state.was_seen("test", event_id).expect("seen"));
         assert_eq!(state.pending_inbound("test", event_id).expect("load"), None);
+        assert!(
+            journal
+                .pending::<String>()
+                .expect("pending adapter events")
+                .is_empty()
+        );
     }
 
     #[tokio::test]

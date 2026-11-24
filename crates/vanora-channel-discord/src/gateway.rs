@@ -1447,6 +1447,7 @@ mod tests {
             "discord",
             &HelloOk {
                 protocol: PROTOCOL_VERSION,
+                durable_inbound: false,
                 bridge: "test".to_owned(),
                 spool_dir: PathBuf::from("."),
                 locale: "en".to_owned(),

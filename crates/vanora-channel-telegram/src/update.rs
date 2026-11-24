@@ -3,6 +3,7 @@
 //! Normalization is pure: media that still needs downloading is returned as a
 //! [`MediaRequest`] so the caller can fetch it into the spool directory.
 
+use serde::{Deserialize, Serialize};
 use vanora_channel::{ActionEvent, AttachmentKind, ChatKind, ChatRef, MessageEvent, Sender};
 
 use crate::telegram::{BotUser, CallbackQuery, Chat, Message, MessageDocument, PhotoSize, User};
@@ -16,7 +17,7 @@ const MAX_FILE_NAME_LEN: usize = 100;
 const MAX_EXTENSION_LEN: usize = 16;
 
 /// A file the adapter must download before publishing the message.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct MediaRequest {
     pub file_id: String,
     pub kind: AttachmentKind,

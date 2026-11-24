@@ -157,6 +157,7 @@ mod tests {
             &mut bridge_write,
             &BridgeRecord::HelloOk(HelloOk {
                 protocol: PROTOCOL_VERSION,
+                durable_inbound: false,
                 bridge: "test".to_owned(),
                 spool_dir: std::env::temp_dir(),
                 locale: "en".to_owned(),

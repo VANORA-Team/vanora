@@ -547,6 +547,7 @@ mod tests {
             adapter()
                 .handle(BridgeRecord::HelloOk(vanora_channel::HelloOk {
                     protocol: vanora_channel::PROTOCOL_VERSION,
+                    durable_inbound: false,
                     bridge: "test".into(),
                     spool_dir: PathBuf::from("/tmp"),
                     locale: "en".into(),
@@ -707,6 +708,7 @@ mod tests {
             "feishu",
             &vanora_channel::HelloOk {
                 protocol: vanora_channel::PROTOCOL_VERSION,
+                durable_inbound: false,
                 bridge: "test".into(),
                 spool_dir: PathBuf::from("/tmp"),
                 locale: "en".into(),

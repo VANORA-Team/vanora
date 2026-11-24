@@ -299,12 +299,9 @@ impl State {
                 params![now_ms() - SEEN_RETENTION_MS],
             )
             .context("prune IM seen events")?;
-        connection
-            .execute(
-                "DELETE FROM inbound_requests WHERE created_ms < ?1",
-                params![now_ms().saturating_sub(SEEN_RETENTION_MS)],
-            )
-            .context("prune IM inbound requests")?;
+        // An adapter can still have an accepted event on disk after its
+        // safe server retry window expires. Keep the original attempt so a
+        // restart cannot submit that event as a new command.
         let outbox_connection = Connection::open(path)
             .with_context(|| format!("open IM state database {}", path.display()))?;
         configure(&outbox_connection)?;

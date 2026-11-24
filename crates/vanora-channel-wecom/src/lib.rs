@@ -285,6 +285,7 @@ mod tests {
             bridge
                 .send(&BridgeRecord::HelloOk(HelloOk {
                     protocol: PROTOCOL_VERSION,
+                    durable_inbound: false,
                     bridge: "test".into(),
                     spool_dir: "spool".into(),
                     locale: "en".into(),

@@ -12,6 +12,7 @@
 //! records in order while slow downloads for different chats run side by side.
 
 mod filter;
+mod inbound;
 mod lanes;
 mod runner;
 
@@ -19,6 +20,7 @@ use anyhow::{Result, bail};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 pub use filter::InboundFilter;
+pub use inbound::{DURABLE_INBOUND, INBOUND_JOURNAL_DIRECTORY, InboundJournal};
 pub use lanes::{ChatLanes, lane_key};
 pub use runner::{DEFAULT_ACTION_DEADLINE, Inbound, Performed, Platform, ServeOptions, serve};
 
@@ -143,6 +145,7 @@ mod tests {
             &mut bridge_write,
             &BridgeRecord::HelloOk(HelloOk {
                 protocol: PROTOCOL_VERSION,
+                durable_inbound: false,
                 bridge: "test".into(),
                 spool_dir: "/tmp".into(),
                 locale: "en".into(),

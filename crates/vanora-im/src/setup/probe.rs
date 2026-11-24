@@ -174,6 +174,7 @@ async fn drive(
             &mut stdin,
             &BridgeRecord::HelloOk(HelloOk {
                 protocol: PROTOCOL_VERSION,
+                durable_inbound: false,
                 bridge: format!("vanora-setup/{}", env!("CARGO_PKG_VERSION")),
                 spool_dir: spool_dir(),
                 locale: "en".into(),

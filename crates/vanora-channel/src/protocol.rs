@@ -397,6 +397,9 @@ pub enum BridgeRecord {
 pub struct HelloOk {
     pub protocol: u32,
     pub bridge: String,
+    /// The bridge can settle entries in the adapter's inbound spool journal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub durable_inbound: bool,
     /// Directory where the adapter may write downloaded attachments.
     pub spool_dir: PathBuf,
     pub locale: String,
@@ -884,12 +887,15 @@ mod tests {
         }))
         .expect("decode an older hello_ok");
         assert_eq!(old.allowed_senders, None);
+        assert!(!old.durable_inbound);
         let value = serde_json::to_value(BridgeRecord::HelloOk(old)).expect("serialize");
         assert!(value.get("allowed_senders").is_none(), "{value}");
+        assert!(value.get("durable_inbound").is_none(), "{value}");
 
         // An older adapter ignores the field it does not know.
         let new = HelloOk {
             protocol: PROTOCOL_VERSION,
+            durable_inbound: true,
             bridge: "vanora/0.1.0".into(),
             spool_dir: "/tmp/spool".into(),
             locale: "en".into(),

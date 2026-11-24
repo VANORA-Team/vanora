@@ -1,6 +1,7 @@
 //! Inbound Feishu callbacks normalized into channel protocol records.
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vanora_channel::{
     ActionEvent, Attachment, AttachmentKind, ChatKind, ChatRef, MessageEvent, Sender,
@@ -29,7 +30,7 @@ pub enum Callback {
 }
 
 /// An inbound message plus the images the adapter still has to download.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct NormalizedMessage {
     pub event: MessageEvent,
     /// Image attachments, in `event.attachments` order, waiting for bytes.
@@ -37,7 +38,7 @@ pub struct NormalizedMessage {
 }
 
 /// One image the adapter fetches into the bridge spool directory.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ImageDownload {
     /// Index of the matching entry in [`NormalizedMessage::event`] attachments.
     pub attachment: usize,

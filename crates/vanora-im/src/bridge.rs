@@ -130,6 +130,11 @@ impl Bridge {
                     sender.id, channel.instance
                 );
             }
+            match &record.record {
+                AdapterRecord::Message(message) => channel.complete_inbound(&message.event_id),
+                AdapterRecord::Action(action) => channel.complete_inbound(&action.event_id),
+                _ => {}
+            }
             return Ok(());
         }
         let Some(chat) = record_chat(&record.record) else {

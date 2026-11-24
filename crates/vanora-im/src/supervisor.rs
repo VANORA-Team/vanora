@@ -17,7 +17,10 @@ use tokio::{
 };
 use vanora_channel::{
     ActionReply, AdapterRecord, BridgeRecord, Capabilities, HelloOk, MAX_RECORD_BYTES,
-    PROTOCOL_VERSION, RecordReader, codec::write_record, validate_hello,
+    PROTOCOL_VERSION, RecordReader,
+    codec::write_record,
+    sdk::{DURABLE_INBOUND, InboundJournal},
+    validate_hello,
 };
 
 use crate::config::{ChannelConfig, ImConfig};
@@ -76,6 +79,7 @@ struct ChannelShared {
     instance: OnceLock<String>,
     /// Capabilities of the latest handshake.
     capabilities: RwLock<Option<Capabilities>>,
+    inbound_journal: OnceLock<InboundJournal>,
     /// The earliest time the next action may be sent under `global_per_sec`.
     next_slot: Mutex<Option<Instant>>,
 }
@@ -108,6 +112,26 @@ impl Channel {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| self.capabilities.clone())
+    }
+
+    pub(crate) fn complete_inbound(&self, event_id: &str) {
+        if !self
+            .current_capabilities()
+            .extensions
+            .get(DURABLE_INBOUND)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(journal) = self.shared.inbound_journal.get()
+            && let Err(error) = journal.complete(event_id)
+        {
+            eprintln!(
+                "vanora im: could not complete inbound event for {}: {error:#}",
+                self.instance
+            );
+        }
     }
 
     /// Reserve the next send slot under the adapter's `global_per_sec` limit
@@ -334,10 +358,21 @@ async fn connect_once(
         .capabilities
         .write()
         .unwrap_or_else(PoisonError::into_inner) = Some(hello.capabilities.clone());
+    let durable_inbound = hello
+        .capabilities
+        .extensions
+        .get(DURABLE_INBOUND)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if durable_inbound && runtime.shared.inbound_journal.get().is_none() {
+        let journal = InboundJournal::open(&runtime.spool_dir, &hello.instance)?;
+        let _ = runtime.shared.inbound_journal.set(journal);
+    }
     write_record(
         &mut stdin,
         &BridgeRecord::HelloOk(HelloOk {
             protocol: PROTOCOL_VERSION,
+            durable_inbound,
             bridge: format!("vanora/{}", env!("CARGO_PKG_VERSION")),
             spool_dir: runtime.spool_dir.clone(),
             locale: runtime.locale.clone(),
@@ -556,13 +591,20 @@ impl Channel {
                 }));
             }
         });
+        let shared = Arc::new(ChannelShared::default());
+        if capabilities.extensions.get(DURABLE_INBOUND) == Some(&serde_json::Value::Bool(true)) {
+            shared
+                .inbound_journal
+                .set(InboundJournal::open(&spool_dir, "test").expect("adapter journal"))
+                .expect("new channel");
+        }
         let channel = Self {
             name: "test".into(),
             instance: "test".into(),
             capabilities,
             spool_dir,
             outbound,
-            shared: Arc::new(ChannelShared::default()),
+            shared,
         };
         (channel, log)
     }

@@ -17,16 +17,20 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
     sync::{
-        Semaphore,
+        OwnedSemaphorePermit, Semaphore,
         mpsc::{self, OwnedPermit},
         oneshot,
     },
 };
-use vanora_channel::{AdapterRecord, sdk::lane_key};
+use vanora_channel::{
+    ActionEvent, AdapterRecord, ChatRef,
+    sdk::{InboundJournal, lane_key},
+};
 
 use crate::{
     adapter::FeishuAdapter,
@@ -51,12 +55,40 @@ pub struct Webhook {
     records: mpsc::Sender<AdapterRecord>,
     permits: Arc<Semaphore>,
     tails: Arc<Mutex<HashMap<String, LaneTail>>>,
+    journal: Option<InboundJournal>,
+    admission: Mutex<()>,
     queue_wait: Duration,
 }
 
 struct LaneTail {
     id: Arc<()>,
     written: oneshot::Receiver<()>,
+}
+
+#[derive(Deserialize, Serialize)]
+enum PendingCallback {
+    Message(Box<NormalizedMessage>),
+    Action(Box<ActionEvent>),
+}
+
+impl PendingCallback {
+    fn needs_download(&self) -> bool {
+        matches!(self, Self::Message(message) if !message.downloads.is_empty())
+    }
+
+    fn event_id(&self) -> &str {
+        match self {
+            Self::Message(message) => &message.event.event_id,
+            Self::Action(action) => &action.event_id,
+        }
+    }
+
+    fn chat(&self) -> &ChatRef {
+        match self {
+            Self::Message(message) => &message.event.chat,
+            Self::Action(action) => &action.chat,
+        }
+    }
 }
 
 /// Bound concurrent callback downloads so a flood cannot exhaust memory.
@@ -74,7 +106,16 @@ impl Webhook {
         adapter: Arc<FeishuAdapter>,
         records: mpsc::Sender<AdapterRecord>,
     ) -> Arc<Self> {
-        Self::with_queue_wait(config, adapter, records, QUEUE_WAIT)
+        Self::with_queue_wait(config, adapter, records, QUEUE_WAIT, None)
+    }
+
+    pub(crate) fn durable(
+        config: FeishuConfig,
+        adapter: Arc<FeishuAdapter>,
+        records: mpsc::Sender<AdapterRecord>,
+        journal: InboundJournal,
+    ) -> Arc<Self> {
+        Self::with_queue_wait(config, adapter, records, QUEUE_WAIT, Some(journal))
     }
 
     fn with_queue_wait(
@@ -82,6 +123,7 @@ impl Webhook {
         adapter: Arc<FeishuAdapter>,
         records: mpsc::Sender<AdapterRecord>,
         queue_wait: Duration,
+        journal: Option<InboundJournal>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -89,6 +131,8 @@ impl Webhook {
             records,
             permits: Arc::new(Semaphore::new(MAX_INFLIGHT_CALLBACKS)),
             tails: Arc::default(),
+            journal,
+            admission: Mutex::new(()),
             queue_wait,
         })
     }
@@ -108,10 +152,8 @@ impl Webhook {
 
     /// Verify, decode, and route one callback body.
     ///
-    /// A callback is acknowledged only once its record holds a slot in the
-    /// bridge queue, so an acknowledged event is never dropped; when the queue
-    /// stays full, Feishu gets a 503 and delivers the event again. Image
-    /// downloads finish after the acknowledgement, in the reserved slot.
+    /// The process acknowledges admitted events after committing them to its
+    /// journal. Image downloads finish in the background, in order per chat.
     pub async fn receive(&self, headers: &HeaderMap, body: &[u8]) -> (StatusCode, Value) {
         let payload = match event::decode(body, self.config.encrypt_key.as_deref()) {
             Ok(payload) => payload,
@@ -160,16 +202,11 @@ impl Webhook {
             Ok(Callback::Challenge(challenge)) => {
                 (StatusCode::OK, json!({ "challenge": challenge }))
             }
-            Ok(Callback::Message(message)) => self.forward_message(*message).await,
-            Ok(Callback::Action(action)) => {
-                let Some(slot) = self.reserve().await else {
-                    return busy();
-                };
-                let key = lane_key(&action.chat);
-                let adapter = Arc::clone(&self.adapter);
-                self.enqueue(key, slot, async move { adapter.emit_action(*action) });
-                (StatusCode::OK, json!({}))
+            Ok(Callback::Message(message)) if self.adapter.admits(&message.event) => {
+                self.admit(PendingCallback::Message(message)).await
             }
+            Ok(Callback::Message(_)) => (StatusCode::OK, json!({})),
+            Ok(Callback::Action(action)) => self.admit(PendingCallback::Action(action)).await,
             Ok(Callback::Ignored(reason)) => {
                 eprintln!("feishu: ignoring callback: {reason}");
                 (StatusCode::OK, json!({}))
@@ -181,32 +218,70 @@ impl Webhook {
         }
     }
 
-    /// Queue a message record, downloading its images after the
-    /// acknowledgement when it has any.
-    async fn forward_message(&self, message: NormalizedMessage) -> (StatusCode, Value) {
-        // A message the bridge would ignore is acknowledged and dropped
-        // before its images are downloaded.
-        if !self.adapter.admits(&message.event) {
-            return (StatusCode::OK, json!({}));
-        }
-        let download = if message.downloads.is_empty() {
-            None
-        } else {
+    async fn admit(&self, callback: PendingCallback) -> (StatusCode, Value) {
+        let download = if callback.needs_download() {
             let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
                 return busy();
             };
             Some(permit)
+        } else {
+            None
         };
         let Some(slot) = self.reserve().await else {
             return busy();
         };
-        let adapter = Arc::clone(&self.adapter);
-        let key = lane_key(&message.event.chat);
-        self.enqueue(key, slot, async move {
-            let _download = download;
-            adapter.emit_message(message).await
-        });
+        // The journal order and lane order must match even when different
+        // runtime workers receive callbacks concurrently.
+        let _admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(journal) = &self.journal {
+            match journal.stage(callback.event_id(), &callback) {
+                Ok(true) => {}
+                Ok(false) => return (StatusCode::OK, json!({})),
+                Err(error) => {
+                    eprintln!("feishu: could not persist callback: {error:#}");
+                    return busy();
+                }
+            }
+        }
+        self.deliver(callback, slot, download);
         (StatusCode::OK, json!({}))
+    }
+
+    /// Replay all unsettled callbacks before accepting fresh webhook traffic,
+    /// while the adapter's writer is already draining the output channel.
+    pub(crate) async fn recover(&self) -> Result<()> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        for callback in journal.pending::<PendingCallback>()? {
+            let download = if callback.needs_download() {
+                Some(Arc::clone(&self.permits).acquire_owned().await?)
+            } else {
+                None
+            };
+            let slot = self.records.clone().reserve_owned().await?;
+            self.deliver(callback, slot, download);
+        }
+        Ok(())
+    }
+
+    fn deliver(
+        &self,
+        callback: PendingCallback,
+        slot: OwnedPermit<AdapterRecord>,
+        download: Option<OwnedSemaphorePermit>,
+    ) {
+        let adapter = Arc::clone(&self.adapter);
+        self.enqueue(lane_key(callback.chat()), slot, async move {
+            let _download = download;
+            match callback {
+                PendingCallback::Message(message) => adapter.emit_message(*message).await,
+                PendingCallback::Action(action) => adapter.emit_action(*action),
+            }
+        });
     }
 
     fn enqueue(
@@ -341,7 +416,7 @@ mod tests {
             std::env::temp_dir(),
         ));
         (
-            Webhook::with_queue_wait(config, adapter, records, Duration::from_millis(200)),
+            Webhook::with_queue_wait(config, adapter, records, Duration::from_millis(200), None),
             received,
         )
     }
@@ -415,6 +490,7 @@ mod tests {
             "feishu",
             &vanora_channel::HelloOk {
                 protocol: vanora_channel::PROTOCOL_VERSION,
+                durable_inbound: false,
                 bridge: "test".into(),
                 spool_dir: std::env::temp_dir(),
                 locale: "en".into(),
@@ -427,7 +503,7 @@ mod tests {
         );
         let (records, mut received) = mpsc::channel(8);
         let webhook =
-            Webhook::with_queue_wait(config, adapter, records, Duration::from_millis(200));
+            Webhook::with_queue_wait(config, adapter, records, Duration::from_millis(200), None);
         let (status, _) = webhook.receive(&HeaderMap::new(), &message_body()).await;
         assert_eq!(status, StatusCode::OK, "Feishu must not redeliver it");
         assert!(received.try_recv().is_err());
@@ -594,6 +670,51 @@ mod tests {
         let (status, _) = webhook.receive(&HeaderMap::new(), &body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn acknowledged_callbacks_can_be_replayed_from_a_new_webhook() {
+        let path =
+            std::env::temp_dir().join(format!("vanora-feishu-inbound-{}", std::process::id()));
+        let config = config();
+        let make_webhook = || {
+            let adapter = Arc::new(FeishuAdapter::new(
+                FeishuApi::new(&config).expect("api"),
+                path.clone(),
+            ));
+            let (records, received) = mpsc::channel(8);
+            let journal = InboundJournal::open(&path, "feishu").expect("open journal");
+            (
+                Webhook::durable(config.clone(), adapter, records, journal),
+                received,
+            )
+        };
+
+        let mut body: Value = serde_json::from_slice(&message_body()).expect("callback");
+        // Hold the receiver until the HTTP handler finishes reserving its slot.
+        let (webhook, received) = make_webhook();
+        for event_id in ["first", "second"] {
+            body["header"]["event_id"] = json!(event_id);
+            let body = serde_json::to_vec(&body).expect("callback JSON");
+            let (status, _) = webhook.receive(&HeaderMap::new(), &body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        drop(received);
+        drop(webhook);
+
+        let (webhook, mut received) = make_webhook();
+        webhook
+            .recover()
+            .await
+            .expect("recover acknowledged callbacks");
+        for expected in ["first", "second"] {
+            let Some(AdapterRecord::Message(message)) = received.recv().await else {
+                panic!("expected a recovered message");
+            };
+            assert_eq!(message.event_id, expected);
+        }
+        drop(webhook);
+        std::fs::remove_dir_all(path).expect("remove test spool");
     }
 
     #[tokio::test]

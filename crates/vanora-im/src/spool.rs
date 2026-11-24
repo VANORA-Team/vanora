@@ -11,6 +11,7 @@ use std::{
 };
 
 use tokio::task::JoinHandle;
+use vanora_channel::sdk::INBOUND_JOURNAL_DIRECTORY;
 
 /// How often the spool directory is pruned while the bridge runs.
 pub const PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -31,6 +32,9 @@ pub fn prune(root: &Path, max_age: Duration, now: SystemTime) -> usize {
             continue;
         };
         for entry in entries.flatten() {
+            if entry.file_name() == INBOUND_JOURNAL_DIRECTORY {
+                continue;
+            }
             let path = entry.path();
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
@@ -95,6 +99,18 @@ mod tests {
         assert!(!old.exists());
         assert!(fresh.exists());
         assert!(nested.exists(), "directories are kept");
+    }
+
+    #[test]
+    fn attachment_retention_does_not_remove_the_inbound_journal() {
+        let root = tempfile::tempdir().expect("spool");
+        let journal = root.path().join("telegram").join(INBOUND_JOURNAL_DIRECTORY);
+        fs::create_dir_all(&journal).expect("journal directory");
+        let pending = journal.join("events.sqlite");
+        fs::write(&pending, b"pending").expect("journal");
+        let future = SystemTime::now() + Duration::from_secs(100);
+        assert_eq!(prune(root.path(), Duration::ZERO, future), 0);
+        assert!(pending.is_file());
     }
 
     #[test]

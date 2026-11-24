@@ -83,6 +83,7 @@ mod tests {
     fn hello_ok(allowed_senders: Option<Vec<String>>) -> HelloOk {
         HelloOk {
             protocol: crate::PROTOCOL_VERSION,
+            durable_inbound: false,
             bridge: "test".into(),
             spool_dir: "/tmp".into(),
             locale: "en".into(),

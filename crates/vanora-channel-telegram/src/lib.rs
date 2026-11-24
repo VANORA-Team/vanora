@@ -16,18 +16,22 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{BufReader, stdin, stdout},
     sync::{Semaphore, mpsc},
     time::{Instant, sleep},
 };
 use vanora_channel::{
-    ActionError, AdapterNotice, AdapterRecord, AdapterSession, Attachment, AttachmentCapability,
-    AttachmentKind, BridgeRecord, ButtonsCapability, Capabilities, DeleteCapability, DeliveryMode,
-    EditCapability, Hello, InboundCapability, Limits, MessageEvent, NoticeLevel,
-    OutboundCapability, PROTOCOL_VERSION, StreamingCapability, TextCapability, ThreadKind,
-    ThreadsCapability, error_code,
-    sdk::{self, ChatLanes, Inbound, InboundFilter, Performed, Platform, ServeOptions, lane_key},
+    ActionError, ActionEvent, AdapterNotice, AdapterRecord, AdapterSession, Attachment,
+    AttachmentCapability, AttachmentKind, BridgeRecord, ButtonsCapability, Capabilities,
+    DeleteCapability, DeliveryMode, EditCapability, Hello, InboundCapability, Limits, MessageEvent,
+    NoticeLevel, OutboundCapability, PROTOCOL_VERSION, StreamingCapability, TextCapability,
+    ThreadKind, ThreadsCapability, error_code,
+    sdk::{
+        self, ChatLanes, DURABLE_INBOUND, Inbound, InboundFilter, InboundJournal, Performed,
+        Platform, ServeOptions, lane_key,
+    },
 };
 
 use crate::{
@@ -64,17 +68,27 @@ const DOWNLOAD_CONCURRENCY: usize = 4;
 /// `vanora-channel-telegram` binary and `vanora channel telegram` call this.
 pub async fn run() -> Result<()> {
     let config = Config::from_env()?;
+    let mut capabilities = telegram_capabilities();
+    capabilities
+        .extensions
+        .insert(DURABLE_INBOUND.into(), true.into());
     let hello = Hello {
         protocol: PROTOCOL_VERSION,
         channel: "telegram".into(),
         instance: config.instance.clone(),
         account: None,
-        capabilities: telegram_capabilities(),
+        capabilities,
     };
     let mut session = AdapterSession::start(BufReader::new(stdin()), stdout(), hello)
         .await
         .context("telegram channel handshake")?;
-    let spool = session.hello_ok().spool_dir.join(&config.instance);
+    let channel_spool = &session.hello_ok().spool_dir;
+    let journal = session
+        .hello_ok()
+        .durable_inbound
+        .then(|| InboundJournal::open(channel_spool, &config.instance))
+        .transpose()?;
+    let spool = channel_spool.join(&config.instance);
     fs::create_dir_all(&spool)
         .with_context(|| format!("create telegram spool directory {}", spool.display()))?;
 
@@ -93,7 +107,18 @@ pub async fn run() -> Result<()> {
     let filter = InboundFilter::new(&config.instance, session.hello_ok());
     let (outbound, inbox) = mpsc::channel(EVENT_CAPACITY);
     let adapter = Adapter::new(client, outbound);
-    tokio::spawn(Poller::new(adapter.clone(), bot, spool, filter).run());
+    let mut poller = Poller::new(adapter.clone(), bot, spool, filter);
+    poller.journal = journal;
+    let polling_adapter = adapter.clone();
+    tokio::spawn(async move {
+        if let Err(error) = poller.run().await {
+            let notice = notice(
+                NoticeLevel::Error,
+                format!("Telegram inbound journal: {error:#}"),
+            );
+            let _ = polling_adapter.outbound.send(Inbound::Fatal(notice)).await;
+        }
+    });
     sdk::serve(session, Arc::new(adapter), inbox, serve_options()).await
 }
 
@@ -374,6 +399,24 @@ impl Adapter {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+enum PendingUpdate {
+    Message {
+        event: Box<MessageEvent>,
+        media: Vec<MediaRequest>,
+    },
+    Action(Box<ActionEvent>),
+}
+
+impl PendingUpdate {
+    fn event_id(&self) -> &str {
+        match self {
+            Self::Message { event, .. } => &event.event_id,
+            Self::Action(event) => &event.event_id,
+        }
+    }
+}
+
 /// Turns Telegram updates into records for the bridge.
 ///
 /// Messages the bridge would ignore are dropped before their attachments are
@@ -386,6 +429,7 @@ struct Poller {
     filter: InboundFilter,
     lanes: ChatLanes,
     downloads: Arc<Semaphore>,
+    journal: Option<InboundJournal>,
 }
 
 impl Poller {
@@ -399,15 +443,18 @@ impl Poller {
             filter,
             lanes,
             downloads: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
+            journal: None,
         }
     }
 
-    /// Poll until the bridge writer stops or Telegram rejects the token.
-    ///
-    /// An update is acknowledged by the next `getUpdates` call even while its
-    /// attachments still download; holding the offset back would make every
-    /// call return the same updates at once.
-    async fn run(self) {
+    /// Confirm updates with the next poll only after retaining the events the
+    /// bridge needs, including the descriptors for unfinished downloads.
+    async fn run(self) -> Result<()> {
+        if let Some(journal) = &self.journal {
+            for update in journal.pending()? {
+                self.queue(update);
+            }
+        }
         let mut offset = 0i64;
         let mut backoff = INITIAL_BACKOFF;
         while !self.adapter.outbound.is_closed() {
@@ -415,8 +462,9 @@ impl Poller {
                 Ok(updates) => {
                     backoff = INITIAL_BACKOFF;
                     for update in updates {
-                        offset = offset.max(update.update_id.saturating_add(1));
-                        self.dispatch(update);
+                        let next = update.update_id.saturating_add(1);
+                        self.dispatch(update)?;
+                        offset = offset.max(next);
                     }
                 }
                 Err(error) if error.is_token_rejected() => {
@@ -431,7 +479,7 @@ impl Poller {
                         ),
                     );
                     let _ = self.adapter.outbound.send(Inbound::Fatal(notice)).await;
-                    return;
+                    return Ok(());
                 }
                 Err(error) => {
                     let notice = AdapterRecord::Notice(notice(
@@ -439,54 +487,72 @@ impl Poller {
                         format!("telegram getUpdates failed: {}", error.message),
                     ));
                     if !self.adapter.emit(notice).await {
-                        return;
+                        return Ok(());
                     }
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
             }
         }
+        Ok(())
     }
 
-    /// Queue the records of one update on its chat's lane. Never waits.
-    fn dispatch(&self, update: telegram::Update) {
+    fn dispatch(&self, update: telegram::Update) -> Result<()> {
         if let Some(message) = &update.message {
-            self.dispatch_message(update.update_id, message);
+            let (event, media) = update::message_event(update.update_id, message, &self.bot);
+            if self.filter.admits_message(&event)
+                && (!event.text.trim().is_empty() || !media.is_empty())
+            {
+                self.stage(PendingUpdate::Message {
+                    event: Box::new(event),
+                    media,
+                })?;
+            }
         }
         if let Some(query) = &update.callback_query {
             match update::action_event(query) {
-                Some(action) => {
-                    // Register before forwarding so the bridge's answer finds it.
-                    self.adapter.await_answer(&query.id);
-                    self.lanes
-                        .push_ready(lane_key(&action.chat), vec![AdapterRecord::Action(action)]);
-                }
+                Some(action) => self.stage(PendingUpdate::Action(Box::new(action)))?,
                 None => self.adapter.answer_now(&query.id),
             }
         }
+        Ok(())
     }
 
-    fn dispatch_message(&self, update_id: i64, message: &telegram::Message) {
-        let (event, media) = update::message_event(update_id, message, &self.bot);
-        if !self.filter.admits_message(&event) {
-            return;
+    fn stage(&self, update: PendingUpdate) -> Result<()> {
+        if let Some(journal) = &self.journal
+            && !journal.stage(update.event_id(), &update)?
+        {
+            return Ok(());
         }
-        let key = lane_key(&event.chat);
-        if media.is_empty() {
-            if !event.text.trim().is_empty() {
+        self.queue(update);
+        Ok(())
+    }
+
+    fn queue(&self, update: PendingUpdate) {
+        match update {
+            PendingUpdate::Action(action) => {
+                // Register before forwarding so the bridge's answer finds it.
+                self.adapter.await_answer(&action.action_id);
                 self.lanes
-                    .push_ready(key, vec![AdapterRecord::Message(Box::new(event))]);
+                    .push_ready(lane_key(&action.chat), vec![AdapterRecord::Action(*action)]);
             }
-            return;
+            PendingUpdate::Message { event, media } => {
+                let key = lane_key(&event.chat);
+                if media.is_empty() {
+                    self.lanes
+                        .push_ready(key, vec![AdapterRecord::Message(event)]);
+                    return;
+                }
+                let task = tokio::spawn(message_records(
+                    self.adapter.client.clone(),
+                    self.spool.clone(),
+                    Arc::clone(&self.downloads),
+                    *event,
+                    media,
+                ));
+                self.lanes.push(key, task);
+            }
         }
-        let task = tokio::spawn(message_records(
-            self.adapter.client.clone(),
-            self.spool.clone(),
-            Arc::clone(&self.downloads),
-            event,
-            media,
-        ));
-        self.lanes.push(key, task);
     }
 }
 
@@ -646,6 +712,7 @@ mod tests {
                 bridge
                     .send(BridgeRecord::HelloOk(HelloOk {
                         protocol: PROTOCOL_VERSION,
+                        durable_inbound: false,
                         bridge: "test".into(),
                         spool_dir: std::env::temp_dir(),
                         locale: "en".into(),
@@ -909,7 +976,8 @@ mod tests {
         adapter.callback_fallback = Duration::from_millis(50);
 
         poller(&adapter, Path::new("."), InboundFilter::pass_all())
-            .dispatch(callback_update("cb-1"));
+            .dispatch(callback_update("cb-1"))
+            .expect("dispatch");
         match next_record(&mut queue).await {
             AdapterRecord::Action(action) => {
                 assert_eq!(action.action_id, "cb-1");
@@ -935,7 +1003,8 @@ mod tests {
         adapter.callback_fallback = Duration::from_millis(200);
 
         poller(&adapter, Path::new("."), InboundFilter::pass_all())
-            .dispatch(callback_update("cb-2"));
+            .dispatch(callback_update("cb-2"))
+            .expect("dispatch");
         assert!(matches!(
             next_record(&mut queue).await,
             AdapterRecord::Action(_)
@@ -984,7 +1053,8 @@ mod tests {
         timeout(Duration::from_secs(5), poller)
             .await
             .expect("the poller stops")
-            .expect("poller task");
+            .expect("poller task")
+            .expect("poller result");
         assert_eq!(mock.calls_to("getUpdates").len(), 1, "no retries");
 
         let (session, mut bridge) = session().await;
@@ -1004,6 +1074,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_next_poll_acknowledges_an_attachment_only_after_journaling_it() {
+        let mock = MockTelegram::ok().await;
+        mock.on(
+            "getUpdates",
+            StatusCode::OK,
+            json!({ "ok": true, "result": [{
+                "update_id": 81,
+                "message": {
+                    "message_id": 81,
+                    "date": 1,
+                    "from": { "id": 77, "first_name": "Ada" },
+                    "chat": { "id": 77, "type": "private" },
+                    "document": { "file_id": "d", "file_name": "report.pdf", "file_size": 4 }
+                }
+            }] }),
+        );
+        let (first_adapter, mut first_queue) = adapter(&mock).await;
+        let spool = temp_spool("inbound-journal");
+        let mut first = poller(&first_adapter, &spool, InboundFilter::pass_all());
+        first.journal = Some(InboundJournal::open(&spool, "telegram").expect("journal"));
+        let _hold_downloads = Arc::clone(&first.downloads)
+            .acquire_many_owned(DOWNLOAD_CONCURRENCY as u32)
+            .await
+            .expect("all download permits");
+        let polling = tokio::spawn(first.run());
+        timeout(Duration::from_secs(5), async {
+            while !mock
+                .calls_to("getUpdates")
+                .iter()
+                .any(|call| call.body["offset"] == 82)
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Telegram saw the advanced offset");
+        let journal = InboundJournal::open(&spool, "telegram").expect("reopen journal");
+        let pending = journal
+            .pending::<PendingUpdate>()
+            .expect("read pending event");
+        assert!(
+            matches!(&pending[..], [PendingUpdate::Message { event, media }]
+            if event.event_id == "81" && media[0].file_id == "d")
+        );
+        assert!(first_queue.try_recv().is_err());
+
+        polling.abort();
+        assert!(polling.await.expect_err("stopped poller").is_cancelled());
+        mock.on(
+            "getUpdates",
+            StatusCode::OK,
+            json!({"ok": true, "result": []}),
+        );
+        mock.on(
+            "getFile",
+            StatusCode::OK,
+            json!({"ok": true, "result": {"file_path": "documents/recovered.pdf"}}),
+        );
+        mock.file("documents/recovered.pdf", b"%PDF");
+        let (second_adapter, mut second_queue) = adapter(&mock).await;
+        let mut second = poller(&second_adapter, &spool, InboundFilter::pass_all());
+        second.journal = Some(journal);
+        let restarted = tokio::spawn(second.run());
+        let AdapterRecord::Message(message) = next_record(&mut second_queue).await else {
+            panic!("expected a recovered message");
+        };
+        assert_eq!(message.event_id, "81");
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(
+            fs::read(message.attachments[0].path.as_ref().expect("spooled file")).expect("file"),
+            b"%PDF",
+        );
+        restarted.abort();
+        let _ = restarted.await;
+        fs::remove_dir_all(spool).expect("remove test spool");
+    }
+
+    #[tokio::test]
     async fn attachments_with_the_same_name_get_separate_spool_files() {
         let mock = MockTelegram::start(
             StatusCode::OK,
@@ -1015,8 +1163,12 @@ mod tests {
         let spool = temp_spool("spool");
 
         let poller = poller(&adapter, &spool, InboundFilter::pass_all());
-        poller.dispatch(document_update(50, 77, 77));
-        poller.dispatch(document_update(51, 77, 77));
+        poller
+            .dispatch(document_update(50, 77, 77))
+            .expect("dispatch");
+        poller
+            .dispatch(document_update(51, 77, 77))
+            .expect("dispatch");
         let mut paths = Vec::new();
         for event_id in ["50", "51"] {
             let AdapterRecord::Message(event) = next_record(&mut queue).await else {
@@ -1050,9 +1202,15 @@ mod tests {
         let spool = temp_spool("lanes");
 
         let poller = poller(&adapter, &spool, InboundFilter::pass_all());
-        poller.dispatch(document_update(60, 77, 77));
-        poller.dispatch(text_update(61, 77, 77, "after the file"));
-        poller.dispatch(text_update(62, 88, 88, "another chat"));
+        poller
+            .dispatch(document_update(60, 77, 77))
+            .expect("dispatch");
+        poller
+            .dispatch(text_update(61, 77, 77, "after the file"))
+            .expect("dispatch");
+        poller
+            .dispatch(text_update(62, 88, 88, "another chat"))
+            .expect("dispatch");
         let order: Vec<String> = [
             next_record(&mut queue).await,
             next_record(&mut queue).await,
@@ -1080,6 +1238,7 @@ mod tests {
         let spool = temp_spool("filter");
         let hello_ok = HelloOk {
             protocol: PROTOCOL_VERSION,
+            durable_inbound: false,
             bridge: "test".into(),
             spool_dir: spool.clone(),
             locale: "en".into(),
@@ -1087,8 +1246,12 @@ mod tests {
         };
 
         let poller = poller(&adapter, &spool, InboundFilter::new("telegram", &hello_ok));
-        poller.dispatch(document_update(70, 99, 99));
-        poller.dispatch(text_update(71, 77, 77, "from the owner"));
+        poller
+            .dispatch(document_update(70, 99, 99))
+            .expect("dispatch");
+        poller
+            .dispatch(text_update(71, 77, 77, "from the owner"))
+            .expect("dispatch");
         let AdapterRecord::Message(event) = next_record(&mut queue).await else {
             panic!("expected the owner's message");
         };

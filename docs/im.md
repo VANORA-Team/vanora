@@ -176,6 +176,14 @@ numbered `/allow`, `/deny`, or `/answer` prompt otherwise. Images sent to the
 bot are passed to the model; other files are saved in the spool directory and
 their paths are given to the agent.
 
+When the bridge and adapter both support durable inbound delivery, Telegram
+and Feishu save accepted events before acknowledging them to the platform.
+Attachment downloads can then finish in the background. Each chat's admitted
+events reach the bridge in order, even if downloads from other chats finish
+first. The adapter replays unsettled events after a restart, subject to the
+server's idempotency window for commands that were already attempted. Pending
+events are kept in the channel spool's journal, outside attachment retention.
+
 ## Adapters
 
 ### Telegram
