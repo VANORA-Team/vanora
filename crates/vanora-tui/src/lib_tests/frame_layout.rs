@@ -1182,50 +1182,45 @@ fn the_autocomplete_menu_paints_below_the_editor_box() {
     )];
     let mut app = test_app();
     app.state = RunState::Editing;
+    app.autocomplete_max_visible = 3;
     let (closed_rows, _) = draw_rows(&app, &tabs, 80, 24);
     let (_, closed_bottom) = editor_box_rows(&closed_rows);
 
-    let mut menu = crate::PromptAutocompleteMenu {
-        items: Vec::new(),
+    app.prompt_autocomplete_menu = Some(crate::PromptAutocompleteMenu {
+        items: (0..4)
+            .map(|index| crate::PromptAutocompleteItem {
+                value: format!("value-{index}"),
+                label: format!("label-{index}"),
+                description: format!("description {index}"),
+                is_directory: false,
+            })
+            .collect(),
         selected: 0,
+    });
+    let (overflow, _) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(editor_box_rows(&overflow).1 + 4, closed_bottom);
+    assert!(overflow.iter().any(|row| row.contains("(1/4)")));
+
+    let truncate_menu = |app: &mut App, count| {
+        app.prompt_autocomplete_menu
+            .as_mut()
+            .unwrap()
+            .items
+            .truncate(count);
     };
-    for index in 0..3 {
-        menu.items.push(crate::PromptAutocompleteItem {
-            value: format!("value-{index}"),
-            label: format!("label-{index}"),
-            description: format!("description {index}"),
-            is_directory: false,
-        });
-    }
-    app.prompt_autocomplete_menu = Some(menu);
+    truncate_menu(&mut app, 3);
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
     let (top, bottom) = editor_box_rows(&rows);
-
-    // The menu reserves its tallest size while open, so the box offset follows the
-    // reservation rather than the number of candidates.
-    let reserved = app.autocomplete_max_visible.max(1) + 1;
-    assert_eq!(
-        bottom + reserved,
-        closed_bottom,
-        "the box moves up by the rows the menu reserves"
-    );
+    assert_eq!(bottom + 3, closed_bottom);
+    assert!(!rows.iter().any(|row| row.contains("(1/3)")));
     assert_eq!(
         drawn.painted_rows + 1,
         top,
         "the transcript still ends on the row above the box"
     );
-    // Shrinking the list must not move the box: that resize is what made the dock flicker.
-    app.prompt_autocomplete_menu
-        .as_mut()
-        .expect("menu open")
-        .items
-        .truncate(1);
+    truncate_menu(&mut app, 1);
     let (one_row, _) = draw_rows(&app, &tabs, 80, 24);
-    assert_eq!(
-        editor_box_rows(&one_row).1,
-        bottom,
-        "one candidate reserves the same rows as three"
-    );
+    assert_eq!(editor_box_rows(&one_row).1 + 1, closed_bottom);
 
     for index in 0..3 {
         assert!(
@@ -1240,6 +1235,32 @@ fn the_autocomplete_menu_paints_below_the_editor_box() {
             .any(|row| row.contains("label-")),
         "the menu never paints inside the box: {rows:?}"
     );
+}
+
+#[test]
+fn slash_completion_paints_the_updated_list_on_the_keystroke_frame() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    let (event_tx, _) = mpsc::unbounded_channel();
+
+    for character in "/model".chars() {
+        let key = KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        assert!(matches!(handle_key(&mut app, key, 80), Action::None));
+        schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, false);
+
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+        assert!(!drawn.autocomplete.is_empty(), "{}", app.prompt);
+        assert!(app.prompt_autocomplete_task.is_none());
+        if app.prompt == "/model" {
+            let (first_row, _) = drawn.autocomplete[0];
+            assert!(rows[usize::from(first_row)].contains("/model"));
+        }
+    }
 }
 
 #[test]

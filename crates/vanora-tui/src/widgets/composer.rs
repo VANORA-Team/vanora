@@ -452,6 +452,14 @@ fn compact_interaction_banner(kind: &InteractionKind) -> Vec<Line<'static>> {
     ]
 }
 
+/// The list takes one row per visible candidate, plus a count if candidates are hidden.
+pub(crate) fn autocomplete_height(app: &App) -> usize {
+    app.prompt_autocomplete_menu.as_ref().map_or(0, |menu| {
+        let max = app.autocomplete_max_visible.max(1);
+        menu.items.len().min(max) + usize::from(menu.items.len() > max)
+    })
+}
+
 /// The candidates the autocomplete menu shows in `rows` rows: the first one's index and how many,
 /// a window kept around the selection.
 pub(crate) fn autocomplete_window(app: &App, rows: usize) -> Option<(usize, usize)> {
@@ -478,9 +486,10 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
         return Vec::new();
     };
     let visible = (visible_start..menu.items.len()).take(visible_items);
-    let label_column = visible
-        .clone()
-        .map(|index| display_width(&sanitize_single_line(&menu.items[index].label)))
+    let label_column = menu
+        .items
+        .iter()
+        .map(|item| display_width(&sanitize_single_line(&item.label)))
         .max()
         .unwrap_or(0)
         .min(width / 2);
@@ -530,10 +539,10 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
         spans.push(text::span(band, " ".repeat(fill)));
         lines.push(text::line(spans));
     }
-    if rows > visible_items {
+    if rows > visible_items && visible_items < menu.items.len() {
         lines.push(text::line(vec![text::span(
             theme::fg("dim"),
-            format!("     {}/{}", menu.selected + 1, menu.items.len()),
+            format!("     ({}/{})", menu.selected + 1, menu.items.len()),
         )]));
     }
     lines

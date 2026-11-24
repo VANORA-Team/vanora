@@ -143,21 +143,14 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     assert_eq!(dispatch(&mut tabs, "/todos"), SubmissionOutcome::Handled);
 }
 
-#[tokio::test]
-async fn registered_argument_completion_works_for_subcommands_and_aliases() {
+#[test]
+fn registered_argument_completion_works_for_subcommands_and_aliases() {
     let mut app = test_app();
     app.state = RunState::Running;
     app.set_prompt("/team st".to_owned());
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (event_tx, _) = mpsc::unbounded_channel();
     schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
-    let (_, event) = time::timeout(Duration::from_secs(2), event_rx.recv())
-        .await
-        .expect("command argument completion responds")
-        .unwrap();
-    let UiEvent::PromptAutocompleteResults { items, .. } = event else {
-        panic!("expected the command's argument candidates");
-    };
-    assert!(items.iter().any(|item| item.value == "stop"));
+    assert_eq!(app.prompt, "/team stop");
 
     let key = extract_prompt_tab_autocomplete_key("/think ", 7, RunState::Editing).unwrap();
     assert!(matches!(
@@ -191,21 +184,15 @@ fn slash_completion_uses_the_whole_draft_and_replaces_only_the_current_word() {
     assert_eq!(app.prompt, "/model openai/gpt-5");
 }
 
-#[tokio::test]
-async fn slash_completion_follows_a_registered_subcommand() {
+#[test]
+fn slash_completion_follows_a_registered_subcommand() {
     let mut app = test_app();
     app.set_prompt("/sandbox suggest a".to_owned());
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
-    let (_, event) = time::timeout(Duration::from_secs(2), event_rx.recv())
-        .await
-        .expect("registered argument completion responds")
-        .unwrap();
-    let UiEvent::PromptAutocompleteResults { items, .. } = event else {
-        panic!("expected argument candidates");
-    };
+    let (event_tx, _) = mpsc::unbounded_channel();
+    schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, false);
+    let menu = app.prompt_autocomplete_menu.as_ref().unwrap();
     assert_eq!(
-        items
+        menu.items
             .iter()
             .map(|item| item.value.as_str())
             .collect::<Vec<_>>(),

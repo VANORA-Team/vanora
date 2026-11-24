@@ -142,6 +142,21 @@ impl App {
         self.prompt_autocomplete_menu = None;
     }
 
+    pub(crate) fn apply_prompt_autocomplete_results(
+        &mut self,
+        key: &PromptAutocompleteKey,
+        items: Vec<PromptAutocompleteItem>,
+        explicit_tab: bool,
+    ) {
+        if explicit_tab && let [item] = items.as_slice() {
+            apply_prompt_autocomplete(self, key, item);
+            self.cancel_prompt_autocomplete();
+        } else {
+            self.prompt_autocomplete_menu =
+                (!items.is_empty()).then_some(PromptAutocompleteMenu { items, selected: 0 });
+        }
+    }
+
     fn record_prompt_character_edit(&mut self, ch: char) {
         if ch == '\n' || ch.is_whitespace() || !self.last_prompt_edit_was_word {
             Self::push_prompt_snapshot(

@@ -1590,49 +1590,53 @@ pub(crate) fn schedule_prompt_autocomplete(
         }
         return;
     };
-    if matches!(
-        &key.context,
-        PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath
-    ) && root.is_none()
-    {
-        app.cancel_prompt_autocomplete();
-        return;
-    }
     if !explicit_tab && app.prompt_autocomplete_request.as_ref() == Some(&key) {
         return;
     }
 
     app.cancel_prompt_autocomplete();
+    let items = match &key.context {
+        PromptAutocompleteContext::SlashCommand => {
+            prompt_command_suggestions(&key.prefix, access, &app.prompt_resource_items)
+        }
+        PromptAutocompleteContext::CommandArgument { command, preceding } => {
+            prompt_command_argument_suggestions(
+                command,
+                preceding,
+                &key.prefix,
+                &app.model_autocomplete_items,
+                &app.thinking_autocomplete_items,
+            )
+        }
+        PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
+            if let Some(root) = root {
+                schedule_prompt_path_autocomplete(app, tab_id, root, event_tx, explicit_tab, key);
+            }
+            return;
+        }
+    };
+    // Command candidates are already in memory. Publish them before the frame can draw
+    // an empty menu between the keystroke and its suggestions.
+    app.prompt_autocomplete_request = Some(key.clone());
+    app.apply_prompt_autocomplete_results(&key, items, explicit_tab);
+}
+
+fn schedule_prompt_path_autocomplete(
+    app: &mut App,
+    tab_id: usize,
+    root: PathBuf,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    explicit_tab: bool,
+    key: PromptAutocompleteKey,
+) {
     let request_id = app.prompt_autocomplete_request_id;
-    let model_items = app.model_autocomplete_items.clone();
-    let thinking_items = app.thinking_autocomplete_items.clone();
-    let resource_items = app.prompt_resource_items.clone();
     app.prompt_autocomplete_request = Some(key.clone());
     let event_tx = event_tx.clone();
     let task = tokio::spawn(async move {
         if !explicit_tab {
             time::sleep(Duration::from_millis(20)).await;
         }
-        let items = match &key.context {
-            PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
-                match root.as_ref() {
-                    Some(root) => prompt_path_suggestions(root, &key).await,
-                    None => Vec::new(),
-                }
-            }
-            PromptAutocompleteContext::SlashCommand => {
-                prompt_command_suggestions(&key.prefix, access, &resource_items)
-            }
-            PromptAutocompleteContext::CommandArgument { command, preceding } => {
-                prompt_command_argument_suggestions(
-                    command,
-                    preceding,
-                    &key.prefix,
-                    &model_items,
-                    &thinking_items,
-                )
-            }
-        };
+        let items = prompt_path_suggestions(&root, &key).await;
         let _ = event_tx.send((
             tab_id,
             UiEvent::PromptAutocompleteResults {

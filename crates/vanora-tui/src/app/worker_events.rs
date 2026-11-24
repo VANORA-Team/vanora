@@ -19,15 +19,7 @@ impl App {
                     && self.prompt_autocomplete_request.as_ref() == Some(&key)
                 {
                     self.prompt_autocomplete_task = None;
-                    if explicit_tab && items.len() == 1 {
-                        if let Some(item) = items.first() {
-                            apply_prompt_autocomplete(self, &key, item);
-                        }
-                        self.cancel_prompt_autocomplete();
-                    } else {
-                        self.prompt_autocomplete_menu = (!items.is_empty())
-                            .then_some(PromptAutocompleteMenu { items, selected: 0 });
-                    }
+                    self.apply_prompt_autocomplete_results(&key, items, explicit_tab);
                 }
             }
             UiEvent::PromptCommandsLoaded { items, reload } => {
