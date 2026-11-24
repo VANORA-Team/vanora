@@ -640,6 +640,26 @@ impl RemoteServerClient {
         session_id: &str,
         after_cursor: Option<u64>,
     ) -> Result<RemoteSessionConnection> {
+        self.connect_session_with_options(session_id, after_cursor, false)
+            .await
+    }
+
+    /// Open a session WebSocket with live background subagent snapshots.
+    pub async fn connect_session_with_subagents(
+        &self,
+        session_id: &str,
+        after_cursor: Option<u64>,
+    ) -> Result<RemoteSessionConnection> {
+        self.connect_session_with_options(session_id, after_cursor, true)
+            .await
+    }
+
+    async fn connect_session_with_options(
+        &self,
+        session_id: &str,
+        after_cursor: Option<u64>,
+        subagents: bool,
+    ) -> Result<RemoteSessionConnection> {
         if session_id.is_empty() {
             bail!("Vanora session ID must not be empty");
         }
@@ -661,6 +681,11 @@ impl RemoteServerClient {
             websocket_url
                 .query_pairs_mut()
                 .append_pair("after", &cursor.to_string());
+        }
+        if subagents {
+            websocket_url
+                .query_pairs_mut()
+                .append_pair("subagents", "true");
         }
 
         let mut request = websocket_url

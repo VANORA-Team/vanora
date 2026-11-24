@@ -218,7 +218,10 @@ impl RemoteSessionMode {
         session_id: &str,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
-        let connection = self.client.connect_session(session_id).await?;
+        let connection = self
+            .client
+            .connect_session_with_subagents(session_id, None)
+            .await?;
         Ok(Tab::new_remote(id, connection, self, event_tx))
     }
 
@@ -272,7 +275,10 @@ impl RemoteSessionMode {
                         .to_string()
                     }
                 };
-                let connection = remote.client.connect_session(&session_id).await?;
+                let connection = remote
+                    .client
+                    .connect_session_with_subagents(&session_id, None)
+                    .await?;
                 Ok::<_, anyhow::Error>(ConnectedRemoteTab {
                     id,
                     remote,

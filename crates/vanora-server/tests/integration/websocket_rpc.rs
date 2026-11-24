@@ -22,7 +22,8 @@ use vanora_core::{
     EntryId, ProviderApi, RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingSelection,
 };
 use vanora_protocol::{
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionEventEnvelope,
+    EVENT_SUBAGENT_RUNS, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
+    SessionEventEnvelope,
 };
 use vanora_server::{DurableManager, SessionManager, serve};
 
@@ -116,6 +117,87 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
             return event;
         }
     }
+}
+
+#[tokio::test]
+async fn remote_subagent_snapshots_are_opt_in_and_require_write_access() {
+    let server = TestServer::start().await;
+    let owner = server.client(OWNER_TOKEN);
+    let directory = server.directory.path();
+    let store = SessionStore::project(directory);
+    let session_id = common::saved_session(&store, directory, "chat-latest").to_string();
+    let other_id = common::saved_session(&store, directory, "chat-latest").to_string();
+    let persisted = directory.join(".vanora/subagents");
+    std::fs::create_dir_all(&persisted).expect("create task store directory");
+    let tasks = [
+        ("own-run", Some(&session_id)),
+        ("other-run", Some(&other_id)),
+        ("unowned-run", None),
+    ]
+    .map(|(task_id, owner)| {
+        json!({
+            "taskId": task_id,
+            "kind": "single",
+            "status": "completed",
+            "tasks": [],
+            "parentSessionId": owner,
+            "startedAtMs": 1,
+            "endedAtMs": 2,
+        })
+    });
+    std::fs::write(
+        persisted.join("tasks.json"),
+        serde_json::to_vec(&json!({"version": 1, "tasks": tasks})).expect("encode task store"),
+    )
+    .expect("seed persisted task history");
+    let view = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::View)
+        .await
+        .expect("create view grant");
+    let full = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::Full)
+        .await
+        .expect("create full grant");
+    let (mut writer, mut reader) = owner
+        .connect_session(&session_id)
+        .await
+        .expect("connect without opting in")
+        .into_parts();
+    let RpcOutputRecord::SessionEvent(ready) = next_record(&mut reader).await else {
+        panic!("legacy connections should only receive the session event stream");
+    };
+    writer.close().await.expect("close owner socket");
+
+    let (mut writer, mut reader) = server
+        .client(&view.bearer_token)
+        .connect_session_with_subagents(&session_id, Some(ready.cursor))
+        .await
+        .expect("connect viewer")
+        .into_parts();
+    assert!(matches!(
+        next_record(&mut reader).await,
+        RpcOutputRecord::SessionEvent(_)
+    ));
+    writer.close().await.expect("close view socket");
+
+    let full = server.client(&full.bearer_token);
+    for after in [None, Some(ready.cursor)] {
+        let (mut writer, mut reader) = full
+            .connect_session_with_subagents(&session_id, after)
+            .await
+            .expect("attach full grant to live subagent snapshots")
+            .into_parts();
+        let RpcOutputRecord::Event(snapshot) = next_record(&mut reader).await else {
+            panic!("expected an initial subagent snapshot");
+        };
+        assert_eq!(snapshot["type"], EVENT_SUBAGENT_RUNS);
+        assert_eq!(snapshot["sessionId"], session_id);
+        let runs = snapshot["runs"].as_array().expect("subagent run list");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["taskId"], "own-run");
+        writer.close().await.expect("close full grant socket");
+    }
+    server.stop().await;
 }
 
 #[tokio::test]

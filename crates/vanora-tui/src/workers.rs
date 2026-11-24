@@ -81,8 +81,10 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                 }
             }
 
-            let connect =
-                client.connect_session_after(&session_id, event_cursors.get(&session_id).copied());
+            let connect = client.connect_session_with_subagents(
+                &session_id,
+                event_cursors.get(&session_id).copied(),
+            );
             tokio::pin!(connect);
             let connection = loop {
                 tokio::select! {
@@ -1340,6 +1342,17 @@ pub(crate) async fn run_remote_session_connection(
                     RpcOutputRecord::Event(event) => event.get("type").and_then(Value::as_str),
                     _ => None,
                 };
+                if control_type == Some(vanora_protocol::EVENT_SUBAGENT_RUNS) {
+                    if let RpcOutputRecord::Event(Value::Object(mut event)) = record
+                        && let Some(runs) = event.remove("runs")
+                        && let Ok(runs) = serde_json::from_value(runs)
+                    {
+                        event_tx
+                            .send((tab_id, UiEvent::SubagentRuns(runs)))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                    continue;
+                }
                 if control_type == Some(vanora_protocol::EVENT_WORKSPACE_RESOURCES_RELOADED) {
                     latest_commands_id = request_remote_prompt_commands(tab_id, &mut writer, next_command_id).await?;
                     continue;

@@ -9,20 +9,23 @@ use axum::{
 use futures_util::stream::FuturesUnordered;
 use serde::Deserialize;
 use std::{sync::Arc, sync::atomic::AtomicBool, sync::atomic::Ordering, time::Duration};
-use tokio::{sync::broadcast, sync::mpsc, sync::oneshot, sync::watch};
-use vanora_core::{EntryId, SessionForkPosition, SessionId};
+use tokio::{sync::broadcast, sync::mpsc, sync::oneshot, sync::watch, time::Instant};
+use vanora_core::{
+    BackgroundSubagentSnapshot, BackgroundSubagentStatus, EntryId, MAX_BACKGROUND_SUBAGENT_TASKS,
+    MAX_SUBAGENT_TASKS, SessionForkPosition, SessionId, SubagentStepSnapshot,
+};
 use vanora_protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
 use vanora_protocol::{
-    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcWebSocketInput,
-    SessionEventEnvelope, SessionEventType,
+    EVENT_SUBAGENT_RUNS, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
+    MAX_WEBSOCKET_WRITE_BUFFER_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
+    RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
 };
 
 use crate::access::{
     AuthenticatedPrincipal, RpcAccess, active_grant_for_connection, authorize_rpc_input,
     grant_recheck_delay,
 };
-use crate::grants::{SessionGrantId, SessionGrantStore};
+use crate::grants::{SessionGrantId, SessionGrantPermission, SessionGrantStore};
 use crate::sessions::{
     PublishedRecord, PublishedSessionEvent, SessionHandle, SessionManager, SessionSubscription,
     SharedEvent, fork_rpc_response, fork_session_error_text,
@@ -37,6 +40,9 @@ use futures_util::{SinkExt, StreamExt};
 
 const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
+const SUBAGENT_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+const SUBAGENT_METADATA_BYTES: usize = 256;
+const SUBAGENT_DETAIL_BYTES: usize = 1_024;
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 pub(crate) const WEBSOCKET_PING_AFTER: Duration = Duration::from_secs(15);
 pub(crate) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,12 +56,14 @@ struct SocketRpcRequest {
 pub(crate) struct SessionWebSocketQuery {
     #[serde(default)]
     after: Option<u64>,
+    #[serde(default)]
+    subagents: bool,
 }
 
 pub(crate) async fn session_websocket(
     State(state): State<ServerState>,
     Path(raw_session_id): Path<String>,
-    Query(resume): Query<SessionWebSocketQuery>,
+    Query(options): Query<SessionWebSocketQuery>,
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, SessionHttpError> {
@@ -92,7 +100,7 @@ pub(crate) async fn session_websocket(
                 grants,
                 principal,
                 revocations,
-                resume.after,
+                options,
             )
         }))
 }
@@ -352,6 +360,93 @@ pub(crate) async fn wait_for_websocket_idle(
     }
 }
 
+fn bounded_subagent_runs(
+    runs: &[BackgroundSubagentSnapshot],
+    session_id: SessionId,
+) -> Vec<BackgroundSubagentSnapshot> {
+    fn prefix(value: &str, limit: usize) -> String {
+        value[..value.floor_char_boundary(limit)].to_owned()
+    }
+
+    // Every active run must keep its steering ID, even when completed history fills the list.
+    // The workspace's persisted task file can contain runs from several sessions.
+    let session_id = session_id.to_string();
+    let mut ordered = runs
+        .iter()
+        .filter(|run| run.parent_session_id.as_deref() == Some(session_id.as_str()))
+        .collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|run| {
+        (
+            !matches!(
+                run.status,
+                BackgroundSubagentStatus::Running | BackgroundSubagentStatus::Cancelling
+            ),
+            std::cmp::Reverse(run.started_at_ms),
+            run.task_id.as_str(),
+        )
+    });
+    ordered
+        .into_iter()
+        .filter(|run| run.task_id.len() <= SUBAGENT_METADATA_BYTES)
+        .take(MAX_BACKGROUND_SUBAGENT_TASKS)
+        .map(|run| BackgroundSubagentSnapshot {
+            task_id: run.task_id.clone(),
+            parent_session_id: None,
+            kind: run.kind,
+            status: run.status,
+            steps: run
+                .steps
+                .iter()
+                .take(MAX_SUBAGENT_TASKS)
+                .map(|step| SubagentStepSnapshot {
+                    id: prefix(&step.id, SUBAGENT_METADATA_BYTES),
+                    agent: prefix(&step.agent, SUBAGENT_METADATA_BYTES),
+                    prompt: prefix(&step.prompt, SUBAGENT_DETAIL_BYTES),
+                    cwd: step
+                        .cwd
+                        .as_deref()
+                        .and_then(std::path::Path::to_str)
+                        .filter(|cwd| cwd.len() <= SUBAGENT_METADATA_BYTES)
+                        .map(Into::into),
+                    status: step.status,
+                    model: step
+                        .model
+                        .as_deref()
+                        .map(|value| prefix(value, SUBAGENT_METADATA_BYTES)),
+                    model_source: step
+                        .model_source
+                        .as_deref()
+                        .map(|value| prefix(value, SUBAGENT_METADATA_BYTES)),
+                    branch: step
+                        .branch
+                        .as_deref()
+                        .map(|value| prefix(value, SUBAGENT_METADATA_BYTES)),
+                    output: step
+                        .output
+                        .as_deref()
+                        .map(|value| prefix(value, SUBAGENT_DETAIL_BYTES)),
+                    error: step
+                        .error
+                        .as_deref()
+                        .map(|value| prefix(value, SUBAGENT_DETAIL_BYTES)),
+                    started_at_ms: step.started_at_ms,
+                    ended_at_ms: step.ended_at_ms,
+                })
+                .collect(),
+            output: run
+                .output
+                .as_deref()
+                .map(|value| prefix(value, SUBAGENT_DETAIL_BYTES)),
+            error: run
+                .error
+                .as_deref()
+                .map(|value| prefix(value, SUBAGENT_DETAIL_BYTES)),
+            started_at_ms: run.started_at_ms,
+            ended_at_ms: run.ended_at_ms,
+        })
+        .collect()
+}
+
 async fn websocket_connection(
     socket: WebSocket,
     session: SessionHandle,
@@ -359,8 +454,15 @@ async fn websocket_connection(
     grants: Arc<SessionGrantStore>,
     principal: AuthenticatedPrincipal,
     mut revocations: broadcast::Receiver<SessionGrantId>,
-    resume_after: Option<u64>,
+    options: SessionWebSocketQuery,
 ) {
+    let resume_after = options.after;
+    let stream_subagents = options.subagents
+        && !matches!(
+            &principal,
+            AuthenticatedPrincipal::Grant { grant, .. }
+                if grant.permission == SessionGrantPermission::View
+        );
     let attached_session_id = session.session_id();
     let grant_id = match &principal {
         AuthenticatedPrincipal::Grant { grant, .. } => Some(grant.id),
@@ -379,6 +481,9 @@ async fn websocket_connection(
         let mut prepared_session = None;
         let mut paused = false;
         let mut last_event_cursor = Some(resume_after.unwrap_or(initial_cursor));
+        let mut subagent_runs = stream_subagents.then(|| event_session.subagent_runs.clone());
+        let mut send_subagent_snapshot = true;
+        let mut next_subagent_update = Instant::now();
         loop {
             tokio::select! {
                 biased;
@@ -420,10 +525,39 @@ async fn websocket_connection(
                                 session_shutdown_updates.send_replace(event_session.shutdown.clone());
                                 subscription = event_session.subscribe_from(None);
                                 last_event_cursor = Some(subscription.base_cursor);
+                                subagent_runs = stream_subagents.then(|| event_session.subagent_runs.clone());
+                                send_subagent_snapshot = true;
                             }
                             paused = false;
                             let _ = acknowledged.send(());
                         }
+                    }
+                }
+                runs = async {
+                    let runs = subagent_runs.as_mut()?;
+                    if !send_subagent_snapshot {
+                        tokio::time::sleep_until(next_subagent_update).await;
+                        runs.changed().await.ok()?;
+                    }
+                    Some(bounded_subagent_runs(&runs.borrow_and_update(), event_session_id))
+                }, if !paused && subagent_runs.is_some() => {
+                    let Some(runs) = runs else {
+                        subagent_runs = None;
+                        continue;
+                    };
+                    send_subagent_snapshot = false;
+                    next_subagent_update = Instant::now() + SUBAGENT_SNAPSHOT_INTERVAL;
+                    // This is a live view, independent of the durable session event cursor.
+                    let record = RpcOutputRecord::Event(serde_json::json!({
+                        "type": EVENT_SUBAGENT_RUNS,
+                        "sessionId": event_session_id,
+                        "runs": runs,
+                    }));
+                    if event_sender.send(SocketOutput::SessionEvent {
+                        session_id: event_session_id,
+                        record: SessionOutput::Record(record),
+                    }).await.is_err() {
+                        break;
                     }
                 }
                 event = subscription.recv_published(), if !paused => {
@@ -996,6 +1130,63 @@ async fn request_session_command(session: &SessionHandle, command: RpcCommand) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn remote_subagent_snapshot_preserves_live_steering_ids_and_bounds_details() {
+        use vanora_core::{BackgroundSubagentKind, SubagentStepStatus};
+
+        let session_id = SessionId::new();
+        let long = "界".repeat(SUBAGENT_DETAIL_BYTES);
+        let step = SubagentStepSnapshot {
+            id: "1".into(),
+            agent: "worker".into(),
+            prompt: long.clone(),
+            cwd: None,
+            status: SubagentStepStatus::Running,
+            model: None,
+            model_source: None,
+            branch: None,
+            output: Some(long.clone()),
+            error: None,
+            started_at_ms: Some(1),
+            ended_at_ms: None,
+        };
+        let mut runs = (0..MAX_BACKGROUND_SUBAGENT_TASKS)
+            .map(|index| BackgroundSubagentSnapshot {
+                task_id: format!("finished-{index}"),
+                parent_session_id: Some(session_id.to_string()),
+                kind: BackgroundSubagentKind::Single,
+                status: BackgroundSubagentStatus::Completed,
+                steps: Vec::new(),
+                output: None,
+                error: None,
+                started_at_ms: 2,
+                ended_at_ms: Some(3),
+            })
+            .collect::<Vec<_>>();
+        runs.push(BackgroundSubagentSnapshot {
+            task_id: "subagent-host-00000001".into(),
+            parent_session_id: Some(session_id.to_string()),
+            kind: BackgroundSubagentKind::Parallel,
+            status: BackgroundSubagentStatus::Running,
+            steps: vec![step; MAX_SUBAGENT_TASKS + 1],
+            output: Some(long),
+            error: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+        });
+
+        let bounded = bounded_subagent_runs(&runs, session_id);
+        assert_eq!(bounded.len(), MAX_BACKGROUND_SUBAGENT_TASKS);
+        let current = &bounded[0];
+        assert_eq!(current.task_id, "subagent-host-00000001");
+        assert_eq!(current.steps.len(), MAX_SUBAGENT_TASKS);
+        assert_eq!(current.steps[0].prompt.len(), SUBAGENT_DETAIL_BYTES - 1);
+        assert_eq!(
+            current.output.as_deref(),
+            Some(current.steps[0].prompt.as_str())
+        );
+    }
 
     #[test]
     fn shared_session_events_keep_the_serialized_envelope_bytes() {

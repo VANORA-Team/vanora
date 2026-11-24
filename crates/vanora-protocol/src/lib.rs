@@ -106,6 +106,8 @@ pub const COMMAND_GET_WORKFLOWS: &str = "get_workflows";
 pub const COMMAND_SEND_TEAM_MESSAGE: &str = "send_team_message";
 /// Send steering input to a background subagent task.
 pub const COMMAND_SEND_SUBAGENT_MESSAGE: &str = "send_subagent_message";
+/// A current snapshot of the attached session's background subagent runs.
+pub const EVENT_SUBAGENT_RUNS: &str = "subagent_runs";
 /// The active branch changed and subscribers need a fresh history snapshot.
 pub const EVENT_SESSION_HISTORY_CHANGED: &str = "session_history_changed";
 /// A label on a session entry changed.

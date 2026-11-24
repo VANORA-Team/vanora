@@ -700,7 +700,10 @@ pub(crate) fn request_host_tab(
             } else {
                 remote.client.create_session().await?
             };
-            let connection = remote.client.connect_session(&session_id).await?;
+            let connection = remote
+                .client
+                .connect_session_with_subagents(&session_id, None)
+                .await?;
             Ok::<_, anyhow::Error>(ConnectedRemoteTab {
                 id: tab_id,
                 remote,

@@ -823,6 +823,13 @@ credentials. Team operations use the registry on the connected Core host.
 These session-scoped commands require write access. The Core services these
 requests when the current action releases the session.
 
+Open the session WebSocket with `subagents=true` to receive a `subagent_runs`
+event with the current background runs for the attached session. It includes
+`sessionId` and a bounded `runs` array. A new snapshot follows changes, a
+reconnect, or a session switch. These snapshots use no history cursor and
+require write access. Restored task records appear only when they identify the
+attached session as their parent.
+
 ## Loading recent session history
 
 Use `GET /v2/sessions/{session_id}/snapshot/recent?limit=50` to open a

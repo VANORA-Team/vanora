@@ -465,6 +465,7 @@ impl SessionSupervisor {
         // must never settle an active marker owned by another caller.
         let event_tx = SessionEventHub::new(persistence)?;
         let (shutdown, shutdown_receiver) = watch::channel(false);
+        let subagent_runs = agent.subscribe_subagent_runs();
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
@@ -473,10 +474,10 @@ impl SessionSupervisor {
             rpc_requests: rpc_requests.clone(),
             queue: queue.clone(),
             session_reader: session_reader.clone(),
+            subagent_runs: subagent_runs.clone(),
             shutdown: shutdown_receiver.clone(),
         };
         let bash_control = agent.bash_control_handle();
-        let subagent_runs = agent.subscribe_subagent_runs();
         let task = runtime.spawn(run_worker(
             agent,
             command_rx,
@@ -522,6 +523,7 @@ impl SessionSupervisor {
             rpc_requests: worker.rpc_requests.clone(),
             queue: worker.queue.clone(),
             session_reader: worker.session_reader.clone(),
+            subagent_runs: worker.subagent_runs.clone(),
             shutdown: worker.shutdown.subscribe(),
         })
     }
@@ -1745,6 +1747,7 @@ pub struct SessionHandle {
     pub(crate) rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
     pub(crate) session_reader: SessionReadHandle,
+    pub(crate) subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
     pub(crate) shutdown: watch::Receiver<bool>,
 }
 

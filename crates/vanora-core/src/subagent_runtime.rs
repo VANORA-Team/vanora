@@ -309,6 +309,7 @@ impl PersistedBackgroundSubagentTask {
         }
         BackgroundSubagentSnapshot {
             task_id: self.task_id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
             kind: self.kind,
             status: self.status,
             steps,
@@ -577,9 +578,13 @@ fn now_ms() -> u64 {
 }
 
 /// Queryable snapshot retained for a background invocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackgroundSubagentSnapshot {
     pub task_id: String,
+    /// Ownership for session-scoped runtime views. Some older records have no owner.
+    #[serde(skip)]
+    pub parent_session_id: Option<String>,
     pub kind: BackgroundSubagentKind,
     pub status: BackgroundSubagentStatus,
     pub steps: Vec<SubagentStepSnapshot>,
@@ -829,6 +834,7 @@ impl BackgroundSubagentManager {
         let steps = steps_from_specs(&start.tasks, SubagentStepStatus::Running, started_at_ms);
         let initial = BackgroundSubagentSnapshot {
             task_id: task_id.clone(),
+            parent_session_id: start.parent_session_id.clone(),
             kind: start.kind,
             status: BackgroundSubagentStatus::Running,
             steps,
