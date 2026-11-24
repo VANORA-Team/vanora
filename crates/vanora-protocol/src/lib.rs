@@ -480,50 +480,6 @@ impl RpcCommand {
             | Self::GetCommands { id } => id.as_deref(),
         }
     }
-
-    /// Return the wire command name used in its corresponding response.
-    pub fn command_name(&self) -> &'static str {
-        match self {
-            Self::Prompt { .. } => COMMAND_PROMPT,
-            Self::Steer { .. } => COMMAND_STEER,
-            Self::FollowUp { .. } => COMMAND_FOLLOW_UP,
-            Self::Abort { .. } => COMMAND_ABORT,
-            Self::ClearQueue { .. } => COMMAND_CLEAR_QUEUE,
-            Self::SetSteeringMode { .. } => COMMAND_SET_STEERING_MODE,
-            Self::SetFollowUpMode { .. } => COMMAND_SET_FOLLOW_UP_MODE,
-            Self::SetThinkingLevel { .. } => COMMAND_SET_THINKING_LEVEL,
-            Self::SetModel { .. } => COMMAND_SET_MODEL,
-            Self::CycleModel { .. } => COMMAND_CYCLE_MODEL,
-            Self::GetAvailableModels { .. } => COMMAND_GET_AVAILABLE_MODELS,
-            Self::CycleThinkingLevel { .. } => COMMAND_CYCLE_THINKING_LEVEL,
-            Self::GetAvailableThinkingLevels { .. } => COMMAND_GET_AVAILABLE_THINKING_LEVELS,
-            Self::SetAutoCompaction { .. } => COMMAND_SET_AUTO_COMPACTION,
-            Self::SetAutoRetry { .. } => COMMAND_SET_AUTO_RETRY,
-            Self::AbortRetry { .. } => COMMAND_ABORT_RETRY,
-            Self::ReplyInteraction { .. } => COMMAND_REPLY_INTERACTION,
-            Self::Bash { .. } => COMMAND_BASH,
-            Self::AbortBash { .. } => COMMAND_ABORT_BASH,
-            Self::ExportHtml { .. } => COMMAND_EXPORT_HTML,
-            Self::SetSessionName { .. } => COMMAND_SET_SESSION_NAME,
-            Self::SetGoal { .. } => COMMAND_SET_GOAL,
-            Self::SetPlan { .. } => COMMAND_SET_PLAN,
-            Self::SetPermissionPreset { .. } => COMMAND_SET_PERMISSION_PRESET,
-            Self::SetPermissions { .. } => COMMAND_SET_PERMISSIONS,
-            Self::Compact { .. } => COMMAND_COMPACT,
-            Self::NewSession { .. } => COMMAND_NEW_SESSION,
-            Self::Fork { .. } => COMMAND_FORK,
-            Self::Clone { .. } => COMMAND_CLONE,
-            Self::SwitchSession { .. } => COMMAND_SWITCH_SESSION,
-            Self::GetState { .. } => COMMAND_GET_STATE,
-            Self::GetMessages { .. } => COMMAND_GET_MESSAGES,
-            Self::GetForkMessages { .. } => COMMAND_GET_FORK_MESSAGES,
-            Self::GetEntries { .. } => COMMAND_GET_ENTRIES,
-            Self::GetTree { .. } => COMMAND_GET_TREE,
-            Self::GetLastAssistantText { .. } => COMMAND_GET_LAST_ASSISTANT_TEXT,
-            Self::GetSessionStats { .. } => COMMAND_GET_SESSION_STATS,
-            Self::GetCommands { .. } => COMMAND_GET_COMMANDS,
-        }
-    }
 }
 
 /// Number of queued inputs consumed at each queue boundary.

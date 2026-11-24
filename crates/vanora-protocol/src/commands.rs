@@ -7,59 +7,64 @@
 
 use serde_json::Value;
 
-use crate::{
-    COMMAND_ABORT, COMMAND_ABORT_BASH, COMMAND_ABORT_RETRY, COMMAND_BASH, COMMAND_CLEAR_QUEUE,
-    COMMAND_CLONE, COMMAND_COMPACT, COMMAND_CYCLE_MODEL, COMMAND_CYCLE_THINKING_LEVEL,
-    COMMAND_EXPORT_HTML, COMMAND_FOLLOW_UP, COMMAND_FORK, COMMAND_GET_AVAILABLE_MODELS,
-    COMMAND_GET_AVAILABLE_THINKING_LEVELS, COMMAND_GET_COMMANDS, COMMAND_GET_ENTRIES,
-    COMMAND_GET_FORK_MESSAGES, COMMAND_GET_LAST_ASSISTANT_TEXT, COMMAND_GET_MESSAGES,
-    COMMAND_GET_SESSION_STATS, COMMAND_GET_STATE, COMMAND_GET_TREE, COMMAND_NEW_SESSION,
-    COMMAND_PROMPT, COMMAND_REPLY_INTERACTION, COMMAND_SET_AUTO_COMPACTION, COMMAND_SET_AUTO_RETRY,
-    COMMAND_SET_FOLLOW_UP_MODE, COMMAND_SET_GOAL, COMMAND_SET_MODEL, COMMAND_SET_PERMISSION_PRESET,
-    COMMAND_SET_PLAN, COMMAND_SET_SESSION_NAME, COMMAND_SET_STEERING_MODE,
-    COMMAND_SET_THINKING_LEVEL, COMMAND_STEER, COMMAND_SWITCH_SESSION,
-};
+use crate::{RpcCommand, *};
 
-/// Every [`crate::RpcCommand`] type, by its wire name.
-pub const RPC_COMMAND_TYPES: &[&str] = &[
-    COMMAND_PROMPT,
-    COMMAND_STEER,
-    COMMAND_FOLLOW_UP,
-    COMMAND_ABORT,
-    COMMAND_CLEAR_QUEUE,
-    COMMAND_SET_STEERING_MODE,
-    COMMAND_SET_FOLLOW_UP_MODE,
-    COMMAND_SET_THINKING_LEVEL,
-    COMMAND_SET_MODEL,
-    COMMAND_CYCLE_MODEL,
-    COMMAND_GET_AVAILABLE_MODELS,
-    COMMAND_CYCLE_THINKING_LEVEL,
-    COMMAND_GET_AVAILABLE_THINKING_LEVELS,
-    COMMAND_SET_AUTO_COMPACTION,
-    COMMAND_SET_AUTO_RETRY,
-    COMMAND_ABORT_RETRY,
-    COMMAND_REPLY_INTERACTION,
-    COMMAND_BASH,
-    COMMAND_ABORT_BASH,
-    COMMAND_EXPORT_HTML,
-    COMMAND_SET_SESSION_NAME,
-    COMMAND_SET_GOAL,
-    COMMAND_SET_PLAN,
-    COMMAND_SET_PERMISSION_PRESET,
-    COMMAND_COMPACT,
-    COMMAND_NEW_SESSION,
-    COMMAND_FORK,
-    COMMAND_CLONE,
-    COMMAND_SWITCH_SESSION,
-    COMMAND_GET_STATE,
-    COMMAND_GET_MESSAGES,
-    COMMAND_GET_FORK_MESSAGES,
-    COMMAND_GET_ENTRIES,
-    COMMAND_GET_TREE,
-    COMMAND_GET_LAST_ASSISTANT_TEXT,
-    COMMAND_GET_SESSION_STATS,
-    COMMAND_GET_COMMANDS,
-];
+macro_rules! rpc_command_names {
+    ($($variant:ident => $name:ident),+ $(,)?) => {
+        /// Every [`RpcCommand`] type, by its wire name.
+        pub const RPC_COMMAND_TYPES: &[&str] = &[$($name),+];
+
+        impl RpcCommand {
+            /// Return the wire command name used in its corresponding response.
+            pub fn command_name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant { .. } => $name,)+
+                }
+            }
+        }
+    };
+}
+
+rpc_command_names! {
+    Prompt => COMMAND_PROMPT,
+    Steer => COMMAND_STEER,
+    FollowUp => COMMAND_FOLLOW_UP,
+    Abort => COMMAND_ABORT,
+    ClearQueue => COMMAND_CLEAR_QUEUE,
+    SetSteeringMode => COMMAND_SET_STEERING_MODE,
+    SetFollowUpMode => COMMAND_SET_FOLLOW_UP_MODE,
+    SetThinkingLevel => COMMAND_SET_THINKING_LEVEL,
+    SetModel => COMMAND_SET_MODEL,
+    CycleModel => COMMAND_CYCLE_MODEL,
+    GetAvailableModels => COMMAND_GET_AVAILABLE_MODELS,
+    CycleThinkingLevel => COMMAND_CYCLE_THINKING_LEVEL,
+    GetAvailableThinkingLevels => COMMAND_GET_AVAILABLE_THINKING_LEVELS,
+    SetAutoCompaction => COMMAND_SET_AUTO_COMPACTION,
+    SetAutoRetry => COMMAND_SET_AUTO_RETRY,
+    AbortRetry => COMMAND_ABORT_RETRY,
+    ReplyInteraction => COMMAND_REPLY_INTERACTION,
+    Bash => COMMAND_BASH,
+    AbortBash => COMMAND_ABORT_BASH,
+    ExportHtml => COMMAND_EXPORT_HTML,
+    SetSessionName => COMMAND_SET_SESSION_NAME,
+    SetGoal => COMMAND_SET_GOAL,
+    SetPlan => COMMAND_SET_PLAN,
+    SetPermissionPreset => COMMAND_SET_PERMISSION_PRESET,
+    SetPermissions => COMMAND_SET_PERMISSIONS,
+    Compact => COMMAND_COMPACT,
+    NewSession => COMMAND_NEW_SESSION,
+    Fork => COMMAND_FORK,
+    Clone => COMMAND_CLONE,
+    SwitchSession => COMMAND_SWITCH_SESSION,
+    GetState => COMMAND_GET_STATE,
+    GetMessages => COMMAND_GET_MESSAGES,
+    GetForkMessages => COMMAND_GET_FORK_MESSAGES,
+    GetEntries => COMMAND_GET_ENTRIES,
+    GetTree => COMMAND_GET_TREE,
+    GetLastAssistantText => COMMAND_GET_LAST_ASSISTANT_TEXT,
+    GetSessionStats => COMMAND_GET_SESSION_STATS,
+    GetCommands => COMMAND_GET_COMMANDS,
+}
 
 /// The `type` of an [`crate::InteractionResponseMessage`] record.
 pub const INTERACTION_RESPONSE_RECORD_TYPE: &str = "interaction_response";
@@ -100,7 +105,6 @@ pub fn unknown_record_correlation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RpcCommand;
     use serde_json::json;
 
     #[test]
@@ -128,7 +132,8 @@ mod tests {
             unknown_record_correlation(&unknown, is_known_input_record_type),
             Some((Some("req-1".to_owned()), "set_theme".to_owned()))
         );
-        let malformed_known = json!({"type": "set_goal", "id": "req-2"});
+        let malformed_known =
+            json!({"type": "set_permissions", "id": "req-2", "autoReview": "yes"});
         assert_eq!(
             unknown_record_correlation(&malformed_known, is_known_input_record_type),
             None
