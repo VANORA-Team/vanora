@@ -1221,8 +1221,14 @@ impl App {
                     clipboard_copy_outcome(subject, &text, truncated, system_error);
                 self.report_clipboard_copy(status, copied);
             }
-            UiEvent::RemoteHistoryLoaded(history) => {
-                self.transcript.merge_history_after_header(history);
+            UiEvent::RemoteHistoryLoaded { history, anchor_at } => {
+                if anchor_at.is_some() {
+                    self.pending_search_anchor = self
+                        .transcript
+                        .merge_history_after_header_at(history, anchor_at);
+                } else {
+                    self.transcript.merge_history_after_header(history);
+                }
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status = String::new();

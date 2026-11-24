@@ -1743,7 +1743,7 @@ async fn find_opens_the_conversation_search_on_its_text() {
         host: None,
         client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
-        model_catalog: RemoteModelCatalog::default(),
+        model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
     }));
     let (event_tx, _) = mpsc::unbounded_channel();
@@ -1754,6 +1754,7 @@ async fn find_opens_the_conversation_search_on_its_text() {
         active_tab: 0,
         mode: &mut mode,
         event_tx: &event_tx,
+        next_tab_id: &mut 2,
         next_agent_setting_sync_id: &mut sync_id,
     });
     assert_eq!(outcome, SubmissionOutcome::Handled);
@@ -1780,7 +1781,7 @@ async fn search_opens_the_history_page_with_its_query() {
         host: None,
         client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
-        model_catalog: RemoteModelCatalog::default(),
+        model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
     }));
     let (event_tx, _) = mpsc::unbounded_channel();
@@ -1792,6 +1793,7 @@ async fn search_opens_the_history_page_with_its_query() {
             active_tab: 0,
             mode: &mut mode,
             event_tx: &event_tx,
+            next_tab_id: &mut 2,
             next_agent_setting_sync_id: &mut sync_id,
         })
     };
@@ -1800,7 +1802,7 @@ async fn search_opens_the_history_page_with_its_query() {
     assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Handled);
     assert!(tabs[0].app.history_search.is_none());
     assert!(
-        tabs[0].app.status.starts_with("History search needs"),
+        tabs[0].app.status.starts_with("History search requires"),
         "{}",
         tabs[0].app.status
     );
@@ -1825,9 +1827,14 @@ async fn search_opens_the_history_page_with_its_query() {
     let (rows, _) = draw_rows(&tabs[0].app, &tabs, 80, 12);
     assert!(rows[4].starts_with("│ ⌕ footer gap▏"), "{rows:?}");
 
-    // The search reads this computer's session files, so a remote tab has none to search.
+    // A one-session share does not grant access to host-wide history search.
     tabs[0].app.history_search = None;
-    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
+    tabs[0].app.remote_access = Some(RemoteAccess::Grant {
+        grant_id: "grant".to_owned(),
+        session_id: SessionId::new().to_string(),
+        permission: vanora_client::RemoteGrantPermission::Full,
+        expires_at_ms: None,
+    });
     assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Blocked);
     assert!(tabs[0].app.history_search.is_none());
 }

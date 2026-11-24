@@ -689,7 +689,7 @@ impl Projection {
 }
 
 impl SessionReadHandle {
-    /// The Core workspace captured by this session.
+    /// The Core workspace captured by this session, including unsaved drafts.
     pub fn working_directory(&self) -> &Path {
         &self.working_directory
     }

@@ -272,9 +272,7 @@ pub(crate) fn paint_tab_strip(
     let history_width = display_width(HISTORY_ICON) + display_width(HISTORY_LABEL) + 1;
     let show_history = width >= history_width + 10
         && app.history_search.is_none()
-        && tabs
-            .get(active_tab)
-            .is_some_and(|tab| tab.session_store.is_some());
+        && tabs.get(active_tab).is_some_and(history_search::available);
     let tab_width = if show_history {
         width - history_width - 1
     } else {

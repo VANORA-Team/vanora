@@ -80,7 +80,7 @@ fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
     );
 
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    history_search::open(&mut tab, &event_tx, "");
+    history_search::open(&mut tab, None, &event_tx, "");
     let mut frame = terminal.get_frame();
     let drawn = draw(
         &tab.app,
@@ -96,6 +96,52 @@ fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
     assert!(row_symbols(frame.buffer_mut(), 0).contains("⌕ Search history"));
     assert!(row_symbols(frame.buffer_mut(), 1).starts_with(" ⌕ Search history · "));
     assert_eq!(tab.app.prompt, "Keep this draft");
+}
+
+#[test]
+fn remote_history_button_requires_host_access() {
+    init_test_theme();
+    let mut tab = test_tab(1);
+    tab.remote_session_id = Some("search-scope".to_owned());
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+    for (access, available) in [
+        (RemoteAccess::Owner, true),
+        (
+            RemoteAccess::Paired {
+                device_id: "pair".to_owned(),
+            },
+            true,
+        ),
+        (
+            RemoteAccess::Grant {
+                grant_id: "grant".to_owned(),
+                session_id: "search-scope".to_owned(),
+                permission: RemoteGrantPermission::Full,
+                expires_at_ms: None,
+            },
+            false,
+        ),
+        (
+            RemoteAccess::Grant {
+                grant_id: "view".to_owned(),
+                session_id: "search-scope".to_owned(),
+                permission: RemoteGrantPermission::View,
+                expires_at_ms: None,
+            },
+            false,
+        ),
+    ] {
+        tab.app.remote_access = Some(access);
+        let mut frame = terminal.get_frame();
+        let drawn = draw(
+            &tab.app,
+            std::slice::from_ref(&tab),
+            0,
+            &mut frame,
+            ImageProtocol::Off,
+        );
+        assert_eq!(drawn.history_search.is_some(), available);
+    }
 }
 
 /// Paints a document whose opening rows are `opening` and whose body is `body`, in a window of

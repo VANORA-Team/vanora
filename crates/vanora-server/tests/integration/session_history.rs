@@ -20,6 +20,134 @@ const OWNER_TOKEN: &str = "loopback-only-vanora-session-history-test-token";
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn remote_history_search_and_preview_are_scoped_to_the_current_host_workspace() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let attached = directory.path().join("attached");
+    std::fs::create_dir(&attached).unwrap();
+    let store = SessionStore::project(directory.path());
+    let create = |name: &str, cwd: &Path| {
+        store
+            .create(SessionMetadata::new(json!({
+                "provider": "openai", "model": "chat-latest", "name": name, "cwd": cwd
+            })))
+            .unwrap()
+            .id
+    };
+    let scope = create("Current host tab", &attached);
+    let matching = create("Visible result", &attached);
+    let root = append_message(&store, matching, "earlier turn");
+    let entry = append_message(&store, matching, "visible needle [x]");
+    let outside = create("Different workspace", directory.path());
+    let outside_entry = append_message(&store, outside, "outside needle [x]");
+    let archived = create("Archived result", &attached);
+    let archived_entry = append_message(&store, archived, "archived needle [x]");
+    let deleted = create("Deleted result", &attached);
+    let deleted_entry = append_message(&store, deleted, "deleted needle [x]");
+    store.delete_session(deleted).unwrap();
+
+    let server = TestServer::start(directory.path()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let scope = scope.to_string();
+    owner
+        .archive_session(&archived.to_string())
+        .await
+        .expect("archive a matching session");
+
+    let hits = owner
+        .search_session_history::<SessionId, EntryId>(&scope, "NEEDLE [X]", Some(1))
+        .await
+        .expect("search using the attached session's workspace");
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].session_id, hits[0].entry_id), (matching, entry));
+    let draft = owner
+        .create_session()
+        .await
+        .expect("start a new draft on the host");
+    let hits = owner
+        .search_session_history::<SessionId, EntryId>(&draft, "needle [x]", None)
+        .await
+        .expect("search using the live draft's workspace");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, outside);
+
+    store.fork(matching, root).unwrap();
+    let new_leaf = append_message(&store, matching, "new branch");
+    let context = owner
+        .read_session_search_match::<SessionId, EntryId>(
+            &scope,
+            &matching.to_string(),
+            &entry.to_string(),
+        )
+        .await
+        .expect("read the previously matched branch");
+    assert_eq!(context.entries[context.selected].text, "visible needle [x]");
+    assert_eq!(store.load(matching).unwrap().active_leaf, Some(new_leaf));
+
+    for (target, entry, status, code) in [
+        (
+            outside,
+            outside_entry,
+            404,
+            RemoteServerHttpErrorCode::SessionEntryNotFound,
+        ),
+        (
+            archived,
+            archived_entry,
+            409,
+            RemoteServerHttpErrorCode::SessionArchived,
+        ),
+        (
+            deleted,
+            deleted_entry,
+            404,
+            RemoteServerHttpErrorCode::SessionNotFound,
+        ),
+    ] {
+        assert_http_error(
+            owner
+                .read_session_search_match::<SessionId, EntryId>(
+                    &scope,
+                    &target.to_string(),
+                    &entry.to_string(),
+                )
+                .await
+                .unwrap_err(),
+            status,
+            Some(code),
+        );
+    }
+
+    for permission in [RemoteGrantPermission::View, RemoteGrantPermission::Full] {
+        let grant = owner
+            .create_session_grant(&scope, permission)
+            .await
+            .unwrap();
+        let guest = server.client(&grant.bearer_token);
+        assert_http_error(
+            guest
+                .search_session_history::<SessionId, EntryId>(&scope, "needle", None)
+                .await
+                .unwrap_err(),
+            401,
+            None,
+        );
+        assert_http_error(
+            guest
+                .read_session_search_match::<SessionId, EntryId>(
+                    &scope,
+                    &matching.to_string(),
+                    &entry.to_string(),
+                )
+                .await
+                .unwrap_err(),
+            401,
+            None,
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn recent_history_follows_the_selected_branch_and_keeps_older_anchors_after_restart() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let store = SessionStore::project(directory.path());

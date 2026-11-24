@@ -909,6 +909,24 @@ reconnect, or a session switch. These snapshots use no history cursor and
 require write access. Restored task records appear only when they identify the
 attached session as their parent.
 
+## Searching saved history on a host
+
+From a remote TUI tab, type `/search [QUERY]`, open **Search history**, or
+press the configured history search shortcut. The browser queries the
+attached Core using the active session's workspace. It shows matches from
+saved, unarchived sessions. Enter opens the matched session on the same host
+with its conversation search positioned at the entry when it is still on the
+active branch. The results remain in their own tab.
+
+Search and preview require owner or paired-device access. Session grants cover
+one attached conversation. The `session_search` model tool is scoped to local
+CLI and TUI runs because its results become part of the calling transcript.
+
+Clients can POST a JSON object with `query` and optional `limit` to
+`/v2/sessions/{session_id}/history/search`. For a returned hit, GET
+`/v2/sessions/{session_id}/history/search/{match_session_id}/{entry_id}`
+to read its selected entry and conversation branch.
+
 ## Loading recent session history
 
 Use `GET /v2/sessions/{session_id}/snapshot/recent?limit=50` to open a

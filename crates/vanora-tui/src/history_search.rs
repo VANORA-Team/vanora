@@ -252,28 +252,61 @@ impl Browser {
         ready: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let scope = widgets::status_line::display_path(Some(&working_directory));
+        let mut cache = SessionSearchCache::default();
+        Self::start(
+            scope,
+            move |query| {
+                search_session_history_cached(
+                    &store,
+                    &working_directory,
+                    query,
+                    DEFAULT_SESSION_SEARCH_LIMIT,
+                    None,
+                    &mut cache,
+                )
+            },
+            ready,
+        )
+    }
+
+    fn remote(
+        client: RemoteServerClient,
+        session_id: String,
+        scope: String,
+        ready: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
+        let runtime =
+            tokio::runtime::Handle::try_current().context("start remote history search")?;
+        Self::start(
+            scope,
+            move |query| {
+                runtime.block_on(client.search_session_history(
+                    &session_id,
+                    query,
+                    Some(DEFAULT_SESSION_SEARCH_LIMIT),
+                ))
+            },
+            ready,
+        )
+    }
+
+    fn start(
+        scope: String,
+        mut search: impl FnMut(&str) -> Result<Vec<SessionSearchHit>> + Send + 'static,
+        ready: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
         let (requests, request_rx) = sync_mpsc::channel::<(u64, String)>();
         let (response_tx, responses) = sync_mpsc::channel();
         let _worker = std::thread::Builder::new()
             .name("vanora-history-search".to_owned())
             .spawn(move || {
-                // The text of the sessions a search parsed, so the next search, a key or two
-                // later, reads only the sessions that changed.
-                let mut cache = SessionSearchCache::default();
                 while let Ok(mut job) = request_rx.recv() {
                     // Edits can supersede a search before it starts.
                     for later_job in request_rx.try_iter() {
                         job = later_job;
                     }
                     let (id, query) = job;
-                    let response = search_session_history_cached(
-                        &store,
-                        &working_directory,
-                        &query,
-                        DEFAULT_SESSION_SEARCH_LIMIT,
-                        None,
-                        &mut cache,
-                    );
+                    let response = search(&query);
                     if response_tx.send((id, response)).is_err() {
                         break;
                     }
@@ -362,27 +395,39 @@ impl Browser {
     }
 }
 
-/// Whether the tab can open the history search: a local session that saves sessions and knows its
-/// project directory.
+/// Whether the active tab can search saved sessions on its Core.
 pub(crate) fn available(tab: &Tab) -> bool {
-    tab.session_store.is_some()
-        && tab.app.workspace_root.is_some()
-        && tab.app.remote_access.is_none()
+    match &tab.app.remote_access {
+        Some(access) => access.session_id().is_none() && tab.remote_session_id.is_some(),
+        None => tab.session_store.is_some() && tab.app.workspace_root.is_some(),
+    }
 }
 
-/// Open the history search over the tab, searching `query` straight away when it is not empty.
-/// A tab that already shows the page keeps it, with its query and results.
-pub(crate) fn open(tab: &mut Tab, event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>, query: &str) {
+/// Open the history search over the tab, searching a non-empty query immediately.
+pub(crate) fn open(
+    tab: &mut Tab,
+    mode: Option<&SessionMode>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    query: &str,
+) {
     if tab.app.history_search.is_some() || !available(tab) {
         return;
     }
-    let (Some(store), Some(directory)) = (&tab.session_store, &tab.app.workspace_root) else {
+    let (tab_id, event_tx) = (tab.id, event_tx.clone());
+    let ready = move || {
+        let _ = event_tx.send((tab_id, UiEvent::HistorySearchReady));
+    };
+    let browser = if let (Some(SessionMode::Remote(remote)), Some(session_id)) =
+        (mode, &tab.remote_session_id)
+    {
+        let scope = tab.host.as_deref().unwrap_or("Core host").to_owned();
+        Browser::remote(remote.client.clone(), session_id.clone(), scope, ready)
+    } else if let (Some(store), Some(directory)) = (&tab.session_store, &tab.app.workspace_root) {
+        Browser::new(store.clone(), directory.clone(), ready)
+    } else {
         return;
     };
-    let (tab_id, event_tx) = (tab.id, event_tx.clone());
-    match Browser::new(store.clone(), directory.clone(), move || {
-        let _ = event_tx.send((tab_id, UiEvent::HistorySearchReady));
-    }) {
+    match browser {
         Ok(mut browser) => {
             let query = sanitize_single_line(query.trim());
             if !query.is_empty() {
@@ -407,15 +452,16 @@ pub(crate) fn open(tab: &mut Tab, event_tx: &mpsc::UnboundedSender<(usize, UiEve
 /// `/search [query]` opens the history search, searching `query` when one is given.
 pub(crate) fn handle_command(
     tab: &mut Tab,
+    mode: &SessionMode,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
     query: &str,
 ) -> bool {
     clear_submitted_command(&mut tab.app, prompt);
     if available(tab) {
-        open(tab, event_tx, query);
+        open(tab, Some(mode), event_tx, query);
     } else {
-        tab.app.status = "History search needs a local session that saves its history".to_owned();
+        tab.app.status = "History search requires a saved-session store or host access".to_owned();
     }
     true
 }

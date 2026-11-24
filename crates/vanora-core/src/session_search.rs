@@ -15,7 +15,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use regex::{Regex, RegexBuilder};
-use serde::Serialize;
 use serde_json::Value;
 use vanora_session::{
     COMPACTION_ENTRY_KIND, EntryId, SessionEntry, SessionId, SessionSnapshot, SessionStore,
@@ -29,53 +28,11 @@ const MAX_QUERY_CHARS: usize = 200;
 const SNIPPET_CHARS: usize = 240;
 const SNIPPET_CONTEXT_CHARS: usize = 16;
 
-/// The kind of visible content matched by a history query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SessionSearchRole {
-    User,
-    Assistant,
-    Compaction,
-    /// The name the session was given. The hit points at the session's newest entry, where it
-    /// left off.
-    Title,
-}
-
-/// A bounded excerpt with the IDs needed to open its source.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionSearchHit {
-    pub session_id: SessionId,
-    pub entry_id: EntryId,
-    pub session_name: Option<String>,
-    /// A preview of the session's first message, which titles an unnamed session the way the
-    /// session list does. Serialized hits name the session by `session_name` alone.
-    #[serde(skip)]
-    pub session_preview: Option<String>,
-    pub created_at_ms: u64,
-    pub role: SessionSearchRole,
-    pub snippet: String,
-}
-
-/// The visible text of a saved entry, with its original position in the history.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSearchEntry {
-    pub entry_id: EntryId,
-    pub role: SessionSearchRole,
-    pub text: String,
-    pub created_at_ms: u64,
-}
-
-/// A read-only conversation view with the search match selected.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSearchContext {
-    pub session_id: SessionId,
-    pub session_name: Option<String>,
-    /// A preview of the session's first message, as on [`SessionSearchHit`].
-    pub session_preview: Option<String>,
-    pub entries: Vec<SessionSearchEntry>,
-    pub selected: usize,
-}
+pub use vanora_protocol::session_search::SessionSearchRole;
+pub type SessionSearchHit = vanora_protocol::session_search::SessionSearchHit<SessionId, EntryId>;
+pub type SessionSearchContext =
+    vanora_protocol::session_search::SessionSearchContext<SessionId, EntryId>;
+pub type SessionSearchEntry = vanora_protocol::session_search::SessionSearchEntry<EntryId>;
 
 /// Find a case-insensitive literal phrase in saved sessions whose recorded
 /// working directory matches the requested directory. Results are newest
@@ -88,16 +45,6 @@ pub fn search_session_history(
     limit: usize,
     exclude_session: Option<SessionId>,
 ) -> Result<Vec<SessionSearchHit>> {
-    let query = query.trim();
-    ensure!(!query.is_empty(), "session search query is empty");
-    ensure!(
-        query.chars().count() <= MAX_QUERY_CHARS,
-        "session search query exceeds {MAX_QUERY_CHARS} characters"
-    );
-    ensure!(
-        (1..=MAX_SEARCH_RESULTS).contains(&limit),
-        "session search limit must be between 1 and {MAX_SEARCH_RESULTS}"
-    );
     search_session_history_cached(
         store,
         working_directory,
@@ -108,16 +55,8 @@ pub fn search_session_history(
     )
 }
 
-/// [`search_session_history`] that keeps the text it read in `cache` for the next search, and
-/// searches the sessions `cache` holds unchanged without opening their files.
-pub fn search_session_history_cached(
-    store: &SessionStore,
-    working_directory: &Path,
-    query: &str,
-    limit: usize,
-    exclude_session: Option<SessionId>,
-    cache: &mut SessionSearchCache,
-) -> Result<Vec<SessionSearchHit>> {
+/// Validate the query and result limit at the boundary before scanning session files.
+pub fn validate_session_search_query(query: &str, limit: usize) -> Result<&str> {
     let query = query.trim();
     ensure!(!query.is_empty(), "session search query is empty");
     ensure!(
@@ -128,6 +67,55 @@ pub fn search_session_history_cached(
         (1..=MAX_SEARCH_RESULTS).contains(&limit),
         "session search limit must be between 1 and {MAX_SEARCH_RESULTS}"
     );
+    Ok(query)
+}
+
+/// Search the same saved history while excluding sessions filtered by the caller.
+pub fn search_session_history_filtered(
+    store: &SessionStore,
+    working_directory: &Path,
+    query: &str,
+    limit: usize,
+    include_session: impl Fn(SessionId) -> bool,
+) -> Result<Vec<SessionSearchHit>> {
+    search_session_history_with_filter(
+        store,
+        working_directory,
+        query,
+        limit,
+        include_session,
+        &mut SessionSearchCache::default(),
+    )
+}
+
+/// Search saved history while reusing previously indexed sessions.
+pub fn search_session_history_cached(
+    store: &SessionStore,
+    working_directory: &Path,
+    query: &str,
+    limit: usize,
+    exclude_session: Option<SessionId>,
+    cache: &mut SessionSearchCache,
+) -> Result<Vec<SessionSearchHit>> {
+    search_session_history_with_filter(
+        store,
+        working_directory,
+        query,
+        limit,
+        |id| Some(id) != exclude_session,
+        cache,
+    )
+}
+
+fn search_session_history_with_filter(
+    store: &SessionStore,
+    working_directory: &Path,
+    query: &str,
+    limit: usize,
+    include_session: impl Fn(SessionId) -> bool,
+    cache: &mut SessionSearchCache,
+) -> Result<Vec<SessionSearchHit>> {
+    let query = validate_session_search_query(query, limit)?;
     let matcher = RegexBuilder::new(&regex::escape(query))
         .case_insensitive(true)
         .build()?;
@@ -142,7 +130,7 @@ pub fn search_session_history_cached(
     let mut files = store
         .list_session_ids()?
         .into_iter()
-        .filter(|id| Some(*id) != exclude_session)
+        .filter(|id| include_session(*id))
         .filter_map(|id| Some((id, FileStamp::read(&store.session_path(id))?)))
         .collect::<Vec<_>>();
     files.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.modified));
@@ -454,7 +442,28 @@ pub fn read_session_history_for_search(
     anchor: EntryId,
 ) -> Result<SessionSearchContext> {
     let snapshot = load_session_for_search(store, working_directory, session_id)?;
-    let branch = search_branch(&snapshot, anchor)?;
+    history_search_context(&snapshot, anchor)
+}
+
+/// Project an already-authorized snapshot into the read-only search view.
+pub fn read_history_search_snapshot(
+    snapshot: &SessionSnapshot,
+    working_directory: &Path,
+    anchor: EntryId,
+) -> Result<SessionSearchContext> {
+    let working_directory = resolve_working_directory(working_directory)?;
+    ensure!(
+        matches_working_directory(snapshot.cwd(), &working_directory),
+        "session is outside the search working directory"
+    );
+    history_search_context(snapshot, anchor)
+}
+
+fn history_search_context(
+    snapshot: &SessionSnapshot,
+    anchor: EntryId,
+) -> Result<SessionSearchContext> {
+    let branch = search_branch(snapshot, anchor)?;
     let mut entries = Vec::new();
     let mut selected = None;
     for entry in branch {
@@ -475,7 +484,7 @@ pub fn read_session_history_for_search(
         });
     }
     Ok(SessionSearchContext {
-        session_id,
+        session_id: snapshot.id,
         session_name: snapshot.display_name().map(str::to_owned),
         session_preview: snapshot.first_message_preview(),
         entries,

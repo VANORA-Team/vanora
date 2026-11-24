@@ -21,7 +21,7 @@ fn press(tabs: &mut [Tab], target: BandTarget) {
         host: None,
         client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
-        model_catalog: RemoteModelCatalog::default(),
+        model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
     }));
     let (event_tx, _) = mpsc::unbounded_channel();
@@ -33,6 +33,7 @@ fn press(tabs: &mut [Tab], target: BandTarget) {
             active_tab: 0,
             mode: &mut mode,
             event_tx: &event_tx,
+            next_tab_id: &mut 2,
             next_agent_setting_sync_id: &mut sync_id,
         },
         Instant::now(),

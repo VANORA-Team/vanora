@@ -28,6 +28,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
     let RemoteSessionWorkerParams {
         tab_id,
         session_id,
+        history_anchor,
         client,
         writer,
         reader,
@@ -212,6 +213,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             next_command_id: &mut next_command_id,
             interactions_open: &mut interactions_open,
             history_loaded_once: &mut history_loaded_once,
+            history_anchor,
             abort_pending: &mut abort_pending,
             pending_abort_id: &mut pending_abort_id,
             clear_queue_pending: &mut clear_queue_pending,
@@ -770,6 +772,7 @@ pub(crate) async fn run_remote_session_connection(
         next_command_id,
         interactions_open,
         history_loaded_once,
+        history_anchor,
         abort_pending,
         pending_abort_id,
         clear_queue_pending,
@@ -1536,11 +1539,20 @@ pub(crate) async fn run_remote_session_connection(
                         if resync_history_id.is_none() && resync_state_id.is_none() {
                             resync_in_progress = false;
                         }
-                        let history = if response.success {
+                        let anchored = if response.success && !*history_loaded_once
+                            && let Some(anchor) = history_anchor
+                        {
+                            remote_history_at(client, session_id, anchor).await.ok()
+                        } else {
+                            None
+                        };
+                        let history = if let Some(history) = anchored {
+                            Ok(history)
+                        } else if response.success {
                             match response.data.as_ref() {
                                 Some(data) => remote_history_messages(client, session_id, data)
                                     .await
-                                    .map(|messages| remote_transcript_from_messages(&messages)),
+                                    .map(|messages| (remote_transcript_from_messages(&messages), None)),
                                 None => Err(anyhow::anyhow!(
                                     "server returned an unsupported get_messages response"
                                 )),
@@ -1553,8 +1565,8 @@ pub(crate) async fn run_remote_session_connection(
                         };
                         let recovery_history_succeeded = history.is_ok();
                         let history_event = match history {
-                            Ok(history) if *history_loaded_once => UiEvent::RemoteHistoryReloaded(history),
-                            Ok(history) => UiEvent::RemoteHistoryLoaded(history),
+                            Ok((history, _)) if *history_loaded_once => UiEvent::RemoteHistoryReloaded(history),
+                            Ok((history, anchor_at)) => UiEvent::RemoteHistoryLoaded { history, anchor_at },
                             Err(error) => UiEvent::RemoteHistoryFailed(format!("{error:#}")),
                         };
                         event_tx
@@ -2754,6 +2766,34 @@ pub(crate) async fn run_remote_session_connection(
             }
         }
     }
+}
+
+/// Read linked entries for a tab opened from a search match. The normal
+/// message history omits entry IDs, which are needed to land on the match.
+async fn remote_history_at(
+    client: &RemoteServerClient,
+    session_id: &str,
+    anchor: EntryId,
+) -> Result<(Transcript, Option<usize>)> {
+    let recent = client
+        .session_snapshot_recent(session_id, MAX_SESSION_HISTORY_PAGE_ENTRIES)
+        .await?;
+    let mut older = recent.recent_history.and_then(|page| page.older_before);
+    let mut pages = vec![recent.entries.entries];
+    while let Some(before) = older {
+        let page = client
+            .session_history_before(session_id, &before, MAX_SESSION_HISTORY_PAGE_ENTRIES)
+            .await?;
+        pages.push(page.entries);
+        older = page.older_before;
+    }
+    let entries = pages
+        .into_iter()
+        .rev()
+        .flatten()
+        .map(serde_json::from_value::<vanora_core::SessionEntry>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(transcript_from_entries(&entries, Some(anchor)))
 }
 
 /// Read the active-branch transcript, fetching older pages while the server

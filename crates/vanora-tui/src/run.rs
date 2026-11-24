@@ -1170,7 +1170,15 @@ async fn run_with_args(
                         // for that tab to come back to. A session already open in a tab is shown
                         // there, with the search open on the query.
                         let search_tab = tabs[active_tab].id;
-                        if let Some(position) = existing_local_tab(&tabs, Some(pick.session_id)) {
+                        let existing = if tabs[active_tab].remote_session_id.is_some() {
+                            let host = tabs[active_tab].host.as_deref();
+                            let session = pick.session_id.to_string();
+                            tabs.iter()
+                                .position(|tab| tab.is_remote_session(host, &session))
+                        } else {
+                            existing_local_tab(&tabs, Some(pick.session_id))
+                        };
+                        if let Some(position) = existing {
                             tabs[active_tab].app.search_open = Some(pick);
                             open_search_pick(&mut tabs, search_tab, position, false);
                             active_tab = position;
@@ -1225,7 +1233,7 @@ async fn run_with_args(
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
                     let tab = &mut tabs[active_tab];
-                    if tab.session_store.is_some()
+                    if history_search::available(tab)
                         && prompt_editor_active(&tab.app)
                         && tab
                             .app
@@ -1233,7 +1241,7 @@ async fn run_with_args(
                             .current()
                             .matches(&key, keymap::HISTORY_SEARCH)
                     {
-                        history_search::open(tab, &event_tx, "");
+                        history_search::open(tab, Some(hosts.mode(tab)), &event_tx, "");
                         continue;
                     }
                     if !Arc::ptr_eq(
@@ -1709,6 +1717,7 @@ async fn run_with_args(
                                 active_tab,
                                 mode,
                                 event_tx: &event_tx,
+                                next_tab_id: &mut next_tab_id,
                                 next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
                             });
                         }
@@ -2817,6 +2826,7 @@ async fn run_with_args(
                                     active_tab,
                                     mode,
                                     event_tx: &event_tx,
+                                    next_tab_id: &mut next_tab_id,
                                     next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
                                 },
                                 Instant::now(),
@@ -2840,7 +2850,8 @@ async fn run_with_args(
                                 .history_search
                                 .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
                         {
-                            history_search::open(&mut tabs[active_tab], &event_tx, "");
+                            let tab = &mut tabs[active_tab];
+                            history_search::open(tab, Some(hosts.mode(tab)), &event_tx, "");
                         } else if mouse.row == 0
                             && last_rows
                                 .new_tab

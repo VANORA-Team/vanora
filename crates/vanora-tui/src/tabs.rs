@@ -221,6 +221,7 @@ impl Tab {
         id: usize,
         connection: RemoteSessionConnection,
         remote: &RemoteSessionMode,
+        history_anchor: Option<EntryId>,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let session_id = connection.session_id().to_owned();
@@ -271,6 +272,7 @@ impl Tab {
         let worker = tokio::spawn(run_remote_session_worker(RemoteSessionWorkerParams {
             tab_id: id,
             session_id: session_id.clone(),
+            history_anchor,
             client: remote.client.clone(),
             writer,
             reader,
@@ -667,10 +669,17 @@ pub(crate) fn open_search_pick(tabs: &mut [Tab], requester: usize, position: usi
     let Some(pick) = requesting.app.search_open.take() else {
         return;
     };
+    let host = requesting.host.clone();
+    let remote = requesting.remote_session_id.is_some();
     let Some(tab) = tabs.get_mut(position) else {
         return;
     };
-    if tab.session_id != Some(pick.session_id) {
+    let matches = if remote {
+        tab.is_remote_session(host.as_deref(), &pick.session_id.to_string())
+    } else {
+        tab.session_id == Some(pick.session_id)
+    };
+    if !matches {
         return;
     }
     input::open_transcript_search(&mut tab.app, &pick.query);
@@ -896,8 +905,10 @@ pub(crate) fn place_remote_tab(
             remote,
             connection,
             prefill,
+            history_anchor,
         }) => {
-            let mut tab = Tab::new_remote(id, connection, &remote, event_tx.clone());
+            let mut tab =
+                Tab::new_remote(id, connection, &remote, history_anchor, event_tx.clone());
             if let Some(prefill) = prefill {
                 prefill.install(&mut tab.app);
                 finish_branch_loading(tabs, requester);
@@ -924,12 +935,17 @@ pub(crate) fn place_remote_tab(
             let requester_is_active = tabs[*active_tab].id == requester;
             finish_resume_loading(tabs, requester);
             tabs.push(tab);
+            if history_anchor.is_some() {
+                let position = tabs.len() - 1;
+                open_search_pick(tabs, requester, position, true);
+            }
             if requester_is_active {
                 *active_tab = tabs.len() - 1;
             }
         }
         Err(error) => {
             if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                requesting_tab.app.search_open = None;
                 report_resume_error(
                     &mut requesting_tab.app,
                     &format!("Could not open remote session · {error}"),

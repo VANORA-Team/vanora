@@ -1,10 +1,15 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fmt::Display};
 
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use vanora_protocol::{
     MAX_SESSION_HISTORY_PAGE_ENTRIES, SessionHistoryPageResponse, SessionSnapshotResponse,
+    session_search::{
+        SessionSearchContext, SessionSearchHit, SessionSearchReadResponse, SessionSearchRequest,
+        SessionSearchResponse,
+    },
 };
 
 use crate::{RemoteServerClient, check_protocol_version};
@@ -96,6 +101,69 @@ impl RemoteServerClient {
             Some(before),
         )?;
         Ok(page)
+    }
+
+    /// Search saved history in the workspace of this host session.
+    pub async fn search_session_history<S: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        session_id: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<SessionSearchHit<S, E>>> {
+        let url = self.endpoint(&["v2", "sessions", session_id, "history", "search"])?;
+        let response: SessionSearchResponse<S, E> = self
+            .get_json(self.http.post(url).json(&SessionSearchRequest {
+                query: query.to_owned(),
+                limit,
+            }))
+            .await
+            .context("search saved history on the Core host")?;
+        check_protocol_version(response.protocol_version)?;
+        Ok(response
+            .hits
+            .into_iter()
+            .map(|response| {
+                let mut hit = response.hit;
+                hit.session_preview = response.session_preview;
+                hit
+            })
+            .collect())
+    }
+
+    /// Preview a saved search match without opening it as the active session.
+    pub async fn read_session_search_match<
+        S: DeserializeOwned + Display,
+        E: DeserializeOwned + Display,
+    >(
+        &self,
+        session_id: &str,
+        match_session_id: &str,
+        entry_id: &str,
+    ) -> Result<SessionSearchContext<S, E>> {
+        let url = self.endpoint(&[
+            "v2",
+            "sessions",
+            session_id,
+            "history",
+            "search",
+            match_session_id,
+            entry_id,
+        ])?;
+        let response: SessionSearchReadResponse<S, E> = self
+            .get_json(self.http.get(url))
+            .await
+            .context("read a history match on the Core host")?;
+        check_protocol_version(response.protocol_version)?;
+        let context = response.context;
+        if context.session_id.to_string() != match_session_id
+            || !context
+                .entries
+                .get(context.selected)
+                .is_some_and(|entry| entry.entry_id.to_string() == entry_id)
+        {
+            bail!("The Core returned a history match for a different session or entry");
+        }
+        Ok(context)
     }
 
     async fn read_session_snapshot(

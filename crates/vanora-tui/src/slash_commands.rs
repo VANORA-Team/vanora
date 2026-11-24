@@ -49,6 +49,7 @@ pub(crate) struct SlashCommand {
     allow_view_only: bool,
     allow_pending: bool,
     requires_host_access: bool,
+    local_only: bool,
 }
 
 impl SlashCommand {
@@ -70,6 +71,7 @@ impl SlashCommand {
             allow_view_only: false,
             allow_pending: true,
             requires_host_access: false,
+            local_only: false,
         }
     }
 
@@ -93,6 +95,11 @@ impl SlashCommand {
 
     const fn requires_host_access(mut self) -> Self {
         self.requires_host_access = true;
+        self
+    }
+
+    const fn local_only(mut self) -> Self {
+        self.local_only = true;
         self
     }
 
@@ -135,7 +142,9 @@ impl SlashCommand {
     }
 
     fn unavailable_reason(&self, access: CommandAccess) -> Option<&'static str> {
-        if !self.allow_view_only && access.view_only {
+        if self.local_only && access.remote {
+            Some("available in local sessions")
+        } else if !self.allow_view_only && access.view_only {
             Some("unavailable for view-only guests")
         } else if self.requires_host_access && access.session_grant {
             Some("restricted to Core host access")
@@ -179,6 +188,7 @@ pub(crate) fn find_command(name: &str) -> Option<&'static SlashCommand> {
 #[derive(Clone, Copy)]
 pub(crate) struct CommandAccess {
     state: RunState,
+    remote: bool,
     view_only: bool,
     session_grant: bool,
     pending: bool,
@@ -194,6 +204,7 @@ impl From<RunState> for CommandAccess {
     fn from(state: RunState) -> Self {
         Self {
             state,
+            remote: false,
             view_only: false,
             session_grant: false,
             pending: false,
@@ -205,6 +216,7 @@ impl From<&App> for CommandAccess {
     fn from(app: &App) -> Self {
         Self {
             state: app.state,
+            remote: app.remote_access.is_some(),
             view_only: app.is_view_only(),
             session_grant: app
                 .remote_access
@@ -753,6 +765,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Session(|ctx, prompt, query| {
             history_search::handle_command(
                 &mut ctx.tabs[ctx.active_tab],
+                ctx.mode,
                 ctx.event_tx,
                 prompt,
                 query,
@@ -760,7 +773,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     )
     .suggest_during(Both)
-    .local_only(),
+    .requires_host_access(),
     Command::new(
         "session",
         "Show session details and usage",

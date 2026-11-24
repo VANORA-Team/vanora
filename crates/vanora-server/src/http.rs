@@ -330,6 +330,14 @@ async fn serve_inner(
             get(get_sandbox_host_status),
         )
         .route(
+            "/v2/sessions/{session_id}/history/search",
+            post(crate::session_search::search),
+        )
+        .route(
+            "/v2/sessions/{session_id}/history/search/{match_session_id}/{entry_id}",
+            get(crate::session_search::read),
+        )
+        .route(
             "/v2/sessions/{session_id}/export.html",
             get(session_export::download_html),
         )
@@ -1174,7 +1182,7 @@ fn cached_saved_snapshot(
     Ok(snapshot)
 }
 
-fn ensure_active_saved_session(
+pub(crate) fn ensure_active_saved_session(
     sessions: &SessionManager,
     session_id: SessionId,
 ) -> Result<(), SessionHttpError> {
@@ -1201,7 +1209,7 @@ pub(crate) fn saved_session_access_error(error: SessionAccessError) -> SessionHt
     }
 }
 
-fn recheck_session_grant(
+pub(crate) fn recheck_session_grant(
     principal: &AuthenticatedPrincipal,
     session_id: SessionId,
     grants: &SessionGrantStore,

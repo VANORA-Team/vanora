@@ -429,7 +429,7 @@ impl Hosts {
             ..
         }) = result
         {
-            let mut tab = Tab::new_remote(id, connection, &remote, event_tx.clone());
+            let mut tab = Tab::new_remote(id, connection, &remote, None, event_tx.clone());
             tab.app.host_autocomplete_items = Arc::clone(&self.autocomplete);
             self.modes
                 .insert(Some(name), SessionMode::Remote(Box::new(remote)));
@@ -709,6 +709,7 @@ pub(crate) fn request_host_tab(
                 remote,
                 connection,
                 prefill: None,
+                history_anchor: None,
             })
         }
         .await

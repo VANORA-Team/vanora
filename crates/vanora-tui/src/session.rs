@@ -187,7 +187,10 @@ pub(crate) struct RemoteSessionMode {
 
 pub(crate) enum RemoteTabTarget {
     New,
-    Resume(SessionResumeTarget),
+    Resume {
+        target: SessionResumeTarget,
+        anchor: Option<EntryId>,
+    },
     Import(PathBuf),
     Branch(SessionId, BranchPoint),
 }
@@ -252,7 +255,7 @@ impl RemoteSessionMode {
             .client
             .connect_session_with_subagents(session_id, None)
             .await?;
-        Ok(Tab::new_remote(id, connection, self, event_tx))
+        Ok(Tab::new_remote(id, connection, self, None, event_tx))
     }
 
     async fn new_session_id(&self) -> Result<String> {
@@ -276,6 +279,7 @@ impl RemoteSessionMode {
         tokio::spawn(async move {
             let result = async {
                 let mut prefill = None;
+                let mut history_anchor = None;
                 let importing = matches!(&target, RemoteTabTarget::Import(_));
                 let session_id = match target {
                     RemoteTabTarget::New => remote.new_session_id().await?,
@@ -300,14 +304,19 @@ impl RemoteSessionMode {
                         prefill = Some(BranchPrefill::new(fork.selected_text, images)?);
                         fork.session_id
                     }
-                    RemoteTabTarget::Resume(SessionResumeTarget::Id(id)) => id.to_string(),
-                    RemoteTabTarget::Resume(SessionResumeTarget::Prefix(prefix)) => {
-                        let ids = remote.client.list_sessions().await?;
-                        resolve_session_prefix(
-                            &prefix,
-                            ids.iter().filter_map(|id| id.parse().ok()),
-                        )?
-                        .to_string()
+                    RemoteTabTarget::Resume { target, anchor } => {
+                        history_anchor = anchor;
+                        match target {
+                            SessionResumeTarget::Id(id) => id.to_string(),
+                            SessionResumeTarget::Prefix(prefix) => {
+                                let ids = remote.client.list_sessions().await?;
+                                resolve_session_prefix(
+                                    &prefix,
+                                    ids.iter().filter_map(|id| id.parse().ok()),
+                                )?
+                                .to_string()
+                            }
+                        }
                     }
                 };
                 let connection = remote
@@ -325,6 +334,7 @@ impl RemoteSessionMode {
                     remote,
                     connection,
                     prefill,
+                    history_anchor,
                 })
             }
             .await
@@ -344,6 +354,7 @@ pub(crate) struct ConnectedRemoteTab {
     pub(crate) remote: RemoteSessionMode,
     pub(crate) connection: RemoteSessionConnection,
     pub(crate) prefill: Option<BranchPrefill>,
+    pub(crate) history_anchor: Option<EntryId>,
 }
 
 pub(crate) struct BranchPrefill {
@@ -614,7 +625,7 @@ impl SessionMode {
                 });
             }
             Self::Remote(remote) => remote.request_tab(
-                RemoteTabTarget::Resume(target),
+                RemoteTabTarget::Resume { target, anchor },
                 requester,
                 next_tab_id,
                 event_tx,
@@ -797,6 +808,7 @@ pub(crate) fn user_agent_dir() -> Result<PathBuf> {
 pub(crate) struct RemoteSessionWorkerParams {
     pub(crate) tab_id: usize,
     pub(crate) session_id: String,
+    pub(crate) history_anchor: Option<EntryId>,
     pub(crate) client: RemoteServerClient,
     pub(crate) writer: RemoteSessionWriter,
     pub(crate) reader: RemoteSessionReader,
@@ -824,6 +836,7 @@ pub(crate) struct RemoteConnectionParams<'a> {
     pub(crate) next_command_id: &'a mut u64,
     pub(crate) interactions_open: &'a mut bool,
     pub(crate) history_loaded_once: &'a mut bool,
+    pub(crate) history_anchor: Option<EntryId>,
     pub(crate) abort_pending: &'a mut bool,
     pub(crate) pending_abort_id: &'a mut Option<String>,
     pub(crate) clear_queue_pending: &'a mut bool,

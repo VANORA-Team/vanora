@@ -309,7 +309,10 @@ pub(crate) enum UiEvent {
         error: Option<String>,
     },
     RemoteInteractionResolved(u64),
-    RemoteHistoryLoaded(Transcript),
+    RemoteHistoryLoaded {
+        history: Transcript,
+        anchor_at: Option<usize>,
+    },
     ClipboardPasteFinished {
         target: ClipboardPasteTarget,
         payload: ClipboardPayload,
