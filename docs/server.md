@@ -55,8 +55,10 @@ invalidate previous pairings. Keep the command running while using the app.
 
 The default is text-only. `--tools` enables a comma-separated selection from
 `read`, `grep`, `find`, `ls`, `edit`, `write`, and `bash`. Tool execution uses
-the host's sandbox and permission rules without interactive approval. Each
-workspace has its own pairings and mobile conversation history under
+the host's sandbox and permission rules without interactive approval. The
+Relay network service handles signaling. The worker on the Vanora host owns
+the native session history and writes a transcript for the adapter. Each
+shared workspace keeps these local files and its pairing state under
 `~/.vanora/relay`, or under the root set by `--state-dir`.
 
 ## Use multiple hosts from one TUI
