@@ -2461,19 +2461,23 @@ mod tests {
 
         let delivery = isolated.finish().await.unwrap();
 
-        assert_eq!(run_git(&repo, &["rev-parse", &branch]), child_head);
+        assert_eq!(
+            run_git(&repo, &["rev-parse", &format!("{branch}^")]),
+            child_head,
+            "delivery preserves the child commit as the parent of the final commit"
+        );
+        assert_eq!(
+            run_git(&repo, &["log", "-1", "--format=%s", &branch]).trim(),
+            "Subagent changes"
+        );
         assert!(delivery.contains("child commit"), "{delivery}");
         let status = delivery
             .split("status:\n")
             .nth(1)
             .and_then(|rest| rest.split("diff summary:").next())
             .unwrap();
-        assert!(status.contains("sub/dir/inner.txt"), "{delivery}");
-        assert!(status.contains("untracked.txt"), "{delivery}");
-        assert!(
-            !status.contains("top.txt"),
-            "committed work is not pending: {delivery}"
-        );
+        assert_eq!(status.trim(), format!("## {branch}"), "{delivery}");
+        assert_eq!(run_git(&worktree, &["status", "--porcelain"]), "");
         let changed = delivery
             .split("changed paths:\n")
             .nth(1)
@@ -2799,7 +2803,7 @@ mod worktree_include_tests {
 
     #[test]
     fn recognises_submodule_gitlinks() {
-        let entries = b"100644 abc 0\tREADME.md\0160000 def 0\tvendor/dep\0";
+        let entries = b"100644 abc 0\tREADME.md\x00160000 def 0\tvendor/dep\0";
         assert_eq!(
             submodule_paths_from_index(entries),
             vec![PathBuf::from("vendor/dep")]

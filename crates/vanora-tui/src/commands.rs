@@ -5003,7 +5003,7 @@ pub(crate) fn filtered_model_picker_indices(
 ///
 /// The picker itself reads its cached `filtered` indices; the tests that compare against the
 /// frozen renderer still build the list here.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn filtered_model_picker_items<'a>(
     items: &'a [PromptAutocompleteItem],
     query: &str,

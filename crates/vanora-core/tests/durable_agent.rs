@@ -435,7 +435,7 @@ async fn explicit_axes_expand_into_the_durable_permission_gate() {
         None,
     );
     let harness = Harness::open(
-        &tool_dir.join("never.sqlite"),
+        tool_dir.join("never.sqlite"),
         registry(engine, &backend),
         RESTART_LIMIT,
     )
@@ -481,7 +481,7 @@ async fn explicit_axes_expand_into_the_durable_permission_gate() {
         None,
     );
     let harness = Harness::open(
-        &tool_dir.join("read-only.sqlite"),
+        tool_dir.join("read-only.sqlite"),
         registry(engine, &backend),
         RESTART_LIMIT,
     )

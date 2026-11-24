@@ -351,7 +351,7 @@ pub(crate) fn session_picker_tree_prefixes(
 ///
 /// The picker itself reads its cached `filtered` indices; the tests that compare against the
 /// frozen renderer still build the list here.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn filtered_session_picker_items<'a>(
     items: &'a [SessionPickerItem],
     query: &str,
