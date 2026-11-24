@@ -576,16 +576,7 @@ pub(crate) async fn execute(
     }
     let manifest = definitions
         .into_iter()
-        // Avoid recursive runtimes. Goal and TODO state is persisted by the
-        // cell consumer after execution, not from a background task.
-        // `tool_search` changes the model's declared tool loadout; it is not a
-        // script-callable operation, matching Pi's model-only tool.
-        .filter(|tool| {
-            !matches!(
-                tool.name.as_str(),
-                "codemode" | "codemode_wait" | "codemode_terminate" | "tool_search"
-            )
-        })
+        .filter(|tool| tools::is_script_tool(&tool.name))
         .map(|tool| {
             let namespace = mcp_namespace(&tool.name);
             let description = namespace
@@ -1365,63 +1356,43 @@ async fn run_cell<S: CellEventSink>(
                     arguments_error: None,
                 };
 
-                if tools::is_stateless_tool(&nested_call.name)
-                    || nested_call.name == "subagent"
-                {
-                    let authorized = tokio::select! {
-                        biased;
-                        _ = job.cancellation.cancelled() => {
-                            calls[record_index].status = "cancelled".to_owned();
-                            calls[record_index].duration_ms = Some(
-                                nested_started_at
-                                    .elapsed()
-                                    .as_millis()
-                                    .min(u128::from(u64::MAX)) as u64,
-                            );
-                            stop_runtime(&runtime_stopped, &mut stop_sender);
-                            break Err(ScriptFailure::Aborted);
-                        }
-                        _ = until_deadline(deadline) => {
-                            calls[record_index].status = "cancelled".to_owned();
-                            calls[record_index].duration_ms = Some(
-                                nested_started_at
-                                    .elapsed()
-                                    .as_millis()
-                                    .min(u128::from(u64::MAX)) as u64,
-                            );
-                            stop_runtime(&runtime_stopped, &mut stop_sender);
-                            break Err(ScriptFailure::Timeout);
-                        }
-                        result = tools::authorize(
-                            &nested_call,
-                            &mut job.permissions,
-                            job.interaction.as_ref(),
-                            &mut job.session_allowed_tools,
-                            &job.cancellation,
-                            reviewer,
-                        ) => result,
-                    };
-                    let authorized = match authorized {
-                        Ok(authorized) => authorized,
-                        Err(error) => {
-                            let result = ToolResult::text(
-                                format!("tool permission error: {error:#}"),
-                                true,
-                            );
-                            let reply = finish_nested_result(
-                                &mut calls[record_index],
-                                result,
-                                nested_started_at,
-                                job.cancellation.is_cancelled(),
-                            );
-                            let _ = nested.reply.send(reply);
-                            continue;
-                        }
-                    };
-                    if nested_call.name == "subagent" {
-                        drop(authorized);
+                let authorized = tokio::select! {
+                    biased;
+                    _ = job.cancellation.cancelled() => {
+                        stop_runtime(&runtime_stopped, &mut stop_sender);
+                        break Err(ScriptFailure::Aborted);
+                    }
+                    _ = until_deadline(deadline) => {
+                        stop_runtime(&runtime_stopped, &mut stop_sender);
+                        break Err(ScriptFailure::Timeout);
+                    }
+                    result = tools::authorize(
+                        &nested_call,
+                        &mut job.permissions,
+                        job.interaction.as_ref(),
+                        &mut job.session_allowed_tools,
+                        &job.cancellation,
+                        reviewer,
+                    ) => result,
+                };
+                let authorized = match authorized {
+                    Ok(authorized) => authorized,
+                    Err(error) => {
+                        let result = ToolResult::text(format!("tool permission error: {error:#}"), true);
+                        let reply = finish_nested_result(
+                            &mut calls[record_index],
+                            result,
+                            nested_started_at,
+                            job.cancellation.is_cancelled(),
+                        );
+                        let _ = nested.reply.send(reply);
+                        continue;
+                    }
+                };
+                if tools::is_stateless_tool(&nested_call.name) || nested_call.name == "agent" {
+                    if nested_call.name == "agent" {
                         let reply_sender = nested.reply;
-                        let call = nested_call;
+                        let call = authorized.into_call();
                         let root = job.root.clone();
                         let workspace = job.workspace.clone();
                         let command_executor = Arc::clone(&job.command_executor);
@@ -1484,12 +1455,13 @@ async fn run_cell<S: CellEventSink>(
                     continue;
                 }
 
-                let result = match nested_call.name.as_str() {
-                    "goal" => match job.goal.execute(&nested_call.input) {
+                let call = authorized.call();
+                let result = match call.name.as_str() {
+                    "goal" => match tools::execute_goal_action(&mut job.goal, &call.input) {
                         Ok(content) => ToolResult::text(content, false),
                         Err(error) => error_result(format!("tool error: {error:#}")),
                     },
-                    "todo" => match job.todos.execute(&nested_call.input) {
+                    "todo" => match job.todos.execute(&call.input) {
                         Ok(content) => ToolResult::text(content, false),
                         Err(error) => error_result(format!("tool error: {error:#}")),
                     },

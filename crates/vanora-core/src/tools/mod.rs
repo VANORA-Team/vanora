@@ -1498,6 +1498,11 @@ pub(crate) fn is_stateless_tool(name: &str) -> bool {
         )
 }
 
+/// Tools the JavaScript bridge can actually dispatch.
+pub(crate) fn is_script_tool(name: &str) -> bool {
+    is_stateless_tool(name) || matches!(name, "agent" | "goal" | "todo")
+}
+
 /// Execute an independent tool after the agent loop has completed its permission
 /// check. The [`AuthorizedCall`] token makes the permission boundary explicit:
 /// this entry point cannot dispatch a call that never passed [`authorize`].
@@ -1540,14 +1545,14 @@ pub(crate) async fn execute_parallel_tool(
     }
 }
 
-/// Stack for the dedicated thread of a CodeMode `subagent` call. It runs the
+/// Stack for the dedicated thread of a CodeMode `agent` call. It runs the
 /// subagent machinery plus a whole nested agent loop, and an unoptimized
 /// build already needs about 1.3 MiB for an agent loop on a Tokio worker,
 /// close to the 2 MiB Rust gives a spawned thread by default. This matches
 /// the 8 MiB the CLI gives its own threads.
 const SUBAGENT_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Run one CodeMode `subagent` call on a dedicated thread so its foreground
+/// Run one CodeMode `agent` call on a dedicated thread so its foreground
 /// agent future, which is intentionally not `Send`, can run alongside other
 /// nested calls.
 #[allow(clippy::too_many_arguments)]
@@ -1586,7 +1591,8 @@ pub(crate) async fn execute_subagent_nested(
         };
         let result = runtime.block_on(async move {
             let mut allowed = session_allowed_tools;
-            let result = run_subagents(
+            let result = run_task_tool(
+                "start",
                 &call.input,
                 &root,
                 &workspace,
@@ -1798,6 +1804,10 @@ pub(crate) struct AuthorizedCall {
 impl AuthorizedCall {
     pub(crate) fn call(&self) -> &ToolCall {
         &self.call
+    }
+
+    pub(crate) fn into_call(self) -> ToolCall {
+        self.call
     }
 }
 
@@ -2615,7 +2625,7 @@ async fn run_subagents(
         })?;
         return Ok((
             format!(
-                "Started background subagent task {task_id} ({task_count} task(s)). Use action `status`, `wait`, `cancel`, or `result` with taskId `{task_id}` to manage it."
+                "Started background subagent task {task_id} ({task_count} task(s)). Use `task_get` to check its result, `send_message` to steer it, or `task_stop` to cancel it. Pass taskId `{task_id}`."
             ),
             false,
         ));
@@ -3602,7 +3612,7 @@ fn error_result(message: String) -> ToolResult {
 ///
 /// An ephemeral session has nowhere to persist the goal, so the model cannot
 /// create state that would silently disappear after the turn.
-fn execute_goal_action(goal: &mut GoalState, input: &Value) -> Result<String> {
+pub(crate) fn execute_goal_action(goal: &mut GoalState, input: &Value) -> Result<String> {
     if !goal.policy.persisted {
         bail!("goal actions require a persisted session; start without --no-session to set a goal");
     }

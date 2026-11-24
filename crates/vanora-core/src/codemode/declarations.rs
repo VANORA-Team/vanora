@@ -374,12 +374,11 @@ pub(crate) fn apply_model_tool_descriptions(
         }
     }
     if mode == crate::CodeModeMode::Only {
-        tool_specs.retain(|tool| matches!(tool.name.as_str(), "codemode" | "tool_search"));
+        tool_specs.retain(|tool| !crate::tools::is_script_tool(&tool.name));
         return;
     }
     for tool in tool_specs.iter_mut() {
-        if tool.name == "codemode"
-            || tool.name == "tool_search"
+        if !crate::tools::is_script_tool(&tool.name)
             || tool.description.contains("Codemode: `tools.")
         {
             continue;

@@ -62,7 +62,7 @@ is removed before the script runs. The host exposes four bridges: console/text
 output, nested tool dispatch, tool discovery, and the `models` namespace.
 Nested tool calls use the same authorization, workspace, cancellation, and
 output-limit paths as direct model calls; stateless tools run through the
-parallel dispatcher, `subagent` uses its existing worker, and `goal`/`todo`
+parallel dispatcher, `agent` uses its existing worker, and `goal`/`todo`
 mutate the cell's cloned state until the result is consumed.
 `models.classify()` and `models.generateImages()` are authorized before they
 run: `ask` prompts and remembers an `AllowSession` decision, `read-only`
@@ -104,7 +104,7 @@ supports JavaScript, nested built-in and MCP tools, `ALL_TOOLS`, `searchTools`,
 `exit()`, `models.classify`/`models.generateImages`, timeout and resource
 limits, conversation-scoped `store()`/`load()`, the `codemode.mode` / `inlineBudget`
 settings, and background cells with `yield_time_ms`, `codemode_wait`, and
-`codemode_terminate`. Stateless nested tools run concurrently; `subagent` runs
+`codemode_terminate`. Stateless nested tools run concurrently. `agent` runs
 on its own worker thread. Scripts can call `goal` and `todo`; state changes are
 persisted when the cell result is consumed, using the same session entries as
 direct calls. Completed synchronous state changes are still applied even if the
@@ -119,5 +119,5 @@ for an array of promises; `pipeline` runs a mapper over items one at a time;
 variables and only the final value and output reach the parent conversation.
 
 The separate `workflow` tool exposes `agent` and the read-only file tools
-(`read`, `grep`, `find`, `ls`). Workflow scripts cannot edit files or run shell
+(`read`, `grep`, `find`, `ls`) and read-only web tools. Workflow scripts cannot edit files or run shell
 commands; the child agents do the writes in their own worktrees.

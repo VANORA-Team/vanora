@@ -398,6 +398,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_agent_reaches_subagent_dispatch() {
+        let mut host = TestHost::new();
+        let result = run_codemode(
+            &mut host,
+            &mut TestSession::default(),
+            json!({
+                "code": "return await agent({ agent: 'missing-role', task: 'Review the report' });",
+                "workflow": true
+            }),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("was not found in the selected"),
+            "{}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn script_goal_uses_model_action_rules() {
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        session.goal.policy.persisted = true;
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": "return await tools.goal({ action: 'clear' });"}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("only the user can"),
+            "{}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
     async fn workflow_helpers_compose_scripts() {
         set_codemode_worker_limit(16);
         let mut host = TestHost::new();

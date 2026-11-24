@@ -2032,12 +2032,28 @@ async fn run_prompt_inner(
 
                 if call.name == "tool_search" {
                     let started_at = Instant::now();
-                    let (content, loaded, is_error) =
-                        match load_deferred_tools(&call.input, &mut tool_specs, mcp, allowed_tools)
-                        {
-                            Ok((content, loaded)) => (content, loaded, false),
-                            Err(error) => (format!("tool error: {error}"), Vec::new(), true),
-                        };
+                    let search = match tools::authorize(
+                        call,
+                        permissions,
+                        interaction,
+                        session_allowed_tools,
+                        cancellation,
+                        reviewer,
+                    )
+                    .await
+                    {
+                        Ok(authorized) => load_deferred_tools(
+                            &authorized.call().input,
+                            &mut tool_specs,
+                            mcp,
+                            allowed_tools,
+                        ),
+                        Err(error) => Err(error.context("tool permission error")),
+                    };
+                    let (content, loaded, is_error) = match search {
+                        Ok((content, loaded)) => (content, loaded, false),
+                        Err(error) => (format!("tool error: {error:#}"), Vec::new(), true),
+                    };
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
                     let details = serde_json::json!({"loaded": loaded});
@@ -2387,6 +2403,8 @@ pub(crate) fn current_model_tool_specs(
     codemode_inline_budget: Option<usize>,
 ) -> Result<Vec<crate::model::ToolSpec>> {
     let mut tool_specs = tools::definitions_for_with_plugins(allowed_tools, plugins)?;
+    let scripts_only = codemode_mode == CodeModeMode::Only
+        && tool_specs.iter().any(|tool| tool.name == "codemode");
     let tool_search_spec = tool_specs
         .iter()
         .find(|tool| tool.name == "tool_search")
@@ -2404,7 +2422,8 @@ pub(crate) fn current_model_tool_specs(
         .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)));
     tool_specs.extend(direct_mcp);
 
-    let tool_search_enabled = !searchable_mcp.is_empty()
+    let tool_search_enabled = !scripts_only
+        && !searchable_mcp.is_empty()
         && (mcp.has_deferred_tools()
             || allowed_tools.is_some_and(|allowed| allowed.contains("tool_search")));
     if tool_search_enabled && let Some(tool_search_spec) = tool_search_spec {
@@ -2433,7 +2452,7 @@ pub(crate) fn current_model_tool_specs(
                 .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
                 .cloned(),
         );
-        listed.retain(|tool| !matches!(tool.name.as_str(), "codemode" | "tool_search"));
+        listed.retain(|tool| tools::is_script_tool(&tool.name));
         listed
     } else {
         mcp.codemode_definitions()
