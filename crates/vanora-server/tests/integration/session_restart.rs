@@ -105,6 +105,64 @@ async fn restart_restores_persisted_branch_state() {
     manager.shutdown_workers().await.expect("shutdown workers");
 }
 
+#[tokio::test]
+async fn restored_and_forked_sessions_use_their_own_workspace_commands() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let startup = root.path().join("startup");
+    let workspace = root.path().join("workspace");
+    for (directory, name) in [(&startup, "startup-only"), (&workspace, "workspace-only")] {
+        let prompts = directory.join(".vanora/prompts");
+        std::fs::create_dir_all(&prompts).expect("create workspace prompts");
+        std::fs::write(prompts.join(format!("{name}.md")), "Workspace prompt")
+            .expect("write workspace prompt");
+    }
+
+    let store = SessionStore::project(&startup);
+    let mut config = test_config(&startup, "chat-latest", ThinkingSelection::Unspecified);
+    config.agent_user_dir = root.path().join("user/agents");
+    let manager = SessionManager::new(store.clone(), config);
+    let startup_id = common::saved_session(&store, &startup, "chat-latest");
+    let id = common::saved_session(&store, &workspace, "chat-latest");
+    let startup_session = manager
+        .resume_session(startup_id)
+        .await
+        .expect("startup session");
+    let resumed = manager
+        .resume_session(id)
+        .await
+        .expect("restore workspace session");
+    let (forked, _, _) = manager
+        .fork_session(id, None, None)
+        .await
+        .expect("fork workspace session");
+
+    for (session, present, absent) in [
+        (&startup_session, "startup-only", "workspace-only"),
+        (&resumed, "workspace-only", "startup-only"),
+        (&forked, "workspace-only", "startup-only"),
+    ] {
+        let response = session
+            .request(RpcInputRecord::Command(RpcCommand::GetCommands {
+                id: None,
+            }))
+            .await
+            .expect("get_commands request");
+        let Some(RpcOutputRecord::Response(response)) = response else {
+            panic!("expected get_commands response");
+        };
+        assert!(
+            response.success,
+            "get_commands failed: {:?}",
+            response.error
+        );
+        let data = response.data.expect("command metadata");
+        let commands = data["commands"].as_array().expect("commands");
+        assert!(commands.iter().any(|command| command["name"] == present));
+        assert!(!commands.iter().any(|command| command["name"] == absent));
+    }
+    manager.shutdown_workers().await.expect("shutdown workers");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_attaches_share_one_worker() {
     let directory = tempfile::tempdir().expect("temp directory");

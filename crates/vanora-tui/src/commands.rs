@@ -4571,28 +4571,13 @@ pub(crate) fn discover_prompt_resources(
     settings_prompt_paths: &[PathBuf],
     settings_skill_paths: &[PathBuf],
 ) -> (Arc<PromptTemplates>, Arc<SkillCatalog>) {
-    let user_data_dir = agent_user_dir.parent();
-    let user_prompt_dir = user_data_dir.map(|dir| dir.join("prompts"));
-    let user_skill_dirs = user_data_dir
-        .map(|dir| {
-            let mut dirs = vec![dir.join("skills")];
-            if let Some(parent) = dir.parent() {
-                dirs.push(parent.join(".agents/skills"));
-            }
-            dirs
-        })
-        .unwrap_or_default();
-    (
-        Arc::new(PromptTemplates::discover(
-            Some(tool_dir),
-            user_prompt_dir.as_deref(),
-            settings_prompt_paths,
-        )),
-        Arc::new(SkillCatalog::discover(
-            Some(tool_dir),
-            &user_skill_dirs,
-            settings_skill_paths,
-        )),
+    vanora_core::workspace_resources::discover_workspace_catalogs(
+        tool_dir,
+        agent_user_dir.parent(),
+        true,
+        true,
+        settings_prompt_paths,
+        settings_skill_paths,
     )
 }
 

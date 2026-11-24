@@ -309,63 +309,32 @@ impl LocalSessionMode {
         config.thinking_selection = ThinkingSelection::Unspecified;
         let mut config = vanora_core::restore_session_run_config(&config, &snapshot).await?;
 
-        let mut scoped_plugins = None;
-        if let Some(cwd) = vanora_core::session_working_directory(&snapshot)
+        let scoped_resources = if let Some(cwd) = vanora_core::session_working_directory(&snapshot)
             && cwd != settings.tool_dir
         {
-            let user_config = user_config_dir()?;
-            let workspace_settings =
-                Arc::new(VanoraSettings::read_for_workspace(&cwd, &user_config));
-            let mut plugins = PluginManager::empty();
-            if let Some(cli_plugins) = &self.cli_plugins {
-                let plugin_config = PluginLoadConfig {
-                    workspace: &cwd,
-                    user_config_dir: &user_config,
-                    settings: &workspace_settings,
-                    cli_plugins,
-                    // Startup trust applies only to the project it was granted for.
-                    trust_project: false,
-                };
-                for error in load_plugins(&mut plugins, &plugin_config).await {
-                    eprintln!("vanora-tui: plugin: {error}");
-                }
-            }
-            let mut mcp = vanora_core::McpConfig::load_for_project(&cwd)?;
-            for (plugin, path) in plugins.mcp_paths() {
-                match vanora_core::McpConfig::load_from_path(&path) {
-                    Ok(plugin_mcp) => {
-                        for (name, server) in plugin_mcp.servers {
-                            mcp.servers.insert(format!("{plugin}__{name}"), server);
-                        }
-                    }
-                    Err(error) => eprintln!("vanora-tui: plugin {plugin} MCP config: {error:#}"),
-                }
-            }
-            settings.settings_prompt_paths = workspace_settings.prompt_paths();
+            let mut options =
+                vanora_core::workspace_resources::WorkspaceResourceOptions::new(user_config_dir()?);
+            options.cli_plugins = self.cli_plugins.clone();
+            let resources = options.load(&cwd).await?;
             settings
                 .settings_prompt_paths
-                .extend(plugins.prompt_paths().into_iter().map(|(_, path)| path));
-            settings.settings_skill_paths = workspace_settings.skill_paths();
+                .clone_from(&resources.prompt_paths);
             settings
                 .settings_skill_paths
-                .extend(plugins.skill_roots().into_iter().map(|(_, path)| path));
-            settings.tool_dir = cwd.clone();
+                .clone_from(&resources.skill_paths);
+            settings.tool_dir = cwd;
             settings.task_completion_notification_mode =
-                workspace_settings.task_completion_notification_mode;
-            settings.settings = workspace_settings;
-            config.mcp = mcp;
-            scoped_plugins = Some(Arc::new(plugins));
-        }
+                resources.settings.task_completion_notification_mode;
+            settings.settings = Arc::clone(&resources.settings);
+            settings.prompt_templates = Arc::clone(&resources.prompt_templates);
+            settings.skills = Arc::clone(&resources.skills);
+            config.mcp = resources.mcp.clone();
+            Some(resources)
+        } else {
+            None
+        };
 
         tokio::task::spawn_blocking(move || {
-            if scoped_plugins.is_some() {
-                (settings.prompt_templates, settings.skills) = discover_prompt_resources(
-                    &settings.tool_dir,
-                    &settings.agent_user_dir,
-                    &settings.settings_prompt_paths,
-                    &settings.settings_skill_paths,
-                );
-            }
             let (provider, api, model) =
                 (config.provider.clone(), config.api, config.model.clone());
             let (transcript, anchor_at) =
@@ -376,9 +345,10 @@ impl LocalSessionMode {
             } else {
                 AgentSession::resume(config, settings.store.clone(), snapshot.id)?
             };
-            session.set_settings(Arc::clone(&settings.settings));
-            if let Some(plugins) = scoped_plugins {
-                session.set_plugins(plugins);
+            if let Some(resources) = scoped_resources {
+                resources.install(&mut session);
+            } else {
+                session.set_settings(Arc::clone(&settings.settings));
             }
             Ok(LoadedLocalSession {
                 session,

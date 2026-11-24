@@ -13,6 +13,7 @@ use tokio::{
     sync::watch, time::Instant,
 };
 use uuid::Uuid;
+use vanora_core::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,
     ImageContent, InteractionRequest, ModelConfig, ModelRecord, ModelSpeed, PromptTemplates,
@@ -944,6 +945,7 @@ pub struct SessionManager {
     skills: Arc<SkillCatalog>,
     session_defaults: SessionDefaults,
     settings: Arc<VanoraSettings>,
+    workspace_resource_options: WorkspaceResourceOptions,
 }
 
 fn user_data_directory() -> PathBuf {
@@ -1002,10 +1004,12 @@ impl SessionManager {
         prompt_templates: Arc<PromptTemplates>,
         skills: Arc<SkillCatalog>,
     ) -> Self {
-        let settings = Arc::new(VanoraSettings::load(
-            &config.tool_dir,
-            &user_data_directory(),
-        ));
+        let user_config_dir = config
+            .agent_user_dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(user_data_directory);
+        let settings = Arc::new(VanoraSettings::load(&config.tool_dir, &user_config_dir));
         Self {
             supervisor: SessionSupervisor::with_rpc_request_store(
                 database_directory.join("rpc-requests.sqlite"),
@@ -1016,6 +1020,7 @@ impl SessionManager {
             skills,
             session_defaults: SessionDefaults::default(),
             settings,
+            workspace_resource_options: WorkspaceResourceOptions::new(user_config_dir),
         }
     }
 
@@ -1023,6 +1028,24 @@ impl SessionManager {
     pub fn with_session_defaults(mut self, defaults: SessionDefaults) -> Self {
         self.session_defaults = defaults;
         self
+    }
+
+    /// Configure resource discovery when opening a session in a different workspace.
+    pub fn with_workspace_resource_options(mut self, options: WorkspaceResourceOptions) -> Self {
+        self.workspace_resource_options = options;
+        self
+    }
+
+    async fn scoped_workspace_resources(
+        &self,
+        snapshot: &vanora_core::SessionSnapshot,
+    ) -> Result<Option<WorkspaceSessionResources>> {
+        match vanora_core::session_working_directory(snapshot) {
+            Some(cwd) if cwd != self.config.tool_dir => {
+                self.workspace_resource_options.load(&cwd).await.map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(crate) fn start_config(&self) -> SessionStartConfig {
@@ -1033,17 +1056,22 @@ impl SessionManager {
     }
 
     pub(crate) fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
-        self.register_worker(agent, true)
+        self.register_worker(agent, true, None)
     }
 
     fn register_worker(
         &self,
         mut agent: AgentSession,
         reclaim_idle: bool,
+        resources: Option<WorkspaceSessionResources>,
     ) -> Result<SessionHandle> {
-        agent.set_settings(Arc::clone(&self.settings));
-        agent.set_prompt_templates(Arc::clone(&self.prompt_templates));
-        agent.set_skill_catalog(Arc::clone(&self.skills));
+        if let Some(resources) = resources {
+            resources.install(&mut agent);
+        } else {
+            agent.set_settings(Arc::clone(&self.settings));
+            agent.set_prompt_templates(Arc::clone(&self.prompt_templates));
+            agent.set_skill_catalog(Arc::clone(&self.skills));
+        }
         self.supervisor.register_worker(agent, reclaim_idle)
     }
 
@@ -1131,15 +1159,22 @@ impl SessionManager {
         // Validate the model selected at the requested fork point before
         // writing a new session file. Otherwise a missing provider credential
         // could leave a persisted branch with no attached worker.
+        let resources = self
+            .scoped_workspace_resources(&source)
+            .await
+            .map_err(ForkSessionError::Failed)?;
+        let mut base = self.config.as_ref().clone();
+        if let Some(resources) = &resources {
+            base.mcp = resources.mcp.clone();
+        }
         let (config, initial_entry) = match target_session_id {
-            Some(_) => vanora_core::prepare_session_fork(self.config.as_ref(), &source, fork_at)
+            Some(_) => vanora_core::prepare_session_fork(&base, &source, fork_at)
                 .await
                 .map_err(ForkSessionError::Failed)?,
             None => {
-                let config =
-                    vanora_core::restore_fork_run_config(self.config.as_ref(), &source, fork_at)
-                        .await
-                        .map_err(ForkSessionError::Failed)?;
+                let config = vanora_core::restore_fork_run_config(&base, &source, fork_at)
+                    .await
+                    .map_err(ForkSessionError::Failed)?;
                 (config, None)
             }
         };
@@ -1154,7 +1189,9 @@ impl SessionManager {
             .map_err(|error| ForkSessionError::Failed(error.into()))?;
         let agent = AgentSession::start_branch(config, self.store.clone(), branch)
             .map_err(ForkSessionError::Failed)?;
-        let session = self.register(agent).map_err(ForkSessionError::Failed)?;
+        let session = self
+            .register_worker(agent, true, resources)
+            .map_err(ForkSessionError::Failed)?;
         Ok((session, selected_text, selected_images))
     }
 
@@ -1374,7 +1411,11 @@ impl SessionManager {
         let snapshot = self.store.load_shared(session_id)?;
 
         let reclaim_idle = config_override.is_none();
-        let config = match config_override {
+        let resources = self
+            .scoped_workspace_resources(&snapshot)
+            .await
+            .map_err(SessionAccessError::Failed)?;
+        let mut config = match config_override {
             Some(config) => config,
             None => {
                 // Startup thinking selection configures new sessions. An
@@ -1387,9 +1428,12 @@ impl SessionManager {
                     .map_err(SessionAccessError::Failed)?
             }
         };
+        if let Some(resources) = &resources {
+            config.mcp = resources.mcp.clone();
+        }
         let agent = AgentSession::resume(config, self.store.clone(), session_id)
             .map_err(SessionAccessError::Failed)?;
-        match self.register_worker(agent, reclaim_idle) {
+        match self.register_worker(agent, reclaim_idle, resources) {
             Ok(session) => Ok(session),
             Err(error) => self
                 .supervisor

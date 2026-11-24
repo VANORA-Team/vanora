@@ -1684,16 +1684,24 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let templates = runtime_prompt_templates(
         &args.runtime,
         &settings,
-        None,
+        Some(&config.agent_user_dir),
         Some(plugin_manager.as_ref()),
     );
     let skills = runtime_skill_catalog(
         &args.runtime,
         &settings,
-        None,
+        Some(&config.agent_user_dir),
         Some(plugin_manager.as_ref()),
     );
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
+    let resource_options = vanora_core::workspace_resources::WorkspaceResourceOptions {
+        cli_plugins: (!args.runtime.no_plugins).then(|| args.runtime.plugins.clone()),
+        default_prompts: !args.runtime.no_prompt_templates,
+        default_skills: !args.runtime.no_skills,
+        extra_prompt_paths: args.runtime.prompt_templates.clone(),
+        extra_skill_paths: args.runtime.skills.clone(),
+        ..vanora_core::workspace_resources::WorkspaceResourceOptions::new(user_config_dir.clone())
+    };
     let sessions = vanora_server::SessionManager::with_prompt_resources_at(
         store,
         user_config_dir.clone(),
@@ -1701,6 +1709,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         templates,
         skills,
     )
+    .with_workspace_resource_options(resource_options)
     .with_session_defaults(session_defaults);
     if let Some(id) = startup_session_id
         && !sessions.session_ids()?.contains(&id)

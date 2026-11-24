@@ -1111,8 +1111,10 @@ The server loads user prompt templates, `<tool-dir>/.vanora/prompts/`, and any
 paths specified on `vanora serve` with `--prompt-template` or the settings
 `prompts` array. User templates take precedence over project templates, which
 take precedence over explicit paths. Start with `--no-prompt-templates` to skip
-the default directories. Templates are loaded at startup, and every
-session worker uses that catalog. Both grant types may list command metadata.
+the default directories. New sessions use the server's startup catalog. When
+a saved session or its branch uses a different workspace, the server loads
+that workspace's templates, skills, settings, plugins, and MCP configuration.
+Both grant types may list command metadata.
 The `sourceInfo.path` field carries the file name. The command can be
 invoked in the `message` field of `prompt`, `steer`, or `follow_up` with the
 usual write permissions. Expanded text is stored in the session transcript.
@@ -1141,8 +1143,8 @@ The server discovers user skills, `<tool-dir>/.vanora/skills/`, and
 `<tool-dir>/.agents/skills/`, alongside paths supplied with `--skill` or the
 settings `skills` array. User skills take precedence over project skills, which
 take precedence over explicit paths. `--no-skills` skips the default
-directories. The catalog is shared by all of the
-server's session workers. Send `/skill:review` in the message field to invoke
+directories. Each worker uses the skill catalog for its session workspace.
+Send `/skill:review` in the message field to invoke
 that skill. Both grant types can list commands, and a matching full grant
 or the owner can use a command to send a prompt. See [Skills](json-mode.md#skills)
 for file syntax.
