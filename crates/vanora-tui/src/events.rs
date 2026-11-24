@@ -34,6 +34,9 @@ pub(crate) enum UiEvent {
         name: Arc<str>,
         result: Box<std::result::Result<ConnectedRemoteTab, String>>,
     },
+    LanPairingFinished {
+        result: std::result::Result<(String, vanora_client::LanHostCredentials), String>,
+    },
     /// A branch created and loaded off the event loop, ready to become a tab.
     BranchedTabReady {
         result: Box<ResumedSessionResult>,
@@ -649,6 +652,7 @@ pub(crate) enum Action {
     Respond(InteractionResponse),
     NewTab,
     OpenHost(String),
+    PairHost(String),
     ResumeTab(SessionId),
     OpenTree,
     OpenFork,

@@ -317,6 +317,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         block(branch_summary_editor_block(app, width).framed(width).rows),
     );
     push_block(lines, login_panel(app, width));
+    push_block(lines, crate::hosts::render_picker(app, width));
     push_block(
         lines,
         crate::im_setup::render_panel(app, width).unwrap_or_default(),

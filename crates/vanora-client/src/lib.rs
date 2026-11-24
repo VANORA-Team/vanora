@@ -34,6 +34,8 @@ use vanora_protocol::{
 mod coordinator;
 mod durable;
 mod history;
+mod lan;
+pub use lan::{LanHostCredentials, LanInvitation};
 
 pub use coordinator::{
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
@@ -803,6 +805,10 @@ fn build_websocket_tls_config(
             .with_context(|| format!("add additional WebSocket CA root {}", index + 1))?;
     }
 
+    build_tls_config(root_store)
+}
+
+fn build_tls_config(root_store: RootCertStore) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -842,6 +848,10 @@ impl CreatedSessionResponse {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemoteAccess {
     Owner,
+    Paired {
+        #[serde(rename = "deviceId")]
+        device_id: String,
+    },
     Grant {
         #[serde(rename = "grantId")]
         grant_id: String,
@@ -856,7 +866,7 @@ pub enum RemoteAccess {
 impl RemoteAccess {
     pub fn session_id(&self) -> Option<&str> {
         match self {
-            Self::Owner => None,
+            Self::Owner | Self::Paired { .. } => None,
             Self::Grant { session_id, .. } => Some(session_id),
         }
     }
@@ -864,7 +874,7 @@ impl RemoteAccess {
     /// Return the grant's expiration time in Unix milliseconds, if it expires.
     pub fn expires_at_ms(&self) -> Option<u64> {
         match self {
-            Self::Owner => None,
+            Self::Owner | Self::Paired { .. } => None,
             Self::Grant { expires_at_ms, .. } => *expires_at_ms,
         }
     }

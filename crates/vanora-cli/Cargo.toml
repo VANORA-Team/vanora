@@ -44,6 +44,9 @@ agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../ve
 anyhow.workspace = true
 clap.workspace = true
 rustls.workspace = true
+rcgen.workspace = true
+if-addrs.workspace = true
+vanora-client = { path = "../vanora-client" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

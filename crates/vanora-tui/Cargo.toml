@@ -15,6 +15,7 @@ ratatui.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 url.workspace = true
+tempfile.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 vanora-core = { path = "../vanora-core", default-features = false }
 vanora-channel = { path = "../vanora-channel" }
@@ -28,4 +29,3 @@ unicode-segmentation.workspace = true
 uuid.workspace = true
 regex.workspace = true
 palette = { version = "=0.7.7", default-features = false, features = ["std"] }
-tempfile.workspace = true

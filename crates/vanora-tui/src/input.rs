@@ -16,6 +16,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.tool_detail_focus.is_some()
         || app.login.is_some()
         || app.im_setup.is_some()
+        || app.host_picker.is_some()
         || app.model_picker.is_some()
         || app.theme_picker.is_some()
         || app.permission_preset_picker.is_some()

@@ -4,10 +4,126 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use url::{Host, Url};
+use vanora_client::{LanHostCredentials, LanInvitation};
 
 use super::*;
 
 pub(crate) type HostProfiles = BTreeMap<String, HostProfile>;
+
+pub(crate) enum HostPicker {
+    List { names: Vec<String>, selected: usize },
+    Invitation { input: String },
+    Pairing,
+}
+
+pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    let picker = app.host_picker.as_mut()?;
+    if key.code == KeyCode::Esc {
+        if !matches!(picker, HostPicker::Pairing) {
+            app.host_picker = None;
+        }
+        return Some(Action::None);
+    }
+    match picker {
+        HostPicker::List { names, selected } => match key.code {
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected = (*selected + 1).min(names.len()),
+            KeyCode::Enter => {
+                if let Some(name) = names.get(*selected).cloned() {
+                    app.host_picker = None;
+                    return Some(Action::OpenHost(name));
+                }
+                app.host_picker = Some(HostPicker::Invitation {
+                    input: String::new(),
+                });
+                app.status = "Paste the invitation shown by the host".to_owned();
+            }
+            _ => {}
+        },
+        HostPicker::Invitation { input } => match key.code {
+            KeyCode::Enter if !input.is_empty() => {
+                return Some(Action::PairHost(std::mem::take(input)));
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && ch.is_ascii_graphic()
+                    && input.len() < 8192 =>
+            {
+                input.push(ch)
+            }
+            _ => {}
+        },
+        HostPicker::Pairing => {}
+    }
+    Some(Action::None)
+}
+
+pub(crate) fn handle_picker_paste(app: &mut App, pasted: &str) -> bool {
+    let Some(picker) = app.host_picker.as_mut() else {
+        return false;
+    };
+    if let HostPicker::Invitation { input } = picker {
+        let pasted = pasted.trim();
+        if pasted.len() <= 8192 {
+            *input = pasted.to_owned();
+        } else {
+            app.status = "LAN invitation is too large".to_owned();
+        }
+    }
+    true
+}
+
+pub(crate) fn render_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    use crate::widgets::text;
+    let Some(picker) = &app.host_picker else {
+        return Vec::new();
+    };
+    let width = usize::from(width);
+    let row = |token, value: &str| {
+        Line::from(text::span(theme::fg(token), text::clip_text(value, width)))
+    };
+    let mut rows = vec![Line::default(), row("accent", "── Hosts ──")];
+    match picker {
+        HostPicker::List { names, selected } => {
+            let start = selected.saturating_sub(6);
+            for (index, name) in names
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once("Pair a LAN host"))
+                .enumerate()
+                .skip(start)
+                .take(7)
+            {
+                let (token, prefix) = if index == *selected {
+                    ("accent", "› ")
+                } else {
+                    ("text", "  ")
+                };
+                rows.push(row(token, &format!("{prefix}{name}")));
+            }
+            rows.push(row("dim", "↑/↓ select · Enter open · Esc close"));
+        }
+        HostPicker::Invitation { input } => rows.push(row(
+            "text",
+            if input.is_empty() {
+                "Paste the LAN invitation · Esc cancel"
+            } else {
+                "Invitation ready · Enter pair · Esc cancel"
+            },
+        )),
+        HostPicker::Pairing => rows.push(row("text", "Pairing LAN host…")),
+    }
+    rows.push(Line::default());
+    rows
+}
 
 pub(crate) struct Hosts {
     profiles: HostProfiles,
@@ -50,16 +166,15 @@ impl Hosts {
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
         if name.is_empty() {
-            let names = self
-                .autocomplete
-                .iter()
-                .map(|item| item.label.as_str())
-                .collect::<Vec<_>>();
-            tabs[*active].app.status = if names.is_empty() {
-                "Configure named hosts in ~/.vanora/hosts.json".to_owned()
-            } else {
-                format!("Use /host <name> · {}", names.join(" · "))
-            };
+            tabs[*active].app.cancel_prompt_autocomplete();
+            tabs[*active].app.host_picker = Some(HostPicker::List {
+                names: self
+                    .autocomplete
+                    .iter()
+                    .map(|item| item.value.clone())
+                    .collect(),
+                selected: 0,
+            });
             return;
         }
         let selected = tabs.iter().position(|tab| {
@@ -147,13 +262,101 @@ impl Hosts {
             }
         }
     }
+
+    pub(crate) fn begin_pair(
+        &self,
+        link: String,
+        requester: &mut Tab,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        let invite = match LanInvitation::decode(&link) {
+            Ok(invite) => invite,
+            Err(error) => {
+                requester.app.status = format!("Invalid LAN invitation · {error:#}");
+                return;
+            }
+        };
+        requester.app.host_picker = Some(HostPicker::Pairing);
+        requester.app.status = "Pairing LAN host…".to_owned();
+        let id = requester.id;
+        let reserved = self
+            .profiles
+            .iter()
+            .filter(|(_, profile)| matches!(profile, HostProfile::Configured(_)))
+            .map(|(name, _)| name.clone())
+            .collect::<HashSet<_>>();
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let name = invite.name.clone();
+                let device = env::var("COMPUTERNAME")
+                    .or_else(|_| env::var("HOSTNAME"))
+                    .unwrap_or_else(|_| "Vanora TUI".to_owned());
+                let credentials = invite.pair(device).await?;
+                tokio::task::spawn_blocking(move || {
+                    let name = save_paired_host(name, &credentials, &reserved)?;
+                    Ok::<_, anyhow::Error>((name, credentials))
+                })
+                .await?
+            }
+            .await
+            .map_err(|error| format!("{error:#}"));
+            let _ = event_tx.send((id, UiEvent::LanPairingFinished { result }));
+        });
+    }
+
+    pub(crate) fn finish_pair(
+        &mut self,
+        requester: usize,
+        result: std::result::Result<(String, LanHostCredentials), String>,
+        tabs: &mut [Tab],
+        next_tab_id: &mut usize,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        match result {
+            Ok((name, credentials)) => {
+                let profile = HostProfile::Paired(credentials);
+                self.profiles.insert(name.clone(), profile.clone());
+                self.autocomplete = autocomplete_items(
+                    &self.profiles,
+                    matches!(self.primary(), SessionMode::Local(_)),
+                );
+                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                    tab.app.host_picker = None;
+                    tab.app.status = format!("Connecting to {name}…");
+                    let name: Arc<str> = name.into();
+                    if self.pending.insert(Arc::clone(&name)) {
+                        request_host_tab(name, profile, tab, *next_tab_id, event_tx.clone());
+                        *next_tab_id += 1;
+                    }
+                }
+            }
+            Err(error) => {
+                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
+                    tab.app.host_picker = Some(HostPicker::Invitation {
+                        input: String::new(),
+                    });
+                    tab.app.status = format!(
+                        "Could not pair LAN host · {}",
+                        sanitize_terminal_text(&error)
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct HostProfile {
+pub(crate) struct ConfiguredHost {
     url: String,
     token_env: String,
+}
+
+#[derive(Clone)]
+pub(crate) enum HostProfile {
+    Configured(ConfiguredHost),
+    Paired(LanHostCredentials),
 }
 
 pub(crate) fn load_profiles() -> Result<HostProfiles> {
@@ -161,13 +364,13 @@ pub(crate) fn load_profiles() -> Result<HostProfiles> {
         Some(path) => PathBuf::from(path),
         None => user_config_dir()?.join("hosts.json"),
     };
-    let profiles: HostProfiles = match std::fs::read(&path) {
+    let manual: BTreeMap<String, ConfiguredHost> = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .with_context(|| format!("read host profiles from {}", path.display()))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    for (name, profile) in &profiles {
+    for (name, profile) in &manual {
         anyhow::ensure!(
             name != "local"
                 && (1..=64).contains(&name.len())
@@ -186,7 +389,66 @@ pub(crate) fn load_profiles() -> Result<HostProfiles> {
             "host {name:?} needs an environment variable name for token_env"
         );
     }
+    let mut profiles: HostProfiles = manual
+        .into_iter()
+        .map(|(name, profile)| (name, HostProfile::Configured(profile)))
+        .collect();
+    for (name, credentials) in read_paired_hosts(&paired_hosts_path()?)? {
+        profiles.insert(name, HostProfile::Paired(credentials));
+    }
     Ok(profiles)
+}
+
+fn paired_hosts_path() -> Result<PathBuf> {
+    Ok(user_config_dir()?.join("paired-hosts.json"))
+}
+
+fn read_paired_hosts(path: &Path) -> Result<BTreeMap<String, LanHostCredentials>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("read paired hosts at {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_paired_host(
+    base: String,
+    credentials: &LanHostCredentials,
+    reserved: &HashSet<String>,
+) -> Result<String> {
+    use std::io::Write as _;
+    let path = paired_hosts_path()?;
+    let directory = path.parent().context("missing paired host directory")?;
+    std::fs::create_dir_all(directory)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut hosts = read_paired_hosts(&path)?;
+    let available_name = |name: &str| {
+        !reserved.contains(name)
+            && hosts
+                .get(name)
+                .is_none_or(|previous| previous.same_host(credentials))
+    };
+    let name = if available_name(&base) {
+        base
+    } else {
+        (2..)
+            .map(|index| format!("{base}-{index}"))
+            .find(|candidate| available_name(candidate))
+            .context("no available LAN host name")?
+    };
+    hosts.insert(name.clone(), credentials.clone());
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut staged, &hosts)?;
+    staged.write_all(b"\n")?;
+    staged.as_file().sync_all()?;
+    staged.persist(&path).context("save paired LAN host")?;
+    Ok(name)
 }
 
 fn validate_host_url(raw: &str) -> Result<()> {
@@ -206,10 +468,16 @@ fn validate_host_url(raw: &str) -> Result<()> {
 
 impl HostProfile {
     pub(crate) fn client(&self, name: &str) -> Result<RemoteServerClient> {
-        validate_host_url(&self.url).with_context(|| format!("host {name:?}"))?;
-        let token = env::var(&self.token_env)
-            .with_context(|| format!("read {} for host {name:?}", self.token_env))?;
-        RemoteServerClient::new(&self.url, token).with_context(|| format!("host {name:?}"))
+        match self {
+            Self::Paired(credentials) => credentials.client(),
+            Self::Configured(profile) => {
+                validate_host_url(&profile.url).with_context(|| format!("host {name:?}"))?;
+                let token = env::var(&profile.token_env)
+                    .with_context(|| format!("read {} for host {name:?}", profile.token_env))?;
+                RemoteServerClient::new(&profile.url, token)
+                    .with_context(|| format!("host {name:?}"))
+            }
+        }
     }
 }
 

@@ -334,6 +334,7 @@ pub(crate) struct App {
     pub(crate) login: Option<login::LoginUi>,
     /// The `/im` setup wizard, when the user opened it.
     pub(crate) im_setup: Option<im_setup::ImSetupUi>,
+    pub(crate) host_picker: Option<hosts::HostPicker>,
     pub(crate) session_picker: Option<SessionPicker>,
     /// The newest `/resume` listing; rows from a superseded request are dropped.
     pub(crate) session_picker_request_id: u64,
@@ -614,6 +615,7 @@ impl App {
             model_thinking_picker: None,
             login: None,
             im_setup: None,
+            host_picker: None,
             session_picker: None,
             session_picker_request_id: 0,
             settings_picker: None,
@@ -683,6 +685,7 @@ impl App {
     pub(crate) fn transcript_overlay_blocks_selection(&self) -> bool {
         self.login.is_some()
             || self.im_setup.is_some()
+            || self.host_picker.is_some()
             || self.model_picker.is_some()
             || self.theme_picker.is_some()
             || self.permission_preset_picker.is_some()

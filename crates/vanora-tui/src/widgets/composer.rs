@@ -621,6 +621,7 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
             " ↑/↓ select · v create view token · f create full token · d revoke · r refresh · Esc close "
                 .to_owned()
         }
+        RemoteAccess::Paired { .. } => " Paired LAN device · Esc close ".to_owned(),
         RemoteAccess::Grant {
             permission: RemoteGrantPermission::View,
             ..
@@ -1296,6 +1297,7 @@ mod tests {
             return " c dismiss visible token · Esc close ".to_owned();
         }
         match &panel.identity {
+            RemoteAccess::Paired { .. } => " Paired LAN device · Esc close ".to_owned(),
             RemoteAccess::Owner => {
                 " ↑/↓ select · v create view token · f create full token · d revoke · r refresh · Esc close "
                     .to_owned()

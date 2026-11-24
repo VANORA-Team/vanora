@@ -7,7 +7,9 @@ impl App {
         match event {
             // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
             UiEvent::TabResumed { .. } => {}
-            UiEvent::RemoteTabReady { .. } | UiEvent::HostTabOpened { .. } => {}
+            UiEvent::RemoteTabReady { .. }
+            | UiEvent::HostTabOpened { .. }
+            | UiEvent::LanPairingFinished { .. } => {}
             UiEvent::BranchedTabReady { .. } => {}
             UiEvent::PromptAutocompleteResults {
                 request_id,

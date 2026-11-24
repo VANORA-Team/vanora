@@ -361,6 +361,12 @@ fn legacy_render_access_panel(panel: &AccessPanel) -> String {
         sanitize_terminal_text(&panel.session_id)
     );
     match &panel.identity {
+        RemoteAccess::Paired { device_id } => {
+            text.push_str(&format!(
+                "Identity: paired LAN device\nDevice ID: {}\n",
+                sanitize_terminal_text(device_id)
+            ));
+        }
         RemoteAccess::Owner => {
             text.push_str("Identity: server owner\n\nActive sharing grants:\n");
             if panel.grants.is_empty() {

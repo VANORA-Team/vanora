@@ -109,6 +109,7 @@ pub(crate) async fn open_access_panel(
         RemoteAccess::Grant { permission, .. } => {
             panel.status = format!("Guest access · {} permission", permission);
         }
+        RemoteAccess::Paired { .. } => panel.status = "Paired LAN device".to_owned(),
     }
     panel
 }

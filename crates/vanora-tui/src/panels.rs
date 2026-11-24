@@ -193,6 +193,13 @@ pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
         text::line(Vec::new()),
     ];
     match &panel.identity {
+        RemoteAccess::Paired { device_id } => {
+            lines.push(plain_row("Identity: paired LAN device"));
+            lines.push(plain_row(format!(
+                "Device ID: {}",
+                sanitize_terminal_text(device_id)
+            )));
+        }
         RemoteAccess::Owner => {
             lines.push(plain_row("Identity: server owner"));
             lines.push(text::line(Vec::new()));

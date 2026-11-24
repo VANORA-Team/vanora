@@ -61,8 +61,33 @@ workspace has its own pairings and mobile conversation history under
 
 ## Use multiple hosts from one TUI
 
-Save each host's Vanora server URL and the name of its bearer-token environment
-variable in `~/.vanora/hosts.json`. `VANORA_HOSTS_PATH` selects a different file.
+### Pair on the local network
+
+On the host, start Vanora in LAN mode and create an invitation:
+
+```sh
+vanora remote-control start --lan
+vanora remote-control pair --name build
+```
+
+Vanora selects the interface and generates its TLS identity automatically.
+Use `--listen 192.168.1.20:7717` with `--lan` to select a specific interface.
+The host keeps running when the TUI and the starting terminal close.
+
+On the client, open `/host`, choose **Pair a LAN host**, paste the invitation,
+and press Enter. The invitation carries the private address and public host
+certificate. It is single-use and expires after five minutes. The client saves
+its device credential and trusts that certificate for this host. Subsequent
+connections are available from `/host` or `vanora --host build`.
+
+Run `vanora remote-control devices` on the host to see device IDs and
+`vanora remote-control revoke <id>` to remove a device's access. Paired devices
+can work with host sessions. The host owner manages pairing and sharing grants.
+
+### Use an existing server profile
+
+Existing entries in `~/.vanora/hosts.json` can still specify a Vanora server URL
+and bearer-token environment variable. `VANORA_HOSTS_PATH` selects a different file.
 
 ```json
 {
@@ -73,7 +98,7 @@ variable in `~/.vanora/hosts.json`. `VANORA_HOSTS_PATH` selects a different file
 
 Start with `vanora --host build` or enter `/host build` in a running TUI. The
 command focuses a tab already open on that host or opens its most recent
-session. `/host` lists the configured names and offers them as completions.
+session. `/host` opens the host picker, and `/host ` offers name completion.
 When started locally, `/host local` returns to a local tab. New sessions,
 session history, approvals, and sharing use the host shown on the active tab.
 Each host keeps its own workspace, provider credentials, tools, and session

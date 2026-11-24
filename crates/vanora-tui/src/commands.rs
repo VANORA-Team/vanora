@@ -4242,10 +4242,8 @@ pub(crate) fn handle_tui_durable_command(
                 app.status = "Loading Durable tasks…".to_owned();
                 request_durable_tasks(client, tab_id, event_tx.clone());
             }
-            Some((_, RemoteAccess::Grant { .. })) => {
-                app.status =
-                    "Durable is owner/server-only · grant tokens cannot view Durable tasks"
-                        .to_owned();
+            Some((_, RemoteAccess::Grant { .. } | RemoteAccess::Paired { .. })) => {
+                app.status = "Durable tasks require the host owner".to_owned();
             }
             None => {
                 app.status =

@@ -299,6 +299,9 @@ struct ServeArgs {
     /// Override the client URL written to the daemon discovery file.
     #[arg(long, requires = "daemon_file", hide = true)]
     daemon_url: Option<String>,
+
+    #[arg(long, requires = "tls_cert", hide = true)]
+    lan_pairing: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -1714,8 +1717,19 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     };
 
     let grants_database = user_config_dir.join("grants.sqlite");
-    let result = match (tls, durable) {
-        (Some(tls), Some(durable)) => {
+    let result = match (tls, durable, args.lan_pairing) {
+        (Some(tls), durable, true) => {
+            vanora_server::serve_lan(
+                listener,
+                sessions,
+                durable,
+                owner_token,
+                grants_database,
+                tls,
+            )
+            .await
+        }
+        (Some(tls), Some(durable), false) => {
             vanora_server::serve_tls(
                 listener,
                 sessions,
@@ -1726,7 +1740,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
             )
             .await
         }
-        (Some(tls), None) => {
+        (Some(tls), None, false) => {
             vanora_server::serve_tls_without_durable(
                 listener,
                 sessions,
@@ -1736,13 +1750,14 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
             )
             .await
         }
-        (None, Some(durable)) => {
+        (None, Some(durable), false) => {
             vanora_server::serve(listener, sessions, durable, owner_token, grants_database).await
         }
-        (None, None) => {
+        (None, None, false) => {
             vanora_server::serve_without_durable(listener, sessions, owner_token, grants_database)
                 .await
         }
+        (None, _, true) => bail!("LAN pairing requires TLS"),
     };
     if let Some(im_bridge) = im_bridge {
         im_bridge.stop().await;

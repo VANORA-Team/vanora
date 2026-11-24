@@ -1,10 +1,19 @@
 //! Lifecycle commands for a Vanora Core reachable from remote frontends.
 
-use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{
+    ffi::OsString,
+    fs,
+    io::Write,
+    net::{IpAddr, SocketAddr, UdpSocket},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use url::{Host, Url};
+use vanora_client::{LanInvitation, RemoteServerClient};
+use vanora_protocol::lan::{INVITE_TTL_SECONDS, is_lan_ip};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,15 +32,27 @@ enum Command {
     Start(StartArgs),
     /// Show the host Core's URL and process ID.
     Status,
+    /// Print an invitation for a device on the local network.
+    Pair {
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List paired LAN devices.
+    Devices,
+    /// Remove a LAN device and invalidate its credential.
+    Revoke { device: String },
     /// Shut down the host Core.
     Stop,
 }
 
 #[derive(Debug, Args)]
 struct StartArgs {
+    /// Enable automatic TLS and device pairing on a private network.
+    #[arg(long, conflicts_with_all = ["tls_cert", "tls_key", "url"])]
+    lan: bool,
     /// Bind address. A non-loopback listener requires TLS.
-    #[arg(long, default_value = "127.0.0.1:7717")]
-    listen: SocketAddr,
+    #[arg(long)]
+    listen: Option<SocketAddr>,
     /// PEM certificate chain for the listener.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -55,17 +76,31 @@ struct StartArgs {
 pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
     let path = vanora_core::daemon::daemon_file_path()?;
     match args.command {
-        Command::Start(args) => {
+        Command::Start(mut args) => {
+            let listen = match args.listen {
+                Some(listen) => listen,
+                None if args.lan => SocketAddr::new(default_lan_ip()?, 7717),
+                None => "127.0.0.1:7717".parse()?,
+            };
+            if args.lan {
+                ensure!(
+                    is_lan_ip(listen.ip()),
+                    "--lan needs a private IP address in --listen"
+                );
+                let identity = lan_identity(&path, listen.ip())?;
+                args.tls_cert = Some(identity.clone());
+                args.tls_key = Some(identity);
+            }
             ensure!(
-                args.listen.port() != 0 || args.url.is_none(),
+                listen.port() != 0 || args.url.is_none(),
                 "--url requires a fixed --listen port"
             );
             ensure!(
-                args.listen.ip().is_loopback() || args.tls_cert.is_some(),
+                listen.ip().is_loopback() || args.tls_cert.is_some(),
                 "non-loopback listeners require --tls-cert and --tls-key"
             );
             ensure!(
-                !args.listen.ip().is_unspecified() || args.url.is_some(),
+                !listen.ip().is_unspecified() || args.url.is_some(),
                 "a wildcard listener requires --url for client connections"
             );
             let scheme = if args.tls_cert.is_some() {
@@ -76,8 +111,11 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             let url = args.url.map(|raw| advertised_url(&raw)).transpose()?;
             let expected = url
                 .clone()
-                .unwrap_or_else(|| format!("{scheme}://{}", args.listen));
-            let mut forwarded = vec![OsString::from("--listen"), args.listen.to_string().into()];
+                .unwrap_or_else(|| format!("{scheme}://{listen}"));
+            let mut forwarded = vec![OsString::from("--listen"), listen.to_string().into()];
+            if args.lan {
+                forwarded.push("--lan-pairing".into());
+            }
             for (flag, value) in [
                 ("--tls-cert", args.tls_cert.map(PathBuf::into_os_string)),
                 ("--tls-key", args.tls_key.map(PathBuf::into_os_string)),
@@ -91,11 +129,129 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
                 }
             }
             super::start_daemon(&path, &forwarded, Some(&expected)).await?;
+            if args.lan {
+                let (_, _, client) = lan_admin(&path)?;
+                client
+                    .list_lan_devices()
+                    .await
+                    .context("check the running LAN pairing listener")?;
+            }
             super::daemon_status(&path)
         }
         Command::Status => super::daemon_status(&path),
         Command::Stop => super::stop_daemon(&path).await,
+        Command::Pair { name } => {
+            let (url, certificate, client) = lan_admin(&path)?;
+            let ip = host_ip(&Url::parse(&url)?)?;
+            let name =
+                name.unwrap_or_else(|| format!("lan-{}", ip.to_string().replace([':', '.'], "-")));
+            let mut invite = LanInvitation {
+                name,
+                url,
+                certificate,
+                code: "0".repeat(64),
+            };
+            invite.encode()?;
+            invite.code = client.create_lan_invitation().await?.code;
+            println!("{}", invite.encode()?);
+            eprintln!(
+                "Open /host in the client TUI and choose Pair a LAN host. This invitation expires in {} minutes.",
+                INVITE_TTL_SECONDS / 60
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Devices => {
+            let (_, _, client) = lan_admin(&path)?;
+            for device in client.list_lan_devices().await? {
+                println!("{}  {}", device.id, device.name);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Revoke { device } => {
+            let (_, _, client) = lan_admin(&path)?;
+            client.revoke_lan_device(&device).await?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn default_lan_ip() -> Result<IpAddr> {
+    // A UDP connect selects the route without sending any datagram.
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
+        && socket.connect("192.0.2.1:9").is_ok()
+        && let Ok(address) = socket.local_addr()
+        && is_lan_ip(address.ip())
+    {
+        return Ok(address.ip());
+    }
+    let interfaces = if_addrs::get_if_addrs().context("list host interfaces")?;
+    let mut addresses = interfaces
+        .into_iter()
+        .map(|interface| interface.ip())
+        .filter(|ip| is_lan_ip(*ip))
+        .collect::<Vec<_>>();
+    addresses.sort_unstable();
+    addresses.dedup();
+    match addresses.as_slice() {
+        [ip] => Ok(*ip),
+        [] => anyhow::bail!("no private address was found for LAN pairing"),
+        _ => {
+            anyhow::bail!("multiple private addresses were found; choose one with --listen IP:PORT")
+        }
+    }
+}
+
+fn host_ip(url: &Url) -> Result<IpAddr> {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => Ok(ip.into()),
+        Some(Host::Ipv6(ip)) => Ok(ip.into()),
+        _ => anyhow::bail!("LAN pairing needs a private IP address"),
+    }
+}
+
+fn identity_path(daemon_file: &Path, ip: IpAddr) -> PathBuf {
+    let mut path = daemon_file.as_os_str().to_owned();
+    path.push(format!(".lan-{}.pem", ip.to_string().replace(':', "_")));
+    PathBuf::from(path)
+}
+
+fn lan_identity(daemon_file: &Path, ip: IpAddr) -> Result<PathBuf> {
+    let path = identity_path(daemon_file, ip);
+    if !path.try_exists()? {
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![ip.to_string()])?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(cert.pem().as_bytes())?;
+        file.write_all(signing_key.serialize_pem().as_bytes())?;
+        file.as_file().sync_all()?;
+        if let Err(error) = file.persist_noclobber(&path)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(path)
+}
+
+fn lan_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
+    let endpoint = super::live_daemon_endpoint(path)?
+        .context("start the host with `vanora remote-control start --lan`")?;
+    let ip = host_ip(&Url::parse(&endpoint.url)?)?;
+    let pem = fs::read_to_string(identity_path(path, ip))
+        .context("start the host with `vanora remote-control start --lan`")?;
+    let marker = "-----END CERTIFICATE-----";
+    let (public, _) = pem
+        .split_once(marker)
+        .context("invalid LAN identity file")?;
+    let certificate = format!("{public}{marker}\n");
+    let client =
+        RemoteServerClient::with_lan_certificate(&endpoint.url, endpoint.token, &certificate)?;
+    Ok((endpoint.url, certificate, client))
 }
 
 pub(super) fn advertised_url(raw: &str) -> Result<String> {

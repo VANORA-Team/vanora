@@ -962,6 +962,8 @@ pub async fn run() -> Result<()> {
                     );
                 } else if let UiEvent::RemoteTabReady { result } = event {
                     place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
+                } else if let UiEvent::LanPairingFinished { result } = event {
+                    hosts.finish_pair(tab_id, result, &mut tabs, &mut next_tab_id, &event_tx);
                 } else if let UiEvent::HostTabOpened { name, result } = event {
                     hosts.finish_open(name, tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
                 } else if let UiEvent::BranchedTabReady { result, prompt, .. } = event {
@@ -987,7 +989,7 @@ pub async fn run() -> Result<()> {
                 changed = true;
             });
         for tab in &mut tabs {
-            if tab.app.host_autocomplete_items.is_empty() {
+            if !Arc::ptr_eq(&tab.app.host_autocomplete_items, &hosts.autocomplete) {
                 tab.app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
             }
             if tab.app.pending_paste_autocomplete {
@@ -1173,7 +1175,10 @@ pub async fn run() -> Result<()> {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
-                    if tabs[active_tab].app.host_autocomplete_items.is_empty() {
+                    if !Arc::ptr_eq(
+                        &tabs[active_tab].app.host_autocomplete_items,
+                        &hosts.autocomplete,
+                    ) {
                         tabs[active_tab].app.host_autocomplete_items =
                             Arc::clone(&hosts.autocomplete);
                     }
@@ -1187,10 +1192,13 @@ pub async fn run() -> Result<()> {
                     );
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
-                    let login_handled = login::handle_key(&mut tabs[active_tab].app, key);
-                    let im_handled = !login_handled
+                    let host_action = hosts::handle_picker_key(&mut tabs[active_tab].app, key);
+                    let login_handled =
+                        host_action.is_none() && login::handle_key(&mut tabs[active_tab].app, key);
+                    let im_handled = host_action.is_none()
+                        && !login_handled
                         && crate::im_setup::handle_key(&mut tabs[active_tab].app, key);
-                    let panel_handled = login_handled || im_handled;
+                    let panel_handled = host_action.is_some() || login_handled || im_handled;
                     let autocomplete_action = if panel_handled {
                         None
                     } else {
@@ -1218,7 +1226,9 @@ pub async fn run() -> Result<()> {
                                     | PromptAutocompleteContext::FilePath
                             ) || autocomplete_root.is_some()
                         });
-                    let action = if panel_handled {
+                    let action = if let Some(action) = host_action {
+                        action
+                    } else if panel_handled {
                         Action::None
                     } else if let Some(action) = autocomplete_action {
                         action
@@ -1259,6 +1269,10 @@ pub async fn run() -> Result<()> {
                                 &event_tx,
                             )
                             .await;
+                        continue;
+                    }
+                    if let Action::PairHost(link) = action {
+                        hosts.begin_pair(link, &mut tabs[active_tab], &event_tx);
                         continue;
                     }
                     let mode = hosts.mode_mut(&tabs[active_tab]);
@@ -2577,7 +2591,7 @@ pub async fn run() -> Result<()> {
                                         .to_owned();
                             }
                         },
-                        Action::OpenHost(_) | Action::None => {}
+                        Action::OpenHost(_) | Action::PairHost(_) | Action::None => {}
                     }
                     if let Some((source_id, point, prompt)) =
                         tabs[active_tab].app.pending_branch.take()
@@ -2983,6 +2997,9 @@ pub async fn run() -> Result<()> {
                     _ => {}
                 },
                 Event::Paste(text) => {
+                    if hosts::handle_picker_paste(&mut tabs[active_tab].app, &text) {
+                        continue;
+                    }
                     tabs[active_tab].app.prompt_selection = None;
                     let inserted_prompt = route_bracketed_paste(&mut tabs[active_tab].app, &text);
                     if inserted_prompt {
@@ -3295,6 +3312,8 @@ pub async fn run() -> Result<()> {
                         );
                     } else if let UiEvent::RemoteTabReady { result } = event {
                         place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
+                    } else if let UiEvent::LanPairingFinished { result } = event {
+                        hosts.finish_pair(tab_id, result, &mut tabs, &mut next_tab_id, &event_tx);
                     } else if let UiEvent::HostTabOpened { name, result } = event {
                         hosts.finish_open(name, tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
                     } else if let UiEvent::BranchedTabReady { result, prompt, .. } = event {
