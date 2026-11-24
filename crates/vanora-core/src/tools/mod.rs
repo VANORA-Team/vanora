@@ -35,7 +35,7 @@ use crate::{
         execute_subagent_invocation,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
-    subagents::{SubagentDefinition, discover_agents, strip_subagent_catalog},
+    subagents::{SubagentDefinition, discover_agent_catalog, strip_subagent_catalog},
     tool_command::{SandboxPermissions, ToolCommandExecutor},
     tool_fs::ToolWorkspace,
 };
@@ -2670,20 +2670,11 @@ async fn run_subagents(
         input.clone()
     };
     let parsed = parse_subagent_invocation(&invocation_input)?;
-    let definitions = discover_agents(
+    let (definitions, project_agent_names) = discover_agent_catalog(
         &config.agent_user_dir,
         &config.agent_project_dir,
         parsed.agent_scope,
-    )?
-    .into_iter()
-    .map(|definition| (definition.id.clone(), definition))
-    .collect::<BTreeMap<_, _>>();
-
-    let project_agent_names = if parsed.agent_scope == AgentScope::User {
-        HashSet::new()
-    } else {
-        project_agent_names(config)?
-    };
+    )?;
     let tasks = invocation_tasks(&parsed.invocation);
     for task in &tasks {
         if !definitions.contains_key(&task.agent) {
@@ -2727,8 +2718,10 @@ async fn run_subagents(
             &requested_project_agents,
             &definitions,
             input,
+            &permission,
             interaction,
             session_allowed_tools,
+            cancellation,
         )
         .await?;
     }
@@ -3313,30 +3306,18 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         bail!("unknown subagent listing field {field:?}");
     }
 
-    let definitions = discover_agents(&config.agent_user_dir, &config.agent_project_dir, scope)?;
+    let (definitions, project_ids) =
+        discover_agent_catalog(&config.agent_user_dir, &config.agent_project_dir, scope)?;
     let scope_name = match scope {
         AgentScope::User => "user",
         AgentScope::Project => "project",
         AgentScope::Both => "user and project",
     };
-    let project_ids = if scope == AgentScope::Both {
-        discover_agents(
-            &config.agent_user_dir,
-            &config.agent_project_dir,
-            AgentScope::Project,
-        )?
-        .into_iter()
-        .filter(|definition| !definition.builtin)
-        .map(|definition| definition.id)
-        .collect::<HashSet<_>>()
-    } else {
-        HashSet::new()
-    };
     let mut output = format!("Available {scope_name} subagents:");
-    for definition in definitions {
+    for definition in definitions.into_values() {
         let source = if definition.builtin {
             "builtin"
-        } else if scope == AgentScope::Project || project_ids.contains(&definition.id) {
+        } else if project_ids.contains(&definition.id) {
             "project"
         } else {
             "user"
@@ -3356,18 +3337,6 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         output.push_str("\nProject agents will require your confirmation before they run.");
     }
     Ok((output, false))
-}
-
-fn project_agent_names(config: &SubagentConfig) -> Result<HashSet<String>> {
-    Ok(discover_agents(
-        &config.agent_user_dir,
-        &config.agent_project_dir,
-        AgentScope::Project,
-    )?
-    .into_iter()
-    .filter(|definition| !definition.builtin)
-    .map(|definition| definition.id)
-    .collect())
 }
 
 fn subagent_start(
@@ -3403,9 +3372,14 @@ async fn confirm_project_agents(
     names: &std::collections::BTreeSet<String>,
     definitions: &BTreeMap<String, SubagentDefinition>,
     input: &Value,
+    permission: &ChildPermission,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
 ) -> Result<()> {
+    if !permission.axes.approval.asks_for_approval() {
+        bail!("project-defined subagents require confirmation, and the approval policy is `never`");
+    }
     let ungranted_names = names
         .iter()
         .filter(|name| {
@@ -3425,15 +3399,19 @@ async fn confirm_project_agents(
         )
     })?;
     let invocation = input.clone();
-    let response = interaction
-        .request(InteractionKind::Permission {
-            tool_name: "project subagent".to_owned(),
-            input: json!({"agents": ungranted_names, "invocation": invocation}),
-            reason: Some("Project-defined agents require approval before they can run.".to_owned()),
-            prefix_rule: None,
-        })
-        .await
-        .context("project subagent confirmation failed; refusing to run project definitions")?;
+    let request = interaction.request(InteractionKind::Permission {
+        tool_name: "project subagent".to_owned(),
+        input: json!({"agents": ungranted_names, "invocation": invocation}),
+        reason: Some("Project-defined agents require approval before they can run.".to_owned()),
+        prefix_rule: None,
+    });
+    let response = tokio::select! {
+        biased;
+        _ = permission.approval_lifetime.cancelled() => bail!("the session's permission settings changed"),
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        response = request => response,
+    }
+    .context("project subagent confirmation failed; refusing to run project definitions")?;
 
     match response {
         InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
@@ -3462,30 +3440,9 @@ async fn confirm_project_agents(
 }
 
 fn project_subagent_grant_key(definition: &SubagentDefinition) -> String {
-    let mut key = PROJECT_SUBAGENT_GRANT_PREFIX.to_owned();
-    append_grant_component(&mut key, &definition.id);
-    append_grant_component(&mut key, &definition.name);
-    append_grant_component(&mut key, &definition.description);
-    key.push_str(&definition.tools.len().to_string());
-    key.push(':');
-    for tool in &definition.tools {
-        append_grant_component(&mut key, tool);
-    }
-    match &definition.model {
-        Some(model) => {
-            key.push('1');
-            append_grant_component(&mut key, model);
-        }
-        None => key.push('0'),
-    }
-    append_grant_component(&mut key, &definition.instructions);
-    key
-}
-
-fn append_grant_component(key: &mut String, value: &str) {
-    key.push_str(&value.len().to_string());
-    key.push(':');
-    key.push_str(value);
+    let definition =
+        serde_json::to_string(definition).expect("serialize project subagent definition");
+    format!("{PROJECT_SUBAGENT_GRANT_PREFIX}{definition}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5827,20 +5784,59 @@ mod subagent_list_tests {
         Ok(())
     }
 
-    #[test]
-    fn project_confirmation_filter_excludes_builtins_and_keeps_project_files() -> Result<()> {
+    #[tokio::test]
+    async fn project_subagent_approval_uses_discovered_definitions_and_effective_policy()
+    -> Result<()> {
         let directory = tempfile::tempdir()?;
         let config = test_config(directory.path());
-        assert!(project_agent_names(&config)?.is_empty());
+        let discover = || {
+            discover_agent_catalog(
+                &config.agent_user_dir,
+                &config.agent_project_dir,
+                AgentScope::Both,
+            )
+        };
+        assert!(discover()?.1.is_empty());
 
         std::fs::create_dir_all(&config.agent_project_dir)?;
         std::fs::write(
             config.agent_project_dir.join("worker.toml"),
             "name = \"worker\"\ndescription = \"project worker\"\ntools = [\"read\"]\ndeveloper_instructions = \"Instructions\"\n",
         )?;
-        assert_eq!(
-            project_agent_names(&config)?,
-            HashSet::from(["worker".to_owned()])
+        let (definitions, project_ids) = discover()?;
+        assert_eq!(project_ids, HashSet::from(["worker".to_owned()]));
+        let definition = &definitions["worker"];
+        assert!(!definition.builtin);
+        let mut updated = definition.clone();
+        updated.disallowed_tools.push("read".to_owned());
+        assert_ne!(
+            project_subagent_grant_key(definition),
+            project_subagent_grant_key(&updated)
+        );
+
+        let permissions = SessionPermissions::from_axes(
+            crate::permissions::PermissionAxes::new(
+                crate::permissions::SandboxMode::WorkspaceWrite,
+                crate::permissions::ApprovalPolicy::Never,
+            ),
+            PermissionRules::empty(),
+            true,
+        );
+        let mut grants = HashSet::from([project_subagent_grant_key(definition)]);
+        let error = confirm_project_agents(
+            &std::collections::BTreeSet::from(["worker".to_owned()]),
+            &definitions,
+            &json!({"agent": "worker"}),
+            &ChildPermission::inherit(&permissions),
+            None,
+            &mut grants,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("never denies project trust even if given an old grant");
+        assert!(
+            error.to_string().contains("approval policy is `never`"),
+            "{error:#}"
         );
         Ok(())
     }
@@ -5904,7 +5900,7 @@ mod subagent_result_tests {
     fn result_header_shows_resolved_model() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let config = test_config(directory.path());
-        let definitions = discover_agents(
+        let definitions = crate::subagents::discover_agents(
             &config.agent_user_dir,
             &config.agent_project_dir,
             AgentScope::User,

@@ -4,7 +4,7 @@
 //! directory from the environment or create directories; callers choose the
 //! directories and the scope explicitly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -113,7 +113,7 @@ fn resolved_or_parent(
     }
 }
 /// How a subagent's working tree is isolated.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub enum SubagentIsolation {
     #[default]
     Worktree,
@@ -121,7 +121,7 @@ pub enum SubagentIsolation {
     None,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SubagentDefinition {
     /// Stable identifier. Currently this is the validated frontmatter `name`.
     pub id: String,
@@ -214,10 +214,10 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
     ]
 }
 
-/// Read Markdown subagent definitions from the explicitly supplied directories.
+/// Read TOML subagent definitions from the explicitly supplied directories.
 ///
 /// Built-in roles are always included. Files are non-recursively discovered by
-/// the `.md` extension and returned in ID order. User definitions replace
+/// the `.toml` extension and returned in ID order. User definitions replace
 /// built-in roles with the same ID; in [`AgentScope::Both`], project definitions
 /// replace user definitions. Duplicate IDs within either individual scope are
 /// errors.
@@ -226,25 +226,32 @@ pub fn discover_agents(
     project_dir: impl AsRef<Path>,
     scope: AgentScope,
 ) -> Result<Vec<SubagentDefinition>> {
-    let user_dir = user_dir.as_ref();
-    let project_dir = project_dir.as_ref();
+    let (definitions, _) = discover_agent_catalog(user_dir.as_ref(), project_dir.as_ref(), scope)?;
+    Ok(definitions.into_values().collect())
+}
+
+/// Load definitions and track project provenance from the same filesystem read.
+pub(crate) fn discover_agent_catalog(
+    user_dir: &Path,
+    project_dir: &Path,
+    scope: AgentScope,
+) -> Result<(BTreeMap<String, SubagentDefinition>, HashSet<String>)> {
     let mut definitions = builtin_agents()
         .into_iter()
         .map(|definition| (definition.id.clone(), definition))
         .collect::<BTreeMap<_, _>>();
 
-    match scope {
-        AgentScope::User => read_scope(user_dir, &mut definitions)?,
-        AgentScope::Project => read_scope(project_dir, &mut definitions)?,
-        AgentScope::Both => {
-            read_scope(user_dir, &mut definitions)?;
-            let mut project_definitions = BTreeMap::new();
-            read_scope(project_dir, &mut project_definitions)?;
-            definitions.extend(project_definitions);
-        }
+    if matches!(scope, AgentScope::User | AgentScope::Both) {
+        read_scope(user_dir, &mut definitions)?;
     }
 
-    Ok(definitions.into_values().collect())
+    let mut project_definitions = BTreeMap::new();
+    if matches!(scope, AgentScope::Project | AgentScope::Both) {
+        read_scope(project_dir, &mut project_definitions)?;
+    }
+    let project_ids = project_definitions.keys().cloned().collect();
+    definitions.extend(project_definitions);
+    Ok((definitions, project_ids))
 }
 
 fn read_scope(
