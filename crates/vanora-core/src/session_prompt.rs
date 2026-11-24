@@ -580,6 +580,20 @@ impl AgentSession {
                 )?;
                 Ok(())
             };
+            let mut persist_review_usage = |provider: &str, model: &str, usage: &ProviderUsage| -> Result<()> {
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    crate::session_read::MODEL_USAGE_ENTRY_KIND,
+                    serde_json::json!({
+                        "provider": provider,
+                        "modelId": model,
+                        "reason": "automatic_review",
+                        "usage": usage,
+                    }),
+                )?;
+                Ok(())
+            };
 
             let mut next_prompt = Some(model::UserInput {
                 text: prompt,
@@ -672,6 +686,7 @@ impl AgentSession {
                         persist_plan: &mut persist_plan,
                         persist_codemode_store: &mut persist_codemode_store,
                         persist_retry_exclusion: &mut persist_retry_exclusion,
+                        persist_review_usage: &mut persist_review_usage,
                         sink: &mut tracked_sink,
                     },
                 )

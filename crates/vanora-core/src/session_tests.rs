@@ -1522,10 +1522,12 @@ module.exports = function (vanora) {
     }
 
     #[test]
-    fn session_cost_follows_model_change_entries() {
+    fn session_cost_follows_model_changes_on_each_branch() {
+        let first = EntryId::new();
+        let switch = EntryId::new();
         let entries = vec![
             SessionEntry {
-                id: EntryId::new(),
+                id: first,
                 parent_id: None,
                 created_at_ms: 0,
                 kind: "message".to_owned(),
@@ -1539,15 +1541,15 @@ module.exports = function (vanora) {
                 }),
             },
             SessionEntry {
-                id: EntryId::new(),
-                parent_id: None,
+                id: switch,
+                parent_id: Some(first),
                 created_at_ms: 0,
                 kind: "model_change".to_owned(),
                 data: json!({"provider": "openai", "modelId": "gpt-5"}),
             },
             SessionEntry {
                 id: EntryId::new(),
-                parent_id: None,
+                parent_id: Some(switch),
                 created_at_ms: 0,
                 kind: "message".to_owned(),
                 data: json!({
@@ -1557,6 +1559,28 @@ module.exports = function (vanora) {
                         "tool_calls": [],
                         "usage": {"input_tokens": 20, "cost": {"total": 1.5}}
                     }
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: Some(first),
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {"usage": {"input_tokens": 3, "cost": {"total": 1.0}}}
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: Some(first),
+                created_at_ms: 0,
+                kind: crate::session_read::MODEL_USAGE_ENTRY_KIND.to_owned(),
+                data: json!({
+                    "provider": "openai",
+                    "modelId": "gpt-5",
+                    "reason": "automatic_review",
+                    "usage": {"input_tokens": 2, "cost": {"total": 0.25}}
                 }),
             },
         ];
@@ -1570,12 +1594,14 @@ module.exports = function (vanora) {
 
         let stats = compute_session_stats(&snapshot, None);
 
-        assert_eq!(stats.cost, 2.0);
+        assert_eq!(stats.cost, 3.25);
         assert_eq!(
             stats.cost_by_model.get("anthropic/claude-x").copied(),
-            Some(0.5)
+            Some(1.5)
         );
-        assert_eq!(stats.cost_by_model.get("openai/gpt-5").copied(), Some(1.5));
+        assert_eq!(stats.cost_by_model.get("openai/gpt-5").copied(), Some(1.75));
+        assert_eq!(stats.tokens.input, 35);
+        assert_eq!(stats.total_messages, 3);
         assert_eq!(stats.cost_by_model.len(), 2);
     }
 

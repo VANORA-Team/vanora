@@ -860,6 +860,8 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) pending_switch: Option<&'a PendingSwitchHandle>,
 }
 
+type PersistReviewUsage<'a> = dyn FnMut(&str, &str, &ProviderUsage) -> Result<()> + Send + 'a;
+
 /// Callbacks through which an agent pass persists durable state and reports
 /// events.
 ///
@@ -874,6 +876,7 @@ pub(crate) struct PromptRunCallbacks<'a> {
         &'a mut (dyn FnMut(&crate::permissions::PlanState) -> Result<()> + Send),
     pub(crate) persist_codemode_store: &'a mut (dyn FnMut(&StoreWrites) -> Result<()> + Send),
     pub(crate) persist_retry_exclusion: &'a mut (dyn FnMut(usize, &str) -> Result<()> + Send),
+    pub(crate) persist_review_usage: &'a mut PersistReviewUsage<'a>,
     pub(crate) sink: &'a mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
 }
 
@@ -974,6 +977,7 @@ pub(crate) async fn run_prompt(
         persist_plan: &mut persist_plan,
         persist_codemode_store: &mut persist_codemode_store,
         persist_retry_exclusion: &mut persist_retry_exclusion,
+        persist_review_usage: &mut |_, _, _| Ok(()),
         sink,
     };
     match run_prompt_inner(context, callbacks).await? {
@@ -1060,6 +1064,7 @@ async fn run_prompt_inner(
         mut persist_plan,
         mut persist_codemode_store,
         persist_retry_exclusion,
+        persist_review_usage,
         mut sink,
     } = callbacks;
     let team_root = (!session_id.is_empty())
@@ -1934,7 +1939,9 @@ async fn run_prompt_inner(
                 persist,
                 sink,
             )
-            .await?;
+            .await;
+            record_review_usage(reviewer, provider, goal, persist_review_usage)?;
+            let cancelled = cancelled?;
             goal.record_usage(0, batch_started_at.elapsed().as_secs());
             if cancelled {
                 finish_cancelled_after_tool_turn(
@@ -2105,6 +2112,7 @@ async fn run_prompt_inner(
                         }
                     }
                 };
+                record_review_usage(reviewer, provider, goal, persist_review_usage)?;
                 goal.record_usage(0, tool_started_at.elapsed().as_secs());
                 let Some(mut result) = result else {
                     let duration_ms = tool_execution_started_at.map(|started_at| {
@@ -3150,6 +3158,23 @@ where
         return Ok(());
     }
     append_goal_budget_wrap_up(goal, messages, persist)
+}
+
+fn record_review_usage(
+    reviewer: Option<&dyn AutoReviewer>,
+    provider: &ProviderClient,
+    goal: &mut GoalState,
+    persist: &mut PersistReviewUsage<'_>,
+) -> Result<()> {
+    let Some(reviewer) = reviewer else {
+        return Ok(());
+    };
+    let (provider, _, model) = provider.history_identity();
+    for usage in reviewer.take_usage() {
+        persist(provider, model, &usage)?;
+        goal.record_usage(usage.total_tokens, 0);
+    }
+    Ok(())
 }
 
 /// Mark an active goal budget-limited as soon as usage reaches the budget.

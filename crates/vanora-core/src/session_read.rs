@@ -192,6 +192,8 @@ pub struct SessionStatsTokens {
     pub total: u64,
 }
 
+pub(crate) const MODEL_USAGE_ENTRY_KIND: &str = "model_usage";
+
 pub(crate) fn compute_session_stats(
     snapshot: &vanora_session::SessionSnapshot,
     session_id: Option<SessionId>,
@@ -200,12 +202,32 @@ pub(crate) fn compute_session_stats(
         session_id: session_id.map(|id| id.to_string()),
         ..SessionStatsSnapshot::default()
     };
-    // Usage recorded before any model change belongs to the header's model.
-    let mut model_label = header_model_label(&snapshot.metadata.0);
+    // Every entry inherits its parent's model, including entries appended
+    // after switching back to an ancestor. Intern model labels per change.
+    let mut model_labels = vec![header_model_label(&snapshot.metadata.0)];
+    let mut entry_models = HashMap::with_capacity(snapshot.entries.len());
     for entry in &snapshot.entries {
-        if entry.kind == "model_change" {
-            if let Some(label) = model_change_label(&entry.data) {
-                model_label = Some(label);
+        let model_index = if entry.kind == "model_change"
+            && let Some(label) = model_change_label(&entry.data)
+        {
+            model_labels.push(Some(label));
+            model_labels.len() - 1
+        } else {
+            entry
+                .parent_id
+                .and_then(|parent| entry_models.get(&parent).copied())
+                .unwrap_or(0)
+        };
+        entry_models.insert(entry.id, model_index);
+        let model_label = &model_labels[model_index];
+        if entry.kind == MODEL_USAGE_ENTRY_KIND {
+            if let Some(usage) = entry.data.get("usage").filter(|usage| usage.is_object()) {
+                let explicit_label = model_change_label(&entry.data);
+                add_session_usage(
+                    &mut stats,
+                    usage,
+                    explicit_label.as_deref().or(model_label.as_deref()),
+                );
             }
             continue;
         }
@@ -288,7 +310,20 @@ pub(crate) fn compute_session_stats(
                             .and_then(|replay| replay.get("usage"))
                     });
                 if let Some(usage) = usage {
-                    add_session_usage(&mut stats, usage, model_label.as_deref());
+                    let replay_label =
+                        payload
+                            .and_then(|payload| payload.get("replay"))
+                            .and_then(|replay| {
+                                let provider = replay.get("provider")?.as_str()?;
+                                let model = replay.get("model")?.as_str()?;
+                                (!provider.is_empty() && !model.is_empty())
+                                    .then(|| format!("{provider}/{model}"))
+                            });
+                    add_session_usage(
+                        &mut stats,
+                        usage,
+                        replay_label.as_deref().or(model_label.as_deref()),
+                    );
                 }
             }
             Some("tool_result") => {

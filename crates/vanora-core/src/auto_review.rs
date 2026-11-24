@@ -8,11 +8,16 @@
 //! path. A small set of unmistakably destructive commands and private
 //! credential paths is denied before any provider request is made.
 
-use std::{future::Future, sync::OnceLock, time::Duration};
+use std::{
+    future::Future,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use regex::Regex;
 
 use crate::{
+    ProviderUsage,
     model::Message,
     permissions::{AutoReviewer, Boundary, ReviewDecision, ReviewFuture, ReviewRequest},
     provider::{ProviderClient, ProviderRequestOptions},
@@ -43,11 +48,16 @@ Respond with exactly one JSON object and no other text:
 pub(crate) struct ProviderAutoReviewer<'a> {
     provider: &'a ProviderClient,
     options: &'a ProviderRequestOptions,
+    usage: Mutex<Vec<ProviderUsage>>,
 }
 
 impl<'a> ProviderAutoReviewer<'a> {
     pub(crate) fn new(provider: &'a ProviderClient, options: &'a ProviderRequestOptions) -> Self {
-        Self { provider, options }
+        Self {
+            provider,
+            options,
+            usage: Mutex::default(),
+        }
     }
 }
 
@@ -75,6 +85,12 @@ impl AutoReviewer for ProviderAutoReviewer<'_> {
                         &mut on_text,
                     )
                     .await?;
+                if let Some(usage) = completion.usage {
+                    self.usage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(usage);
+                }
                 if completion.error_message.is_some()
                     || matches!(completion.stop_reason.as_deref(), Some("error" | "aborted"))
                 {
@@ -84,6 +100,15 @@ impl AutoReviewer for ProviderAutoReviewer<'_> {
             };
             classify_with_timeout(response, REVIEW_TIMEOUT).await
         })
+    }
+
+    fn take_usage(&self) -> Vec<ProviderUsage> {
+        std::mem::take(
+            &mut *self
+                .usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 

@@ -1182,6 +1182,11 @@ pub type ReviewFuture<'a> = Pin<Box<dyn Future<Output = ReviewDecision> + Send +
 /// policy only exposes the seam.
 pub trait AutoReviewer: Send + Sync {
     fn review<'a>(&'a self, request: &'a ReviewRequest) -> ReviewFuture<'a>;
+
+    /// Drain usage reported by completed review requests since the last drain.
+    fn take_usage(&self) -> Vec<crate::ProviderUsage> {
+        Vec::new()
+    }
 }
 
 /// Decide one call.
