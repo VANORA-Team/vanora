@@ -297,10 +297,6 @@ impl PaletteReplies {
             .and_then(|colors| colors.try_into().ok());
         Some(TerminalPalette { background, colors })
     }
-
-    fn is_complete(&self) -> bool {
-        self.background.is_some() && self.colors.iter().all(Option::is_some)
-    }
 }
 
 fn osc_length(input: &[u8]) -> Option<usize> {
@@ -333,7 +329,7 @@ fn csi_length(input: &[u8]) -> Option<usize> {
     None
 }
 
-/// Read replies until DA1, a complete palette, or the total timeout.
+/// Read replies until DA1 or the total timeout.
 ///
 /// `wait` and `read` are parameters so tests can script replies and timeouts
 /// without a terminal.
@@ -350,7 +346,7 @@ where
     let mut pending = Vec::new();
     let deadline = Instant::now() + timeout;
     loop {
-        if replies.received_da1 || (replies.is_complete() && replies.scratch.is_empty()) {
+        if replies.received_da1 {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -375,8 +371,12 @@ where
 #[cfg(unix)]
 mod platform {
     use std::{
+        fs::File,
         io::{self, IsTerminal, Read, Write},
-        os::raw::{c_int, c_short},
+        os::{
+            fd::{AsFd, AsRawFd},
+            raw::{c_int, c_short},
+        },
     };
 
     use crossterm::terminal;
@@ -417,9 +417,14 @@ mod platform {
     }
 
     pub(super) fn query() -> (Option<TerminalPalette>, Vec<u8>) {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        let stdin = io::stdin();
+        if !stdin.is_terminal() || !io::stdout().is_terminal() {
             return (None, Vec::new());
         }
+        // Stdin's shared buffer can read ahead of the poll on the terminal descriptor.
+        let Ok(mut input) = stdin.as_fd().try_clone_to_owned().map(File::from) else {
+            return (None, Vec::new());
+        };
         let already_raw = terminal::is_raw_mode_enabled().unwrap_or(false);
         if !already_raw && terminal::enable_raw_mode().is_err() {
             return (None, Vec::new());
@@ -431,9 +436,12 @@ mod platform {
         if write_query(&mut stdout).is_err() {
             return (None, Vec::new());
         }
-        read_replies(QUERY_TIMEOUT, wait_readable, |buffer| {
-            io::stdin().read(buffer)
-        })
+        let fd = input.as_raw_fd();
+        read_replies(
+            QUERY_TIMEOUT,
+            |timeout| wait_readable(fd, timeout),
+            |buffer| input.read(buffer),
+        )
     }
 
     struct RawModeGuard {
@@ -457,10 +465,10 @@ mod platform {
         stdout.flush()
     }
 
-    fn wait_readable(timeout: std::time::Duration) -> bool {
+    fn wait_readable(fd: c_int, timeout: std::time::Duration) -> bool {
         let millis = timeout.as_millis().min(c_int::MAX as u128) as c_int;
         let mut descriptor = PollFd {
-            fd: 0,
+            fd,
             events: POLLIN,
             revents: 0,
         };
@@ -602,6 +610,17 @@ mod tests {
         assert_eq!(palette.background, (0x1e, 0x1e, 0x2e));
         assert_eq!(palette.colors, Some([(0x0a, 0x0b, 0x0c); 16]));
         assert!(pending.is_empty(), "replies must not leak into input");
+    }
+
+    #[test]
+    fn consumes_a_device_reply_delivered_after_all_palette_colors() {
+        let bytes = complete_replies();
+        let colors = bytes.strip_suffix(b"\x1b[?1;2c").unwrap();
+        let mut chunks = colors.chunks(128).collect::<Vec<_>>();
+        chunks.push(b"\x1b[?1;2cz");
+        let (palette, pending) = read_chunks(&chunks);
+        assert!(palette.unwrap().colors.is_some());
+        assert_eq!(pending, b"z");
     }
 
     #[test]
