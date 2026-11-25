@@ -407,6 +407,171 @@ fn captures_real_window_pixels_and_controls_only_the_current_hit_target() -> Res
 
 #[test]
 #[ignore = "requires Xvfb on PATH"]
+fn maps_scaled_and_cropped_frames_to_real_x11_pointer_input() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use vanora_protocol::computer_use::{
+        Access, ActResult, Action, ActionOutcome, Crop, Frame, Grant, Observation, Reply, Request,
+        Scope,
+    };
+    use xproto::{CreateGCAux, Rectangle};
+
+    let (_fixture, display) = start_display()?;
+    let (client, screen) = RustConnection::connect(Some(&display))?;
+    let root = client.setup().roots[screen].root;
+    let window = window(&client, root, b"Coordinate fixture", 0xe73112, 20)?;
+    let marker = client.generate_id()?;
+    client
+        .create_gc(marker, window, &CreateGCAux::new().foreground(0x1231e7))?
+        .check()?;
+    let paint_marker = || -> Result<()> {
+        client
+            .poly_fill_rectangle(
+                window,
+                marker,
+                &[Rectangle {
+                    x: 29,
+                    y: 22,
+                    width: 16,
+                    height: 14,
+                }],
+            )?
+            .check()?;
+        Ok(())
+    };
+    paint_marker()?;
+
+    let mut backend = X11Backend::connect(Some(&display))?;
+    let target = visible_target(&mut backend, "Coordinate fixture")?;
+    let desktop_session_id = "coordinate-fixture".to_owned();
+    let (mut desktop, _) = crate::DesktopSession::open(
+        Box::new(backend),
+        Grant {
+            desktop_session_id: desktop_session_id.clone(),
+            scope: Scope::TestDesktop,
+            access: Access::Control,
+            max_image_width: 50,
+            max_image_height: 50,
+        },
+    )?;
+    let cancelled = AtomicBool::new(false);
+    let Reply::Session {
+        frame: Some(full), ..
+    } = desktop.execute(
+        Request::Select {
+            desktop_session_id: desktop_session_id.clone(),
+            target_id: target.id,
+        },
+        &cancelled,
+    )
+    else {
+        bail!("expected a frame for the authorized fixture window");
+    };
+    let decode = |frame: &Frame| -> Result<RgbaImage> {
+        assert_eq!(frame.mime_type, "image/png");
+        let image = image::load_from_memory(&STANDARD.decode(&frame.data)?)?.to_rgba8();
+        assert_eq!(image.dimensions(), (frame.width, frame.height));
+        Ok(image)
+    };
+    assert_eq!((full.width, full.height), (50, 35));
+    let full_image = decode(&full)?;
+    assert_eq!(*full_image.get_pixel(5, 5), Rgba([0xe7, 0x31, 0x12, 255]));
+    assert_eq!(*full_image.get_pixel(17, 14), Rgba([0x12, 0x31, 0xe7, 255]));
+
+    let Reply::Observation { frame: crop } = desktop.execute(
+        Request::Observe {
+            desktop_session_id: desktop_session_id.clone(),
+            crop: Some(Crop {
+                frame_id: full.frame_id.clone(),
+                x: 10,
+                y: 8,
+                width: 15,
+                height: 12,
+            }),
+        },
+        &cancelled,
+    ) else {
+        bail!("expected a crop of the fixture frame");
+    };
+    assert_eq!((crop.width, crop.height), (50, 40));
+    assert_eq!(
+        *decode(&crop)?.get_pixel(25, 20),
+        Rgba([0x12, 0x31, 0xe7, 255])
+    );
+
+    let click = |desktop: &mut crate::DesktopSession, frame: &Frame, x, y| -> Result<ActResult> {
+        let reply = desktop.execute(
+            Request::Act {
+                desktop_session_id: desktop_session_id.clone(),
+                frame_id: frame.frame_id.clone(),
+                actions: vec![Action::Click {
+                    x,
+                    y,
+                    button: Button::Left,
+                    count: 1,
+                }],
+                observe_after: true,
+            },
+            &cancelled,
+        );
+        let Reply::Act { result } = reply else {
+            bail!("expected an input result, got {reply:?}");
+        };
+        Ok(result)
+    };
+    let presses = || -> Result<Vec<(i16, i16, i16, i16)>> {
+        let mut presses = Vec::new();
+        while let Some(event) = client.poll_for_event()? {
+            if let Event::ButtonPress(press) = event
+                && press.event == window
+            {
+                presses.push((press.event_x, press.event_y, press.root_x, press.root_y));
+            }
+        }
+        Ok(presses)
+    };
+    let clicked = click(&mut desktop, &crop, 25, 20)?;
+    assert_eq!(clicked.outcome, ActionOutcome::Completed);
+    assert_eq!(clicked.delivery, Delivery::Sent);
+    assert_eq!(presses()?, [(35, 28, 55, 58)]);
+    let previous = clicked
+        .frame
+        .context("click did not refresh the X11 frame")?;
+
+    client
+        .configure_window(
+            window,
+            &ConfigureWindowAux::new().x(-15).y(42).width(120).height(80),
+        )?
+        .check()?;
+    paint_marker()?;
+    let stale = click(&mut desktop, &previous, 17, 14)?;
+    assert_eq!(stale.outcome, ActionOutcome::Failed);
+    assert_eq!(stale.delivery, Delivery::NotSent);
+    assert_eq!(
+        stale.error.context("expected a stale geometry error")?.code,
+        ErrorCode::TargetChanged
+    );
+    assert!(presses()?.is_empty());
+    assert_eq!(stale.observation, Observation::Fresh);
+    let resized = stale
+        .frame
+        .context("resize did not refresh the X11 frame")?;
+    assert_eq!((resized.width, resized.height), (50, 33));
+    assert_eq!(
+        *decode(&resized)?.get_pixel(14, 11),
+        Rgba([0x12, 0x31, 0xe7, 255])
+    );
+
+    let clicked = click(&mut desktop, &resized, 14, 11)?;
+    assert_eq!(clicked.outcome, ActionOutcome::Completed);
+    assert_eq!(clicked.delivery, Delivery::Sent);
+    // X11 reports both the window-relative pixel and its on-screen location.
+    assert_eq!(presses()?, [(34, 27, 19, 69)]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Xvfb on PATH"]
 fn drag_and_scroll_reach_the_fixture_at_the_captured_coordinates() -> Result<()> {
     let (_fixture, display) = start_display()?;
     let (client, screen) = RustConnection::connect(Some(&display))?;
