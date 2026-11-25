@@ -385,12 +385,23 @@ impl ToolWorkspace {
         root: impl AsRef<Path>,
         workspace_trusted: bool,
     ) -> Result<Self> {
+        Self::local_for_session(root, workspace_trusted, None)
+    }
+
+    pub(crate) fn local_for_session(
+        root: impl AsRef<Path>,
+        workspace_trusted: bool,
+        host_task_checkout: Option<&Path>,
+    ) -> Result<Self> {
         let root = root
             .as_ref()
             .canonicalize()
             .with_context(|| format!("resolve tool directory {}", root.as_ref().display()))?;
         if !root.is_dir() {
             bail!("tool directory {} is not a directory", root.display());
+        }
+        if let Some(checkout) = host_task_checkout {
+            ensure_inside_task(&root, checkout)?;
         }
         // Even a user-configured language server can run workspace build scripts.
         let lsp = workspace_trusted.then(|| Arc::new(WorkspaceLsp::new(&root)));
@@ -400,7 +411,10 @@ impl ToolWorkspace {
             lsp,
             ..Self::new(
                 ToolPath::new(root.to_string_lossy().into_owned()),
-                Arc::new(LocalToolFileSystem::default()),
+                Arc::new(LocalToolFileSystem {
+                    host_task_checkout: host_task_checkout.map(Path::to_path_buf),
+                    ..Default::default()
+                }),
             )
         })
     }
@@ -482,6 +496,17 @@ impl ToolWorkspace {
 pub struct LocalToolFileSystem {
     read_outside: AtomicBool,
     write_outside: AtomicBool,
+    /// The checked-out task root, which can be above its working directory.
+    host_task_checkout: Option<PathBuf>,
+}
+
+impl LocalToolFileSystem {
+    fn check_read_target(&self, path: PathBuf) -> Result<PathBuf> {
+        match &self.host_task_checkout {
+            Some(checkout) => checked_task_read(&path, checkout),
+            None => Ok(path),
+        }
+    }
 }
 
 impl ToolFileSystem for LocalToolFileSystem {
@@ -491,7 +516,8 @@ impl ToolFileSystem for LocalToolFileSystem {
     }
 
     fn local_path(&self, path: &ToolPath) -> Option<PathBuf> {
-        Some(local_path(path))
+        // Preserve scoped path checks when grep opens a file from a walk.
+        self.host_task_checkout.is_none().then(|| local_path(path))
     }
 
     fn resolve_existing<'a>(
@@ -502,6 +528,9 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let candidate = resolve_path(&root, input);
+            if let Some(checkout) = &self.host_task_checkout {
+                ensure_inside_task(&normalize_absolute_path(&candidate), checkout)?;
+            }
             let canonical = match candidate.canonicalize() {
                 Ok(canonical) => canonical,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -511,7 +540,9 @@ impl ToolFileSystem for LocalToolFileSystem {
                     return Err(error).with_context(|| format!("resolve {}", candidate.display()));
                 }
             };
-            if !self.read_outside.load(Ordering::Acquire) && !canonical.starts_with(&root) {
+            if let Some(checkout) = &self.host_task_checkout {
+                ensure_inside_task(&canonical, checkout)?;
+            } else if !self.read_outside.load(Ordering::Acquire) && !canonical.starts_with(&root) {
                 bail!("path escapes the working directory: {input}");
             }
             Ok(ToolPath::new(canonical.to_string_lossy().into_owned()))
@@ -526,11 +557,14 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let candidate = normalize_absolute_path(&resolve_path(&root, input));
+            let root = self.host_task_checkout.as_deref().unwrap_or(&root);
+            let write_outside =
+                self.host_task_checkout.is_none() && self.write_outside.load(Ordering::Acquire);
             // A lexically outside request is the only case an approved write may
             // leave the workspace for. Every lexically inside request must stay
             // canonically contained so an in-workspace symlink cannot redirect it.
-            let requested_outside = !candidate.starts_with(&root);
-            if !self.write_outside.load(Ordering::Acquire) && requested_outside {
+            let requested_outside = !starts_with_native(&candidate, root);
+            if !write_outside && requested_outside {
                 bail!("path escapes the working directory: {input}");
             }
             let parent = candidate
@@ -545,7 +579,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             let canonical_ancestor = existing_ancestor.canonicalize().with_context(|| {
                 format!("resolve parent directory {}", existing_ancestor.display())
             })?;
-            if !requested_outside && !canonical_ancestor.starts_with(&root) {
+            if !requested_outside && !starts_with_native(&canonical_ancestor, root) {
                 bail!("path escapes the working directory: {input}");
             }
 
@@ -563,7 +597,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                     let canonical_target = fs::canonicalize(&target)
                         .await
                         .with_context(|| format!("resolve {}", target.display()))?;
-                    if !requested_outside && !canonical_target.starts_with(&root) {
+                    if !requested_outside && !starts_with_native(&canonical_target, root) {
                         bail!("path escapes the working directory: {input}");
                     }
                     Ok(ToolPath::new(
@@ -585,9 +619,12 @@ impl ToolFileSystem for LocalToolFileSystem {
     ) -> ToolFileSystemFuture<'a, ()> {
         Box::pin(async move {
             let root = local_path(root);
+            let root = self.host_task_checkout.as_deref().unwrap_or(&root);
+            let write_outside =
+                self.host_task_checkout.is_none() && self.write_outside.load(Ordering::Acquire);
             let path = local_path(path);
             let parent = path.parent().context("file path has no parent directory")?;
-            if !self.write_outside.load(Ordering::Acquire) && !path.starts_with(&root) {
+            if !write_outside && !starts_with_native(&path, root) {
                 bail!("path escapes the working directory: {}", path.display());
             }
 
@@ -610,8 +647,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             if canonical_ancestor.as_path() != existing_ancestor {
                 bail!("path changed while preparing write: {}", path.display());
             }
-            if !self.write_outside.load(Ordering::Acquire) && !canonical_ancestor.starts_with(&root)
-            {
+            if !write_outside && !starts_with_native(&canonical_ancestor, root) {
                 bail!("path escapes the working directory: {}", path.display());
             }
             let ancestor_metadata = fs::metadata(&canonical_ancestor)
@@ -653,8 +689,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .await
                     .with_context(|| format!("resolve parent directory {}", current.display()))?;
                 if canonical_component != current
-                    || (!self.write_outside.load(Ordering::Acquire)
-                        && !canonical_component.starts_with(&root))
+                    || (!write_outside && !starts_with_native(&canonical_component, root))
                 {
                     bail!(
                         "path changed or escapes the working directory: {}",
@@ -678,8 +713,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                         .await
                         .with_context(|| format!("resolve {}", path.display()))?;
                     if canonical_target != path
-                        || (!self.write_outside.load(Ordering::Acquire)
-                            && !canonical_target.starts_with(&root))
+                        || (!write_outside && !starts_with_native(&canonical_target, root))
                     {
                         bail!(
                             "path changed or escapes the working directory: {}",
@@ -703,8 +737,11 @@ impl ToolFileSystem for LocalToolFileSystem {
     ) -> ToolFileSystemFuture<'a, ()> {
         Box::pin(async move {
             let root = local_path(root);
+            let root = self.host_task_checkout.as_deref().unwrap_or(&root);
+            let write_outside =
+                self.host_task_checkout.is_none() && self.write_outside.load(Ordering::Acquire);
             let path = local_path(path);
-            if !self.write_outside.load(Ordering::Acquire) && !path.starts_with(&root) {
+            if !write_outside && !starts_with_native(&path, root) {
                 bail!("path escapes the working directory: {}", path.display());
             }
             let parent = path.parent().context("file path has no parent directory")?;
@@ -712,8 +749,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .await
                 .with_context(|| format!("resolve parent directory {}", parent.display()))?;
             if canonical_parent != parent
-                || (!self.write_outside.load(Ordering::Acquire)
-                    && !canonical_parent.starts_with(&root))
+                || (!write_outside && !starts_with_native(&canonical_parent, root))
             {
                 bail!(
                     "path changed or escapes the working directory: {}",
@@ -726,8 +762,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                         .await
                         .with_context(|| format!("resolve {}", path.display()))?;
                     if canonical_target != path
-                        || (!self.write_outside.load(Ordering::Acquire)
-                            && !canonical_target.starts_with(&root))
+                        || (!write_outside && !starts_with_native(&canonical_target, root))
                     {
                         bail!(
                             "path changed or escapes the working directory: {}",
@@ -746,7 +781,7 @@ impl ToolFileSystem for LocalToolFileSystem {
 
     fn open_read<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, ToolReadFile> {
         Box::pin(async move {
-            let path = local_path(path);
+            let path = self.check_read_target(local_path(path))?;
             let file = fs::File::open(&path)
                 .await
                 .with_context(|| format!("open {} as UTF-8 text", path.display()))?;
@@ -764,7 +799,7 @@ impl ToolFileSystem for LocalToolFileSystem {
 
     fn is_directory<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, bool> {
         Box::pin(async move {
-            let path = local_path(path);
+            let path = self.check_read_target(local_path(path))?;
             let metadata = fs::metadata(&path)
                 .await
                 .with_context(|| format!("inspect {}", path.display()))?;
@@ -779,7 +814,7 @@ impl ToolFileSystem for LocalToolFileSystem {
         cancellation: &'a CancellationToken,
     ) -> ToolFileSystemFuture<'a, (Vec<String>, bool)> {
         Box::pin(async move {
-            let path = local_path(path);
+            let path = self.check_read_target(local_path(path))?;
             let mut reader = tokio::select! {
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
                 result = fs::read_dir(&path) => result
@@ -821,7 +856,7 @@ impl ToolFileSystem for LocalToolFileSystem {
         cancellation: &'a CancellationToken,
     ) -> ToolFileSystemFuture<'a, (Vec<ToolDirectoryEntry>, bool)> {
         Box::pin(async move {
-            let path = local_path(path);
+            let path = self.check_read_target(local_path(path))?;
             let mut reader = tokio::select! {
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
                 result = fs::read_dir(&path) => result
@@ -845,9 +880,13 @@ impl ToolFileSystem for LocalToolFileSystem {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // Pi's `ls` stats each child (following symlinks) to decide whether to append `/`.
                 // DirEntry::metadata is symlink-aware and reports the link itself as non-directory.
+                let entry_path = match self.check_read_target(entry.path()) {
+                    Ok(path) => path,
+                    Err(_) => continue,
+                };
                 let metadata = tokio::select! {
                     _ = cancellation.cancelled() => bail!("Operation aborted"),
-                    result = fs::metadata(entry.path()) => result,
+                    result = fs::metadata(entry_path) => result,
                 };
                 let is_directory = match metadata {
                     Ok(metadata) => metadata.is_dir(),
@@ -911,24 +950,29 @@ impl ToolFileSystem for LocalToolFileSystem {
         cancellation: &'a CancellationToken,
     ) -> ToolWalkStream<'a> {
         let root = local_path(root);
-        let walk_root = root.clone();
+        let host_task_checkout = self.host_task_checkout.clone();
         let cancellation = cancellation.clone();
         // Entries cross to the async side in batches, so the walk does not pay
         // a channel handoff per entry. A small queue still stops the walk soon
         // after the consumer drops the stream.
         let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<ToolWalkEntry>>(2);
         let worker = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let walk_root = match &host_task_checkout {
+                Some(checkout) => checked_task_read(&root, checkout)?,
+                None => root,
+            };
             // The ignore crate requires a Git repository before applying
             // .gitignore by default. Pi applies ignore files in plain
             // directories too, so only require Git when an ancestor has one.
-            let require_git = has_git_ancestor(&walk_root);
+            let follow_parent_ignores = host_task_checkout.is_none();
+            let require_git = follow_parent_ignores && has_git_ancestor(&walk_root);
             let walker = ignore::WalkBuilder::new(&walk_root)
                 .hidden(false)
                 .git_ignore(true)
-                .git_global(true)
-                .git_exclude(true)
+                .git_global(follow_parent_ignores)
+                .git_exclude(follow_parent_ignores)
                 .ignore(true)
-                .parents(true)
+                .parents(follow_parent_ignores)
                 .require_git(require_git)
                 .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
                 .build();
@@ -1040,7 +1084,7 @@ impl ToolFileSystem for LocalToolFileSystem {
 
     fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String> {
         Box::pin(async move {
-            let path = local_path(path);
+            let path = self.check_read_target(local_path(path))?;
             let bytes = fs::read(&path)
                 .await
                 .with_context(|| format!("read {} as text", path.display()))?;
@@ -1072,6 +1116,35 @@ impl ToolFileSystem for LocalToolFileSystem {
 
 fn local_path(path: &ToolPath) -> PathBuf {
     PathBuf::from(path.as_str())
+}
+
+pub(crate) fn task_path_within_checkout(cwd: &Path, checkout: &Path, input: &str) -> bool {
+    starts_with_native(
+        &normalize_absolute_path(&resolve_path(cwd, input)),
+        checkout,
+    )
+}
+
+fn starts_with_native(path: &Path, root: &Path) -> bool {
+    dunce::simplified(path).starts_with(dunce::simplified(root))
+}
+
+fn ensure_inside_task(path: &Path, checkout: &Path) -> Result<()> {
+    anyhow::ensure!(
+        starts_with_native(path, checkout),
+        "path escapes the Host task checkout: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn checked_task_read(path: &Path, checkout: &Path) -> Result<PathBuf> {
+    ensure_inside_task(path, checkout)?;
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("resolve {}", path.display()))?;
+    ensure_inside_task(&canonical, checkout)?;
+    Ok(canonical)
 }
 
 fn resolve_path(root: &Path, path: &str) -> PathBuf {

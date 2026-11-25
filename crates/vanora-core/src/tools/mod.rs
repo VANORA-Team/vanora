@@ -38,7 +38,7 @@ use crate::{
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog, strip_subagent_catalog},
     tool_command::{SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor},
-    tool_fs::ToolWorkspace,
+    tool_fs::{ToolWorkspace, task_path_within_checkout},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -1977,14 +1977,22 @@ async fn authorize_current(
     }
 
     let permission_call = PermissionCall::new(&call.name, &call.input);
-    let boundary = permission_boundary(call, permissions);
-    if permissions.require_workspace_confinement
-        && matches!(
+    let mut boundary = permission_boundary(call, permissions);
+    if let Some(checkout) = &permissions.host_task_checkout {
+        if boundary == Boundary::OutsideSandbox
+            && classify_tool(&call.name, &call.input) == ToolCapability::FileWrite
+            && let Some(path) = call.input.get("path").and_then(Value::as_str)
+            && task_path_within_checkout(root, checkout, path)
+        {
+            // File tools still verify the canonical path against the checkout before writing.
+            boundary = Boundary::InsideSandbox;
+        }
+        if matches!(
             boundary,
             Boundary::OutsideSandbox | Boundary::SandboxUnavailable
-        )
-    {
-        bail!("Host task commands and file writes must stay within the task workspace");
+        ) {
+            bail!("Host task commands and file writes must stay within the task workspace");
+        }
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
@@ -4308,7 +4316,8 @@ mod tool_alignment_tests {
             rules,
             true,
         );
-        permissions.require_workspace_confinement = true;
+        permissions.host_task_checkout = Some(PathBuf::from("workspace"));
+        assert!(!permissions.tool_file_access().read_outside);
         assert!(!permissions.tool_file_access().write_outside);
         let mut allowed = HashSet::new();
         let cancellation = CancellationToken::new();

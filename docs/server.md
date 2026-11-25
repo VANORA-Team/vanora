@@ -223,10 +223,10 @@ The task tab receives tool approvals. Trusted tasks can read project
 instructions from their private copy. Task sessions disable plugins, MCP and
 LSP processes, which run outside the task command sandbox.
 
-On Linux and macOS, the task shell requires a workspace-write sandbox rooted
-at the private copy. Windows Cores currently offer built-in file tools for
-delegated tasks. Native task commands require broker support for an isolated
-write grant to the task copy.
+Built-in file tools operate within the private copy. On Linux, the task shell
+requires a workspace-write sandbox. Windows and macOS Cores offer built-in
+file tools for delegated tasks. Native task commands on those platforms require
+a sandbox backend that can enforce the task copy's write boundary.
 
 Host-authorized API clients can inspect a destination fingerprint with
 `GET /v2/host-task-version?workspace=...` and the source session's workspace

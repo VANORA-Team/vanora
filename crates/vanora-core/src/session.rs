@@ -217,30 +217,29 @@ pub(crate) fn rebuild_command_executor_for_session(
     sandbox_mode
 }
 
+pub(crate) const HOST_TASK_FILE_TOOLS_ONLY: bool = cfg!(any(windows, target_os = "macos"));
+
 fn build_session_command_executor(
     tool_dir: &Path,
     host_task_checkout: Option<&Path>,
     sandbox_mode: SandboxMode,
 ) -> Arc<dyn ToolCommandExecutor> {
-    #[cfg(windows)]
-    if host_task_checkout.is_some() {
-        // The installed broker may reuse an enclosing write grant for this directory.
+    if HOST_TASK_FILE_TOOLS_ONLY && host_task_checkout.is_some() {
+        // Windows can reuse a containing grant, and macOS lacks a command backend.
         return Arc::new(FileOnlyTaskExecutor);
     }
     build_command_executor(host_task_checkout.unwrap_or(tool_dir), sandbox_mode)
 }
 
-#[cfg(windows)]
 struct FileOnlyTaskExecutor;
 
-#[cfg(windows)]
 impl ToolCommandExecutor for FileOnlyTaskExecutor {
     fn execute(
         &self,
         _request: crate::tool_command::ToolCommandRequest,
     ) -> crate::tool_command::ToolCommandFuture<'_, crate::tool_command::ToolCommandOutput> {
         Box::pin(async {
-            anyhow::bail!("Windows Host tasks require a broker with isolated command write scope")
+            anyhow::bail!("this Host cannot confine native commands to a task checkout")
         })
     }
 }
@@ -258,7 +257,8 @@ impl SessionToolRuntime {
         axes: crate::permissions::PermissionAxes,
         workspace_trusted: bool,
     ) -> Result<Self> {
-        let workspace = ToolWorkspace::local_with_trust(tool_dir, workspace_trusted)?;
+        let workspace =
+            ToolWorkspace::local_for_session(tool_dir, workspace_trusted, host_task_checkout)?;
         let rules = if workspace_trusted {
             PermissionRules::load_project(tool_dir)?
         } else {
@@ -266,11 +266,12 @@ impl SessionToolRuntime {
         };
         let command_executor =
             build_session_command_executor(tool_dir, host_task_checkout, axes.sandbox_mode);
-        let permissions = SessionPermissions::from_axes(
+        let mut permissions = SessionPermissions::from_axes(
             axes,
             rules,
             command_executor.confinement().is_sandboxed(),
         );
+        permissions.host_task_checkout = host_task_checkout.map(Path::to_path_buf);
         let access = permissions.tool_file_access();
         workspace.set_file_access(access.read_outside, access.write_outside);
         Ok(Self {
@@ -1176,7 +1177,9 @@ impl AgentSession {
 
     /// Keep a delegated run's tools in its private checkout.
     pub fn configure_host_task_tools(&mut self) {
-        self.permission.require_workspace_confinement = true;
+        self.permission
+            .host_task_checkout
+            .get_or_insert_with(|| self.tool_dir.clone());
         self.sync_command_executor();
         self.tool_workspace.disable_lsp();
         self.subagent_catalog.clear();
@@ -1185,20 +1188,20 @@ impl AgentSession {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-        if !cfg!(windows) {
+        if !HOST_TASK_FILE_TOOLS_ONLY {
             tools.extend(["bash".to_owned(), "process".to_owned()]);
         }
         self.set_tool_allowlist(tools);
     }
 
-    /// File-only Windows tasks do not need a local command sandbox.
+    /// Delegated file tools work on hosts without a suitable command sandbox.
     pub fn host_task_execution_available(&self) -> bool {
-        cfg!(windows) || self.sandbox_active()
+        HOST_TASK_FILE_TOOLS_ONLY || self.sandbox_active()
     }
 
     /// Whether the session is executing a confined delegated task.
     pub fn is_host_task(&self) -> bool {
-        self.permission.require_workspace_confinement
+        self.permission.host_task_checkout.is_some()
     }
 
     /// Stop completed Host task command sessions before returning file changes.

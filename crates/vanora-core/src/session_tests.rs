@@ -145,8 +145,134 @@ mod session_initialization_tests {
         let tools = session.tool_allowlist.as_ref().context("task tools")?;
         assert!(tools.contains("read"));
         assert!(tools.contains("write"));
-        assert_eq!(tools.contains("bash"), !cfg!(windows));
-        assert_eq!(tools.contains("process"), !cfg!(windows));
+        assert_eq!(
+            tools.contains("bash"),
+            !crate::session::HOST_TASK_FILE_TOOLS_ONLY
+        );
+        assert_eq!(
+            tools.contains("process"),
+            !crate::session::HOST_TASK_FILE_TOOLS_ONLY
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_file_tools_use_the_private_checkout_from_a_nested_directory() -> Result<()> {
+        use crate::{model::ToolCall, tools};
+
+        async fn file_tool(
+            session: &mut AgentSession,
+            name: &str,
+            input: Value,
+        ) -> Result<tools::ToolResult> {
+            let call = ToolCall {
+                id: name.to_owned(),
+                name: name.to_owned(),
+                input,
+                arguments_error: None,
+            };
+            let cancellation = CancellationToken::new();
+            let authorized = tools::authorize(
+                &call,
+                &session.tool_dir,
+                &mut session.permission,
+                None,
+                &mut std::collections::HashSet::new(),
+                &cancellation,
+                None,
+            )
+            .await?;
+            Ok(tools::execute_parallel_tool(
+                authorized,
+                &session.tool_dir,
+                &session.tool_workspace,
+                &session.command_executor,
+                None,
+                None,
+                &session.mcp,
+                &cancellation,
+                None,
+                &mut |_| Ok(()),
+            )
+            .await)
+        }
+
+        let directory = tempfile::tempdir()?;
+        let original = directory.path().join("project");
+        let checkout = original.join(".vanora/host-tasks/task/checkout");
+        let nested = checkout.join("nested");
+        std::fs::create_dir_all(&nested)?;
+        let original_input = original.join("input.txt");
+        std::fs::write(&original_input, "original files")?;
+        std::fs::write(checkout.join("input.txt"), "verified files")?;
+        std::fs::write(nested.join("input.txt"), "nested files")?;
+        let mut config = run_config(&nested);
+        config.sandbox_mode = Some(SandboxMode::WorkspaceWrite);
+        let mut session = AgentSession::new(
+            config
+                .with_session_defaults(SessionDefaults::default())
+                .with_host_task_checkout(&checkout),
+        )?;
+        session.configure_host_task_tools();
+
+        for (path, expected) in [
+            ("input.txt", "nested files"),
+            ("../input.txt", "verified files"),
+        ] {
+            let read = file_tool(&mut session, "read", json!({"path": path})).await?;
+            assert!(!read.is_error, "{}", read.content);
+            assert_eq!(read.content, expected);
+        }
+        let read = file_tool(&mut session, "read", json!({"path": original_input})).await?;
+        assert!(read.is_error, "{}", read.content);
+        assert!(!read.content.contains("original files"));
+        let search = file_tool(
+            &mut session,
+            "grep",
+            json!({"path": "..", "pattern": "verified files"}),
+        )
+        .await?;
+        assert!(!search.is_error, "{}", search.content);
+        assert!(
+            search.content.contains("verified files"),
+            "{}",
+            search.content
+        );
+        let search = file_tool(
+            &mut session,
+            "grep",
+            json!({"path": original, "pattern": "original files"}),
+        )
+        .await?;
+        assert!(search.is_error, "{}", search.content);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&original_input, nested.join("outside.txt"))?;
+            let read = file_tool(&mut session, "read", json!({"path": "outside.txt"})).await?;
+            assert!(read.is_error, "{}", read.content);
+        }
+
+        let sibling = file_tool(
+            &mut session,
+            "write",
+            json!({"path": "../result.txt", "content": "approved result"}),
+        )
+        .await?;
+        assert!(!sibling.is_error, "{}", sibling.content);
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("result.txt"))?,
+            "approved result"
+        );
+        assert!(
+            file_tool(
+                &mut session,
+                "write",
+                json!({"path": original_input, "content": "overwritten"}),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(original_input)?, "original files");
         Ok(())
     }
 
