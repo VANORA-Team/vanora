@@ -67,3 +67,11 @@ CI accepts the same identity as an Actions variable when the runner's keychain a
 ## Verification
 
 `cargo test -p vanora-protocol -p vanora-computer-use --locked` runs the protocol, session, framing, capture pipeline, and cancellation tests. The ignored Xvfb tests create private displays and exercise true window capture and input. On a graphical Mac login, grant Screen Recording and Accessibility to the unpacked helper and run `bash crates/vanora-computer-use/src/macos/smoke.sh /path/to/install` from the repository root. It verifies the signature and runs the installed CLI with its bundled helper before exercising native capture and input. On an unlocked Windows test VM, the ignored `captures_and_types_into_a_native_window` test checks real frame changes after typing, drag endpoints in physical screen coordinates, and both wheel axes.
+
+To exercise the unpacked CLI and its private helper connection on X11, macOS, or Windows, open a visible test window with a unique title and contrasting content on a dedicated desktop. Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed `vanora` or `vanora.exe` path and `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title. For a private X11 display, set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` to its display number, such as `:91`. On macOS, leave `VANORA_MACOS_DESKTOP_HELPER` unset so the installed CLI finds its bundled helper.
+
+```sh
+cargo test -p vanora-core --lib --locked installed_desktop_helper_observes_the_selected_window -- --ignored
+```
+
+The test checks the installed diagnostics, captures and decodes a PNG of the selected window, verifies the observation grant refuses an action batch, and waits for the helper to release the desktop so another process can acquire it. Wayland uses the portal's native source picker for window selection.

@@ -15,6 +15,9 @@ use vanora_protocol::computer_use::{
 
 use crate::{CancellationToken, DesktopLaunch};
 
+#[cfg(test)]
+mod installed_tests;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
