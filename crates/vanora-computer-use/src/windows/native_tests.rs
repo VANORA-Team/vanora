@@ -17,8 +17,8 @@ use windows::{
         Graphics::{
             Dwm::DwmFlush,
             Gdi::{
-                BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-                MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, PAINTSTRUCT, UpdateWindow,
+                BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint,
+                EnumDisplayMonitors, FillRect, HDC, HMONITOR, PAINTSTRUCT, UpdateWindow,
             },
         },
         System::LibraryLoader::GetModuleHandleW,
@@ -27,16 +27,16 @@ use windows::{
             WindowsAndMessaging::{
                 BN_CLICKED, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 DispatchMessageW, ES_PASSWORD, GetClientRect, GetForegroundWindow, GetWindowTextW,
-                HMENU, IsIconic, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_MINIMIZE,
-                SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-                SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW,
-                WS_CHILD, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+                HMENU, IsIconic, MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PeekMessageW,
+                RegisterClassW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+                SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+                UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
             },
         },
     },
-    core::{HSTRING, PCWSTR, w},
+    core::{BOOL, HSTRING, PCWSTR, w},
 };
 
 use super::{Input, PhysicalPixels, TargetKind, connect, from_wide, monitor_info};
@@ -44,6 +44,7 @@ use crate::{DesktopSession, Modifier, Point};
 
 static NATIVE_DESKTOP: Mutex<()> = Mutex::new(());
 const SHORTCUT_LABEL: &str = "Vanora Ctrl+F2 received";
+const COORDINATE_FIXTURE_INSET: i32 = 32;
 
 thread_local! {
     static FIXTURE_INVOKE: RefCell<Option<(HWND, mpsc::Sender<()>)>> =
@@ -420,6 +421,65 @@ fn focus_fixture(window: HWND) -> Result<()> {
     Ok(())
 }
 
+fn coordinate_fixture_work_area(areas: impl IntoIterator<Item = (RECT, bool)>) -> Option<RECT> {
+    areas
+        .into_iter()
+        .filter(|(area, _)| area.right - area.left >= 608 && area.bottom - area.top >= 320)
+        .max_by_key(|(area, primary)| {
+            let negative =
+                area.left < -COORDINATE_FIXTURE_INSET || area.top < -COORDINATE_FIXTURE_INSET;
+            (negative, *primary)
+        })
+        .map(|(area, _)| area)
+}
+
+#[test]
+fn coordinate_fixture_prefers_a_usable_negative_origin() {
+    let primary = RECT {
+        left: 0,
+        top: 0,
+        right: 608,
+        bottom: 320,
+    };
+    let left = RECT {
+        left: -640,
+        right: 0,
+        ..primary
+    };
+    let upper = RECT {
+        top: -320,
+        bottom: 0,
+        ..primary
+    };
+    let too_small = RECT { left: -607, ..left };
+    let right = RECT {
+        left: 608,
+        right: 1216,
+        ..primary
+    };
+    assert_eq!(
+        coordinate_fixture_work_area([(primary, true)]),
+        Some(primary)
+    );
+    assert_eq!(
+        coordinate_fixture_work_area([(primary, true), (left, false)]),
+        Some(left)
+    );
+    assert_eq!(
+        coordinate_fixture_work_area([(upper, false), (primary, true)]),
+        Some(upper)
+    );
+    assert_eq!(
+        coordinate_fixture_work_area([(too_small, false), (right, false), (primary, true)]),
+        Some(primary)
+    );
+    assert_eq!(
+        coordinate_fixture_work_area([(too_small, true), (right, false)]),
+        Some(right)
+    );
+    assert_eq!(coordinate_fixture_work_area([(too_small, false)]), None);
+}
+
 fn run_marker_fixture(
     title: &str,
     ready: mpsc::SyncSender<(usize, usize, POINT)>,
@@ -427,16 +487,22 @@ fn run_marker_fixture(
     pointer_messages: mpsc::Sender<PointerEvent>,
 ) -> Result<()> {
     let _dpi = PhysicalPixels::enter()?;
-    let main = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
-    let work = monitor_info(main)?.monitorInfo.rcWork;
-    ensure!(
-        work.right - work.left >= 608 && work.bottom - work.top >= 320,
-        "native coordinate fixture needs a primary work area of at least 608×320 pixels"
-    );
+    let mut work_areas: Vec<(RECT, bool)> = Vec::new();
+    let data = LPARAM(std::ptr::from_mut(&mut work_areas) as isize);
+    unsafe { EnumDisplayMonitors(None, None, Some(collect_work_area), data) }
+        .ok()
+        .context("enumerate fixture monitor work areas")?;
+    let work = coordinate_fixture_work_area(work_areas).context(
+        "native coordinate fixture needs a monitor work area of at least 608×320 pixels",
+    )?;
     let origin = POINT {
-        x: work.left + 32,
-        y: work.top + 32,
+        x: work.left + COORDINATE_FIXTURE_INSET,
+        y: work.top + COORDINATE_FIXTURE_INSET,
     };
+    eprintln!(
+        "Windows coordinate fixture screen origin ({}, {})",
+        origin.x, origin.y
+    );
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
     let class = w!("VanoraCoordinateFixtureWindow");
     let window_class = WNDCLASSW {
@@ -496,6 +562,21 @@ fn run_marker_fixture(
         DestroyWindow(window)?;
     }
     unsafe { UnregisterClassW(class, Some(instance)) }.context("unregister the coordinate fixture")
+}
+
+unsafe extern "system" fn collect_work_area(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    if let Ok(info) = monitor_info(monitor) {
+        // EnumDisplayMonitors calls back synchronously while the fixture's vector is live.
+        let work_areas = unsafe { &mut *(data.0 as *mut Vec<(RECT, bool)>) };
+        let monitor = info.monitorInfo;
+        work_areas.push((monitor.rcWork, monitor.dwFlags & MONITORINFOF_PRIMARY != 0));
+    }
+    BOOL(1)
 }
 
 unsafe extern "system" fn marker_window_proc(
