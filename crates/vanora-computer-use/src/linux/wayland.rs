@@ -50,7 +50,7 @@ pub(super) struct WaylandBackend {
     revision: u64,
     video_direction: &'static str,
     pointer_primed: bool,
-    keyboard_primed: bool,
+    keyboard_needs_priming: bool,
     held_buttons: Vec<i32>,
     held_keys: Vec<i32>,
 }
@@ -74,7 +74,7 @@ impl WaylandBackend {
             revision: 0,
             video_direction,
             pointer_primed: false,
-            keyboard_primed: false,
+            keyboard_needs_priming: false,
             held_buttons: Vec::new(),
             held_keys: Vec::new(),
         })
@@ -182,17 +182,17 @@ impl WaylandBackend {
         duration: Duration,
         cancelled: &AtomicBool,
     ) -> Result<()> {
-        if !self.keyboard_primed {
+        if self.keyboard_needs_priming {
             check_cancelled(cancelled)?;
-            // Some compositors create the virtual keyboard on the first press. XKB NoSymbol
-            // lets the seat announce that device before the first real keystroke.
+            // GNOME creates the virtual keyboard on the first press and discards XKB NoSymbol.
+            // The seat can announce the new device before the first real keystroke.
             self.notify(Notification::Key {
                 symbol: NO_KEYSYM,
                 pressed: true,
             })?;
             wait(INPUT_SETTLE, cancelled)?;
             self.check_output_before_input(Delivery::NotSent)?;
-            self.keyboard_primed = true;
+            self.keyboard_needs_priming = false;
         }
         let keys = || modifiers.iter().copied().chain(std::iter::once(symbol));
         for key in keys() {
@@ -362,6 +362,12 @@ impl Backend for WaylandBackend {
             return Err(error);
         }
         self.output_guard = guard;
+        self.keyboard_needs_priming = control
+            && env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+                desktop
+                    .split(':')
+                    .any(|name| name.eq_ignore_ascii_case("GNOME"))
+            });
         self.session = Some(source);
         Ok(())
     }
@@ -480,7 +486,7 @@ impl Backend for WaylandBackend {
         self.frame = None;
         self.output_guard = None;
         self.pointer_primed = false;
-        self.keyboard_primed = false;
+        self.keyboard_needs_priming = false;
         if let Some(session) = self.session.take() {
             let closed = self.runtime.block_on(session.close(&self.connection));
             self.held_buttons.clear();
