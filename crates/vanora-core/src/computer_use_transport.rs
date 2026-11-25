@@ -81,6 +81,7 @@ impl Transport {
         if let Some(DesktopLaunch::X11 {
             display,
             xauthority,
+            accessibility_bus,
         }) = desktop
         {
             ensure!(
@@ -111,9 +112,13 @@ impl Transport {
             helper
                 .env("DISPLAY", display)
                 .env("XAUTHORITY", xauthority)
+                .env_remove("VANORA_COMPUTER_USE_X11_A11Y_BUS")
                 .env_remove("WAYLAND_DISPLAY")
                 .env_remove("WAYLAND_SOCKET")
                 .env_remove("XDG_SESSION_TYPE");
+            if let Some(bus) = accessibility_bus {
+                helper.env("VANORA_COMPUTER_USE_X11_A11Y_BUS", bus);
+            }
         }
         let mut child = helper
             .args(args)
@@ -475,6 +480,35 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("connection is closed"));
+        }
+
+        #[tokio::test]
+        async fn isolated_x11_helper_receives_the_configured_accessibility_bus() -> Result<()> {
+            let hello = serde_json::to_string(&HelperResponse {
+                id: 1,
+                reply: HelperReply::Hello {
+                    version: PROTOCOL_VERSION,
+                },
+            })?;
+            let (directory, path) = helper_script(&format!(
+                "test \"$DISPLAY\" = ':91'\n\
+                 test \"$VANORA_COMPUTER_USE_X11_A11Y_BUS\" = 'unix:path=/tmp/fixture-a11y-bus'\n\
+                 IFS= read -r hello\n\
+                 printf '%s\\n' '{hello}'"
+            ));
+            let desktop = DesktopLaunch::X11 {
+                display: ":91".into(),
+                xauthority: directory.path().join("Xauthority"),
+                accessibility_bus: Some("unix:path=/tmp/fixture-a11y-bus".into()),
+            };
+            Transport::start_with_desktop(
+                Path::new("/bin/sh"),
+                &[path.into_os_string()],
+                &CancellationToken::new(),
+                Some(&desktop),
+            )
+            .await?;
+            Ok(())
         }
 
         #[tokio::test]

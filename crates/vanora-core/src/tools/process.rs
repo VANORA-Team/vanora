@@ -324,11 +324,12 @@ mod tests {
         let launch = DesktopLaunch::X11 {
             display: ":91".to_owned(),
             xauthority: workspace.path().join("Xauthority"),
+            accessibility_bus: Some("unix:path=/tmp/fixture-a11y-bus".into()),
         };
         let input = json!({
             "action": "start",
             "desktopSessionId": "granted",
-            "command": "printf '%s|%s' \"$DISPLAY\" \"$XAUTHORITY\""
+            "command": "printf '%s|%s|%s' \"$DISPLAY\" \"$XAUTHORITY\" \"$AT_SPI_BUS_ADDRESS\""
         });
         let result = run_process_with_desktop(
             &input,
@@ -341,7 +342,7 @@ mod tests {
         )
         .await?;
         assert!(result.content.contains(&format!(
-            ":91|{}",
+            ":91|{}|unix:path=/tmp/fixture-a11y-bus",
             workspace.path().join("Xauthority").display()
         )));
 

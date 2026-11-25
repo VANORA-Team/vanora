@@ -26,6 +26,8 @@ Create `~/.vanora/computer-use.json` on the execution host. The user's configura
 
 `control` defaults to `false`. With control enabled, the model can open the desktop, use `process.start` with its returned `desktopSessionId`, and navigate the application by taking screenshots and sending actions. The helper and subprocess use the same configured X11 display and authority. On a dedicated macOS or Windows graphical test login, use `"launch": {"kind": "current_session"}` to launch the app in that login.
 
+If the dedicated X11 desktop has its own AT-SPI bus, set `launch.accessibilityBus` to its single local Unix address, such as `unix:path=/path/to/test-display/at-spi-bus`. Vanora passes the address to the helper and sets `AT_SPI_BUS_ADDRESS` for applications launched through that desktop grant. Configure a bus belonging to the dedicated test session.
+
 A `process.start` launch still goes through command permission checks. If the configured shell sandbox keeps the test display socket or desktop out of reach, the launch requires an explicitly authorized command outside that shell sandbox. Run untrusted test projects in a dedicated test account or VM so this access remains within the test environment. When a grant ends, Vanora releases input and terminates still-running process sessions it started through that grant. [Shell sandbox](sandbox.md)
 
 ## Share a local desktop source

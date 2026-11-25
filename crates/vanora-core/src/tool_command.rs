@@ -131,7 +131,34 @@ pub enum DesktopLaunch {
     X11 {
         display: String,
         xauthority: PathBuf,
+        #[serde(
+            rename = "accessibilityBus",
+            default,
+            deserialize_with = "local_accessibility_bus"
+        )]
+        accessibility_bus: Option<String>,
     },
+}
+
+fn local_accessibility_bus<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::{Deserialize, de::Error};
+
+    let value = Option::<String>::deserialize(deserializer)?;
+    if let Some(address) = &value {
+        let local = address.starts_with("unix:path=/")
+            || address
+                .strip_prefix("unix:abstract=")
+                .is_some_and(|name| !name.is_empty() && !name.starts_with(','));
+        if !local || address.contains(';') || address.chars().any(char::is_control) {
+            return Err(D::Error::custom(
+                "accessibilityBus must be one local Unix socket address",
+            ));
+        }
+    }
+    Ok(value)
 }
 
 /// Status of a persistent command session.
@@ -492,6 +519,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     DesktopLaunch::X11 {
                         display,
                         xauthority,
+                        accessibility_bus,
                     },
                     _,
                 )) = desktop
@@ -499,6 +527,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     command
                         .env("DISPLAY", display)
                         .env("XAUTHORITY", xauthority);
+                    if let Some(bus) = accessibility_bus {
+                        command.env("AT_SPI_BUS_ADDRESS", bus);
+                    }
                     command
                         .env_remove("WAYLAND_DISPLAY")
                         .env_remove("WAYLAND_SOCKET")
@@ -692,12 +723,16 @@ impl LocalToolCommandExecutor {
                 DesktopLaunch::X11 {
                     display,
                     xauthority,
+                    accessibility_bus,
                 },
                 _,
             )) = desktop
             {
                 command.env("DISPLAY", display);
                 command.env("XAUTHORITY", xauthority);
+                if let Some(bus) = accessibility_bus {
+                    command.env("AT_SPI_BUS_ADDRESS", bus);
+                }
                 command.env_remove("WAYLAND_DISPLAY");
                 command.env_remove("WAYLAND_SOCKET");
                 command.env_remove("XDG_SESSION_TYPE");
@@ -1993,6 +2028,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn x11_accessibility_bus_requires_a_single_local_endpoint() {
+        for (address, accepted) in [
+            (
+                "unix:path=/tmp/test-bus,guid=0123456789abcdef0123456789abcdef",
+                true,
+            ),
+            ("unix:abstract=/tmp/test-bus", true),
+            ("unix:path=test-bus", false),
+            ("unix:abstract=", false),
+            (
+                "unix:path=/tmp/test-bus;tcp:host=example.org,port=1234",
+                false,
+            ),
+            ("tcp:host=example.org,port=1234", false),
+        ] {
+            let launch = serde_json::from_value::<DesktopLaunch>(serde_json::json!({
+                "kind": "x11",
+                "display": ":91",
+                "xauthority": "/tmp/Xauthority",
+                "accessibilityBus": address,
+            }));
+            assert_eq!(launch.is_ok(), accepted, "{address}");
+        }
+    }
+
+    #[test]
     fn cursor_queries_are_taken_out_and_counted_across_reads() {
         let mut filter = CursorQueryFilter::default();
         assert_eq!(filter.push(b"\x1b[6nready"), (b"ready".to_vec(), 1));
@@ -2121,6 +2182,7 @@ mod tests {
         let desktop = DesktopLaunch::X11 {
             display: ":91".to_owned(),
             xauthority: directory.path().join("Xauthority"),
+            accessibility_bus: None,
         };
         let lease = CancellationToken::new();
         let mut snapshot = executor

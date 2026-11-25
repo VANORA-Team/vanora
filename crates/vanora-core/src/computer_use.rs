@@ -219,6 +219,7 @@ impl DesktopTool {
             DesktopLaunch::X11 {
                 display,
                 xauthority,
+                ..
             } if cfg!(target_os = "linux")
                 && display
                     .strip_prefix(':')
