@@ -372,6 +372,8 @@ pub enum ToolCapability {
     Subagent,
     /// MCP server tool.
     Mcp,
+    /// Access governed by a separately authorized desktop lease.
+    Desktop,
     /// Anything unclassified; treated as the most dangerous capability.
     Other,
 }
@@ -398,6 +400,10 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         "write" | "edit" => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
         "web_fetch" | "web_search" => ToolCapability::ReadOnly,
+        "computer_use" => match input_action(input) {
+            Some("status" | "close") => ToolCapability::State,
+            _ => ToolCapability::Desktop,
+        },
         "process" => match input_action(input) {
             Some("read" | "status") => ToolCapability::ReadOnly,
             _ => ToolCapability::Shell,
@@ -1450,6 +1456,7 @@ pub(crate) fn decide_with_approval_kind(
             ToolCapability::FileWrite
             | ToolCapability::Subagent
             | ToolCapability::Mcp
+            | ToolCapability::Desktop
             | ToolCapability::Other => {
                 return Decision::deny("plan mode only allows read-only tools");
             }
@@ -1461,6 +1468,12 @@ pub(crate) fn decide_with_approval_kind(
     if context.axes.sandbox_mode == SandboxMode::ReadOnly && capability == ToolCapability::FileWrite
     {
         return Decision::deny("the read-only sandbox denies file writes");
+    }
+    if context.axes.sandbox_mode == SandboxMode::ReadOnly
+        && capability == ToolCapability::Desktop
+        && (input_action(call.input) == Some("act") || call.input["access"] == "control")
+    {
+        return Decision::deny("the read-only session denies desktop input");
     }
 
     if let Some(rule) = context.rules.ask_match(call) {
@@ -1495,6 +1508,9 @@ pub(crate) fn decide_with_approval_kind(
 
     if matches!(capability, ToolCapability::ReadOnly | ToolCapability::State) {
         return Decision::allow("read-only tool");
+    }
+    if capability == ToolCapability::Desktop {
+        return Decision::allow("the desktop runtime checks the configured lease");
     }
 
     if context.axes.sandbox_mode == SandboxMode::DangerFullAccess {

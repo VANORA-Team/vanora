@@ -850,6 +850,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) tool_workspace: &'a ToolWorkspace,
     pub(crate) command_executor: &'a Arc<dyn ToolCommandExecutor>,
     pub(crate) permissions: &'a mut SessionPermissions,
+    pub(crate) computer_use: Option<&'a crate::ComputerUseControl>,
     pub(crate) reviewer: Option<&'a dyn AutoReviewer>,
     pub(crate) tool_execution_mode: ToolExecutionMode,
     pub(crate) interaction: Option<&'a InteractionClient>,
@@ -953,6 +954,7 @@ pub(crate) async fn run_prompt(
     let mut persist_retry_exclusion =
         |_message_index: usize, _reason: &str| -> Result<()> { Ok(()) };
     let context = PromptRunContext {
+        computer_use: None,
         provider,
         messages,
         tool_dir,
@@ -1047,6 +1049,7 @@ async fn run_prompt_inner(
     callbacks: PromptRunCallbacks<'_>,
 ) -> Result<RunPromptOutcome> {
     let PromptRunContext {
+        computer_use,
         provider,
         messages,
         tool_dir,
@@ -1120,6 +1123,34 @@ async fn run_prompt_inner(
         subagent_config.codemode_inline_budget,
         session_search.is_some(),
     )?;
+    let mut desktop = if allowed_tools.is_none() && !permissions.plan.is_active() {
+        computer_use
+            .and_then(|control| {
+                crate::computer_use::DesktopTool::for_workspace(tool_dir, control.clone())
+                    .ok()
+                    .flatten()
+            })
+            .filter(|_| {
+                let (provider_id, _, model_id) = provider.history_identity();
+                crate::model_selection::model_record_for_identity(provider_id, model_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|model| {
+                        model
+                            .capabilities
+                            .input_modalities
+                            .iter()
+                            .any(|input| input == "image")
+                    })
+            })
+    } else {
+        None
+    };
+    if let Some(desktop) = &desktop {
+        tool_specs.retain(|tool| tool.name != crate::computer_use::TOOL_NAME);
+        tool_specs.push(desktop.definition());
+    }
+    let mut desktop_observation: Option<(String, crate::model::PiImageContent)> = None;
     if permissions.host_task_checkout.is_some()
         && let Some(ask) = tool_specs.iter_mut().find(|tool| tool.name == "ask")
     {
@@ -1279,7 +1310,16 @@ async fn run_prompt_inner(
                 retry_excluded_messages,
             )
         });
-        let context_messages = request_view.request_messages(messages);
+        let mut context_messages = request_view.request_messages(messages);
+        if desktop.as_ref().is_some_and(crate::computer_use::DesktopTool::is_active)
+            && let Some((id, image)) = &desktop_observation
+            && let Some(index) = context_messages.iter().rposition(|message| {
+                matches!(message, Message::ToolResult { id: result_id, replay: Some(_), .. } if result_id == id)
+            })
+            && let Message::ToolResult { replay: Some(result), .. } = &mut context_messages.to_mut()[index]
+        {
+            result.content.push(PiInputContent::Image(image.clone()));
+        }
 
         // Freeze the schema set for this model response. A `tool_search` call
         // can load tools for the next request, not the current call batch.
@@ -1312,6 +1352,7 @@ async fn run_prompt_inner(
         let first_token_at = Mutex::new(None::<Instant>);
         let request_started = Instant::now();
         let retry_response = RetryResponseObserver::default();
+        let mut desktop_stream_blocks = HashSet::new();
         if pending_mid_convo.is_none() {
             pending_mid_convo = mid_convo_updates(mid_convo_state, system_prompt, &tool_specs);
         }
@@ -1393,6 +1434,43 @@ async fn run_prompt_inner(
                 {
                     return Err(anyhow::anyhow!("agent event sink already failed"));
                 }
+                let event = match event {
+                    AssistantStreamEvent::ToolCallStart {
+                        content_index,
+                        id,
+                        name,
+                        ..
+                    } if name == crate::computer_use::TOOL_NAME => {
+                        desktop_stream_blocks.insert(content_index);
+                        AssistantStreamEvent::ToolCallStart {
+                            content_index,
+                            id,
+                            name,
+                            arguments: String::new(),
+                        }
+                    }
+                    AssistantStreamEvent::ToolCallDelta { content_index, .. }
+                        if desktop_stream_blocks.contains(&content_index) =>
+                    {
+                        return Ok(());
+                    }
+                    AssistantStreamEvent::ToolCallEnd {
+                        content_index,
+                        id,
+                        name,
+                        arguments,
+                        ..
+                    } if name == crate::computer_use::TOOL_NAME => {
+                        AssistantStreamEvent::ToolCallEnd {
+                            content_index,
+                            id,
+                            name,
+                            arguments: crate::computer_use::redact_input(&arguments),
+                            arguments_error: None,
+                        }
+                    }
+                    event => event,
+                };
                 let result = (sink_ref
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner))(
@@ -1521,6 +1599,7 @@ async fn run_prompt_inner(
             assistant_timestamp,
             Some(duration.as_millis().min(u128::from(u64::MAX)) as u64),
         );
+        crate::computer_use::redact_assistant_message(&mut assistant_message);
         if let (
             Message::Assistant {
                 replay: Some(replay),
@@ -1960,11 +2039,12 @@ async fn run_prompt_inner(
                     return Ok(RunPromptOutcome::Completed(true));
                 }
 
+                let (input, arguments_error) = crate::computer_use::recorded_call(call);
                 sink(AgentEvent::ToolCallStart {
                     id: call.id.clone(),
                     name: call.name.clone(),
-                    input: call.input.clone(),
-                    arguments_error: call.arguments_error.clone(),
+                    input,
+                    arguments_error,
                 })?;
                 let content = format!(
                     "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
@@ -2058,11 +2138,12 @@ async fn run_prompt_inner(
                     return Ok(RunPromptOutcome::Completed(true));
                 }
 
+                let (input, arguments_error) = crate::computer_use::recorded_call(call);
                 sink(AgentEvent::ToolCallStart {
                     id: call.id.clone(),
                     name: call.name.clone(),
-                    input: call.input.clone(),
-                    arguments_error: call.arguments_error.clone(),
+                    input,
+                    arguments_error,
                 })?;
 
                 if !request_tool_names.contains(&call.name) {
@@ -2086,6 +2167,11 @@ async fn run_prompt_inner(
                 }
 
                 if let Some(content) = call.arguments_error_message() {
+                    let content = if call.name == crate::computer_use::TOOL_NAME {
+                        "Invalid arguments for computer_use.".to_owned()
+                    } else {
+                        content
+                    };
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
                         name: call.name.clone(),
@@ -2100,6 +2186,67 @@ async fn run_prompt_inner(
                         persist,
                         sink,
                     )?;
+                    tool_result_values.push(value);
+                    continue;
+                }
+
+                if call.name == crate::computer_use::TOOL_NAME
+                    && let Some(desktop) = desktop.as_mut()
+                {
+                    use vanora_protocol::computer_use::{ErrorCode, Failure, Reply};
+
+                    let started_at = Instant::now();
+                    let reply = match tools::authorize(
+                        call,
+                        tool_dir,
+                        permissions,
+                        interaction,
+                        session_allowed_tools,
+                        cancellation,
+                        reviewer,
+                    )
+                    .await
+                    {
+                        Ok(authorized) => {
+                            desktop
+                                .execute(
+                                    &authorized.call().input,
+                                    cancellation,
+                                    interaction,
+                                    provider.model_image_resize(),
+                                )
+                                .await
+                        }
+                        Err(error) => Reply::Error {
+                            error: Failure::new(ErrorCode::PermissionDenied, error.to_string()),
+                        },
+                    };
+                    let (details, image, is_error) = crate::computer_use::split_reply(reply)?;
+                    if let Some(image) = image {
+                        desktop_observation = Some((call.id.clone(), image));
+                    } else if call.input["action"] == "close" {
+                        desktop_observation = None;
+                    }
+                    let duration_ms =
+                        Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                    goal.record_usage(0, started_at.elapsed().as_secs());
+                    let content = details.to_string();
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: content.clone(),
+                        is_error,
+                        details: Some(details.clone()),
+                        duration_ms,
+                    })?;
+                    let message = tool_result_message_with_details(
+                        call,
+                        content,
+                        is_error,
+                        duration_ms,
+                        details,
+                    );
+                    let value = append_tool_result_message(messages, message, persist, sink)?;
                     tool_result_values.push(value);
                     continue;
                 }
@@ -3158,11 +3305,12 @@ where
         };
 
         if index != first_unfinished || !first_was_started {
+            let (input, arguments_error) = crate::computer_use::recorded_call(call);
             sink(AgentEvent::ToolCallStart {
                 id: call.id.clone(),
                 name: call.name.clone(),
-                input: call.input.clone(),
-                arguments_error: call.arguments_error.clone(),
+                input,
+                arguments_error,
             })?;
         }
         let duration_ms = (index == first_unfinished)

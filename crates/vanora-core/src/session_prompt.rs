@@ -678,6 +678,7 @@ impl AgentSession {
                         tool_workspace,
                         command_executor,
                         permissions: permission,
+                        computer_use: Some(&self.computer_use),
                         reviewer: Some(&reviewer),
                         tool_execution_mode: *tool_execution_mode,
                         interaction: interaction.as_ref(),

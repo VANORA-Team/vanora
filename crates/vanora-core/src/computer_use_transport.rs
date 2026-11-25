@@ -1,0 +1,414 @@
+//! The private stdio connection between the agent and its desktop helper.
+
+use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::timeout,
+};
+use vanora_protocol::computer_use::{
+    HelperCommand, HelperReply, HelperRequest, HelperResponse, MAX_RECORD_BYTES, PROTOCOL_VERSION,
+    Request, framing::FramedWriter,
+};
+
+use crate::CancellationToken;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(750);
+
+pub(crate) struct Transport {
+    connection: Option<Connection>,
+    next_id: u64,
+}
+
+struct Connection {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // EOF tells the helper to cancel active operations and release held input.
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                if !matches!(timeout(SHUTDOWN_TIMEOUT, child.wait()).await, Ok(Ok(_))) {
+                    let _ = child.kill().await;
+                }
+            });
+        }
+    }
+}
+
+impl Transport {
+    pub(crate) async fn start(
+        path: &Path,
+        args: &[OsString],
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        ensure!(!cancellation.is_cancelled(), "cancelled");
+        ensure!(path.is_absolute(), "desktop helper path must be absolute");
+        let executable = path
+            .canonicalize()
+            .context("resolve desktop helper executable")?;
+        let directory = executable
+            .parent()
+            .context("desktop helper must be a file")?;
+        let mut child = Command::new(&executable)
+            .args(args)
+            .current_dir(directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Terminal output is reserved for the active frontend.
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("start desktop helper process")?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("desktop helper stdin unavailable")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("desktop helper stdout unavailable")?;
+        let mut transport = Self {
+            connection: Some(Connection {
+                child: Some(child),
+                stdin: Some(stdin),
+                stdout: BufReader::new(stdout),
+            }),
+            next_id: 1,
+        };
+        let reply = transport
+            .request(
+                HelperCommand::Hello {
+                    version: PROTOCOL_VERSION,
+                },
+                cancellation,
+            )
+            .await?;
+        match reply {
+            HelperReply::Hello { version } if version == PROTOCOL_VERSION => Ok(transport),
+            HelperReply::Hello { version } => {
+                bail!("unsupported desktop helper protocol version {version}")
+            }
+            _ => bail!("desktop helper rejected the protocol handshake"),
+        }
+    }
+
+    pub(crate) async fn request(
+        &mut self,
+        command: HelperCommand,
+        cancellation: &CancellationToken,
+    ) -> Result<HelperReply> {
+        ensure!(!cancellation.is_cancelled(), "cancelled");
+        let (expected, cancel_session, request_timeout) = match &command {
+            HelperCommand::Hello { .. } => (ExpectedReply::Hello, None, HANDSHAKE_TIMEOUT),
+            HelperCommand::AvailableTargets => (ExpectedReply::Targets, None, REQUEST_TIMEOUT),
+            HelperCommand::Execute { request } => (
+                ExpectedReply::Result,
+                request.desktop_session_id().map(str::to_owned),
+                REQUEST_TIMEOUT,
+            ),
+            HelperCommand::Open { grant } => (
+                ExpectedReply::Result,
+                Some(grant.desktop_session_id.clone()),
+                OPEN_TIMEOUT,
+            ),
+            HelperCommand::Cancel { .. } => (ExpectedReply::Result, None, REQUEST_TIMEOUT),
+        };
+        let may_send_input = matches!(
+            &command,
+            HelperCommand::Execute {
+                request: Request::Act { .. }
+            }
+        );
+        let id = self.allocate_id()?;
+        let record = encode(&HelperRequest { id, command })?;
+
+        // Keep exclusive ownership for the whole exchange. Dropping its future can leave a
+        // partial record or a submitted action, so the connection must then be closed.
+        let mut connection = self
+            .connection
+            .take()
+            .context("desktop helper connection is closed")?;
+        let mut started = false;
+        let mut written = false;
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(anyhow!("cancelled")),
+            result = timeout(request_timeout, async {
+                started = true;
+                connection.write(&record).await?;
+                written = true;
+                connection.read_reply(id, expected).await
+            }) => result.unwrap_or_else(|_| Err(anyhow!("desktop helper request timed out"))),
+        };
+        match result {
+            Ok(reply) => {
+                self.connection = Some(connection);
+                Ok(reply)
+            }
+            Err(error) => {
+                if written && let Some(desktop_session_id) = cancel_session {
+                    let _ = timeout(CANCEL_WRITE_TIMEOUT, async {
+                        let id = self.allocate_id()?;
+                        let command = HelperCommand::Cancel { desktop_session_id };
+                        connection
+                            .write(&encode(&HelperRequest { id, command })?)
+                            .await
+                    })
+                    .await;
+                }
+                if may_send_input && started {
+                    return Err(error.context("delivery_unknown"));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn allocate_id(&mut self) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .context("desktop helper request IDs exhausted")?;
+        Ok(id)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedReply {
+    Hello,
+    Targets,
+    Result,
+}
+
+impl Connection {
+    async fn write(&mut self, record: &[u8]) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .context("desktop helper stdin was closed")?;
+        stdin
+            .write_all(record)
+            .await
+            .context("write desktop helper request")?;
+        stdin.flush().await.context("flush desktop helper request")
+    }
+
+    async fn read_reply(&mut self, id: u64, expected: ExpectedReply) -> Result<HelperReply> {
+        let record = read_record(&mut self.stdout, MAX_RECORD_BYTES).await?;
+        let response = serde_json::from_slice::<HelperResponse>(&record)
+            .map_err(|_| anyhow!("invalid desktop helper response"))?;
+        ensure!(
+            response.id == id,
+            "desktop helper response ID did not match the request"
+        );
+        ensure!(
+            matches!(
+                (expected, &response.reply),
+                (_, HelperReply::Error { .. })
+                    | (ExpectedReply::Hello, HelperReply::Hello { .. })
+                    | (ExpectedReply::Targets, HelperReply::Targets { .. })
+                    | (ExpectedReply::Result, HelperReply::Result { .. })
+            ),
+            "desktop helper returned the wrong reply kind"
+        );
+        Ok(response.reply)
+    }
+}
+
+fn encode(request: &HelperRequest) -> Result<Vec<u8>> {
+    let mut record = Vec::new();
+    FramedWriter::new(&mut record)
+        .write(request)
+        .context("encode desktop helper request")?;
+    Ok(record)
+}
+
+async fn read_record<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> Result<Vec<u8>> {
+    let mut record = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .context("read desktop helper response")?;
+        ensure!(
+            !available.is_empty(),
+            "desktop helper closed stdout before a complete response"
+        );
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let length = newline.unwrap_or(available.len());
+        ensure!(
+            record.len().saturating_add(length) <= limit,
+            "desktop helper response exceeds the record limit"
+        );
+        record.extend_from_slice(&available[..length]);
+        reader.consume(length + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(record);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn framing_bounds_the_record_without_counting_its_delimiter() {
+        let mut reader = BufReader::with_capacity(3, b"1234\nabc\r\n12345\n".as_slice());
+        assert_eq!(read_record(&mut reader, 4).await.unwrap(), b"1234");
+        assert_eq!(read_record(&mut reader, 4).await.unwrap(), b"abc\r");
+        let error = read_record(&mut reader, 4).await.unwrap_err();
+        assert!(error.to_string().contains("exceeds the record limit"));
+    }
+
+    #[tokio::test]
+    async fn framing_rejects_a_partial_record_at_eof() {
+        let mut reader = BufReader::with_capacity(2, b"123".as_slice());
+        let error = read_record(&mut reader, 4).await.unwrap_err();
+        assert!(error.to_string().contains("before a complete response"));
+    }
+
+    #[cfg(unix)]
+    mod process {
+        use super::*;
+        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+        use vanora_protocol::computer_use::Action;
+
+        fn fixture(script: &str) -> (tempfile::TempDir, PathBuf) {
+            let directory = tempfile::tempdir().unwrap();
+            let executable = directory.path().join("desktop-helper");
+            let hello = serde_json::to_string(&HelperResponse {
+                id: 1,
+                reply: HelperReply::Hello {
+                    version: PROTOCOL_VERSION,
+                },
+            })
+            .unwrap();
+            let body = format!(
+                "#!/bin/sh\nset -eu\nIFS= read -r hello\nprintf '%s\\n' '{hello}'\n{script}\n"
+            );
+            fs::write(&executable, body).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            (directory, executable)
+        }
+
+        fn action() -> HelperCommand {
+            HelperCommand::Execute {
+                request: Request::Act {
+                    desktop_session_id: "desktop".to_owned(),
+                    frame_id: "frame".to_owned(),
+                    actions: vec![Action::Move { x: 2, y: 4 }],
+                    observe_after: true,
+                },
+            }
+        }
+
+        async fn wait_for_file(path: PathBuf) {
+            timeout(Duration::from_secs(3), async {
+                while !path.is_file() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn validates_reply_id_and_discards_unmatched_connection() {
+            let (_directory, path) = fixture(
+                "IFS= read -r request\n\
+                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"targets\",\"targets\":[]}}'\n\
+                 IFS= read -r request\n\
+                 printf '%s\\n' '{\"id\":9,\"reply\":{\"type\":\"targets\",\"targets\":[]}}'",
+            );
+            let token = CancellationToken::new();
+            let mut transport = Transport::start(&path, &[], &token).await.unwrap();
+            let reply = transport
+                .request(HelperCommand::AvailableTargets, &token)
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                HelperReply::Targets {
+                    targets: Vec::new()
+                }
+            );
+            let error = transport
+                .request(HelperCommand::AvailableTargets, &token)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("ID did not match"));
+            let error = transport
+                .request(HelperCommand::AvailableTargets, &token)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("connection is closed"));
+        }
+
+        #[tokio::test]
+        async fn cancel_sends_a_correlated_command_then_closes_the_helper_input() {
+            let (directory, path) = fixture(
+                "IFS= read -r request\n\
+                 : > received\n\
+                 IFS= read -r cancel\n\
+                 printf '%s\\n' \"$cancel\" > cancel-record\n\
+                 if ! IFS= read -r unused; then : > released; fi",
+            );
+            let token = CancellationToken::new();
+            let mut transport = Transport::start(&path, &[], &token).await.unwrap();
+            let mut operation = Box::pin(transport.request(action(), &token));
+            tokio::select! {
+                result = &mut operation => panic!("unexpected early reply: {result:?}"),
+                () = wait_for_file(directory.path().join("received")) => {}
+            }
+            token.cancel();
+            let error = operation.await.unwrap_err();
+            assert_eq!(error.to_string(), "delivery_unknown");
+            wait_for_file(directory.path().join("released")).await;
+            let line = fs::read(directory.path().join("cancel-record")).unwrap();
+            let request: HelperRequest = serde_json::from_slice(&line).unwrap();
+            assert_eq!(
+                request,
+                HelperRequest {
+                    id: 3,
+                    command: HelperCommand::Cancel {
+                        desktop_session_id: "desktop".to_owned()
+                    },
+                }
+            );
+            assert!(transport.connection.is_none());
+        }
+
+        #[tokio::test]
+        async fn dropping_an_in_flight_future_closes_the_connection() {
+            let (directory, path) = fixture(
+                "IFS= read -r request\n\
+                 : > received\n\
+                 if ! IFS= read -r unused; then : > released; fi",
+            );
+            let token = CancellationToken::new();
+            let mut transport = Transport::start(&path, &[], &token).await.unwrap();
+            let mut operation = Box::pin(transport.request(action(), &token));
+            tokio::select! {
+                result = &mut operation => panic!("unexpected early reply: {result:?}"),
+                () = wait_for_file(directory.path().join("received")) => {}
+            }
+            drop(operation);
+            wait_for_file(directory.path().join("released")).await;
+            assert!(transport.connection.is_none());
+        }
+    }
+}

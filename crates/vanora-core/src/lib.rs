@@ -10,6 +10,9 @@ mod classifier_transport;
 mod classifier_typesafe;
 mod codemode;
 mod codemode_declarations;
+mod computer_use;
+mod computer_use_control;
+mod computer_use_transport;
 mod context_files;
 mod control;
 pub mod daemon;
@@ -124,6 +127,7 @@ pub use plan_quota::{
 };
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
+pub use computer_use_control::ComputerUseControl;
 pub use model::{ImageContent, RawImageContent};
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,

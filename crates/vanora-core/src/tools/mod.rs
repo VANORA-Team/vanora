@@ -2129,7 +2129,7 @@ async fn request_permission(
     })?;
     let permission_request = interaction.request(InteractionKind::Permission {
         tool_name: call.name.clone(),
-        input: call.input.clone(),
+        input: crate::computer_use::recorded_call(call).0,
         reason: Some(reason.to_owned()),
         prefix_rule: prefix.as_ref().map(|grant| grant.prefix.clone()),
     });
@@ -2187,7 +2187,9 @@ pub(crate) fn permission_boundary(call: &ToolCall, permissions: &SessionPermissi
 
     match classify_tool(&call.name, &call.input) {
         ToolCapability::ReadOnly | ToolCapability::State => Boundary::InsideSandbox,
-        ToolCapability::Mcp | ToolCapability::Subagent => Boundary::InsideSandbox,
+        ToolCapability::Mcp | ToolCapability::Subagent | ToolCapability::Desktop => {
+            Boundary::InsideSandbox
+        }
         ToolCapability::FileWrite => match call.input.get("path").and_then(Value::as_str) {
             Some(path) if path_stays_in_workspace(Path::new(path)) => Boundary::InsideSandbox,
             _ => Boundary::OutsideSandbox,

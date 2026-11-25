@@ -1,0 +1,642 @@
+//! Foreground agent access to explicitly configured graphical test desktops.
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::File,
+    future::Future,
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use vanora_protocol::computer_use::{
+    Access, ErrorCode, Failure, Grant, HelperCommand, HelperReply, Reply, Request, Scope,
+    SessionState, Source, TargetKind,
+};
+
+use crate::{
+    CancellationToken, ComputerUseControl, InteractionClient, InteractionKind, InteractionResponse,
+    PermissionDecision,
+    computer_use_control::ComputerUseLease,
+    computer_use_transport::Transport,
+    model::{PiAssistantContent, PiImageContent, ToolCall, ToolSpec},
+};
+
+pub(crate) const TOOL_NAME: &str = "computer_use";
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+const CONFIG_FILENAME: &str = "computer-use.json";
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Config {
+    #[serde(default)]
+    test_desktops: BTreeMap<String, Environment>,
+    personal_desktop: Option<Environment>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Environment {
+    helper: PathBuf,
+    #[serde(default)]
+    args: Vec<String>,
+    workspace: PathBuf,
+    #[serde(default)]
+    control: bool,
+}
+
+impl Config {
+    fn load() -> Result<Self> {
+        let path = crate::settings::user_settings_path()?.with_file_name(CONFIG_FILENAME);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+        };
+        let mut contents = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut contents)?;
+        ensure!(
+            contents.len() as u64 <= MAX_CONFIG_BYTES,
+            "desktop configuration is too large"
+        );
+        serde_json::from_slice(&contents).with_context(|| format!("parse {}", path.display()))
+    }
+}
+
+/// Owns the helper connection for a foreground pass. Dropping the connection
+/// revokes the lease, including on model changes, cancellation, and unwinding.
+pub(crate) struct DesktopTool {
+    environments: BTreeMap<String, Environment>,
+    personal: Option<Environment>,
+    control: ComputerUseControl,
+    active: Option<ActiveDesktop>,
+    closed: Option<Reply>,
+}
+
+struct ActiveDesktop {
+    lease: ComputerUseLease,
+    transport: Arc<Mutex<Option<Transport>>>,
+}
+
+impl ActiveDesktop {
+    fn new(transport: Transport, lease: ComputerUseLease) -> Self {
+        let transport = Arc::new(Mutex::new(Some(transport)));
+        let close = Arc::downgrade(&transport);
+        let cancellation = lease.cancellation.clone();
+        tokio::spawn(async move {
+            cancellation.cancelled().await;
+            if let Some(transport) = close.upgrade() {
+                transport.lock().await.take();
+            }
+        });
+        Self { lease, transport }
+    }
+}
+
+impl DesktopTool {
+    pub(crate) fn for_workspace(root: &Path, control: ComputerUseControl) -> Result<Option<Self>> {
+        let mut config = Config::load()?;
+        if config.test_desktops.is_empty() && config.personal_desktop.is_none() {
+            return Ok(None);
+        }
+        let root = dunce::canonicalize(root)?;
+        config.test_desktops.retain(|name, environment| {
+            !name.trim().is_empty() && matches_workspace(environment, &root)
+        });
+        let personal = config.personal_desktop.filter(|environment| {
+            control.local_target_selection_enabled() && matches_workspace(environment, &root)
+        });
+        Ok(
+            (!config.test_desktops.is_empty() || personal.is_some()).then_some(Self {
+                environments: config.test_desktops,
+                personal,
+                control,
+                active: None,
+                closed: None,
+            }),
+        )
+    }
+
+    pub(crate) fn definition(&self) -> ToolSpec {
+        definition(
+            self.environments.keys().map(String::as_str).collect(),
+            self.personal.is_some(),
+        )
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| !active.lease.cancellation.is_cancelled())
+    }
+
+    pub(crate) async fn execute(
+        &mut self,
+        arguments: &Value,
+        cancellation: &CancellationToken,
+        interaction: Option<&InteractionClient>,
+        image_limits: Option<&crate::ModelImageResizeOptions>,
+    ) -> Reply {
+        let request = match serde_json::from_value::<Request>(arguments.clone()) {
+            Ok(request) => request,
+            Err(_) => return failure(ErrorCode::InvalidRequest, "Invalid computer_use arguments."),
+        };
+        if let Request::Open {
+            source,
+            access,
+            purpose,
+        } = request
+        {
+            return self
+                .open(
+                    source,
+                    access,
+                    &purpose,
+                    cancellation,
+                    interaction,
+                    image_limits,
+                )
+                .await;
+        }
+        let Some(active) = self.active.as_ref().filter(|active| {
+            !active.lease.cancellation.is_cancelled()
+                && request.desktop_session_id() == Some(active.lease.id.as_str())
+        }) else {
+            if let Some(closed @ Reply::Session { session, .. }) = &self.closed
+                && matches!(request, Request::Close { .. } | Request::Status { .. })
+                && request.desktop_session_id() == Some(session.desktop_session_id.as_str())
+            {
+                return closed.clone();
+            }
+            return failure(ErrorCode::SessionClosed, "The desktop session is closed.");
+        };
+        let input_command = matches!(&request, Request::Act { .. });
+        let lease_cancel = &active.lease.cancellation;
+        let result = with_cancellation(cancellation, lease_cancel, async {
+            let mut transport = active.transport.lock().await;
+            let transport = transport
+                .as_mut()
+                .context("The desktop session is closed.")?;
+            transport
+                .request(HelperCommand::Execute { request }, lease_cancel)
+                .await
+        })
+        .await;
+        let reply = match result {
+            Ok(HelperReply::Result { result }) => result,
+            Ok(HelperReply::Error { error }) => Reply::Error { error },
+            Ok(_) | Err(_) => {
+                self.active = None;
+                return if input_command {
+                    failure(
+                        ErrorCode::DeliveryUnknown,
+                        "The desktop connection ended before an input result was confirmed. Reopen and observe before issuing more input.",
+                    )
+                } else {
+                    failure(
+                        ErrorCode::BackendUnavailable,
+                        "The desktop connection ended.",
+                    )
+                };
+            }
+        };
+        active.lease.publish(&reply);
+        if matches!(&reply, Reply::Session { session, .. } if session.state == SessionState::Closed)
+        {
+            self.closed = Some(reply.clone());
+            self.active = None;
+        }
+        reply
+    }
+
+    async fn open(
+        &mut self,
+        source: Source,
+        access: Access,
+        purpose: &str,
+        cancellation: &CancellationToken,
+        interaction: Option<&InteractionClient>,
+        image_limits: Option<&crate::ModelImageResizeOptions>,
+    ) -> Reply {
+        if self.is_active() {
+            return failure(
+                ErrorCode::DesktopBusy,
+                "Close the active desktop session before opening another.",
+            );
+        }
+        self.active = None;
+        if purpose.trim().is_empty() || purpose.len() > 512 || purpose.chars().any(char::is_control)
+        {
+            return failure(
+                ErrorCode::InvalidRequest,
+                "Provide a short, non-empty purpose.",
+            );
+        }
+        let (environment_id, environment) = match &source {
+            Source::TestDesktop { environment_id } => (
+                Some(environment_id.as_str()),
+                self.environments.get(environment_id),
+            ),
+            Source::UserSelected {} => (None, self.personal.as_ref()),
+        };
+        let Some(environment) = environment else {
+            return failure(
+                ErrorCode::PermissionDenied,
+                "This desktop is not configured for the current workspace.",
+            );
+        };
+        if access == Access::Control && !environment.control {
+            return failure(
+                ErrorCode::PermissionDenied,
+                "This desktop is configured for observation only.",
+            );
+        }
+        let lease = self.control.begin();
+        let selection = if environment_id.is_none() {
+            let Some(interaction) = interaction else {
+                return failure(
+                    ErrorCode::PermissionDenied,
+                    "A local TUI must approve this source.",
+                );
+            };
+            if let Err(error) = with_cancellation(
+                cancellation,
+                &lease.cancellation,
+                confirm_local_desktop(interaction, access, purpose, &lease.cancellation),
+            )
+            .await
+            {
+                return Reply::Error { error };
+            }
+            Some(interaction)
+        } else {
+            None
+        };
+        let (transport, reply) = match with_cancellation(
+            cancellation,
+            &lease.cancellation,
+            start(environment, selection, access, &lease, image_limits),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return failure(ErrorCode::BackendUnavailable, format!("{error:#}")),
+        };
+        if let Reply::Session { session, .. } = &reply
+            && session.state == SessionState::Active
+        {
+            lease.publish(&reply);
+            self.active = Some(ActiveDesktop::new(transport, lease));
+        }
+        reply
+    }
+}
+
+fn matches_workspace(environment: &Environment, root: &Path) -> bool {
+    environment.helper.is_absolute()
+        && environment.workspace.is_absolute()
+        && dunce::canonicalize(&environment.workspace).is_ok_and(|workspace| workspace == root)
+}
+
+async fn confirm_local_desktop(
+    interaction: &InteractionClient,
+    access: Access,
+    purpose: &str,
+    cancellation: &CancellationToken,
+) -> Result<(), Failure> {
+    let permission = interaction.request(InteractionKind::Permission {
+        tool_name: TOOL_NAME.to_owned(),
+        input: json!({"access":access,"purpose":purpose}),
+        reason: Some(match access {
+            Access::Observe => "Share a selected window or display with the current model.",
+            Access::Control => "Allow keyboard and mouse input on a selected display. The current model will receive its screenshots.",
+        }.to_owned()),
+        prefix_rule: None,
+    });
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(Failure::new(ErrorCode::Cancelled, "Desktop selection cancelled.")),
+        answer = permission => match answer {
+            Ok(InteractionResponse::Permission(PermissionDecision::AllowOnce | PermissionDecision::AllowSession)) => Ok(()),
+            _ => Err(Failure::new(ErrorCode::PermissionDenied, "The user declined access to the desktop.")),
+        }
+    }
+}
+
+async fn select_local_desktop(
+    transport: &mut Transport,
+    interaction: &InteractionClient,
+    access: Access,
+    cancellation: &CancellationToken,
+) -> Result<Option<Scope>> {
+    let HelperReply::Targets { targets } = transport
+        .request(HelperCommand::AvailableTargets, cancellation)
+        .await?
+    else {
+        bail!("The desktop helper could not list available sources.");
+    };
+    let targets = targets
+        .into_iter()
+        .filter(|target| access == Access::Observe || target.kind == TargetKind::Display)
+        .take(16)
+        .collect::<Vec<_>>();
+    ensure!(
+        !targets.is_empty(),
+        "No desktop source supports the requested access."
+    );
+    let choices = targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| {
+            let title = target
+                .title
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect::<String>();
+            let kind = match target.kind {
+                TargetKind::Window => "Window",
+                TargetKind::Display => "Display",
+            };
+            format!("{}. {kind} · {title}", index + 1)
+        })
+        .collect::<Vec<_>>();
+    let answer = interaction.request(InteractionKind::Question {
+        question: "Choose the desktop source to share with this run.".to_owned(),
+        choices: choices
+            .iter()
+            .cloned()
+            .chain(["Cancel".to_owned()])
+            .collect(),
+    });
+    let answer = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Ok(None),
+        answer = answer => answer?,
+    };
+    let InteractionResponse::Answer(answer) = answer else {
+        return Ok(None);
+    };
+    Ok(choices
+        .iter()
+        .position(|choice| choice == &answer)
+        .map(|index| {
+            let target = &targets[index];
+            let target_id = target.id.clone();
+            match target.kind {
+                TargetKind::Window => Scope::Target { target_id },
+                TargetKind::Display => Scope::Display { target_id },
+            }
+        }))
+}
+
+async fn start(
+    environment: &Environment,
+    selection: Option<&InteractionClient>,
+    access: Access,
+    lease: &ComputerUseLease,
+    image_limits: Option<&crate::ModelImageResizeOptions>,
+) -> Result<(Transport, Reply)> {
+    let cancellation = &lease.cancellation;
+    let args = environment
+        .args
+        .iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    let mut transport = Transport::start(&environment.helper, &args, cancellation).await?;
+    let scope = if let Some(selection) = selection {
+        let Some(scope) =
+            select_local_desktop(&mut transport, selection, access, cancellation).await?
+        else {
+            return Ok((
+                transport,
+                failure(ErrorCode::Cancelled, "No desktop source was selected."),
+            ));
+        };
+        scope
+    } else {
+        Scope::TestDesktop
+    };
+    let grant = Grant {
+        desktop_session_id: lease.id.clone(),
+        scope,
+        access,
+        max_image_width: image_dimension(image_limits.and_then(|limits| limits.max_width)),
+        max_image_height: image_dimension(image_limits.and_then(|limits| limits.max_height)),
+    };
+    let reply = match transport
+        .request(
+            HelperCommand::Open {
+                grant: grant.clone(),
+            },
+            cancellation,
+        )
+        .await?
+    {
+        HelperReply::Result { result } => result,
+        HelperReply::Error { error } => Reply::Error { error },
+        _ => bail!("unexpected desktop helper response"),
+    };
+    if let Reply::Session { session, .. } = &reply {
+        ensure!(
+            session.desktop_session_id == grant.desktop_session_id
+                && session.access == grant.access
+                && session.scope == grant.scope,
+            "desktop helper returned a different session grant"
+        );
+    }
+    Ok((transport, reply))
+}
+
+async fn with_cancellation<T>(
+    run: &CancellationToken,
+    lease: &CancellationToken,
+    operation: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        _ = run.cancelled() => {
+            lease.cancel();
+            operation.await
+        }
+        result = &mut operation => result,
+    }
+}
+
+fn image_dimension(limit: Option<u64>) -> u32 {
+    limit.unwrap_or(1536).clamp(1, 1536) as u32
+}
+
+fn failure(code: ErrorCode, message: impl Into<String>) -> Reply {
+    Reply::Error {
+        error: Failure::new(code, message),
+    }
+}
+
+/// Tool history contains the response metadata. Frames travel separately to the
+/// active model request or an authorized desktop preview.
+pub(crate) fn split_reply(mut reply: Reply) -> Result<(Value, Option<PiImageContent>, bool)> {
+    let is_error = matches!(&reply, Reply::Error { .. })
+        || matches!(&reply, Reply::Act { result } if result.error.is_some());
+    let frame = match &mut reply {
+        Reply::Session { frame, .. } => frame.as_mut(),
+        Reply::Observation { frame } => Some(frame),
+        Reply::Act { result } => result.frame.as_mut(),
+        _ => None,
+    };
+    let frame = frame.map(|frame| PiImageContent {
+        data: std::mem::take(&mut frame.data),
+        mime_type: frame.mime_type.clone(),
+    });
+    let mut metadata = serde_json::to_value(reply)?;
+    for pointer in ["/frame", "/result/frame"] {
+        if let Some(frame) = metadata.pointer_mut(pointer).and_then(Value::as_object_mut) {
+            frame.remove("data");
+        }
+    }
+    Ok((metadata, frame, is_error))
+}
+
+pub(crate) fn redact_input(input: &Value) -> Value {
+    let action = input["action"].as_str().filter(|action| {
+        [
+            "open", "status", "targets", "select", "observe", "act", "close",
+        ]
+        .contains(action)
+    });
+    if let Some(action) = action {
+        json!({"action": action})
+    } else {
+        json!({})
+    }
+}
+
+pub(crate) fn redact_assistant_message(message: &mut crate::model::Message) {
+    if let crate::model::Message::Assistant {
+        tool_calls, replay, ..
+    } = message
+    {
+        for call in tool_calls.iter_mut().filter(|call| call.name == TOOL_NAME) {
+            call.input = redact_input(&call.input);
+            call.arguments_error = None;
+        }
+        for block in replay.iter_mut().flat_map(|message| &mut message.content) {
+            if let PiAssistantContent::ToolCall(call) = block
+                && call.name == TOOL_NAME
+            {
+                let input = Value::Object(std::mem::take(&mut call.arguments));
+                call.arguments = redact_input(&input)
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                call.arguments_error = None;
+            }
+        }
+    }
+}
+
+pub(crate) fn recorded_call(call: &ToolCall) -> (Value, Option<String>) {
+    if call.name == TOOL_NAME {
+        (redact_input(&call.input), None)
+    } else {
+        (call.input.clone(), call.arguments_error.clone())
+    }
+}
+
+fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
+    let action = |name, mut properties: Value, required: &[&str]| {
+        properties["action"] = json!({"const":name});
+        let mut required = required.to_vec();
+        required.push("action");
+        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+    };
+    let input = |name, mut properties: Value, required: &[&str]| {
+        properties["type"] = json!({"const":name});
+        let mut required = required.to_vec();
+        required.push("type");
+        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+    };
+    let session = json!({"type":"string","description":"Desktop session ID returned by open."});
+    let pixel = json!({"type":"integer","minimum":0});
+    let pointer = json!({"x":pixel,"y":pixel});
+    let point = json!({"type":"object","properties":pointer,"required":["x","y"],"additionalProperties":false});
+    let frame = json!({"type":"string","description":"ID of the screenshot providing the coordinate space."});
+    let mut sources = Vec::new();
+    if !environments.is_empty() {
+        sources.push(json!({"type":"object","properties":{"kind":{"const":"test_desktop"},"environmentId":{"enum":environments}},"required":["kind","environmentId"],"additionalProperties":false}));
+    }
+    if personal {
+        sources.push(json!({"type":"object","properties":{"kind":{"const":"user_selected"}},"required":["kind"],"additionalProperties":false}));
+    }
+    let inputs = json!({"type":"array","minItems":1,"maxItems":8,"items":{"oneOf":[
+        input("move",pointer.clone(),&["x","y"]),
+        input("click",json!({"x":pixel,"y":pixel,"button":{"enum":["left","middle","right"]},"count":{"enum":[1,2]}}),&["x","y"]),
+        input("drag",json!({"path":{"type":"array","minItems":2,"maxItems":64,"items":point}}),&["path"]),
+        input("scroll",json!({"x":pixel,"y":pixel,"deltaX":{"type":"integer"},"deltaY":{"type":"integer"}}),&["x","y","deltaX","deltaY"]),
+        input("keypress",json!({"key":{"type":"string"},"modifiers":{"type":"array","items":{"enum":["Ctrl","Shift","Alt","Meta"]}},"holdMs":pixel}),&["key"]),
+        input("type",json!({"text":{"type":"string"},"method":{"enum":["keyboard","paste"]}}),&["text"]),
+        input("wait",json!({"durationMs":pixel}),&["durationMs"])
+    ]}});
+    ToolSpec {
+        name: TOOL_NAME.to_owned(),
+        description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Actions run in order and return an updated screenshot by default. Close the desktop when finished.".to_owned(),
+        input_schema: json!({"type":"object","oneOf":[
+            action("open",json!({"source":{"type":"object","oneOf":sources},"access":{"enum":["observe","control"]},"purpose":{"type":"string"}}),&["source","access","purpose"]),
+            action("status",json!({"desktopSessionId":session}),&["desktopSessionId"]),
+            action("targets",json!({"desktopSessionId":session}),&["desktopSessionId"]),
+            action("select",json!({"desktopSessionId":session,"targetId":{"type":"string"}}),&["desktopSessionId","targetId"]),
+            action("observe",json!({"desktopSessionId":session,"crop":{"type":"object","properties":{"frameId":frame,"x":pixel,"y":pixel,"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["frameId","x","y","width","height"],"additionalProperties":false}}),&["desktopSessionId"]),
+            action("act",json!({"desktopSessionId":session,"frameId":frame,"actions":inputs,"observeAfter":{"type":"boolean"}}),&["desktopSessionId","frameId","actions"]),
+            action("close",json!({"desktopSessionId":session}),&["desktopSessionId"])
+        ]}),
+        constrained_sampling: None,
+        execution_mode: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vanora_protocol::computer_use::Frame;
+
+    #[test]
+    fn desktop_observations_keep_coordinate_metadata_without_serializing_pixels() -> Result<()> {
+        let reply = Reply::Observation {
+            frame: Frame {
+                frame_id: "frame-7".into(),
+                width: 1280,
+                height: 800,
+                mime_type: "image/png".into(),
+                data: "only-for-model".into(),
+            },
+        };
+        let (report, image, is_error) = split_reply(reply)?;
+        assert!(!is_error);
+        assert_eq!(report["frame"]["frameId"], "frame-7");
+        assert_eq!(report["frame"]["width"], 1280);
+        assert!(report["frame"].get("data").is_none());
+        assert_eq!(image.unwrap().data, "only-for-model");
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_input_summary_omits_text_and_transient_handles() {
+        let input = json!({
+            "action": "act",
+            "desktopSessionId": "private-session",
+            "frameId": "observation-1",
+            "actions": [{"type": "type", "text": "private text"}]
+        });
+        assert_eq!(redact_input(&input), json!({"action": "act"}));
+        assert_eq!(
+            redact_input(&json!({"action": "arbitrary text"})),
+            json!({})
+        );
+    }
+}

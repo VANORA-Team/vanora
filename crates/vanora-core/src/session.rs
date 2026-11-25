@@ -71,6 +71,7 @@ pub struct AgentSession {
     pub(crate) compaction_settings: agent::CompactionSettings,
     pub(crate) retry_control: RetryControlHandle,
     pub(crate) bash_control: BashControlHandle,
+    pub(crate) computer_use: crate::ComputerUseControl,
     pub(crate) queue: AgentQueueHandle,
     pub(crate) pending_switch: PendingSwitchHandle,
     pub(crate) mcp: mcp::McpClientManager,
@@ -432,6 +433,7 @@ impl AgentSession {
             },
             retry_control: RetryControlHandle::default(),
             bash_control: BashControlHandle::default(),
+            computer_use: crate::ComputerUseControl::default(),
             queue: AgentQueueHandle::new(defaults),
             pending_switch: PendingSwitchHandle::default(),
             mcp,
@@ -448,6 +450,11 @@ impl AgentSession {
     /// Process-wide plugin host shared by every session in this runtime.
     pub fn plugins(&self) -> &plugins::PluginManager {
         &self.plugins
+    }
+
+    /// Observe and revoke the foreground desktop grant without waiting for the agent loop.
+    pub fn computer_use_control(&self) -> crate::ComputerUseControl {
+        self.computer_use.clone()
     }
 
     /// Replace the process-wide plugin host (CLI/server inject a loaded manager).
@@ -1135,6 +1142,7 @@ impl AgentSession {
     /// directory for bash and as the parent scope for native subagents. The
     /// supplied workspace must refer to the same logical working directory.
     pub fn set_tool_workspace(&mut self, mut workspace: ToolWorkspace) {
+        self.computer_use.stop();
         workspace.set_skill_catalog(self.queue.prompt_resources().skills);
         self.tool_workspace = workspace;
         self.permission
@@ -1192,6 +1200,7 @@ impl AgentSession {
         if !Arc::ptr_eq(&self.command_executor, &executor)
             || self.permission.sandbox_active != sandbox_active
         {
+            self.computer_use.stop();
             self.permission
                 .revoke_session_grants(&mut self.session_allowed_tools);
         }
@@ -1280,6 +1289,7 @@ impl AgentSession {
         self.permission.set_axes(axes);
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         if self.permission.effective_axes() != previous_axes {
+            self.computer_use.stop();
             self.permission
                 .revoke_session_grants(&mut self.session_allowed_tools);
         }
@@ -1346,6 +1356,7 @@ impl AgentSession {
             return Err(error.context("could not persist plan state"));
         }
         if self.permission.plan.is_active() != previous_plan.is_active() {
+            self.computer_use.stop();
             self.permission
                 .revoke_session_grants(&mut self.session_allowed_tools);
         }

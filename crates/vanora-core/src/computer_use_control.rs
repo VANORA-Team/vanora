@@ -1,0 +1,178 @@
+//! Out-of-band desktop status, live preview, and revocation.
+
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
+
+use tokio::sync::watch;
+use vanora_protocol::computer_use::{Preview, Reply, SessionInfo};
+
+use crate::CancellationToken;
+
+/// Lets a frontend stop computer use while the agent is operating the desktop.
+#[derive(Clone, Default)]
+pub struct ComputerUseControl {
+    inner: Arc<ControlState>,
+}
+
+#[derive(Default)]
+struct ControlState {
+    active: Mutex<Option<Active>>,
+    previews: watch::Sender<Option<Preview>>,
+    local_target_selection: AtomicBool,
+}
+
+struct Active {
+    id: String,
+    cancellation: CancellationToken,
+    session: Option<SessionInfo>,
+}
+
+impl ComputerUseControl {
+    /// Register a frontend running in the same graphical login as the helper.
+    pub fn enable_local_target_selection(&self) {
+        self.inner
+            .local_target_selection
+            .store(true, Ordering::Release);
+    }
+
+    pub(crate) fn local_target_selection_enabled(&self) -> bool {
+        self.inner.local_target_selection.load(Ordering::Acquire)
+    }
+
+    /// Current desktop state, without the image or the model's input arguments.
+    pub fn snapshot(&self) -> Option<SessionInfo> {
+        self.active()
+            .as_ref()
+            .and_then(|active| active.session.clone())
+    }
+
+    /// Revoke the current desktop grant, including any active mouse or keyboard action.
+    pub fn stop(&self) -> bool {
+        let mut active = self.active();
+        let Some(active) = active.take() else {
+            return false;
+        };
+        active.cancellation.cancel();
+        self.inner.previews.send_replace(None);
+        true
+    }
+
+    /// Observe the latest ephemeral frame. The frontend must authorize the viewer.
+    pub fn subscribe(&self) -> watch::Receiver<Option<Preview>> {
+        self.inner.previews.subscribe()
+    }
+
+    pub(crate) fn begin(&self) -> ComputerUseLease {
+        let mut active = self.active();
+        if let Some(previous) = active.take() {
+            previous.cancellation.cancel();
+        }
+        let lease = ComputerUseLease {
+            id: uuid::Uuid::new_v4().to_string(),
+            cancellation: CancellationToken::new(),
+            control: self.clone(),
+        };
+        self.inner.previews.send_replace(None);
+        *active = Some(Active {
+            id: lease.id.clone(),
+            cancellation: lease.cancellation.clone(),
+            session: None,
+        });
+        lease
+    }
+
+    fn active(&self) -> MutexGuard<'_, Option<Active>> {
+        self.inner
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(crate) struct ComputerUseLease {
+    pub(crate) id: String,
+    pub(crate) cancellation: CancellationToken,
+    control: ComputerUseControl,
+}
+
+impl ComputerUseLease {
+    pub(crate) fn publish(&self, reply: &Reply) {
+        let mut guard = self.control.active();
+        let Some(active) = guard.as_mut().filter(|active| active.id == self.id) else {
+            return;
+        };
+        let frame = match reply {
+            Reply::Session { session, frame } => {
+                active.session = Some(session.clone());
+                frame.as_ref()
+            }
+            Reply::Observation { frame } => Some(frame),
+            Reply::Act { result } => result.frame.as_ref(),
+            _ => None,
+        };
+        if let Some(frame) = frame
+            && self.control.inner.previews.receiver_count() > 0
+        {
+            let target_id = active
+                .session
+                .as_ref()
+                .and_then(|session| session.target.as_ref())
+                .map(|target| target.id.clone());
+            self.control.inner.previews.send_replace(Some(Preview {
+                desktop_session_id: self.id.clone(),
+                target_id,
+                frame: frame.clone(),
+            }));
+        }
+    }
+}
+
+impl Drop for ComputerUseLease {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        let mut guard = self.control.active();
+        if guard.as_ref().is_some_and(|active| active.id == self.id) {
+            *guard = None;
+            self.control.inner.previews.send_replace(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vanora_protocol::computer_use::Frame;
+
+    #[test]
+    fn stopping_a_lease_clears_its_preview_and_rejects_late_frames() {
+        let control = ComputerUseControl::default();
+        let receiver = control.subscribe();
+        let lease = control.begin();
+        let frame = Reply::Observation {
+            frame: Frame {
+                frame_id: "one".into(),
+                width: 1,
+                height: 1,
+                mime_type: "image/png".into(),
+                data: "test".into(),
+            },
+        };
+        lease.publish(&frame);
+        assert!(receiver.borrow().is_some());
+        assert!(control.stop());
+        assert!(lease.cancellation.is_cancelled());
+        lease.publish(&frame);
+        assert!(receiver.borrow().is_none());
+        assert!(!control.stop());
+
+        let next = control.begin();
+        drop(lease);
+        next.publish(&frame);
+        assert_eq!(
+            receiver.borrow().as_ref().unwrap().desktop_session_id,
+            next.id
+        );
+    }
+}
