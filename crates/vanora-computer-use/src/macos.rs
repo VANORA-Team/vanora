@@ -28,6 +28,7 @@ use crate::{
 };
 
 const BUNDLE_EXECUTABLE: &str = "VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos";
+const REQUIRES_UNLOCKED_DESKTOP: &str = "A logged-in, unlocked macOS desktop is required";
 const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -51,7 +52,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
     let permissions: Permissions = helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
     ensure!(
         permissions.session_active != Some(false),
-        "A logged-in, unlocked macOS desktop is required"
+        REQUIRES_UNLOCKED_DESKTOP
     );
     ensure!(
         permissions.screen,
@@ -918,7 +919,7 @@ done
     }
 
     #[test]
-    #[ignore = "requires an interactive macOS desktop and manual Accessibility and Screen Recording changes"]
+    #[ignore = "requires an interactive macOS desktop for manual lock, unlock, and permission changes"]
     fn native_permission_revocation() -> Result<()> {
         let (_fixture, title, _events) = launch_fixture()?;
         let open = |access, session_id: &str| -> Result<DesktopSession> {
@@ -955,8 +956,6 @@ done
             }
             Ok(desktop)
         };
-        let mut control = open(Access::Control, "macos-revocation-control")?;
-        let mut observe = open(Access::Observe, "macos-revocation-observe")?;
         let observation = |desktop: &mut DesktopSession| {
             desktop.execute(
                 Request::Observe {
@@ -967,10 +966,44 @@ done
             )
         };
 
+        let mut locked_control = open(Access::Control, "macos-lock-control")?;
+        eprintln!(
+            "Choose Lock Screen from the Apple menu. Leave this Mac locked for at least five seconds, then unlock it."
+        );
+        await_native_revocation(&mut locked_control, "The macOS desktop session ended")?;
+        let locked = connect()
+            .err()
+            .context("a fresh helper could connect before unlock was detected")?;
+        ensure!(
+            locked.to_string() == REQUIRES_UNLOCKED_DESKTOP,
+            "a fresh helper failed for an unexpected reason while locked: {locked}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut control = loop {
+            match open(Access::Control, "macos-revocation-control") {
+                Ok(desktop) => break desktop,
+                Err(error) if error.to_string() == REQUIRES_UNLOCKED_DESKTOP => {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "the helper still could not connect after waiting for unlock"
+                    );
+                    thread::sleep(Duration::from_millis(500));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        assert!(matches!(
+            observation(&mut locked_control),
+            Reply::Error { error } if error.code == ErrorCode::SessionClosed
+        ));
+        eprintln!("A fresh control grant works after unlock. The original grant remains closed.");
+
+        let mut observe = open(Access::Observe, "macos-revocation-observe")?;
         eprintln!(
             "In System Settings → Privacy & Security → Accessibility, turn off Vanora Desktop. Leave Screen Recording enabled."
         );
-        await_permission_revocation(&mut control, "requires Accessibility")?;
+        await_native_revocation(&mut control, "requires Accessibility")?;
         assert!(matches!(
             observation(&mut observe),
             Reply::Observation { .. }
@@ -979,7 +1012,7 @@ done
         eprintln!(
             "The control grant closed and observation still works. Turn off Vanora Desktop under Screen Recording (Screen & System Audio Recording on newer macOS)."
         );
-        await_permission_revocation(&mut observe, "Screen Recording access was revoked")?;
+        await_native_revocation(&mut observe, "Screen Recording access was revoked")?;
         for desktop in [&mut control, &mut observe] {
             assert!(matches!(
                 observation(desktop),
@@ -989,7 +1022,7 @@ done
         Ok(())
     }
 
-    fn await_permission_revocation(desktop: &mut DesktopSession, reason: &str) -> Result<()> {
+    fn await_native_revocation(desktop: &mut DesktopSession, reason: &str) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             if let Err(error) = desktop.validate_grant() {
@@ -1002,7 +1035,7 @@ done
             }
             ensure!(
                 Instant::now() < deadline,
-                "the helper did not detect the permission change within 90 seconds ({reason})"
+                "the helper did not detect the desktop change within 90 seconds ({reason})"
             );
             thread::sleep(Duration::from_millis(250));
         }
