@@ -215,6 +215,63 @@ fn captures_real_window_pixels_and_controls_only_the_current_hit_target() -> Res
 
 #[test]
 #[ignore = "requires Xvfb on PATH"]
+fn drag_and_scroll_reach_the_fixture_at_the_captured_coordinates() -> Result<()> {
+    let (_fixture, display) = start_display()?;
+    let (client, screen) = RustConnection::connect(Some(&display))?;
+    let root = client.setup().roots[screen].root;
+    let window = window(&client, root, b"Pointer fixture", 0x00ff00, 20)?;
+    let mut backend = X11Backend::connect(Some(&display))?;
+    let target = visible_target(&mut backend, "Pointer fixture")?;
+    let capture = backend.capture(&target)?;
+    let cancelled = AtomicBool::new(false);
+
+    backend.perform(
+        &target,
+        capture.geometry,
+        &Input::Drag {
+            path: vec![position(17, 19), position(40, 30), position(66, 37)],
+        },
+        &cancelled,
+    )?;
+    backend.perform(
+        &target,
+        capture.geometry,
+        &Input::Scroll {
+            point: position(55, 25),
+            delta_x: 1,
+            delta_y: -1,
+        },
+        &cancelled,
+    )?;
+
+    let mut buttons = Vec::new();
+    while let Some(event) = client.poll_for_event()? {
+        match event {
+            Event::ButtonPress(event) if event.event == window => {
+                buttons.push((true, event.detail, event.event_x, event.event_y));
+            }
+            Event::ButtonRelease(event) if event.event == window => {
+                buttons.push((false, event.detail, event.event_x, event.event_y));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        buttons,
+        [
+            (true, 1, 17, 19),
+            (false, 1, 66, 37),
+            (true, 4, 55, 25),
+            (false, 4, 55, 25),
+            (true, 7, 55, 25),
+            (false, 7, 55, 25),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Xvfb on PATH"]
 fn cancellation_releases_every_key_held_by_the_helper() -> Result<()> {
     let (_fixture, display) = start_display()?;
     let (client, screen) = RustConnection::connect(Some(&display))?;
