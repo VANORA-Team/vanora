@@ -1,5 +1,6 @@
 //! Windows Graphics Capture and foreground input in an interactive login.
 
+mod accessibility;
 mod capture;
 mod input;
 #[cfg(test)]
@@ -14,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use vanora_protocol::computer_use::{Delivery, ErrorCode, Failure, Grant};
+use vanora_protocol::computer_use::{AccessibilityTree, Delivery, ErrorCode, Failure, Grant};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT},
@@ -108,6 +109,14 @@ impl Backend for WindowsDesktop {
             "target changed while Windows was capturing it"
         );
         Ok(Capture { image, geometry })
+    }
+
+    fn accessibility(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+    ) -> Result<AccessibilityTree, Failure> {
+        accessibility::read(self, target, cancelled)
     }
 
     fn perform(

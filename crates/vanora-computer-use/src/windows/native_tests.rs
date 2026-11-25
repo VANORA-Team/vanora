@@ -1,30 +1,35 @@
 use std::{
-    sync::{atomic::AtomicBool, mpsc},
+    sync::{Mutex, atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use vanora_protocol::computer_use::{Access, Grant, Reply, Request, Scope};
 use windows::{
     Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::ClientToScreen,
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
-                CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, GetClientRect,
-                GetForegroundWindow, GetWindowTextW, MSG, PM_REMOVE, PeekMessageW,
-                SetForegroundWindow, TranslateMessage, WINDOW_EX_STYLE, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WS_OVERLAPPEDWINDOW,
-                WS_VISIBLE,
+                CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                ES_PASSWORD, GetClientRect, GetForegroundWindow, GetWindowTextW, MSG, PM_REMOVE,
+                PeekMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage,
+                UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSW, WS_CHILD,
+                WS_OVERLAPPEDWINDOW, WS_VISIBLE,
             },
         },
     },
-    core::{HSTRING, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 use super::{Input, PhysicalPixels, TargetKind, connect, from_wide};
-use crate::Point;
+use crate::{DesktopSession, Point};
+
+static NATIVE_DESKTOP: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Eq, PartialEq)]
 enum PointerEvent {
@@ -38,6 +43,7 @@ enum PointerEvent {
 #[test]
 #[ignore = "requires an unlocked, dedicated Windows test desktop and sends input to its fixture window"]
 fn captures_and_types_into_a_native_window() {
+    let _desktop = NATIVE_DESKTOP.lock().unwrap();
     let title = format!("Vanora native fixture {}", std::process::id());
     let (ready, startup) = mpsc::sync_channel(1);
     let (stop, stopped) = mpsc::channel();
@@ -144,6 +150,68 @@ fn captures_and_types_into_a_native_window() {
     window_thread.join().unwrap().unwrap();
 }
 
+#[test]
+#[ignore = "requires an unlocked, dedicated Windows test desktop and Windows UI Automation"]
+fn reads_only_visible_labels_from_the_authorized_window() -> Result<()> {
+    let _desktop = NATIVE_DESKTOP.lock().unwrap();
+    let title = format!("Vanora UIA fixture {}", std::process::id());
+    let (ready, startup) = mpsc::sync_channel(1);
+    let (stop, stopped) = mpsc::channel();
+    let window_thread = thread::spawn({
+        let title = title.clone();
+        move || run_accessibility_fixture(&title, ready, stopped)
+    });
+    startup.recv_timeout(Duration::from_secs(3))?;
+
+    let mut backend = connect()?;
+    let target = backend
+        .targets()?
+        .into_iter()
+        .find(|target| target.kind == TargetKind::Window && target.title == title)
+        .context("native UIA fixture was not enumerated")?;
+    let grant = Grant {
+        desktop_session_id: "windows-uia-fixture".to_owned(),
+        access: Access::Observe,
+        scope: Scope::Target {
+            target_id: target.id,
+        },
+        max_image_width: 700,
+        max_image_height: 500,
+    };
+    let cancelled = AtomicBool::new(false);
+    backend.authorize(&grant, &cancelled)?;
+    let (mut desktop, _) = DesktopSession::open(backend, grant.clone())?;
+    let observation = desktop.execute(
+        Request::Accessibility {
+            desktop_session_id: grant.desktop_session_id,
+        },
+        &cancelled,
+    );
+    let Reply::Accessibility { tree, .. } = observation else {
+        anyhow::bail!("fixture did not return the expected UIA observation: {observation:?}");
+    };
+    assert!(!tree.nodes.iter().any(|node| node.role == "edit"));
+    let texts = tree
+        .nodes
+        .iter()
+        .flat_map(|node| [node.label.as_deref(), node.text.as_deref()])
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(texts.contains(&"Vanora visible UIA fixture label"));
+    for excluded in [
+        "private-uia-fixture-value",
+        "hidden-uia-fixture-label",
+        "outside-uia-fixture-label",
+    ] {
+        assert!(!texts.iter().any(|text| text.contains(excluded)));
+    }
+    desktop.close()?;
+
+    drop(stop);
+    window_thread.join().unwrap()?;
+    Ok(())
+}
+
 fn gesture_points(window: HWND) -> Result<[(i32, i32); 2]> {
     let _dpi = PhysicalPixels::enter()?;
     let mut client = RECT::default();
@@ -175,44 +243,134 @@ fn run_editor(
     pointer_messages: mpsc::Sender<PointerEvent>,
 ) -> Result<()> {
     let _dpi = PhysicalPixels::enter()?;
+    let window = fixture_window(w!("EDIT"), title, 164, None)?;
+    let _ = unsafe { SetForegroundWindow(window) };
+    let _ = unsafe { SetFocus(Some(window)) };
+    if ready.send(window.0 as usize).is_ok() {
+        pump_messages(window, stopped, Some(&pointer_messages));
+    }
+    unsafe { DestroyWindow(window) }.context("close native Windows test editor")
+}
+
+fn run_accessibility_fixture(
+    title: &str,
+    ready: mpsc::SyncSender<()>,
+    stopped: mpsc::Receiver<()>,
+) -> Result<()> {
+    let _dpi = PhysicalPixels::enter()?;
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+    let class = w!("VanoraUiaFixtureWindow");
+    let window_class = WNDCLASSW {
+        hInstance: instance,
+        lpszClassName: class,
+        lpfnWndProc: Some(fixture_window_proc),
+        ..Default::default()
+    };
+    ensure!(
+        unsafe { RegisterClassW(&window_class) } != 0,
+        "register native UIA fixture container class"
+    );
+    let window = fixture_window(class, title, 224, Some(instance))?;
+    let outside = fixture_window(class, "outside-uia-fixture-label", 120, Some(instance))?;
+    for (class, text, style, top) in [
+        (
+            w!("STATIC"),
+            w!("Vanora visible UIA fixture label"),
+            WS_CHILD | WS_VISIBLE,
+            20,
+        ),
+        (
+            w!("EDIT"),
+            w!("private-uia-fixture-value"),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_PASSWORD as u32),
+            60,
+        ),
+        (w!("STATIC"), w!("hidden-uia-fixture-label"), WS_CHILD, 100),
+    ] {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                text,
+                style,
+                16,
+                top,
+                252,
+                24,
+                Some(window),
+                None,
+                None,
+                None,
+            )
+        }
+        .context("create native Windows UIA fixture control")?;
+    }
+    let _ = unsafe { SetForegroundWindow(window) };
+    if ready.send(()).is_ok() {
+        pump_messages(window, stopped, None);
+    }
+    unsafe { DestroyWindow(outside) }.context("close the other native Windows test window")?;
+    unsafe { DestroyWindow(window) }.context("close native Windows UIA test window")?;
+    unsafe { UnregisterClassW(class, Some(instance)) }
+        .context("unregister native UIA fixture class")
+}
+
+unsafe extern "system" fn fixture_window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+fn fixture_window(
+    class: PCWSTR,
+    title: &str,
+    height: i32,
+    instance: Option<HINSTANCE>,
+) -> Result<HWND> {
     let title = HSTRING::from(title);
-    let window = unsafe {
+    unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("EDIT"),
+            class,
             &title,
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             400,
-            164,
+            height,
             None,
             None,
-            None,
+            instance,
             None,
         )
     }
-    .context("create native Windows test editor")?;
-    let _ = unsafe { SetForegroundWindow(window) };
-    let _ = unsafe { SetFocus(Some(window)) };
-    if ready.send(window.0 as usize).is_ok() {
-        let mut message = MSG::default();
-        while let Err(mpsc::TryRecvError::Empty) = stopped.try_recv() {
-            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() } {
-                if message.hwnd == window
-                    && let Some(event) = pointer_event(&message)
-                {
-                    let _ = pointer_messages.send(event);
-                }
-                unsafe {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                }
+    .context("create native Windows test window")
+}
+
+fn pump_messages(
+    window: HWND,
+    stopped: mpsc::Receiver<()>,
+    pointer_messages: Option<&mpsc::Sender<PointerEvent>>,
+) {
+    let mut message = MSG::default();
+    while let Err(mpsc::TryRecvError::Empty) = stopped.try_recv() {
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() } {
+            if let Some(pointer_messages) = pointer_messages
+                && message.hwnd == window
+                && let Some(event) = pointer_event(&message)
+            {
+                let _ = pointer_messages.send(event);
             }
-            thread::sleep(Duration::from_millis(5));
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
+        thread::sleep(Duration::from_millis(5));
     }
-    unsafe { DestroyWindow(window) }.context("close native Windows test editor")
 }
 
 fn pointer_event(message: &MSG) -> Option<PointerEvent> {
