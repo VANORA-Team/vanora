@@ -1123,7 +1123,10 @@ async fn run_prompt_inner(
         subagent_config.codemode_inline_budget,
         session_search.is_some(),
     )?;
-    let mut desktop = if allowed_tools.is_none() && !permissions.plan.is_active() {
+    let mut desktop = if allowed_tools
+        .is_none_or(|tools| tools.contains(crate::computer_use::TOOL_NAME))
+        && !permissions.plan.is_active()
+    {
         computer_use
             .and_then(|control| {
                 crate::computer_use::DesktopTool::for_workspace(tool_dir, control.clone())

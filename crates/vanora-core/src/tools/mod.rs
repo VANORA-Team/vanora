@@ -718,7 +718,9 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
         if PARENT_ONLY_TOOL_NAMES.contains(&name.as_str()) {
             bail!("child agents cannot invoke orchestration tool {name:?}");
         }
-        if !definitions.iter().any(|tool| tool.name == name.as_str()) {
+        if name != crate::computer_use::TOOL_NAME
+            && !definitions.iter().any(|tool| tool.name == name.as_str())
+        {
             bail!("subagent definition names an unsupported tool {name:?}");
         }
     }
@@ -747,9 +749,10 @@ pub(crate) fn definitions_for_with_plugins(
         definitions.push(session_search::definition());
     }
     for tool in plugins.into_iter().flat_map(PluginManager::tools) {
-        if definitions
-            .iter()
-            .any(|existing| existing.name == tool.name)
+        if tool.name == crate::computer_use::TOOL_NAME
+            || definitions
+                .iter()
+                .any(|existing| existing.name == tool.name)
         {
             bail!("plugin tool {:?} conflicts with a built-in tool", tool.name);
         }
@@ -769,7 +772,9 @@ pub(crate) fn definitions_for_with_plugins(
         if name == "subagent" {
             bail!("child agents cannot invoke the subagent tool recursively");
         }
-        if !definitions.iter().any(|tool| tool.name == *name) {
+        if name != crate::computer_use::TOOL_NAME
+            && !definitions.iter().any(|tool| tool.name == *name)
+        {
             bail!("subagent definition names an unsupported tool {name:?}");
         }
     }

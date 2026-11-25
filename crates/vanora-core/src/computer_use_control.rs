@@ -106,6 +106,9 @@ impl ComputerUseLease {
         let frame = match reply {
             Reply::Session { session, frame } => {
                 active.session = Some(session.clone());
+                if session.state != vanora_protocol::computer_use::SessionState::Active {
+                    self.control.inner.previews.send_replace(None);
+                }
                 frame.as_ref()
             }
             Reply::Observation { frame } => Some(frame),

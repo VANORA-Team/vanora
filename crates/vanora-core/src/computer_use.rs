@@ -106,6 +106,24 @@ impl ActiveDesktop {
             launch_environment,
         }
     }
+
+    async fn request(
+        &self,
+        request: Request,
+        cancellation: &CancellationToken,
+    ) -> Result<HelperReply> {
+        let lease_cancel = &self.lease.cancellation;
+        with_cancellation(cancellation, lease_cancel, async {
+            let mut transport = self.transport.lock().await;
+            let transport = transport
+                .as_mut()
+                .context("The desktop session is closed.")?;
+            transport
+                .request(HelperCommand::Execute { request }, lease_cancel)
+                .await
+        })
+        .await
+    }
 }
 
 impl DesktopTool {
@@ -215,17 +233,7 @@ impl DesktopTool {
             return failure(ErrorCode::SessionClosed, "The desktop session is closed.");
         };
         let input_command = matches!(&request, Request::Act { .. });
-        let lease_cancel = &active.lease.cancellation;
-        let result = with_cancellation(cancellation, lease_cancel, async {
-            let mut transport = active.transport.lock().await;
-            let transport = transport
-                .as_mut()
-                .context("The desktop session is closed.")?;
-            transport
-                .request(HelperCommand::Execute { request }, lease_cancel)
-                .await
-        })
-        .await;
+        let result = active.request(request, cancellation).await;
         let reply = match result {
             Ok(HelperReply::Result { result }) => result,
             Ok(HelperReply::Error { error }) => Reply::Error { error },
@@ -244,6 +252,37 @@ impl DesktopTool {
                 };
             }
         };
+        if matches!(&reply, Reply::Error { .. })
+            || matches!(&reply, Reply::Act { result } if result.error.is_some())
+            || matches!(&reply, Reply::Observation { .. })
+                && self
+                    .control
+                    .snapshot()
+                    .is_some_and(|session| session.state == SessionState::Paused)
+        {
+            let status = active
+                .request(
+                    Request::Status {
+                        desktop_session_id: active.lease.id.clone(),
+                    },
+                    cancellation,
+                )
+                .await;
+            let Ok(HelperReply::Result {
+                result: status @ Reply::Session { .. },
+            }) = status
+            else {
+                self.active = None;
+                return reply;
+            };
+            active.lease.publish(&status);
+            if matches!(&status, Reply::Session { session, .. } if session.state == SessionState::Closed)
+            {
+                self.closed = Some(status);
+                self.active = None;
+                return reply;
+            }
+        }
         active.lease.publish(&reply);
         if matches!(&reply, Reply::Session { session, .. } if session.state == SessionState::Closed)
         {
