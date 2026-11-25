@@ -40,7 +40,7 @@ use windows::{
 };
 
 use super::{Input, PhysicalPixels, TargetKind, connect, from_wide, monitor_info};
-use crate::{DesktopSession, Modifier, Point};
+use crate::{Backend, Capture, DesktopSession, Modifier, Point, Target};
 
 static NATIVE_DESKTOP: Mutex<()> = Mutex::new(());
 const SHORTCUT_LABEL: &str = "Vanora Ctrl+F2 received";
@@ -101,11 +101,7 @@ fn captures_and_types_into_a_native_window() {
         .unwrap();
 
     wait_for_editor_text(handle, "视觉验收");
-    let after = desktop.capture(&target).unwrap();
-    assert_ne!(
-        before.image, after.image,
-        "the native window did not visibly change"
-    );
+    let after = wait_for_editor_frame(desktop.as_mut(), &target, &before);
 
     desktop
         .perform(
@@ -120,12 +116,7 @@ fn captures_and_types_into_a_native_window() {
         )
         .unwrap();
     wait_for_editor_text(handle, SHORTCUT_LABEL);
-    unsafe { DwmFlush() }.unwrap();
-    let shortcut = desktop.capture(&target).unwrap();
-    assert_ne!(
-        after.image, shortcut.image,
-        "the native shortcut did not visibly change the fixture"
-    );
+    let shortcut = wait_for_editor_frame(desktop.as_mut(), &target, &after);
 
     let geometry = shortcut.geometry;
     let [start, end] = gesture_points(handle).unwrap();
@@ -191,6 +182,32 @@ fn wait_for_editor_text(window: HWND, expected: &str) {
             "fixture never showed {expected:?}"
         );
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_editor_frame(
+    backend: &mut dyn Backend,
+    target: &Target,
+    previous: &Capture,
+) -> Capture {
+    // The editor can report its new text before that change appears in the capture pool.
+    // A row with several changed pixels also excludes a caret blink.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let frame = backend.capture(target).expect("capture the native editor");
+        if frame
+            .image
+            .rows()
+            .zip(previous.image.rows())
+            .any(|(new, old)| new.zip(old).filter(|(new, old)| new != old).take(8).count() == 8)
+        {
+            return frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the native editor did not visibly change"
+        );
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
