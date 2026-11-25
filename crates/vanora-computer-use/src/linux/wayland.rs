@@ -508,6 +508,7 @@ fn candidate(kind: TargetKind) -> Target {
     let (id, title) = match kind {
         TargetKind::Display => (DISPLAY, "Choose a display in the Wayland portal"),
         TargetKind::Window => (WINDOW, "Choose a window in the Wayland portal"),
+        TargetKind::Surface => unreachable!("Wayland portal sources have a known type"),
     };
     Target {
         id: id.to_owned(),

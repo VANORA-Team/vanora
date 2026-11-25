@@ -17,7 +17,7 @@ use anyhow::Result;
 pub use helper::run_helper;
 use image::RgbaImage;
 pub use session::{BackendInputFailure, DesktopSession};
-use vanora_protocol::computer_use::{AccessibilityTree, Delivery, ErrorCode, Failure};
+use vanora_protocol::computer_use::{Access, AccessibilityTree, Delivery, ErrorCode, Failure};
 pub use vanora_protocol::computer_use::{
     Button, Capabilities, Modifier, Point, Target, TargetKind,
 };
@@ -73,6 +73,18 @@ pub enum Input {
 /// Backends own their connection to the graphical login session or test display.
 /// Recheck target identity, geometry, and input routing before sending input.
 pub trait Backend {
+    /// Ask the desktop user to choose a source and retain its native authorization.
+    fn select_native_target(
+        &mut self,
+        _access: Access,
+        _cancelled: &AtomicBool,
+    ) -> Result<Target, Failure> {
+        Err(Failure::new(
+            ErrorCode::CapabilityUnavailable,
+            "This desktop backend does not support native source selection.",
+        ))
+    }
+
     /// Activate any platform consent needed for an already authorized grant.
     fn authorize(
         &mut self,

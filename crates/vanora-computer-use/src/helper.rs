@@ -13,13 +13,14 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use vanora_protocol::computer_use::{
-    ACCESSIBILITY_PROTOCOL_VERSION, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
-    HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, Reply, Request,
+    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, ACCESSIBILITY_PROTOCOL_VERSION, Access, ErrorCode,
+    Failure, Grant, HelperCommand, HelperReply, HelperRequest, HelperResponse,
+    LEGACY_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
+    Scope, TargetKind,
     framing::{FramedReader, FramedWriter},
 };
 
-use crate::{Backend, DesktopSession};
+use crate::{Backend, DesktopSession, session::validate_grant_parameters};
 
 const QUEUE_CAPACITY: usize = 8;
 
@@ -163,6 +164,7 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     if negotiated.is_none()
                         && [
                             PROTOCOL_VERSION,
+                            ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
                             ACCESSIBILITY_PROTOCOL_VERSION,
                             OPERATION_ID_PROTOCOL_VERSION,
                             LEGACY_PROTOCOL_VERSION,
@@ -184,15 +186,15 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     ErrorCode::InvalidRequest,
                     "Negotiate the desktop helper protocol first.",
                 )),
-                HelperCommand::Execute { ref request, .. }
+                command
                     if negotiated
-                        .is_some_and(|version| version < request.minimum_protocol_version()) =>
+                        .is_some_and(|version| version < command.minimum_protocol_version()) =>
                 {
                     WorkCommand::Reply(error(
                         ErrorCode::CapabilityUnavailable,
                         format!(
                             "This request requires desktop helper protocol version {}.",
-                            request.minimum_protocol_version()
+                            command.minimum_protocol_version()
                         ),
                     ))
                 }
@@ -213,6 +215,9 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                 command => {
                     let desktop_session_id = match &command {
                         HelperCommand::Open { grant } => Some(grant.desktop_session_id.clone()),
+                        HelperCommand::OpenNative {
+                            desktop_session_id, ..
+                        } => Some(desktop_session_id.clone()),
                         HelperCommand::Execute { request, .. } => {
                             request.desktop_session_id().map(str::to_owned)
                         }
@@ -294,7 +299,9 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
                 operation_id,
             } => self.execute(request, operation_id, cancelled, version),
             _ if cancelled.load(Ordering::Acquire) => cancelled_reply(),
-            HelperCommand::Open { grant } => self.open(grant, cancelled),
+            HelperCommand::Open { .. } | HelperCommand::OpenNative { .. } => {
+                self.open(command, cancelled)
+            }
             HelperCommand::AvailableTargets => self.available_targets(),
             HelperCommand::Hello { .. } => unreachable!(),
         }
@@ -319,7 +326,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
         }
     }
 
-    fn open(&mut self, grant: Grant, cancelled: &AtomicBool) -> HelperReply {
+    fn open(&mut self, command: HelperCommand, cancelled: &AtomicBool) -> HelperReply {
         if self.has_active_session() {
             return busy();
         }
@@ -330,6 +337,58 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
         if cancelled.load(Ordering::Acquire) {
             return cancelled_reply();
         }
+        let grant = match command {
+            HelperCommand::Open { grant } => grant,
+            HelperCommand::OpenNative {
+                desktop_session_id,
+                access,
+                max_image_width,
+                max_image_height,
+            } => {
+                if let Err(error) = validate_grant_parameters(
+                    &desktop_session_id,
+                    max_image_width,
+                    max_image_height,
+                ) {
+                    return HelperReply::Error { error };
+                }
+                let selected = backend.select_native_target(access, cancelled);
+                if cancelled.load(Ordering::Acquire) {
+                    return cancelled_reply();
+                }
+                let target = match selected {
+                    Ok(target) => target,
+                    Err(error) => return HelperReply::Error { error },
+                };
+                let target_id = target.id;
+                if target_id.is_empty() {
+                    return error(
+                        ErrorCode::TargetUnsafe,
+                        "The selected desktop source has no identity.",
+                    );
+                }
+                let scope = match (target.kind, access) {
+                    (TargetKind::Display, _) => Scope::Display { target_id },
+                    (TargetKind::Window | TargetKind::Surface, Access::Observe) => {
+                        Scope::Target { target_id }
+                    }
+                    (_, Access::Control) => {
+                        return error(
+                            ErrorCode::CapabilityUnavailable,
+                            "Choose a display with a verifiable identity for desktop control.",
+                        );
+                    }
+                };
+                Grant {
+                    desktop_session_id,
+                    scope,
+                    access,
+                    max_image_width,
+                    max_image_height,
+                }
+            }
+            _ => unreachable!("only desktop open commands are dispatched here"),
+        };
         if let Err(error) = backend.authorize(&grant, cancelled) {
             return if cancelled.load(Ordering::Acquire) {
                 cancelled_reply()
@@ -465,9 +524,43 @@ mod tests {
         releases: Arc<AtomicUsize>,
         authorized: Arc<AtomicBool>,
         block_input: bool,
+        native: Option<(TargetKind, bool)>,
+        selected: Option<Target>,
     }
 
     impl Backend for FixtureBackend {
+        fn select_native_target(
+            &mut self,
+            _: Access,
+            cancelled: &AtomicBool,
+        ) -> Result<Target, Failure> {
+            let Some((kind, block)) = self.native else {
+                return Err(Failure::new(
+                    ErrorCode::CapabilityUnavailable,
+                    "Picker unavailable",
+                ));
+            };
+            self.started.send(()).unwrap();
+            if block {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !cancelled.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "picker did not receive cancellation"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            // Even when a late OS result succeeds, cancellation must win before a grant exists.
+            let target = Target {
+                id: "picked".to_owned(),
+                title: "Shared fixture".to_owned(),
+                kind,
+            };
+            self.selected = Some(target.clone());
+            Ok(target)
+        }
+
         fn validate_grant(&mut self, _: &Grant) -> Result<()> {
             anyhow::ensure!(
                 self.authorized.load(Ordering::Acquire),
@@ -477,11 +570,13 @@ mod tests {
         }
 
         fn targets(&mut self) -> Result<Vec<Target>> {
-            Ok(vec![Target {
+            let mut targets = vec![Target {
                 id: "test".to_owned(),
                 title: "Test desktop".to_owned(),
                 kind: TargetKind::Display,
-            }])
+            }];
+            targets.extend(self.selected.clone());
+            Ok(targets)
         }
 
         fn capture(&mut self, _: &Target) -> Result<Capture> {
@@ -552,6 +647,10 @@ mod tests {
         }
 
         fn start_with_input_blocked(block_input: bool) -> Self {
+            Self::start_with_options(block_input, None)
+        }
+
+        fn start_with_options(block_input: bool, native: Option<(TargetKind, bool)>) -> Self {
             let (command_read, command_write) = io::pipe().unwrap();
             let (response_read, response_write) = io::pipe().unwrap();
             let (start_tx, started) = mpsc::channel();
@@ -570,6 +669,8 @@ mod tests {
                             releases: releases.clone(),
                             authorized: authorized.clone(),
                             block_input,
+                            native,
+                            selected: None,
                         }))
                     })
                 }
@@ -644,6 +745,80 @@ mod tests {
             drop(self.writer.take());
             self.helper.join().unwrap().unwrap();
         }
+    }
+
+    fn native_open(access: Access) -> HelperCommand {
+        HelperCommand::OpenNative {
+            desktop_session_id: "native".to_owned(),
+            access,
+            max_image_width: 100,
+            max_image_height: 100,
+        }
+    }
+
+    #[test]
+    fn opens_only_the_native_choice_and_keeps_opaque_targets_observation_only() {
+        let mut connection =
+            TestConnection::start_with_options(false, Some((TargetKind::Surface, false)));
+        connection.hello(1);
+        connection.send(2, native_open(Access::Control));
+        assert_error(connection.receive(2), ErrorCode::CapabilityUnavailable);
+        connection.send(3, native_open(Access::Observe));
+        let HelperReply::Result {
+            result:
+                Reply::Session {
+                    session,
+                    frame: Some(_),
+                },
+        } = connection.receive(3)
+        else {
+            panic!("expected the selected surface and its frame");
+        };
+        let target = session.target.unwrap();
+        assert_eq!(target.kind, TargetKind::Surface);
+        assert_eq!(
+            session.scope,
+            Scope::Target {
+                target_id: target.id.clone()
+            }
+        );
+        assert_eq!(session.capabilities, Capabilities::default());
+        connection.send(
+            4,
+            HelperCommand::Execute {
+                request: Request::Targets {
+                    desktop_session_id: "native".to_owned(),
+                },
+                operation_id: None,
+            },
+        );
+        assert_eq!(
+            connection.receive(4),
+            HelperReply::Result {
+                result: Reply::Targets {
+                    targets: vec![target]
+                }
+            }
+        );
+        connection.finish();
+    }
+
+    #[test]
+    fn cancelled_native_picker_never_opens_a_late_selection() {
+        let mut connection =
+            TestConnection::start_with_options(false, Some((TargetKind::Display, true)));
+        connection.hello(1);
+        connection.send(2, native_open(Access::Control));
+        connection
+            .started
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        connection.send(3, cancel("native"));
+        assert_error(connection.receive(2), ErrorCode::Cancelled);
+        assert_error(connection.receive(3), ErrorCode::SessionClosed);
+        assert_eq!(connection.releases.load(Ordering::Relaxed), 0);
+        connection.open(4);
+        connection.finish();
     }
 
     fn grant() -> Grant {

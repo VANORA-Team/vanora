@@ -44,6 +44,8 @@ The command exposes the `computer_use` tool for that configured test desktop. Th
 
 In the local TUI, add a `personalDesktop` entry to the same user configuration. Set its `helper`, `args`, `workspace`, and optional `control` fields as above. When the model requests the source, Vanora asks the user to authorize observation or control, then prompts for a target. Screen images are sent to the current model service. A single window can be shared for observation. Sending global mouse or keyboard input requires selecting a display.
 
+On Windows, approve the request in Vanora and choose the source in the system's Windows Graphics Capture dialog. This requires desktop helper protocol v5. Control requires a display whose identity the system provides to Vanora. A picked window or a source with an opaque identity supports observation. Dismissing the dialog cancels the request. A configured test desktop uses its existing authorization and can open without the interactive dialog. [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture)
+
 Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to inspect or revoke the current grant. The preview shows the execution host and the selected source's name when available. Stopping is independent of the model's current call. The remote server offers live controls and preview on an explicitly opted-in owner connection. [Server desktop events](server.md)
 
 ## Platform setup

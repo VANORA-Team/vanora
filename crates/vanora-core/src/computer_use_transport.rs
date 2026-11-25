@@ -9,9 +9,10 @@ use tokio::{
     time::timeout,
 };
 use vanora_protocol::computer_use::{
-    ACCESSIBILITY_PROTOCOL_VERSION, ErrorCode, Failure, HelperCommand, HelperReply, HelperRequest,
-    HelperResponse, LEGACY_PROTOCOL_VERSION, MAX_RECORD_BYTES, OPERATION_ID_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, Reply, Request, framing::FramedWriter,
+    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, ACCESSIBILITY_PROTOCOL_VERSION, ErrorCode, Failure,
+    HelperCommand, HelperReply, HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION,
+    MAX_RECORD_BYTES, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
+    framing::FramedWriter,
 };
 
 use crate::{CancellationToken, DesktopLaunch};
@@ -24,6 +25,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(750);
+
+fn unsupported_version(version: u32) -> HelperReply {
+    HelperReply::Error {
+        error: Failure::new(
+            ErrorCode::CapabilityUnavailable,
+            format!("This request requires desktop helper protocol version {version}."),
+        ),
+    }
+}
 
 pub(crate) struct Transport {
     connection: Option<Connection>,
@@ -150,6 +160,7 @@ impl Transport {
         };
         for version in [
             PROTOCOL_VERSION,
+            ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
             ACCESSIBILITY_PROTOCOL_VERSION,
             OPERATION_ID_PROTOCOL_VERSION,
             LEGACY_PROTOCOL_VERSION,
@@ -178,15 +189,7 @@ impl Transport {
         cancellation: &CancellationToken,
     ) -> Result<HelperReply> {
         if self.protocol_version < request.minimum_protocol_version() {
-            return Ok(HelperReply::Error {
-                error: Failure::new(
-                    ErrorCode::CapabilityUnavailable,
-                    format!(
-                        "This request requires desktop helper protocol version {}.",
-                        request.minimum_protocol_version()
-                    ),
-                ),
-            });
+            return Ok(unsupported_version(request.minimum_protocol_version()));
         }
         let operation_id =
             if self.protocol_version >= OPERATION_ID_PROTOCOL_VERSION && request.sends_input() {
@@ -214,13 +217,16 @@ impl Transport {
         cancellation: &CancellationToken,
     ) -> Result<HelperReply> {
         ensure!(!cancellation.is_cancelled(), "cancelled");
+        if self.protocol_version < command.minimum_protocol_version() {
+            return Ok(unsupported_version(command.minimum_protocol_version()));
+        }
         let (expected, cancel_session, request_timeout) = match &command {
             HelperCommand::Hello { .. } => (ExpectedReply::Hello, None, HANDSHAKE_TIMEOUT),
             HelperCommand::AvailableTargets => (ExpectedReply::Targets, None, REQUEST_TIMEOUT),
             HelperCommand::Execute { request, .. } => (
                 if matches!(request, Request::Accessibility { .. }) {
                     ExpectedReply::Accessibility {
-                        interactive: self.protocol_version >= PROTOCOL_VERSION,
+                        interactive: self.protocol_version >= ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
                     }
                 } else {
                     ExpectedReply::Result
@@ -231,6 +237,13 @@ impl Transport {
             HelperCommand::Open { grant } => (
                 ExpectedReply::Result,
                 Some(grant.desktop_session_id.clone()),
+                OPEN_TIMEOUT,
+            ),
+            HelperCommand::OpenNative {
+                desktop_session_id, ..
+            } => (
+                ExpectedReply::Result,
+                Some(desktop_session_id.clone()),
                 OPEN_TIMEOUT,
             ),
             HelperCommand::Cancel { .. } => (ExpectedReply::Result, None, REQUEST_TIMEOUT),
@@ -568,18 +581,21 @@ mod tests {
                 "IFS= read -r latest\n\
                  printf '%s\\n' \"$latest\" > latest\n\
                  printf '%s\\n' '{\"id\":1,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
+                 IFS= read -r accessibility_actions\n\
+                 printf '%s\\n' \"$accessibility_actions\" > accessibility-actions\n\
+                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
                  IFS= read -r previous\n\
                  printf '%s\\n' \"$previous\" > previous\n\
-                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
+                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
                  IFS= read -r operation_ids\n\
                  printf '%s\\n' \"$operation_ids\" > operation-ids\n\
-                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
+                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
                  IFS= read -r legacy\n\
                  printf '%s\\n' \"$legacy\" > legacy\n\
-                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"hello\",\"version\":1}}'\n\
+                 printf '%s\\n' '{\"id\":5,\"reply\":{\"type\":\"hello\",\"version\":1}}'\n\
                  IFS= read -r request\n\
                  printf '%s\\n' \"$request\" > request\n\
-                 printf '%s\\n' '{\"id\":5,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
+                 printf '%s\\n' '{\"id\":6,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -589,6 +605,10 @@ mod tests {
             ));
             for (file, version) in [
                 ("latest", PROTOCOL_VERSION),
+                (
+                    "accessibility-actions",
+                    ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
+                ),
                 ("previous", ACCESSIBILITY_PROTOCOL_VERSION),
                 ("operation-ids", OPERATION_ID_PROTOCOL_VERSION),
                 ("legacy", LEGACY_PROTOCOL_VERSION),
@@ -599,7 +619,7 @@ mod tests {
             }
             let bytes = fs::read(directory.path().join("request")).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(request["id"], 5);
+            assert_eq!(request["id"], 6);
             assert!(request["command"].get("operationId").is_none());
         }
 
@@ -611,10 +631,12 @@ mod tests {
                  IFS= read -r previous\n\
                  printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
                  IFS= read -r previous\n\
-                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"hello\",\"version\":2}}'\n\
+                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
+                 IFS= read -r previous\n\
+                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"hello\",\"version\":2}}'\n\
                  IFS= read -r request\n\
                  printf '%s\\n' \"$request\" > request\n\
-                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
+                 printf '%s\\n' '{\"id\":5,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -628,7 +650,7 @@ mod tests {
             transport.execute(action(), &token).await.unwrap();
             let bytes = fs::read(directory.path().join("request")).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(request["id"], 4);
+            assert_eq!(request["id"], 5);
             assert_eq!(request["command"]["operationId"], 1);
         }
 
@@ -638,10 +660,12 @@ mod tests {
                 "IFS= read -r newest\n\
                  printf '%s\\n' '{\"id\":1,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
                  IFS= read -r previous\n\
-                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"hello\",\"version\":3}}'\n\
+                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
+                 IFS= read -r previous\n\
+                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"hello\",\"version\":3}}'\n\
                  IFS= read -r request\n\
                  printf '%s\\n' \"$request\" > request\n\
-                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"result\",\"result\":{\"type\":\"accessibility\",\"snapshotId\":\"scoped\",\"tree\":{\"nodes\":[],\"truncated\":false}}}}'",
+                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"result\",\"result\":{\"type\":\"accessibility\",\"snapshotId\":\"scoped\",\"tree\":{\"nodes\":[],\"truncated\":false}}}}'",
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -669,6 +693,56 @@ mod tests {
                     .unwrap();
             assert_eq!(record["command"]["request"]["action"], "accessibility");
             assert!(record["command"].get("operationId").is_none());
+        }
+
+        #[tokio::test]
+        async fn version_four_keeps_interactive_snapshots_but_does_not_open_a_picker() {
+            let (directory, path) = helper_script(
+                r#"IFS= read -r newest
+printf '%s\n' '{"id":1,"reply":{"type":"error","error":{"code":"invalid_request","message":"unsupported version"}}}'
+IFS= read -r previous
+printf '%s\n' '{"id":2,"reply":{"type":"hello","version":4}}'
+IFS= read -r request
+printf '%s\n' "$request" > request
+printf '%s\n' '{"id":3,"reply":{"type":"result","result":{"type":"accessibility_interactive","snapshotId":"scoped","tree":{"nodes":[],"truncated":false},"invokable":[]}}}'"#,
+            );
+            let token = CancellationToken::new();
+            let mut transport = start_fixture(&path, &token).await;
+            let open = HelperCommand::OpenNative {
+                desktop_session_id: "desktop".into(),
+                access: vanora_protocol::computer_use::Access::Observe,
+                max_image_width: 120,
+                max_image_height: 120,
+            };
+            assert!(matches!(
+                transport.request(open, &token).await.unwrap(),
+                HelperReply::Error { error } if error.code == ErrorCode::CapabilityUnavailable
+            ));
+            let accessibility = Request::Accessibility {
+                desktop_session_id: "desktop".into(),
+            };
+            assert!(matches!(
+                transport
+                    .execute(accessibility.clone(), &token)
+                    .await
+                    .unwrap(),
+                HelperReply::Result {
+                    result: Reply::AccessibilityInteractive { .. }
+                }
+            ));
+            let record: HelperRequest =
+                serde_json::from_slice(&fs::read(directory.path().join("request")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                record,
+                HelperRequest {
+                    id: 3,
+                    command: HelperCommand::Execute {
+                        request: accessibility,
+                        operation_id: None
+                    },
+                }
+            );
         }
 
         #[tokio::test]

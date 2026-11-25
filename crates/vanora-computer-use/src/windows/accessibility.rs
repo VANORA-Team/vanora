@@ -41,9 +41,7 @@ use windows::{
     core::{Error as WindowsError, Result as WindowsResult},
 };
 
-use super::{
-    PhysicalPixels, Source, Target, WindowIdentity, WindowsDesktop, session_watch, window_identity,
-};
+use super::{PhysicalPixels, Source, Target, WindowIdentity, WindowsDesktop, window_identity};
 use crate::{AccessibilitySnapshot, BackendInputFailure, Geometry, TargetKind};
 
 const CALL_TIMEOUT_MS: u32 = 120;
@@ -243,11 +241,20 @@ struct SelectedWindow {
 
 impl SelectedWindow {
     fn resolve(desktop: &WindowsDesktop, target: &Target) -> Result<Self, Failure> {
-        let native = desktop
-            .target_ids
-            .resolve(target)
-            .map_err(|_| target_changed())?;
-        let source = Source::resolve(&native).map_err(|_| target_changed())?;
+        let listed;
+        let native = if let Some(picked) = &desktop.picked {
+            picked
+                .native_target(target)
+                .map_err(|_| target_changed())?
+                .ok_or_else(unavailable)?
+        } else {
+            listed = desktop
+                .target_ids
+                .resolve(target)
+                .map_err(|_| target_changed())?;
+            &listed
+        };
+        let source = Source::resolve(native).map_err(|_| target_changed())?;
         let source_geometry = source.geometry().map_err(|_| target_changed())?;
         let (handle, identity) = match source {
             Source::Window { handle, identity } => (handle, identity),
@@ -752,7 +759,7 @@ fn check_authorization(desktop: &WindowsDesktop, cancelled: &AtomicBool) -> Resu
             "Accessibility observation was cancelled.",
         ));
     }
-    session_watch::validate(desktop.session_watch.as_ref()).map_err(|_| {
+    desktop.validate_desktop().map_err(|_| {
         Failure::new(
             ErrorCode::SessionClosed,
             "Windows desktop authorization ended.",

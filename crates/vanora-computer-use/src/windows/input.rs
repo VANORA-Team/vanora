@@ -29,13 +29,15 @@ use windows::Win32::{
 };
 
 use super::{
-    Geometry, Input, Source, Target, input_cancelled, input_failure, session_watch, virtual_desktop,
+    Geometry, Input, Source, Target, input_cancelled, input_failure, picker::PickedCapture,
+    session_watch, virtual_desktop,
 };
 use crate::{Button, Modifier, Point};
 
 pub(super) fn perform(
     held: &mut HeldInput,
     session_watch: Option<&session_watch::SessionWatch>,
+    picked: Option<&PickedCapture>,
     target: &Target,
     geometry: Geometry,
     action: &Input,
@@ -45,6 +47,7 @@ pub(super) fn perform(
         target,
         geometry,
         session_watch,
+        picked,
         cancelled,
         delivery: Delivery::NotSent,
     };
@@ -123,6 +126,7 @@ struct ActionContext<'a> {
     target: &'a Target,
     geometry: Geometry,
     session_watch: Option<&'a session_watch::SessionWatch>,
+    picked: Option<&'a PickedCapture>,
     cancelled: &'a AtomicBool,
     delivery: Delivery,
 }
@@ -142,7 +146,13 @@ impl ActionContext<'_> {
     fn check_session(&self) -> Result<()> {
         self.check_cancelled()?;
         session_watch::validate(self.session_watch)
-            .map_err(|error| self.failure(ErrorCode::TargetUnsafe, error))
+            .map_err(|error| self.failure(ErrorCode::TargetUnsafe, error))?;
+        if let Some(picked) = self.picked {
+            picked
+                .validate()
+                .map_err(|error| self.failure(ErrorCode::TargetUnsafe, error))?;
+        }
+        Ok(())
     }
 
     fn source(&self) -> Result<Source> {

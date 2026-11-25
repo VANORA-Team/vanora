@@ -1,4 +1,7 @@
-use std::{sync::mpsc::sync_channel, time::Duration};
+use std::{
+    sync::mpsc::sync_channel,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
@@ -7,9 +10,10 @@ use windows::{
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        SizeInt32,
     },
     Win32::{
-        Foundation::HMODULE,
+        Foundation::{HMODULE, S_OK},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::{
@@ -29,7 +33,7 @@ use windows::{
     core::{Interface, factory},
 };
 
-use super::{Geometry, Source};
+use super::{Capture, Geometry, Source};
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
@@ -45,10 +49,6 @@ pub(super) fn check_support() -> Result<()> {
 
 pub(super) fn read(source: &Source, geometry: Geometry) -> Result<RgbaImage> {
     let _apartment = Apartment::enter()?;
-    ensure!(
-        u64::from(geometry.width) * u64::from(geometry.height) <= MAX_PIXELS,
-        "Windows capture is too large"
-    );
     let factory = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
         .context("get Windows Graphics Capture factory")?;
     let item: GraphicsCaptureItem = unsafe {
@@ -58,11 +58,20 @@ pub(super) fn read(source: &Source, geometry: Geometry) -> Result<RgbaImage> {
         }
     }
     .context("open Windows capture target")?;
-    let size = item.Size().context("read Windows capture dimensions")?;
-    ensure!(
-        size.Width == geometry.width as i32 && size.Height == geometry.height as i32,
-        "Windows capture dimensions do not match the target bounds"
-    );
+    Ok(read_item(&item, Some(geometry))?.image)
+}
+
+pub(super) fn read_picked(
+    item: &GraphicsCaptureItem,
+    geometry: Option<Geometry>,
+) -> Result<Capture> {
+    let _apartment = Apartment::enter()?;
+    read_item(item, geometry)
+}
+
+fn read_item(item: &GraphicsCaptureItem, expected: Option<Geometry>) -> Result<Capture> {
+    let mut size = item.Size().context("read Windows capture dimensions")?;
+    let mut geometry = frame_geometry(size, expected)?;
 
     let (device, context) = create_device(D3D_DRIVER_TYPE_HARDWARE)
         .or_else(|_| create_device(D3D_DRIVER_TYPE_WARP))
@@ -78,7 +87,7 @@ pub(super) fn read(source: &Source, geometry: Geometry) -> Result<RgbaImage> {
     )
     .context("create Windows frame pool")?;
     let session = pool
-        .CreateCaptureSession(&item)
+        .CreateCaptureSession(item)
         .context("create Windows capture session")?;
     let capture = ActiveCapture { session, pool };
     // The cursor can obscure a point the model is trying to inspect.
@@ -96,22 +105,77 @@ pub(super) fn read(source: &Source, geometry: Geometry) -> Result<RgbaImage> {
         .session
         .StartCapture()
         .context("start Windows capture")?;
-    frame_event
-        .recv_timeout(FRAME_TIMEOUT)
-        .context("Windows capture did not produce a frame")?;
-    let frame = capture
-        .pool
-        .TryGetNextFrame()
-        .context("read Windows capture frame")?;
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    let mut resized = false;
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .context("Windows capture did not produce a frame")?;
+        frame_event
+            .recv_timeout(remaining)
+            .context("Windows capture did not produce a frame")?;
+        let frame = match capture.pool.TryGetNextFrame() {
+            Ok(frame) => frame,
+            // An arrival callback from before Recreate can race the discarded frame queue.
+            Err(error) if error.code() == S_OK => continue,
+            Err(error) => return Err(error).context("read Windows capture frame"),
+        };
+        let content = frame.ContentSize()?;
+        if content == size {
+            let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let texture: ID3D11Texture2D = unsafe { surface.GetInterface() }?;
+            let image = copy_pixels(&device, &context, &texture, geometry)?;
+            frame.Close().context("close Windows capture frame")?;
+            return Ok(Capture { image, geometry });
+        }
+
+        // A picker item can outlive its initial size. Retry only when there are no input bounds to preserve.
+        ensure!(
+            expected.is_none() && !resized,
+            "Windows target resized during capture"
+        );
+        frame
+            .Close()
+            .context("close resized Windows capture frame")?;
+        size = content;
+        geometry = frame_geometry(size, None)?;
+        let _ = frame_event.try_recv();
+        capture
+            .pool
+            .Recreate(
+                &capture_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                1,
+                size,
+            )
+            .context("resize the Windows frame pool")?;
+        resized = true;
+    }
+}
+
+fn frame_geometry(size: SizeInt32, expected: Option<Geometry>) -> Result<Geometry> {
+    let width = u32::try_from(size.Width)?;
+    let height = u32::try_from(size.Height)?;
+    ensure!(width > 0 && height > 0, "Windows capture is empty");
     ensure!(
-        frame.ContentSize()? == size,
-        "Windows target resized during capture"
+        u64::from(width) * u64::from(height) <= MAX_PIXELS,
+        "Windows capture is too large"
     );
-    let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-    let texture: ID3D11Texture2D = unsafe { surface.GetInterface() }?;
-    let image = copy_pixels(&device, &context, &texture, geometry)?;
-    frame.Close().context("close Windows capture frame")?;
-    Ok(image)
+    if let Some(geometry) = expected {
+        ensure!(
+            geometry.width == width && geometry.height == height,
+            "Windows capture dimensions do not match the target bounds"
+        );
+        Ok(geometry)
+    } else {
+        Ok(Geometry {
+            x: 0,
+            y: 0,
+            width,
+            height,
+            revision: 0,
+        })
+    }
 }
 
 fn create_device(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -196,10 +260,10 @@ impl Drop for Mapping<'_> {
     }
 }
 
-struct Apartment;
+pub(super) struct Apartment;
 
 impl Apartment {
-    fn enter() -> Result<Self> {
+    pub(super) fn enter() -> Result<Self> {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.context("initialize Windows Runtime")?;
         Ok(Self)
     }

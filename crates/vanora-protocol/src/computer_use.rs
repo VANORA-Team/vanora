@@ -8,7 +8,9 @@ pub mod framing;
 pub use framing::MAX_RECORD_BYTES;
 
 /// Latest version offered when negotiating a desktop helper connection.
-pub const PROTOCOL_VERSION: u32 = ACCESSIBILITY_ACTION_PROTOCOL_VERSION;
+pub const PROTOCOL_VERSION: u32 = NATIVE_SELECTION_PROTOCOL_VERSION;
+/// This version lets a helper open a source through its native desktop chooser.
+pub const NATIVE_SELECTION_PROTOCOL_VERSION: u32 = 5;
 /// This version allows input through an element from a live accessibility snapshot.
 pub const ACCESSIBILITY_ACTION_PROTOCOL_VERSION: u32 = 4;
 /// This version adds read-only accessibility observations.
@@ -325,6 +327,8 @@ pub struct Grant {
 pub enum TargetKind {
     Window,
     Display,
+    /// A shared capture whose platform does not expose a native window or display identity.
+    Surface,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -609,6 +613,13 @@ pub enum HelperCommand {
     Open {
         grant: Grant,
     },
+    /// Ask the desktop user to consent to one source in the platform chooser.
+    OpenNative {
+        desktop_session_id: String,
+        access: Access,
+        max_image_width: u32,
+        max_image_height: u32,
+    },
     Execute {
         request: Request,
         /// A per-grant input batch ID, independent of the stdio request ID.
@@ -618,6 +629,16 @@ pub enum HelperCommand {
     Cancel {
         desktop_session_id: String,
     },
+}
+
+impl HelperCommand {
+    pub const fn minimum_protocol_version(&self) -> u32 {
+        match self {
+            Self::OpenNative { .. } => NATIVE_SELECTION_PROTOCOL_VERSION,
+            Self::Execute { request, .. } => request.minimum_protocol_version(),
+            _ => LEGACY_PROTOCOL_VERSION,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -641,6 +662,24 @@ mod tests {
     use serde_json::{from_value, json, to_value};
 
     use super::*;
+
+    #[test]
+    fn native_open_does_not_accept_a_caller_selected_target() {
+        let wire = json!({
+            "type": "open_native", "desktopSessionId": "fixture", "access": "observe",
+            "maxImageWidth": 100, "maxImageHeight": 120
+        });
+        let command: HelperCommand = from_value(wire.clone()).unwrap();
+        assert_eq!(
+            command.minimum_protocol_version(),
+            NATIVE_SELECTION_PROTOCOL_VERSION
+        );
+        assert_eq!(to_value(command).unwrap(), wire);
+
+        let mut supplied_target = wire;
+        supplied_target["targetId"] = json!("arbitrary");
+        assert!(from_value::<HelperCommand>(supplied_target).is_err());
+    }
 
     #[test]
     fn accessibility_uses_a_distinct_and_strict_wire_shape() {

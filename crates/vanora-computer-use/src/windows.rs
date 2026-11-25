@@ -5,6 +5,7 @@ mod capture;
 mod input;
 #[cfg(test)]
 mod native_tests;
+mod picker;
 mod session_watch;
 
 use std::{
@@ -63,6 +64,7 @@ struct WindowsDesktop {
     target_ids: TargetIds,
     action_scope: Option<Scope>,
     accessibility: Option<accessibility::Snapshot>,
+    picked: Option<picker::PickedCapture>,
 }
 
 pub(crate) fn connect() -> Result<Box<dyn Backend>> {
@@ -74,16 +76,66 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         target_ids: TargetIds::default(),
         action_scope: None,
         accessibility: None,
+        picked: None,
     }))
 }
 
+impl WindowsDesktop {
+    fn validate_desktop(&self) -> Result<()> {
+        session_watch::validate(self.session_watch.as_ref())?;
+        if let Some(picked) = &self.picked {
+            picked.validate()?;
+        }
+        Ok(())
+    }
+}
+
 impl Backend for WindowsDesktop {
+    fn select_native_target(
+        &mut self,
+        access: Access,
+        cancelled: &AtomicBool,
+    ) -> Result<Target, Failure> {
+        if self.session_watch.is_some() {
+            return Err(Failure::new(
+                ErrorCode::DesktopBusy,
+                "Windows desktop authorization is already active.",
+            ));
+        }
+        let watch = SessionWatch::start().map_err(|error| {
+            Failure::new(
+                ErrorCode::BackendUnavailable,
+                format!("Could not watch the Windows desktop: {error:#}"),
+            )
+        })?;
+        let picked = picker::PickedCapture::select(access, cancelled, &watch)?;
+        let target = picked.target().clone();
+        self.target_ids.clear();
+        self.session_watch = Some(watch);
+        self.picked = Some(picked);
+        Ok(target)
+    }
+
     fn authorize(&mut self, grant: &Grant, _cancelled: &AtomicBool) -> Result<()> {
         self.action_scope = None;
         self.discard_accessibility_snapshot();
-        self.session_watch = None;
-        self.session_watch = Some(SessionWatch::start()?);
-        session_watch::validate(self.session_watch.as_ref())?;
+        if let Some(picked) = &self.picked {
+            if !picked.permits(grant) {
+                return Err(Failure::new(
+                    ErrorCode::PermissionDenied,
+                    "The grant does not match the Windows source selection.",
+                )
+                .into());
+            }
+            ensure!(
+                self.session_watch.is_some(),
+                "Windows picker desktop watcher is unavailable"
+            );
+        } else {
+            self.session_watch = None;
+            self.session_watch = Some(SessionWatch::start()?);
+        }
+        self.validate_desktop()?;
         if grant.access == Access::Control {
             self.action_scope = Some(grant.scope.clone());
         }
@@ -91,11 +143,14 @@ impl Backend for WindowsDesktop {
     }
 
     fn validate_grant(&mut self, _grant: &Grant) -> Result<()> {
-        session_watch::validate(self.session_watch.as_ref())
+        self.validate_desktop()
     }
 
     fn targets(&mut self) -> Result<Vec<Target>> {
-        session_watch::validate(self.session_watch.as_ref())?;
+        self.validate_desktop()?;
+        if let Some(picked) = &self.picked {
+            return Ok(vec![picked.target().clone()]);
+        }
         let _dpi = PhysicalPixels::enter()?;
         let mut targets = Vec::new();
         let data = LPARAM(std::ptr::from_mut(&mut targets) as isize);
@@ -110,8 +165,13 @@ impl Backend for WindowsDesktop {
     }
 
     fn capture(&mut self, target: &Target) -> Result<Capture> {
-        session_watch::validate(self.session_watch.as_ref())?;
+        self.validate_desktop()?;
         let _dpi = PhysicalPixels::enter()?;
+        if let Some(picked) = &self.picked {
+            let frame = picked.capture(target)?;
+            self.validate_desktop()?;
+            return Ok(frame);
+        }
         let target = self.target_ids.resolve(target)?;
         let source = Source::resolve(&target)?;
         let geometry = source.geometry()?;
@@ -161,14 +221,20 @@ impl Backend for WindowsDesktop {
         cancelled: &AtomicBool,
     ) -> Result<()> {
         let _dpi = PhysicalPixels::enter().map_err(target_unsafe)?;
-        let target = self
-            .target_ids
-            .resolve(target)
-            .map_err(|error| input_failure(ErrorCode::TargetChanged, error, Delivery::NotSent))?;
+        let native;
+        let target = if let Some(picked) = &self.picked {
+            picked.input_target(target).map_err(target_unsafe)?
+        } else {
+            native = self.target_ids.resolve(target).map_err(|error| {
+                input_failure(ErrorCode::TargetChanged, error, Delivery::NotSent)
+            })?;
+            &native
+        };
         input::perform(
             &mut self.held_input,
             self.session_watch.as_ref(),
-            &target,
+            self.picked.as_ref(),
+            target,
             geometry,
             action,
             cancelled,
@@ -176,6 +242,9 @@ impl Backend for WindowsDesktop {
     }
 
     fn capabilities(&self) -> Capabilities {
+        if self.picked.is_some() && self.action_scope.is_none() {
+            return Capabilities::default();
+        }
         Capabilities {
             pointer: true,
             keyboard: true,
@@ -193,6 +262,7 @@ impl Backend for WindowsDesktop {
         let released = self.release();
         self.discard_accessibility_snapshot();
         self.action_scope = None;
+        self.picked = None;
         self.session_watch = None;
         self.target_ids.clear();
         released
@@ -238,6 +308,9 @@ impl Source {
                     handle,
                     identity: window_identity(handle)?,
                 }
+            }
+            TargetKind::Surface => {
+                anyhow::bail!("Windows surface has no native window or display ID")
             }
         };
         ensure!(source.id()? == target.id, "Windows target identity changed");

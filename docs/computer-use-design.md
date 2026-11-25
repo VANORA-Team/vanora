@@ -142,6 +142,7 @@ flowchart LR
 ### Windows
 
 - 用户态助手在交互登录会话中运行，使用 Windows Graphics Capture 和系统选择器取帧，使用 `SendInput` 发送前台输入。进程声明 Per-Monitor DPI 感知并实测多屏坐标。用户切换桌面、锁屏或输入被 UIPI 阻挡时，暂停或返回相应错误。服务进程可连接已注册助手，实际捕获和输入由登录会话里的助手完成。 [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture) · [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) · [交互服务会话](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services)
+- 个人桌面通过助手协议 v5 打开系统选择器。助手保留系统返回的捕获对象，随后沿用该对象取图。窗口和身份不透明的来源只开放观察。控制需要另行授权，并由系统提供可验证的显示器身份。用户取消、来源关闭或图形登录状态变化都会终止该次授权。 [Microsoft 捕获对象身份接口](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/Windows.Graphics.Capture.Interop.h)
 - 首个无人值守后端使用带交互会话的专用 Windows VM。运行时和执行器都部署在 VM 中，管理员显式为测试工作区配置允许在该交互会话内启动程序的执行器。正常工作区权限仍用于检查启动请求。Vanora 的 Windows Shell 沙箱会为受限账户创建私有桌面。要直接复用它，需要先验证同一沙箱会话中的图形启动、捕获、输入和清理。当前会话的执行器缺少已验证的图形启动能力时，返回 `capability_unavailable`，并附上所缺的能力。 [Vanora 沙箱](sandbox.md) · [Windows 沙箱桌面创建](../crates/vanora-sandbox/backends/windows/src/windows_backend/coordinator.rs)
 
 三端通用基线是截图、移动、点击、滚动、拖动和键盘。可用文本输入、单窗口输入、无障碍树和后端支持的附加能力由 `open` 返回。已配置的隔离 VM 也可用 RFB 接收像素并发键鼠，作为后续可替换后端。VM 连接目标由管理员登记，工具参数使用环境 ID。 [RFB 协议](https://www.rfc-editor.org/rfc/rfc6143.html) · [Anthropic VNC 示例](https://github.com/anthropics/claude-quickstarts/blob/main/computer-toolset/README.md)

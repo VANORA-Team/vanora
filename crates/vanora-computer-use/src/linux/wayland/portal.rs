@@ -289,6 +289,7 @@ pub(super) fn source_bit(kind: TargetKind) -> u32 {
     match kind {
         TargetKind::Display => 1,
         TargetKind::Window => 2,
+        TargetKind::Surface => unreachable!("Wayland portal sources have a known type"),
     }
 }
 

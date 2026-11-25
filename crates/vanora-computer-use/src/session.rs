@@ -32,6 +32,19 @@ const CANCEL_POLL: Duration = Duration::from_millis(10);
 const ACCESSIBILITY_SNAPSHOT_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_INVOKABLE_NODES: usize = 128;
 
+pub(crate) fn validate_grant_parameters(id: &str, width: u32, height: u32) -> Result<(), Failure> {
+    if id.is_empty()
+        || !(1..=MAX_IMAGE_SIDE).contains(&width)
+        || !(1..=MAX_IMAGE_SIDE).contains(&height)
+    {
+        return Err(Failure::new(
+            ErrorCode::InvalidRequest,
+            "Desktop grant requires an ID and valid image dimensions.",
+        ));
+    }
+    Ok(())
+}
+
 /// Backends use this when they know whether a failed operation sent input.
 #[derive(Debug)]
 pub struct BackendInputFailure {
@@ -67,15 +80,11 @@ struct InteractiveSnapshot {
 impl DesktopSession {
     /// Opens a session after the caller has authorized a particular desktop or target.
     pub fn open(backend: Box<dyn Backend>, grant: Grant) -> Result<(Self, Reply), Failure> {
-        if grant.desktop_session_id.is_empty()
-            || !(1..=MAX_IMAGE_SIDE).contains(&grant.max_image_width)
-            || !(1..=MAX_IMAGE_SIDE).contains(&grant.max_image_height)
-        {
-            return Err(Failure::new(
-                ErrorCode::InvalidRequest,
-                "Desktop grant requires an ID and valid image dimensions.",
-            ));
-        }
+        validate_grant_parameters(
+            &grant.desktop_session_id,
+            grant.max_image_width,
+            grant.max_image_height,
+        )?;
 
         let mut desktop = Self {
             backend,
@@ -385,12 +394,15 @@ impl DesktopSession {
         })?;
         targets.retain(|target| match &self.grant.scope {
             Scope::Target { target_id } => {
-                target.kind == TargetKind::Window && target.id == *target_id
+                target.id == *target_id
+                    && (target.kind == TargetKind::Window
+                        || (target.kind == TargetKind::Surface
+                            && self.grant.access == Access::Observe))
             }
             Scope::Display { target_id } => {
                 target.kind == TargetKind::Display && target.id == *target_id
             }
-            Scope::TestDesktop => true,
+            Scope::TestDesktop => target.kind != TargetKind::Surface,
         });
         Ok(targets)
     }

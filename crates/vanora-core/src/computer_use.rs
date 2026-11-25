@@ -22,7 +22,7 @@ use tokio::{
 };
 use vanora_protocol::computer_use::{
     Access, AccessibilityTree, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
-    InvokableElement, Reply, Request, Scope, SessionState, Source, TargetKind,
+    InvokableElement, Reply, Request, Scope, SessionInfo, SessionState, Source, TargetKind,
 };
 
 use crate::{
@@ -476,6 +476,9 @@ impl DesktopTool {
         {
             Ok(result) => result,
             Err(error) => {
+                if lease.cancellation.is_cancelled() {
+                    return failure(ErrorCode::Cancelled, "Desktop selection cancelled.");
+                }
                 return match error.downcast::<Failure>() {
                     Ok(error) => Reply::Error { error },
                     Err(error) => failure(ErrorCode::BackendUnavailable, format!("{error:#}")),
@@ -517,6 +520,9 @@ async fn confirm_local_desktop(
         Access::Control => "Allow keyboard and mouse input on a selected display. The current model will receive its screenshots.",
     }.to_owned();
     reason.push_str(" If this source provides accessibility data, the model can also read its labels and visible text.");
+    if cfg!(windows) {
+        reason.push_str(" Choose the source in the Windows sharing dialog on the desktop host.");
+    }
     let permission = interaction.request(InteractionKind::Permission {
         tool_name: TOOL_NAME.to_owned(),
         input: json!({"access":access,"purpose":purpose}),
@@ -569,6 +575,7 @@ async fn select_local_desktop(
             let kind = match target.kind {
                 TargetKind::Window => "Window",
                 TargetKind::Display => "Display",
+                TargetKind::Surface => "Shared source",
             };
             format!("{}. {kind} · {title}", index + 1)
         })
@@ -596,7 +603,7 @@ async fn select_local_desktop(
             let target = &targets[index];
             let target_id = target.id.clone();
             match target.kind {
-                TargetKind::Window => Scope::Target { target_id },
+                TargetKind::Window | TargetKind::Surface => Scope::Target { target_id },
                 TargetKind::Display => Scope::Display { target_id },
             }
         }))
@@ -626,48 +633,97 @@ async fn start(
     } else {
         Transport::start(&environment.helper, &args, cancellation).await?
     };
-    let scope = if let Some(selection) = selection {
-        let Some(scope) =
-            select_local_desktop(&mut transport, selection, access, cancellation).await?
-        else {
-            return Ok((
-                transport,
-                failure(ErrorCode::Cancelled, "No desktop source was selected."),
-            ));
-        };
-        scope
+    let max_image_width = image_dimension(image_limits.and_then(|limits| limits.max_width));
+    let max_image_height = image_dimension(image_limits.and_then(|limits| limits.max_height));
+    let command = if cfg!(windows) && selection.is_some() {
+        HelperCommand::OpenNative {
+            desktop_session_id: lease.id.clone(),
+            access,
+            max_image_width,
+            max_image_height,
+        }
     } else {
-        Scope::TestDesktop
-    };
-    let grant = Grant {
-        desktop_session_id: lease.id.clone(),
-        scope,
-        access,
-        max_image_width: image_dimension(image_limits.and_then(|limits| limits.max_width)),
-        max_image_height: image_dimension(image_limits.and_then(|limits| limits.max_height)),
-    };
-    let reply = match transport
-        .request(
-            HelperCommand::Open {
-                grant: grant.clone(),
+        let scope = if let Some(selection) = selection {
+            let Some(scope) =
+                select_local_desktop(&mut transport, selection, access, cancellation).await?
+            else {
+                return Ok((
+                    transport,
+                    failure(ErrorCode::Cancelled, "No desktop source was selected."),
+                ));
+            };
+            scope
+        } else {
+            Scope::TestDesktop
+        };
+        HelperCommand::Open {
+            grant: Grant {
+                desktop_session_id: lease.id.clone(),
+                scope,
+                access,
+                max_image_width,
+                max_image_height,
             },
-            cancellation,
-        )
-        .await?
-    {
+        }
+    };
+    let reply = match transport.request(command.clone(), cancellation).await? {
         HelperReply::Result { result } => result,
         HelperReply::Error { error } => Reply::Error { error },
         _ => bail!("unexpected desktop helper response"),
     };
-    if let Reply::Session { session, .. } = &reply {
+    if let Reply::Session { session, frame } = &reply {
         ensure!(
-            session.desktop_session_id == grant.desktop_session_id
-                && session.access == grant.access
-                && session.scope == grant.scope,
+            open_grant_matches(&command, session)
+                && (!matches!(command, HelperCommand::OpenNative { .. }) || frame.is_some()),
             "desktop helper returned a different session grant"
+        );
+    } else if matches!(command, HelperCommand::OpenNative { .. }) {
+        ensure!(
+            matches!(reply, Reply::Error { .. }),
+            "desktop helper did not return a native session grant"
         );
     }
     Ok((transport, reply))
+}
+
+fn open_grant_matches(command: &HelperCommand, session: &SessionInfo) -> bool {
+    match command {
+        HelperCommand::Open { grant } => {
+            session.desktop_session_id == grant.desktop_session_id
+                && session.access == grant.access
+                && session.scope == grant.scope
+        }
+        HelperCommand::OpenNative {
+            desktop_session_id,
+            access,
+            ..
+        } => {
+            if session.desktop_session_id != *desktop_session_id
+                || session.access != *access
+                || session.state != SessionState::Active
+            {
+                return false;
+            }
+            let Some(target) = &session.target else {
+                return false;
+            };
+            if target.id.is_empty()
+                || (*access == Access::Observe && session.capabilities != Default::default())
+            {
+                return false;
+            }
+            match (&session.scope, target.kind, access) {
+                (Scope::Display { target_id }, TargetKind::Display, _) => *target_id == target.id,
+                (
+                    Scope::Target { target_id },
+                    TargetKind::Window | TargetKind::Surface,
+                    Access::Observe,
+                ) => *target_id == target.id,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 async fn with_cancellation<T>(
@@ -867,6 +923,54 @@ fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
 mod tests {
     use super::*;
     use vanora_protocol::computer_use::Frame;
+
+    #[test]
+    fn native_grants_match_only_the_selected_source_and_access() {
+        use vanora_protocol::computer_use::{Capabilities, Target};
+
+        let command = |access| HelperCommand::OpenNative {
+            desktop_session_id: "native".into(),
+            access,
+            max_image_width: 120,
+            max_image_height: 120,
+        };
+        let observe = command(Access::Observe);
+        let control = command(Access::Control);
+        let mut session = SessionInfo {
+            desktop_session_id: "native".into(),
+            access: Access::Observe,
+            state: SessionState::Active,
+            scope: Scope::Target {
+                target_id: "selected".into(),
+            },
+            target: Some(Target {
+                id: "selected".into(),
+                title: "Fixture".into(),
+                kind: TargetKind::Surface,
+            }),
+            capabilities: Capabilities::default(),
+        };
+        assert!(open_grant_matches(&observe, &session));
+        assert!(!open_grant_matches(&control, &session));
+        session.capabilities.pointer = true;
+        assert!(!open_grant_matches(&observe, &session));
+        session.access = Access::Control;
+        assert!(!open_grant_matches(&control, &session));
+        session.target.as_mut().unwrap().kind = TargetKind::Display;
+        session.scope = Scope::Display {
+            target_id: "selected".into(),
+        };
+        assert!(open_grant_matches(&control, &session));
+        session.state = SessionState::Paused;
+        assert!(!open_grant_matches(&control, &session));
+        session.state = SessionState::Active;
+        session.scope = Scope::Display {
+            target_id: "other".into(),
+        };
+        assert!(!open_grant_matches(&control, &session));
+        session.scope = Scope::TestDesktop;
+        assert!(!open_grant_matches(&control, &session));
+    }
 
     #[cfg(unix)]
     async fn closed_desktop_transport(lease: &ComputerUseLease) -> Result<Transport> {
