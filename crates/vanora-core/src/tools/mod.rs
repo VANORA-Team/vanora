@@ -4,6 +4,7 @@ mod bash;
 mod edit;
 mod find;
 mod grep;
+pub(crate) mod host_coordination;
 mod ls;
 mod process;
 mod read;
@@ -864,6 +865,13 @@ where
             "tool error: subagent definition does not allow tool {:?}",
             call.name
         ));
+    }
+
+    if call.name == host_coordination::TOOL_NAME
+        && interaction.is_some_and(InteractionClient::host_coordination_available)
+    {
+        return host_coordination::execute(&call.input, interaction, !permissions.plan.is_active())
+            .await;
     }
 
     let is_known_tool = (call.name == SESSION_SEARCH_TOOL_NAME && session_search.is_some())
@@ -1970,6 +1978,14 @@ async fn authorize_current(
 
     let permission_call = PermissionCall::new(&call.name, &call.input);
     let boundary = permission_boundary(call, permissions);
+    if permissions.require_workspace_confinement
+        && matches!(
+            boundary,
+            Boundary::OutsideSandbox | Boundary::SandboxUnavailable
+        )
+    {
+        bail!("Host task commands and file writes must stay within the task workspace");
+    }
     let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
         DecisionAction::Allow => return Ok(()),
@@ -2139,6 +2155,9 @@ async fn request_permission(
             "permission request for tool {:?} received a plan decision",
             call.name
         ))),
+        InteractionResponse::HostCoordination(_) => {
+            bail!("permission request received a Host coordination response")
+        }
     }
 }
 
@@ -2552,6 +2571,9 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
         InteractionResponse::Plan(_) => Err(anyhow::Error::msg(
             "question request received a plan decision",
         )),
+        InteractionResponse::HostCoordination(_) => {
+            bail!("question request received a Host coordination response")
+        }
     }
 }
 
@@ -3524,6 +3546,9 @@ async fn confirm_project_agents(
         InteractionResponse::Plan(_) => Err(anyhow::Error::msg(
             "project subagent confirmation received a plan decision",
         )),
+        InteractionResponse::HostCoordination(_) => {
+            bail!("project subagent confirmation received a Host coordination response")
+        }
     }
 }
 
@@ -4263,6 +4288,56 @@ mod tool_alignment_tests {
             PermissionRules::empty(),
             true,
         )
+    }
+
+    #[tokio::test]
+    async fn delegated_tasks_cannot_widen_shell_or_file_scope_through_an_ask_rule() -> Result<()> {
+        let rules = PermissionRules::from_value(&json!({
+            "ask": ["Bash(echo reviewed:*)", "Write"]
+        }))?;
+        let mut permissions = SessionPermissions::from_axes(
+            crate::permissions::PermissionAxes::new(
+                crate::permissions::SandboxMode::WorkspaceWrite,
+                crate::permissions::ApprovalPolicy::Granular(
+                    vanora_protocol::GranularApprovalPolicy {
+                        rules: true,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            rules,
+            true,
+        );
+        permissions.require_workspace_confinement = true;
+        assert!(!permissions.tool_file_access().write_outside);
+        let mut allowed = HashSet::new();
+        let cancellation = CancellationToken::new();
+        for call in [
+            review_call(),
+            tool_call(
+                "write",
+                json!({"path": "../original", "content": "outside"}),
+            ),
+        ] {
+            let error = authorize(
+                &call,
+                Path::new("workspace"),
+                &mut permissions,
+                None,
+                &mut allowed,
+                &cancellation,
+                None,
+            )
+            .await
+            .err()
+            .context("unconfined tool was authorized")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("must stay within the task workspace")
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

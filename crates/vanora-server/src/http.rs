@@ -24,10 +24,12 @@ use vanora_core::{
 };
 use vanora_protocol::{
     MAX_SESSION_IMPORT_BYTES, PROTOCOL_VERSION, ProjectPluginTrust, ProjectPluginTrustUpdate,
-    SessionArchiveResponse, SessionListItem,
+    SessionArchiveResponse, SessionListItem, host_task::HostTaskRecord,
 };
 
-use crate::access::{AuthenticatedPrincipal, active_grant_for_connection, authorize_host_session};
+use crate::access::{
+    AuthenticatedPrincipal, active_grant_for_connection, authenticate_host, authorize_host_session,
+};
 use crate::durable::DurableManager;
 use crate::grants::{SessionGrant, SessionGrantId, SessionGrantPermission, SessionGrantStore};
 use crate::sessions::{ForkSessionError, SessionHandle, SessionImportError, SessionManager};
@@ -101,6 +103,7 @@ pub(crate) fn session_http_error_response(
 #[derive(Clone)]
 pub(crate) struct ServerState {
     pub(crate) sessions: SessionManager,
+    pub(crate) host_tasks: crate::host_tasks::HostTasks,
     pub(crate) durable: Option<DurableManager>,
     pub(crate) owner_token: Arc<str>,
     pub(crate) lan_pairing: Option<Arc<crate::pairing::PairingDiscovery>>,
@@ -114,6 +117,27 @@ impl ServerState {
     pub(crate) fn durable(&self) -> Result<&DurableManager, StatusCode> {
         self.durable.as_ref().ok_or(StatusCode::NOT_FOUND)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn lan_state_for_test(
+    sessions: SessionManager,
+    grants_database: &std::path::Path,
+) -> Result<ServerState> {
+    let (grant_revocations, _) = broadcast::channel(32);
+    Ok(ServerState {
+        sessions,
+        host_tasks: crate::host_tasks::HostTasks::open(grants_database)?,
+        durable: None,
+        owner_token: Arc::from("test-lan-owner-token-for-workspace-access"),
+        lan_pairing: Some(Arc::new(crate::pairing::PairingDiscovery::new(
+            std::net::SocketAddr::from(([192, 168, 1, 1], 7717)),
+        ))),
+        grants: Arc::new(SessionGrantStore::open(grants_database)?),
+        provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
+        grant_revocations,
+        saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
+    })
 }
 
 /// A validated rustls certificate and private key pair for the server.
@@ -270,11 +294,13 @@ async fn serve_inner(
     let sessions_for_shutdown = sessions.clone();
     let grants_database = grants_database.as_ref();
     let grants = SessionGrantStore::open(grants_database)?;
+    let host_tasks = crate::host_tasks::HostTasks::open(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
 
     let scheduler_durable = durable.clone();
     let state = ServerState {
         sessions,
+        host_tasks,
         durable,
         owner_token: Arc::from(owner_token),
         lan_pairing: lan_pairing.then(|| Arc::new(crate::pairing::PairingDiscovery::new(address))),
@@ -397,7 +423,7 @@ async fn serve_inner(
     if lan_pairing {
         app = crate::pairing::routes(app);
     }
-    let app = app.with_state(state);
+    let app = crate::host_tasks::routes(app).with_state(state);
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
     let server: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match tls {
         Some(tls) => {
@@ -606,25 +632,30 @@ async fn list_sessions(
     let grants = Arc::clone(&state.grants);
     // A listing reads every session file and the runtime database, so it runs
     // on a blocking thread instead of an async worker.
-    let session_summaries = tokio::task::spawn_blocking(
-        move || -> std::result::Result<Vec<SessionListItem>, StatusCode> {
-            match principal {
+    let (mut session_summaries, principal) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<SessionListItem>, AuthenticatedPrincipal), StatusCode> {
+            let summaries = match &principal {
                 AuthenticatedPrincipal::Owner | AuthenticatedPrincipal::Paired(_) => sessions
                     .session_summaries_for(query.archived)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
                 AuthenticatedPrincipal::Grant { bearer_token, .. } => {
                     let session_ids = grants
-                        .list_session_ids_for_token(&bearer_token)
+                        .list_session_ids_for_token(bearer_token)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                     sessions
                         .granted_session_summaries(session_ids)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                 }
-            }
+            }?;
+            Ok((summaries, principal))
         },
     )
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    state
+        .host_tasks
+        .filter_session_list(&principal, &mut session_summaries)
+        .await?;
     let sessions = session_summaries
         .iter()
         .map(|summary| summary.session_id.clone())
@@ -710,8 +741,9 @@ async fn rename_saved_session(
     headers: HeaderMap,
     Json(request): Json<RenameSavedSessionRequest>,
 ) -> Result<StatusCode, SessionHttpError> {
-    authorize_host_session(&headers, &state)?;
+    let principal = authenticate_host(&headers, &state)?;
     let id = parse_session_id(&raw_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    authorized_task_session(&state, &principal, id).await?;
     let name = request.name.trim();
     if name.is_empty() || name.contains(['\r', '\n']) {
         return Err(StatusCode::BAD_REQUEST.into());
@@ -729,8 +761,9 @@ async fn delete_saved_session(
     Path(raw_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, SessionHttpError> {
-    authorize_host_session(&headers, &state)?;
+    let principal = authenticate_host(&headers, &state)?;
     let id = parse_session_id(&raw_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    authorized_task_session(&state, &principal, id).await?;
     state
         .sessions
         .delete_saved_session(id)
@@ -761,9 +794,10 @@ async fn set_session_archive(
     headers: &HeaderMap,
     archive: bool,
 ) -> Result<Json<SessionArchiveResponse>, SessionHttpError> {
-    authorize_host_session(headers, state)?;
+    let principal = authenticate_host(headers, state)?;
     let session_id =
         parse_session_id(raw_session_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    authorized_task_session(state, &principal, session_id).await?;
     let archived_at_ms = state
         .sessions
         .set_archived(session_id, archive)
@@ -791,8 +825,14 @@ pub(crate) async fn fork_session(
     headers: HeaderMap,
     Json(request): Json<ForkSessionRequest>,
 ) -> Result<Json<serde_json::Value>, SessionHttpError> {
-    authorize_host_session(&headers, &state)?;
+    let principal = authenticate_host(&headers, &state)?;
     let source_id = SessionId::from_str(&raw_session_id).map_err(|_| StatusCode::NOT_FOUND)?;
+    if authorized_task_session(&state, &principal, source_id)
+        .await?
+        .is_some()
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
     let entry_id = request
         .entry_id
         .as_deref()
@@ -935,8 +975,14 @@ async fn project_plugin_trust_operation<T: Send + 'static>(
     raw_id: &str,
     operation: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<T> + Send + 'static,
 ) -> Result<T, SessionHttpError> {
-    authorize_host_session(headers, state)?;
+    let principal = authenticate_host(headers, state)?;
     let id = parse_session_id(raw_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    if authorized_task_session(state, &principal, id)
+        .await?
+        .is_some()
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
     state
         .sessions
         .attach_session(id)
@@ -1044,13 +1090,35 @@ pub(crate) async fn attach_http_session(
     raw_session_id: &str,
 ) -> Result<SessionHandle, SessionHttpError> {
     let session_id = authorize_http_session_id(principal, raw_session_id)?;
-    let session = state
-        .sessions
-        .attach_session(session_id)
-        .await
+    let session =
+        if let Some(task) = authorized_task_session(state, principal, session_id).await? {
+            state.sessions.attach_task_session(session_id, &task).await
+        } else {
+            state.sessions.attach_session(session_id).await
+        }
         .map_err(SessionHttpError::Access)?;
     recheck_session_grant(principal, session_id, &state.grants)?;
     Ok(session)
+}
+
+pub(crate) async fn authorized_task_session(
+    state: &ServerState,
+    principal: &AuthenticatedPrincipal,
+    session_id: SessionId,
+) -> Result<Option<HostTaskRecord>, StatusCode> {
+    let task = state
+        .host_tasks
+        .for_session(session_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(task) = &task
+        && (matches!(principal, AuthenticatedPrincipal::Grant { .. })
+            || crate::host_tasks::submitter(principal)
+                .is_some_and(|owner| owner != task.submitted_by))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(task)
 }
 
 pub(crate) fn authorize_http_session_id(
@@ -1073,6 +1141,7 @@ pub(crate) async fn read_saved_http_session<T: Send + 'static>(
     session_id: SessionId,
     read: impl FnOnce(Arc<SessionSnapshot>) -> Result<T, SessionHttpError> + Send + 'static,
 ) -> Result<T, SessionHttpError> {
+    authorized_task_session(state, principal, session_id).await?;
     let sessions = state.sessions.clone();
     let saved_sessions = Arc::clone(&state.saved_sessions);
     let result = tokio::task::spawn_blocking(move || {
@@ -1083,6 +1152,7 @@ pub(crate) async fn read_saved_http_session<T: Send + 'static>(
     .await;
     // Reading saved history can outlast a grant or overlap archival.
     recheck_session_grant(principal, session_id, &state.grants)?;
+    authorized_task_session(state, principal, session_id).await?;
     ensure_active_saved_session(&state.sessions, session_id)?;
     result.map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))?
 }

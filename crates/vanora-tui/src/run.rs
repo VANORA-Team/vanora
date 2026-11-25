@@ -1049,6 +1049,8 @@ async fn run_with_args(
                         tab_id,
                         *result,
                     );
+                } else if let UiEvent::HostTask(next) = event {
+                    host_tasks::receive(tab_id, *next, &mut tabs, &hosts, &event_tx);
                 } else if let UiEvent::RemoteTabReady { result } = event {
                     place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
                 } else if let UiEvent::LanPairingFinished { result } = event {
@@ -1072,6 +1074,18 @@ async fn run_with_args(
                         tab_id,
                         *result,
                     );
+                } else if let UiEvent::Interaction(request) = event {
+                    if matches!(request.kind(), InteractionKind::HostCoordination { .. }) {
+                        host_tasks::coordinate(tab_id, request, &mut tabs, &hosts, &event_tx);
+                    } else {
+                        dispatch_worker_event_with_notification(
+                            &mut tabs,
+                            tab_id,
+                            UiEvent::Interaction(request),
+                            !terminal_io.is_terminal_focused(),
+                            &event_tx,
+                        );
+                    }
                 } else {
                     dispatch_worker_event_with_notification(
                         &mut tabs,
@@ -1084,6 +1098,7 @@ async fn run_with_args(
                 changed = true;
             });
         for tab in &mut tabs {
+            host_tasks::poll(tab, &hosts, &event_tx);
             tui_plugins::bind(tab, &tui_plugin_catalog);
             if !Arc::ptr_eq(&tab.app.host_autocomplete_items, &hosts.autocomplete) {
                 tab.app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
@@ -1357,7 +1372,8 @@ async fn run_with_args(
                     );
                     let tab_id = tabs[active_tab].id;
                     let path_source = prompt_path_source(&tabs[active_tab], &hosts);
-                    let host_action = hosts::handle_picker_key(&mut tabs[active_tab].app, key);
+                    let host_action = host_tasks::handle_key(&mut tabs[active_tab].app, key)
+                        .or_else(|| hosts::handle_picker_key(&mut tabs[active_tab].app, key));
                     let login_handled =
                         host_action.is_none() && login::handle_key(&mut tabs[active_tab].app, key);
                     let im_handled = host_action.is_none()
@@ -1435,6 +1451,20 @@ async fn run_with_args(
                                 &event_tx,
                             )
                             .await;
+                        continue;
+                    }
+                    if let Action::HostTask(action) = action {
+                        if matches!(action, host_tasks::TaskAction::Command(_)) {
+                            tabs[active_tab].app.clear_prompt_text();
+                        }
+                        host_tasks::perform(
+                            action,
+                            &mut tabs,
+                            &mut active_tab,
+                            &mut next_tab_id,
+                            &mut hosts,
+                            &event_tx,
+                        );
                         continue;
                     }
                     if let Action::HostWorkspace(action) = action {
@@ -2867,6 +2897,7 @@ async fn run_with_args(
                             }
                         },
                         Action::OpenHost(_)
+                        | Action::HostTask(_)
                         | Action::HostWorkspace(_)
                         | Action::PairHost(_)
                         | Action::OpenRemote
@@ -3161,7 +3192,9 @@ async fn run_with_args(
                     _ => {}
                 },
                 Event::Paste(text) => {
-                    if hosts::handle_picker_paste(&mut tabs[active_tab].app, &text) {
+                    if host_tasks::handle_paste(&mut tabs[active_tab].app, &text)
+                        || hosts::handle_picker_paste(&mut tabs[active_tab].app, &text)
+                    {
                         continue;
                     }
                     tabs[active_tab].app.prompt_selection = None;
@@ -3370,6 +3403,8 @@ async fn run_with_args(
                             tab_id,
                             *result,
                         );
+                    } else if let UiEvent::HostTask(next) = event {
+                        host_tasks::receive(tab_id, *next, &mut tabs, &hosts, &event_tx);
                     } else if let UiEvent::RemoteTabReady { result } = event {
                         place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
                     } else if let UiEvent::LanPairingFinished { result } = event {
@@ -3386,6 +3421,15 @@ async fn run_with_args(
                             tab_id,
                             *result,
                         );
+                    } else if let UiEvent::Interaction(request) = event {
+                        if matches!(request.kind(), InteractionKind::HostCoordination { .. }) {
+                            host_tasks::coordinate(tab_id, request, &mut tabs, &hosts, &event_tx);
+                        } else {
+                            dispatch_worker_event_with_notification(
+                                &mut tabs, tab_id, UiEvent::Interaction(request),
+                                !terminal_io.is_terminal_focused(), &event_tx,
+                            );
+                        }
                     } else {
                         dispatch_worker_event_with_notification(
                             &mut tabs,

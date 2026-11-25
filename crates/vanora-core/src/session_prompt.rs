@@ -489,6 +489,7 @@ impl AgentSession {
                 provider,
                 credential_type,
                 tool_dir,
+                host_task_checkout,
                 tool_workspace,
                 command_executor,
                 command_executor_sandbox_mode,
@@ -726,7 +727,8 @@ impl AgentSession {
                 .await?;
                 if *command_executor_sandbox_mode != permission.effective_sandbox_mode() {
                     *command_executor_sandbox_mode = rebuild_command_executor_for_session(
-                        tool_dir.as_path(),
+                        tool_dir,
+                        host_task_checkout.as_deref(),
                         command_executor,
                         permission,
                     );

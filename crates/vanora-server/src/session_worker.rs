@@ -35,9 +35,9 @@ use vanora_protocol::{
 
 use crate::compaction_activity::CompactionEvents;
 use crate::sessions::{
-    AbortResponses, ActivityUpdate, PendingInteraction, PendingInteractionRouter,
-    PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub, SessionWorkerRetirement,
-    WorkerRequest, WorkerRpcRequest,
+    AbortResponses, ActivityUpdate, HostCoordinationTicket, PendingInteraction,
+    PendingInteractionRouter, PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub,
+    SessionWorkerRetirement, WorkerRequest, WorkerRpcRequest,
 };
 use crate::sync::{mutex_lock, read_lock};
 
@@ -338,6 +338,50 @@ fn resolve_interaction(
     status
 }
 
+pub(crate) fn is_host_coordination_reply(record: &RpcInputRecord) -> bool {
+    let response = match record {
+        RpcInputRecord::Command(RpcCommand::ReplyInteraction { response, .. }) => response,
+        RpcInputRecord::InteractionResponse(message) => &message.response,
+        _ => return false,
+    };
+    matches!(response, InteractionResponse::HostCoordination(_))
+}
+
+fn handle_host_coordination_reply(
+    request: WorkerRpcRequest,
+    pending: &PendingInteractions,
+    events: &SessionEventHub,
+) -> Option<WorkerRpcRequest> {
+    if !is_host_coordination_reply(&request.record) {
+        return Some(request);
+    }
+    // The websocket may have queued this response before a reconnect took
+    // ownership. Keep the owner locked through resolution to order handoff
+    // against acceptance by the waiting tool.
+    let answer = request.host_coordination.as_ref().and_then(|ticket| {
+        ticket.while_active(|| match request.record {
+            RpcInputRecord::InteractionResponse(message) => {
+                resolve_interaction(message.id, message.response, pending, events);
+                None
+            }
+            RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                id,
+                interaction_id,
+                response,
+            }) => Some(RpcOutputRecord::Response(RpcResponse::interaction_reply(
+                id,
+                interaction_id,
+                resolve_interaction(interaction_id, response, pending, events),
+            ))),
+            _ => unreachable!("matched a Host coordination response"),
+        })
+    });
+    let _ = request
+        .response
+        .send(answer.ok_or_else(|| "This connection does not coordinate Host tasks".to_owned()));
+    None
+}
+
 async fn forward_interactions(
     mut receiver: InteractionReceiver,
     events: SessionEventHub,
@@ -446,6 +490,7 @@ pub(crate) struct SessionWorkerOptions {
     pub(crate) operation_gate: Arc<Semaphore>,
     pub(crate) retirement: Option<SessionWorkerRetirement>,
     pub(crate) model_scope_defaults: Option<Arc<vanora_core::ScopedModelDefaults>>,
+    pub(crate) host_coordination: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) async fn run_worker(
@@ -460,6 +505,7 @@ pub(crate) async fn run_worker(
         operation_gate,
         retirement,
         model_scope_defaults,
+        host_coordination,
     } = options;
     let mut model_snapshot = RpcModelSnapshot {
         model_scope_defaults,
@@ -472,12 +518,17 @@ pub(crate) async fn run_worker(
     let bash_control = agent.bash_control_handle();
     let session_name = agent.session_name_control_handle();
     let session_reader = agent.session_read_handle();
-    queue.enable_background_input();
+    if !agent.is_host_task() {
+        queue.enable_background_input();
+    }
     let pending = Arc::clone(&read_lock(&pending));
     let (interaction_client, interaction_receiver) = InteractionClient::channel_with_allocator(
         InteractionIdAllocator::for_remote(Uuid::new_v4().as_u128() as u64),
     );
-    agent.set_interaction_client(interaction_client);
+    let coordinated_interaction = interaction_client
+        .clone()
+        .with_host_coordination(host_coordination);
+    agent.set_interaction_client(interaction_client.clone());
     let interaction_task = tokio::spawn(forward_interactions(
         interaction_receiver,
         events.clone(),
@@ -536,7 +587,9 @@ pub(crate) async fn run_worker(
                     continue 'worker;
                 }
             };
-            let Some(request) = request.handle_snapshot(session_reader.as_ref(), &queue, &events)
+            let Some(request) = request
+                .handle_snapshot(session_reader.as_ref(), &queue, &events)
+                .and_then(|request| handle_host_coordination_reply(request, &pending, &events))
             else {
                 continue 'worker;
             };
@@ -602,6 +655,10 @@ pub(crate) async fn run_worker(
                         images,
                         id,
                         response: request.response,
+                        coordinate_hosts: request
+                            .host_coordination
+                            .as_ref()
+                            .is_some_and(HostCoordinationTicket::is_active),
                     }
                 }
                 RpcInputRecord::Command(RpcCommand::Compact {
@@ -669,6 +726,18 @@ pub(crate) async fn run_worker(
                 }
             }
         };
+        let interactive_client = if matches!(
+            &run,
+            RunInput::Prompt {
+                coordinate_hosts: true,
+                ..
+            }
+        ) {
+            &coordinated_interaction
+        } else {
+            &interaction_client
+        };
+        agent.set_interaction_client(interactive_client.clone());
         let pending_compaction = run_session(RunSessionParams {
             agent: &mut agent,
             queue: &queue,
@@ -820,6 +889,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                         continue;
                     };
                     let Some(request) = request.handle_snapshot(session_reader, queue, events)
+                        .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                         continue;
                     };
@@ -1007,6 +1077,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                     continue;
                 };
                 let Some(request) = request.handle_snapshot(session_reader, queue, events)
+                        .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                     continue;
                 };
@@ -1779,6 +1850,7 @@ enum RunInput {
         images: Vec<RawImageContent>,
         id: Option<String>,
         response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+        coordinate_hosts: bool,
     },
     GoalContinuation,
     Background(String),
@@ -1838,6 +1910,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             images,
             id,
             response,
+            ..
         } => (SessionPrompt::User(message, images), id, Some(response)),
         RunInput::GoalContinuation => (SessionPrompt::Goal, None, None),
         RunInput::Background(text) => (SessionPrompt::Background(text), None, None),
@@ -1943,8 +2016,9 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         prompt_cancellation.cancel();
                         continue;
                     };
-                    let Some(WorkerRpcRequest { record, response }) =
+                    let Some(WorkerRpcRequest { record, response, .. }) =
                         request.handle_snapshot(session_reader, queue, events)
+                        .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                             continue;
                         };
@@ -1978,8 +2052,8 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             }
         }
     };
-    let prompt_succeeded = result.is_ok();
-    let settled_error = result.as_ref().err().map(|error| format!("{error:#}"));
+    let mut prompt_succeeded = result.is_ok();
+    let mut settled_error = result.as_ref().err().map(|error| format!("{error:#}"));
     let settled_prompt_id = id.clone();
     drop(sink);
     if !prompt_succeeded {
@@ -2006,6 +2080,13 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
     }
 
     queue.wait_for_idle().await;
+    if agent.is_host_task()
+        && let Err(error) = agent.settle_host_task_processes().await
+    {
+        outcome = SessionRunOutcome::Interrupted;
+        prompt_succeeded = false;
+        settled_error = Some(format!("{error:#}"));
+    }
     events.publish_queue_state(queue.status());
     let _ = events
         .settle_run(

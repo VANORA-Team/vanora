@@ -12,7 +12,8 @@ use crate::rpc_request_store::{
     RpcRequestStore,
 };
 use crate::sessions::{
-    SessionHandle, WorkerReply, enqueue_owned_worker_request, enqueue_worker_request,
+    HostCoordinationTicket, SessionHandle, WorkerReply, enqueue_owned_worker_request,
+    enqueue_worker_request,
 };
 use crate::sync::mutex_lock;
 
@@ -350,6 +351,7 @@ pub(crate) async fn enqueue_socket_request(
     session: &SessionHandle,
     request_id: Option<String>,
     record: RpcInputRecord,
+    host_coordination: Option<HostCoordinationTicket>,
 ) -> Result<PendingSocketReply, String> {
     let Some(request_id) = request_id else {
         let permit = session
@@ -358,7 +360,9 @@ pub(crate) async fn enqueue_socket_request(
             .await
             .map_err(|_| "session worker is no longer available".to_owned())?;
         return Ok(PendingSocketReply::Worker(enqueue_worker_request(
-            permit, record,
+            permit,
+            record,
+            host_coordination,
         )));
     };
     let fingerprint = rpc_request_fingerprint(&record)?;
@@ -379,7 +383,7 @@ pub(crate) async fn enqueue_socket_request(
     tokio::spawn(async move {
         let pending = match ledger.claim(&request_id, fingerprint).await {
             Ok(RpcRequestClaim::New) => {
-                let worker_reply = enqueue_owned_worker_request(permit, record);
+                let worker_reply = enqueue_owned_worker_request(permit, record, host_coordination);
                 let (response, reply) = oneshot::channel();
                 let _ = queued.send(Ok(PendingSocketReply::Worker(reply)));
                 // Finish the claim even if the socket drops its reply receiver.

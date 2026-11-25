@@ -58,6 +58,15 @@ fn secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
+#[cfg(test)]
+pub(crate) fn pair_device_for_test(store: &SessionGrantStore) -> Result<PairingResponse> {
+    let challenge = secret();
+    store.issue_invitation(&challenge)?;
+    store
+        .redeem_invitation(&challenge, "Test desktop".to_owned())?
+        .ok_or_else(|| anyhow!("LAN test invitation could not be redeemed"))
+}
+
 impl SessionGrantStore {
     fn issue_invitation(&self, code: &str) -> Result<()> {
         let expires_ms = now_ms()?

@@ -163,6 +163,74 @@ and the free space on the selected workspace's filesystem. GPU information is
 included where available. Missing measurements are reported as unknown, and
 dynamic measurements carry the Host's sampling time.
 
+### Delegate work to another Host
+
+Open the destination workspaces with `/host`. From the source session,
+`/host-task hosts` shows the source machine and available Host samples.
+`/host-task purpose build Windows compatibility and packaging` adds a purpose
+for a Host on this client. The model can inspect the same information and
+propose a task when another Host suits the work. If the intended project files
+are missing on that Host, the model can investigate how to make them available
+using the tools and access already available to you. Include any required
+unpushed or uncommitted changes and nested project files when preparing the
+workspace. The Host task protocol sends the task and the expected file version.
+
+To delegate manually, enter `/host-task new <task>` in the source session.
+Choose a destination, an optional working directory within it, and whether to
+match the source workspace or use the files ready on the destination. Review
+the destination, task, and expected file fingerprint before approving. A task
+can also run from an empty workspace when it needs no project files. **T**
+controls trust in project instructions for the task. It defaults to restricted.
+
+The destination Core copies the already-present files into a private task
+workspace under the selected project directory and verifies that copy. The
+worker starts only when the file fingerprint matches the approved version.
+The fingerprint uses relative paths, directories and exact file contents. It
+excludes `.git` and `.vanora` administration entries, with the exception of
+project `.vanora/permissions.json` files. A materialized submodule
+contributes its files in the same way as any other nested directory. Prepare
+any staged-only or alternate version in a workspace with those files checked
+out before approving the task. Links and non-regular files require a prepared
+workspace with ordinary files and directories.
+
+Open `/host-task` in the source session to see the task list. Select a task and
+press Enter to see its details. Enter opens the remote task session, with its
+output and pending tool approvals. **C** cancels, **R** retries an unconfirmed
+submission with its original task ID, and **D** downloads the review files to
+a new local directory. The manifest identifies changed paths and their before
+and after digests. It includes the current contents of changed files that fit
+within the review limit. The task directory on the destination retains larger
+files. **M** sends a finished result to the source session's model.
+
+### Host task records and API
+
+The destination Core keeps the task record and the associated session. On that
+machine, `vanora remote-control tasks` lists the latest records and
+`vanora remote-control tasks <id>` shows a record even when Core is offline.
+Records contain the source device and session, selected and actual workspaces,
+expected and verified versions, status, summary and review availability. The
+task workspace is kept at `.vanora/host-tasks/<id>/checkout` under the selected
+project directory.
+
+The task tab receives tool approvals. Trusted tasks can read project
+instructions from their private copy. Task sessions disable plugins, MCP and
+LSP processes, which run outside the task command sandbox.
+
+On Linux and macOS, the task shell requires a workspace-write sandbox rooted
+at the private copy. Windows Cores currently offer built-in file tools for
+delegated tasks. Native task commands require broker support for an isolated
+write grant to the task copy.
+
+Host-authorized API clients can inspect a destination fingerprint with
+`GET /v2/host-task-version?workspace=...` and the source session's workspace
+fingerprint with `GET /v2/sessions/{id}/host-task-version`. Submit a task with
+`PUT /v2/host-tasks/{id}`. A repeated request with the same ID, origin and
+approved version returns the existing task. Changing the request for an
+existing ID returns HTTP 409. `GET` reads the record, `DELETE` requests
+cancellation, and `GET /v2/host-tasks/{id}/changes` returns the review files.
+After Core restarts, a task that was still in progress is marked interrupted
+and its workspace is retained for inspection.
+
 ### Manage a host's provider credentials
 
 From a host tab, use `/login` or `/login <provider>` to sign in on that Core.

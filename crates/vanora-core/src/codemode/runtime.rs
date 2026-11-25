@@ -457,6 +457,9 @@ async fn authorize_action(
         InteractionResponse::Plan(_) => {
             bail!("{tool_name} permission request received a plan decision")
         }
+        InteractionResponse::HostCoordination(_) => {
+            bail!("{tool_name} permission request received a Host coordination response")
+        }
     }
 }
 

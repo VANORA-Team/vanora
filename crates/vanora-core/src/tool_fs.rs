@@ -422,6 +422,10 @@ impl ToolWorkspace {
         self.lsp.as_ref()
     }
 
+    pub(crate) fn disable_lsp(&mut self) {
+        self.lsp = None;
+    }
+
     pub(crate) fn set_skill_catalog(&mut self, skills: Arc<SkillCatalog>) {
         if let Some(catalog) = &mut self.skills {
             *catalog = skills;

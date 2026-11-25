@@ -45,6 +45,8 @@ enum Command {
     },
     /// List paired LAN devices.
     Devices,
+    /// Read the local Core's delegated task records.
+    Tasks { id: Option<String> },
     /// Remove a LAN device and invalidate its credential.
     Revoke { device: String },
     /// Shut down the host Core.
@@ -100,6 +102,19 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             let (_, _, client) = lan_admin(&path)?;
             for device in client.list_lan_devices().await? {
                 println!("{}  {}", device.id, device.name);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Tasks { id } => {
+            let records =
+                vanora_server::read_local_host_tasks(&super::user_config_dir()?, id.as_deref())?;
+            if let Some(id) = id {
+                let task = records
+                    .first()
+                    .with_context(|| format!("Host task {id} not found"))?;
+                println!("{}", serde_json::to_string_pretty(task)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&records)?);
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -232,6 +232,11 @@ impl RemoteSessionMode {
         keymap: keymap::KeymapCell,
     ) -> Result<Self> {
         let access = client.access().await?;
+        let client = if access.session_id().is_none() {
+            client.with_host_coordination()
+        } else {
+            client
+        };
         let model_catalog = if !access.is_view_only()
             && let Ok(Ok(models)) =
                 time::timeout(Duration::from_secs(5), client.list_models()).await

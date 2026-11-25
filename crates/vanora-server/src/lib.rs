@@ -12,6 +12,7 @@ mod compaction_activity;
 mod durable;
 mod grants;
 mod host_capacity;
+mod host_tasks;
 mod http;
 mod pairing;
 mod provider_auth;
@@ -31,6 +32,7 @@ mod workspace;
 pub use durable::{
     AGENT_TASK_KIND, DurableManager, DurableSubmission, DurableTaskKind, WAIT_FOR_SIGNAL_TASK_KIND,
 };
+pub use host_tasks::read_local_host_tasks;
 pub use http::{
     TlsConfig, serve, serve_lan, serve_tls, serve_tls_without_durable, serve_without_durable,
     validate_owner_token,

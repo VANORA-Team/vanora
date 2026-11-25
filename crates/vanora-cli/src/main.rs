@@ -2406,6 +2406,7 @@ fn print_interaction_prompt(kind: &InteractionKind) -> bool {
             eprintln!("{}", sanitize_terminal_text(plan));
             eprint!("[e]xecute, [k]eep planning, [d]eny: ");
         }
+        InteractionKind::HostCoordination { .. } => return false,
     }
     io::stderr().flush().is_ok()
 }
@@ -2442,6 +2443,12 @@ fn build_interaction_response(kind: &InteractionKind, input: &str) -> Interactio
             };
             InteractionResponse::Plan(decision)
         }
+        InteractionKind::HostCoordination { .. } => InteractionResponse::HostCoordination(
+            vanora_protocol::host_task::HostCoordinationResponse {
+                value: None,
+                error: Some("Host coordination requires the terminal interface.".to_owned()),
+            },
+        ),
     }
 }
 

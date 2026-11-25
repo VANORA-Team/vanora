@@ -23,7 +23,10 @@ use vanora_protocol::{
 use crate::access::AuthenticatedPrincipal;
 use crate::{
     ServerState, SessionAccessError, SessionHttpError, authenticate, authorize_http_session_id,
-    http::{ensure_active_saved_session, ensure_session_exists, recheck_session_grant},
+    http::{
+        authorized_task_session, ensure_active_saved_session, ensure_session_exists,
+        recheck_session_grant,
+    },
     read_saved_http_session, saved_session_access_error,
 };
 
@@ -44,7 +47,11 @@ pub(crate) async fn search(
     validate_session_search_query(&request.query, limit).map_err(|_| StatusCode::BAD_REQUEST)?;
     let sessions = state.sessions.clone();
     let workspace = scope.workspace.clone();
-    let hits = tokio::task::spawn_blocking(move || {
+    let hidden = state
+        .host_tasks
+        .hidden_session_ids(&scope.principal)
+        .await?;
+    let mut hits = tokio::task::spawn_blocking(move || {
         let store = sessions.runtime_store()?;
         let archived = store.archived_sessions()?;
         let mut hits = search_session_history_filtered(
@@ -52,7 +59,7 @@ pub(crate) async fn search(
             &workspace,
             &request.query,
             limit,
-            |id| !archived.contains_key(&id),
+            |id| !archived.contains_key(&id) && !hidden.contains(&id.to_string()),
         )?;
         // A match can be archived or deleted while an earlier session is being scanned.
         let archived = store.archived_sessions()?;
@@ -66,6 +73,11 @@ pub(crate) async fn search(
     .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))?
     .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error)))?;
     recheck_search_scope(&state, &scope)?;
+    let hidden = state
+        .host_tasks
+        .hidden_session_ids(&scope.principal)
+        .await?;
+    hits.retain(|hit| !hidden.contains(&hit.session_id.to_string()));
     let hits = hits
         .into_iter()
         .map(|mut hit| SessionSearchResponseHit {
@@ -126,6 +138,7 @@ async fn search_scope(
         return Err(StatusCode::UNAUTHORIZED.into());
     }
     let session_id = authorize_http_session_id(&principal, raw_session_id)?;
+    authorized_task_session(state, &principal, session_id).await?;
     ensure_active_saved_session(&state.sessions, session_id)?;
     let workspace = if let Some(session) = state.sessions.supervisor.get(session_id) {
         session.session_reader.working_directory().to_path_buf()

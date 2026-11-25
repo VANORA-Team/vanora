@@ -448,6 +448,12 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 "warning",
             )
         }
+        InteractionKind::HostCoordination { .. } => (
+            vec![text::plain("Review the Host task")],
+            Vec::new(),
+            String::new(),
+            "warning",
+        ),
         InteractionKind::Question { question, choices } => {
             let question = text::line(vec![text::span(
                 theme::fg("text"),
@@ -561,6 +567,9 @@ fn compact_interaction_banner(kind: &InteractionKind) -> Vec<Line<'static>> {
                 ("Esc", "cancel"),
             ],
         ),
+        InteractionKind::HostCoordination { .. } => {
+            ("!", "Review the Host task".to_owned(), Vec::new())
+        }
     };
     let mut hint = vec![text::plain("   ")];
     for (index, (key, label)) in keys.into_iter().enumerate() {

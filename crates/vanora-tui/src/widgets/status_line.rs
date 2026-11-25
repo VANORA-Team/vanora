@@ -379,9 +379,9 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
 fn mark_segment(app: &App, surface: Style) -> Segment {
     let (glyph, token) = if let Some(request) = app.current_interaction() {
         match request.kind() {
-            InteractionKind::Permission { .. } | InteractionKind::PlanApproval { .. } => {
-                ("!", "warning")
-            }
+            InteractionKind::Permission { .. }
+            | InteractionKind::PlanApproval { .. }
+            | InteractionKind::HostCoordination { .. } => ("!", "warning"),
             InteractionKind::Question { .. } => ("?", "warning"),
         }
     } else if matches!(

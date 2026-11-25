@@ -36,6 +36,7 @@ mod coordinator;
 mod durable;
 mod history;
 mod host_capacity;
+mod host_task;
 mod lan;
 mod lan_discovery;
 mod provider_auth;
@@ -235,6 +236,7 @@ pub struct RemoteServerClient {
     bearer_token: String,
     http: HttpClient,
     websocket_tls: Option<Arc<ClientConfig>>,
+    host_coordination: bool,
 }
 
 impl RemoteServerClient {
@@ -274,6 +276,7 @@ impl RemoteServerClient {
                 .build()
                 .context("build Vanora HTTP client")?,
             websocket_tls: None,
+            host_coordination: false,
         })
     }
 
@@ -700,6 +703,12 @@ impl RemoteServerClient {
         self.connect_session_after(session_id, None).await
     }
 
+    /// Offer user-mediated Host coordination over this client's session connections.
+    pub fn with_host_coordination(mut self) -> Self {
+        self.host_coordination = true;
+        self
+    }
+
     /// Reconnect to a session and request events after its last received
     /// session-local cursor. `None` starts at the current live tail.
     pub async fn connect_session_after(
@@ -745,6 +754,11 @@ impl RemoteServerClient {
             websocket_url
                 .query_pairs_mut()
                 .append_pair("subagents", "true");
+        }
+        if self.host_coordination {
+            websocket_url
+                .query_pairs_mut()
+                .append_pair("hostCoordination", "true");
         }
 
         let socket = self

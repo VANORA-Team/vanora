@@ -125,7 +125,11 @@ impl Tab {
         let session_id_value = session.session_id();
         let session_id = session_id_value.map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
-        session.set_interaction_client(interaction_client.clone());
+        session.set_interaction_client(
+            interaction_client
+                .clone()
+                .with_host_coordination(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        );
         let session_name = session.session_name();
         let mut app = App::new(
             provider.name(),
@@ -1186,7 +1190,7 @@ pub(crate) fn deny_or_drop_interaction(request: UiInteractionRequest) {
             Some(InteractionResponse::Permission(PermissionDecision::Deny))
         }
         InteractionKind::PlanApproval { .. } => Some(InteractionResponse::Plan(PlanDecision::Deny)),
-        InteractionKind::Question { .. } => None,
+        InteractionKind::Question { .. } | InteractionKind::HostCoordination { .. } => None,
     };
     if let Some(denial) = denial {
         let _ = request.respond(denial);

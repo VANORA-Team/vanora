@@ -404,6 +404,16 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .suggest_during(Both)
     .view_only(),
     Command::new(
+        "host-task",
+        "Delegate, monitor, or compare capacity for cross-Host tasks",
+        "[list | hosts | new <task> | purpose <host> <description>]",
+        Handler::ImmediateWithArgument(|arguments| {
+            Action::HostTask(host_tasks::TaskAction::Command(arguments.to_owned()))
+        }),
+    )
+    .requires_host_access()
+    .suggest_during(Both),
+    Command::new(
         "remote",
         "Host this computer or pair with a LAN host",
         "",

@@ -570,10 +570,23 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
 
 pub(crate) struct Hosts {
     profiles: HostProfiles,
+    purposes: BTreeMap<String, String>,
     modes: HashMap<Option<Arc<str>>, SessionMode>,
     pending: HashSet<(Arc<str>, Arc<str>)>,
     primary: Option<Arc<str>>,
     pub(crate) autocomplete: Arc<[PromptAutocompleteItem]>,
+}
+
+fn host_purposes_path() -> Result<PathBuf> {
+    Ok(user_config_dir()?.join("host-purposes.json"))
+}
+
+fn load_host_purposes() -> Result<BTreeMap<String, String>> {
+    match File::open(host_purposes_path()?) {
+        Ok(file) => serde_json::from_reader(file).context("read Host purposes"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl Hosts {
@@ -581,6 +594,7 @@ impl Hosts {
         let autocomplete = autocomplete_items(&profiles, matches!(mode, SessionMode::Local(_)));
         Self {
             profiles,
+            purposes: load_host_purposes().unwrap_or_default(),
             modes: HashMap::from([(primary.host.clone(), mode)]),
             pending: HashSet::new(),
             primary: primary.host.clone(),
@@ -608,6 +622,39 @@ impl Hosts {
             .get(name)
             .with_context(|| format!("unknown Host {name:?}"))?
             .client(name)
+    }
+
+    pub(crate) fn purpose(&self, name: &str) -> Option<&str> {
+        self.purposes.get(name).map(String::as_str)
+    }
+
+    pub(crate) fn set_purpose(&mut self, name: &str, purpose: &str) -> Result<()> {
+        anyhow::ensure!(self.profiles.contains_key(name), "unknown Host {name:?}");
+        anyhow::ensure!(
+            purpose.len() <= 240,
+            "Host purpose must be at most 240 bytes"
+        );
+        let path = host_purposes_path()?;
+        let parent = path.parent().context("missing Host purpose directory")?;
+        std::fs::create_dir_all(parent)?;
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut purposes = load_host_purposes()?;
+        if purpose.is_empty() {
+            purposes.remove(name);
+        } else {
+            purposes.insert(name.to_owned(), purpose.to_owned());
+        }
+        let temporary = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(temporary.as_file(), &purposes)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(path)?;
+        self.purposes = purposes;
+        Ok(())
     }
 
     pub(crate) async fn open(

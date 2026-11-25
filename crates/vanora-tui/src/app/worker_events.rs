@@ -39,6 +39,7 @@ impl App {
             UiEvent::TabResumed { .. } => {}
             UiEvent::RemoteTabReady { .. }
             | UiEvent::HostTabOpened { .. }
+            | UiEvent::HostTask(_)
             | UiEvent::LanPairingFinished { .. } => {}
             UiEvent::HostWorkspaceBrowsed { name, path, result } => {
                 crate::hosts::finish_workspace_browse(self, name, path, result);

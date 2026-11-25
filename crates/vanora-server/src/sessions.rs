@@ -84,11 +84,56 @@ fn ordered_pending_interaction_records(
     requests
 }
 
+#[derive(Default)]
+pub(crate) struct HostCoordinator {
+    owner: Mutex<Option<Uuid>>,
+    available: Arc<AtomicBool>,
+}
+
+impl HostCoordinator {
+    pub(crate) fn attach(self: &Arc<Self>) -> HostCoordinationTicket {
+        let id = Uuid::new_v4();
+        let mut owner = mutex_lock(&self.owner);
+        *owner = Some(id);
+        self.available.store(true, Ordering::Release);
+        HostCoordinationTicket {
+            coordinator: Arc::clone(self),
+            id,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HostCoordinationTicket {
+    coordinator: Arc<HostCoordinator>,
+    id: Uuid,
+}
+
+impl HostCoordinationTicket {
+    pub(crate) fn is_active(&self) -> bool {
+        self.while_active(|| ()).is_some()
+    }
+
+    pub(crate) fn while_active<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let owner = mutex_lock(&self.coordinator.owner);
+        (*owner == Some(self.id)).then(action)
+    }
+
+    pub(crate) fn release(&self) {
+        let mut owner = mutex_lock(&self.coordinator.owner);
+        if *owner == Some(self.id) {
+            *owner = None;
+            self.coordinator.available.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) struct SessionWorker {
     commands: mpsc::Sender<WorkerRequest>,
     events: SessionEventHub,
     pending: PendingInteractionRouter,
     rpc_requests: RpcRequestLedger,
+    host_coordination: Arc<HostCoordinator>,
     queue: AgentQueueHandle,
     session_reader: SessionReadHandle,
     bash_control: BashControlHandle,
@@ -286,6 +331,7 @@ pub(crate) enum WorkerRequest {
 pub(crate) struct WorkerRpcRequest {
     pub(crate) record: RpcInputRecord,
     pub(crate) response: oneshot::Sender<WorkerReply>,
+    pub(crate) host_coordination: Option<HostCoordinationTicket>,
 }
 
 impl WorkerRequest {
@@ -322,9 +368,14 @@ pub(crate) type WorkerReply = Result<Option<RpcOutputRecord>, String>;
 pub(crate) fn enqueue_worker_request(
     permit: mpsc::Permit<'_, WorkerRequest>,
     record: RpcInputRecord,
+    host_coordination: Option<HostCoordinationTicket>,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
-    permit.send(WorkerRequest::Rpc(WorkerRpcRequest { record, response }));
+    permit.send(WorkerRequest::Rpc(WorkerRpcRequest {
+        record,
+        response,
+        host_coordination,
+    }));
     reply
 }
 
@@ -333,9 +384,14 @@ pub(crate) fn enqueue_worker_request(
 pub(crate) fn enqueue_owned_worker_request(
     permit: mpsc::OwnedPermit<WorkerRequest>,
     record: RpcInputRecord,
+    host_coordination: Option<HostCoordinationTicket>,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
-    permit.send(WorkerRequest::Rpc(WorkerRpcRequest { record, response }));
+    permit.send(WorkerRequest::Rpc(WorkerRpcRequest {
+        record,
+        response,
+        host_coordination,
+    }));
     reply
 }
 
@@ -473,12 +529,14 @@ impl SessionSupervisor {
         let event_tx = SessionEventHub::new(persistence)?;
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let subagent_runs = agent.subscribe_subagent_runs();
+        let host_coordination = Arc::new(HostCoordinator::default());
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
             events: event_tx.clone(),
             pending: Arc::clone(&pending),
             rpc_requests: rpc_requests.clone(),
+            host_coordination: Arc::clone(&host_coordination),
             queue: queue.clone(),
             session_reader: session_reader.clone(),
             subagent_runs: subagent_runs.clone(),
@@ -495,6 +553,7 @@ impl SessionSupervisor {
                 operation_gate,
                 retirement,
                 model_scope_defaults: self.model_scope_defaults.clone(),
+                host_coordination: Arc::clone(&host_coordination.available),
             },
         ));
         sessions.insert(
@@ -504,6 +563,7 @@ impl SessionSupervisor {
                 events: handle.events.clone(),
                 pending,
                 rpc_requests,
+                host_coordination,
                 queue,
                 session_reader,
                 bash_control,
@@ -531,6 +591,7 @@ impl SessionSupervisor {
             events: worker.events.clone(),
             pending: Arc::clone(&worker.pending),
             rpc_requests: worker.rpc_requests.clone(),
+            host_coordination: Arc::clone(&worker.host_coordination),
             queue: worker.queue.clone(),
             session_reader: worker.session_reader.clone(),
             subagent_runs: worker.subagent_runs.clone(),
@@ -1345,6 +1406,96 @@ impl SessionManager {
         config
     }
 
+    pub(crate) async fn create_task_session(
+        &self,
+        session_id: SessionId,
+        checkout: &Path,
+        workspace: &Path,
+        trusted: bool,
+    ) -> Result<SessionHandle> {
+        let (config, resources) = self.host_task_config(checkout, workspace, trusted).await?;
+        self.supervisor.ensure_rpc_request_store()?;
+        let mut agent =
+            AgentSession::create_with_parent_and_id(config, self.store.clone(), None, session_id)?;
+        anyhow::ensure!(
+            agent.host_task_execution_available(),
+            "workspace-write sandbox is unavailable on this host"
+        );
+        agent.configure_host_task_tools();
+        self.register_worker(agent, false, Some(resources))
+    }
+
+    async fn host_task_config(
+        &self,
+        checkout: &Path,
+        workspace: &Path,
+        trusted: bool,
+    ) -> Result<(SessionStartConfig, WorkspaceSessionResources)> {
+        let mut runtime = self.workspace_run_config(workspace);
+        runtime.sandbox_mode = Some(vanora_core::permissions::SandboxMode::WorkspaceWrite);
+        runtime.approval_policy = Some(vanora_core::permissions::ApprovalPolicy::Granular(
+            vanora_protocol::GranularApprovalPolicy {
+                rules: true,
+                ..Default::default()
+            },
+        ));
+        runtime.auto_review = Some(false);
+        let resources = self
+            .workspace_resource_options
+            .load_for_host_task(workspace, trusted)
+            .await?;
+        let config = self
+            .start_config(runtime, Some(&resources))
+            .await?
+            .with_host_task_checkout(checkout);
+        Ok((config, resources))
+    }
+
+    pub(crate) async fn finish_task_session(&self, session_id: SessionId) {
+        let gate = self.supervisor.attach_gate(session_id);
+        let _attach = gate.lock().await;
+        self.supervisor.stop_session(session_id).await;
+    }
+
+    pub(crate) async fn attach_task_session(
+        &self,
+        session_id: SessionId,
+        task: &vanora_protocol::host_task::HostTaskRecord,
+    ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        let gate = self.supervisor.attach_gate(session_id);
+        let _attach = gate.lock().await;
+        if self
+            .archived_at(session_id)
+            .map_err(SessionAccessError::Failed)?
+            .is_some()
+        {
+            return Err(SessionAccessError::Archived(session_id));
+        }
+        if let Some(session) = self.supervisor.get(session_id) {
+            return Ok(session);
+        }
+        let Some(workspace) = task
+            .working_directory
+            .as_deref()
+            .filter(|_| task.status.is_terminal())
+        else {
+            return Err(SessionAccessError::NotFound(session_id));
+        };
+        let (config, resources) = self
+            .host_task_config(
+                Path::new(&task.checkout),
+                Path::new(workspace),
+                task.request.trust_workspace,
+            )
+            .await
+            .map_err(SessionAccessError::Failed)?;
+        let mut agent = AgentSession::resume_host_task(config, self.store.clone(), session_id)
+            .map_err(SessionAccessError::Failed)?;
+        agent.configure_host_task_tools();
+        self.register_worker(agent, true, Some(resources))
+            .map_err(SessionAccessError::Failed)
+    }
+
     fn start_worker(
         &self,
         session_id: SessionId,
@@ -2083,6 +2234,7 @@ pub struct SessionHandle {
     pub(crate) events: SessionEventHub,
     pending: PendingInteractionRouter,
     pub(crate) rpc_requests: RpcRequestLedger,
+    pub(crate) host_coordination: Arc<HostCoordinator>,
     queue: AgentQueueHandle,
     pub(crate) session_reader: SessionReadHandle,
     pub(crate) subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
@@ -2191,6 +2343,14 @@ impl SessionHandle {
     /// Return the persistent ID of the attached session.
     pub fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    pub(crate) fn post_host_task_completion(
+        &self,
+        completion: vanora_protocol::host_task::HostTaskCompletion,
+    ) -> Result<()> {
+        self.queue
+            .send_background_input(completion.background_message())
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -2304,7 +2464,7 @@ impl SessionHandle {
             .reserve()
             .await
             .context("session worker is no longer available")?;
-        receive_worker_reply(enqueue_worker_request(permit, record))
+        receive_worker_reply(enqueue_worker_request(permit, record, None))
             .await
             .map_err(anyhow::Error::msg)
     }
@@ -2334,11 +2494,27 @@ impl SessionHandle {
 
 #[cfg(test)]
 #[path = "../tests/integration/common/mod.rs"]
-mod test_config;
+pub(crate) mod test_config;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releasing_a_superseded_host_coordinator_keeps_the_new_owner_available() {
+        let coordinator = Arc::new(HostCoordinator::default());
+        let previous = coordinator.attach();
+        let current = coordinator.attach();
+
+        previous.release();
+        assert!(!previous.is_active());
+        assert!(current.is_active());
+        assert!(coordinator.available.load(Ordering::Acquire));
+
+        current.release();
+        assert!(!current.is_active());
+        assert!(!coordinator.available.load(Ordering::Acquire));
+    }
 
     async fn advance_past_idle_timeout() {
         let checks = SESSION_WORKER_IDLE_TIMEOUT.as_secs() / SESSION_WORKER_IDLE_CHECK.as_secs();

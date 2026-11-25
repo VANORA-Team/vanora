@@ -49,13 +49,34 @@ impl WorkspaceResourceOptions {
         workspace: &Path,
         trusted: bool,
     ) -> Result<WorkspaceSessionResources> {
+        self.load_with_process_resources(workspace, trusted, true)
+            .await
+    }
+
+    /// Load the task's configuration and instructions. Plugin runtimes and MCP
+    /// servers execute outside shell confinement, so tasks cannot start them.
+    pub async fn load_for_host_task(
+        &self,
+        workspace: &Path,
+        trusted: bool,
+    ) -> Result<WorkspaceSessionResources> {
+        self.load_with_process_resources(workspace, trusted, false)
+            .await
+    }
+
+    async fn load_with_process_resources(
+        &self,
+        workspace: &Path,
+        trusted: bool,
+        load_process_resources: bool,
+    ) -> Result<WorkspaceSessionResources> {
         let settings = Arc::new(if trusted {
             VanoraSettings::read_for_workspace(workspace, &self.user_config_dir)
         } else {
             VanoraSettings::read_for_user(&self.user_config_dir)
         });
         let mut plugins = PluginManager::empty();
-        if let Some(cli_plugins) = &self.cli_plugins {
+        if load_process_resources && let Some(cli_plugins) = &self.cli_plugins {
             let config = PluginLoadConfig {
                 workspace,
                 user_config_dir: &self.user_config_dir,
@@ -69,7 +90,9 @@ impl WorkspaceResourceOptions {
             }
         }
 
-        let mut mcp = if trusted {
+        let mut mcp = if !load_process_resources {
+            McpConfig::default()
+        } else if trusted {
             McpConfig::load_for_project(workspace)?
         } else {
             McpConfig::load_default()?
@@ -338,6 +361,10 @@ mod tests {
         assert!(!restricted.trusted);
         assert_eq!(restricted.prompt_templates.commands().count(), 1);
         assert!(trust_store.status(&workspace)?.allows_project_resources());
+        let task = resources.load_for_host_task(&workspace, true).await?;
+        assert!(task.trusted);
+        assert!(task.mcp.servers.is_empty());
+        assert_eq!(task.prompt_templates.commands().count(), 2);
         Ok(())
     }
 }

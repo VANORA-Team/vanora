@@ -694,6 +694,20 @@ impl SessionReadHandle {
         &self.working_directory
     }
 
+    /// Save a draft before creating an external record that refers to its ID.
+    pub fn persist_draft(&self) -> Result<()> {
+        if let SessionReadSource::Memory {
+            snapshot,
+            saved: Some(saved),
+            store: Some(store),
+            ..
+        } = &self.source
+        {
+            crate::persistence::persist_pending_snapshot(store, saved, snapshot)?;
+        }
+        Ok(())
+    }
+
     /// Inspect the Core host's sandbox installation for this session's workspace.
     pub async fn sandbox_host_status(&self) -> Result<vanora_protocol::SandboxHostStatus> {
         let admin = crate::sandbox_admin::SandboxAdmin::from_environment()?;

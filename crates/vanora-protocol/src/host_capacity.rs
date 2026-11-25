@@ -18,6 +18,9 @@ pub struct HostCapacity {
     pub available_disk_bytes: Option<u64>,
     /// Absent when the platform's GPU inventory is unavailable.
     pub gpus: Option<Vec<HostGpu>>,
+    /// This Core's delegated tasks are limited to built-in file tools.
+    #[serde(default)]
+    pub file_only_host_tasks: bool,
     pub tasks: Option<HostTaskLoad>,
     #[serde(default)]
     pub recent_tasks: Vec<HostTaskTiming>,
@@ -43,5 +46,6 @@ pub struct HostTaskTiming {
     pub task: String,
     pub execution_ms: u64,
     pub preparation_ms: u64,
-    pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub workspace_bytes: u64,
 }

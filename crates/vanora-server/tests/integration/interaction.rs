@@ -19,6 +19,7 @@ use vanora_protocol::{
     COMMAND_REPLY_INTERACTION, InteractionKind, InteractionReplyStatus, InteractionRequestMessage,
     InteractionResponse, InteractionResponseMessage, InteractionResponseType, PermissionDecision,
     ReplyInteractionResult, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
+    host_task::{HostCoordinationRequest, HostCoordinationResponse},
 };
 use vanora_server::{DurableManager, SessionManager, serve};
 
@@ -30,6 +31,205 @@ const FILE_NAME: &str = "approved.txt";
 const WAIT: Duration = Duration::from_secs(10);
 
 type ModelRequests = Arc<Mutex<Vec<Value>>>;
+
+#[tokio::test]
+async fn host_coordination_hands_pending_requests_to_the_reconnected_owner() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let requests = ModelRequests::default();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(host_coordination_model_reply))
+        .with_state(requests.clone());
+    let model_task = tokio::spawn(async move { axum::serve(listener, routes).await });
+
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().unwrap();
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    let sessions = SessionManager::new(SessionStore::project(directory.path()), config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(serve(
+        listener,
+        sessions.clone(),
+        DurableManager::open(directory.path().join("durable.sqlite")).unwrap(),
+        OWNER_TOKEN.to_owned(),
+        directory.path().join("grants.sqlite"),
+    ));
+    let owner = RemoteServerClient::new(&url, OWNER_TOKEN).unwrap();
+    let session = owner.create_session().await.unwrap();
+    let grant = owner
+        .create_session_grant(&session, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let guest = RemoteServerClient::new(&url, &grant.bearer_token)
+        .unwrap()
+        .with_host_coordination();
+    let mut plain = Socket::connect(&owner, &session).await;
+    let mut guest = Socket::connect(&guest, &session).await;
+    let coordinator = owner.with_host_coordination();
+    let mut desktop = Socket::connect(&coordinator, &session).await;
+    plain.ready_cursor().await;
+    guest.ready_cursor().await;
+    let cursor = desktop.ready_cursor().await;
+    desktop
+        .send(RpcInputRecord::Command(RpcCommand::NewSession {
+            id: Some("coordinator-keeps-session".to_owned()),
+            parent_session: None,
+        }))
+        .await;
+    let rebind = desktop
+        .receive(
+            "reject rebind of the coordinating socket",
+            |record| match record {
+                RpcOutputRecord::Response(response)
+                    if response.id.as_deref() == Some("coordinator-keeps-session") =>
+                {
+                    Some(response)
+                }
+                _ => None,
+            },
+        )
+        .await;
+    assert!(!rebind.success, "{rebind:?}");
+
+    let prompt = |id: &str| {
+        RpcInputRecord::Command(RpcCommand::Prompt {
+            id: Some(id.to_owned()),
+            message: id.to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+        })
+    };
+    plain.send(prompt("plain-without-coordination")).await;
+    plain
+        .settles_without_host_coordination("plain-without-coordination")
+        .await;
+    guest.send(prompt("grant-cannot-opt-in")).await;
+    guest
+        .settles_without_host_coordination("grant-cannot-opt-in")
+        .await;
+
+    desktop.send(prompt("authorized-discovery")).await;
+    let request = desktop.interaction().await;
+    assert_eq!(
+        request.kind,
+        InteractionKind::HostCoordination {
+            request: HostCoordinationRequest::Discover,
+        },
+    );
+    let mut reconnected = Socket::connect_after(&coordinator, &session, cursor).await;
+    reconnected.ready_cursor().await;
+    let replayed = reconnected.interaction().await;
+    assert_eq!(replayed.id, request.id);
+    assert_eq!(replayed.kind, request.kind);
+
+    let answer = json!({"hosts": [{"name": "build-host", "capacity": {"totalMemoryBytes": 64_000_000_000u64}}]});
+    let response = InteractionResponse::HostCoordination(HostCoordinationResponse {
+        value: Some(answer.clone()),
+        error: None,
+    });
+    for (socket, id) in [
+        (&mut plain, "plain-cannot-reply"),
+        (&mut guest, "grant-cannot-reply"),
+        (&mut desktop, "old-connection-cannot-reply"),
+    ] {
+        socket
+            .send(RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                id: Some(id.to_owned()),
+                interaction_id: request.id,
+                response: response.clone(),
+            }))
+            .await;
+        let rejected = socket
+            .receive(id, |record| match record {
+                RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => {
+                    Some(response)
+                }
+                record => {
+                    assert_not_host_coordination_request(&record);
+                    None
+                }
+            })
+            .await;
+        assert!(!rejected.success, "{rejected:?}");
+        assert!(
+            rejected
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("does not coordinate")),
+            "{rejected:?}"
+        );
+    }
+
+    desktop.disconnect().await;
+    assert_reply(
+        &reconnected
+            .reply("authorized-reply", replayed.id, response.clone(), None)
+            .await,
+        request.id,
+        InteractionReplyStatus::Accepted,
+    );
+    for socket in [&mut reconnected, &mut plain, &mut guest] {
+        socket
+            .settles_without_host_coordination("authorized-discovery")
+            .await;
+    }
+
+    reconnected.send(prompt("discovery-after-handoff")).await;
+    let next = reconnected.interaction().await;
+    assert_ne!(next.id, request.id);
+    assert_eq!(next.kind, request.kind);
+    assert_reply(
+        &reconnected
+            .reply("reply-after-handoff", next.id, response, None)
+            .await,
+        next.id,
+        InteractionReplyStatus::Accepted,
+    );
+    reconnected
+        .settles_without_host_coordination("discovery-after-handoff")
+        .await;
+
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        let declared = |input: &Value| {
+            input["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "host_tasks")
+        };
+        assert!(
+            !declared(&requests[0]),
+            "plain connection declared the tool"
+        );
+        assert!(!declared(&requests[1]), "session grant acquired the tool");
+        assert!(declared(&requests[2]), "opted-in host omitted the tool");
+        assert!(
+            declared(&requests[4]),
+            "old socket removed the new coordinator"
+        );
+        assert_tool_result(&requests[3], "call_host_tasks", &answer.to_string());
+        assert_tool_result(
+            &requests[5],
+            "call_host_tasks_after_handoff",
+            &answer.to_string(),
+        );
+    }
+
+    reconnected.disconnect().await;
+    plain.disconnect().await;
+    guest.disconnect().await;
+    server_task.abort();
+    let _ = server_task.await;
+    sessions.shutdown_workers().await.expect("stop workers");
+    model_task.abort();
+    let _ = model_task.await;
+}
 
 #[tokio::test]
 async fn deferred_answer_resumes_the_session_after_the_original_run_settles() {
@@ -408,14 +608,14 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
     let _ = model_task.await;
 }
 
-struct Socket {
+pub(super) struct Socket {
     writer: RemoteSessionWriter,
     reader: RemoteSessionReader,
     buffered: VecDeque<RpcOutputRecord>,
 }
 
 impl Socket {
-    async fn connect(client: &RemoteServerClient, session_id: &str) -> Self {
+    pub(super) async fn connect(client: &RemoteServerClient, session_id: &str) -> Self {
         let (writer, reader) = client
             .connect_session(session_id)
             .await
@@ -512,7 +712,7 @@ impl Socket {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
     }
 
-    async fn interaction(&mut self) -> InteractionRequestMessage {
+    pub(super) async fn interaction(&mut self) -> InteractionRequestMessage {
         self.receive("interaction request", |record| match record {
             RpcOutputRecord::InteractionRequest(request) => Some(request),
             _ => None,
@@ -520,7 +720,24 @@ impl Socket {
         .await
     }
 
-    async fn reply(
+    async fn settles_without_host_coordination(&mut self, prompt_id: &str) {
+        self.receive(prompt_id, |record| {
+            assert_not_host_coordination_request(&record);
+            match record {
+                RpcOutputRecord::SessionEvent(envelope)
+                    if envelope.event["type"] == "session_settled"
+                        && envelope.event["promptId"] == prompt_id =>
+                {
+                    assert_eq!(envelope.event["success"], true);
+                    Some(())
+                }
+                _ => None,
+            }
+        })
+        .await;
+    }
+
+    pub(super) async fn reply(
         &mut self,
         id: &str,
         interaction_id: u64,
@@ -552,7 +769,7 @@ impl Socket {
         response
     }
 
-    async fn disconnect(mut self) {
+    pub(super) async fn disconnect(mut self) {
         self.writer.close().await.expect("close session socket");
     }
 }
@@ -646,7 +863,52 @@ async fn deferred_model_reply(
     model_sse(step, delta, reason)
 }
 
-fn model_sse(step: usize, delta: Value, reason: &str) -> impl IntoResponse {
+fn assert_not_host_coordination_request(record: &RpcOutputRecord) {
+    assert!(
+        !matches!(
+            record,
+            RpcOutputRecord::InteractionRequest(InteractionRequestMessage {
+                kind: InteractionKind::HostCoordination { .. },
+                ..
+            })
+        ),
+        "unexpected Host coordination request: {record:?}"
+    );
+}
+
+async fn host_coordination_model_reply(
+    State(requests): State<ModelRequests>,
+    Json(request): Json<Value>,
+) -> impl IntoResponse {
+    let step = {
+        let mut requests = requests.lock().unwrap();
+        requests.push(request);
+        requests.len()
+    };
+    match step {
+        1 | 2 | 4 | 6 => model_sse(
+            step,
+            json!({"role": "assistant", "content": "Done."}),
+            "stop",
+        ),
+        3 | 5 => model_sse(
+            step,
+            tool_call(
+                if step == 3 {
+                    "call_host_tasks"
+                } else {
+                    "call_host_tasks_after_handoff"
+                },
+                "host_tasks",
+                json!({"operation": "discover"}),
+            ),
+            "tool_calls",
+        ),
+        _ => panic!("unexpected model request {step}"),
+    }
+}
+
+pub(super) fn model_sse(step: usize, delta: Value, reason: &str) -> impl IntoResponse {
     let chunk = |delta: Value, finish_reason: Value| {
         json!({
             "id": format!("completion-{step}"),
@@ -663,7 +925,7 @@ fn model_sse(step: usize, delta: Value, reason: &str) -> impl IntoResponse {
     )
 }
 
-fn tool_call(id: &str, name: &str, args: Value) -> Value {
+pub(super) fn tool_call(id: &str, name: &str, args: Value) -> Value {
     json!({
         "role": "assistant",
         "tool_calls": [{

@@ -1012,6 +1012,9 @@ impl McpClientManager {
             InteractionResponse::Plan(_) => {
                 bail!("project MCP permission request received a plan decision")
             }
+            InteractionResponse::HostCoordination(_) => {
+                bail!("project MCP permission request received a Host coordination response")
+            }
         }
     }
 

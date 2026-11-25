@@ -2,6 +2,7 @@
 //! plan/goal state, and the system prompt and sandbox executor it runs with.
 
 use super::*;
+use std::collections::HashSet;
 
 /// A headless conversation runtime. Frontends own presentation and send prompts
 /// through this object; conversation state remains in the shared core.
@@ -17,6 +18,7 @@ pub struct AgentSession {
     /// Whether construction was allowed to discover AGENTS.md/CLAUDE.md.
     pub(crate) context_files_enabled: bool,
     pub(crate) workspace_trusted: bool,
+    pub(crate) host_task_checkout: Option<PathBuf>,
     /// Directory whose parent supplies the global user instruction file.
     pub(crate) context_agent_dir: PathBuf,
     /// Explicit system prompt supplied at construction, before context files.
@@ -197,6 +199,7 @@ pub(crate) fn build_command_executor(
 /// returned mode records what the new executor was built for.
 pub(crate) fn rebuild_command_executor_for_session(
     tool_dir: &Path,
+    host_task_checkout: Option<&Path>,
     command_executor: &mut Arc<dyn ToolCommandExecutor>,
     permission: &mut SessionPermissions,
 ) -> SandboxMode {
@@ -207,11 +210,39 @@ pub(crate) fn rebuild_command_executor_for_session(
         permission.sandbox_active = command_executor.confinement().is_sandboxed();
         return sandbox_mode;
     }
-    let executor = build_command_executor(tool_dir, sandbox_mode);
+    let executor = build_session_command_executor(tool_dir, host_task_checkout, sandbox_mode);
     command_executor.reset_sessions();
     *command_executor = executor;
     permission.sandbox_active = command_executor.confinement().is_sandboxed();
     sandbox_mode
+}
+
+fn build_session_command_executor(
+    tool_dir: &Path,
+    host_task_checkout: Option<&Path>,
+    sandbox_mode: SandboxMode,
+) -> Arc<dyn ToolCommandExecutor> {
+    #[cfg(windows)]
+    if host_task_checkout.is_some() {
+        // The installed broker may reuse an enclosing write grant for this directory.
+        return Arc::new(FileOnlyTaskExecutor);
+    }
+    build_command_executor(host_task_checkout.unwrap_or(tool_dir), sandbox_mode)
+}
+
+#[cfg(windows)]
+struct FileOnlyTaskExecutor;
+
+#[cfg(windows)]
+impl ToolCommandExecutor for FileOnlyTaskExecutor {
+    fn execute(
+        &self,
+        _request: crate::tool_command::ToolCommandRequest,
+    ) -> crate::tool_command::ToolCommandFuture<'_, crate::tool_command::ToolCommandOutput> {
+        Box::pin(async {
+            anyhow::bail!("Windows Host tasks require a broker with isolated command write scope")
+        })
+    }
 }
 
 pub(crate) struct SessionToolRuntime {
@@ -223,6 +254,7 @@ pub(crate) struct SessionToolRuntime {
 impl SessionToolRuntime {
     pub(crate) fn new(
         tool_dir: &Path,
+        host_task_checkout: Option<&Path>,
         axes: crate::permissions::PermissionAxes,
         workspace_trusted: bool,
     ) -> Result<Self> {
@@ -232,7 +264,8 @@ impl SessionToolRuntime {
         } else {
             PermissionRules::load_user()?
         };
-        let command_executor = build_command_executor(tool_dir, axes.sandbox_mode);
+        let command_executor =
+            build_session_command_executor(tool_dir, host_task_checkout, axes.sandbox_mode);
         let permissions = SessionPermissions::from_axes(
             axes,
             rules,
@@ -254,6 +287,7 @@ impl AgentSession {
         let SessionStartConfig {
             runtime: mut config,
             defaults,
+            host_task_checkout,
         } = config.into();
         let configured_reasoning = config.request_options.reasoning;
         let thinking_selection = normalized_thinking_selection(
@@ -271,12 +305,26 @@ impl AgentSession {
                 config.tool_dir.display()
             )
         })?;
+        let host_task_checkout = host_task_checkout
+            .map(|checkout| {
+                checkout
+                    .canonicalize()
+                    .context("resolve Host task checkout")
+            })
+            .transpose()?;
+        if let Some(checkout) = &host_task_checkout {
+            anyhow::ensure!(
+                tool_dir.starts_with(checkout),
+                "working directory must be within the Host task checkout"
+            );
+        }
         let SessionToolRuntime {
             workspace: tool_workspace,
             command_executor,
             permissions: permission,
         } = SessionToolRuntime::new(
             &tool_dir,
+            host_task_checkout.as_deref(),
             permission_axes_for_config(&config),
             config.workspace_trusted,
         )?;
@@ -294,6 +342,7 @@ impl AgentSession {
             context_files::load_context_files(
                 config.workspace_trusted.then_some(tool_dir.as_path()),
                 &context_agent_dir,
+                host_task_checkout.as_deref(),
             )
         } else {
             Vec::new()
@@ -353,6 +402,7 @@ impl AgentSession {
             subagent_catalog,
             context_files_enabled,
             workspace_trusted: config.workspace_trusted,
+            host_task_checkout,
             context_agent_dir,
             custom_system_prompt,
             append_system_prompt,
@@ -838,17 +888,11 @@ impl AgentSession {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
-        if persistence.is_persisted() {
-            return Ok(());
-        }
-        let snapshot = self
-            .read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        persistence.store.create_snapshot(&snapshot)?;
-        persistence.persisted.store(true, Ordering::Release);
-        Ok(())
+        crate::persistence::persist_pending_snapshot(
+            &persistence.store,
+            &persistence.persisted,
+            &self.read_snapshot,
+        )
     }
 
     /// A future that reads what the account's plan has left, so a frontend can show it as soon as
@@ -1130,6 +1174,38 @@ impl AgentSession {
         self.invalidate_context_usage();
     }
 
+    /// Keep a delegated run's tools in its private checkout.
+    pub fn configure_host_task_tools(&mut self) {
+        self.permission.require_workspace_confinement = true;
+        self.sync_command_executor();
+        self.tool_workspace.disable_lsp();
+        self.subagent_catalog.clear();
+        let mut tools: HashSet<String> =
+            ["read", "grep", "find", "ls", "edit", "write", "ask", "todo"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        if !cfg!(windows) {
+            tools.extend(["bash".to_owned(), "process".to_owned()]);
+        }
+        self.set_tool_allowlist(tools);
+    }
+
+    /// File-only Windows tasks do not need a local command sandbox.
+    pub fn host_task_execution_available(&self) -> bool {
+        cfg!(windows) || self.sandbox_active()
+    }
+
+    /// Whether the session is executing a confined delegated task.
+    pub fn is_host_task(&self) -> bool {
+        self.permission.require_workspace_confinement
+    }
+
+    /// Stop completed Host task command sessions before returning file changes.
+    pub async fn settle_host_task_processes(&self) -> Result<()> {
+        self.command_executor.settle_sessions().await
+    }
+
     /// Give a local session's model read-only access to saved history in its
     /// working directory. Hosted or shared runtimes should leave this disabled.
     /// Search results become part of the current conversation.
@@ -1159,6 +1235,7 @@ impl AgentSession {
     pub(crate) fn rebuild_command_executor(&mut self) {
         self.command_executor_sandbox_mode = rebuild_command_executor_for_session(
             &self.tool_dir,
+            self.host_task_checkout.as_deref(),
             &mut self.command_executor,
             &mut self.permission,
         );
@@ -1633,6 +1710,7 @@ impl AgentSession {
         let context_files = context_files::load_context_files(
             self.workspace_trusted.then_some(self.tool_dir.as_path()),
             &self.context_agent_dir,
+            self.host_task_checkout.as_deref(),
         );
         let system_prompt = agent::build_system_prompt(
             self.custom_system_prompt.as_deref(),

@@ -812,7 +812,10 @@ fn request_session_picker(
                 .map(|summaries| {
                     summaries
                         .into_iter()
-                        .filter(|summary| summary.last_message_at_ms.is_some())
+                        .filter(|summary| {
+                            summary.last_message_at_ms.is_some()
+                                || host_tasks::has_approved_origin(summary.id)
+                        })
                         .map(|summary| SessionPickerItem {
                             id: summary.id,
                             name: session_title(
@@ -918,11 +921,15 @@ fn request_remote_session_picker(
         .map(|items| {
             items
                 .into_iter()
-                .filter(|item| item.archived_at_ms.is_none() && item.last_message_at_ms.is_some())
+                .filter(|item| item.archived_at_ms.is_none())
                 .filter_map(|item| {
                     item.session_id
                         .parse::<SessionId>()
                         .ok()
+                        .filter(|id| {
+                            item.last_message_at_ms.is_some()
+                                || host_tasks::has_approved_origin(*id)
+                        })
                         .map(|id| SessionPickerItem {
                             id,
                             name: session_title(

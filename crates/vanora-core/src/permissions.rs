@@ -1101,6 +1101,8 @@ pub struct SessionPermissions {
     pub plan: PlanState,
     pub rules: PermissionRules,
     pub sandbox_active: bool,
+    /// Delegated tasks may only use confined shell and file writes.
+    pub(crate) require_workspace_confinement: bool,
     /// Permission snapshots captured by background work share this signal.
     pub(crate) approval_lifetime: CancellationToken,
 }
@@ -1126,6 +1128,7 @@ impl SessionPermissions {
             plan: PlanState::default(),
             rules,
             sandbox_active,
+            require_workspace_confinement: false,
             approval_lifetime: CancellationToken::new(),
         }
     }
@@ -1139,6 +1142,7 @@ impl SessionPermissions {
             plan: PlanState::default(),
             rules,
             sandbox_active,
+            require_workspace_confinement: false,
             approval_lifetime: CancellationToken::new(),
         }
     }
@@ -1192,11 +1196,12 @@ impl SessionPermissions {
     pub fn file_access(&self) -> FileAccess {
         FileAccess {
             read_outside: true,
-            write_outside: match self.effective_sandbox_mode() {
-                SandboxMode::DangerFullAccess => true,
-                SandboxMode::ReadOnly => false,
-                SandboxMode::WorkspaceWrite => self.axes.approval.asks_for_approval(),
-            },
+            write_outside: !self.require_workspace_confinement
+                && match self.effective_sandbox_mode() {
+                    SandboxMode::DangerFullAccess => true,
+                    SandboxMode::ReadOnly => false,
+                    SandboxMode::WorkspaceWrite => self.axes.approval.asks_for_approval(),
+                },
         }
     }
 
@@ -1205,7 +1210,8 @@ impl SessionPermissions {
         let mut access = self.file_access();
         // Explicit ask rules can authorize a write even if the ordinary sandbox
         // approval route is disabled. Direct operations retain file_access().
-        access.write_outside |= self.effective_sandbox_mode() == SandboxMode::WorkspaceWrite
+        access.write_outside |= !self.require_workspace_confinement
+            && self.effective_sandbox_mode() == SandboxMode::WorkspaceWrite
             && self
                 .axes
                 .approval

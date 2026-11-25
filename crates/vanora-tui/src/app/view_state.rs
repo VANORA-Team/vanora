@@ -405,6 +405,7 @@ impl App {
                 format!("Permission required: {}", sanitize_single_line(tool_name))
             }
             Some(InteractionKind::PlanApproval { .. }) => "Approve the proposed plan".to_owned(),
+            Some(InteractionKind::HostCoordination { .. }) => "Review the Host task".to_owned(),
             None => "Interaction required".to_owned(),
         };
     }
@@ -448,6 +449,7 @@ impl App {
     }
 
     pub(crate) fn finish_turn_interactions(&mut self) {
+        self.host_tasks.finish_proposal();
         let keep_draft = self
             .current_interaction()
             .is_some_and(UiInteractionRequest::is_deferred);
@@ -465,6 +467,7 @@ impl App {
     }
 
     pub(crate) fn abandon_interactions(&mut self) {
+        self.host_tasks.finish_proposal();
         while let Some(request) = self.pending_interactions.pop_front() {
             deny_or_drop_interaction(request);
         }
@@ -602,6 +605,8 @@ impl App {
     }
 
     pub(crate) fn resolve_remote_interaction(&mut self, id: u64) {
+        self.host_tasks
+            .withdraw_proposal(host_tasks::ProposalId::Remote(id));
         let Some(index) = self
             .pending_interactions
             .iter()
@@ -613,6 +618,8 @@ impl App {
     }
 
     pub(crate) fn resolve_local_interaction(&mut self, id: u64) {
+        self.host_tasks
+            .withdraw_proposal(host_tasks::ProposalId::Local(id));
         let Some(index) = self
             .pending_interactions
             .iter()

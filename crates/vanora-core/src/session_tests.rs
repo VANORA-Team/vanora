@@ -43,6 +43,30 @@ mod session_initialization_tests {
     }
 
     #[test]
+    fn saving_a_host_task_origin_preserves_concurrent_draft_writes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let id = SessionId::new();
+        let mut origin =
+            AgentSession::create_with_id(run_config(directory.path()), store.clone(), id)?;
+        let reader = origin.session_read_handle().unwrap();
+        assert!(!store.session_path(id).exists());
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(move || reader.persist_draft());
+            origin.apply_plan_action(&json!({"action": "on"}))?;
+            saving.join().expect("draft persistence thread")?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        assert!(!store.load(id)?.entries.is_empty());
+        assert!(
+            AgentSession::resume(run_config(directory.path()), store, id)?
+                .plan_state()
+                .is_active()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn restricted_workspace_keeps_user_context_and_skips_project_resources() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let user = directory.path().join("user");
@@ -75,6 +99,54 @@ mod session_initialization_tests {
                 .is_empty()
         );
         assert!(!restricted.reload_context_files()?);
+        Ok(())
+    }
+
+    #[test]
+    fn task_context_starts_at_the_private_checkout() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let original = directory.path().join("project");
+        let checkout = original.join(".vanora/host-tasks/task/checkout");
+        let nested = checkout.join("nested");
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(
+            original.join("AGENTS.md"),
+            "original checkout context marker",
+        )?;
+        std::fs::write(checkout.join("AGENTS.md"), "task checkout context marker")?;
+        std::fs::write(nested.join("AGENTS.md"), "nested task context marker")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            original.join("AGENTS.md"),
+            nested.join("AGENTS.override.md"),
+        )?;
+
+        let mut config = run_config(&nested);
+        config.no_context_files = false;
+        config.agent_user_dir = directory.path().join("user/agents");
+        let config = config
+            .with_session_defaults(SessionDefaults::default())
+            .with_host_task_checkout(&checkout);
+        let mut session = AgentSession::new(config)?;
+        session.configure_host_task_tools();
+        assert!(
+            session
+                .system_prompt
+                .contains("task checkout context marker")
+        );
+        assert!(session.system_prompt.contains("nested task context marker"));
+        assert!(
+            !session
+                .system_prompt
+                .contains("original checkout context marker")
+        );
+        assert!(session.is_host_task());
+        assert!(session.tool_workspace.lsp().is_none());
+        let tools = session.tool_allowlist.as_ref().context("task tools")?;
+        assert!(tools.contains("read"));
+        assert!(tools.contains("write"));
+        assert_eq!(tools.contains("bash"), !cfg!(windows));
+        assert_eq!(tools.contains("process"), !cfg!(windows));
         Ok(())
     }
 

@@ -13,8 +13,8 @@ use vanora_protocol::MAX_RPC_REQUEST_ID_BYTES;
 
 use crate::{
     ServerState, SessionHttpError, created_session_response, fork_session_http_error,
-    forked_session_response, rpc_request_store::SessionRequestReservation, select_fork_target,
-    session_http_error_response,
+    forked_session_response, http::authorized_task_session,
+    rpc_request_store::SessionRequestReservation, select_fork_target, session_http_error_response,
 };
 
 #[derive(Deserialize)]
@@ -66,11 +66,20 @@ pub(super) async fn request_session(
     headers: HeaderMap,
     Json(request): Json<SessionRequest>,
 ) -> Result<Response, SessionHttpError> {
-    crate::access::authorize_host_session(&headers, &state)?;
+    let principal = crate::access::authenticate_host(&headers, &state)?;
     if request.request_id.trim().is_empty() || request.request_id.len() > MAX_RPC_REQUEST_ID_BYTES {
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let operation = request.operation.with_fork_default();
+    if let SessionOperation::Fork {
+        source_session_id, ..
+    } = operation
+        && authorized_task_session(&state, &principal, source_session_id)
+            .await?
+            .is_some()
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
     let fingerprint: [u8; 32] = Sha256::digest(
         serde_json::to_vec(&operation).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     )

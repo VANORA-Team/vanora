@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use anyhow::{Result, anyhow};
@@ -22,6 +22,7 @@ pub struct InteractionClient {
     id_allocator: InteractionIdAllocator,
     queue: Option<AgentQueueHandle>,
     deferred_capacity: Arc<Semaphore>,
+    host_coordination: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for InteractionClient {
@@ -142,6 +143,7 @@ impl InteractionClient {
                 id_allocator,
                 queue: None,
                 deferred_capacity: Arc::new(Semaphore::new(16)),
+                host_coordination: None,
             },
             InteractionReceiver {
                 receiver,
@@ -153,6 +155,18 @@ impl InteractionClient {
     pub(crate) fn attach_queue(mut self, queue: AgentQueueHandle) -> Self {
         self.queue = Some(queue);
         self
+    }
+
+    /// Enable Host coordination when an authorized frontend can handle its requests.
+    pub fn with_host_coordination(mut self, available: Arc<AtomicBool>) -> Self {
+        self.host_coordination = Some(available);
+        self
+    }
+
+    pub(crate) fn host_coordination_available(&self) -> bool {
+        self.host_coordination
+            .as_ref()
+            .is_some_and(|available| available.load(Ordering::Acquire))
     }
 
     pub(crate) fn blocking_only(&self) -> Self {
@@ -350,6 +364,9 @@ fn ensure_response_matches(
         ) | (
             InteractionKind::PlanApproval { .. },
             InteractionResponse::Plan(_)
+        ) | (
+            InteractionKind::HostCoordination { .. },
+            InteractionResponse::HostCoordination(_)
         )
     );
 

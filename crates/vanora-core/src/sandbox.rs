@@ -605,6 +605,30 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         self.cancel_all_sessions();
         self.local.reset_sessions();
     }
+
+    fn settle_sessions(&self) -> ToolCommandFuture<'_, ()> {
+        Box::pin(async {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            for session in &sessions {
+                session.cancel();
+            }
+            futures_util::future::join_all(
+                sessions.iter().map(|session| session.wait_for_worker()),
+            )
+            .await;
+            anyhow::ensure!(
+                sessions.iter().all(|session| session.is_finished()),
+                "a Host task process did not terminate before the checkout was captured"
+            );
+            Ok(())
+        })
+    }
 }
 
 fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sandbox> {

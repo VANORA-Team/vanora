@@ -17,6 +17,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.login.is_some()
         || app.im_setup.is_some()
         || app.host_picker.is_some()
+        || app.host_tasks.is_open()
         || app.model_picker.is_some()
         || app.theme_picker.is_some()
         || app.permission_preset_picker.is_some()
@@ -4853,7 +4854,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         _ => Action::None,
                     }
                 }
-                None => Action::None,
+                Some(InteractionKind::HostCoordination { .. }) | None => Action::None,
             }
         }
         RunState::Cancelling => match key.code {

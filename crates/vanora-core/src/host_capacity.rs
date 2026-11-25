@@ -35,6 +35,7 @@ pub async fn sample(workspace: &Path) -> HostCapacity {
         cpu_busy_percent,
         available_disk_bytes,
         gpus: hardware.gpus,
+        file_only_host_tasks: cfg!(windows),
         tasks: None,
         recent_tasks: Vec::new(),
     }

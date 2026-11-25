@@ -143,6 +143,7 @@ impl DurableAgentBackend {
             context_files::load_context_files(
                 config.workspace_trusted.then_some(tool_dir.as_path()),
                 agent_dir,
+                None,
             )
         };
         let system_prompt = agent::build_system_prompt(
@@ -209,6 +210,7 @@ impl Runtime {
             session_allowed_tools: HashSet::new(),
             tool_runtime: SessionToolRuntime::new(
                 &self.tool_dir,
+                None,
                 self.permission_axes,
                 self.workspace_trusted,
             )?,

@@ -20,6 +20,7 @@ pub(crate) enum SavedSessionMutation {
 pub(crate) enum UiEvent {
     HistorySearchReady,
     TuiPluginResult(Box<tui_plugins::ClientResult>),
+    HostTask(Box<host_tasks::Event>),
     PromptAutocompleteResults {
         request_id: u64,
         key: PromptAutocompleteKey,
@@ -724,6 +725,7 @@ pub(crate) enum Action {
     Respond(InteractionResponse),
     NewTab,
     OpenHost(String),
+    HostTask(host_tasks::TaskAction),
     HostWorkspace(crate::hosts::HostWorkspaceAction),
     OpenRemote,
     PairHost(String),

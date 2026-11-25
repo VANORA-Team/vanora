@@ -16,7 +16,7 @@ use vanora_core::{
 };
 use vanora_protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
 use vanora_protocol::{
-    EVENT_SUBAGENT_RUNS, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
+    EVENT_SUBAGENT_RUNS, InteractionKind, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
     MAX_WEBSOCKET_WRITE_BUFFER_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
     RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
 };
@@ -27,14 +27,14 @@ use crate::access::{
 };
 use crate::grants::{SessionGrantId, SessionGrantPermission, SessionGrantStore};
 use crate::sessions::{
-    PublishedRecord, PublishedSessionEvent, SessionHandle, SessionManager, SessionSubscription,
-    SharedEvent, fork_rpc_response, fork_session_error_text,
+    HostCoordinationTicket, PublishedRecord, PublishedSessionEvent, SessionHandle, SessionManager,
+    SessionSubscription, SharedEvent, fork_rpc_response, fork_session_error_text,
 };
 use crate::{ServerState, SessionHttpError, authenticate};
 
 use crate::http::attach_http_session;
 use crate::rpc_ledger::{enqueue_socket_request, resolve_socket_reply};
-use crate::session_worker::wait_for_worker_shutdown;
+use crate::session_worker::{is_host_coordination_reply, wait_for_worker_shutdown};
 
 use futures_util::{SinkExt, StreamExt};
 
@@ -58,12 +58,22 @@ pub(crate) struct SessionWebSocketQuery {
     after: Option<u64>,
     #[serde(default)]
     subagents: bool,
+    #[serde(default, rename = "hostCoordination")]
+    host_coordination: bool,
+}
+
+struct HostCoordinationLease(HostCoordinationTicket);
+
+impl Drop for HostCoordinationLease {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 pub(crate) async fn session_websocket(
     State(state): State<ServerState>,
     Path(raw_session_id): Path<String>,
-    Query(options): Query<SessionWebSocketQuery>,
+    Query(mut options): Query<SessionWebSocketQuery>,
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, SessionHttpError> {
@@ -87,6 +97,21 @@ pub(crate) async fn session_websocket(
     let session = attach_http_session(&state, &principal, &raw_session_id).await?;
     let sessions = state.sessions.clone();
     let grants = Arc::clone(&state.grants);
+    let host_tasks = state.host_tasks.clone();
+    let host_session = !matches!(principal, AuthenticatedPrincipal::Grant { .. });
+    let task_session = if !host_session || options.host_coordination {
+        host_tasks
+            .for_session(session.session_id())
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .is_some()
+    } else {
+        false
+    };
+    if task_session && !host_session {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    options.host_coordination &= host_session && !task_session;
     Ok(websocket
         .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
@@ -96,7 +121,7 @@ pub(crate) async fn session_websocket(
             websocket_connection(
                 socket,
                 session,
-                sessions,
+                (sessions, host_tasks),
                 grants,
                 principal,
                 revocations,
@@ -450,13 +475,19 @@ fn bounded_subagent_runs(
 async fn websocket_connection(
     socket: WebSocket,
     session: SessionHandle,
-    sessions: SessionManager,
+    (sessions, host_tasks): (SessionManager, crate::host_tasks::HostTasks),
     grants: Arc<SessionGrantStore>,
     principal: AuthenticatedPrincipal,
     mut revocations: broadcast::Receiver<SessionGrantId>,
     options: SessionWebSocketQuery,
 ) {
     let resume_after = options.after;
+    // Install the new owner before subscribing so its initial snapshot
+    // includes interactions left pending on the previous connection.
+    let lease = options
+        .host_coordination
+        .then(|| HostCoordinationLease(session.host_coordination.attach()));
+    let host_coordination = lease.as_ref().map(|lease| &lease.0);
     let stream_subagents = options.subagents
         && !matches!(
             &principal,
@@ -591,6 +622,7 @@ async fn websocket_connection(
 
     let (mut socket_sender, mut socket_receiver) = socket.split();
     let writer_revoked = Arc::clone(&connection_revoked);
+    let writer_coordinator = host_coordination.cloned();
     let mut writer_session_id = session.session_id();
     let mut writer_task = tokio::spawn(async move {
         while let Some(output) = outbound_receiver.recv().await {
@@ -610,6 +642,14 @@ async fn websocket_connection(
                         continue;
                     }
                     let message = match record {
+                        SessionOutput::Record(RpcOutputRecord::InteractionRequest(request))
+                            if matches!(request.kind, InteractionKind::HostCoordination { .. })
+                                && !writer_coordinator
+                                    .as_ref()
+                                    .is_some_and(HostCoordinationTicket::is_active) =>
+                        {
+                            continue;
+                        }
                         SessionOutput::Record(record) => websocket_output_message(&record),
                         SessionOutput::Event {
                             cursor,
@@ -654,7 +694,9 @@ async fn websocket_connection(
         session,
         outbound.clone(),
         sessions,
+        host_tasks,
         subscription_switches,
+        host_coordination.cloned(),
     ));
     let grant_recheck_at = tokio::time::Instant::now() + grant_recheck_delay(&principal);
     let mut grant_recheck =
@@ -724,6 +766,17 @@ async fn websocket_connection(
                                     ),
                                     RpcWebSocketInput::Record(record) => (record, None),
                                 };
+                                if is_host_coordination_reply(&record)
+                                    && !host_coordination.is_some_and(HostCoordinationTicket::is_active)
+                                {
+                                    let (id, command) = rpc_correlation(&record);
+                                    if outbound.send(SocketOutput::Record(RpcOutputRecord::Response(
+                                        RpcResponse::failure(id, command, "This connection does not coordinate Host tasks"),
+                                    ))).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if request_id.as_deref().is_some_and(|request_id| {
                                     request_id.trim().is_empty()
                                         || request_id.len() > MAX_RPC_REQUEST_ID_BYTES
@@ -893,7 +946,9 @@ async fn dispatch_requests(
     mut session: SessionHandle,
     outbound: mpsc::Sender<SocketOutput>,
     sessions: SessionManager,
+    host_tasks: crate::host_tasks::HostTasks,
     subscription_switches: mpsc::Sender<SubscriptionSwitch>,
+    host_coordination: Option<HostCoordinationTicket>,
 ) {
     let mut replies = FuturesUnordered::new();
     loop {
@@ -911,12 +966,38 @@ async fn dispatch_requests(
             return;
         };
         let SocketRpcRequest { record, request_id } = input;
+        if !host_task_rpc_allowed(&record)
+            && !matches!(host_tasks.for_session(session.session_id()).await, Ok(None))
+        {
+            let (id, command) = rpc_correlation(&record);
+            let response = RpcOutputRecord::Response(RpcResponse::failure(
+                id,
+                command,
+                "This session belongs to a Host task. Use its task controls to act on the run.",
+            ));
+            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                break;
+            }
+            continue;
+        }
         let switches_session = matches!(
             &record,
             RpcInputRecord::Command(
                 RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
             )
         );
+        if switches_session && host_coordination.is_some() {
+            let (id, command) = rpc_correlation(&record);
+            let response = RpcOutputRecord::Response(RpcResponse::failure(
+                id,
+                command,
+                "Open a new session connection to switch the Host-coordinating frontend.",
+            ));
+            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                break;
+            }
+            continue;
+        }
         if switches_session && request_id.is_some() {
             let (id, command) = rpc_correlation(&record);
             let response = RpcOutputRecord::Response(RpcResponse::failure(
@@ -1103,9 +1184,34 @@ async fn dispatch_requests(
         // Enqueue in socket order so an immediate abort cannot overtake the
         // work it cancels. Await replies independently so a long request
         // cannot prevent the worker from receiving that abort or a read.
-        let reply = enqueue_socket_request(&session, request_id, record).await;
+        let reply =
+            enqueue_socket_request(&session, request_id, record, host_coordination.clone()).await;
         replies.push(resolve_socket_reply(reply, id, command));
     }
+}
+
+fn host_task_rpc_allowed(record: &RpcInputRecord) -> bool {
+    matches!(
+        record,
+        RpcInputRecord::InteractionResponse(_)
+            | RpcInputRecord::Command(
+                RpcCommand::GetState { .. }
+                    | RpcCommand::GetMessages { .. }
+                    | RpcCommand::GetForkMessages { .. }
+                    | RpcCommand::GetEntries { .. }
+                    | RpcCommand::GetTree { .. }
+                    | RpcCommand::GetLastAssistantText { .. }
+                    | RpcCommand::GetSessionStats { .. }
+                    | RpcCommand::GetCommands { .. }
+                    | RpcCommand::GetAvailableModels { .. }
+                    | RpcCommand::GetScopedModels { .. }
+                    | RpcCommand::GetAvailableThinkingLevels { .. }
+                    | RpcCommand::ReplyInteraction { .. }
+                    | RpcCommand::ExportHtml { .. }
+                    | RpcCommand::GetTeam { .. }
+                    | RpcCommand::GetWorkflows { .. }
+            )
+    )
 }
 
 async fn send_socket_reply(

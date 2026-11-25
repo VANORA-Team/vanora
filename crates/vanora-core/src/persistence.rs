@@ -133,7 +133,29 @@ impl Persistence {
         data: Value,
         persist_now: bool,
     ) -> Result<vanora_session::SessionEntry> {
-        if self.is_persisted() {
+        if !self.is_persisted() {
+            let mut snapshot = read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A frontend can save the draft while this append waits for
+            // the snapshot lock. Continue as a saved-session append then.
+            if !self.is_persisted() {
+                let entry = push_session_entry(&mut snapshot, kind, data);
+                if persist_now {
+                    if let Err(error) = self.store.create_snapshot(&snapshot) {
+                        snapshot.entries.pop();
+                        snapshot.active_leaf = entry.parent_id;
+                        return Err(error.into());
+                    }
+                    self.persisted.store(true, Ordering::Release);
+                    drop(snapshot);
+                    self.remember_appended(read_snapshot);
+                }
+                return Ok(entry);
+            }
+        }
+
+        {
             let AppendedSessionEntry { entry, index } =
                 self.store.append_with_index(self.id, kind, data)?;
             let mut local = read_snapshot
@@ -159,25 +181,27 @@ impl Persistence {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
-            return Ok(entry);
+            Ok(entry)
         }
-
-        let mut snapshot = read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = push_session_entry(&mut snapshot, kind, data);
-        if persist_now {
-            if let Err(error) = self.store.create_snapshot(&snapshot) {
-                snapshot.entries.pop();
-                snapshot.active_leaf = entry.parent_id;
-                return Err(error.into());
-            }
-            self.persisted.store(true, Ordering::Release);
-            drop(snapshot);
-            self.remember_appended(read_snapshot);
-        }
-        Ok(entry)
     }
+}
+
+pub(crate) fn persist_pending_snapshot(
+    store: &SessionStore,
+    persisted: &AtomicBool,
+    read_snapshot: &Mutex<vanora_session::SessionSnapshot>,
+) -> Result<()> {
+    if persisted.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let snapshot = read_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !persisted.load(Ordering::Acquire) {
+        store.create_snapshot(&snapshot)?;
+        persisted.store(true, Ordering::Release);
+    }
+    Ok(())
 }
 
 pub(crate) fn session_metadata(

@@ -23,8 +23,8 @@ use vanora_protocol::{
 
 use crate::{
     ServerState, SessionAccessError,
-    access::authorize_host_session,
-    http::{created_session_response, parse_session_id},
+    access::{authenticate_host, authorize_host_session},
+    http::{authorized_task_session, created_session_response, parse_session_id},
 };
 
 const MAX_DIRECTORY_ENTRIES: usize = 500;
@@ -103,8 +103,16 @@ pub(crate) async fn session_workspace(
     RoutePath(id): RoutePath<String>,
     headers: HeaderMap,
 ) -> Result<Json<WorkspaceTrustStatus>, StatusCode> {
-    authorize_host_session(&headers, &state)?;
+    let principal = authenticate_host(&headers, &state)?;
     let id = parse_session_id(&id)?;
+    if let Some(task) = authorized_task_session(&state, &principal, id).await?
+        && let Some(path) = task.working_directory
+    {
+        return Ok(Json(WorkspaceTrustStatus {
+            path,
+            trusted: Some(task.request.trust_workspace),
+        }));
+    }
     let sessions = state.sessions;
     blocking(move || {
         let workspace = sessions.session_workspace(id).map_err(|error| {
@@ -133,8 +141,8 @@ pub(crate) async fn list_sessions(
     Query(query): Query<WorkspacePathRequest>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
-    authorize_host_session(&headers, &state)?;
-    let summaries = blocking(move || {
+    let principal = authenticate_host(&headers, &state)?;
+    let mut summaries = blocking(move || {
         let path = canonical_directory(Path::new(&query.path))?;
         state
             .sessions
@@ -142,6 +150,10 @@ pub(crate) async fn list_sessions(
             .map_err(internal_error)
     })
     .await?;
+    state
+        .host_tasks
+        .filter_session_list(&principal, &mut summaries)
+        .await?;
     let ids = summaries
         .iter()
         .map(|item| &item.session_id)

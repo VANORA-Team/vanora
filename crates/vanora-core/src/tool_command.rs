@@ -311,6 +311,14 @@ pub trait ToolCommandExecutor: Send + Sync {
     /// session boundary.
     fn reset_sessions(&self) {}
 
+    /// Stop persistent processes and verify they have exited before a checkout is captured.
+    fn settle_sessions(&self) -> ToolCommandFuture<'_, ()> {
+        Box::pin(async {
+            self.reset_sessions();
+            Ok(())
+        })
+    }
+
     /// Switch the sandbox mode in place, keeping running command sessions alive, and
     /// report whether the switch was possible. Executors that cannot change mode
     /// without being rebuilt return false, and the caller replaces them instead.

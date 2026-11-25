@@ -179,11 +179,12 @@ pub enum PendingKind {
 }
 
 impl PendingKind {
-    fn of(kind: &InteractionKind) -> Self {
+    fn of(kind: &InteractionKind) -> Option<Self> {
         match kind {
-            InteractionKind::Question { .. } => Self::Question,
-            InteractionKind::Permission { .. } => Self::Permission,
-            InteractionKind::PlanApproval { .. } => Self::Plan,
+            InteractionKind::Question { .. } => Some(Self::Question),
+            InteractionKind::Permission { .. } => Some(Self::Permission),
+            InteractionKind::PlanApproval { .. } => Some(Self::Plan),
+            InteractionKind::HostCoordination { .. } => None,
         }
     }
 }
@@ -210,16 +211,17 @@ impl PendingInteractions {
         }
     }
 
-    /// Remember a pending interaction and return its 1-based chat position.
-    pub fn push(&mut self, interaction_id: u64, kind: &InteractionKind) -> usize {
+    /// Remember a supported interaction and return its 1-based chat position.
+    pub fn push(&mut self, interaction_id: u64, kind: &InteractionKind) -> Option<usize> {
+        let entry_kind = PendingKind::of(kind)?;
         self.remove(interaction_id);
         let choices = match kind {
             InteractionKind::Question { choices, .. } => choices.clone(),
-            InteractionKind::Permission { .. } | InteractionKind::PlanApproval { .. } => Vec::new(),
+            _ => Vec::new(),
         };
         self.entries.push(PendingEntry {
             interaction_id,
-            kind: PendingKind::of(kind),
+            kind: entry_kind,
             choices,
             prefix_offered: matches!(
                 kind,
@@ -229,7 +231,7 @@ impl PendingInteractions {
                 }
             ),
         });
-        self.entries.len()
+        Some(self.entries.len())
     }
 
     /// Forget one interaction. Returns whether it was pending.
@@ -376,11 +378,11 @@ pub fn fallback_documents(
     capabilities: &Capabilities,
     pending: &mut PendingInteractions,
 ) -> Vec<Document> {
-    let index = pending.push(interaction_id, kind);
     let mut body = describe(kind);
-    body.push('\n');
-    body.push('\n');
-    body.push_str(&numbered_fallback(index, kind));
+    if let Some(index) = pending.push(interaction_id, kind) {
+        body.push_str("\n\n");
+        body.push_str(&numbered_fallback(index, kind));
+    }
     chunk_document(&body, capabilities, Vec::new())
 }
 
@@ -431,6 +433,9 @@ pub fn describe(kind: &InteractionKind) -> String {
             )
         }
         InteractionKind::PlanApproval { plan } => format!("**Plan approval**\n\n{plan}"),
+        InteractionKind::HostCoordination { .. } => {
+            "Open the originating TUI for this cross-Host request.".to_owned()
+        }
     }
 }
 
@@ -456,6 +461,7 @@ pub fn numbered_fallback(index: usize, kind: &InteractionKind) -> String {
         InteractionKind::PlanApproval { .. } => format!(
             "Request {index}. Reply `/allow {index}` to run the plan or `/deny {index}` to keep planning."
         ),
+        InteractionKind::HostCoordination { .. } => String::new(),
     }
 }
 
@@ -505,6 +511,7 @@ fn button_rows(kind: &InteractionKind) -> Vec<Vec<(String, InteractionResponse)>
                 InteractionResponse::Plan(PlanDecision::Deny),
             )],
         ],
+        InteractionKind::HostCoordination { .. } => Vec::new(),
     }
 }
 
@@ -516,6 +523,23 @@ pub fn resolved_body(body: &str, note: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_coordination_can_only_be_handled_by_the_originating_frontend() {
+        use vanora_protocol::host_task::HostCoordinationRequest;
+
+        let mut pending = PendingInteractions::new();
+        let mut tokens = TokenRegistry::new();
+        let kind = InteractionKind::HostCoordination {
+            request: HostCoordinationRequest::Discover,
+        };
+        let documents =
+            request_documents(1, &kind, &caps(Some((4, 4, 64))), &mut tokens, &mut pending);
+        assert_eq!(documents.len(), 1);
+        assert!(documents[0].markdown.contains("originating TUI"));
+        assert!(pending.is_empty());
+        assert!(tokens.is_empty());
+    }
 
     fn caps(buttons: Option<(usize, usize, usize)>) -> Capabilities {
         let mut capabilities = Capabilities::minimal(4096);
@@ -659,12 +683,12 @@ mod tests {
     #[test]
     fn numbered_commands_map_to_interaction_replies() {
         let mut pending = PendingInteractions::new();
-        assert_eq!(pending.push(11, &permission()), 1);
+        assert_eq!(pending.push(11, &permission()), Some(1));
         let question = InteractionKind::Question {
             question: "Where?".to_owned(),
             choices: vec!["spring".to_owned(), "autumn".to_owned()],
         };
-        assert_eq!(pending.push(12, &question), 2);
+        assert_eq!(pending.push(12, &question), Some(2));
 
         assert_eq!(
             resolve_command(

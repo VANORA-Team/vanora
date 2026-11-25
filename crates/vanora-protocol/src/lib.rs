@@ -1450,6 +1450,9 @@ pub enum InteractionKind {
     PlanApproval {
         plan: String,
     },
+    HostCoordination {
+        request: host_task::HostCoordinationRequest,
+    },
 }
 
 /// Response forms supported by the current Vanora interaction channel.
@@ -1459,6 +1462,7 @@ pub enum InteractionResponse {
     Answer(String),
     Permission(PermissionDecision),
     Plan(PlanDecision),
+    HostCoordination(host_task::HostCoordinationResponse),
 }
 
 /// Result data for `reply_interaction`, including rejected replies.

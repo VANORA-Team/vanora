@@ -286,6 +286,13 @@ impl AgentQueueHandle {
             .get_or_insert(0);
     }
 
+    /// Deliver a background completion to the owning session's next turn.
+    pub fn send_background_input(&self, message: String) -> anyhow::Result<()> {
+        self.background_sender()
+            .ok_or_else(|| anyhow::anyhow!("the session does not accept background input"))?
+            .send(message)
+    }
+
     pub(crate) fn background_sender(&self) -> Option<BackgroundInputSender> {
         let generation = queue_lock(&self.0.state).background_generation?;
         Some(BackgroundInputSender {

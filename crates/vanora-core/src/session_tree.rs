@@ -394,6 +394,23 @@ impl AgentSession {
             snapshot,
             Persistence::existing(store, id),
             explicit_tool_dir,
+            None,
+        )
+    }
+
+    /// Reopen a delegated task with its recorded checkout boundary.
+    pub fn resume_host_task(
+        config: SessionStartConfig,
+        store: SessionStore,
+        id: SessionId,
+    ) -> Result<Self> {
+        let snapshot = store.continue_active(id)?;
+        Self::restore_snapshot(
+            config.runtime,
+            snapshot,
+            Persistence::existing(store, id),
+            true,
+            config.host_task_checkout,
         )
     }
 
@@ -405,7 +422,7 @@ impl AgentSession {
     ) -> Result<Self> {
         let save_now = snapshot.last_message_at_ms().is_some();
         let persistence = Persistence::pending(store, snapshot.id);
-        let session = Self::restore_snapshot(config, snapshot, persistence, false)?;
+        let session = Self::restore_snapshot(config, snapshot, persistence, false, None)?;
         if save_now {
             session.save_pending_session()?;
         }
@@ -417,6 +434,7 @@ impl AgentSession {
         snapshot: SessionSnapshot,
         persistence: Persistence,
         explicit_tool_dir: bool,
+        host_task_checkout: Option<PathBuf>,
     ) -> Result<Self> {
         apply_session_working_directory(&mut config, &snapshot, persistence.id, explicit_tool_dir);
         let session_name = snapshot.display_name().map(str::to_owned);
@@ -437,7 +455,11 @@ impl AgentSession {
             settings,
         ) = decode_persisted_session(&snapshot)?;
 
-        let mut session = Self::new(config.with_session_defaults(settings))?;
+        let mut start = config.with_session_defaults(settings);
+        if let Some(checkout) = host_task_checkout {
+            start = start.with_host_task_checkout(checkout);
+        }
+        let mut session = Self::new(start)?;
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
             && session.thinking_selection() != persisted_selection;
         session.messages = messages;

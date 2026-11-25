@@ -1,0 +1,887 @@
+//! Host task admission, execution, and result retrieval.
+
+#[cfg(test)]
+mod paired_tests;
+mod store;
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, broadcast::error::RecvError};
+use vanora_core::{
+    CancellationToken, SessionId, host_task_files, workspace_trust::resolve_workspace,
+};
+use vanora_protocol::{
+    RpcCommand, RpcInputRecord, RpcOutputRecord, SessionListItem, SessionRunOutcome,
+    host_capacity::{HostTaskLoad, HostTaskTiming},
+    host_task::{
+        HostTaskCompletion, HostTaskFileChange, HostTaskRecord, HostTaskRequest, HostTaskStatus,
+        HostTaskVersion,
+    },
+};
+
+use crate::{
+    ServerState, SessionHandle, SessionManager,
+    access::{AuthenticatedPrincipal, authenticate_host},
+    session_http_error_response,
+    sync::mutex_lock,
+};
+use store::{Reservation, Store, now_ms};
+
+const MAX_CONCURRENT_TASKS: usize = 2;
+const MAX_PARALLEL_INSPECTIONS: usize = 2;
+const MAX_RESULT_CHARS: usize = 16_384;
+const CHANGES_FILE: &str = "changes.json";
+
+#[derive(Clone)]
+pub(crate) struct HostTasks {
+    store: Arc<Store>,
+    execution: Arc<Semaphore>,
+    inspections: Arc<Semaphore>,
+    preparations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+impl HostTasks {
+    pub(crate) fn open(grants_database: &Path) -> Result<Self> {
+        let grants_name = grants_database
+            .file_name()
+            .context("missing grant database name")?;
+        let task_name = if grants_name == "grants.sqlite" {
+            store::DATABASE_NAME.into()
+        } else {
+            let mut name = grants_name.to_owned();
+            name.push(".host-tasks.sqlite");
+            name
+        };
+        Ok(Self {
+            store: Arc::new(Store::open(&grants_database.with_file_name(task_name))?),
+            execution: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
+            inspections: Arc::new(Semaphore::new(MAX_PARALLEL_INSPECTIONS)),
+            preparations: Arc::default(),
+        })
+    }
+
+    pub(crate) async fn for_session(&self, id: SessionId) -> Result<Option<HostTaskRecord>> {
+        self.db(move |store| store.for_session(&id.to_string()))
+            .await
+    }
+
+    pub(crate) async fn hidden_session_ids(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> Result<HashSet<String>, StatusCode> {
+        if matches!(principal, AuthenticatedPrincipal::Owner) {
+            return Ok(HashSet::new());
+        }
+        let submitted_by = submitter(principal);
+        self.db(move |store| store.hidden_session_ids(submitted_by.as_deref()))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    pub(crate) async fn filter_session_list(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        summaries: &mut Vec<SessionListItem>,
+    ) -> Result<(), StatusCode> {
+        let hidden = self.hidden_session_ids(principal).await?;
+        summaries.retain_mut(|summary| {
+            if summary
+                .parent_session
+                .as_ref()
+                .is_some_and(|id| hidden.contains(id))
+            {
+                summary.parent_session = None;
+            }
+            !hidden.contains(&summary.session_id)
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn capacity(
+        &self,
+        workspace: String,
+        submitter: Option<String>,
+    ) -> Result<(HostTaskLoad, Vec<HostTaskTiming>)> {
+        self.db(move |store| {
+            Ok((
+                store.load()?,
+                store.recent_timings(&workspace, submitter.as_deref())?,
+            ))
+        })
+        .await
+    }
+
+    async fn db<T: Send + 'static>(
+        &self,
+        query: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let store = Arc::clone(&self.store);
+        crate::store_thread::run(move || query(&store)).await?
+    }
+
+    async fn record(&self, id: String) -> Result<Option<HostTaskRecord>> {
+        self.db(move |store| store.get(&id)).await
+    }
+
+    async fn update(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut HostTaskRecord) -> bool + Send + 'static,
+    ) -> Result<(HostTaskRecord, bool)> {
+        let id = id.to_owned();
+        self.db(move |store| store.update(&id, update)).await
+    }
+
+    async fn run(&self, sessions: SessionManager, id: String) {
+        let cancellation = CancellationToken::new();
+        mutex_lock(&self.preparations).insert(id.clone(), cancellation.clone());
+        let result = self.execute(sessions, &id, cancellation).await;
+        mutex_lock(&self.preparations).remove(&id);
+        if let Err(error) = result {
+            let error = format!("{error:#}");
+            if let Err(save) = self
+                .update(&id, move |record| {
+                    if record.status.is_terminal() {
+                        return false;
+                    }
+                    record.status = if record.status == HostTaskStatus::Cancelling
+                        && record.started_at_ms.is_none()
+                    {
+                        HostTaskStatus::Cancelled
+                    } else {
+                        HostTaskStatus::Failed
+                    };
+                    record.error = Some(error);
+                    true
+                })
+                .await
+            {
+                eprintln!("vanora: could not save Host task {id}: {save:#}");
+            }
+        }
+    }
+
+    async fn execute(
+        &self,
+        sessions: SessionManager,
+        id: &str,
+        cancellation: CancellationToken,
+    ) -> Result<()> {
+        let _execution = self.execution.acquire().await?;
+        let (record, claimed) = self
+            .update(id, |record| {
+                if record.status != HostTaskStatus::Queued {
+                    return false;
+                }
+                record.status = HostTaskStatus::Preparing;
+                record.preparing_at_ms = Some(now_ms());
+                true
+            })
+            .await?;
+        if !claimed {
+            return Ok(());
+        }
+
+        let request = record.request.clone();
+        let checkout = PathBuf::from(&record.checkout);
+        let destination = checkout.clone();
+        let workspace = record.workspace.clone();
+        let version = request
+            .version
+            .context("missing approved Host task version")?;
+        let verified_version = version.clone();
+        let (working_directory, baseline) = tokio::task::spawn_blocking(move || {
+            let workspace = Path::new(&workspace);
+            create_checked_path(workspace, &destination, true)?;
+            let baseline =
+                host_task_files::prepare_with_cancel(workspace, &destination, &version, || {
+                    cancellation.is_cancelled()
+                })?;
+            let working_directory =
+                destination.join(relative_working_directory(&request.working_directory)?);
+            ensure!(
+                resolve_workspace(&working_directory)? == working_directory
+                    && working_directory.is_dir(),
+                "The selected task working directory must exist within the verified workspace."
+            );
+            Ok::<_, anyhow::Error>((working_directory, baseline))
+        })
+        .await
+        .context("join task workspace preparation")??;
+        let working_directory_text = path_string(&working_directory)?;
+        let session_id = SessionId::new();
+        let (recorded, _) = self
+            .update(id, move |record| {
+                record.working_directory = Some(working_directory_text);
+                record.observed_version = Some(verified_version);
+                if record.status == HostTaskStatus::Preparing {
+                    record.session_id = Some(session_id.to_string());
+                } else {
+                    record.status = HostTaskStatus::Cancelled;
+                }
+                true
+            })
+            .await?;
+        if recorded.status.is_terminal() {
+            return Ok(());
+        }
+
+        let session = sessions
+            .create_task_session(
+                session_id,
+                &checkout,
+                &working_directory,
+                record.request.trust_workspace,
+            )
+            .await
+            .context("start task session")?;
+        let (_, start) = self
+            .update(id, |record| match record.status {
+                HostTaskStatus::Preparing => {
+                    record.status = HostTaskStatus::Running;
+                    record.started_at_ms = Some(now_ms());
+                    true
+                }
+                _ => false,
+            })
+            .await?;
+        if !start {
+            sessions.finish_task_session(session_id).await;
+            self.finish_cancelled(id).await?;
+            return Ok(());
+        }
+        let run = self.run_prompt(id, &session, record.request.task).await;
+        let result = last_assistant_text(&session).await;
+        // A persistent shell can keep running after the model's last message.
+        // Retire its worker and executor before capturing the final files.
+        sessions.finish_task_session(session_id).await;
+        let (outcome, error) = match run {
+            Ok(run) => run,
+            Err(error) => (SessionRunOutcome::Failed, Some(format!("{error:#}"))),
+        };
+        let changes = if outcome == SessionRunOutcome::Interrupted {
+            Ok(false)
+        } else {
+            tokio::task::spawn_blocking(move || collect_changes(&checkout, &baseline))
+                .await
+                .context("join result collection")?
+        };
+        self.update(id, move |record| {
+            record.status = match outcome {
+                SessionRunOutcome::Completed => HostTaskStatus::Completed,
+                SessionRunOutcome::Aborted => HostTaskStatus::Cancelled,
+                SessionRunOutcome::Failed => HostTaskStatus::Failed,
+                SessionRunOutcome::Interrupted => HostTaskStatus::Interrupted,
+            };
+            record.result = result;
+            record.error = error;
+            match changes {
+                Ok(available) => record.changes_available = available,
+                Err(error) => {
+                    let previous = record
+                        .error
+                        .take()
+                        .map_or(String::new(), |error| format!("{error}\n"));
+                    record.error = Some(format!("{previous}Could not collect changes: {error:#}"));
+                }
+            }
+            true
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn finish_cancelled(&self, id: &str) -> Result<()> {
+        self.update(id, |record| {
+            if record.status != HostTaskStatus::Cancelling {
+                return false;
+            }
+            record.status = HostTaskStatus::Cancelled;
+            true
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn run_prompt(
+        &self,
+        id: &str,
+        session: &SessionHandle,
+        message: String,
+    ) -> Result<(SessionRunOutcome, Option<String>)> {
+        let mut events = session.subscribe();
+        let command = RpcCommand::Prompt {
+            id: Some(id.to_owned()),
+            message,
+            images: Vec::new(),
+            streaming_behavior: None,
+        };
+        let response = session.request(RpcInputRecord::Command(command)).await?;
+        let Some(RpcOutputRecord::Response(response)) = response else {
+            anyhow::bail!("task session returned no prompt acknowledgement");
+        };
+        let run_id = response
+            .data
+            .and_then(|data| data.get("runId")?.as_str().map(str::to_owned));
+        let Some(run_id) = run_id else {
+            if !response.success {
+                return Ok((SessionRunOutcome::Failed, response.error));
+            }
+            anyhow::bail!("task prompt acknowledgement is missing its run ID");
+        };
+        if self
+            .record(id.to_owned())
+            .await?
+            .is_some_and(|task| task.status == HostTaskStatus::Cancelling)
+        {
+            abort_session(session).await;
+        }
+        loop {
+            match events.recv().await {
+                Ok(RpcOutputRecord::Event(event))
+                    if event["type"] == "session_settled" && event["runId"] == run_id =>
+                {
+                    let outcome = serde_json::from_value(event["outcome"].clone())?;
+                    let error = event["error"].as_str().map(str::to_owned);
+                    return Ok((outcome, error));
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => {
+                    let snapshot = session
+                        .snapshot_with_history_limit(std::num::NonZeroUsize::new(1))
+                        .await?;
+                    if let Some(run) = snapshot.last_run.filter(|run| run.run_id == run_id) {
+                        return Ok((run.outcome, None));
+                    }
+                }
+                Err(RecvError::Closed) => {
+                    anyhow::bail!("task session closed before reporting completion")
+                }
+            }
+        }
+    }
+}
+
+/// Read task records directly from the local Core's data directory.
+pub fn read_local_host_tasks(data_dir: &Path, id: Option<&str>) -> Result<Vec<HostTaskRecord>> {
+    let id = id
+        .map(canonical_id)
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("invalid Host task ID"))?;
+    store::read_local(&data_dir.join(store::DATABASE_NAME), id.as_deref())
+}
+
+pub(crate) fn submitter(principal: &AuthenticatedPrincipal) -> Option<String> {
+    match principal {
+        AuthenticatedPrincipal::Paired(id) => Some(format!("device:{id}")),
+        _ => None,
+    }
+}
+
+pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
+    router
+        .route("/v2/host-task-version", get(destination_version))
+        .route("/v2/host-tasks", get(list))
+        .route("/v2/host-tasks/{id}", get(show).put(submit).delete(cancel))
+        .route("/v2/host-tasks/{id}/changes", get(changes))
+        .route("/v2/sessions/{id}/host-task-version", get(source_version))
+        .route("/v2/sessions/{id}/host-task-origin", post(retain_source))
+        .route("/v2/sessions/{id}/host-task-result", post(source_result))
+}
+
+async fn retain_source(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> std::result::Result<StatusCode, TaskError> {
+    authenticate_host(&headers, &state)?;
+    let id = id.parse::<SessionId>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if state.host_tasks.for_session(id).await?.is_some() {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let sessions = state.sessions;
+    tokio::task::spawn_blocking(move || {
+        if let Some(handle) = sessions.supervisor.get(id) {
+            handle.session_reader.persist_draft()?;
+        } else {
+            sessions.session_summary(id)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn source_result(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(completion): Json<HostTaskCompletion>,
+) -> std::result::Result<StatusCode, TaskError> {
+    authenticate_host(&headers, &state)?;
+    canonical_id(&completion.id)?;
+    if !completion.status.is_terminal()
+        || completion.host.trim().is_empty()
+        || completion.host.len() > 256
+        || completion
+            .result
+            .as_ref()
+            .is_some_and(|result| result.len() > 65_536)
+        || completion
+            .error
+            .as_ref()
+            .is_some_and(|error| error.len() > 65_536)
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let id = id.parse::<SessionId>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if state.host_tasks.for_session(id).await?.is_some() {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let handle = state
+        .sessions
+        .supervisor
+        .get(id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    handle.post_host_task_completion(completion)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct VersionQuery {
+    workspace: String,
+}
+
+async fn destination_version(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<VersionQuery>,
+) -> std::result::Result<Response, TaskError> {
+    authenticate_host(&headers, &state)?;
+    let workspace = target_workspace(&query.workspace)
+        .map_err(|error| TaskError::Invalid(format!("{error:#}")))?;
+    inspect_version(&state.host_tasks, workspace).await
+}
+
+async fn source_version(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> std::result::Result<Response, TaskError> {
+    let workspace = source_workspace(&state, &headers, &id).await?;
+    inspect_version(&state.host_tasks, workspace).await
+}
+
+async fn inspect_version(
+    tasks: &HostTasks,
+    workspace: PathBuf,
+) -> std::result::Result<Response, TaskError> {
+    let slot = Arc::clone(&tasks.inspections)
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let version: HostTaskVersion = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        host_task_files::inspect(&workspace)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|error| TaskError::Invalid(format!("{error:#}")))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(version)).into_response())
+}
+
+async fn source_workspace(
+    state: &ServerState,
+    headers: &HeaderMap,
+    id: &str,
+) -> std::result::Result<PathBuf, TaskError> {
+    authenticate_host(headers, state)?;
+    let id = id.parse::<SessionId>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if state.host_tasks.for_session(id).await?.is_some() {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let sessions = state.sessions.clone();
+    tokio::task::spawn_blocking(move || sessions.session_workspace(id))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|error| TaskError::Invalid(format!("{error:#}")))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListQuery {
+    source_session_id: Option<String>,
+}
+
+async fn list(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> std::result::Result<Json<Vec<HostTaskRecord>>, TaskError> {
+    let principal = authenticate_host(&headers, &state)?;
+    let owner = submitter(&principal);
+    let records = state
+        .host_tasks
+        .db(move |store| store.list(owner.as_deref(), query.source_session_id.as_deref()))
+        .await?;
+    Ok(Json(records))
+}
+
+async fn show(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> std::result::Result<Json<HostTaskRecord>, TaskError> {
+    Ok(Json(lookup(&state, &headers, &id).await?))
+}
+
+async fn submit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<HostTaskRequest>,
+) -> std::result::Result<Json<HostTaskRecord>, TaskError> {
+    let principal = authenticate_host(&headers, &state)?;
+    let submitted_by = submitter(&principal).unwrap_or_else(|| "owner".to_owned());
+    let id = canonical_id(&id)?;
+    validate_request(&request)?;
+    let fingerprint: [u8; 32] =
+        Sha256::digest(serde_json::to_vec(&request).map_err(anyhow::Error::from)?).into();
+
+    // Complete admission even if the requester disconnects before receiving its reply.
+    tokio::spawn(async move {
+        let tasks = state.host_tasks;
+        let reservation = tasks
+            .db(move |store| {
+                if let Some(existing) = store.existing(&id, &submitted_by, &fingerprint)? {
+                    return Ok(Ok(existing));
+                }
+                let workspace = match target_workspace(&request.workspace) {
+                    Ok(workspace) => workspace,
+                    Err(error) => return Ok(Err(TaskError::Invalid(format!("{error:#}")))),
+                };
+                let checkout = workspace
+                    .join(".vanora")
+                    .join("host-tasks")
+                    .join(&id)
+                    .join("checkout");
+                let now = now_ms();
+                let record = HostTaskRecord {
+                    id,
+                    submitted_by,
+                    request,
+                    workspace: path_string(&workspace)?,
+                    checkout: path_string(&checkout)?,
+                    observed_version: None,
+                    working_directory: None,
+                    session_id: None,
+                    status: HostTaskStatus::Queued,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    preparing_at_ms: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
+                    result: None,
+                    error: None,
+                    changes_available: false,
+                };
+                Ok(Ok(store.reserve(record, &fingerprint)?))
+            })
+            .await??;
+        match reservation {
+            Reservation::Inserted(record) => {
+                let id = record.id.clone();
+                tokio::spawn(async move { tasks.run(state.sessions, id).await });
+                Ok(Json(*record))
+            }
+            Reservation::Existing(record) => Ok(Json(*record)),
+            Reservation::Conflict => Err(TaskError::Conflict),
+        }
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+}
+
+async fn cancel(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> std::result::Result<Json<HostTaskRecord>, TaskError> {
+    let record = lookup(&state, &headers, &id).await?;
+    let (record, changed) = state
+        .host_tasks
+        .update(&record.id, |record| {
+            record.status = match record.status {
+                HostTaskStatus::AwaitingInput | HostTaskStatus::Queued => HostTaskStatus::Cancelled,
+                HostTaskStatus::Preparing | HostTaskStatus::Running => HostTaskStatus::Cancelling,
+                _ => return false,
+            };
+            true
+        })
+        .await?;
+    if changed
+        && let Some(cancellation) = mutex_lock(&state.host_tasks.preparations).get(&record.id)
+    {
+        cancellation.cancel();
+    }
+    if changed
+        && record.status == HostTaskStatus::Cancelling
+        && let Some(session) = record.session_id.as_deref().and_then(|id| id.parse().ok())
+        && let Some(handle) = state.sessions.supervisor.get(session)
+    {
+        tokio::spawn(async move { abort_session(&handle).await });
+    }
+    Ok(Json(record))
+}
+
+async fn changes(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> std::result::Result<Json<Vec<HostTaskFileChange>>, TaskError> {
+    let record = lookup(&state, &headers, &id).await?;
+    if !record.changes_available || record.request.version.is_none() {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
+    let artifact = changes_path(Path::new(&record.checkout))?;
+    let files = tokio::task::spawn_blocking(move || -> Result<Vec<HostTaskFileChange>> {
+        let parent = artifact.parent().context("missing result directory")?;
+        ensure!(
+            resolve_workspace(parent)? == parent
+                && fs::symlink_metadata(&artifact)?.file_type().is_file(),
+            "task result is not a regular file in the task directory"
+        );
+        Ok(serde_json::from_reader(fs::File::open(artifact)?)?)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(files))
+}
+
+async fn lookup(
+    state: &ServerState,
+    headers: &HeaderMap,
+    id: &str,
+) -> std::result::Result<HostTaskRecord, TaskError> {
+    let principal = authenticate_host(headers, state)?;
+    let record = state
+        .host_tasks
+        .record(canonical_id(id)?)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if submitter(&principal).is_some_and(|owner| owner != record.submitted_by) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
+    Ok(record)
+}
+
+fn canonical_id(id: &str) -> std::result::Result<String, TaskError> {
+    Ok(id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .to_string())
+}
+
+fn validate_request(request: &HostTaskRequest) -> std::result::Result<(), TaskError> {
+    if request.task.trim().is_empty()
+        || request.task.len() > 65_536
+        || request.source_host.trim().is_empty()
+        || request.source_host.len() > 256
+        || request.source_session_id.parse::<SessionId>().is_err()
+        || request.legacy_snapshot.is_some()
+        || !request.version.as_ref().is_some_and(|version| {
+            version.sha256.len() == 64
+                && version
+                    .sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    {
+        return Err(TaskError::Invalid(
+            "A task needs valid text, origin, and an approved workspace version.".into(),
+        ));
+    }
+    relative_working_directory(&request.working_directory)
+        .map_err(|error| TaskError::Invalid(format!("{error:#}")))?;
+    Ok(())
+}
+
+fn relative_working_directory(path: &str) -> Result<PathBuf> {
+    if path.is_empty() {
+        return Ok(PathBuf::new());
+    }
+    ensure!(
+        path.len() <= 4096
+            && path.split('/').all(|part| {
+                !part.is_empty()
+                    && !matches!(part, "." | "..")
+                    && !part.eq_ignore_ascii_case(".git")
+                    && !part.eq_ignore_ascii_case(".vanora")
+                    && !part.contains(['\\', ':', '\0'])
+            }),
+        "Use a directory within the project, relative to its root, with forward slashes."
+    );
+    Ok(PathBuf::from(path))
+}
+
+fn target_workspace(path: &str) -> Result<PathBuf> {
+    let path = Path::new(path);
+    ensure!(
+        path.is_absolute(),
+        "Select an absolute workspace path on this Host."
+    );
+    let resolved = resolve_workspace(path)
+        .with_context(|| format!("resolve Host workspace {}", path.display()))?;
+    ensure!(
+        resolved.is_dir(),
+        "The target workspace must be an existing directory."
+    );
+    ensure!(
+        path == resolved,
+        "The workspace target changed. Select its current path and confirm again."
+    );
+    Ok(resolved)
+}
+
+fn path_string(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .context("Host task path must be Unicode")
+}
+
+fn create_checked_path(workspace: &Path, target: &Path, require_new: bool) -> Result<()> {
+    let found_workspace = resolve_workspace(workspace)?;
+    ensure!(
+        found_workspace == workspace,
+        "target workspace changed after admission"
+    );
+    let relative = target.strip_prefix(workspace)?;
+    let mut current = workspace.to_owned();
+    for component in relative.components() {
+        current.push(component);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && (!require_new || current != target) => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("create {}", current.display()));
+            }
+        }
+        ensure!(
+            fs::symlink_metadata(&current)?.file_type().is_dir()
+                && resolve_workspace(&current)? == current,
+            "task directory {} resolves outside its selected location",
+            current.display()
+        );
+    }
+    Ok(())
+}
+
+fn changes_path(checkout: &Path) -> Result<PathBuf> {
+    Ok(checkout
+        .parent()
+        .context("missing task directory")?
+        .join(CHANGES_FILE))
+}
+
+fn collect_changes(checkout: &Path, baseline: &host_task_files::Baseline) -> Result<bool> {
+    let changes = host_task_files::changes(checkout, baseline)?;
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    let path = changes_path(checkout)?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(path.parent().context("missing result directory")?)?;
+    serde_json::to_writer(&mut temp, &changes)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    Ok(true)
+}
+
+async fn abort_session(session: &SessionHandle) {
+    let _ = session
+        .request(RpcInputRecord::Command(RpcCommand::Abort { id: None }))
+        .await;
+}
+
+async fn last_assistant_text(session: &SessionHandle) -> Option<String> {
+    let response = session
+        .request(RpcInputRecord::Command(RpcCommand::GetLastAssistantText {
+            id: None,
+        }))
+        .await
+        .ok()??;
+    let RpcOutputRecord::Response(response) = response else {
+        return None;
+    };
+    let result = response.data?;
+    Some(
+        result
+            .get("text")?
+            .as_str()?
+            .chars()
+            .take(MAX_RESULT_CHARS)
+            .collect(),
+    )
+}
+
+enum TaskError {
+    Status(StatusCode),
+    Invalid(String),
+    Conflict,
+    Internal(anyhow::Error),
+}
+
+impl From<StatusCode> for TaskError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl From<anyhow::Error> for TaskError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Internal(error)
+    }
+}
+
+impl IntoResponse for TaskError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Invalid(message) => session_http_error_response(
+                StatusCode::BAD_REQUEST,
+                "host_task_invalid",
+                &message,
+                false,
+            ),
+            Self::Conflict => session_http_error_response(
+                StatusCode::CONFLICT,
+                "host_task_conflict",
+                "This Host task ID is already in use with different input.",
+                false,
+            ),
+            Self::Internal(error) => {
+                eprintln!("vanora: Host task operation: {error:#}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+}

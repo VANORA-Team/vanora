@@ -1120,6 +1120,12 @@ async fn run_prompt_inner(
         subagent_config.codemode_inline_budget,
         session_search.is_some(),
     )?;
+    if allowed_tools.is_none()
+        && interaction.is_some_and(|client| client.host_coordination_available())
+    {
+        tool_specs.retain(|tool| tool.name != tools::host_coordination::TOOL_NAME);
+        tool_specs.push(tools::host_coordination::definition());
+    }
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
         && messages.last().is_some_and(|message| {

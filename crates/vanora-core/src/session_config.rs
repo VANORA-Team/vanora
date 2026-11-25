@@ -280,6 +280,15 @@ pub struct RunConfig {
 pub struct SessionStartConfig {
     pub(crate) runtime: RunConfig,
     pub(crate) defaults: SessionDefaults,
+    pub(crate) host_task_checkout: Option<PathBuf>,
+}
+
+impl SessionStartConfig {
+    /// Bound project context discovery to the delegated task's checkout.
+    pub fn with_host_task_checkout(mut self, checkout: impl Into<PathBuf>) -> Self {
+        self.host_task_checkout = Some(checkout.into());
+        self
+    }
 }
 
 /// The model ID reserved for a Core that is waiting for its first provider.
@@ -381,6 +390,7 @@ impl RunConfig {
         SessionStartConfig {
             runtime: self,
             defaults,
+            host_task_checkout: None,
         }
     }
 }
