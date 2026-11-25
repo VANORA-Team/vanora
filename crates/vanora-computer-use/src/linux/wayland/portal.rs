@@ -212,7 +212,8 @@ impl Session {
         }
     }
 
-    pub(super) async fn close(&self, connection: &Connection) -> Result<()> {
+    pub(super) async fn close(self, connection: &Connection) -> Result<()> {
+        // Dropping the revocation stream schedules cleanup on this runtime.
         close(connection, SESSION, &self.path).await
     }
 }
