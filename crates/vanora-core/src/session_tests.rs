@@ -215,19 +215,21 @@ module.exports = function (vanora) {
         let first = session
             .context_usage()
             .expect("the model has a context window");
-        assert_eq!(session.context_usage_computation_count(), 1);
+        assert_eq!(first["tokens"], 0);
+        assert_eq!(first["percent"], 0.0);
+        assert_eq!(session.context_usage_computation_count(), 0);
         assert_eq!(session.context_usage(), Some(first.clone()));
-        assert_eq!(session.context_usage_computation_count(), 1);
+        assert_eq!(session.context_usage_computation_count(), 0);
 
         session.messages.push(model::Message::UserAt {
             text: "a message after the cached estimate".to_owned(),
             timestamp: 1,
         });
         let updated = session.context_usage().expect("usage after the message");
-        assert_eq!(session.context_usage_computation_count(), 2);
+        assert_eq!(session.context_usage_computation_count(), 1);
         assert_ne!(updated["tokens"], first["tokens"]);
         assert_eq!(session.context_usage(), Some(updated));
-        assert_eq!(session.context_usage_computation_count(), 2);
+        assert_eq!(session.context_usage_computation_count(), 1);
     }
 
     #[tokio::test]

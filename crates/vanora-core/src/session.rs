@@ -662,6 +662,9 @@ impl AgentSession {
 
     /// Report Pi-shaped context usage for the next request.
     ///
+    /// A new conversation starts at zero. The system and tool prefix is part of
+    /// the estimate once the conversation has messages.
+    ///
     /// After a compaction the last assistant usage describes the context from
     /// before the checkpoint, so `tokens` and `percent` stay `null` until a
     /// later assistant response reports usage, matching Pi's `getContextUsage`.
@@ -669,6 +672,13 @@ impl AgentSession {
         let context_window = self.current_model_record().ok().flatten()?.context_window;
         if context_window == 0 {
             return None;
+        }
+        if self.messages.is_empty() {
+            return Some(serde_json::json!({
+                "tokens": 0,
+                "contextWindow": context_window,
+                "percent": 0.0,
+            }));
         }
         let identity = self.provider.history_identity();
         if let Some(index) = agent::context_checkpoint_index(&self.messages, identity) {

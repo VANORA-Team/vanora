@@ -859,7 +859,7 @@ async fn remote_session_picker_mutations_work_without_reopening_closed_sessions(
 }
 
 #[tokio::test]
-async fn session_stats_report_an_estimated_context_usage() {
+async fn session_stats_start_at_zero_context_usage() {
     let server = TestServer::start().await;
     let client = server.client(OWNER_TOKEN);
     let session_id = client.create_session().await.expect("create session");
@@ -883,11 +883,8 @@ async fn session_stats_report_an_estimated_context_usage() {
         usage["contextWindow"].as_u64().unwrap_or_default() > 0,
         "{data}"
     );
-    assert!(usage["tokens"].as_u64().unwrap_or_default() > 0, "{data}");
-    assert!(
-        usage["percent"].as_f64().unwrap_or_default() > 0.0,
-        "{data}"
-    );
+    assert_eq!(usage["tokens"].as_u64(), Some(0), "{data}");
+    assert_eq!(usage["percent"].as_f64(), Some(0.0), "{data}");
 
     writer.close().await.expect("close client");
     server.stop().await;
