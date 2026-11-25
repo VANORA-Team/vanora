@@ -4,6 +4,7 @@ mod capture;
 mod input;
 #[cfg(test)]
 mod native_tests;
+mod session_watch;
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -13,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use vanora_protocol::computer_use::{Delivery, ErrorCode, Failure};
+use vanora_protocol::computer_use::{Delivery, ErrorCode, Failure, Grant};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT},
@@ -50,9 +51,11 @@ use windows::{
 use crate::{
     Backend, BackendInputFailure, Capabilities, Capture, Geometry, Input, Target, TargetKind,
 };
+use session_watch::SessionWatch;
 
 struct WindowsDesktop {
     held_input: input::HeldInput,
+    session_watch: Option<SessionWatch>,
 }
 
 pub(crate) fn connect() -> Result<Box<dyn Backend>> {
@@ -60,12 +63,22 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
     capture::check_support()?;
     Ok(Box::new(WindowsDesktop {
         held_input: input::HeldInput::default(),
+        session_watch: None,
     }))
 }
 
 impl Backend for WindowsDesktop {
+    fn authorize(&mut self, _grant: &Grant, _cancelled: &AtomicBool) -> Result<()> {
+        self.session_watch = Some(SessionWatch::start()?);
+        session_watch::validate(self.session_watch.as_ref())
+    }
+
+    fn validate_grant(&mut self, _grant: &Grant) -> Result<()> {
+        session_watch::validate(self.session_watch.as_ref())
+    }
+
     fn targets(&mut self) -> Result<Vec<Target>> {
-        interactive_desktop()?;
+        session_watch::validate(self.session_watch.as_ref())?;
         let _dpi = PhysicalPixels::enter()?;
         let mut targets = Vec::new();
         let data = LPARAM(std::ptr::from_mut(&mut targets) as isize);
@@ -80,12 +93,12 @@ impl Backend for WindowsDesktop {
     }
 
     fn capture(&mut self, target: &Target) -> Result<Capture> {
-        interactive_desktop()?;
+        session_watch::validate(self.session_watch.as_ref())?;
         let _dpi = PhysicalPixels::enter()?;
         let source = Source::resolve(target)?;
         let geometry = source.geometry()?;
         let image = capture::read(&source, geometry)?;
-        interactive_desktop()?;
+        session_watch::validate(self.session_watch.as_ref())?;
         ensure!(
             Source::resolve(target)?.geometry()? == geometry,
             "target changed while Windows was capturing it"
@@ -101,7 +114,14 @@ impl Backend for WindowsDesktop {
         cancelled: &AtomicBool,
     ) -> Result<()> {
         let _dpi = PhysicalPixels::enter().map_err(target_unsafe)?;
-        input::perform(&mut self.held_input, target, geometry, action, cancelled)
+        input::perform(
+            &mut self.held_input,
+            self.session_watch.as_ref(),
+            target,
+            geometry,
+            action,
+            cancelled,
+        )
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -116,6 +136,12 @@ impl Backend for WindowsDesktop {
 
     fn release(&mut self) -> Result<()> {
         self.held_input.release()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        let released = self.release();
+        self.session_watch = None;
+        released
     }
 }
 

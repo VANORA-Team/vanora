@@ -29,13 +29,13 @@ use windows::Win32::{
 };
 
 use super::{
-    Geometry, Input, Source, Target, input_cancelled, input_failure, interactive_desktop,
-    virtual_desktop,
+    Geometry, Input, Source, Target, input_cancelled, input_failure, session_watch, virtual_desktop,
 };
 use crate::{Button, Modifier, Point};
 
 pub(super) fn perform(
     held: &mut HeldInput,
+    session_watch: Option<&session_watch::SessionWatch>,
     target: &Target,
     geometry: Geometry,
     action: &Input,
@@ -44,6 +44,7 @@ pub(super) fn perform(
     let mut context = ActionContext {
         target,
         geometry,
+        session_watch,
         cancelled,
         delivery: Delivery::NotSent,
     };
@@ -121,6 +122,7 @@ pub(super) fn perform(
 struct ActionContext<'a> {
     target: &'a Target,
     geometry: Geometry,
+    session_watch: Option<&'a session_watch::SessionWatch>,
     cancelled: &'a AtomicBool,
     delivery: Delivery,
 }
@@ -137,9 +139,14 @@ impl ActionContext<'_> {
         Ok(())
     }
 
-    fn source(&self) -> Result<Source> {
+    fn check_session(&self) -> Result<()> {
         self.check_cancelled()?;
-        interactive_desktop().map_err(|error| self.failure(ErrorCode::TargetUnsafe, error))?;
+        session_watch::validate(self.session_watch)
+            .map_err(|error| self.failure(ErrorCode::TargetUnsafe, error))
+    }
+
+    fn source(&self) -> Result<Source> {
+        self.check_session()?;
         let source = Source::resolve(self.target)
             .map_err(|error| self.failure(ErrorCode::TargetChanged, error))?;
         let current = source
@@ -222,7 +229,7 @@ impl ActionContext<'_> {
     }
 
     fn send(&mut self, events: &[INPUT]) -> Result<()> {
-        self.check_cancelled()?;
+        self.check_session()?;
         let sent = send_input(events);
         self.check_delivery(events.len(), sent)
     }
@@ -285,7 +292,7 @@ impl ActionContext<'_> {
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(hold_ms));
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            self.check_cancelled()?;
+            self.check_session()?;
             std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
         self.release(held)
@@ -324,7 +331,7 @@ impl ActionContext<'_> {
                     ));
                 }
             }
-            self.check_cancelled()?;
+            self.check_session()?;
             let sent = send_input(&events);
             if !sent.is_multiple_of(2)
                 && let Some(release) = events.get(sent)
