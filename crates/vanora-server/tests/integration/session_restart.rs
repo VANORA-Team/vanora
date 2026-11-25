@@ -305,7 +305,7 @@ async fn failed_restore_leaves_session_retryable() {
         Err(error) => error,
     };
     assert!(
-        format!("{error:#}").contains("tool directory"),
+        format!("{error:#}").contains("tool directory does not exist"),
         "unexpected restore error: {error:#}"
     );
     let after = std::fs::read(&path).expect("read session after failure");
@@ -313,21 +313,11 @@ async fn failed_restore_leaves_session_retryable() {
         before, after,
         "a failed restore must not modify the session"
     );
-    drop(failing);
-
-    let store = SessionStore::project(directory.path());
-    let manager = SessionManager::new(
-        store,
-        test_config(
-            directory.path(),
-            "chat-latest",
-            ThinkingSelection::Unspecified,
-        ),
-    );
-    let resumed = manager.resume_session(id).await.expect("retry resume");
+    std::fs::create_dir(missing_tool_dir).expect("restore the tool directory");
+    let resumed = failing.resume_session(id).await.expect("retry resume");
     let state = get_state(&resumed).await;
     assert_eq!(state["sessionName"], "retry-probe");
-    manager.shutdown_workers().await.expect("shutdown workers");
+    failing.shutdown_workers().await.expect("shutdown workers");
 }
 
 #[tokio::test]

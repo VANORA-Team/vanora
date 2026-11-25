@@ -1178,7 +1178,19 @@ impl SessionManager {
         &self,
         workspace: &Path,
     ) -> Result<Option<WorkspaceSessionResources>> {
-        let decision = self.workspace_trust_store().status(workspace)?;
+        let decision = self
+            .workspace_trust_store()
+            .status(workspace)
+            .map_err(|error| {
+                if workspace.is_dir() {
+                    error
+                } else {
+                    error.context(format!(
+                        "tool directory does not exist: {}",
+                        workspace.display()
+                    ))
+                }
+            })?;
         if same_workspace(self.default_workspace(), workspace)
             && decision
                 .trusted

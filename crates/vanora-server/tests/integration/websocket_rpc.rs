@@ -519,6 +519,14 @@ async fn workspace_reload_reads_the_session_workspace_and_notifies_viewers() {
     let store = SessionStore::project(server.directory.path());
     let session_id = common::saved_session(&store, &workspace, "chat-latest").to_string();
     let client = server.client(OWNER_TOKEN);
+    let reviewed = client
+        .host_workspace(Some(workspace.to_str().expect("workspace path")))
+        .await
+        .expect("review workspace");
+    client
+        .set_host_workspace_trust(&reviewed.path, true)
+        .await
+        .expect("trust workspace before attaching");
     let grant = client
         .create_session_grant(&session_id, RemoteGrantPermission::View)
         .await
