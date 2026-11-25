@@ -665,9 +665,32 @@ fn access_panel_for_test() -> AccessPanel {
         grants: Vec::new(),
         selected: 0,
         created_token: None,
-        revoke_confirmation: None,
+        confirmation: None,
         status: "access".to_owned(),
     }
+}
+
+#[test]
+fn sharing_personal_desktop_history_requires_explicit_confirmation() {
+    let mut app = test_app();
+    let mut panel = access_panel_for_test();
+    panel.identity = RemoteAccess::Owner;
+    panel.confirmation = Some(AccessConfirmation::SharePersonalDesktopHistory(
+        RemoteGrantPermission::View,
+    ));
+    app.access_panel = Some(panel);
+
+    let mut press = |code| handle_key(&mut app, KeyEvent::new(code, KeyModifiers::NONE), 80);
+    assert!(matches!(press(KeyCode::Enter), Action::None));
+    assert!(matches!(press(KeyCode::Char('v')), Action::None));
+    assert!(matches!(
+        press(KeyCode::Char('y')),
+        Action::Access(AccessAction::Confirm)
+    ));
+    assert!(matches!(
+        press(KeyCode::Char('n')),
+        Action::Access(AccessAction::CancelConfirmation)
+    ));
 }
 
 #[test]

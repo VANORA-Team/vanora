@@ -823,7 +823,7 @@ pub(crate) enum AccessAction {
     MoveUp,
     MoveDown,
     BeginRevoke,
-    ConfirmRevoke,
-    CancelRevoke,
+    Confirm,
+    CancelConfirmation,
     AcknowledgeToken,
 }

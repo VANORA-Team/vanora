@@ -129,6 +129,7 @@ pub enum RemoteServerHttpErrorCode {
     SessionInUse,
     SessionRestoreFailed,
     RequestIdConflict,
+    PersonalDesktopHistoryConfirmationRequired,
 }
 
 impl RemoteServerHttpErrorCode {
@@ -145,6 +146,9 @@ impl RemoteServerHttpErrorCode {
             (StatusCode::CONFLICT, "session_archived") => Some(Self::SessionArchived),
             (StatusCode::CONFLICT, "session_in_use") => Some(Self::SessionInUse),
             (StatusCode::CONFLICT, "request_id_conflict") => Some(Self::RequestIdConflict),
+            (StatusCode::CONFLICT, "personal_desktop_history_confirmation_required") => {
+                Some(Self::PersonalDesktopHistoryConfirmationRequired)
+            }
             (StatusCode::SERVICE_UNAVAILABLE, "session_restore_failed") => {
                 Some(Self::SessionRestoreFailed)
             }
@@ -165,6 +169,9 @@ impl RemoteServerHttpErrorCode {
             Self::SessionInUse => "session_in_use",
             Self::SessionRestoreFailed => "session_restore_failed",
             Self::RequestIdConflict => "request_id_conflict",
+            Self::PersonalDesktopHistoryConfirmationRequired => {
+                "personal_desktop_history_confirmation_required"
+            }
         }
     }
 }
@@ -499,11 +506,34 @@ impl RemoteServerClient {
         permission: RemoteGrantPermission,
         expires_in_ms: Option<u64>,
     ) -> Result<RemoteCreatedGrant> {
+        self.post_session_grant(session_id, permission, expires_in_ms, false)
+            .await
+    }
+
+    /// Create a grant after the owner explicitly approves sharing personal desktop history.
+    pub async fn create_session_grant_confirming_personal_desktop_history(
+        &self,
+        session_id: &str,
+        permission: RemoteGrantPermission,
+        expires_in_ms: Option<u64>,
+    ) -> Result<RemoteCreatedGrant> {
+        self.post_session_grant(session_id, permission, expires_in_ms, true)
+            .await
+    }
+
+    async fn post_session_grant(
+        &self,
+        session_id: &str,
+        permission: RemoteGrantPermission,
+        expires_in_ms: Option<u64>,
+        confirm_personal_desktop_history: bool,
+    ) -> Result<RemoteCreatedGrant> {
         let url = self.endpoint(&["v2", "sessions", session_id, "grants"])?;
         let response: CreatedSessionGrantResponse = self
             .get_json(self.http.post(url).json(&CreateSessionGrantRequest {
                 permission,
                 expires_in_ms,
+                confirm_personal_desktop_history,
             }))
             .await
             .context("create Vanora session grant")?;
@@ -1233,6 +1263,7 @@ struct CreateSessionGrantRequest {
     permission: RemoteGrantPermission,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_in_ms: Option<u64>,
+    confirm_personal_desktop_history: bool,
 }
 
 #[derive(Deserialize)]

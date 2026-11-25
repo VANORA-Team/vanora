@@ -1,6 +1,7 @@
 //! Remote server sessions and the access panel actions.
 
 use super::*;
+use vanora_client::{RemoteServerHttpError, RemoteServerHttpErrorCode};
 
 pub(crate) async fn choose_remote_session(
     client: &RemoteServerClient,
@@ -125,7 +126,7 @@ pub(crate) async fn open_access_panel(
         grants: Vec::new(),
         selected: 0,
         created_token: None,
-        revoke_confirmation: None,
+        confirmation: None,
         status: String::new(),
     };
     match &panel.identity {
@@ -167,30 +168,7 @@ pub(crate) async fn handle_access_action(
             }
         }
         AccessAction::Create(permission) => {
-            if !matches!(&panel.identity, RemoteAccess::Owner) {
-                return;
-            }
-            if panel.created_token.is_some() {
-                panel.status =
-                    "Copy or record the visible token, then press c before creating another"
-                        .to_owned();
-                return;
-            }
-            match client
-                .create_session_grant(&panel.session_id, permission)
-                .await
-            {
-                Ok(created) => {
-                    panel.grants.push(created.grant.clone());
-                    panel.selected = panel.grants.len().saturating_sub(1);
-                    panel.status = format!(
-                        "Created {} grant · bearer token shown below once",
-                        permission
-                    );
-                    panel.created_token = Some(created);
-                }
-                Err(error) => panel.status = format!("Could not create grant: {error:#}"),
-            }
+            create_grant(panel, client, permission, false).await;
         }
         AccessAction::MoveUp => {
             panel.selected = panel.selected.saturating_sub(1);
@@ -203,7 +181,7 @@ pub(crate) async fn handle_access_action(
                 return;
             }
             if let Some(grant) = panel.grants.get(panel.selected) {
-                panel.revoke_confirmation = Some(grant.grant_id.clone());
+                panel.confirmation = Some(AccessConfirmation::Revoke(grant.grant_id.clone()));
                 panel.status = format!(
                     "Revoke grant {}? Press y to confirm or n to cancel",
                     grant.grant_id
@@ -212,30 +190,86 @@ pub(crate) async fn handle_access_action(
                 panel.status = "Select an active grant to revoke".to_owned();
             }
         }
-        AccessAction::ConfirmRevoke => {
-            let Some(grant_id) = panel.revoke_confirmation.clone() else {
-                return;
-            };
-            match client.revoke_session_grant(&grant_id).await {
-                Ok(()) => {
-                    panel.grants.retain(|grant| grant.grant_id != grant_id);
-                    panel.selected = panel.selected.min(panel.grants.len().saturating_sub(1));
-                    panel.revoke_confirmation = None;
-                    panel.status = format!("Revoked grant {grant_id}");
-                }
-                Err(error) => {
-                    panel.revoke_confirmation = None;
-                    panel.status = format!("Could not revoke grant {grant_id}: {error:#}");
+        AccessAction::Confirm => match panel.confirmation.take() {
+            Some(AccessConfirmation::Revoke(grant_id)) => {
+                match client.revoke_session_grant(&grant_id).await {
+                    Ok(()) => {
+                        panel.grants.retain(|grant| grant.grant_id != grant_id);
+                        panel.selected = panel.selected.min(panel.grants.len().saturating_sub(1));
+                        panel.status = format!("Revoked grant {grant_id}");
+                    }
+                    Err(error) => {
+                        panel.status = format!("Could not revoke grant {grant_id}: {error:#}");
+                    }
                 }
             }
-        }
-        AccessAction::CancelRevoke => {
-            panel.revoke_confirmation = None;
-            panel.status = "Grant revocation cancelled".to_owned();
-        }
+            Some(AccessConfirmation::SharePersonalDesktopHistory(permission)) => {
+                create_grant(panel, client, permission, true).await;
+            }
+            None => {}
+        },
+        AccessAction::CancelConfirmation => match panel.confirmation.take() {
+            Some(AccessConfirmation::Revoke(_)) => {
+                panel.status = "Grant revocation cancelled".to_owned();
+            }
+            Some(AccessConfirmation::SharePersonalDesktopHistory(_)) => {
+                panel.status = "Grant creation cancelled".to_owned();
+            }
+            None => {}
+        },
         AccessAction::AcknowledgeToken => {
             panel.created_token = None;
             panel.status = "Token dismissed · create another share grant when ready".to_owned();
         }
+    }
+}
+
+async fn create_grant(
+    panel: &mut AccessPanel,
+    client: &RemoteServerClient,
+    permission: RemoteGrantPermission,
+    confirmed: bool,
+) {
+    if !matches!(&panel.identity, RemoteAccess::Owner) {
+        return;
+    }
+    if panel.created_token.is_some() {
+        panel.status =
+            "Copy or record the visible token, then press c before creating another".to_owned();
+        return;
+    }
+    let response = if confirmed {
+        client
+            .create_session_grant_confirming_personal_desktop_history(
+                &panel.session_id,
+                permission,
+                None,
+            )
+            .await
+    } else {
+        client
+            .create_session_grant(&panel.session_id, permission)
+            .await
+    };
+    match response {
+        Ok(created) => {
+            panel.grants.push(created.grant.clone());
+            panel.selected = panel.grants.len().saturating_sub(1);
+            panel.status = format!("Created {permission} grant · bearer token shown below once");
+            panel.created_token = Some(created);
+        }
+        Err(error)
+            if !confirmed
+                && error
+                    .downcast_ref::<RemoteServerHttpError>()
+                    .and_then(RemoteServerHttpError::code)
+                    == Some(
+                        RemoteServerHttpErrorCode::PersonalDesktopHistoryConfirmationRequired,
+                    ) =>
+        {
+            panel.confirmation = Some(AccessConfirmation::SharePersonalDesktopHistory(permission));
+            panel.status = "Confirm sharing personal desktop history".to_owned();
+        }
+        Err(error) => panel.status = format!("Could not create grant: {error:#}"),
     }
 }

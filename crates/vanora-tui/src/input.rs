@@ -4305,10 +4305,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         {
             return Action::Access(AccessAction::Close);
         }
-        if panel.revoke_confirmation.is_some() {
-            return match key.code {
-                KeyCode::Char('y') | KeyCode::Enter => Action::Access(AccessAction::ConfirmRevoke),
-                KeyCode::Char('n') => Action::Access(AccessAction::CancelRevoke),
+        if let Some(confirmation) = &panel.confirmation {
+            return match (confirmation, key.code) {
+                (_, KeyCode::Char('y')) | (AccessConfirmation::Revoke(_), KeyCode::Enter) => {
+                    Action::Access(AccessAction::Confirm)
+                }
+                (_, KeyCode::Char('n')) => Action::Access(AccessAction::CancelConfirmation),
                 _ => Action::None,
             };
         }

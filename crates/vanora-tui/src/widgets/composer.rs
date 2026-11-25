@@ -14,9 +14,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    AccessPanel, App, ImagePlacement, InteractionKind, PromptLayout, PromptSelection, RemoteAccess,
-    RemoteGrantPermission, RunState, display_width, highlight_selection_columns, keymap,
-    prompt_selection_columns, sanitize_single_line, theme, thinking_theme_token, widgets::text,
+    AccessConfirmation, AccessPanel, App, ImagePlacement, InteractionKind, PromptLayout,
+    PromptSelection, RemoteAccess, RemoteGrantPermission, RunState, display_width,
+    highlight_selection_columns, keymap, prompt_selection_columns, sanitize_single_line, theme,
+    thinking_theme_token, widgets::text,
 };
 
 /// Attachment labels are part of the editor presentation, independent of
@@ -751,8 +752,14 @@ pub(crate) fn pending_rows(
 
 /// The controls row shown while the remote access panel is open.
 fn access_panel_controls(panel: &AccessPanel) -> String {
-    if panel.revoke_confirmation.is_some() {
-        return " y confirm revoke · n cancel · Esc close ".to_owned();
+    if let Some(confirmation) = &panel.confirmation {
+        return match confirmation {
+            AccessConfirmation::Revoke(_) => " y confirm revoke · n cancel · Esc close ",
+            AccessConfirmation::SharePersonalDesktopHistory(_) => {
+                " y share personal desktop history · n cancel · Esc close "
+            }
+        }
+        .to_owned();
     }
     if panel.created_token.is_some() {
         return " c dismiss visible token · Esc close ".to_owned();
@@ -1156,7 +1163,7 @@ mod tests {
                 grants: Vec::new(),
                 selected: 0,
                 created_token,
-                revoke_confirmation,
+                confirmation: revoke_confirmation.map(AccessConfirmation::Revoke),
                 status: String::new(),
             });
             app
@@ -1432,7 +1439,7 @@ mod tests {
     }
 
     fn legacy_access_panel_controls(panel: &AccessPanel) -> String {
-        if panel.revoke_confirmation.is_some() {
+        if matches!(panel.confirmation, Some(AccessConfirmation::Revoke(_))) {
             return " y confirm revoke · n cancel · Esc close ".to_owned();
         }
         if panel.created_token.is_some() {

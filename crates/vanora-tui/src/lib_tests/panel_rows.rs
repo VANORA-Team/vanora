@@ -419,7 +419,7 @@ fn legacy_render_access_panel(panel: &AccessPanel) -> String {
                 sanitize_terminal_text(&created.bearer_token)
             ));
     }
-    if let Some(grant_id) = &panel.revoke_confirmation {
+    if let Some(AccessConfirmation::Revoke(grant_id)) = &panel.confirmation {
         text.push_str(&format!(
             "\nConfirm revocation of grant {}? Press y to revoke or n to cancel.\n",
             sanitize_terminal_text(grant_id)
@@ -501,7 +501,7 @@ fn access_panel_for(identity: RemoteAccess) -> AccessPanel {
         grants: Vec::new(),
         selected: 0,
         created_token: None,
-        revoke_confirmation: None,
+        confirmation: None,
         status: "access".to_owned(),
     }
 }
@@ -554,7 +554,7 @@ fn access_panel_fixtures() -> Vec<(&'static str, AccessPanel)> {
     });
 
     let mut revoking = access_panel_for(guest_access(None));
-    revoking.revoke_confirmation = Some("grant-1".to_owned());
+    revoking.confirmation = Some(AccessConfirmation::Revoke("grant-1".to_owned()));
 
     vec![
         (

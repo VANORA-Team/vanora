@@ -1,10 +1,15 @@
 //! Bearer-token principals, grant checks, and grant HTTP routes.
 
 use anyhow::Result;
-use axum::{Json, extract::Path, extract::State, http::HeaderMap, http::StatusCode, http::header};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use serde::Deserialize;
 use serde_json::json;
-use vanora_core::SessionId;
+use vanora_core::{SessionError, SessionId};
 use vanora_protocol::{PROTOCOL_VERSION, RpcCommand, RpcInputRecord};
 
 use crate::ServerState;
@@ -12,7 +17,7 @@ use crate::grants::{
     CreatedSessionGrant, InvalidGrantExpiry, SessionGrant, SessionGrantId, SessionGrantPermission,
     SessionGrantStore,
 };
-use crate::http::{ensure_session_exists, parse_session_id};
+use crate::http::{ensure_session_exists, parse_session_id, session_http_error_response};
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -55,6 +60,8 @@ pub(crate) struct CreateSessionGrantRequest {
     permission: SessionGrantPermission,
     #[serde(default)]
     expires_in_ms: Option<u64>,
+    #[serde(default)]
+    confirm_personal_desktop_history: bool,
 }
 
 pub(crate) async fn list_session_grants(
@@ -81,28 +88,44 @@ pub(crate) async fn create_session_grant(
     Path(raw_session_id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<CreateSessionGrantRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Response, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     let session_id = parse_session_id(&raw_session_id)?;
     ensure_session_exists(&state.sessions, session_id)?;
-    // The grant is committed with a full fsync, so it is written on a
-    // blocking thread instead of an async worker.
+    // Saved history and the grant's durable write both use blocking I/O.
     let grants = Arc::clone(&state.grants);
-    let CreatedSessionGrant {
-        grant,
-        bearer_token,
-    } = tokio::task::spawn_blocking(move || {
-        grants.create(session_id, request.permission, request.expires_in_ms)
+    let sessions = state.sessions.clone();
+    let created = tokio::task::spawn_blocking(move || -> Result<_, StatusCode> {
+        if !request.confirm_personal_desktop_history
+            && has_personal_desktop_history(&sessions, session_id)?
+        {
+            return Ok(None);
+        }
+        grants
+            .create(session_id, request.permission, request.expires_in_ms)
+            .map(Some)
+            .map_err(|error| {
+                if error.downcast_ref::<InvalidGrantExpiry>().is_some() {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            })
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|error| {
-        if error.downcast_ref::<InvalidGrantExpiry>().is_some() {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    })?;
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let Some(CreatedSessionGrant {
+        grant,
+        bearer_token,
+    }) = created
+    else {
+        return Ok(session_http_error_response(
+            StatusCode::CONFLICT,
+            "personal_desktop_history_confirmation_required",
+            "Confirm sharing this session's personal desktop history before creating a grant",
+            false,
+        ));
+    };
     if grant.permission == SessionGrantPermission::Full
         && let Some(session) = state.sessions.supervisor.get(session_id)
     {
@@ -111,7 +134,40 @@ pub(crate) async fn create_session_grant(
     let mut response = grant_metadata(&grant);
     response["protocolVersion"] = json!(PROTOCOL_VERSION);
     response["bearerToken"] = json!(bearer_token);
-    Ok(Json(response))
+    Ok(Json(response).into_response())
+}
+
+fn has_personal_desktop_history(
+    sessions: &crate::SessionManager,
+    session_id: SessionId,
+) -> Result<bool, StatusCode> {
+    let snapshot = match sessions.store.load_shared(session_id) {
+        Ok(snapshot) => snapshot,
+        // A newly opened worker can exist before any conversation is saved.
+        Err(SessionError::SessionNotFound(_))
+            if sessions
+                .supervisor
+                .get(session_id)
+                .is_some_and(|session| session.session_reader.session_file().is_none()) =>
+        {
+            return Ok(false);
+        }
+        Err(SessionError::SessionNotFound(_)) => return Err(StatusCode::NOT_FOUND),
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    // A share grant can read saved history across branches.
+    Ok(snapshot.entries.iter().any(|entry| {
+        entry.kind == "message"
+            && entry.data["type"] == "tool_result"
+            && entry.data["payload"]["replay"]["toolName"] == "computer_use"
+            && matches!(
+                entry
+                    .data
+                    .pointer("/payload/replay/details/session/scope/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("target" | "display")
+            )
+    }))
 }
 
 pub(crate) async fn revoke_session_grant(
@@ -387,4 +443,123 @@ pub(crate) enum RpcAccess {
     Allowed,
     Forbidden,
     Revoked,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vanora_core::{SessionMetadata, SessionStore, ThinkingSelection};
+
+    #[tokio::test]
+    async fn personal_desktop_history_requires_confirmation_for_view_and_full_grants() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let store = SessionStore::project(workspace);
+        let sessions = crate::SessionManager::new(
+            store.clone(),
+            crate::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let state =
+            crate::http::lan_state_for_test(sessions, &workspace.join("grants.sqlite")).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", state.owner_token).parse().unwrap(),
+        );
+
+        for (scope, personal) in [
+            (json!({"kind":"target", "targetId":"window"}), true),
+            (json!({"kind":"display", "targetId":"display"}), true),
+            (json!({"kind":"test_desktop"}), false),
+        ] {
+            let session = store.create(SessionMetadata::new(json!({}))).unwrap().id;
+            store
+                .append(
+                    session,
+                    "message",
+                    json!({
+                        "type": "tool_result",
+                        "payload": {
+                            "id": "open",
+                            "content": "Desktop opened",
+                            "is_error": false,
+                            "replay": {
+                                "toolCallId": "open",
+                                "toolName": "computer_use",
+                                "content": [{"type":"text", "text":"Desktop opened"}],
+                                "details": {"kind":"session", "session":{"scope":scope}},
+                                "isError": false,
+                                "timestamp": 1
+                            }
+                        }
+                    }),
+                )
+                .unwrap();
+            let create = |body| {
+                create_session_grant(
+                    State(state.clone()),
+                    Path(session.to_string()),
+                    headers.clone(),
+                    Json(serde_json::from_value(body).unwrap()),
+                )
+            };
+
+            for permission in [SessionGrantPermission::View, SessionGrantPermission::Full] {
+                let before = state
+                    .grants
+                    .list_active_grants_for_session(session)
+                    .unwrap()
+                    .len();
+                let mut response = create(json!({"permission":permission})).await.unwrap();
+                if personal {
+                    assert_eq!(response.status(), StatusCode::CONFLICT);
+                    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap();
+                    let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(
+                        error["error"]["code"],
+                        "personal_desktop_history_confirmation_required"
+                    );
+                    assert_eq!(
+                        state
+                            .grants
+                            .list_active_grants_for_session(session)
+                            .unwrap()
+                            .len(),
+                        before
+                    );
+                    response = create(
+                        json!({"permission":permission, "confirmPersonalDesktopHistory":true}),
+                    )
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let grant = state
+                    .grants
+                    .lookup_token(created["bearerToken"].as_str().unwrap())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(grant.session_id, session);
+                assert_eq!(grant.permission, permission);
+                assert_eq!(
+                    state
+                        .grants
+                        .list_active_grants_for_session(session)
+                        .unwrap()
+                        .len(),
+                    before + 1
+                );
+            }
+        }
+    }
 }

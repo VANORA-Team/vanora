@@ -803,6 +803,13 @@ database. `GET` on the grants route returns active grant metadata without
 bearer tokens and excludes expired grants. Expired grants may still be revoked
 by ID; revoking an unknown or already-revoked grant returns `404`.
 
+If the session records access to a personal desktop, both View and Full grant
+creation return `409 personal_desktop_history_confirmation_required` unless the
+request includes `"confirmPersonalDesktopHistory": true`. The owner must
+confirm separately because session history can include model descriptions of
+the desktop. The TUI access panel prompts for this confirmation. Sessions
+that only use dedicated test desktops can be shared through the usual flow.
+
 Grant revocation and expiry are enforced on each incoming WebSocket RPC. An
 established grant connection is also closed when revocation is observed or its
 expiry time is reached; idle connections recheck the stored grant once per

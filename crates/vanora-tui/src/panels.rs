@@ -8,8 +8,13 @@ pub(crate) struct AccessPanel {
     pub(crate) grants: Vec<RemoteSessionGrant>,
     pub(crate) selected: usize,
     pub(crate) created_token: Option<RemoteCreatedGrant>,
-    pub(crate) revoke_confirmation: Option<String>,
+    pub(crate) confirmation: Option<AccessConfirmation>,
     pub(crate) status: String,
+}
+
+pub(crate) enum AccessConfirmation {
+    Revoke(String),
+    SharePersonalDesktopHistory(RemoteGrantPermission),
 }
 
 pub(crate) struct DurablePanel {
@@ -447,12 +452,20 @@ pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
             "Copy or record it now; the server cannot retrieve it later.",
         ));
     }
-    if let Some(grant_id) = &panel.revoke_confirmation {
+    if let Some(confirmation) = &panel.confirmation {
         lines.push(text::line(Vec::new()));
-        lines.push(plain_row(format!(
-            "Confirm revocation of grant {}? Press y to revoke or n to cancel.",
-            sanitize_terminal_text(grant_id)
-        )));
+        match confirmation {
+            AccessConfirmation::Revoke(grant_id) => lines.push(plain_row(format!(
+                "Confirm revocation of grant {}? Press y to revoke or n to cancel.",
+                sanitize_terminal_text(grant_id)
+            ))),
+            AccessConfirmation::SharePersonalDesktopHistory(permission) => {
+                lines.push(plain_row(format!(
+                    "This {permission} grant can reveal information from a personal desktop in the session history."
+                )));
+                lines.push(plain_row("Press y to share or n to cancel."));
+            }
+        }
     }
     // The builder terminated every row with a newline, which opens a last empty row.
     lines.push(text::line(Vec::new()));
