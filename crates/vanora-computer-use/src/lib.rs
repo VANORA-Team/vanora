@@ -3,6 +3,8 @@
 mod helper;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod session;
 
 use std::sync::atomic::AtomicBool;
@@ -96,7 +98,12 @@ pub fn connect(display: Option<&str>) -> Result<Box<dyn Backend>> {
     {
         linux::connect(display)
     }
-    #[cfg(not(any(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = display;
+        macos::connect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = display;
         anyhow::bail!("computer use is unavailable on this platform")
