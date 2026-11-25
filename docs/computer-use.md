@@ -53,6 +53,8 @@ On macOS, the current desktop grant ends when the helper detects a lock, login-s
 
 On macOS and Windows, the `accessibility` action reads control roles, labels, and visible static text in the authorized window. For a display grant, the focused window must fit entirely within the selected display. The model receives the result for the live grant, and tool history keeps the node count and truncation status. Password fields are skipped. Screenshots provide the pixels and coordinate frame for visual verification and pointer input. On macOS, grant Accessibility to the bundled helper to enable this action. [Apple Accessibility API](https://developer.apple.com/documentation/applicationservices/axuielement_h)
 
+On Linux X11, select a window whose X11 process ID, title, and bounds uniquely match an AT-SPI window. For a dedicated desktop, set `launch.accessibilityBus` as shown above. For a personal desktop, set `VANORA_COMPUTER_USE_X11_A11Y_BUS` on the execution host to the trusted local AT-SPI bus for that session. Ambiguous windows and toolkits that report different coordinates can still be observed by screenshot. Wayland portal sources currently support screenshot observation. [AT-SPI Accessible interface](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Accessible.html)
+
 Run `vanora computer-use status` on the execution host to see the current backend's reported capture and input availability. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
 
 ### macOS packaging and signing
@@ -79,3 +81,5 @@ cargo test -p vanora-core --lib --locked installed_desktop_helper_observes_the_s
 ```
 
 The test checks the installed diagnostics, captures and decodes a PNG of the selected window, verifies the observation grant refuses an action batch, and waits for the helper to release the desktop so another process can acquire it. Wayland uses the portal's native source picker for window selection.
+
+On Linux, `cargo test -p vanora-computer-use --locked accessibility_runtime -- --ignored` verifies the X11 accessibility scope on a private Xvfb display and AT-SPI bus. The fixture requires `dbus-run-session`, the AT-SPI bus service, and Python 3 with D-Bus and GTK 3 bindings.

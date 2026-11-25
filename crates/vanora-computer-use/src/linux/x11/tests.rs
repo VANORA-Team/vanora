@@ -31,6 +31,7 @@ fn start_display() -> Result<(Xvfb, String)> {
                 "tcp",
             ])
             .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .context("start an isolated Xvfb display")?,
     );
@@ -43,7 +44,11 @@ fn start_display() -> Result<(Xvfb, String)> {
             .context("Xvfb stdout is unavailable")?,
     )
     .read_line(&mut number)?;
-    Ok((fixture, format!(":{}", number.trim().parse::<u16>()?)))
+    let number = number
+        .trim()
+        .parse::<u16>()
+        .context("Xvfb did not provide a private display number")?;
+    Ok((fixture, format!(":{number}")))
 }
 
 fn window(
@@ -94,6 +99,136 @@ fn visible_target(backend: &mut X11Backend, title: &str) -> Result<Target> {
         .into_iter()
         .find(|target| target.title == title)
         .context("target not found")
+}
+
+#[test]
+#[ignore = "requires Xvfb, AT-SPI, dbus-run-session, and Python GTK 3 and D-Bus bindings"]
+fn accessibility_runtime_reads_the_selected_window_without_passwords() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct RuntimeDirectory(std::path::PathBuf);
+    impl Drop for RuntimeDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let (_display, display) = start_display()?;
+    let runtime =
+        RuntimeDirectory(std::env::temp_dir().join(format!("vanora-atspi-{}", Uuid::new_v4())));
+    std::fs::DirBuilder::new().mode(0o700).create(&runtime.0)?;
+    let mut app = Xvfb(
+        Command::new("dbus-run-session")
+            .args([
+                "--",
+                "python3",
+                "-u",
+                "-c",
+                include_str!("atspi_fixture.py"),
+            ])
+            .env("DISPLAY", &display)
+            .env("GDK_BACKEND", "x11")
+            .env("GDK_SCALE", "1")
+            .env("XDG_RUNTIME_DIR", &runtime.0)
+            .env("XDG_CONFIG_HOME", runtime.0.join("config"))
+            .env("XDG_CACHE_HOME", runtime.0.join("cache"))
+            .env("XDG_DATA_HOME", runtime.0.join("data"))
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("AT_SPI_BUS_ADDRESS")
+            .env_remove("NO_AT_BRIDGE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("start GTK fixture on the private accessibility bus")?,
+    );
+    let stdin = app.0.stdin.take();
+    let stdout = app
+        .0
+        .stdout
+        .take()
+        .context("GTK fixture stdout is unavailable")?;
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let ready = BufReader::new(stdout).lines().find_map(|line| match line {
+            Ok(line) => line
+                .strip_prefix("vanora-atspi-ready ")
+                .map(str::to_owned)
+                .map(Ok),
+            Err(error) => Some(Err(error)),
+        });
+        let _ = send.send(ready);
+    });
+    let ready = receive
+        .recv_timeout(Duration::from_secs(10))?
+        .context("GTK fixture did not report its AT-SPI socket and window")??;
+    let (xid, address) = ready
+        .split_once('\t')
+        .context("invalid GTK fixture ready record")?;
+    let address: zbus::Address = address.parse()?;
+    let xid: Window = xid.parse()?;
+    let mut backend = X11Backend::connect(Some(&display))?;
+    let targets = backend.targets()?;
+    let target = targets
+        .iter()
+        .find(|target| {
+            backend
+                .resolve(target)
+                .is_ok_and(|(window, _)| window == xid)
+        })
+        .context("GTK fixture window is unavailable")?;
+    let cancelled = AtomicBool::new(false);
+    let tree = backend.accessibility_from_address(target, &cancelled, address.clone())?;
+    let content = tree
+        .nodes
+        .iter()
+        .flat_map(|node| [node.label.as_deref(), node.text.as_deref()])
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(
+        content.contains(&"selected AT-SPI control"),
+        "selected window control was not read"
+    );
+    assert!(!content.contains(&"sibling AT-SPI control"));
+    assert!(!content.contains(&"fixture-private-password-label"));
+    assert!(!content.contains(&"fixture-password-must-not-appear"));
+
+    let sibling = targets
+        .iter()
+        .find(|candidate| candidate.title == target.title && candidate.id != target.id)
+        .context("sibling GTK fixture window is unavailable")?;
+    let (sibling_xid, _) = backend.resolve(sibling)?;
+    let (geometry, _) = backend.geometry(xid, 0)?;
+    backend
+        .connection
+        .configure_window(
+            sibling_xid,
+            &ConfigureWindowAux::new()
+                .x(geometry.x)
+                .y(geometry.y)
+                .width(geometry.width)
+                .height(geometry.height),
+        )?
+        .check()?;
+    let ambiguous = backend
+        .accessibility_from_address(target, &cancelled, address)
+        .unwrap_err();
+    assert_eq!(ambiguous.code, ErrorCode::TargetUnsafe);
+
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = app.0.try_wait()? {
+            ensure!(status.success(), "GTK fixture exited with {status}");
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "GTK fixture did not exit after EOF"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 #[test]

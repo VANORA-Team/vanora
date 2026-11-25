@@ -1,5 +1,6 @@
 //! X11 capture and XTEST input on the selected graphical display.
 
+mod accessibility;
 pub(super) mod keyboard;
 #[cfg(test)]
 mod tests;
@@ -14,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use image::{Rgba, RgbaImage};
 use uuid::Uuid;
-use vanora_protocol::computer_use::{Delivery, ErrorCode, Failure};
+use vanora_protocol::computer_use::{AccessibilityTree, Delivery, ErrorCode, Failure};
 use x11rb::{
     connection::{Connection, RequestConnection},
     protocol::{
@@ -118,6 +119,10 @@ impl X11Backend {
     }
 
     fn clients(&self) -> Result<Vec<Window>> {
+        Ok(self.client_list()?.0)
+    }
+
+    fn client_list(&self) -> Result<(Vec<Window>, bool)> {
         let root = self.root();
         let reply = self
             .connection
@@ -131,13 +136,14 @@ impl X11Backend {
             )?
             .reply()?;
         if let Some(windows) = reply.value32() {
-            return Ok(windows.collect());
+            return Ok((windows.collect(), reply.bytes_after == 0));
         }
 
         // Xvfb and other bare test displays may not have an EWMH window manager.
         let mut windows = self.connection.query_tree(root)?.reply()?.children;
+        let complete = windows.len() <= MAX_WINDOWS;
         windows.truncate(MAX_WINDOWS);
-        Ok(windows)
+        Ok((windows, complete))
     }
 
     fn read_title(
@@ -642,6 +648,14 @@ impl Backend for X11Backend {
             "X11 target changed during capture"
         );
         Ok(Capture { image, geometry })
+    }
+
+    fn accessibility(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+    ) -> Result<AccessibilityTree, Failure> {
+        self.read_accessibility(target, cancelled)
     }
 
     fn perform(
