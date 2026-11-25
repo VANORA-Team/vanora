@@ -1158,7 +1158,8 @@ async fn run_prompt_inner(
         tool_specs.retain(|tool| tool.name != crate::computer_use::TOOL_NAME);
         tool_specs.push(desktop.definition());
     }
-    let mut desktop_observation: Option<(String, crate::model::PiImageContent)> = None;
+    let mut desktop_frame: Option<(String, PiInputContent)> = None;
+    let mut desktop_accessibility: Option<(String, PiInputContent)> = None;
     if permissions.host_task_checkout.is_some()
         && let Some(ask) = tool_specs.iter_mut().find(|tool| tool.name == "ask")
     {
@@ -1331,14 +1332,24 @@ async fn run_prompt_inner(
             )
         });
         let mut context_messages = request_view.request_messages(messages);
-        if desktop.as_ref().is_some_and(crate::computer_use::DesktopTool::is_active)
-            && let Some((id, image)) = &desktop_observation
-            && let Some(index) = context_messages.iter().rposition(|message| {
-                matches!(message, Message::ToolResult { id: result_id, replay: Some(_), .. } if result_id == id)
-            })
-            && let Message::ToolResult { replay: Some(result), .. } = &mut context_messages.to_mut()[index]
+        if desktop
+            .as_ref()
+            .is_some_and(crate::computer_use::DesktopTool::is_active)
         {
-            result.content.push(PiInputContent::Image(image.clone()));
+            for (id, observation) in [&desktop_frame, &desktop_accessibility]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(index) = context_messages.iter().rposition(|message| {
+                    matches!(message, Message::ToolResult { id: result_id, replay: Some(_), .. } if result_id == id)
+                }) && let Message::ToolResult { replay: Some(result), .. } = &mut context_messages.to_mut()[index]
+                {
+                    result.content.push(observation.clone());
+                }
+            }
+        } else {
+            desktop_frame = None;
+            desktop_accessibility = None;
         }
 
         // Freeze the schema set for this model response. A `tool_search` call
@@ -2242,11 +2253,23 @@ async fn run_prompt_inner(
                             error: Failure::new(ErrorCode::PermissionDenied, error.to_string()),
                         },
                     };
-                    let (details, image, is_error) = crate::computer_use::split_reply(reply)?;
-                    if let Some(image) = image {
-                        desktop_observation = Some((call.id.clone(), image));
-                    } else if call.input["action"] == "close" {
-                        desktop_observation = None;
+                    match call.input["action"].as_str() {
+                        Some("open" | "close" | "select") => {
+                            desktop_frame = None;
+                            desktop_accessibility = None;
+                        }
+                        Some("act" | "accessibility") => desktop_accessibility = None,
+                        _ => {}
+                    }
+                    let (details, observation, is_error) = crate::computer_use::split_reply(reply)?;
+                    match observation {
+                        Some(frame @ PiInputContent::Image(_)) => {
+                            desktop_frame = Some((call.id.clone(), frame));
+                        }
+                        Some(tree @ PiInputContent::Text(_)) => {
+                            desktop_accessibility = Some((call.id.clone(), tree));
+                        }
+                        None => {}
                     }
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);

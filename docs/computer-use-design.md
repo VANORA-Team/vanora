@@ -53,10 +53,13 @@ flowchart LR
 | `targets` | `desktopSessionId` | 列出当前授权范围内可访问的目标。测试桌面可以列举自己的窗口，个人桌面只返回已共享的来源。 |
 | `select` | `desktopSessionId`、`targetId` | 切到当前授权范围内的目标，返回新帧。目标超出范围时需要走新的 `open`。 |
 | `observe` | `desktopSessionId`，可选 `crop` | 返回当前画面。`crop` 引用一张全图的 `frameId` 和其中的像素矩形，从同一源帧生成放大图。 |
+| `accessibility` | `desktopSessionId` | 从当前授权目标读取结构化界面快照。返回 `snapshotId`、按层级排列的控件角色、标签、可读静态文本和截断状态。后端缺少可访问性观察能力时返回 `capability_unavailable`。 |
 | `act` | `desktopSessionId`、`frameId`、`actions`，可选 `observeAfter` | 按序执行动作。默认回传操作后的最新可用帧。 |
 | `close` | `desktopSessionId` | 停止当前控制、释放资源。对已关闭的同一会话重复调用时返回关闭状态。 |
 
 `actions` 中的每个动作由 `type` 区分。点坐标使用图片左上角为原点，`x` 向右、`y` 向下。`crop` 的结构为 `{frameId, x, y, width, height}`。
+
+平台后端把各自的无障碍 API 结果转换为通用快照。快照内容只随活动桌面授权进入模型上下文，工具记录保留节点数和截断状态。后续加入元素操作时，调用需同时携带快照和元素引用，由后端核对元素仍属于同一个授权目标。对外 MCP 接入可复用这些授权和失效规则。 [DSH Computer Use 参考](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/computer-use.md)
 
 | `type` | 字段及语义 |
 | --- | --- |

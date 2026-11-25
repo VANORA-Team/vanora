@@ -28,7 +28,9 @@ use crate::{
     InteractionResponse, PermissionDecision,
     computer_use_control::ComputerUseLease,
     computer_use_transport::Transport,
-    model::{PiAssistantContent, PiImageContent, ToolCall, ToolSpec},
+    model::{
+        PiAssistantContent, PiImageContent, PiInputContent, PiTextContent, ToolCall, ToolSpec,
+    },
 };
 
 pub(crate) const TOOL_NAME: &str = "computer_use";
@@ -448,13 +450,15 @@ async fn confirm_local_desktop(
     purpose: &str,
     cancellation: &CancellationToken,
 ) -> Result<(), Failure> {
+    let mut reason = match access {
+        Access::Observe => "Share a selected window or display with the current model.",
+        Access::Control => "Allow keyboard and mouse input on a selected display. The current model will receive its screenshots.",
+    }.to_owned();
+    reason.push_str(" If this source provides accessibility data, the model can also read its labels and visible text.");
     let permission = interaction.request(InteractionKind::Permission {
         tool_name: TOOL_NAME.to_owned(),
         input: json!({"access":access,"purpose":purpose}),
-        reason: Some(match access {
-            Access::Observe => "Share a selected window or display with the current model.",
-            Access::Control => "Allow keyboard and mouse input on a selected display. The current model will receive its screenshots.",
-        }.to_owned()),
+        reason: Some(reason),
         prefix_rule: None,
     });
     tokio::select! {
@@ -630,9 +634,21 @@ fn failure(code: ErrorCode, message: impl Into<String>) -> Reply {
     }
 }
 
-/// Tool history contains the response metadata. Frames travel separately to the
-/// active model request or an authorized desktop preview.
-pub(crate) fn split_reply(mut reply: Reply) -> Result<(Value, Option<PiImageContent>, bool)> {
+/// Tool history contains only response metadata. Desktop observations travel
+/// separately to the active model request.
+pub(crate) fn split_reply(mut reply: Reply) -> Result<(Value, Option<PiInputContent>, bool)> {
+    if let Reply::Accessibility { snapshot_id, tree } = reply {
+        let summary = json!({
+            "type": "accessibility",
+            "nodeCount": tree.nodes.len(),
+            "truncated": tree.truncated,
+        });
+        let block = PiInputContent::Text(PiTextContent {
+            text: serde_json::to_string(&json!({"snapshotId": snapshot_id, "tree": tree}))?,
+            text_signature: None,
+        });
+        return Ok((summary, Some(block), false));
+    }
     let is_error = matches!(&reply, Reply::Error { .. })
         || matches!(&reply, Reply::Act { result } if result.error.is_some());
     let frame = match &mut reply {
@@ -641,9 +657,11 @@ pub(crate) fn split_reply(mut reply: Reply) -> Result<(Value, Option<PiImageCont
         Reply::Act { result } => result.frame.as_mut(),
         _ => None,
     };
-    let frame = frame.map(|frame| PiImageContent {
-        data: std::mem::take(&mut frame.data),
-        mime_type: frame.mime_type.clone(),
+    let frame = frame.map(|frame| {
+        PiInputContent::Image(PiImageContent {
+            data: std::mem::take(&mut frame.data),
+            mime_type: frame.mime_type.clone(),
+        })
     });
     let mut metadata = serde_json::to_value(reply)?;
     for pointer in ["/frame", "/result/frame"] {
@@ -657,7 +675,14 @@ pub(crate) fn split_reply(mut reply: Reply) -> Result<(Value, Option<PiImageCont
 pub(crate) fn redact_input(input: &Value) -> Value {
     let action = input["action"].as_str().filter(|action| {
         [
-            "open", "status", "targets", "select", "observe", "act", "close",
+            "open",
+            "status",
+            "targets",
+            "select",
+            "observe",
+            "accessibility",
+            "act",
+            "close",
         ]
         .contains(action)
     });
@@ -736,13 +761,14 @@ fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
     ]}});
     ToolSpec {
         name: TOOL_NAME.to_owned(),
-        description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Actions run in order and return an updated screenshot by default. Close the desktop when finished.".to_owned(),
+        description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Use accessibility to read UI labels and visible text on backends that support it. Actions run in order and return an updated screenshot by default. Close the desktop when finished.".to_owned(),
         input_schema: json!({"type":"object","oneOf":[
             action("open",json!({"source":{"type":"object","oneOf":sources},"access":{"enum":["observe","control"]},"purpose":{"type":"string"}}),&["source","access","purpose"]),
             action("status",json!({"desktopSessionId":session}),&["desktopSessionId"]),
             action("targets",json!({"desktopSessionId":session}),&["desktopSessionId"]),
             action("select",json!({"desktopSessionId":session,"targetId":{"type":"string"}}),&["desktopSessionId","targetId"]),
             action("observe",json!({"desktopSessionId":session,"crop":{"type":"object","properties":{"frameId":frame,"x":pixel,"y":pixel,"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["frameId","x","y","width","height"],"additionalProperties":false}}),&["desktopSessionId"]),
+            action("accessibility",json!({"desktopSessionId":session}),&["desktopSessionId"]),
             action("act",json!({"desktopSessionId":session,"frameId":frame,"actions":inputs,"observeAfter":{"type":"boolean"}}),&["desktopSessionId","frameId","actions"]),
             action("close",json!({"desktopSessionId":session}),&["desktopSessionId"])
         ]}),
@@ -844,7 +870,36 @@ while IFS= read -r ignored; do :; done
         assert_eq!(report["frame"]["frameId"], "frame-7");
         assert_eq!(report["frame"]["width"], 1280);
         assert!(report["frame"].get("data").is_none());
-        assert_eq!(image.unwrap().data, "only-for-model");
+        assert!(
+            matches!(image, Some(PiInputContent::Image(image)) if image.data == "only-for-model")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accessibility_labels_are_sent_only_as_a_live_observation() -> Result<()> {
+        use vanora_protocol::computer_use::{AccessibilityNode, AccessibilityTree};
+
+        let reply = Reply::Accessibility {
+            snapshot_id: "private-snapshot".into(),
+            tree: AccessibilityTree {
+                nodes: vec![AccessibilityNode {
+                    depth: 0,
+                    role: "AXStaticText".into(),
+                    label: Some("private-window-label".into()),
+                    text: Some("private-ui-text".into()),
+                }],
+                truncated: false,
+            },
+        };
+        let (metadata, observation, is_error) = split_reply(reply)?;
+        assert!(!is_error);
+        assert_eq!(
+            metadata,
+            json!({"type":"accessibility","nodeCount":1,"truncated":false})
+        );
+        assert!(matches!(observation, Some(PiInputContent::Text(text)) if
+            text.text.contains("private-window-label") && text.text.contains("private-ui-text") && text.text.contains("private-snapshot")));
         Ok(())
     }
 
