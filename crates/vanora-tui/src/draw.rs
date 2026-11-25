@@ -507,6 +507,25 @@ pub(crate) fn draw_transcript_lines(
             // The card's frame spans the width its top border paints; the scrollbar is the last
             // column of it and the text starts after the `│ ` rail.
             let card_width = text::line_width(lines.line(first));
+            if let Some(preview) = app
+                .transcript
+                .tool_details
+                .get(&span.id)
+                .and_then(crate::html_preview::preview_info)
+            {
+                let url = format!("{}{}", crate::html_preview::LINK_PREFIX, preview.id);
+                let start_col = u16::try_from(left_pad).unwrap_or(u16::MAX);
+                let end_col = u16::try_from(left_pad + card_width.saturating_sub(1))
+                    .unwrap_or(u16::MAX)
+                    .min(frame.area().width.saturating_sub(1));
+                hits.hyperlinks
+                    .extend((visible_first..=visible_last).map(|line| HyperlinkHit {
+                        row: screen(line),
+                        start_col,
+                        end_col,
+                        url: url.clone(),
+                    }));
+            }
             let viewport = span.viewport.map(|geometry| CardViewportHit {
                 geometry,
                 body_top: transcript_start as isize + (first + 1) as isize - start as isize,

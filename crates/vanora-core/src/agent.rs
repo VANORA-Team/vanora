@@ -903,6 +903,7 @@ pub(crate) struct PromptRunCallbacks<'a> {
     pub(crate) persist: &'a mut (dyn FnMut(&Message) -> Result<()> + Send),
     pub(crate) persist_goal: &'a mut (dyn FnMut(&GoalState) -> Result<()> + Send),
     pub(crate) persist_todos: &'a mut (dyn FnMut(&TodoState) -> Result<()> + Send),
+    pub(crate) publish_preview: Option<&'a mut crate::html_preview::PreviewPublisher<'a>>,
     pub(crate) persist_plan:
         &'a mut (dyn FnMut(&crate::permissions::PlanState) -> Result<()> + Send),
     pub(crate) persist_codemode_store: &'a mut (dyn FnMut(&StoreWrites) -> Result<()> + Send),
@@ -1009,6 +1010,7 @@ pub(crate) async fn run_prompt(
         persist,
         persist_goal,
         persist_todos,
+        publish_preview: None,
         persist_plan: &mut persist_plan,
         persist_codemode_store: &mut persist_codemode_store,
         persist_retry_exclusion: &mut persist_retry_exclusion,
@@ -1099,6 +1101,7 @@ async fn run_prompt_inner(
         persist,
         mut persist_goal,
         mut persist_todos,
+        mut publish_preview,
         mut persist_plan,
         mut persist_codemode_store,
         persist_retry_exclusion,
@@ -1168,6 +1171,18 @@ async fn run_prompt_inner(
         tool_specs.retain(|tool| tool.name != tools::host_coordination::TOOL_NAME);
         tool_specs.push(tools::host_coordination::definition());
     }
+    let visualize_prompt = if publish_preview.is_some()
+        && allowed_tools.is_none_or(|allowed| allowed.contains(crate::html_preview::TOOL_NAME))
+    {
+        tool_specs.push(crate::html_preview::tool_spec());
+        Some(format!(
+            "{system_prompt}\n\n{}",
+            crate::html_preview::VISUALIZE_SKILL
+        ))
+    } else {
+        None
+    };
+    let system_prompt = visualize_prompt.as_deref().unwrap_or(system_prompt);
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
         && messages.last().is_some_and(|message| {
@@ -2332,6 +2347,7 @@ async fn run_prompt_inner(
                         todos,
                         persist_goal: &mut persist_goal,
                         persist_todos: &mut persist_todos,
+                        publish_preview: publish_preview.as_deref_mut(),
                         persist_plan: &mut persist_plan,
                         emit_event: &mut sink,
                         codemode_store,
@@ -2657,7 +2673,12 @@ pub(crate) fn current_model_tool_specs(
         .iter()
         .find(|tool| tool.name == "tool_search")
         .cloned();
-    tool_specs.retain(|tool| tool.name != "tool_search");
+    tool_specs.retain(|tool| {
+        !matches!(
+            tool.name.as_str(),
+            "tool_search" | crate::html_preview::TOOL_NAME
+        )
+    });
 
     let searchable_mcp = mcp
         .searchable_definitions()

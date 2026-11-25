@@ -21,6 +21,7 @@ use crate::{
     DesktopLaunch, GoalState, InteractionClient, InteractionKind, InteractionResponse,
     PermissionDecision, PermissionMode, PlanDecision, PromptBehavior, StrictSampling,
     SubagentConfig, TodoState,
+    html_preview::{self, PreviewPublisher},
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     permissions::{
@@ -690,6 +691,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
+        html_preview::tool_spec(),
     ]
 }
 
@@ -785,7 +787,7 @@ pub(crate) fn definitions_for_with_plugins(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
+pub(crate) struct ToolExecuteContext<'a, 'publisher, PG, PT, PP, EE, PC> {
     pub call: &'a ToolCall,
     pub root: &'a Path,
     pub workspace: &'a ToolWorkspace,
@@ -802,6 +804,7 @@ pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
     pub todos: &'a mut TodoState,
     pub persist_goal: &'a mut PG,
     pub persist_todos: &'a mut PT,
+    pub publish_preview: Option<&'a mut PreviewPublisher<'publisher>>,
     pub persist_plan: &'a mut PP,
     pub emit_event: &'a mut EE,
     pub codemode_store: &'a mut crate::codemode::CodeModeStore,
@@ -820,7 +823,7 @@ pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
 }
 
 pub(crate) async fn execute<PG, PT, PP, EE, PC>(
-    context: ToolExecuteContext<'_, PG, PT, PP, EE, PC>,
+    context: ToolExecuteContext<'_, '_, PG, PT, PP, EE, PC>,
 ) -> ToolResult
 where
     PG: FnMut(&GoalState) -> Result<()>,
@@ -845,6 +848,7 @@ where
         todos,
         persist_goal,
         persist_todos,
+        publish_preview,
         persist_plan,
         emit_event,
         codemode_store,
@@ -1020,6 +1024,12 @@ where
                 );
             };
             session_search::execute(&call.input, store, root, current_session).await
+        }
+        html_preview::TOOL_NAME => {
+            return match html_preview::publish(&call.input, publish_preview) {
+                Ok(result) => result,
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
         }
         "exit_plan_mode" => {
             let plan = match string_arg(&call.input, "plan") {

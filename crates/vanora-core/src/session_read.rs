@@ -730,6 +730,13 @@ impl SessionReadHandle {
         crate::complete_workspace_paths(&self.working_directory, prefix).await
     }
 
+    /// Read the latest HTML for a preview in the selected branch.
+    pub fn html_preview(&self, id: &str) -> Result<Option<String>> {
+        self.read_session(|snapshot| {
+            Ok(crate::session_html_preview(snapshot, id)?.map(str::to_owned))
+        })
+    }
+
     /// Whether the agent is currently running manual or automatic compaction.
     pub fn is_compacting(&self) -> bool {
         self.compaction_active.load(Ordering::Acquire)

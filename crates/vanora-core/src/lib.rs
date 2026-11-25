@@ -22,6 +22,7 @@ mod export_html;
 pub mod goal;
 pub mod host_capacity;
 pub mod host_task_files;
+mod html_preview;
 pub mod images;
 pub mod interaction;
 mod lsp;
@@ -117,6 +118,7 @@ pub use export_html::{
     resolve_session_export_path, write_session_html,
 };
 pub use goal::{Goal, GoalPolicy, GoalState, GoalStatus};
+pub use html_preview::{HtmlPreviewInfo, session_html_preview, valid_html_preview_id};
 pub use interaction::{
     InteractionClient, InteractionEvent, InteractionIdAllocator, InteractionKind,
     InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,

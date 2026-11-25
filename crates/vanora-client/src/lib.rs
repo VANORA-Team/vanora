@@ -737,6 +737,40 @@ impl RemoteServerClient {
         Ok(())
     }
 
+    /// Fetch the latest single-page HTML preview on a session's active branch.
+    pub async fn download_html_preview(
+        &self,
+        session_id: &str,
+        preview_id: &str,
+    ) -> Result<String> {
+        if session_id.is_empty() || preview_id.is_empty() {
+            bail!("Vanora session and preview IDs must not be empty");
+        }
+        let url = self.endpoint(&["v2", "sessions", session_id, "previews", preview_id])?;
+        let mut response = self
+            .send_request(self.http.get(url).header(header::ACCEPT, "text/html"))
+            .await
+            .context("request Vanora HTML preview")?;
+        let is_html = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/html"));
+        if response.status() != StatusCode::OK || !is_html {
+            bail!("Vanora server did not return an HTML preview");
+        }
+
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("read Vanora HTML preview")? {
+            if chunk.len() > vanora_protocol::MAX_HTML_PREVIEW_BYTES.saturating_sub(body.len()) {
+                bail!("Vanora HTML preview is too large");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).context("Vanora HTML preview is not valid UTF-8")
+    }
+
     /// Open the versioned WebSocket for one existing session.
     pub async fn connect_session(&self, session_id: &str) -> Result<RemoteSessionConnection> {
         self.connect_session_after(session_id, None).await

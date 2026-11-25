@@ -160,27 +160,40 @@ pub(crate) fn search_button_press(
     true
 }
 
+pub(crate) enum PressOutcome {
+    Redraw,
+    Unchanged,
+    OpenPreview(String),
+}
+
 /// Applies a left press on the conversation, after [`clear_gestures`]: the jump-to-latest label,
-/// the search box's buttons, a link, a card, then the scrollbar or the text. Returns whether the
-/// press changed what the frame paints.
-pub(crate) fn press(app: &mut App, rows: &DrawnRows, mouse: MouseEvent, now: Instant) -> bool {
+/// the search box's buttons, a link, a card, then the scrollbar or the text.
+pub(crate) fn press(
+    app: &mut App,
+    rows: &DrawnRows,
+    mouse: MouseEvent,
+    now: Instant,
+) -> PressOutcome {
     if jump_to_latest_press(app, rows.jump_to_latest, mouse) {
         // The label jumps back to the newest output, like pi's indicator: the press is the whole
         // gesture, so no text selection starts from it.
-        return true;
+        return PressOutcome::Redraw;
     }
     if search_button_press(app, &rows.search_buttons, mouse) {
         // The press stepped the search, the way the search keys do; the box's rule is a click
         // target, so no text selection starts on it.
-        return true;
+        return PressOutcome::Redraw;
     }
     if let Some(hit) = hit_at(&app.last_hyperlink_hits, mouse.row, mouse.column) {
+        if let Some(id) = hit.url.strip_prefix(crate::html_preview::LINK_PREFIX) {
+            return PressOutcome::OpenPreview(id.to_owned());
+        }
         // A link opens instead of starting a drag; a non-openable scheme is ignored, and a failed
         // opener reports why in the status row.
         if let Err(error) = open_url(&hit.url) {
             app.status = error;
         }
-        return true;
+        return PressOutcome::Redraw;
     }
     // Presses on a card: the scrollbar of an open viewport takes the thumb (a press on its track
     // jumps the thumb there first), the viewport's text starts a selection held in the card body's
@@ -212,7 +225,7 @@ pub(crate) fn press(app: &mut App, rows: &DrawnRows, mouse: MouseEvent, now: Ins
             grab
         };
         app.card_scrollbar_drag = Some((id, grab));
-        return true;
+        return PressOutcome::Redraw;
     }
     if let Some((id, viewport)) = viewport
         && viewport.in_body(mouse.row)
@@ -231,7 +244,7 @@ pub(crate) fn press(app: &mut App, rows: &DrawnRows, mouse: MouseEvent, now: Ins
             cursor: cell,
             dragged: false,
         });
-        return true;
+        return PressOutcome::Redraw;
     }
     if let Some(hit) = card
         && hit.scrollable
@@ -239,7 +252,11 @@ pub(crate) fn press(app: &mut App, rows: &DrawnRows, mouse: MouseEvent, now: Ins
         && hit.title_row != Some(mouse.row)
     {
         // Opening the viewport moves the card's rows, so this press starts no selection.
-        return app.focus_card_viewport(hit.id);
+        return if app.focus_card_viewport(hit.id) {
+            PressOutcome::Redraw
+        } else {
+            PressOutcome::Unchanged
+        };
     }
     let keeps_focus = card.is_some_and(|hit| app.transcript.focused_card == Some(hit.id));
     let mut changed = !keeps_focus && app.blur_card();
@@ -259,7 +276,11 @@ pub(crate) fn press(app: &mut App, rows: &DrawnRows, mouse: MouseEvent, now: Ins
         }
         TranscriptPress::Nothing => {}
     }
-    changed
+    if changed {
+        PressOutcome::Redraw
+    } else {
+        PressOutcome::Unchanged
+    }
 }
 
 /// Applies a left drag: a card's scrollbar or a selection in a card's text, the transcript's

@@ -594,6 +594,25 @@ impl AgentSession {
                 )?;
                 Ok(())
             };
+            let mut publish_preview = |input: html_preview::PreviewInput| {
+                let preview = HtmlPreviewInfo {
+                    id: input.id,
+                    title: input.title,
+                    revision: uuid::Uuid::new_v4(),
+                };
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    html_preview::ENTRY_KIND,
+                    serde_json::json!({
+                        "id": preview.id,
+                        "title": preview.title,
+                        "revision": preview.revision,
+                        "html": input.html,
+                    }),
+                )?;
+                Ok(preview)
+            };
             let mut persist_plan = |plan: &PlanState| -> Result<()> {
                 append_session_entry(
                     persistence,
@@ -718,6 +737,7 @@ impl AgentSession {
                         persist: &mut persist,
                         persist_goal: &mut persist_goal,
                         persist_todos: &mut persist_todos,
+                        publish_preview: Some(&mut publish_preview),
                         persist_plan: &mut persist_plan,
                         persist_codemode_store: &mut persist_codemode_store,
                         persist_retry_exclusion: &mut persist_retry_exclusion,

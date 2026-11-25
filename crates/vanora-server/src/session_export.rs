@@ -94,6 +94,40 @@ fn attachment_response(
     Ok(response)
 }
 
+/// Generated HTML is served as an attachment on the authenticated API origin.
+pub(super) async fn download_preview(
+    State(state): State<ServerState>,
+    Path((raw_session_id, preview_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, SessionHttpError> {
+    let principal = authenticate(&headers, &state)?;
+    let session_id = authorize_http_session_id(&principal, &raw_session_id)?;
+    if !vanora_core::valid_html_preview_id(&preview_id) {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let html = read_saved_http_session(&state, &principal, session_id, move |snapshot| {
+        vanora_core::session_html_preview(&snapshot, &preview_id)
+            .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error)))?
+            .map(str::to_owned)
+            .ok_or_else(|| StatusCode::NOT_FOUND.into())
+    })
+    .await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, "attachment"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "sandbox; default-src 'none'",
+            ),
+        ],
+        html,
+    )
+        .into_response())
+}
+
 fn download_body(
     write: impl FnOnce(&mut BufWriter<DownloadChunks>) -> io::Result<()> + Send + 'static,
 ) -> Body {

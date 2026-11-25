@@ -177,6 +177,7 @@ pub(crate) enum UiEvent {
         id: u64,
         result: std::result::Result<Option<vanora_core::SideAnswer>, String>,
     },
+    HtmlPreviewOpened(std::result::Result<(), String>),
     SessionNameFinished {
         command: String,
         name: Option<String>,

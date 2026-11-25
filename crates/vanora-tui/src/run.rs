@@ -3075,15 +3075,22 @@ async fn run_with_args(
                             // A press on the prompt input places the cursor at its cell and starts
                             // the screen selection a drag extends.
                             tabs[active_tab].app.begin_prompt_selection(editor, mouse);
-                        } else if conversation::press(
-                            &mut tabs[active_tab].app,
-                            &last_rows,
-                            mouse,
-                            Instant::now(),
-                        ) {
-                            // The jump-to-latest label, the search box, a link, a card, the
-                            // scrollbar or the text took the press; see `conversation::press`.
-                            changed = true;
+                        } else {
+                            let tab = &mut tabs[active_tab];
+                            match conversation::press(
+                                &mut tab.app,
+                                &last_rows,
+                                mouse,
+                                Instant::now(),
+                            ) {
+                                conversation::PressOutcome::Redraw => changed = true,
+                                conversation::PressOutcome::Unchanged => {}
+                                conversation::PressOutcome::OpenPreview(id) => {
+                                    let mode = hosts.mode(tab);
+                                    html_preview::open(tab, mode, &event_tx, &id);
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {

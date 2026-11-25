@@ -389,6 +389,10 @@ async fn serve_inner(
             "/v2/sessions/{session_id}/export.jsonl",
             get(session_export::download_jsonl),
         )
+        .route(
+            "/v2/sessions/{session_id}/previews/{preview_id}",
+            get(session_export::download_preview),
+        )
         .route("/v2/sessions/{session_id}/fork", post(fork_session))
         .route(
             "/v2/sessions/{session_id}/grants",

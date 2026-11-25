@@ -196,6 +196,172 @@ async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
 }
 
 #[tokio::test]
+async fn published_html_preview_updates_and_survives_restart() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let first = "<!doctype html><p>Layout A</p>";
+    let second = "<!doctype html><p>Layout B</p><script>document.title = 'Layout B'</script>";
+    let publish = |call_id, html| {
+        function_completion(
+            "Here's a preview.",
+            call_id,
+            "create_preview",
+            json!({"id": "settings-layout", "title": "Settings layout", "html": html}),
+        )
+    };
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        publish("preview-first", first),
+        completion(FINAL_TEXT, None),
+        publish("preview-second", second),
+        completion(FINAL_TEXT, None),
+    ])));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (requests, mut model_requests) = mpsc::unbounded_channel();
+    let model_routes = Router::new()
+        .route("/v1/chat/completions", post(capture_model_reply))
+        .with_state((Arc::clone(&replies), requests));
+    let model_task = tokio::spawn(async move { axum::serve(listener, model_routes).await });
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().unwrap();
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    let server = TestServer::start(directory.path(), config.clone()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let session = owner.create_session().await.unwrap();
+    let other = owner.create_session().await.unwrap();
+    let view = owner
+        .create_session_grant(&session, RemoteGrantPermission::View)
+        .await
+        .unwrap();
+    let viewer = server.client(&view.bearer_token);
+    let (mut writer, mut reader) = owner.connect_session(&session).await.unwrap().into_parts();
+
+    let mut revisions = Vec::new();
+    for (prompt_id, expected) in [("preview", first), ("revise", second)] {
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some(prompt_id.to_owned()),
+                message: format!("Exercise the {prompt_id} scenario."),
+                images: Vec::new(),
+                streaming_behavior: None,
+            }))
+            .await
+            .unwrap();
+        let mut accepted = false;
+        let mut published = None;
+        let mut settled = false;
+        let mut run_errors = Vec::new();
+        let event = receive(&mut reader, prompt_id, |record| {
+            match record {
+                RpcOutputRecord::Response(response)
+                    if response.id.as_deref() == Some(prompt_id) =>
+                {
+                    assert!(response.success, "{:?}", response.error);
+                    accepted = true;
+                }
+                RpcOutputRecord::SessionEvent(envelope)
+                    if envelope.event["promptId"] == prompt_id =>
+                {
+                    match envelope.event["type"].as_str() {
+                        Some("tool_execution_end") => published = Some(envelope.event),
+                        Some("agent_error" | "turn_end") => run_errors.push(envelope.event),
+                        Some("session_settled") => {
+                            assert_eq!(
+                                envelope.event["outcome"], "completed",
+                                "{envelope:?}, events: {run_errors:?}"
+                            );
+                            settled = true;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if accepted && settled {
+                published.take()
+            } else {
+                None
+            }
+        })
+        .await;
+        assert_eq!(event["isError"], false, "{event}");
+        let metadata = &event["result"]["details"]["htmlPreview"];
+        assert_eq!(metadata["id"], "settings-layout");
+        assert_eq!(metadata["title"], "Settings layout");
+        let revision = metadata["revision"].as_str().expect("preview revision");
+        revisions.push(revision.to_owned());
+        assert!(metadata.get("html").is_none());
+        assert_eq!(
+            viewer
+                .download_html_preview(&session, "settings-layout")
+                .await
+                .unwrap(),
+            expected,
+        );
+    }
+    assert_ne!(revisions[0], revisions[1]);
+    let request = model_requests.try_recv().unwrap();
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "system"
+                    && message["content"].as_str().is_some_and(|content| {
+                        content.contains("# Visualize") && content.contains("narrow-width behavior")
+                    })
+            })
+    );
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "create_preview" })
+    );
+    let error = viewer
+        .download_html_preview(&other, "settings-layout")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<vanora_client::RemoteServerHttpError>()
+            .unwrap()
+            .status(),
+        403
+    );
+    let error = owner
+        .download_html_preview(&other, "settings-layout")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<vanora_client::RemoteServerHttpError>()
+            .unwrap()
+            .status(),
+        404
+    );
+    writer.close().await.unwrap();
+    drop(reader);
+    server.stop().await;
+
+    let reopened = TestServer::start(directory.path(), config).await;
+    assert_eq!(
+        reopened
+            .client(&view.bearer_token)
+            .download_html_preview(&session, "settings-layout")
+            .await
+            .unwrap(),
+        second,
+    );
+    reopened.stop().await;
+    assert!(replies.lock().unwrap().is_empty());
+    model_task.abort();
+}
+
+#[tokio::test]
 async fn prompt_events_use_pi_lifecycle_shapes() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     std::fs::write(directory.path().join("note.txt"), "fixture note contents")
@@ -1178,6 +1344,10 @@ async fn capture_model_reply(
 }
 
 fn tool_completion(text: &str, path: &str) -> Body {
+    function_completion(text, "pi-events-read", "read", json!({ "path": path }))
+}
+
+fn function_completion(text: &str, id: &str, name: &str, arguments: Value) -> Body {
     let chunk = |delta: Value, finish_reason: Option<&str>| {
         let value = json!({
             "id": "run-outcome-test",
@@ -1192,11 +1362,11 @@ fn tool_completion(text: &str, path: &str) -> Body {
         json!({
             "tool_calls": [{
                 "index": 0,
-                "id": "pi-events-read",
+                "id": id,
                 "type": "function",
                 "function": {
-                    "name": "read",
-                    "arguments": json!({ "path": path }).to_string(),
+                    "name": name,
+                    "arguments": arguments.to_string(),
                 },
             }],
         }),

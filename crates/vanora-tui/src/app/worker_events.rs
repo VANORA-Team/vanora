@@ -286,6 +286,14 @@ impl App {
                 }
                 self.follow_stream_output();
             }
+            UiEvent::HtmlPreviewOpened(result) => {
+                self.status = match result {
+                    Ok(()) => "Opened HTML preview in the browser".to_owned(),
+                    Err(error) => {
+                        format!("Could not open preview: {}", sanitize_terminal_text(&error))
+                    }
+                };
+            }
             UiEvent::SessionNameFinished {
                 command,
                 name,

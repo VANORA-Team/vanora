@@ -186,6 +186,29 @@ pub(crate) fn render_card(
 ) -> CardRows {
     let card = CardStyle::of(detail);
     let width = frame_inner_width(width);
+    if let Some(preview) = crate::html_preview::preview_info(detail) {
+        let label = text::span(
+            theme::fg("accent").add_modifier(ratatui::style::Modifier::UNDERLINED),
+            "Open preview",
+        );
+        let lines = frame_card(
+            vec![text::span(
+                card.row("toolTitle"),
+                sanitize_single_line(&preview.title),
+            )],
+            vec![text::line(vec![label])],
+            None,
+            &card,
+            view.focused,
+            width,
+        );
+        return CardRows {
+            lines,
+            scrollable: false,
+            viewport: None,
+            viewport_rows: None,
+        };
+    }
     if view.show_details {
         return CardRows {
             lines: expanded(detail, view.focused, &card, width),
@@ -805,7 +828,17 @@ fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
 }
 
 /// The tools whose expanded card paints the call's result instead of its JSON arguments.
-const RESULT_FIRST_TOOLS: [&str; 7] = ["bash", "read", "edit", "write", "grep", "find", "ls"];
+const RESULT_FIRST_TOOLS: [&str; 9] = [
+    "bash",
+    "read",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "create_preview",
+    "publish_preview",
+];
 
 /// Whether `name` names a tool whose expanded card shows its result on its own.
 fn shows_result_only(name: &str) -> bool {
@@ -2598,6 +2631,35 @@ mod tests {
         assert_eq!(line_limited[0].spans[0].style, theme::fg("warning"));
         assert_eq!(byte_limited[0].spans[0].style, theme::fg("warning"));
         assert_eq!(full_output[0].spans[0].style, theme::fg("warning"));
+    }
+
+    #[test]
+    fn html_preview_card_hides_the_html_and_the_preview_id() {
+        init_test_theme();
+        let mut detail = tool_detail(
+            "create_preview",
+            json!({"html": "<script>example()</script>"}),
+        );
+        detail.result_details = Some(json!({
+            "htmlPreview": {
+                "id": "settings-layout",
+                "title": "Settings layout",
+                "revision": uuid::Uuid::new_v4(),
+            }
+        }));
+
+        for expanded in [false, true] {
+            let lines = render(&detail, expanded, false, 80, None, "F3");
+            let rendered = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(rendered.contains("Open preview"));
+            assert!(!rendered.contains("<script>"));
+            assert!(!rendered.contains("/preview"));
+            assert!(!rendered.contains("settings-layout"));
+        }
     }
 
     fn tool_detail(name: &str, input: Value) -> ToolCallDetails {

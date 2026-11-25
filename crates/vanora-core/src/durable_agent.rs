@@ -398,6 +398,7 @@ impl Runtime {
                 todos: &mut state.todos,
                 persist_goal: &mut persist_goal,
                 persist_todos: &mut persist_todos,
+                publish_preview: None,
                 persist_plan: &mut persist_plan,
                 emit_event: &mut emit_event,
                 codemode_store: &mut state.codemode_store,

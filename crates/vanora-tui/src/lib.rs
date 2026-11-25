@@ -14,6 +14,7 @@ mod events;
 mod history_search;
 mod host_tasks;
 mod hosts;
+mod html_preview;
 mod hyperlinks;
 mod im_setup;
 pub(crate) mod image_protocol;

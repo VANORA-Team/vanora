@@ -22,6 +22,24 @@ agent process; it is not a second transport for the multi-session server.
 To drive sessions from Telegram, Discord, Feishu, or WeCom, run the chat bridge
 inside the server with `vanora serve --im`; see [Chat IM bridge](im.md).
 
+## Preview an HTML prototype
+
+Ask Vanora to make an interactive HTML preview before implementing a change.
+The bundled visualize skill guides design and validation for preview creation.
+For example, ask it to show two settings layouts with mock data and switches for
+the loading and error states. When the agent creates a preview, click its
+card in the transcript to open it in your browser.
+
+The preview belongs to the session branch. Ask Vanora to revise it using the
+same ID, then open the card again to see the updated page. Local and server-backed
+TUI sessions open the browser on the TUI's machine. The browser link is local to
+that machine and lasts 15 minutes or until the TUI exits.
+
+A preview is one self-contained HTML page, up to 128 KiB. Inline CSS and
+JavaScript work inside an isolated browser frame. Use embedded assets and mock
+data for prototyping. Session grants can download a preview on their granted
+session through the protected HTTP API.
+
 ## Connect a self-hosted Vanora Relay
 
 Deploy the [Vanora Relay network service](https://github.com/VANORA-Team/Vanora-relay/blob/main/docs/deployment.md)
@@ -569,6 +587,7 @@ by route.
 | `GET` | `/v2/sessions/{session_id}/path-completions?prefix=…` | Owner, paired device, or matching full grant | Complete relative paths in the session workspace. |
 | `GET` | `/v2/sessions/{session_id}/export.html` | Owner or matching grant | Download the saved session tree as a standalone HTML attachment. |
 | `GET` | `/v2/sessions/{session_id}/export.jsonl` | Owner or paired device | Download the saved session in Vanora's native JSONL format. |
+| `GET` | `/v2/sessions/{session_id}/previews/{preview_id}` | Owner or matching grant | Download the latest HTML preview for that ID on the active branch. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
 | `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant, optionally with an expiry. |

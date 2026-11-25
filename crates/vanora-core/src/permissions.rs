@@ -394,9 +394,12 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "list_mcp_resources"
         | "list_mcp_resource_templates"
         | "read_mcp_resource" => ToolCapability::ReadOnly,
-        "goal" | "todo" | "exit_plan_mode" | "codemode_wait" | "codemode_terminate" => {
-            ToolCapability::State
-        }
+        "goal"
+        | "todo"
+        | "exit_plan_mode"
+        | "codemode_wait"
+        | "codemode_terminate"
+        | crate::html_preview::TOOL_NAME => ToolCapability::State,
         "write" | "edit" => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
         "web_fetch" | "web_search" => ToolCapability::ReadOnly,

@@ -511,26 +511,28 @@ impl RenderedTranscript<'_> {
         };
         let mut spans = Vec::new();
         for (index, block) in self.blocks.iter().enumerate().skip(first_block) {
-            let Some(&first_line) = self.line_starts.get(index) else {
+            let Some(&block_start) = self.line_starts.get(index) else {
                 break;
             };
-            if first_line >= end {
+            if block_start >= end {
                 break;
             }
-            let (TranscriptBlockKind::Tool(id), Some(tool)) = (block.kind, block.tools.first())
-            else {
-                continue;
-            };
-            // A card starts its block; its trailing blank row is not part of the frame.
-            let rows = tool.rows.saturating_sub(1).min(block.lines.len()).max(1);
-            if first_line + rows > start {
-                spans.push(ToolCardSpan {
-                    id,
-                    first_line,
-                    rows,
-                    scrollable: tool.scrollable,
-                    viewport: tool.viewport,
-                });
+            // A tool can share a layout block with adjacent transcript content.
+            for tool in &block.tools {
+                let first_line = block_start + tool.line_offset;
+                let rows = tool
+                    .rows
+                    .saturating_sub(1)
+                    .min(block.lines.len().saturating_sub(tool.line_offset));
+                if rows > 0 && first_line < end && first_line + rows > start {
+                    spans.push(ToolCardSpan {
+                        id: tool.id,
+                        first_line,
+                        rows,
+                        scrollable: tool.scrollable,
+                        viewport: tool.viewport,
+                    });
+                }
             }
         }
         spans
