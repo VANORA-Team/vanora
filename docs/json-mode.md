@@ -347,6 +347,9 @@ selected model.
 for the CLI, TUI, and `serve` mode. `~/` is expanded; relative paths are
 resolved from the process working directory. When it is absent, the user-wide
 `~/.vanora/sessions/` store is used.
+Project-level `sessionDir` applies once the workspace is trusted. If the
+interactive TUI cannot find an explicit `--resume` ID in the user store on a
+first visit, it offers workspace review before trying the project store.
 
 Queue modes accept `all` or `one-at-a-time`. The `compaction.enabled` and
 `retry.enabled` switches are booleans. New sessions capture these four values at

@@ -398,16 +398,31 @@ async fn run_with_args(
         } else {
             VanoraSettings::load_user(&user_config_dir)
         };
-        let store = vanora_settings
+        let mut store = vanora_settings
             .session_store()
             .context("locate the session store")?;
         let mut resumed_snapshot = None;
         if let Some(id) = args.resume {
             // One read serves the working directory, the model selection, and the transcript the
             // tab starts from, instead of parsing the same session three times.
-            let snapshot = store
-                .load(id)
-                .with_context(|| format!("load session {id}"))?;
+            let mut snapshot = store.load(id);
+            if matches!(snapshot, Err(vanora_core::SessionError::SessionNotFound(_)))
+                && interactive
+                && trust.trusted.is_none()
+            {
+                // A previously configured project store is only visible after workspace review.
+                trust = workspace_trust.set(
+                    &trust.workspace,
+                    trust_prompt::prompt_workspace(&trust.workspace)?,
+                )?;
+                if trust.allows_project_resources() {
+                    store = VanoraSettings::read_for_workspace(&trust.workspace, &user_config_dir)
+                        .session_store()
+                        .context("locate the project session store")?;
+                    snapshot = store.load(id);
+                }
+            }
+            let snapshot = snapshot.with_context(|| format!("load session {id}"))?;
             if !explicit_tool_dir
                 && let Some(cwd) = vanora_core::session_working_directory(&snapshot)
             {
