@@ -159,6 +159,11 @@ impl SessionGrantStore {
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         initialize_schema(&mut connection)?;
         connection.execute_batch(crate::pairing::SCHEMA_SQL)?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_shared_sessions (session_id TEXT PRIMARY KEY NOT NULL); \
+             CREATE INDEX IF NOT EXISTS session_grants_by_full_session \
+             ON session_grants(session_id) WHERE permission = 'full';",
+        )?;
 
         Ok(Self {
             connection: Mutex::new(connection),
@@ -257,6 +262,25 @@ impl SessionGrantStore {
         )?;
         let rows = statement.query_map(params![session_id.to_string(), now_ms], read_grant_row)?;
         rows.map(|row| RawSessionGrant::decode(row?)).collect()
+    }
+
+    pub(crate) fn desktop_access_restricted(&self, session_id: SessionId) -> Result<bool> {
+        Ok(self
+            .connection()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM desktop_shared_sessions WHERE session_id = ?1) \
+             OR EXISTS(SELECT 1 FROM session_grants WHERE session_id = ?1 AND permission = 'full')",
+            )?
+            .query_row(params![session_id.to_string()], |row| row.get(0))?)
+    }
+
+    pub(crate) fn record_desktop_shared_session(&self, session_id: SessionId) -> Result<()> {
+        self.connection()?
+            .prepare_cached(
+                "INSERT OR IGNORE INTO desktop_shared_sessions (session_id) VALUES (?1)",
+            )?
+            .execute(params![session_id.to_string()])?;
+        Ok(())
     }
 
     /// List session IDs accessible through `token`, excluding revoked grants.
@@ -456,4 +480,40 @@ pub(crate) fn now_ms() -> Result<i64> {
         .context("system clock is before the Unix epoch")?
         .as_millis();
     i64::try_from(milliseconds).context("system clock timestamp exceeds SQLite integer range")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_restriction_survives_worker_and_database_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("grants.sqlite");
+        let viewed = SessionId::new();
+        let fully_shared = SessionId::new();
+        let paired_input = SessionId::new();
+        {
+            let grants = SessionGrantStore::open(&database).unwrap();
+            grants
+                .create(viewed, SessionGrantPermission::View, None)
+                .unwrap();
+            let full = grants
+                .create(fully_shared, SessionGrantPermission::Full, None)
+                .unwrap();
+            assert!(grants.revoke(full.grant.id).unwrap());
+            assert!(
+                grants
+                    .list_active_grants_for_session(fully_shared)
+                    .unwrap()
+                    .is_empty()
+            );
+            grants.record_desktop_shared_session(paired_input).unwrap();
+            grants.record_desktop_shared_session(paired_input).unwrap();
+        }
+        let reopened = SessionGrantStore::open(&database).unwrap();
+        assert!(!reopened.desktop_access_restricted(viewed).unwrap());
+        assert!(reopened.desktop_access_restricted(fully_shared).unwrap());
+        assert!(reopened.desktop_access_restricted(paired_input).unwrap());
+    }
 }

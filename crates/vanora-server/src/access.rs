@@ -103,6 +103,11 @@ pub(crate) async fn create_session_grant(
             StatusCode::INTERNAL_SERVER_ERROR
         }
     })?;
+    if grant.permission == SessionGrantPermission::Full
+        && let Some(session) = state.sessions.supervisor.get(session_id)
+    {
+        session.computer_use.disable_for_shared_session();
+    }
     let mut response = grant_metadata(&grant);
     response["protocolVersion"] = json!(PROTOCOL_VERSION);
     response["bearerToken"] = json!(bearer_token);

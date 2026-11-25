@@ -21,6 +21,7 @@ struct ControlState {
     active: Mutex<Option<Active>>,
     previews: watch::Sender<Option<Preview>>,
     local_target_selection: AtomicBool,
+    shared_session: AtomicBool,
 }
 
 struct Active {
@@ -30,6 +31,17 @@ struct Active {
 }
 
 impl ComputerUseControl {
+    /// Revoke desktop use for this worker after a non-owner can send agent input.
+    pub fn disable_for_shared_session(&self) {
+        self.inner.shared_session.store(true, Ordering::Release);
+        self.stop();
+    }
+
+    /// Whether this worker can acquire a desktop grant.
+    pub fn is_available(&self) -> bool {
+        !self.inner.shared_session.load(Ordering::Acquire)
+    }
+
     /// Register a frontend running in the same graphical login as the helper.
     pub fn enable_local_target_selection(&self) {
         self.inner
@@ -64,8 +76,11 @@ impl ComputerUseControl {
         self.inner.previews.subscribe()
     }
 
-    pub(crate) fn begin(&self) -> ComputerUseLease {
+    pub(crate) fn begin(&self) -> Option<ComputerUseLease> {
         let mut active = self.active();
+        if !self.is_available() {
+            return None;
+        }
         if let Some(previous) = active.take() {
             previous.cancellation.cancel();
         }
@@ -80,7 +95,7 @@ impl ComputerUseControl {
             cancellation: lease.cancellation.clone(),
             session: None,
         });
-        lease
+        Some(lease)
     }
 
     fn active(&self) -> MutexGuard<'_, Option<Active>> {
@@ -152,7 +167,7 @@ mod tests {
     fn stopping_a_lease_clears_its_preview_and_rejects_late_frames() {
         let control = ComputerUseControl::default();
         let receiver = control.subscribe();
-        let lease = control.begin();
+        let lease = control.begin().unwrap();
         let frame = Reply::Observation {
             frame: Frame {
                 frame_id: "one".into(),
@@ -170,12 +185,22 @@ mod tests {
         assert!(receiver.borrow().is_none());
         assert!(!control.stop());
 
-        let next = control.begin();
+        let next = control.begin().unwrap();
         drop(lease);
         next.publish(&frame);
         assert_eq!(
             receiver.borrow().as_ref().unwrap().desktop_session_id,
             next.id
         );
+    }
+
+    #[test]
+    fn a_shared_worker_revokes_existing_grants_and_rejects_new_ones() {
+        let control = ComputerUseControl::default();
+        let lease = control.begin().unwrap();
+        control.disable_for_shared_session();
+        assert!(lease.cancellation.is_cancelled());
+        assert!(!control.is_available());
+        assert!(control.begin().is_none());
     }
 }

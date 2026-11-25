@@ -258,6 +258,8 @@ async fn remote_control(
                         .as_bool()
                         .context("invalid Computer Use stop reply")?,
                 ))
+            } else if data["restrictedBySharing"].as_bool() == Some(true) {
+                Ok("Computer Use is disabled in this shared session".to_owned())
             } else {
                 let session = data
                     .get_mut("session")

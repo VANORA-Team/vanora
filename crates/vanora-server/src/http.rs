@@ -1103,6 +1103,13 @@ pub(crate) async fn attach_http_session(
         }
         .map_err(SessionHttpError::Access)?;
     recheck_session_grant(principal, session_id, &state.grants)?;
+    if state
+        .grants
+        .desktop_access_restricted(session_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        session.computer_use.disable_for_shared_session();
+    }
     Ok(session)
 }
 

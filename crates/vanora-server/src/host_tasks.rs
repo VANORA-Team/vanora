@@ -248,6 +248,7 @@ impl HostTasks {
                 &checkout,
                 &working_directory,
                 record.request.trust_workspace,
+                record.submitted_by == "owner",
             )
             .await
             .context("start task session")?;

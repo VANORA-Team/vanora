@@ -51,15 +51,21 @@ async fn live_computer_use_controls_require_owner_opt_in() {
     ));
     let owner = RemoteServerClient::new(&url, OWNER_TOKEN).unwrap();
     let session = owner.create_session().await.unwrap();
+    let mut control = Socket::connect_computer_use(&owner, &session, false).await;
+    owner
+        .create_session_grant(&session, RemoteGrantPermission::View)
+        .await
+        .unwrap();
+    assert!(!control.desktop_restricted().await);
     let grant = owner
         .create_session_grant(&session, RemoteGrantPermission::Full)
         .await
         .unwrap();
     let guest = RemoteServerClient::new(&url, grant.bearer_token).unwrap();
+    assert!(control.desktop_restricted().await);
 
     let mut plain = Socket::connect(&owner, &session).await;
     let mut guest = Socket::connect_computer_use(&guest, &session, true).await;
-    let mut control = Socket::connect_computer_use(&owner, &session, false).await;
     let mut owner_preview = Socket::connect_computer_use(&owner, &session, true).await;
     let preview = owner_preview
         .receive("owner preview", |record| match record {
@@ -721,6 +727,26 @@ impl Socket {
             reader,
             buffered: VecDeque::new(),
         }
+    }
+
+    async fn desktop_restricted(&mut self) -> bool {
+        let id = "desktop-status";
+        self.writer
+            .send_computer_use(ComputerUseControlRequest::Status { id: id.to_owned() })
+            .await
+            .unwrap();
+        let response = self
+            .receive(id, |record| match record {
+                RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => {
+                    Some(response)
+                }
+                _ => None,
+            })
+            .await;
+        assert!(response.success, "{response:?}");
+        response.data.unwrap()["restrictedBySharing"]
+            .as_bool()
+            .unwrap()
     }
 
     async fn connect_after(client: &RemoteServerClient, session_id: &str, cursor: u64) -> Self {

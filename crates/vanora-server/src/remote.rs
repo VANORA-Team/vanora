@@ -726,6 +726,8 @@ async fn websocket_connection(
     });
 
     let (requests, request_receiver) = mpsc::channel::<SocketRpcRequest>(SOCKET_INBOUND_CAPACITY);
+    let paired_input_store =
+        matches!(principal, AuthenticatedPrincipal::Paired(_)).then(|| Arc::clone(&grants));
     let dispatch_task = tokio::spawn(dispatch_requests(
         request_receiver,
         session,
@@ -733,7 +735,11 @@ async fn websocket_connection(
         sessions,
         host_tasks,
         subscription_switches,
-        (host_coordination.cloned(), desktop_opt_in),
+        (
+            host_coordination.cloned(),
+            desktop_opt_in,
+            paired_input_store,
+        ),
     ));
     let grant_recheck_at = tokio::time::Instant::now() + grant_recheck_delay(&principal);
     let mut grant_recheck =
@@ -1003,9 +1009,10 @@ fn desktop_control_reply(
         );
     }
     let data = match request {
-        ComputerUseControlRequest::Status { .. } => {
-            serde_json::json!({"session": control.snapshot()})
-        }
+        ComputerUseControlRequest::Status { .. } => serde_json::json!({
+            "session": control.snapshot(),
+            "restrictedBySharing": !control.is_available(),
+        }),
         ComputerUseControlRequest::Stop { .. } => serde_json::json!({"stopped": control.stop()}),
     };
     RpcResponse::success(id, command, Some(data))
@@ -1018,7 +1025,11 @@ async fn dispatch_requests(
     sessions: SessionManager,
     host_tasks: crate::host_tasks::HostTasks,
     subscription_switches: mpsc::Sender<SubscriptionSwitch>,
-    (host_coordination, desktop_opt_in): (Option<HostCoordinationTicket>, bool),
+    (host_coordination, desktop_opt_in, paired_input_store): (
+        Option<HostCoordinationTicket>,
+        bool,
+        Option<Arc<SessionGrantStore>>,
+    ),
 ) {
     let mut replies = FuturesUnordered::new();
     loop {
@@ -1180,6 +1191,30 @@ async fn dispatch_requests(
             ),
             RpcInputRecord::InteractionResponse(_) => (None, "interaction_response".to_owned()),
         };
+        if let Some(grants) = paired_input_store.as_ref()
+            && can_influence_prompt(&record)
+        {
+            session.computer_use.disable_for_shared_session();
+            let grants = Arc::clone(grants);
+            let session_id = session.session_id();
+            if !matches!(
+                tokio::task::spawn_blocking(
+                    move || grants.record_desktop_shared_session(session_id)
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                let response = RpcOutputRecord::Response(RpcResponse::failure(
+                    id,
+                    command,
+                    "Could not record the shared session's desktop restrictions",
+                ));
+                if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        }
         if session.is_busy()
             && matches!(
                 &record,
@@ -1284,6 +1319,23 @@ fn host_task_rpc_allowed(record: &RpcInputRecord) -> bool {
                     | RpcCommand::ExportHtml { .. }
                     | RpcCommand::GetTeam { .. }
                     | RpcCommand::GetWorkflows { .. }
+            )
+    )
+}
+
+fn can_influence_prompt(record: &RpcInputRecord) -> bool {
+    matches!(
+        record,
+        RpcInputRecord::InteractionResponse(_)
+            | RpcInputRecord::Command(
+                RpcCommand::Prompt { .. }
+                    | RpcCommand::Steer { .. }
+                    | RpcCommand::FollowUp { .. }
+                    | RpcCommand::ReplyInteraction { .. }
+                    | RpcCommand::SetGoal { .. }
+                    | RpcCommand::SetPlan { .. }
+                    | RpcCommand::Bash { .. }
+                    | RpcCommand::NavigateTree { .. }
             )
     )
 }

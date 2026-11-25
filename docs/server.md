@@ -1504,7 +1504,8 @@ not emitted any cursor-bearing events. Treat cursor values as opaque. A
 An owner can attach the session WebSocket with `computerUse=true` to read the
 current desktop grant or stop desktop input. Send a raw `computer_use_status`
 or `computer_use_stop` record with a unique `id`. Status replies contain
-`data.session` with the current grant or `null`. Stop replies contain
+`data.session` with the current grant or `null`, and `data.restrictedBySharing`
+when shared session access restricts Computer Use. Stop replies contain
 `data.stopped` indicating whether the server found and revoked an active grant.
 Stop takes effect while a model tool call is in progress.
 
@@ -1514,6 +1515,11 @@ To receive live frames, also set `computerUsePreview=true`. The server sends
 stay out of session history, replay, and export. The connection stays bound to
 the attached session. Normal connections, paired-device credentials, and
 session grants have no desktop preview or control access.
+
+Creating a Full session grant or accepting a paired-device request that can
+change model input revokes active desktop control and disables Computer Use
+for that session. The server restores this restriction when it opens the session
+again. View grants and paired-device reads keep the existing desktop access.
 
 The remote TUI opens these connections on demand through `/computer status`,
 `/computer stop`, and `/computer preview`. The preview panel uses `Esc` to

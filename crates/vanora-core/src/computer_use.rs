@@ -128,6 +128,9 @@ impl ActiveDesktop {
 
 impl DesktopTool {
     pub(crate) fn for_workspace(root: &Path, control: ComputerUseControl) -> Result<Option<Self>> {
+        if !control.is_available() {
+            return Ok(None);
+        }
         let mut config = Config::load()?;
         if config.test_desktops.is_empty() && config.personal_desktop.is_none() {
             return Ok(None);
@@ -334,7 +337,12 @@ impl DesktopTool {
                 "This desktop is configured for observation only.",
             );
         }
-        let lease = self.control.begin();
+        let Some(lease) = self.control.begin() else {
+            return failure(
+                ErrorCode::PermissionDenied,
+                "Desktop access requires a private owner-controlled session.",
+            );
+        };
         let selection = if environment_id.is_none() {
             let Some(interaction) = interaction else {
                 return failure(
