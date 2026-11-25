@@ -203,6 +203,7 @@ pub(crate) struct App {
     /// model.
     pub(crate) last_routed_model: Option<String>,
     pub(crate) pending_images: Vec<RawImageContent>,
+    pub(crate) pending_image_previews: RefCell<PromptImagePreviews>,
     pub(crate) pending_image_source_bytes: usize,
     pub(crate) transcript: Transcript,
     pub(crate) status: String,
@@ -591,6 +592,7 @@ impl App {
             last_assistant_text: None,
             last_routed_model: None,
             pending_images: Vec::new(),
+            pending_image_previews: RefCell::default(),
             pending_image_source_bytes: 0,
             prompt,
             transcript,

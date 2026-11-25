@@ -41,13 +41,7 @@ pub(crate) fn render_image_preview_with_width(
             "[Image preview unavailable: invalid {safe_mime_type} data.]"
         ));
     };
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
-    reader.limits(limits);
-    let Ok(decoded) = reader.decode() else {
+    let Some(decoded) = decode_image_preview(&bytes, format) else {
         return preview_notice(format!(
             "[Image preview unavailable: could not decode {safe_mime_type}.]"
         ));
@@ -57,6 +51,24 @@ pub(crate) fn render_image_preview_with_width(
     let mut lines = vec![plain_row(format!(
         "Image preview · {safe_mime_type} · {source_width}×{source_height}"
     ))];
+    lines.extend(thumbnail_rows(&thumbnail));
+    // The builder closed every row with a reset and a newline, which opens a last empty row.
+    lines.push(text::line(Vec::new()));
+    lines
+}
+
+fn decode_image_preview(bytes: &[u8], format: ImageFormat) -> Option<image::DynamicImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+fn thumbnail_rows(thumbnail: &image::DynamicImage) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     for y in (0..thumbnail.height()).step_by(2) {
         let mut spans = Vec::with_capacity(thumbnail.width() as usize);
         for x in 0..thumbnail.width() {
@@ -71,9 +83,56 @@ pub(crate) fn render_image_preview_with_width(
         }
         lines.push(text::line(spans));
     }
-    // The builder closed every row with a reset and a newline, which opens a last empty row.
-    lines.push(text::line(Vec::new()));
     lines
+}
+
+/// Draft thumbnails are decoded once per attachment, even while the editor
+/// is redrawn for typing or streaming output.
+#[derive(Default)]
+pub(crate) struct PromptImagePreviews {
+    images: Vec<RawImageContent>,
+    thumbnails: Vec<Option<PromptImageThumbnail>>,
+}
+
+pub(crate) struct PromptImageThumbnail {
+    pub(crate) rows: Vec<Line<'static>>,
+    pub(crate) png: Arc<[u8]>,
+}
+
+impl PromptImageThumbnail {
+    fn from_image(image: &RawImageContent) -> Option<Self> {
+        let format = tool_image_format(image.mime_type())?;
+        let decoded = decode_image_preview(image.as_bytes(), format)?;
+        let raster = decoded.resize(96, 96, image::imageops::FilterType::Triangle);
+        let mut png = Cursor::new(Vec::new());
+        raster.write_to(&mut png, ImageFormat::Png).ok()?;
+        Some(Self {
+            rows: thumbnail_rows(&raster.thumbnail(6, 6)),
+            png: png.into_inner().into(),
+        })
+    }
+}
+
+impl PromptImagePreviews {
+    pub(crate) fn for_images(
+        &mut self,
+        images: &[RawImageContent],
+    ) -> &[Option<PromptImageThumbnail>] {
+        let common = self
+            .images
+            .iter()
+            .zip(images)
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.images.truncate(common);
+        self.thumbnails.truncate(common);
+        for image in &images[common..] {
+            self.thumbnails
+                .push(PromptImageThumbnail::from_image(image));
+            self.images.push(image.clone());
+        }
+        &self.thumbnails
+    }
 }
 
 /// A one-row preview notice followed by the empty row the builder's trailing newline painted.

@@ -10,14 +10,15 @@
 //! useful. A runtime query can be added later behind [`ImageProtocol`] without touching the frame
 //! code, which only asks whether the protocol is [`ImageProtocol::Off`].
 //!
-//! The encoder renders images from the cells an image preview paints: the frame already carries
-//! the pixels as half-block colours, so the placed image is exactly what the thumbnail showed,
-//! and a terminal that receives no sequence keeps the thumbnail cells it was drawn.
+//! The encoder can send a raster thumbnail or reconstruct one from half-block colours. A
+//! terminal that receives no sequence keeps the painted half-blocks.
 
 use std::{
+    borrow::Cow,
     collections::hash_map::DefaultHasher,
     env,
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -134,38 +135,46 @@ fn rgb(color: Option<Color>) -> Option<[u8; 3]> {
     }
 }
 
-/// One image preview a frame painted: the screen rectangle its thumbnail occupies and the cells
-/// it painted there, row-major.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ImagePixels {
+    /// One entry for each painted half-block, in row-major order.
+    Cells(Vec<PreviewCell>),
+    Png(Arc<[u8]>),
+}
+
+/// One image preview a frame painted and the screen rectangle it occupies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImagePlacement {
     /// The screen cells the thumbnail occupies, which is the rectangle the image fills.
     pub(crate) area: Rect,
-    /// `area.width * area.height` cells, one per painted half-block.
-    pub(crate) cells: Vec<PreviewCell>,
+    pub(crate) pixels: ImagePixels,
 }
 
 impl ImagePlacement {
-    /// An identity for the painted cells, so two frames that show the same preview agree on it.
+    /// An identity for the thumbnail at its current size, even if its position changes.
     fn digest(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.area.width.hash(&mut hasher);
         self.area.height.hash(&mut hasher);
-        self.cells.hash(&mut hasher);
+        self.pixels.hash(&mut hasher);
         hasher.finish()
     }
 
-    /// The image those cells paint, as PNG. It is what the thumbnail showed: two pixel rows per
-    /// terminal row, the last one halved when the thumbnail height was odd.
-    fn png(&self) -> Vec<u8> {
+    /// Encode half-blocks at two pixels per terminal row or reuse the PNG from a raster thumbnail.
+    pub(crate) fn png(&self) -> Cow<'_, [u8]> {
+        let cells = match &self.pixels {
+            ImagePixels::Cells(cells) => cells,
+            ImagePixels::Png(png) => return Cow::Borrowed(png),
+        };
         let columns = usize::from(self.area.width).max(1);
         let rows = usize::from(self.area.height).max(1);
         let last_row_has_bottom =
-            ((rows - 1) * columns..rows * columns).any(|index| self.cells[index].bottom.is_some());
+            ((rows - 1) * columns..rows * columns).any(|index| cells[index].bottom.is_some());
         let height = rows * 2 - usize::from(!last_row_has_bottom);
         let mut rgba = vec![0u8; columns * height * 4];
         for row in 0..rows {
             for column in 0..columns {
-                let cell = self.cells[row * columns + column];
+                let cell = cells[row * columns + column];
                 let top = (row * 2) * columns + column;
                 rgba[top * 4..top * 4 + 3].copy_from_slice(&cell.top);
                 rgba[top * 4 + 3] = u8::MAX;
@@ -187,7 +196,7 @@ impl ImagePlacement {
                 ExtendedColorType::Rgba8,
             )
             .expect("a PNG written into memory cannot fail");
-        png
+        Cow::Owned(png)
     }
 }
 
@@ -610,7 +619,10 @@ mod tests {
     }
 
     fn placement(area: Rect, cells: Vec<PreviewCell>) -> ImagePlacement {
-        ImagePlacement { area, cells }
+        ImagePlacement {
+            area,
+            pixels: ImagePixels::Cells(cells),
+        }
     }
 
     fn thumbnail(row: u8) -> ImagePlacement {

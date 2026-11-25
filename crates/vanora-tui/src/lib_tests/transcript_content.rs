@@ -1044,7 +1044,10 @@ fn a_capable_terminal_gets_the_thumbnail_rectangle_as_an_image_placement() {
         },
         "the placement covers the rows and columns the thumbnail painted"
     );
-    assert_eq!(images[0].cells.len(), 36 * 5);
+    assert!(matches!(
+        &images[0].pixels,
+        crate::image_protocol::ImagePixels::Cells(cells) if cells.len() == 36 * 5
+    ));
     for row in area.y..area.y + area.height {
         assert_eq!(
             row_symbols(&buffer, row),

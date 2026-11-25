@@ -572,7 +572,7 @@ pub(crate) fn draw_transcript_lines(
             }
             hits.images.push(ImagePlacement {
                 area,
-                cells: run.cells,
+                pixels: crate::image_protocol::ImagePixels::Cells(run.cells),
             });
             row += run.rows;
             continue;
@@ -906,13 +906,31 @@ pub(crate) fn draw(
     } else {
         0
     };
+    let spare_editor_rows = max_editor_content.saturating_sub(input_rows);
+    let has_attachments = editing_prompt && !app.pending_images.is_empty();
+    let attachment_label_rows =
+        usize::from(has_attachments && !app.prompt.is_empty() && spare_editor_rows > 0);
     let autocomplete_rows =
-        requested_autocomplete_rows.min(max_editor_content.saturating_sub(input_rows));
+        requested_autocomplete_rows.min(spare_editor_rows - attachment_label_rows);
+    let (attachment_previews, mut image_placements) = if has_attachments {
+        widgets::composer::attachment_previews(
+            app,
+            prompt_input_width,
+            spare_editor_rows - attachment_label_rows - autocomplete_rows,
+        )
+    } else {
+        if app.pending_images.is_empty() {
+            app.pending_image_previews.borrow_mut().for_images(&[]);
+        }
+        (Vec::new(), Vec::new())
+    };
     // The autocomplete menu grows below the input rows, the way Pi draws it under the editor. The
     // dock still owns those rows, so the editor and the menu move up together.
     let autocomplete_start_row = footer_start_row.saturating_sub(autocomplete_rows);
     let editor_content_start = autocomplete_start_row.saturating_sub(input_rows);
-    let band_row = editor_content_start.saturating_sub(band_rows);
+    let attachment_labels_row = editor_content_start.saturating_sub(attachment_label_rows);
+    let attachment_preview_start = attachment_labels_row.saturating_sub(attachment_previews.len());
+    let band_row = attachment_preview_start.saturating_sub(band_rows);
     let working_row = band_row.saturating_sub(working_rows);
     // The interaction panel owns rows above the working row, so an ask or a permission prompt
     // never takes the row the answer is typed on. It leaves the tab strip, one transcript row and
@@ -1179,7 +1197,7 @@ pub(crate) fn draw(
     };
     // The jump-to-latest label and the search box sit over the window, as in every conversation
     // view; see `conversation::finish_frame`.
-    let conversation = conversation::finish_frame(
+    let mut conversation = conversation::finish_frame(
         frame,
         app,
         hits,
@@ -1251,6 +1269,27 @@ pub(crate) fn draw(
         paint_line(frame, band_row, band.line);
     }
 
+    for (offset, line) in attachment_previews.iter().enumerate() {
+        paint_line_at(frame, attachment_preview_start + offset, editor_left, line);
+    }
+    if image_protocol.is_enabled() {
+        for placement in &mut image_placements {
+            placement.area.x += editor_left as u16;
+            placement.area.y += attachment_preview_start as u16;
+            for offset in 0..placement.area.height {
+                blank_preview_cells(frame, placement.area, offset);
+            }
+        }
+        conversation.images.extend(image_placements);
+    }
+    if attachment_label_rows != 0 {
+        paint_line_at(
+            frame,
+            attachment_labels_row,
+            editor_left,
+            &widgets::composer::attachment_labels(app, prompt_input_width, false),
+        );
+    }
     for row in 0..input_rows {
         paint_line(
             frame,
@@ -1264,7 +1303,15 @@ pub(crate) fn draw(
         match app.state {
             RunState::Editing | RunState::Running => prompt_layout.as_ref().map(|layout| {
                 let rows = if app.prompt.is_empty() && app.prompt_selection.is_none() {
-                    vec![widgets::composer::placeholder_row(app, prompt_input_width)]
+                    if has_attachments {
+                        vec![widgets::composer::attachment_labels(
+                            app,
+                            prompt_input_width,
+                            true,
+                        )]
+                    } else {
+                        vec![widgets::composer::placeholder_row(app, prompt_input_width)]
+                    }
                 } else {
                     let selection = app
                         .prompt_selection

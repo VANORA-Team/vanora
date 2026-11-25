@@ -6,6 +6,7 @@
 //! frozen copies of the strings they replaced.
 
 use ratatui::{
+    layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
 };
@@ -13,10 +14,86 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    AccessPanel, App, InteractionKind, PromptLayout, PromptSelection, RemoteAccess,
+    AccessPanel, App, ImagePlacement, InteractionKind, PromptLayout, PromptSelection, RemoteAccess,
     RemoteGrantPermission, RunState, display_width, highlight_selection_columns, keymap,
     prompt_selection_columns, sanitize_single_line, theme, thinking_theme_token, widgets::text,
 };
+
+/// Attachment labels are part of the editor presentation, independent of
+/// the text sent to the model.
+pub(crate) fn attachment_labels(app: &App, width: usize, cursor: bool) -> Line<'static> {
+    let labels = (1..=app.pending_images.len())
+        .map(|index| format!("[Image #{index}]"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let room = width.saturating_sub(usize::from(cursor));
+    let (labels, _) = crate::truncate_fragment_to_width(&labels, room);
+    let mut spans = vec![text::span(theme::fg("accent"), labels)];
+    if cursor {
+        spans.push(text::span(
+            theme::fg("text").add_modifier(Modifier::REVERSED),
+            " ",
+        ));
+    }
+    text::line(spans)
+}
+
+/// Paint one compact strip of bordered thumbnails. The placements are
+/// relative to the strip until the frame positions it above the prompt.
+pub(crate) fn attachment_previews(
+    app: &App,
+    width: usize,
+    max_rows: usize,
+) -> (Vec<Line<'static>>, Vec<ImagePlacement>) {
+    if !app.show_images || app.block_images || max_rows < 3 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut cache = app.pending_image_previews.borrow_mut();
+    let thumbnails = cache.for_images(&app.pending_images);
+    let mut rows = Vec::<Vec<Span<'static>>>::new();
+    let mut placements = Vec::new();
+    let mut column = 0;
+    for thumbnail in thumbnails.iter().flatten() {
+        let Some(first) = thumbnail.rows.first() else {
+            continue;
+        };
+        let height = thumbnail.rows.len();
+        let columns = first.spans.len();
+        if height + 2 > max_rows || column + columns + 2 > width {
+            continue;
+        }
+        let x = column;
+        let border = theme::fg("borderMuted");
+        rows.resize_with(rows.len().max(height + 2), Vec::new);
+        for (y, row) in rows.iter_mut().enumerate().take(height + 2) {
+            let previous_width: usize = row.iter().map(|span| display_width(&span.content)).sum();
+            if x > previous_width {
+                row.push(text::plain(" ".repeat(x - previous_width)));
+            }
+            if y == 0 || y == height + 1 {
+                let (left, right) = if y == 0 {
+                    ('┌', '┐')
+                } else {
+                    ('└', '┘')
+                };
+                row.push(text::span(
+                    border,
+                    format!("{left}{}{right}", "─".repeat(columns)),
+                ));
+            } else {
+                row.push(text::span(border, "│"));
+                row.extend(thumbnail.rows[y - 1].spans.iter().cloned());
+                row.push(text::span(border, "│"));
+            }
+        }
+        placements.push(ImagePlacement {
+            area: Rect::new((x + 1) as u16, 1, columns as u16, height as u16),
+            pixels: crate::image_protocol::ImagePixels::Png(thumbnail.png.clone()),
+        });
+        column += columns + 4;
+    }
+    (rows.into_iter().map(text::line).collect(), placements)
+}
 
 /// The gutter in front of the first prompt row: it hangs off the status band above the editor.
 const GUTTER_FIRST: &str = "╰─ ";

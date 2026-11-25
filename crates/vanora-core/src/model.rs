@@ -80,6 +80,11 @@ impl RawImageContent {
         &self.mime_type
     }
 
+    /// Original raster bytes, before normalization for a provider.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub(crate) fn limit_normalized_base64_group(&mut self, limit: usize) {
         self.normalized_base64_group_limit = Some(limit);
     }

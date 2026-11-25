@@ -4,6 +4,57 @@
 use super::*;
 
 #[test]
+fn draft_images_have_previews_and_labels_above_the_editor() {
+    init_test_theme();
+    let mut app = test_app();
+    app.show_images = true;
+    app.block_images = false;
+    let image =
+        RawImageContent::from_image_bytes(include_bytes!("../../tests/fixtures/preview.png"))
+            .expect("valid fixture");
+    app.pending_images.push(image.clone());
+    let (rows, drawn) = draw_rows(&app, &[], 80, 20);
+    let input_row = usize::from(drawn.editor_input.unwrap().first_row);
+    assert!(rows[input_row].contains("[Image #1]"), "{rows:?}");
+    assert!(
+        rows[..input_row].iter().any(|row| row.contains("│▀")),
+        "{rows:?}"
+    );
+    assert!(!rows[input_row].contains(widgets::composer::PLACEHOLDER));
+    assert!(app.expanded_prompt().is_empty());
+
+    app.pending_images.push(image);
+    app.set_prompt("Compare the two images.".to_owned());
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    let mut frame = terminal.get_frame();
+    let drawn = draw(&app, &[], 0, &mut frame, ImageProtocol::Kitty);
+    let input_row = usize::from(drawn.editor_input.unwrap().first_row);
+    let rows = frame_rows(frame.buffer_mut(), 80, 20);
+    assert!(
+        rows[input_row - 1].contains("[Image #1] [Image #2]"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[input_row].contains("Compare the two images."),
+        "{rows:?}"
+    );
+    assert_eq!(drawn.images.len(), 2);
+    assert!(
+        drawn
+            .images
+            .iter()
+            .all(|image| usize::from(image.area.bottom()) < input_row)
+    );
+    let native_preview = image::load_from_memory(&drawn.images[0].png()).unwrap();
+    assert!(native_preview.width() >= 40 && native_preview.height() >= 10);
+    assert_eq!(app.expanded_prompt(), "Compare the two images.");
+
+    assert!(app.clear_prompt_draft());
+    let (rows, _) = draw_rows(&app, &[], 80, 20);
+    assert!(rows.iter().all(|row| !row.contains("[Image #")), "{rows:?}");
+}
+
+#[test]
 fn the_info_pages_leave_the_welcome_block_to_the_transcript() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
