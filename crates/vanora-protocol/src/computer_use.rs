@@ -6,7 +6,9 @@ pub mod framing;
 pub use framing::MAX_RECORD_BYTES;
 
 /// Version negotiated on the desktop helper connection before any requests.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+/// The initial version uses frame invalidation alone to prevent repeat input.
+pub const LEGACY_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ACTIONS: usize = 8;
 pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 pub const MAX_BATCH_MS: u32 = 10_000;
@@ -396,6 +398,9 @@ pub enum HelperCommand {
     },
     Execute {
         request: Request,
+        /// A per-grant input batch ID, independent of the stdio request ID.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation_id: Option<u64>,
     },
     Cancel {
         desktop_session_id: String,
@@ -468,6 +473,16 @@ mod tests {
         assert!(from_value::<Action>(json!({"type": "move", "x": -1, "y": 20})).is_err());
         assert!(
             from_value::<Action>(json!({"type": "click", "x": 2, "y": 3, "display": 0})).is_err()
+        );
+        assert!(
+            from_value::<Request>(json!({
+                "action": "act",
+                "desktopSessionId": "desktop",
+                "frameId": "frame",
+                "actions": [{"type": "move", "x": 2, "y": 3}],
+                "operationId": 1
+            }))
+            .is_err()
         );
     }
 

@@ -117,9 +117,7 @@ impl ActiveDesktop {
             let transport = transport
                 .as_mut()
                 .context("The desktop session is closed.")?;
-            transport
-                .request(HelperCommand::Execute { request }, lease_cancel)
-                .await
+            transport.execute(request, lease_cancel).await
         })
         .await
     }

@@ -204,7 +204,7 @@ impl DesktopSession {
         reply
     }
 
-    fn validate_grant(&mut self) -> Result<(), Failure> {
+    pub(crate) fn validate_grant(&mut self) -> Result<(), Failure> {
         if self.is_closed() {
             return Ok(());
         }
