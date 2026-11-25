@@ -387,7 +387,7 @@ impl Runtime {
                 root: &self.tool_dir,
                 workspace: &state.tool_runtime.workspace,
                 command_executor: &state.tool_runtime.command_executor,
-                desktop_launch: None,
+                desktop: None,
                 permissions: &mut state.tool_runtime.permissions,
                 reviewer: Some(&reviewer),
                 interaction: None,

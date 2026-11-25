@@ -17,10 +17,9 @@ use self::{
     process::run_process, read::read_file, write::write_file,
 };
 use crate::{
-    AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, ConstrainedSampling,
-    DesktopLaunch, GoalState, InteractionClient, InteractionKind, InteractionResponse,
-    PermissionDecision, PermissionMode, PlanDecision, PromptBehavior, StrictSampling,
-    SubagentConfig, TodoState,
+    AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, ConstrainedSampling, GoalState,
+    InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
+    PlanDecision, PromptBehavior, StrictSampling, SubagentConfig, TodoState,
     html_preview::{self, PreviewPublisher},
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
@@ -792,7 +791,7 @@ pub(crate) struct ToolExecuteContext<'a, 'publisher, PG, PT, PP, EE, PC> {
     pub root: &'a Path,
     pub workspace: &'a ToolWorkspace,
     pub command_executor: &'a Arc<dyn ToolCommandExecutor>,
-    pub desktop_launch: Option<(&'a str, &'a DesktopLaunch, &'a CancellationToken)>,
+    pub desktop: Option<&'a crate::computer_use::DesktopTool>,
     pub permissions: &'a mut SessionPermissions,
     /// Foreground automatic reviewer; `None` falls back to human approval.
     pub reviewer: Option<&'a dyn AutoReviewer>,
@@ -837,7 +836,7 @@ where
         root,
         workspace,
         command_executor,
-        desktop_launch,
+        desktop,
         permissions,
         reviewer,
         interaction,
@@ -949,7 +948,14 @@ where
     *execution_started_at = Some(Instant::now());
     let call = authorized.call();
 
-    if call.name == "process" && call.input.get("desktopSessionId").is_some() {
+    if call.name == "process"
+        && call.input["action"].as_str() == Some("start")
+        && call.input.get("desktopSessionId").is_some()
+    {
+        let desktop_launch = match (desktop, call.input["desktopSessionId"].as_str()) {
+            (Some(desktop), Some(id)) => desktop.process_launch(id, cancellation).await,
+            _ => None,
+        };
         return match process::run_process_with_desktop(
             &call.input,
             root,

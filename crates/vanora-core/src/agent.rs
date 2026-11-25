@@ -2357,9 +2357,7 @@ async fn run_prompt_inner(
                         root: tool_dir,
                         workspace: tool_workspace,
                         command_executor,
-                        desktop_launch: desktop
-                            .as_ref()
-                            .and_then(crate::computer_use::DesktopTool::process_launch),
+                        desktop: desktop.as_ref(),
                         permissions,
                         reviewer,
                         interaction,

@@ -202,8 +202,14 @@ impl DesktopTool {
         )
     }
 
-    pub(crate) fn process_launch(&self) -> Option<(&str, &DesktopLaunch, &CancellationToken)> {
-        let active = self.active.as_ref().filter(|_| self.is_active())?;
+    pub(crate) async fn process_launch(
+        &self,
+        desktop_session_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Option<(&str, &DesktopLaunch, &CancellationToken)> {
+        let active = self.active.as_ref().filter(|active| {
+            active.lease.id == desktop_session_id && !active.lease.cancellation.is_cancelled()
+        })?;
         let session = active.lease.id.as_str();
         let environment = self
             .environments
@@ -212,24 +218,50 @@ impl DesktopTool {
         if !environment.control {
             return None;
         }
-        match launch {
-            DesktopLaunch::CurrentSession {} if !cfg!(target_os = "linux") => {
-                Some((session, launch, &active.lease.cancellation))
-            }
+        let supported = match launch {
+            DesktopLaunch::CurrentSession {} => !cfg!(target_os = "linux"),
             DesktopLaunch::X11 {
                 display,
                 xauthority,
                 ..
-            } if cfg!(target_os = "linux")
-                && display
-                    .strip_prefix(':')
-                    .is_some_and(|number| number.parse::<u16>().is_ok())
-                && xauthority.is_absolute() =>
-            {
-                Some((session, launch, &active.lease.cancellation))
+            } => {
+                cfg!(target_os = "linux")
+                    && display
+                        .strip_prefix(':')
+                        .is_some_and(|number| number.parse::<u16>().is_ok())
+                    && xauthority.is_absolute()
             }
-            _ => None,
+        };
+        if !supported {
+            return None;
         }
+        // A permission dialog may have outlasted the last successful desktop operation.
+        let status = timeout(
+            GRANT_CHECK_TIMEOUT,
+            active.request(
+                Request::Status {
+                    desktop_session_id: session.to_owned(),
+                },
+                cancellation,
+            ),
+        )
+        .await;
+        let authorized = match status {
+            Ok(Ok(HelperReply::Result {
+                result: Reply::Session { session: state, .. },
+            })) => {
+                state.desktop_session_id == session
+                    && state.access == Access::Control
+                    && state.scope == Scope::TestDesktop
+                    && matches!(state.state, SessionState::Active | SessionState::Paused)
+            }
+            _ => false,
+        };
+        if !authorized {
+            self.control.stop_lease(session);
+            return None;
+        }
+        Some((session, launch, &active.lease.cancellation))
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -784,46 +816,29 @@ mod tests {
     use vanora_protocol::computer_use::Frame;
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn backend_revocation_clears_an_idle_desktop_preview() -> Result<()> {
+    async fn closed_desktop_transport(lease: &ComputerUseLease) -> Result<Transport> {
         use vanora_protocol::computer_use::{
             Capabilities, HelperResponse, PROTOCOL_VERSION, SessionInfo,
         };
 
-        let control = ComputerUseControl::default();
-        let lease = control.begin().context("create desktop lease")?;
-        let mut session = SessionInfo {
-            desktop_session_id: lease.id.clone(),
-            state: SessionState::Active,
-            access: Access::Observe,
-            scope: Scope::TestDesktop,
-            target: None,
-            capabilities: Capabilities::default(),
-        };
-        lease.publish(&Reply::Session {
-            session: session.clone(),
-            frame: Some(Frame {
-                frame_id: "idle-frame".into(),
-                width: 1,
-                height: 1,
-                mime_type: "image/png".into(),
-                data: "fixture".into(),
-            }),
-        });
-        let mut previews = control.subscribe();
-        assert!(previews.borrow_and_update().is_some());
         let hello = serde_json::to_string(&HelperResponse {
             id: 1,
             reply: HelperReply::Hello {
                 version: PROTOCOL_VERSION,
             },
         })?;
-        session.state = SessionState::Closed;
         let revoked = serde_json::to_string(&HelperResponse {
             id: 2,
             reply: HelperReply::Result {
                 result: Reply::Session {
-                    session,
+                    session: SessionInfo {
+                        desktop_session_id: lease.id.clone(),
+                        state: SessionState::Closed,
+                        access: Access::Control,
+                        scope: Scope::TestDesktop,
+                        target: None,
+                        capabilities: Capabilities::default(),
+                    },
                     frame: None,
                 },
             },
@@ -844,14 +859,93 @@ while IFS= read -r ignored; do :; done
             hello.into(),
             revoked.into(),
         ];
+        Transport::start(Path::new("/bin/sh"), &args, &lease.cancellation).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backend_revocation_clears_an_idle_desktop_preview() -> Result<()> {
+        use vanora_protocol::computer_use::{Capabilities, SessionInfo};
+
+        let control = ComputerUseControl::default();
+        let lease = control.begin().context("create desktop lease")?;
+        lease.publish(&Reply::Session {
+            session: SessionInfo {
+                desktop_session_id: lease.id.clone(),
+                state: SessionState::Active,
+                access: Access::Control,
+                scope: Scope::TestDesktop,
+                target: None,
+                capabilities: Capabilities::default(),
+            },
+            frame: Some(Frame {
+                frame_id: "idle-frame".into(),
+                width: 1,
+                height: 1,
+                mime_type: "image/png".into(),
+                data: "fixture".into(),
+            }),
+        });
+        let mut previews = control.subscribe();
+        assert!(previews.borrow_and_update().is_some());
         let cancellation = lease.cancellation.clone();
-        let transport = Transport::start(Path::new("/bin/sh"), &args, &cancellation).await?;
+        let transport = closed_desktop_transport(&lease).await?;
         let active = ActiveDesktop::new(transport, lease, None, control.clone());
         timeout(Duration::from_secs(4), previews.changed()).await??;
         assert!(previews.borrow_and_update().is_none());
         assert!(cancellation.is_cancelled());
         assert!(control.snapshot().is_none());
         assert!(active.transport.lock().await.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_launch_rechecks_the_grant_before_using_the_desktop() -> Result<()> {
+        let control = ComputerUseControl::default();
+        let lease = control.begin().context("create desktop lease")?;
+        let id = lease.id.clone();
+        let transport = closed_desktop_transport(&lease).await?;
+        let cancellation = CancellationToken::new();
+        let launch = if cfg!(target_os = "linux") {
+            DesktopLaunch::X11 {
+                display: ":91".into(),
+                xauthority: "/tmp/fixture-Xauthority".into(),
+                accessibility_bus: None,
+            }
+        } else {
+            DesktopLaunch::CurrentSession {}
+        };
+        let desktop = DesktopTool {
+            environments: BTreeMap::from([(
+                "fixture".into(),
+                Environment {
+                    helper: "/bin/sh".into(),
+                    args: Vec::new(),
+                    workspace: "/tmp".into(),
+                    control: true,
+                    launch: Some(launch),
+                },
+            )]),
+            personal: None,
+            control: control.clone(),
+            active: Some(ActiveDesktop {
+                lease,
+                transport: Arc::new(Mutex::new(Some(transport))),
+                launch_environment: Some("fixture".into()),
+            }),
+            closed: None,
+        };
+        assert!(desktop.is_active());
+        assert!(
+            desktop
+                .process_launch("unrelated", &cancellation)
+                .await
+                .is_none()
+        );
+        assert!(desktop.is_active());
+        assert!(desktop.process_launch(&id, &cancellation).await.is_none());
+        assert!(!desktop.is_active());
         Ok(())
     }
 
