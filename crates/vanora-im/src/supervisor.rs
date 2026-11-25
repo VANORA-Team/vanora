@@ -8,19 +8,19 @@ use std::{
     time::Duration,
 };
 
+use crate::channel::{
+    ActionReply, AdapterRecord, BridgeRecord, Capabilities, HelloOk, MAX_RECORD_BYTES,
+    PROTOCOL_VERSION, RecordReader,
+    codec::write_record,
+    sdk::{DURABLE_INBOUND, InboundJournal},
+    validate_hello,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::{
     io::BufReader,
     process::Command,
     sync::{mpsc, oneshot, watch},
     time::{Instant, sleep, timeout},
-};
-use vanora_channel::{
-    ActionReply, AdapterRecord, BridgeRecord, Capabilities, HelloOk, MAX_RECORD_BYTES,
-    PROTOCOL_VERSION, RecordReader,
-    codec::write_record,
-    sdk::{DURABLE_INBOUND, InboundJournal},
-    validate_hello,
 };
 
 use crate::config::{ChannelConfig, ImConfig};

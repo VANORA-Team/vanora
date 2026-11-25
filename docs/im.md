@@ -11,11 +11,17 @@ chat platform ⇄ channel adapter ⇄ IM bridge ⇄ Vanora server ⇄ sessions
                 JSON lines)         vanora serve --im)
 ```
 
-The four adapters are compiled into the `vanora` executable. The bridge starts
-each one as a child process (`vanora channel <adapter>`) and speaks a
-platform-neutral protocol with it over standard input and output. The bridge
-itself is a client of the Vanora server and uses the same HTTP and WebSocket
-API as the TUI; see [Vanora server mode](server.md).
+The bridge starts each installed channel plugin as a child process and speaks
+a platform-neutral protocol over standard input and output. The bridge itself
+is a client of the Vanora server and uses the same HTTP and WebSocket API as the
+TUI. See [Vanora server mode](server.md).
+
+## Install a channel plugin
+
+Build and install the plugin for your platform before using the bridge. See
+the [channel plugin examples](../examples/plugins/im/README.md) for commands.
+If you already have a channel configured with `adapter`, keep its settings
+and install the matching binary on the machine running the bridge.
 
 ## Guided setup
 
@@ -122,8 +128,8 @@ Each channel entry:
 | Field | Meaning |
 | --- | --- |
 | `name` | Unique name used in logs and for the spool directory. |
-| `adapter` | A bundled adapter: `telegram`, `discord`, `feishu`, or `wecom`. |
-| `command` | Instead of `adapter`: the program and arguments of an external adapter. |
+| `adapter` | An installed plugin ID, such as `telegram`, `discord`, `feishu`, or `wecom`. IDs use lowercase ASCII letters, digits, and hyphens. |
+| `command` | Instead of `adapter`: the executable and arguments of a channel plugin. |
 | `env` | Extra environment variables for the adapter process. |
 | `enabled` | Default `true`. |
 | `inheritEnv` | Default `true`. Set `false` to give the adapter only `env` plus a minimal base environment. |
@@ -247,13 +253,20 @@ messages with text only.
 | `WECOM_API_BASE` | API origin, default `https://qyapi.weixin.qq.com`. |
 | `WECOM_INSTANCE` | Instance name, default `wecom`. |
 
-## External adapters
+## Writing a channel plugin
 
-A channel with `command` runs any program that speaks the channel protocol on
-standard input and output. The protocol, its capability declaration, and the
-adapter-side SDK are in the `vanora-channel` crate; `vanora-channel-echo` in
-`vanora-im` is a minimal adapter. Set `inheritEnv` to `false` for a
-third-party adapter that should not see the bridge's environment.
+A channel plugin can be any program that speaks the channel protocol on
+standard input and output. The protocol, capabilities, and Rust SDK are in
+`vanora_im::channel`. Rust plugins can depend on `vanora-im` with
+`default-features = false` to use the SDK by itself. The
+`vanora-channel-echo` binary in `vanora-im` is a minimal example.
+
+Install a binary named `vanora-channel-<id>` (`.exe` on Windows) in
+`~/.vanora/im/plugins/` or alongside the Vanora executable. The bridge
+looks in the user's plugin directory first. Set `adapter` to the ID, or use
+`command` to specify a different path or pass arguments. Set `inheritEnv` to
+`false` to give an adapter only its configured values and a minimal base
+environment.
 
 The SDK's `sdk::serve` runs the adapter loop once `AdapterSession` has done
 the handshake: an adapter implements `Platform::perform` for one action, and
@@ -281,5 +294,3 @@ checks every message it receives either way.
 - Answers stream by editing the posted message, paced by the limits the adapter
   declares. Platforms without editing get a placeholder and then the final
   answer.
-- Each standalone adapter binary (`vanora-channel-telegram` and so on) still
-  builds from its crate; `vanora channel <adapter>` runs the same code.

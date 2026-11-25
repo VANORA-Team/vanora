@@ -1,5 +1,19 @@
 [workspace]
-members = ["crates/vanora-channel", "crates/vanora-channel-discord", "crates/vanora-channel-feishu", "crates/vanora-channel-telegram", "crates/vanora-channel-wecom", "crates/vanora-cli", "crates/vanora-client", "crates/vanora-core", "crates/vanora-durable", "crates/vanora-im", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
+members = [
+    "crates/vanora-cli",
+    "crates/vanora-client",
+    "crates/vanora-core",
+    "crates/vanora-durable",
+    "crates/vanora-im",
+    "crates/vanora-protocol",
+    "crates/vanora-server",
+    "crates/vanora-session",
+    "crates/vanora-tui",
+    "examples/plugins/im/discord",
+    "examples/plugins/im/feishu",
+    "examples/plugins/im/telegram",
+    "examples/plugins/im/wecom",
+]
 default-members = ["crates/vanora-cli"]
 exclude = ["crates/vanora-sandbox", "crates/vanora-tui-sdk"]
 resolver = "3"

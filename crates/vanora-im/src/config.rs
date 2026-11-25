@@ -15,12 +15,7 @@ use url::Url;
 
 const DEFAULT_CONFIG_PATH: &str = "~/.vanora/im.json";
 const DEFAULT_STATE_PATH: &str = "~/.vanora/im/state.sqlite";
-
-/// Channel adapters built into the `vanora` executable.
-///
-/// A channel names one with `adapter` instead of `command`, and the bridge
-/// starts it as `vanora channel <adapter>` from the running executable.
-pub const BUNDLED_ADAPTERS: [&str; 4] = ["telegram", "discord", "feishu", "wecom"];
+const USER_PLUGIN_DIR: &str = "~/.vanora/im/plugins";
 
 /// Top-level bridge configuration.
 #[derive(Clone, Debug, Deserialize)]
@@ -60,7 +55,7 @@ pub struct ServerConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelConfig {
     pub name: String,
-    /// A bundled adapter from [`BUNDLED_ADAPTERS`]. Set this or `command`.
+    /// ID of an installed channel plugin. Set this or `command`.
     #[serde(default)]
     pub adapter: Option<String>,
     /// Program and arguments of an external adapter. The adapter speaks the
@@ -216,37 +211,23 @@ impl ChannelConfig {
                     self.name
                 )
             }
-            (Some(adapter), None) => {
-                if !BUNDLED_ADAPTERS.contains(&adapter.as_str()) {
-                    bail!(
-                        "channel {:?} names unknown adapter {adapter:?}; bundled adapters are {}",
-                        self.name,
-                        BUNDLED_ADAPTERS.join(", ")
-                    );
-                }
-            }
+            (Some(adapter), None) => validate_adapter_id(adapter).with_context(|| {
+                format!(
+                    "channel {:?} has an invalid adapter ID {adapter:?}",
+                    self.name
+                )
+            })?,
             (None, Some(program)) if !program.trim().is_empty() => {}
-            (None, _) => bail!(
-                "channel {:?} needs an `adapter` ({}) or a `command`",
-                self.name,
-                BUNDLED_ADAPTERS.join(", ")
-            ),
+            (None, _) => bail!("channel {:?} needs an `adapter` or a `command`", self.name),
         }
         Ok(())
     }
 
     /// The program and arguments that start this channel's adapter.
     ///
-    /// A bundled adapter runs from the current executable as
-    /// `<vanora> channel <adapter>`, so the bridge must run inside `vanora`.
     pub fn program(&self) -> Result<(OsString, Vec<OsString>)> {
         if let Some(adapter) = &self.adapter {
-            let executable = env::current_exe()
-                .context("locate the vanora executable that runs bundled adapters")?;
-            return Ok((
-                executable.into_os_string(),
-                vec!["channel".into(), adapter.into()],
-            ));
+            return Ok((adapter_program(adapter)?.into_os_string(), Vec::new()));
         }
         let (program, arguments) = self
             .command
@@ -257,6 +238,59 @@ impl ChannelConfig {
             arguments.iter().map(OsString::from).collect(),
         ))
     }
+}
+
+fn validate_adapter_id(adapter: &str) -> Result<()> {
+    if !adapter.split('-').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    }) {
+        bail!("use lowercase ASCII letters or digits, with hyphens between parts");
+    }
+    Ok(())
+}
+
+/// Find a channel plugin in the user's IM plugin directory or alongside Vanora.
+pub fn adapter_program(adapter: &str) -> Result<PathBuf> {
+    let executable = env::current_exe().context("locate the Vanora executable")?;
+    let install_dir = executable
+        .parent()
+        .context("locate the Vanora installation directory")?;
+    let user_dir = expand_home(Path::new(USER_PLUGIN_DIR));
+    find_adapter(
+        adapter,
+        user_dir
+            .is_absolute()
+            .then_some(user_dir.as_path())
+            .into_iter()
+            .chain(std::iter::once(install_dir)),
+    )
+}
+
+fn find_adapter<'a>(
+    adapter: &str,
+    directories: impl IntoIterator<Item = &'a Path>,
+) -> Result<PathBuf> {
+    validate_adapter_id(adapter)?;
+    // Resolve named plugins under known installation directories, independent
+    // of the working directory and PATH.
+    let basename = format!("vanora-channel-{adapter}{}", env::consts::EXE_SUFFIX);
+    for directory in directories {
+        let program = directory.join(&basename);
+        match fs::metadata(&program) {
+            Ok(metadata) if metadata.is_file() => return Ok(program),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error)
+                    .with_context(|| format!("inspect channel plugin {}", program.display()));
+            }
+            _ => {}
+        }
+    }
+    bail!(
+        "channel plugin {adapter:?} is missing; install {basename} in {USER_PLUGIN_DIR} or alongside Vanora"
+    )
 }
 
 /// Expand a leading `~/` using the current process home directory.
@@ -376,27 +410,44 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_can_name_a_bundled_adapter() {
+    fn a_channel_can_name_an_independently_installed_adapter() {
         let mut value = minimal();
-        value["channels"] = serde_json::json!([{ "name": "tg", "adapter": "telegram" }]);
-        let config = config(value).expect("bundled adapter");
-        let (program, arguments) = config.channels[0].program().expect("program");
-        assert_eq!(
-            PathBuf::from(program),
-            env::current_exe().expect("test executable")
+        value["channels"] = serde_json::json!([{ "name": "chat", "adapter": "custom-chat" }]);
+        config(value).expect("valid plugin ID");
+    }
+
+    #[test]
+    fn adapter_resolution_prefers_the_user_installation() {
+        let user = tempfile::tempdir().expect("user plugin installation");
+        let install = tempfile::tempdir().expect("shared plugin installation");
+        let directories = [user.path(), install.path()];
+        let basename = format!("vanora-channel-custom-chat{}", env::consts::EXE_SUFFIX);
+        let error = find_adapter("custom-chat", directories).expect_err("missing plugin");
+        assert!(
+            error
+                .to_string()
+                .contains("install vanora-channel-custom-chat")
         );
+        let shared_program = install.path().join(&basename);
+        fs::write(&shared_program, []).expect("install shared plugin");
         assert_eq!(
-            arguments,
-            vec![OsString::from("channel"), "telegram".into()]
+            find_adapter("custom-chat", directories).expect("resolve shared plugin"),
+            shared_program
+        );
+        let user_program = user.path().join(&basename);
+        fs::write(&user_program, []).expect("install user plugin");
+        assert_eq!(
+            find_adapter("custom-chat", directories).expect("resolve user plugin"),
+            user_program
         );
     }
 
     #[test]
-    fn a_channel_needs_exactly_one_known_adapter_or_command() {
+    fn a_channel_needs_exactly_one_adapter_or_command() {
         for (channel, message) in [
             (
-                serde_json::json!({ "name": "x", "adapter": "irc" }),
-                "unknown adapter",
+                serde_json::json!({ "name": "x", "adapter": "../telegram" }),
+                "invalid adapter ID",
             ),
             (
                 serde_json::json!({ "name": "x", "adapter": "telegram", "command": ["a"] }),

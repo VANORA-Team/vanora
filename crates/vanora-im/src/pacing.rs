@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
+use crate::channel::{BridgeRecord, Limits};
 use tokio::time::Instant;
-use vanora_channel::{BridgeRecord, Limits};
 
 const EDIT_WINDOW: Duration = Duration::from_secs(60);
 /// Per-message edit times older than this are forgotten.

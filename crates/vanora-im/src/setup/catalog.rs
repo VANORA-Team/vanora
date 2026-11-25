@@ -1,4 +1,4 @@
-//! What each bundled adapter needs, how a user gets it, and how to tell a
+//! What each supported adapter needs, how a user gets it, and how to tell a
 //! mistyped credential from a usable one before anything is sent anywhere.
 
 use std::{collections::BTreeMap, net::SocketAddr};
@@ -47,7 +47,7 @@ pub struct Callback {
 pub struct Platform {
     /// Stable key of the entry, also accepted by `/im <key>`.
     pub key: &'static str,
-    /// The bundled adapter that runs it.
+    /// The channel plugin ID.
     pub adapter: &'static str,
     pub name: &'static str,
     /// One line shown next to the name in the platform list.
@@ -509,13 +509,8 @@ mod tests {
     }
 
     #[test]
-    fn every_platform_runs_a_bundled_adapter() {
+    fn every_platform_provides_setup_instructions() {
         for platform in PLATFORMS {
-            assert!(
-                crate::BUNDLED_ADAPTERS.contains(&platform.adapter),
-                "{}",
-                platform.key
-            );
             assert!(!platform.steps.is_empty());
             assert!(platform.fields.iter().any(|field| field.required));
         }

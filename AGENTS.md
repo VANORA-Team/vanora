@@ -30,9 +30,8 @@ server mode, an IM bridge, and a sandboxed shell.
 | `crates/vanora-protocol` | Command and durable-run types shared across crates |
 | `crates/vanora-session` | Session snapshot, entry, and summary types |
 | `crates/vanora-durable` | Durable execution store, harness, and types |
-| `crates/vanora-im` | IM bridge that binds chat sessions to server sessions |
-| `crates/vanora-channel` | Channel adapter SDK and the line protocol |
-| `crates/vanora-channel-{telegram,discord,feishu,wecom}` | Per-platform adapters (each builds its own binary) |
+| `crates/vanora-im` | IM bridge, channel protocol, and adapter SDK |
+| `examples/plugins/im/` | Telegram, Discord, Feishu/Lark, and WeCom channel plugin examples |
 | `crates/vanora-sandbox` | Sandbox submodule |
 | `docs/` | User and architecture documentation per feature |
 | `examples/` | Example plugins and prompts |

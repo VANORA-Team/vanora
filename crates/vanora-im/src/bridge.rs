@@ -5,9 +5,9 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use crate::channel::{AdapterRecord, BridgeRecord};
 use anyhow::{Context, Result, bail};
 use tokio::{sync::mpsc, task::JoinHandle};
-use vanora_channel::{AdapterRecord, BridgeRecord};
 use vanora_client::RemoteServerClient;
 
 use crate::{
@@ -240,7 +240,7 @@ impl Bridge {
     }
 }
 
-fn record_sender(record: &AdapterRecord) -> Option<&vanora_channel::Sender> {
+fn record_sender(record: &AdapterRecord) -> Option<&crate::channel::Sender> {
     match record {
         AdapterRecord::Message(message) => Some(&message.sender),
         AdapterRecord::Action(action) => Some(&action.sender),
@@ -249,7 +249,7 @@ fn record_sender(record: &AdapterRecord) -> Option<&vanora_channel::Sender> {
 }
 
 /// The chat a persisted outbox action belongs to.
-fn recovered_chat(record: &BridgeRecord) -> Option<&vanora_channel::ChatRef> {
+fn recovered_chat(record: &BridgeRecord) -> Option<&crate::channel::ChatRef> {
     match record {
         BridgeRecord::Post(post) => Some(&post.chat),
         BridgeRecord::Edit(edit) => Some(&edit.chat),
@@ -258,7 +258,7 @@ fn recovered_chat(record: &BridgeRecord) -> Option<&vanora_channel::ChatRef> {
     }
 }
 
-fn record_chat(record: &AdapterRecord) -> Option<&vanora_channel::ChatRef> {
+fn record_chat(record: &AdapterRecord) -> Option<&crate::channel::ChatRef> {
     match record {
         AdapterRecord::Message(message) => Some(&message.chat),
         AdapterRecord::Action(action) => Some(&action.chat),

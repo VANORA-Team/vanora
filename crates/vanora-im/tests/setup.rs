@@ -1,5 +1,7 @@
 //! The setup wizard's backend against fake platform APIs and the echo adapter.
 
+#![cfg(feature = "bridge")]
+
 use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 
 use axum::{

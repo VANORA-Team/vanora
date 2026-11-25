@@ -7,11 +7,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::channel::BridgeRecord;
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
-use vanora_channel::BridgeRecord;
 use vanora_protocol::RpcCommand;
 
 /// How long an inbound event ID is remembered for redelivery suppression.
@@ -537,12 +537,12 @@ mod tests {
     }
 
     fn typing(id: &str) -> BridgeRecord {
-        BridgeRecord::Typing(vanora_channel::TypingAction {
+        BridgeRecord::Typing(crate::channel::TypingAction {
             id: id.to_owned(),
-            chat: vanora_channel::ChatRef {
+            chat: crate::channel::ChatRef {
                 id: "chat".to_owned(),
                 thread_id: None,
-                kind: vanora_channel::ChatKind::Dm,
+                kind: crate::channel::ChatKind::Dm,
                 title: None,
             },
         })

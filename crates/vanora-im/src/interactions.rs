@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use vanora_channel::{
+use crate::channel::{
     Button, ButtonStyle, ButtonsCapability, Capabilities, Document, measure_text,
 };
 use vanora_protocol::{InteractionKind, InteractionResponse, PermissionDecision, PlanDecision};
@@ -418,7 +418,7 @@ pub fn describe(kind: &InteractionKind) -> String {
                 ));
             }
             let full = serde_json::to_string_pretty(input).unwrap_or_default();
-            let length = measure_text(&full, vanora_channel::LengthUnit::Chars);
+            let length = measure_text(&full, crate::channel::LengthUnit::Chars);
             if length <= INPUT_PREVIEW_CHARS {
                 return format!("{heading}\n\n```json\n{full}\n```");
             }

@@ -333,6 +333,12 @@ impl ImSetupUi {
 
     fn start_check(&mut self) {
         let platform = self.platform();
+        if let Err(error) = vanora_im::config::adapter_program(platform.adapter) {
+            self.step = Step::CheckFailed {
+                message: sanitize_terminal_text(&format!("{error:#}")),
+            };
+            return;
+        }
         let values = self.values();
         let (sender, result) = oneshot::channel();
         tokio::spawn(async move {
@@ -350,7 +356,7 @@ impl ImSetupUi {
         if let Some(verified) = &self.verified {
             env.extend(verified.learned.clone());
         }
-        let (probe, state) = match Probe::bundled(platform.adapter, env) {
+        let (probe, state) = match Probe::adapter(platform.adapter, env) {
             Ok(probe) => (Some(probe), PairState::Starting),
             Err(error) => (
                 None,
@@ -582,9 +588,9 @@ fn apply_probe_event(ui: &mut ImSetupUi, event: ProbeEvent) {
         }
         ProbeEvent::Notice(notice) => {
             let level = match notice.level {
-                vanora_channel::NoticeLevel::Info => "info",
-                vanora_channel::NoticeLevel::Warn => "warning",
-                vanora_channel::NoticeLevel::Error => "error",
+                vanora_im::channel::NoticeLevel::Info => "info",
+                vanora_im::channel::NoticeLevel::Warn => "warning",
+                vanora_im::channel::NoticeLevel::Error => "error",
             };
             push_log(ui, format!("{level}: {}", notice.message));
         }
@@ -1778,15 +1784,15 @@ mod tests {
         );
 
         let message = |id: &str, text: &str| {
-            ProbeEvent::Message(Box::new(vanora_channel::MessageEvent {
+            ProbeEvent::Message(Box::new(vanora_im::channel::MessageEvent {
                 event_id: format!("event-{id}"),
-                chat: vanora_channel::ChatRef {
+                chat: vanora_im::channel::ChatRef {
                     id: "chat".into(),
                     thread_id: None,
-                    kind: vanora_channel::ChatKind::Dm,
+                    kind: vanora_im::channel::ChatKind::Dm,
                     title: None,
                 },
-                sender: vanora_channel::Sender {
+                sender: vanora_im::channel::Sender {
                     id: id.into(),
                     name: Some("Alice".into()),
                     is_bot: false,

@@ -2,7 +2,7 @@
 //!
 //! The steps, in the order the wizard takes them:
 //!
-//! 1. [`PLATFORMS`] says what each bundled adapter needs and how to get it.
+//! 1. [`PLATFORMS`] says what each supported adapter needs and how to get it.
 //! 2. [`check_field`] and [`check_values`] catch mistyped credentials while
 //!    they are entered.
 //! 3. [`verify`] asks the platform whether the credentials work, because an

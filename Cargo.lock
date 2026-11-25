@@ -4336,17 +4336,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vanora-channel"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "vanora-channel-discord"
 version = "0.1.0"
 dependencies = [
@@ -4359,7 +4348,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
- "vanora-channel",
+ "vanora-im",
 ]
 
 [[package]]
@@ -4376,7 +4365,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tokio",
- "vanora-channel",
+ "vanora-im",
 ]
 
 [[package]]
@@ -4390,7 +4379,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "vanora-channel",
+ "vanora-im",
 ]
 
 [[package]]
@@ -4407,7 +4396,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "tokio",
- "vanora-channel",
+ "vanora-im",
 ]
 
 [[package]]
@@ -4429,10 +4418,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
- "vanora-channel-discord",
- "vanora-channel-feishu",
- "vanora-channel-telegram",
- "vanora-channel-wecom",
  "vanora-client",
  "vanora-core",
  "vanora-im",
@@ -4536,7 +4521,6 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
- "vanora-channel",
  "vanora-client",
  "vanora-core",
  "vanora-protocol",
@@ -4610,7 +4594,6 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
- "vanora-channel",
  "vanora-client",
  "vanora-core",
  "vanora-im",

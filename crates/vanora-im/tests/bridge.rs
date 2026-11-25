@@ -1,5 +1,7 @@
 //! End-to-end bridge tests: real server, mock model, and the echo adapter.
 
+#![cfg(feature = "bridge")]
+
 use std::{
     collections::VecDeque,
     net::Ipv4Addr,
@@ -332,7 +334,7 @@ impl Harness {
         sender: &str,
         event_id: &str,
         text: &str,
-        attachments: Vec<vanora_channel::Attachment>,
+        attachments: Vec<vanora_im::channel::Attachment>,
     ) {
         let channel = self
             .bridge
@@ -343,16 +345,16 @@ impl Harness {
         self.bridge
             .ingest(vanora_im::InboundRecord {
                 channel: channel.name.clone(),
-                record: vanora_channel::AdapterRecord::Message(Box::new(
-                    vanora_channel::MessageEvent {
+                record: vanora_im::channel::AdapterRecord::Message(Box::new(
+                    vanora_im::channel::MessageEvent {
                         event_id: event_id.to_owned(),
-                        chat: vanora_channel::ChatRef {
+                        chat: vanora_im::channel::ChatRef {
                             id: "echo-chat".to_owned(),
                             thread_id: None,
-                            kind: vanora_channel::ChatKind::Dm,
+                            kind: vanora_im::channel::ChatKind::Dm,
                             title: None,
                         },
-                        sender: vanora_channel::Sender {
+                        sender: vanora_im::channel::Sender {
                             id: sender.to_owned(),
                             name: Some(sender.to_owned()),
                             is_bot: false,
@@ -382,25 +384,27 @@ impl Harness {
         self.bridge
             .ingest(vanora_im::InboundRecord {
                 channel: channel.name.clone(),
-                record: vanora_channel::AdapterRecord::Action(vanora_channel::ActionEvent {
-                    event_id: event_id.to_owned(),
-                    action_id: token.to_owned(),
-                    chat: vanora_channel::ChatRef {
-                        id: "echo-chat".to_owned(),
-                        thread_id: None,
-                        kind: vanora_channel::ChatKind::Dm,
-                        title: None,
+                record: vanora_im::channel::AdapterRecord::Action(
+                    vanora_im::channel::ActionEvent {
+                        event_id: event_id.to_owned(),
+                        action_id: token.to_owned(),
+                        chat: vanora_im::channel::ChatRef {
+                            id: "echo-chat".to_owned(),
+                            thread_id: None,
+                            kind: vanora_im::channel::ChatKind::Dm,
+                            title: None,
+                        },
+                        sender: vanora_im::channel::Sender {
+                            id: "owner".to_owned(),
+                            name: Some("Owner".to_owned()),
+                            is_bot: false,
+                            dm_chat: None,
+                        },
+                        message_id: None,
+                        value: token.to_owned(),
+                        timestamp_ms: 0,
                     },
-                    sender: vanora_channel::Sender {
-                        id: "owner".to_owned(),
-                        name: Some("Owner".to_owned()),
-                        is_bot: false,
-                        dm_chat: None,
-                    },
-                    message_id: None,
-                    value: token.to_owned(),
-                    timestamp_ms: 0,
-                }),
+                ),
             })
             .await
             .expect("ingest the button press");
@@ -603,8 +607,8 @@ async fn image_paths_outside_the_spool_are_not_read() {
         .route("/v1/chat/completions", post(slow_text_reply))
         .with_state(requests.clone());
     let mut harness = Harness::start(routes, PermissionMode::default()).await;
-    let attachment = vanora_channel::Attachment {
-        kind: vanora_channel::AttachmentKind::Image,
+    let attachment = vanora_im::channel::Attachment {
+        kind: vanora_im::channel::AttachmentKind::Image,
         name: "secret.png".to_owned(),
         mime: Some("image/png".to_owned()),
         size: 16,

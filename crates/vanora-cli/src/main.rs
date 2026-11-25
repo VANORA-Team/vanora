@@ -364,14 +364,9 @@ struct ImArgs {
 #[command(
     name = "vanora channel",
     version,
-    about = "Run a bundled IM channel adapter on standard input and output",
-    long_about = "Run a bundled IM channel adapter on standard input and output. \
-                  The IM bridge starts this for channels configured with \"adapter\"; \
-                  it is not meant to be run by hand."
+    about = "Run an installed IM channel plugin on standard input and output"
 )]
 struct ChannelArgs {
-    /// The adapter to run.
-    #[arg(value_parser = clap::builder::PossibleValuesParser::new(vanora_im::BUNDLED_ADAPTERS))]
     adapter: String,
 }
 
@@ -540,38 +535,6 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// A channel adapter compiled into the `vanora` executable.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BundledAdapter {
-    Telegram,
-    Discord,
-    Feishu,
-    Wecom,
-}
-
-impl BundledAdapter {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "telegram" => Some(Self::Telegram),
-            "discord" => Some(Self::Discord),
-            "feishu" => Some(Self::Feishu),
-            "wecom" => Some(Self::Wecom),
-            _ => None,
-        }
-    }
-
-    /// Speak the channel protocol on standard input and output until the
-    /// bridge closes the channel.
-    async fn run(self) -> Result<()> {
-        match self {
-            Self::Telegram => vanora_channel_telegram::run().await,
-            Self::Discord => vanora_channel_discord::run().await,
-            Self::Feishu => vanora_channel_feishu::run().await,
-            Self::Wecom => vanora_channel_wecom::run().await,
-        }
-    }
-}
-
 /// Stack for the thread that runs the CLI and for the runtime's worker and
 /// blocking threads: the 8 MiB main threads usually get on Linux and macOS.
 /// Windows gives its main thread only 1 MiB and Tokio gives its threads
@@ -671,20 +634,21 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
 
 async fn run_cli() -> Result<ExitCode> {
     let argv = env::args_os().collect::<Vec<_>>();
-    // Standard output belongs to the channel protocol here, so this runs
-    // before anything else could write to it.
+    // Older IM configurations may still call this launcher as a command.
     if argv.get(1).is_some_and(|argument| argument == "channel") {
-        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
-        let args =
-            ChannelArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
-        let adapter = BundledAdapter::from_name(&args.adapter)
-            .with_context(|| format!("unknown channel adapter {:?}", args.adapter))?;
-        // Boxed so the adapters' large futures do not grow this frame, which
-        // runs on the CLI thread's stack.
-        Box::pin(adapter.run()).await?;
-        return Ok(ExitCode::SUCCESS);
+        let args = ChannelArgs::parse_from(argv.into_iter().skip(1));
+        let program = vanora_im::config::adapter_program(&args.adapter)?;
+        let status = tokio::process::Command::new(&program)
+            .kill_on_drop(true)
+            .status()
+            .await
+            .with_context(|| format!("run channel plugin {}", program.display()))?;
+        return Ok(if status.success() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
-
     if argv.get(1).is_some_and(|argument| argument == "serve") {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
@@ -2768,20 +2732,6 @@ mod tests {
             build_interaction_response(&permission, "s"),
             InteractionResponse::Permission(PermissionDecision::AllowSession)
         );
-    }
-
-    #[test]
-    fn every_bundled_adapter_the_bridge_knows_runs_from_vanora() {
-        for name in vanora_im::BUNDLED_ADAPTERS {
-            assert!(
-                BundledAdapter::from_name(name).is_some(),
-                "`vanora channel {name}` is not wired up"
-            );
-        }
-        assert_eq!(BundledAdapter::from_name("irc"), None);
-        ChannelArgs::try_parse_from(["vanora channel", "irc"]).expect_err("unknown adapter");
-        let args = ChannelArgs::try_parse_from(["vanora channel", "wecom"]).expect("wecom");
-        assert_eq!(args.adapter, "wecom");
     }
 
     #[test]

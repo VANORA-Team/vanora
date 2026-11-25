@@ -10,8 +10,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::channel::sdk::INBOUND_JOURNAL_DIRECTORY;
 use tokio::task::JoinHandle;
-use vanora_channel::sdk::INBOUND_JOURNAL_DIRECTORY;
 
 /// How often the spool directory is pruned while the bridge runs.
 pub const PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);

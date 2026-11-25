@@ -54,10 +54,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 url.workspace = true
-vanora-channel-discord = { path = "../vanora-channel-discord" }
-vanora-channel-feishu = { path = "../vanora-channel-feishu" }
-vanora-channel-telegram = { path = "../vanora-channel-telegram" }
-vanora-channel-wecom = { path = "../vanora-channel-wecom" }
 vanora-core = { path = "../vanora-core", default-features = false }
 vanora-im = { path = "../vanora-im" }
 vanora-protocol = { path = "../vanora-protocol" }

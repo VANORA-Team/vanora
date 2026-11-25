@@ -7,6 +7,11 @@ use std::{
     time::Duration,
 };
 
+use crate::channel::{
+    ActionEvent, ActionOptions, ActionReply, AnswerAction, Attachment, AttachmentKind,
+    BridgeRecord, Capabilities, ChatKind, ChatRef, DeleteAction, Document, EditAction,
+    MessageEvent, PostAction, TypingAction,
+};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
@@ -16,11 +21,6 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 use uuid::Uuid;
-use vanora_channel::{
-    ActionEvent, ActionOptions, ActionReply, AnswerAction, Attachment, AttachmentKind,
-    BridgeRecord, Capabilities, ChatKind, ChatRef, DeleteAction, Document, EditAction,
-    MessageEvent, PostAction, TypingAction,
-};
 use vanora_client::{RemoteServerClient, RemoteSessionCoordinator, RemoteSessionUpdate};
 use vanora_protocol::{
     InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionResponse,
@@ -39,7 +39,7 @@ use crate::{
 
 /// Error code reported when an action reached the adapter but its result is
 /// unknown, so it was not sent again.
-pub const OUTCOME_UNKNOWN: &str = vanora_channel::error_code::OUTCOME_UNKNOWN;
+pub const OUTCOME_UNKNOWN: &str = crate::channel::error_code::OUTCOME_UNKNOWN;
 
 const RECENT_HISTORY_LIMIT: usize = 50;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -283,7 +283,7 @@ async fn run_outbound(
         };
         let outcome = if let Some(reason) = request.rejected {
             SendOutcome::Failed {
-                code: Some(vanora_channel::error_code::INVALID_REQUEST.to_owned()),
+                code: Some(crate::channel::error_code::INVALID_REQUEST.to_owned()),
                 error: reason,
             }
         } else if is_superseded(&request.record, &queue) {
@@ -370,7 +370,7 @@ pub fn recovery_plan(entries: Vec<OutboxEntry>) -> (Vec<BridgeRecord>, Vec<Strin
 async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> SendOutcome {
     let Some(action_id) = record.action_id().map(str::to_owned) else {
         return SendOutcome::Failed {
-            code: Some(vanora_channel::error_code::INVALID_REQUEST.to_owned()),
+            code: Some(crate::channel::error_code::INVALID_REQUEST.to_owned()),
             error: "bridge record has no action id".to_owned(),
         };
     };
@@ -687,13 +687,13 @@ impl BindingActor {
 
     async fn on_inbound(&mut self, record: InboundRecord) {
         match record.record {
-            vanora_channel::AdapterRecord::Message(message) => self.on_message(*message).await,
-            vanora_channel::AdapterRecord::Action(action) => self.on_action(action).await,
-            vanora_channel::AdapterRecord::Notice(notice) => eprintln!(
+            crate::channel::AdapterRecord::Message(message) => self.on_message(*message).await,
+            crate::channel::AdapterRecord::Action(action) => self.on_action(action).await,
+            crate::channel::AdapterRecord::Notice(notice) => eprintln!(
                 "vanora im: [{}] adapter {:?}: {}",
                 record.channel, notice.level, notice.message
             ),
-            vanora_channel::AdapterRecord::Hello(_) | vanora_channel::AdapterRecord::Reply(_) => {}
+            crate::channel::AdapterRecord::Hello(_) | crate::channel::AdapterRecord::Reply(_) => {}
         }
     }
 
@@ -1313,9 +1313,9 @@ impl BindingActor {
                     let fallback = matches!(
                         code.as_deref(),
                         Some(
-                            vanora_channel::error_code::EDIT_WINDOW_EXPIRED
-                                | vanora_channel::error_code::UNSUPPORTED
-                                | vanora_channel::error_code::PERMISSION_DENIED
+                            crate::channel::error_code::EDIT_WINDOW_EXPIRED
+                                | crate::channel::error_code::UNSUPPORTED
+                                | crate::channel::error_code::PERMISSION_DENIED
                         )
                     );
                     if fallback {
@@ -1974,7 +1974,7 @@ impl BindingActor {
         self.actions.insert(action_id.clone(), purpose);
         // A record that breaks the declared capabilities would only be
         // rejected by the adapter; fail it here through the same path.
-        let rejected = vanora_channel::validate_record(&record, &self.capabilities)
+        let rejected = crate::channel::validate_record(&record, &self.capabilities)
             .err()
             .map(|error| format!("{error:#}"));
         if let Some(reason) = &rejected {
@@ -2182,7 +2182,7 @@ fn truncate(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_channel::ChatKind;
+    use crate::channel::ChatKind;
 
     #[test]
     fn binding_keys_include_the_thread_and_hash_stably() {
@@ -2392,7 +2392,7 @@ mod tests {
 
     fn editable_capabilities() -> Capabilities {
         let mut capabilities = Capabilities::minimal(4096);
-        capabilities.edit = vanora_channel::EditCapability {
+        capabilities.edit = crate::channel::EditCapability {
             supported: true,
             min_interval_ms: 0,
             max_age_ms: None,
@@ -2455,9 +2455,9 @@ mod tests {
         let mut capabilities = editable_capabilities();
         capabilities
             .extensions
-            .insert(vanora_channel::sdk::DURABLE_INBOUND.into(), true.into());
+            .insert(crate::channel::sdk::DURABLE_INBOUND.into(), true.into());
         let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
-        let journal = vanora_channel::sdk::InboundJournal::open(directory.path(), "test")
+        let journal = crate::channel::sdk::InboundJournal::open(directory.path(), "test")
             .expect("open adapter journal");
         let (_sender, receiver) = mpsc::unbounded_channel();
         let (outbound, mut outgoing) = mpsc::unbounded_channel();

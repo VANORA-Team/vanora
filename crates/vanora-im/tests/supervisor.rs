@@ -1,3 +1,5 @@
+#![cfg(feature = "bridge")]
+
 use std::{collections::BTreeMap, time::Duration};
 
 use serde_json::json;
@@ -5,7 +7,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{sleep, timeout},
 };
-use vanora_channel::{
+use vanora_im::channel::{
     ActionOptions, AdapterRecord, BridgeRecord, Button, ButtonStyle, ChatKind, ChatRef, Document,
     PostAction,
 };
@@ -165,10 +167,6 @@ fn the_documented_example_configuration_is_valid() {
         config.server.is_none(),
         "the example runs inside the server"
     );
-    for channel in &config.channels {
-        let adapter = channel.adapter.as_deref().expect("bundled adapter");
-        assert!(vanora_im::BUNDLED_ADAPTERS.contains(&adapter));
-    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Ask the platform whether the credentials work, before an adapter runs.
 //!
-//! A bundled adapter completes its handshake before it contacts the platform,
+//! A channel adapter completes its handshake before it contacts the platform,
 //! so a running adapter proves nothing about its credentials. These checks call
 //! the same APIs the adapters use and turn the answer into advice.
 

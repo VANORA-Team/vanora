@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
+use crate::channel::{Button, Capabilities, Document, LengthUnit, measure_text};
 use serde_json::Value;
-use vanora_channel::{Button, Capabilities, Document, LengthUnit, measure_text};
 
 /// Shown as soon as a run starts on a platform that cannot edit messages.
 pub const PLACEHOLDER: &str = "…";
@@ -600,7 +600,7 @@ mod tests {
         Button {
             text: text.into(),
             value: value.into(),
-            style: vanora_channel::ButtonStyle::Default,
+            style: crate::channel::ButtonStyle::Default,
         }
     }
 
@@ -781,7 +781,7 @@ mod tests {
     fn buttons_are_attached_to_the_last_chunk_only() {
         let markdown = "first paragraph\n\nsecond paragraph";
         let mut capabilities = caps(18, LengthUnit::Chars);
-        capabilities.buttons = vanora_channel::ButtonsCapability {
+        capabilities.buttons = crate::channel::ButtonsCapability {
             supported: true,
             max_rows: 2,
             max_per_row: 2,

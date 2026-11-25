@@ -8,6 +8,11 @@
 
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
 
+use crate::channel::{
+    ActionOptions, AdapterNotice, AdapterRecord, BridgeRecord, ChatRef, Document, HelloOk,
+    MAX_RECORD_BYTES, MessageEvent, PROTOCOL_VERSION, PostAction, RecordReader,
+    codec::write_record, validate_hello,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -15,11 +20,6 @@ use tokio::{
     sync::mpsc,
     task::JoinHandle,
     time::timeout,
-};
-use vanora_channel::{
-    ActionOptions, AdapterNotice, AdapterRecord, BridgeRecord, ChatRef, Document, HelloOk,
-    MAX_RECORD_BYTES, MessageEvent, PROTOCOL_VERSION, PostAction, RecordReader,
-    codec::write_record, validate_hello,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,15 +53,10 @@ pub struct Probe {
 }
 
 impl Probe {
-    /// Run a bundled adapter from this executable, as the bridge does.
-    pub fn bundled(adapter: &str, env: BTreeMap<String, String>) -> Result<Self> {
-        let executable =
-            std::env::current_exe().context("locate the vanora executable that runs adapters")?;
-        Ok(Self::spawn(
-            executable.into_os_string(),
-            vec!["channel".into(), adapter.into()],
-            env,
-        ))
+    /// Run an installed channel plugin using the same resolution as the bridge.
+    pub fn adapter(adapter: &str, env: BTreeMap<String, String>) -> Result<Self> {
+        let program = crate::config::adapter_program(adapter)?;
+        Ok(Self::spawn(program.into_os_string(), Vec::new(), env))
     }
 
     /// Run `program` with `arguments` as an adapter, with `env` added to the
