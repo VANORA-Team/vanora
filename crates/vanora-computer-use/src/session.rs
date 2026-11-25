@@ -187,6 +187,20 @@ impl DesktopSession {
             Request::Observe { crop, .. } => Ok(Reply::Observation {
                 frame: self.observe(crop.as_ref())?,
             }),
+            Request::Accessibility { .. } => {
+                let target = self.target.as_ref().ok_or_else(|| {
+                    Failure::new(
+                        ErrorCode::TargetChanged,
+                        "Select a desktop target before reading its accessibility tree.",
+                    )
+                })?;
+                self.backend
+                    .accessibility(target, cancelled)
+                    .map(|tree| Reply::Accessibility {
+                        snapshot_id: Uuid::new_v4().to_string(),
+                        tree,
+                    })
+            }
             Request::Act {
                 frame_id,
                 actions,
@@ -858,6 +872,7 @@ fn fit_image(size: (u32, u32), limits: (u32, u32)) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc};
+    use vanora_protocol::computer_use::{AccessibilityNode, AccessibilityTree};
 
     use super::*;
     use crate::Button;
@@ -865,6 +880,7 @@ mod tests {
     #[derive(Default)]
     struct Calls {
         inputs: Vec<Point>,
+        accessibility_reads: Vec<String>,
         captures: usize,
         releases: usize,
         fail: Option<(usize, Delivery)>,
@@ -911,6 +927,26 @@ mod tests {
                     height: 100,
                     revision: 2,
                 },
+            })
+        }
+
+        fn accessibility(
+            &mut self,
+            target: &Target,
+            _: &AtomicBool,
+        ) -> Result<AccessibilityTree, Failure> {
+            self.calls
+                .borrow_mut()
+                .accessibility_reads
+                .push(target.id.clone());
+            Ok(AccessibilityTree {
+                nodes: vec![AccessibilityNode {
+                    depth: 0,
+                    role: "AXWindow".to_owned(),
+                    label: Some(target.title.clone()),
+                    text: None,
+                }],
+                truncated: false,
             })
         }
 
@@ -982,6 +1018,41 @@ mod tests {
             panic!("expected an opening frame");
         };
         (desktop, calls, frame)
+    }
+
+    #[test]
+    fn accessibility_reads_only_the_scoped_target_while_authorized() {
+        let (mut desktop, calls, _) = open(
+            Scope::Target {
+                target_id: "window".to_owned(),
+            },
+            Access::Observe,
+        );
+        let cancelled = AtomicBool::new(false);
+        let read = |id: &str| Request::Accessibility {
+            desktop_session_id: id.to_owned(),
+        };
+        assert!(matches!(
+            desktop.execute(read("outside-scope"), &cancelled),
+            Reply::Error { error } if error.code == ErrorCode::PermissionDenied
+        ));
+        let Reply::Accessibility { snapshot_id, tree } =
+            desktop.execute(read("desktop"), &cancelled)
+        else {
+            panic!("authorized observation must return the accessibility tree");
+        };
+        assert!(Uuid::parse_str(&snapshot_id).is_ok());
+        assert_eq!(tree.nodes[0].label.as_deref(), Some("Window"));
+
+        calls.borrow_mut().grant_revoked = true;
+        assert!(matches!(
+            desktop.execute(read("desktop"), &cancelled),
+            Reply::Error { error } if error.code == ErrorCode::SessionClosed
+        ));
+        let calls = calls.borrow();
+        assert_eq!(calls.accessibility_reads, ["window"]);
+        assert_eq!(calls.captures, 1);
+        assert!(calls.inputs.is_empty());
     }
 
     fn act(frame: &Frame, actions: Vec<Action>, observe_after: bool) -> Request {

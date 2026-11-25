@@ -17,6 +17,7 @@ use anyhow::Result;
 pub use helper::run_helper;
 use image::RgbaImage;
 pub use session::{BackendInputFailure, DesktopSession};
+use vanora_protocol::computer_use::{AccessibilityTree, ErrorCode, Failure};
 pub use vanora_protocol::computer_use::{
     Button, Capabilities, Modifier, Point, Target, TargetKind,
 };
@@ -83,6 +84,19 @@ pub trait Backend {
 
     fn targets(&mut self) -> Result<Vec<Target>>;
     fn capture(&mut self, target: &Target) -> Result<Capture>;
+
+    /// Read the accessibility subtree of the already authorized target.
+    fn accessibility(
+        &mut self,
+        _target: &Target,
+        _cancelled: &AtomicBool,
+    ) -> Result<AccessibilityTree, Failure> {
+        Err(Failure::new(
+            ErrorCode::CapabilityUnavailable,
+            "This desktop backend does not provide accessibility observations.",
+        ))
+    }
+
     fn perform(
         &mut self,
         target: &Target,

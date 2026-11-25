@@ -9,8 +9,9 @@ use tokio::{
     time::timeout,
 };
 use vanora_protocol::computer_use::{
-    ErrorCode, HelperCommand, HelperReply, HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION,
-    MAX_RECORD_BYTES, PROTOCOL_VERSION, Request, framing::FramedWriter,
+    ErrorCode, Failure, HelperCommand, HelperReply, HelperRequest, HelperResponse,
+    LEGACY_PROTOCOL_VERSION, MAX_RECORD_BYTES, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    Reply, Request, framing::FramedWriter,
 };
 
 use crate::{CancellationToken, DesktopLaunch};
@@ -142,7 +143,11 @@ impl Transport {
             next_operation_id: 1,
             protocol_version: PROTOCOL_VERSION,
         };
-        for version in [PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION] {
+        for version in [
+            PROTOCOL_VERSION,
+            OPERATION_ID_PROTOCOL_VERSION,
+            LEGACY_PROTOCOL_VERSION,
+        ] {
             let reply = transport
                 .request(HelperCommand::Hello { version }, cancellation)
                 .await?;
@@ -151,9 +156,10 @@ impl Transport {
                     transport.protocol_version = version;
                     return Ok(transport);
                 }
-                // A version-one helper rejects the first Hello without opening a grant.
+                // An older helper can decline newer versions before opening any grant.
                 HelperReply::Error { error }
-                    if version == PROTOCOL_VERSION && error.code == ErrorCode::InvalidRequest => {}
+                    if version > LEGACY_PROTOCOL_VERSION
+                        && error.code == ErrorCode::InvalidRequest => {}
                 _ => bail!("desktop helper rejected protocol version {version}"),
             }
         }
@@ -165,7 +171,17 @@ impl Transport {
         request: Request,
         cancellation: &CancellationToken,
     ) -> Result<HelperReply> {
-        let operation_id = if self.protocol_version == PROTOCOL_VERSION
+        if self.protocol_version < PROTOCOL_VERSION
+            && matches!(request, Request::Accessibility { .. })
+        {
+            return Ok(HelperReply::Error {
+                error: Failure::new(
+                    ErrorCode::CapabilityUnavailable,
+                    "This desktop helper does not support accessibility observations.",
+                ),
+            });
+        }
+        let operation_id = if self.protocol_version >= OPERATION_ID_PROTOCOL_VERSION
             && matches!(request, Request::Act { .. })
         {
             let id = self.next_operation_id;
@@ -196,7 +212,11 @@ impl Transport {
             HelperCommand::Hello { .. } => (ExpectedReply::Hello, None, HANDSHAKE_TIMEOUT),
             HelperCommand::AvailableTargets => (ExpectedReply::Targets, None, REQUEST_TIMEOUT),
             HelperCommand::Execute { request, .. } => (
-                ExpectedReply::Result,
+                if matches!(request, Request::Accessibility { .. }) {
+                    ExpectedReply::Accessibility
+                } else {
+                    ExpectedReply::Result
+                },
                 request.desktop_session_id().map(str::to_owned),
                 REQUEST_TIMEOUT,
             ),
@@ -273,6 +293,7 @@ enum ExpectedReply {
     Hello,
     Targets,
     Result,
+    Accessibility,
 }
 
 impl Connection {
@@ -296,14 +317,23 @@ impl Connection {
             response.id == id,
             "desktop helper response ID did not match the request"
         );
+        let expected_kind = match (expected, &response.reply) {
+            (_, HelperReply::Error { .. })
+            | (ExpectedReply::Hello, HelperReply::Hello { .. })
+            | (ExpectedReply::Targets, HelperReply::Targets { .. })
+            | (
+                ExpectedReply::Accessibility,
+                HelperReply::Result {
+                    result: Reply::Accessibility { .. } | Reply::Error { .. },
+                },
+            ) => true,
+            (ExpectedReply::Result, HelperReply::Result { result }) => {
+                !matches!(result, Reply::Accessibility { .. })
+            }
+            _ => false,
+        };
         ensure!(
-            matches!(
-                (expected, &response.reply),
-                (_, HelperReply::Error { .. })
-                    | (ExpectedReply::Hello, HelperReply::Hello { .. })
-                    | (ExpectedReply::Targets, HelperReply::Targets { .. })
-                    | (ExpectedReply::Result, HelperReply::Result { .. })
-            ),
+            expected_kind,
             "desktop helper returned the wrong reply kind"
         );
         Ok(response.reply)
@@ -499,12 +529,15 @@ mod tests {
                 "IFS= read -r latest\n\
                  printf '%s\\n' \"$latest\" > latest\n\
                  printf '%s\\n' '{\"id\":1,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
+                 IFS= read -r previous\n\
+                 printf '%s\\n' \"$previous\" > previous\n\
+                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
                  IFS= read -r legacy\n\
                  printf '%s\\n' \"$legacy\" > legacy\n\
-                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"hello\",\"version\":1}}'\n\
+                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"hello\",\"version\":1}}'\n\
                  IFS= read -r request\n\
                  printf '%s\\n' \"$request\" > request\n\
-                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
+                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -514,6 +547,7 @@ mod tests {
             ));
             for (file, version) in [
                 ("latest", PROTOCOL_VERSION),
+                ("previous", OPERATION_ID_PROTOCOL_VERSION),
                 ("legacy", LEGACY_PROTOCOL_VERSION),
             ] {
                 let bytes = fs::read(directory.path().join(file)).unwrap();
@@ -522,8 +556,35 @@ mod tests {
             }
             let bytes = fs::read(directory.path().join("request")).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(request["id"], 3);
+            assert_eq!(request["id"], 4);
             assert!(request["command"].get("operationId").is_none());
+        }
+
+        #[tokio::test]
+        async fn version_two_refuses_accessibility_and_preserves_operation_ids() {
+            let (directory, path) = helper_script(
+                "IFS= read -r newest\n\
+                 printf '%s\\n' '{\"id\":1,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
+                 IFS= read -r previous\n\
+                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"hello\",\"version\":2}}'\n\
+                 IFS= read -r request\n\
+                 printf '%s\\n' \"$request\" > request\n\
+                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
+            );
+            let token = CancellationToken::new();
+            let mut transport = start_fixture(&path, &token).await;
+            let accessibility = Request::Accessibility {
+                desktop_session_id: "desktop".into(),
+            };
+            assert!(matches!(
+                transport.execute(accessibility, &token).await.unwrap(),
+                HelperReply::Error { error } if error.code == ErrorCode::CapabilityUnavailable
+            ));
+            transport.execute(action(), &token).await.unwrap();
+            let bytes = fs::read(directory.path().join("request")).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["id"], 3);
+            assert_eq!(request["command"]["operationId"], 1);
         }
 
         #[tokio::test]

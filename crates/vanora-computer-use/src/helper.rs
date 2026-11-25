@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use vanora_protocol::computer_use::{
     ErrorCode, Failure, Grant, HelperCommand, HelperReply, HelperRequest, HelperResponse,
-    LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
+    LEGACY_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
     framing::{FramedReader, FramedWriter},
 };
 
@@ -155,7 +155,12 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
             match command {
                 HelperCommand::Hello { version }
                     if negotiated.is_none()
-                        && [PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION].contains(&version) =>
+                        && [
+                            PROTOCOL_VERSION,
+                            OPERATION_ID_PROTOCOL_VERSION,
+                            LEGACY_PROTOCOL_VERSION,
+                        ]
+                        .contains(&version) =>
                 {
                     negotiated = Some(version);
                     WorkCommand::Reply(HelperReply::Hello { version })
@@ -173,11 +178,19 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     "Negotiate the desktop helper protocol first.",
                 )),
                 HelperCommand::Execute {
+                    request: Request::Accessibility { .. },
+                    ..
+                } if negotiated != Some(PROTOCOL_VERSION) => WorkCommand::Reply(error(
+                    ErrorCode::CapabilityUnavailable,
+                    "Accessibility observations require desktop helper protocol version 3.",
+                )),
+                HelperCommand::Execute {
                     ref request,
                     operation_id,
                 } if operation_id == Some(0)
                     || operation_id.is_some()
-                        != (negotiated == Some(PROTOCOL_VERSION)
+                        != (negotiated
+                            .is_some_and(|version| version >= OPERATION_ID_PROTOCOL_VERSION)
                             && matches!(request, Request::Act { .. })) =>
                 {
                     WorkCommand::Reply(error(
@@ -639,6 +652,15 @@ mod tests {
         }
     }
 
+    fn accessibility() -> HelperCommand {
+        HelperCommand::Execute {
+            request: Request::Accessibility {
+                desktop_session_id: "desktop".to_owned(),
+            },
+            operation_id: None,
+        }
+    }
+
     fn successful_action(reply: &HelperReply) -> &str {
         let HelperReply::Result {
             result: Reply::Act { result },
@@ -801,7 +823,46 @@ mod tests {
             panic!("a reused frame must return a failed action");
         };
         assert_eq!(result.error.unwrap().code, ErrorCode::FrameStale);
+        connection.send(6, accessibility());
+        assert_error(connection.receive(6), ErrorCode::CapabilityUnavailable);
         assert_eq!(connection.started.try_iter().count(), 1);
+        connection.finish();
+    }
+
+    #[test]
+    fn version_two_keeps_exact_input_replay_and_declines_accessibility() {
+        let mut connection = TestConnection::start_with_input_blocked(false);
+        connection.hello_version(1, OPERATION_ID_PROTOCOL_VERSION);
+        let frame = connection.open(2);
+        connection.send(3, accessibility());
+        assert!(matches!(
+            connection.receive(3),
+            HelperReply::Error { error } if error.code == ErrorCode::CapabilityUnavailable
+        ));
+
+        connection.send(4, act(&frame, None, 0));
+        assert_error(connection.receive(4), ErrorCode::InvalidRequest);
+        let command = act(&frame, Some(1), 0);
+        connection.send(5, command.clone());
+        let result = connection.receive(5);
+        successful_action(&result);
+        connection.send(6, command);
+        assert_eq!(connection.receive(6), result);
+        assert_eq!(connection.started.try_iter().count(), 1);
+        connection.finish();
+    }
+
+    #[test]
+    fn latest_version_forwards_accessibility_to_the_selected_backend() {
+        let mut connection = TestConnection::start_with_input_blocked(false);
+        connection.hello(1);
+        connection.open(2);
+        connection.send(3, accessibility());
+        assert!(matches!(
+            connection.receive(3),
+            HelperReply::Result { result: Reply::Error { error } }
+                if error.code == ErrorCode::CapabilityUnavailable
+        ));
         connection.finish();
     }
 

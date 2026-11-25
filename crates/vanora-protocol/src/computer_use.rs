@@ -8,7 +8,9 @@ pub mod framing;
 pub use framing::MAX_RECORD_BYTES;
 
 /// Version negotiated on the desktop helper connection before any requests.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
+/// This version adds independent input operation IDs.
+pub const OPERATION_ID_PROTOCOL_VERSION: u32 = 2;
 /// The initial version uses frame invalidation alone to prevent repeat input.
 pub const LEGACY_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ACTIONS: usize = 8;
@@ -64,6 +66,9 @@ pub enum Request {
         desktop_session_id: String,
         crop: Option<Crop>,
     },
+    Accessibility {
+        desktop_session_id: String,
+    },
     Act {
         desktop_session_id: String,
         frame_id: String,
@@ -92,6 +97,7 @@ impl Request {
             | Self::Observe {
                 desktop_session_id, ..
             }
+            | Self::Accessibility { desktop_session_id }
             | Self::Act {
                 desktop_session_id, ..
             }
@@ -271,6 +277,36 @@ pub struct Frame {
     pub data: String,
 }
 
+/// Read-only accessibility data for the current desktop target.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccessibilityTree {
+    pub nodes: Vec<AccessibilityNode>,
+    pub truncated: bool,
+}
+
+impl fmt::Debug for AccessibilityTree {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AccessibilityTree")
+            .field("node_count", &self.nodes.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+/// A node in traversal order with bounded, optional application-provided text.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccessibilityNode {
+    pub depth: u32,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// Live image delivered only to a frontend authorized to view this desktop.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -374,6 +410,11 @@ pub enum Reply {
     Observation {
         frame: Frame,
     },
+    Accessibility {
+        #[serde(rename = "snapshotId")]
+        snapshot_id: String,
+        tree: AccessibilityTree,
+    },
     Act {
         result: ActResult,
     },
@@ -438,6 +479,35 @@ mod tests {
     use serde_json::{from_value, json, to_value};
 
     use super::*;
+
+    #[test]
+    fn accessibility_uses_a_distinct_and_strict_wire_shape() {
+        let request = json!({"action":"accessibility","desktopSessionId":"fixture"});
+        let decoded: Request = from_value(request.clone()).unwrap();
+        assert_eq!(decoded.desktop_session_id(), Some("fixture"));
+        assert_eq!(to_value(&decoded).unwrap(), request);
+        assert!(
+            from_value::<Request>(json!({
+                "action":"accessibility","desktopSessionId":"fixture","targetId":"outside-scope"
+            }))
+            .is_err()
+        );
+
+        let reply = json!({
+            "type":"accessibility",
+            "snapshotId":"fixture-snapshot",
+            "tree":{
+                "nodes":[{"depth":0,"role":"AXWindow","text":"private desktop text"}],
+                "truncated":false,
+            },
+        });
+        let decoded: Reply = from_value(reply.clone()).unwrap();
+        assert!(!format!("{decoded:?}").contains("private desktop text"));
+        assert_eq!(to_value(decoded).unwrap(), reply);
+        let mut injected = reply;
+        injected["tree"]["nodes"][0]["action"] = json!("press");
+        assert!(from_value::<Reply>(injected).is_err());
+    }
 
     #[test]
     fn tool_requests_use_documented_names_and_input_defaults() {
