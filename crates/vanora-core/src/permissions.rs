@@ -1690,7 +1690,7 @@ mod tests {
         );
         assert!(text.contains("sandbox_mode is `workspace-write`"), "{text}");
         assert!(
-            text.contains("run inside this sandbox without an approval prompt"),
+            text.contains("Calls that stay inside the sandbox run without asking"),
             "{text}"
         );
         assert!(text.contains("require_escalated"), "{text}");

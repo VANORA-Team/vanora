@@ -304,7 +304,7 @@ async fn model_reply(State(pause): State<FirstResponseGate>) -> impl IntoRespons
                 "type": "function",
                 "function": {
                     "name": "ask",
-                    "arguments": json!({ "question": QUESTION }).to_string(),
+                    "arguments": json!({ "question": QUESTION, "blocking": true }).to_string(),
                 },
             }] }),
             None,
