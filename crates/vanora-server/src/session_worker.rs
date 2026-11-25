@@ -659,6 +659,7 @@ pub(crate) async fn run_worker(
                             .host_coordination
                             .as_ref()
                             .is_some_and(HostCoordinationTicket::is_active),
+                        desktop_connection: request.desktop_connection,
                     }
                 }
                 RpcInputRecord::Command(RpcCommand::Compact {
@@ -738,7 +739,14 @@ pub(crate) async fn run_worker(
             &interaction_client
         };
         agent.set_interaction_client(interactive_client.clone());
-        let pending_compaction = run_session(RunSessionParams {
+        let desktop_connection = match &run {
+            RunInput::Prompt {
+                desktop_connection, ..
+            } => desktop_connection.clone(),
+            RunInput::GoalContinuation | RunInput::Background(_) => None,
+        };
+        let desktop_control = agent.computer_use_control();
+        let run = run_session(RunSessionParams {
             agent: &mut agent,
             queue: &queue,
             run,
@@ -752,8 +760,15 @@ pub(crate) async fn run_worker(
             shutdown: &mut shutdown,
             operation_gate: &operation_gate,
             model_snapshot: &model_snapshot,
-        })
-        .await;
+        });
+        let pending_compaction = match desktop_connection {
+            Some(connection) => {
+                desktop_control
+                    .with_remote_connection(connection, run)
+                    .await
+            }
+            None => run.await,
+        };
         model_snapshot.refresh_thinking_levels(&agent);
         if let Some(compaction) = pending_compaction {
             if *shutdown.borrow() {
@@ -1851,6 +1866,7 @@ enum RunInput {
         id: Option<String>,
         response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
         coordinate_hosts: bool,
+        desktop_connection: Option<CancellationToken>,
     },
     GoalContinuation,
     Background(String),

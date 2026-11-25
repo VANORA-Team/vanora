@@ -11,8 +11,9 @@ use serde::Deserialize;
 use std::{sync::Arc, sync::atomic::AtomicBool, sync::atomic::Ordering, time::Duration};
 use tokio::{sync::broadcast, sync::mpsc, sync::oneshot, sync::watch, time::Instant};
 use vanora_core::{
-    BackgroundSubagentSnapshot, BackgroundSubagentStatus, EntryId, MAX_BACKGROUND_SUBAGENT_TASKS,
-    MAX_SUBAGENT_TASKS, SessionForkPosition, SessionId, SubagentStepSnapshot,
+    BackgroundSubagentSnapshot, BackgroundSubagentStatus, CancellationToken, EntryId,
+    MAX_BACKGROUND_SUBAGENT_TASKS, MAX_SUBAGENT_TASKS, SessionForkPosition, SessionId,
+    SubagentStepSnapshot,
 };
 use vanora_protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
 use vanora_protocol::{
@@ -51,6 +52,21 @@ pub(crate) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 struct SocketRpcRequest {
     record: RpcInputRecord,
     request_id: Option<String>,
+}
+
+struct SocketDispatchAccess {
+    host_coordination: Option<HostCoordinationTicket>,
+    desktop_opt_in: bool,
+    paired_input_store: Option<Arc<SessionGrantStore>>,
+    desktop_connection: Option<CancellationToken>,
+}
+
+struct DesktopConnection(CancellationToken);
+
+impl Drop for DesktopConnection {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -490,6 +506,8 @@ async fn websocket_connection(
     options: SessionWebSocketQuery,
 ) {
     let computer_use = session.computer_use.clone();
+    let desktop_connection = matches!(principal, AuthenticatedPrincipal::Owner)
+        .then(|| DesktopConnection(CancellationToken::new()));
     let desktop_opt_in = options.computer_use;
     let mut desktop_preview = options.computer_use_preview.then(|| {
         let mut subscription = computer_use.subscribe();
@@ -735,11 +753,14 @@ async fn websocket_connection(
         sessions,
         host_tasks,
         subscription_switches,
-        (
-            host_coordination.cloned(),
+        SocketDispatchAccess {
+            host_coordination: host_coordination.cloned(),
             desktop_opt_in,
             paired_input_store,
-        ),
+            desktop_connection: desktop_connection
+                .as_ref()
+                .map(|connection| connection.0.clone()),
+        },
     ));
     let grant_recheck_at = tokio::time::Instant::now() + grant_recheck_delay(&principal);
     let mut grant_recheck =
@@ -910,6 +931,7 @@ async fn websocket_connection(
     }
 
     let revoked = connection_revoked.load(Ordering::SeqCst);
+    drop(desktop_connection);
     drop(requests);
     dispatch_task.abort();
     event_task.abort();
@@ -1025,12 +1047,14 @@ async fn dispatch_requests(
     sessions: SessionManager,
     host_tasks: crate::host_tasks::HostTasks,
     subscription_switches: mpsc::Sender<SubscriptionSwitch>,
-    (host_coordination, desktop_opt_in, paired_input_store): (
-        Option<HostCoordinationTicket>,
-        bool,
-        Option<Arc<SessionGrantStore>>,
-    ),
+    access: SocketDispatchAccess,
 ) {
+    let SocketDispatchAccess {
+        host_coordination,
+        desktop_opt_in,
+        paired_input_store,
+        desktop_connection,
+    } = access;
     let mut replies = FuturesUnordered::new();
     loop {
         let input = tokio::select! {
@@ -1293,8 +1317,14 @@ async fn dispatch_requests(
         // Enqueue in socket order so an immediate abort cannot overtake the
         // work it cancels. Await replies independently so a long request
         // cannot prevent the worker from receiving that abort or a read.
-        let reply =
-            enqueue_socket_request(&session, request_id, record, host_coordination.clone()).await;
+        let reply = enqueue_socket_request(
+            &session,
+            request_id,
+            record,
+            host_coordination.clone(),
+            desktop_connection.clone(),
+        )
+        .await;
         replies.push(resolve_socket_reply(reply, id, command));
     }
 }

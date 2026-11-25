@@ -125,7 +125,7 @@ impl ActiveDesktop {
 
 impl DesktopTool {
     pub(crate) fn for_workspace(root: &Path, control: ComputerUseControl) -> Result<Option<Self>> {
-        if !control.is_available() {
+        if !control.can_acquire_grant() {
             return Ok(None);
         }
         let path = crate::settings::user_settings_path()?.with_file_name(CONFIG_FILENAME);

@@ -4,7 +4,7 @@ use anyhow::Result;
 use sha2::Sha256;
 use std::{collections::HashMap, sync::Arc, sync::Mutex, time::Instant};
 use tokio::{sync::oneshot, sync::watch};
-use vanora_core::SessionId;
+use vanora_core::{CancellationToken, SessionId};
 use vanora_protocol::{RpcInputRecord, RpcOutputRecord, RpcResponse, serialized_json_size};
 
 use crate::rpc_request_store::{
@@ -352,6 +352,7 @@ pub(crate) async fn enqueue_socket_request(
     request_id: Option<String>,
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
+    desktop_connection: Option<CancellationToken>,
 ) -> Result<PendingSocketReply, String> {
     let Some(request_id) = request_id else {
         let permit = session
@@ -363,6 +364,7 @@ pub(crate) async fn enqueue_socket_request(
             permit,
             record,
             host_coordination,
+            desktop_connection,
         )));
     };
     let fingerprint = rpc_request_fingerprint(&record)?;
@@ -383,7 +385,12 @@ pub(crate) async fn enqueue_socket_request(
     tokio::spawn(async move {
         let pending = match ledger.claim(&request_id, fingerprint).await {
             Ok(RpcRequestClaim::New) => {
-                let worker_reply = enqueue_owned_worker_request(permit, record, host_coordination);
+                let worker_reply = enqueue_owned_worker_request(
+                    permit,
+                    record,
+                    host_coordination,
+                    desktop_connection,
+                );
                 let (response, reply) = oneshot::channel();
                 let _ = queued.send(Ok(PendingSocketReply::Worker(reply)));
                 // Finish the claim even if the socket drops its reply receiver.

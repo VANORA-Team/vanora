@@ -17,11 +17,12 @@ use vanora_core::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessio
 use vanora_core::workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle,
-    ComputerUseControl, EntryId, ImageContent, InteractionRequest, ModelConfig, ModelRecord,
-    ModelSpeed, PromptTemplates, RunConfig, SessionDefaults, SessionError, SessionForkPosition,
-    SessionForkSelectionError, SessionForkTarget, SessionId, SessionImport, SessionReadHandle,
-    SessionSnapshot, SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection,
-    VanoraSettings, configured_chat_models_with_config, select_session_fork_target,
+    CancellationToken, ComputerUseControl, EntryId, ImageContent, InteractionRequest, ModelConfig,
+    ModelRecord, ModelSpeed, PromptTemplates, RunConfig, SessionDefaults, SessionError,
+    SessionForkPosition, SessionForkSelectionError, SessionForkTarget, SessionId, SessionImport,
+    SessionReadHandle, SessionSnapshot, SessionStartConfig, SessionStore, SkillCatalog,
+    ThinkingSelection, VanoraSettings, configured_chat_models_with_config,
+    select_session_fork_target,
 };
 use vanora_protocol::{
     InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
@@ -336,6 +337,7 @@ pub(crate) struct WorkerRpcRequest {
     pub(crate) record: RpcInputRecord,
     pub(crate) response: oneshot::Sender<WorkerReply>,
     pub(crate) host_coordination: Option<HostCoordinationTicket>,
+    pub(crate) desktop_connection: Option<CancellationToken>,
 }
 
 impl WorkerRequest {
@@ -373,12 +375,14 @@ pub(crate) fn enqueue_worker_request(
     permit: mpsc::Permit<'_, WorkerRequest>,
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
+    desktop_connection: Option<CancellationToken>,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
     permit.send(WorkerRequest::Rpc(WorkerRpcRequest {
         record,
         response,
         host_coordination,
+        desktop_connection,
     }));
     reply
 }
@@ -389,12 +393,14 @@ pub(crate) fn enqueue_owned_worker_request(
     permit: mpsc::OwnedPermit<WorkerRequest>,
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
+    desktop_connection: Option<CancellationToken>,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
     permit.send(WorkerRequest::Rpc(WorkerRpcRequest {
         record,
         response,
         host_coordination,
+        desktop_connection,
     }));
     reply
 }
@@ -2545,7 +2551,7 @@ impl SessionHandle {
             .reserve()
             .await
             .context("session worker is no longer available")?;
-        receive_worker_reply(enqueue_worker_request(permit, record, None))
+        receive_worker_reply(enqueue_worker_request(permit, record, None, None))
             .await
             .map_err(anyhow::Error::msg)
     }

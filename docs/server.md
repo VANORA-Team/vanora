@@ -1523,6 +1523,12 @@ stay out of session history, replay, and export. The connection stays bound to
 the attached session. Normal connections, paired-device credentials, and
 session grants have no desktop preview or control access.
 
+A prompt submitted over an owner WebSocket keeps its desktop access for the
+lifetime of that connection. When that connection closes, the server releases
+the desktop and clears its preview. The prompt can continue using its other
+tools. Closing a separate preview connection leaves the submitting owner's
+desktop grant active.
+
 Creating a Full session grant or accepting a paired-device request that can
 change model input revokes active desktop control and disables Computer Use
 for that session. The server restores this restriction when it opens the session
