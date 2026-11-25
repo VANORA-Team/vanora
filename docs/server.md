@@ -1499,6 +1499,26 @@ reconnected client can detect a replacement worker even when the old stream had
 not emitted any cursor-bearing events. Treat cursor values as opaque. A
 `server_event_stream_ready` envelope announces the starting cursor.
 
+### Live Computer Use controls
+
+An owner can attach the session WebSocket with `computerUse=true` to read the
+current desktop grant or stop desktop input. Send a raw `computer_use_status`
+or `computer_use_stop` record with a unique `id`. Status replies contain
+`data.session` with the current grant or `null`. Stop replies contain
+`data.stopped` indicating whether the server found and revoked an active grant.
+Stop takes effect while a model tool call is in progress.
+
+To receive live frames, also set `computerUsePreview=true`. The server sends
+`computer_use_preview` records with `sessionId` and the latest `preview`, or
+`null` when the preview is cleared. These records carry no history cursor and
+stay out of session history, replay, and export. The connection stays bound to
+the attached session. Normal connections, paired-device credentials, and
+session grants have no desktop preview or control access.
+
+The remote TUI opens these connections on demand through `/computer status`,
+`/computer stop`, and `/computer preview`. The preview panel uses `Esc` to
+close and `S` to request a stop.
+
 ### WebSocket liveness
 
 The server and Rust `RemoteSessionCoordinator` send a WebSocket Ping after

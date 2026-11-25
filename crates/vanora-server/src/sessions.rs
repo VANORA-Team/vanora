@@ -16,12 +16,12 @@ use uuid::Uuid;
 use vanora_core::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
 use vanora_core::workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace};
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,
-    ImageContent, InteractionRequest, ModelConfig, ModelRecord, ModelSpeed, PromptTemplates,
-    RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionForkSelectionError,
-    SessionForkTarget, SessionId, SessionImport, SessionReadHandle, SessionSnapshot,
-    SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection, VanoraSettings,
-    configured_chat_models_with_config, select_session_fork_target,
+    AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle,
+    ComputerUseControl, EntryId, ImageContent, InteractionRequest, ModelConfig, ModelRecord,
+    ModelSpeed, PromptTemplates, RunConfig, SessionDefaults, SessionError, SessionForkPosition,
+    SessionForkSelectionError, SessionForkTarget, SessionId, SessionImport, SessionReadHandle,
+    SessionSnapshot, SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection,
+    VanoraSettings, configured_chat_models_with_config, select_session_fork_target,
 };
 use vanora_protocol::{
     InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
@@ -139,6 +139,7 @@ pub(crate) struct SessionWorker {
     queue: AgentQueueHandle,
     session_reader: SessionReadHandle,
     bash_control: BashControlHandle,
+    computer_use: ComputerUseControl,
     subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -151,6 +152,7 @@ impl SessionWorker {
         self.queue.clear_queue();
         self.queue.abort();
         self.bash_control.abort_bash();
+        self.computer_use.stop();
     }
 }
 
@@ -531,6 +533,7 @@ impl SessionSupervisor {
         let event_tx = SessionEventHub::new(persistence)?;
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let subagent_runs = agent.subscribe_subagent_runs();
+        let computer_use = agent.computer_use_control();
         let host_coordination = Arc::new(HostCoordinator::default());
         let handle = SessionHandle {
             session_id,
@@ -542,6 +545,7 @@ impl SessionSupervisor {
             queue: queue.clone(),
             session_reader: session_reader.clone(),
             subagent_runs: subagent_runs.clone(),
+            computer_use: computer_use.clone(),
             shutdown: shutdown_receiver.clone(),
         };
         let bash_control = agent.bash_control_handle();
@@ -569,6 +573,7 @@ impl SessionSupervisor {
                 queue,
                 session_reader,
                 bash_control,
+                computer_use,
                 subagent_runs,
                 shutdown,
                 task,
@@ -597,6 +602,7 @@ impl SessionSupervisor {
             queue: worker.queue.clone(),
             session_reader: worker.session_reader.clone(),
             subagent_runs: worker.subagent_runs.clone(),
+            computer_use: worker.computer_use.clone(),
             shutdown: worker.shutdown.subscribe(),
         })
     }
@@ -2299,6 +2305,7 @@ pub struct SessionHandle {
     queue: AgentQueueHandle,
     pub(crate) session_reader: SessionReadHandle,
     pub(crate) subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
+    pub(crate) computer_use: ComputerUseControl,
     pub(crate) shutdown: watch::Receiver<bool>,
 }
 

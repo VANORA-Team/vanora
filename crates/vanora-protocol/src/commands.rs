@@ -91,7 +91,12 @@ pub fn is_known_input_record_type(record_type: &str) -> bool {
 /// Whether a WebSocket input record type is understood: a JSONL input record
 /// or the idempotent request envelope.
 pub fn is_known_websocket_record_type(record_type: &str) -> bool {
-    record_type == RPC_REQUEST_RECORD_TYPE || is_known_input_record_type(record_type)
+    matches!(
+        record_type,
+        RPC_REQUEST_RECORD_TYPE
+            | crate::COMMAND_COMPUTER_USE_STATUS
+            | crate::COMMAND_COMPUTER_USE_STOP
+    ) || is_known_input_record_type(record_type)
 }
 
 /// The `id` and `type` of an input object whose type `is_known` rejects, so

@@ -1374,6 +1374,36 @@ pub enum RpcInputRecord {
 pub enum RpcWebSocketInput {
     Request(RpcRequestEnvelope),
     Record(RpcInputRecord),
+    ComputerUse(ComputerUseControlRequest),
+}
+
+pub const COMMAND_COMPUTER_USE_STATUS: &str = "computer_use_status";
+pub const COMMAND_COMPUTER_USE_STOP: &str = "computer_use_stop";
+pub const EVENT_COMPUTER_USE_PREVIEW: &str = "computer_use_preview";
+
+/// A live desktop operation for an opted-in owner connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum ComputerUseControlRequest {
+    #[serde(rename = "computer_use_status")]
+    Status { id: String },
+    #[serde(rename = "computer_use_stop")]
+    Stop { id: String },
+}
+
+impl ComputerUseControlRequest {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Status { id } | Self::Stop { id } => id,
+        }
+    }
+
+    pub fn command_name(&self) -> &'static str {
+        match self {
+            Self::Status { .. } => COMMAND_COMPUTER_USE_STATUS,
+            Self::Stop { .. } => COMMAND_COMPUTER_USE_STOP,
+        }
+    }
 }
 
 /// A message from the frontend resolving a pending core interaction.

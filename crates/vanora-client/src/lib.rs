@@ -237,6 +237,8 @@ pub struct RemoteServerClient {
     http: HttpClient,
     websocket_tls: Option<Arc<ClientConfig>>,
     host_coordination: bool,
+    computer_use: bool,
+    computer_use_preview: bool,
 }
 
 impl RemoteServerClient {
@@ -277,6 +279,8 @@ impl RemoteServerClient {
                 .context("build Vanora HTTP client")?,
             websocket_tls: None,
             host_coordination: false,
+            computer_use: false,
+            computer_use_preview: false,
         })
     }
 
@@ -709,6 +713,24 @@ impl RemoteServerClient {
         self
     }
 
+    /// Request live Computer Use controls on an owner session connection.
+    pub fn with_computer_use(mut self) -> Self {
+        self.computer_use = true;
+        self
+    }
+
+    /// Attach live desktop controls without taking over Host coordination.
+    pub async fn connect_computer_use(
+        &self,
+        session_id: &str,
+        preview: bool,
+    ) -> Result<RemoteSessionConnection> {
+        let mut client = self.clone().with_computer_use();
+        client.host_coordination = false;
+        client.computer_use_preview = preview;
+        client.connect_session(session_id).await
+    }
+
     /// Reconnect to a session and request events after its last received
     /// session-local cursor. `None` starts at the current live tail.
     pub async fn connect_session_after(
@@ -759,6 +781,16 @@ impl RemoteServerClient {
             websocket_url
                 .query_pairs_mut()
                 .append_pair("hostCoordination", "true");
+        }
+        if self.computer_use {
+            websocket_url
+                .query_pairs_mut()
+                .append_pair("computerUse", "true");
+        }
+        if self.computer_use_preview {
+            websocket_url
+                .query_pairs_mut()
+                .append_pair("computerUsePreview", "true");
         }
 
         let socket = self
@@ -1343,6 +1375,23 @@ async fn websocket_write(
 }
 
 impl RemoteSessionWriter {
+    /// Send a live, non-replayed Computer Use control request.
+    pub async fn send_computer_use(
+        &mut self,
+        request: vanora_protocol::ComputerUseControlRequest,
+    ) -> Result<()> {
+        let size = serialized_json_size(&request).context("measure Computer Use request")?;
+        if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+            bail!("Computer Use request exceeds the WebSocket message limit");
+        }
+        let record = serde_json::to_string(&request).context("serialize Computer Use request")?;
+        websocket_write(
+            self.socket.send(Message::Text(record.into())),
+            "send Computer Use request",
+        )
+        .await
+    }
+
     /// Serialize and send one protocol command or interaction response.
     pub async fn send_record(&mut self, record: RpcInputRecord) -> Result<()> {
         let size = serialized_record_size(&record)?;

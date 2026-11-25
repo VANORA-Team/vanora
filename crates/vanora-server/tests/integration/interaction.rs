@@ -16,8 +16,9 @@ use vanora_client::{
 };
 use vanora_core::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
 use vanora_protocol::{
-    COMMAND_REPLY_INTERACTION, InteractionKind, InteractionReplyStatus, InteractionRequestMessage,
-    InteractionResponse, InteractionResponseMessage, InteractionResponseType, PermissionDecision,
+    COMMAND_REPLY_INTERACTION, ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW,
+    InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionResponse,
+    InteractionResponseMessage, InteractionResponseType, PermissionDecision,
     ReplyInteractionResult, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
     host_task::{HostCoordinationRequest, HostCoordinationResponse},
 };
@@ -31,6 +32,83 @@ const FILE_NAME: &str = "approved.txt";
 const WAIT: Duration = Duration::from_secs(10);
 
 type ModelRequests = Arc<Mutex<Vec<Value>>>;
+
+#[tokio::test]
+async fn live_computer_use_controls_require_owner_opt_in() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let sessions = SessionManager::new(
+        SessionStore::project(directory.path()),
+        test_config(directory.path(), "gpt-5", ThinkingSelection::Unspecified),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve(
+        listener,
+        sessions.clone(),
+        DurableManager::open(directory.path().join("durable.sqlite")).unwrap(),
+        OWNER_TOKEN.to_owned(),
+        directory.path().join("grants.sqlite"),
+    ));
+    let owner = RemoteServerClient::new(&url, OWNER_TOKEN).unwrap();
+    let session = owner.create_session().await.unwrap();
+    let grant = owner
+        .create_session_grant(&session, RemoteGrantPermission::Full)
+        .await
+        .unwrap();
+    let guest = RemoteServerClient::new(&url, grant.bearer_token).unwrap();
+
+    let mut plain = Socket::connect(&owner, &session).await;
+    let mut guest = Socket::connect_computer_use(&guest, &session, true).await;
+    let mut control = Socket::connect_computer_use(&owner, &session, false).await;
+    let mut owner_preview = Socket::connect_computer_use(&owner, &session, true).await;
+    let preview = owner_preview
+        .receive("owner preview", |record| match record {
+            RpcOutputRecord::Event(event) if event["type"] == EVENT_COMPUTER_USE_PREVIEW => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(preview["sessionId"], session);
+    assert_eq!(preview["preview"], Value::Null);
+    assert!(preview.get("cursor").is_none());
+
+    for (connection, expected) in [
+        (&mut plain, false),
+        (&mut guest, false),
+        (&mut control, true),
+    ] {
+        let id = "desktop-stop";
+        connection
+            .writer
+            .send_computer_use(ComputerUseControlRequest::Stop { id: id.to_owned() })
+            .await
+            .unwrap();
+        let response = connection
+            .receive(id, |record| match record {
+                RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => {
+                    Some(response)
+                }
+                RpcOutputRecord::Event(event) if event["type"] == EVENT_COMPUTER_USE_PREVIEW => {
+                    panic!("unexpected preview on a control-only or unprivileged connection")
+                }
+                _ => None,
+            })
+            .await;
+        assert_eq!(response.success, expected, "{response:?}");
+        if expected {
+            assert_eq!(response.data, Some(json!({"stopped": false})));
+        }
+    }
+
+    plain.disconnect().await;
+    guest.disconnect().await;
+    control.disconnect().await;
+    owner_preview.disconnect().await;
+    server.abort();
+    let _ = server.await;
+    sessions.shutdown_workers().await.unwrap();
+}
 
 #[tokio::test]
 async fn host_coordination_hands_pending_requests_to_the_reconnected_owner() {
@@ -620,6 +698,23 @@ impl Socket {
             .connect_session(session_id)
             .await
             .expect("connect session")
+            .into_parts();
+        Self {
+            writer,
+            reader,
+            buffered: VecDeque::new(),
+        }
+    }
+
+    async fn connect_computer_use(
+        client: &RemoteServerClient,
+        session_id: &str,
+        preview: bool,
+    ) -> Self {
+        let (writer, reader) = client
+            .connect_computer_use(session_id, preview)
+            .await
+            .unwrap()
             .into_parts();
         Self {
             writer,
