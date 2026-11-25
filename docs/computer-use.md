@@ -1,0 +1,50 @@
+# Computer Use
+
+Vanora's `computer_use` tool lets an image-capable model inspect and operate a graphical test desktop or a desktop source selected by the user. It can verify the actual rendering of a native app, browser page, simulator, or terminal running a TUI. The desktop helper runs on the machine that owns the graphical session. [Design](computer-use-design.md)
+
+## Enable a test desktop
+
+Create `~/.vanora/computer-use.json` on the execution host. The user's configuration lists which test desktops are available to a workspace. The helper path, workspace, and any authority file are absolute paths. This example assumes an existing dedicated X11 display `:91` with a valid Xauthority file.
+
+```json
+{
+  "testDesktops": {
+    "gui-tests": {
+      "helper": "/path/to/vanora",
+      "args": ["computer-use", "helper"],
+      "workspace": "/path/to/project",
+      "control": true,
+      "launch": {
+        "kind": "x11",
+        "display": ":91",
+        "xauthority": "/path/to/test-display/Xauthority"
+      }
+    }
+  }
+}
+```
+
+`control` defaults to `false`. With control enabled, the model can open the desktop, use `process.start` with its returned `desktopSessionId`, and navigate the application by taking screenshots and sending actions. The helper and subprocess use the same configured X11 display and authority. On a dedicated macOS or Windows graphical test login, use `"launch": {"kind": "current_session"}` to launch the app in that login.
+
+A `process.start` launch still goes through command permission checks. If the configured shell sandbox keeps the test display socket or desktop out of reach, the launch requires an explicitly authorized command outside that shell sandbox. Run untrusted test projects in a dedicated test account or VM so this access remains within the test environment. When a grant ends, Vanora releases input and terminates still-running process sessions it started through that grant. [Shell sandbox](sandbox.md)
+
+## Share a local desktop source
+
+In the local TUI, add a `personalDesktop` entry to the same user configuration. Set its `helper`, `args`, `workspace`, and optional `control` fields as above. When the model requests the source, Vanora asks the user to authorize observation or control, then prompts for a target. Screen images are sent to the current model service. A single window can be shared for observation. Sending global mouse or keyboard input requires selecting a display.
+
+Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to inspect or revoke the current grant. Stopping is independent of the model's current call. The remote server offers live controls and preview on an explicitly opted-in owner connection. [Server desktop events](server.md)
+
+## Platform setup
+
+| Platform | Requirements |
+| --- | --- |
+| Linux X11 | A reachable local X11 display with Composite and XTEST. Xvfb can provide a dedicated test display. Run `vanora computer-use --display :91 status` to check capabilities in that display. |
+| Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Install GStreamer with `pipewiresrc` and `pngenc` for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
+| macOS | A macOS 14 or later graphical login and the signed `VanoraDesktop.app` beside `vanora`. Build it on a Mac with `bash crates/vanora-computer-use/src/macos/build-helper.sh /path/to/install`. Grant the helper Screen Recording and, for input, Accessibility in System Settings. |
+| Windows | An unlocked, interactive Windows desktop with Windows Graphics Capture. Input requires the target to permit normal input at the helper's integrity level. Run the helper in the same login session as the test application. |
+
+Run `vanora computer-use status` on the execution host to see the current backend's reported capture and input availability. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
+
+## Verification
+
+`cargo test -p vanora-protocol -p vanora-computer-use --locked` runs the protocol, session, framing, capture pipeline, and cancellation tests. The ignored Xvfb tests create private displays and exercise true window capture and input. The macOS helper's `smoke.sh` requires a graphical Mac login with the two capture and input permissions. On an unlocked Windows test VM, the ignored `captures_and_types_into_a_native_window` test verifies the native capture and input path in a fixture window.
