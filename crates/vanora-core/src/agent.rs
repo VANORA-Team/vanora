@@ -2007,7 +2007,8 @@ async fn run_prompt_inner(
                         | "ask"
                         | "web_fetch"
                         | "web_search"
-                ) || call.name.starts_with("mcp__")
+                ) && call.input.get("desktopSessionId").is_none()
+                    || call.name.starts_with("mcp__")
             });
         // The budget is checked before each tool execution, but the wrap-up
         // developer message waits until the turn's tool results exist.
@@ -2313,6 +2314,9 @@ async fn run_prompt_inner(
                         root: tool_dir,
                         workspace: tool_workspace,
                         command_executor,
+                        desktop_launch: desktop
+                            .as_ref()
+                            .and_then(crate::computer_use::DesktopTool::process_launch),
                         permissions,
                         reviewer,
                         interaction,

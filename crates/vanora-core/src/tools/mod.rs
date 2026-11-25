@@ -17,9 +17,10 @@ use self::{
     process::run_process, read::read_file, write::write_file,
 };
 use crate::{
-    AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, ConstrainedSampling, GoalState,
-    InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
-    PlanDecision, PromptBehavior, StrictSampling, SubagentConfig, TodoState,
+    AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, ConstrainedSampling,
+    DesktopLaunch, GoalState, InteractionClient, InteractionKind, InteractionResponse,
+    PermissionDecision, PermissionMode, PlanDecision, PromptBehavior, StrictSampling,
+    SubagentConfig, TodoState,
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     permissions::{
@@ -246,6 +247,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "action": {"type": "string", "enum": ["start", "read", "write", "terminate"]},
                     "command": {"type": "string", "description": shell.process_command_description()},
                     "sessionId": {"type": "string", "description": "ID returned by process start."},
+                    "desktopSessionId": {"type": "string", "description": "For start only. ID of an active, launch-enabled computer_use test desktop."},
                     "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
                     "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Short output collection window. Start defaults to 250 ms and read to 0 ms. Both cap the effective wait at 1000 ms."},
                     "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
@@ -783,6 +785,7 @@ pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
     pub root: &'a Path,
     pub workspace: &'a ToolWorkspace,
     pub command_executor: &'a Arc<dyn ToolCommandExecutor>,
+    pub desktop_launch: Option<(&'a str, &'a DesktopLaunch, &'a CancellationToken)>,
     pub permissions: &'a mut SessionPermissions,
     /// Foreground automatic reviewer; `None` falls back to human approval.
     pub reviewer: Option<&'a dyn AutoReviewer>,
@@ -826,6 +829,7 @@ where
         root,
         workspace,
         command_executor,
+        desktop_launch,
         permissions,
         reviewer,
         interaction,
@@ -935,6 +939,38 @@ where
     };
     *execution_started_at = Some(Instant::now());
     let call = authorized.call();
+
+    if call.name == "process" && call.input.get("desktopSessionId").is_some() {
+        return match process::run_process_with_desktop(
+            &call.input,
+            root,
+            command_executor.as_ref(),
+            desktop_launch,
+            cancellation,
+            &call.id,
+            emit_event,
+        )
+        .await
+        {
+            Ok(result) => {
+                if let Some((_, _, cancellation)) = desktop_launch
+                    && let Some(details) = &result.details
+                    && details["status"] == "running"
+                    && let Some(id) = details["sessionId"].as_str()
+                {
+                    let id = id.to_owned();
+                    let cancellation = cancellation.clone();
+                    let executor = Arc::clone(command_executor);
+                    tokio::spawn(async move {
+                        cancellation.cancelled().await;
+                        let _ = executor.terminate_session(&id).await;
+                    });
+                }
+                finalize_tool_result(result)
+            }
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        };
+    }
 
     if let Some(plugins) = plugins
         && plugins.tools().any(|tool| tool.name.as_str() == call.name)

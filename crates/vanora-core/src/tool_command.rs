@@ -121,6 +121,17 @@ pub struct ToolCommandSessionStart {
     pub sandbox_permissions: SandboxPermissions,
 }
 
+/// Settings supplied by the owner of a graphical test environment.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopLaunch {
+    CurrentSession {},
+    X11 {
+        display: String,
+        xauthority: PathBuf,
+    },
+}
+
 /// Status of a persistent command session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolCommandSessionStatus {
@@ -268,6 +279,20 @@ pub trait ToolCommandExecutor: Send + Sync {
         _request: ToolCommandSessionStart,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async { bail!("persistent command sessions are not supported by this executor") })
+    }
+
+    /// Start a process on a preauthorized graphical test desktop. Custom
+    /// executors must opt in explicitly because the application and helper must
+    /// share a display and login session.
+    fn start_session_with_desktop<'a>(
+        &'a self,
+        request: ToolCommandSessionStart,
+        desktop: Option<&'a DesktopLaunch>,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        if desktop.is_none() {
+            return self.start_session(request);
+        }
+        Box::pin(async { bail!("this command executor cannot launch on a test desktop") })
     }
 
     /// Read output produced since the previous read, waiting at most `wait`.
@@ -432,9 +457,17 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         &'a self,
         request: ToolCommandSessionStart,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        self.start_session_with_desktop(request, None)
+    }
+
+    fn start_session_with_desktop<'a>(
+        &'a self,
+        request: ToolCommandSessionStart,
+        desktop: Option<&'a DesktopLaunch>,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async move {
             if request.tty {
-                return self.start_pty_session(request).await;
+                return self.start_pty_session(request, desktop).await;
             }
             let (id, session, stdout, stderr, child, terminate_rx) = {
                 let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -451,6 +484,19 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
                 let id = format!("cmd-{}-{sequence}", std::process::id());
                 let mut command = shell_command(&request.command);
+                if let Some(DesktopLaunch::X11 {
+                    display,
+                    xauthority,
+                }) = desktop
+                {
+                    command
+                        .env("DISPLAY", display)
+                        .env("XAUTHORITY", xauthority);
+                    command
+                        .env_remove("WAYLAND_DISPLAY")
+                        .env_remove("WAYLAND_SOCKET")
+                        .env_remove("XDG_SESSION_TYPE");
+                }
                 command
                     .current_dir(local_path(&request.working_directory))
                     .stdin(Stdio::piped())
@@ -608,6 +654,7 @@ impl LocalToolCommandExecutor {
     async fn start_pty_session(
         &self,
         request: ToolCommandSessionStart,
+        desktop: Option<&DesktopLaunch>,
     ) -> Result<ToolCommandSessionSnapshot> {
         let (id, session, reader, child) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -627,6 +674,17 @@ impl LocalToolCommandExecutor {
                 .openpty(PtySize::default())
                 .context("open a pseudoterminal")?;
             let mut command = pty_command(&request.command);
+            if let Some(DesktopLaunch::X11 {
+                display,
+                xauthority,
+            }) = desktop
+            {
+                command.env("DISPLAY", display);
+                command.env("XAUTHORITY", xauthority);
+                command.env_remove("WAYLAND_DISPLAY");
+                command.env_remove("WAYLAND_SOCKET");
+                command.env_remove("XDG_SESSION_TYPE");
+            }
             command.cwd(local_path(&request.working_directory));
             let child = pair
                 .slave

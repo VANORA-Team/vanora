@@ -5,7 +5,7 @@ use super::{
     sandbox_permissions_arg, string_arg, truncation_details, tty_arg, validate_escalation,
 };
 use crate::{
-    AgentEvent, CancellationToken,
+    AgentEvent, CancellationToken, DesktopLaunch,
     tool_command::{
         ToolCommandExecutor, ToolCommandSessionSnapshot, ToolCommandSessionStart,
         ToolCommandSessionStatus,
@@ -50,6 +50,27 @@ pub(super) async fn run_process(
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
+    run_process_with_desktop(
+        input,
+        root,
+        executor,
+        None,
+        cancellation,
+        call_id,
+        emit_event,
+    )
+    .await
+}
+
+pub(super) async fn run_process_with_desktop(
+    input: &Value,
+    root: &Path,
+    executor: &dyn ToolCommandExecutor,
+    desktop: Option<(&str, &DesktopLaunch, &CancellationToken)>,
+    cancellation: &CancellationToken,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<ToolResult> {
     let action = string_arg(input, "action")?;
     match action {
         "start" => {
@@ -64,8 +85,20 @@ pub(super) async fn run_process(
                     "sandboxPermissions",
                     "justification",
                     "prefixRule",
+                    "desktopSessionId",
                 ],
             )?;
+            let desktop = if input.get("desktopSessionId").is_some() {
+                let desktop_session = string_arg(input, "desktopSessionId")?;
+                let (id, launch, lease) =
+                    desktop.context("no test desktop launch granted for this run")?;
+                if desktop_session != id {
+                    bail!("the requested test desktop is not active in this run");
+                }
+                Some((launch, lease))
+            } else {
+                None
+            };
             let command = string_arg(input, "command")?;
             let timeout = bash_timeout(input)?;
             let tty = tty_arg(input)?;
@@ -74,22 +107,25 @@ pub(super) async fn run_process(
             let working_directory = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
+                _ = desktop_cancelled(desktop) => bail!("Desktop launch grant was revoked"),
                 result = executor.working_directory(root) => result?,
             };
             let wait = process_wait(input, &START_WAIT)?;
             let snapshot = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
-                result = executor.start_session(ToolCommandSessionStart {
+                _ = desktop_cancelled(desktop) => bail!("Desktop launch grant was revoked"),
+                result = executor.start_session_with_desktop(ToolCommandSessionStart {
                     command: command.to_owned(),
                     working_directory,
                     initial_wait: wait,
                     timeout,
                     tty,
                     sandbox_permissions,
-                }) => result?,
+                }, desktop.map(|(launch, _)| launch)) => result?,
             };
-            if cancellation.is_cancelled() {
+            if cancellation.is_cancelled() || desktop.is_some_and(|(_, lease)| lease.is_cancelled())
+            {
                 let _ = executor.terminate_session(&snapshot.id).await;
                 bail!("Operation aborted");
             }
@@ -128,6 +164,14 @@ pub(super) async fn run_process(
             process_snapshot_result(snapshot, call_id, emit_event)
         }
         _ => bail!("process action must be `start`, `read`, `write`, or `terminate`"),
+    }
+}
+
+async fn desktop_cancelled(desktop: Option<(&DesktopLaunch, &CancellationToken)>) {
+    if let Some((_, lease)) = desktop {
+        lease.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -263,4 +307,56 @@ pub(super) fn format_process_snapshot(
         None => Value::Null,
     };
     (output, output_for_event, Some(details))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::LocalToolCommandExecutor;
+
+    #[tokio::test]
+    async fn desktop_launch_rechecks_revocation_and_applies_only_the_granted_display() -> Result<()>
+    {
+        let workspace = tempfile::tempdir()?;
+        let executor = LocalToolCommandExecutor::default();
+        let lease = CancellationToken::new();
+        let cancelled = CancellationToken::new();
+        let launch = DesktopLaunch::X11 {
+            display: ":91".to_owned(),
+            xauthority: workspace.path().join("Xauthority"),
+        };
+        let input = json!({
+            "action": "start",
+            "desktopSessionId": "granted",
+            "command": "printf '%s|%s' \"$DISPLAY\" \"$XAUTHORITY\""
+        });
+        let result = run_process_with_desktop(
+            &input,
+            workspace.path(),
+            &executor,
+            Some(("granted", &launch, &lease)),
+            &cancelled,
+            "launch",
+            &mut |_| Ok(()),
+        )
+        .await?;
+        assert!(result.content.contains(&format!(
+            ":91|{}",
+            workspace.path().join("Xauthority").display()
+        )));
+
+        lease.cancel();
+        let denied = run_process_with_desktop(
+            &input,
+            workspace.path(),
+            &executor,
+            Some(("granted", &launch, &lease)),
+            &cancelled,
+            "revoked",
+            &mut |_| Ok(()),
+        )
+        .await;
+        assert!(denied.is_err_and(|error| error.to_string().contains("grant was revoked")));
+        Ok(())
+    }
 }

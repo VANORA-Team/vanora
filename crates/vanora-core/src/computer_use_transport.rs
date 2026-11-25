@@ -13,7 +13,7 @@ use vanora_protocol::computer_use::{
     Request, framing::FramedWriter,
 };
 
-use crate::CancellationToken;
+use crate::{CancellationToken, DesktopLaunch};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -54,6 +54,15 @@ impl Transport {
         args: &[OsString],
         cancellation: &CancellationToken,
     ) -> Result<Self> {
+        Self::start_with_desktop(path, args, cancellation, None).await
+    }
+
+    pub(crate) async fn start_with_desktop(
+        path: &Path,
+        args: &[OsString],
+        cancellation: &CancellationToken,
+        desktop: Option<&DesktopLaunch>,
+    ) -> Result<Self> {
         ensure!(!cancellation.is_cancelled(), "cancelled");
         ensure!(path.is_absolute(), "desktop helper path must be absolute");
         let executable = path
@@ -62,7 +71,45 @@ impl Transport {
         let directory = executable
             .parent()
             .context("desktop helper must be a file")?;
-        let mut child = Command::new(&executable)
+        let mut helper = Command::new(&executable);
+        if let Some(DesktopLaunch::X11 {
+            display,
+            xauthority,
+        }) = desktop
+        {
+            ensure!(
+                display
+                    .strip_prefix(':')
+                    .is_some_and(|id| id.parse::<u16>().is_ok())
+                    && xauthority.is_absolute(),
+                "invalid X11 test desktop display or authority file"
+            );
+            for (index, argument) in args.iter().enumerate() {
+                if argument == "--display" {
+                    ensure!(
+                        args.get(index + 1)
+                            .is_some_and(|arg| arg == display.as_str()),
+                        "helper display does not match the configured test desktop"
+                    );
+                }
+                if let Some(value) = argument
+                    .to_str()
+                    .and_then(|arg| arg.strip_prefix("--display="))
+                {
+                    ensure!(
+                        value == display,
+                        "helper display does not match the configured test desktop"
+                    );
+                }
+            }
+            helper
+                .env("DISPLAY", display)
+                .env("XAUTHORITY", xauthority)
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .env_remove("XDG_SESSION_TYPE");
+        }
+        let mut child = helper
             .args(args)
             .current_dir(directory)
             .stdin(Stdio::piped())

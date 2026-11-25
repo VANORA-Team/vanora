@@ -36,8 +36,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     tool_command::{
-        SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor, ToolCommandFuture,
-        ToolCommandOutput, ToolCommandOutputCallback, ToolCommandRequest,
+        DesktopLaunch, SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor,
+        ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback, ToolCommandRequest,
         ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
     },
     tool_fs::ToolPath,
@@ -495,6 +495,24 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 .await;
             guard.armed = false;
             Ok(snapshot)
+        })
+    }
+
+    fn start_session_with_desktop<'a>(
+        &'a self,
+        request: ToolCommandSessionStart,
+        desktop: Option<&'a DesktopLaunch>,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        if desktop.is_none() {
+            return self.start_session(request);
+        }
+        if request.sandbox_permissions == SandboxPermissions::RequireEscalated {
+            return self.local.start_session_with_desktop(request, desktop);
+        }
+        Box::pin(async {
+            bail!(
+                "this sandbox cannot connect to the configured test desktop; an explicitly approved desktop launch is required"
+            )
         })
     }
 

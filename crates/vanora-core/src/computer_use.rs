@@ -20,8 +20,8 @@ use vanora_protocol::computer_use::{
 };
 
 use crate::{
-    CancellationToken, ComputerUseControl, InteractionClient, InteractionKind, InteractionResponse,
-    PermissionDecision,
+    CancellationToken, ComputerUseControl, DesktopLaunch, InteractionClient, InteractionKind,
+    InteractionResponse, PermissionDecision,
     computer_use_control::ComputerUseLease,
     computer_use_transport::Transport,
     model::{PiAssistantContent, PiImageContent, ToolCall, ToolSpec},
@@ -48,6 +48,7 @@ struct Environment {
     workspace: PathBuf,
     #[serde(default)]
     control: bool,
+    launch: Option<DesktopLaunch>,
 }
 
 impl Config {
@@ -81,10 +82,15 @@ pub(crate) struct DesktopTool {
 struct ActiveDesktop {
     lease: ComputerUseLease,
     transport: Arc<Mutex<Option<Transport>>>,
+    launch_environment: Option<String>,
 }
 
 impl ActiveDesktop {
-    fn new(transport: Transport, lease: ComputerUseLease) -> Self {
+    fn new(
+        transport: Transport,
+        lease: ComputerUseLease,
+        launch_environment: Option<String>,
+    ) -> Self {
         let transport = Arc::new(Mutex::new(Some(transport)));
         let close = Arc::downgrade(&transport);
         let cancellation = lease.cancellation.clone();
@@ -94,7 +100,11 @@ impl ActiveDesktop {
                 transport.lock().await.take();
             }
         });
-        Self { lease, transport }
+        Self {
+            lease,
+            transport,
+            launch_environment,
+        }
     }
 }
 
@@ -127,6 +137,35 @@ impl DesktopTool {
             self.environments.keys().map(String::as_str).collect(),
             self.personal.is_some(),
         )
+    }
+
+    pub(crate) fn process_launch(&self) -> Option<(&str, &DesktopLaunch, &CancellationToken)> {
+        let active = self.active.as_ref().filter(|_| self.is_active())?;
+        let session = active.lease.id.as_str();
+        let environment = self
+            .environments
+            .get(active.launch_environment.as_deref()?)?;
+        let launch = environment.launch.as_ref()?;
+        if !environment.control {
+            return None;
+        }
+        match launch {
+            DesktopLaunch::CurrentSession {} if !cfg!(target_os = "linux") => {
+                Some((session, launch, &active.lease.cancellation))
+            }
+            DesktopLaunch::X11 {
+                display,
+                xauthority,
+            } if cfg!(target_os = "linux")
+                && display
+                    .strip_prefix(':')
+                    .is_some_and(|number| number.parse::<u16>().is_ok())
+                && xauthority.is_absolute() =>
+            {
+                Some((session, launch, &active.lease.cancellation))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -291,7 +330,10 @@ impl DesktopTool {
             && session.state == SessionState::Active
         {
             lease.publish(&reply);
-            self.active = Some(ActiveDesktop::new(transport, lease));
+            let launch_environment = environment_id
+                .filter(|_| access == Access::Control)
+                .map(str::to_owned);
+            self.active = Some(ActiveDesktop::new(transport, lease, launch_environment));
         }
         reply
     }
@@ -408,7 +450,17 @@ async fn start(
         .iter()
         .map(OsString::from)
         .collect::<Vec<_>>();
-    let mut transport = Transport::start(&environment.helper, &args, cancellation).await?;
+    let mut transport = if selection.is_none() && environment.launch.is_some() {
+        Transport::start_with_desktop(
+            &environment.helper,
+            &args,
+            cancellation,
+            environment.launch.as_ref(),
+        )
+        .await?
+    } else {
+        Transport::start(&environment.helper, &args, cancellation).await?
+    };
     let scope = if let Some(selection) = selection {
         let Some(scope) =
             select_local_desktop(&mut transport, selection, access, cancellation).await?

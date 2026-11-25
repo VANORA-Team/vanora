@@ -228,8 +228,8 @@ pub use subagents::{
 pub use team::{TeamSession, TeamSnapshot, TeamTask};
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
-    LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
-    ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
+    DesktopLaunch, LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture,
+    ToolCommandOutput, ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
     ToolCommandSessionStart, ToolCommandSessionStatus,
 };
 pub use tool_fs::{
