@@ -729,9 +729,7 @@ done
         }
     }
 
-    #[test]
-    #[ignore = "requires an interactive macOS desktop, an authorized helper, and the native smoke fixture"]
-    fn native_desktop() -> Result<()> {
+    fn launch_fixture() -> Result<(Fixture, String, mpsc::Receiver<String>)> {
         let program = env::var_os("VANORA_MACOS_DESKTOP_FIXTURE")
             .context("run src/macos/smoke.sh to build the native fixture")?;
         let title = format!("Vanora desktop smoke {}", uuid::Uuid::new_v4());
@@ -756,39 +754,51 @@ done
                 }
             }
         });
-        let await_event = |expected: &str| -> Result<()> {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let event = receive
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .with_context(|| format!("fixture did not receive {expected}"))?;
-                if event == expected {
-                    return Ok(());
-                }
-            }
-        };
-        await_event("ready")?;
+        await_fixture_event(&receive, "ready")?;
+        Ok((fixture, title, receive))
+    }
 
-        let mut backend = connect()?;
-        ensure!(
-            backend.capabilities().keyboard,
-            "grant macOS Accessibility before running this test"
-        );
+    fn await_fixture_event(events: &mpsc::Receiver<String>, expected: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .with_context(|| format!("fixture did not receive {expected}"))?;
+            if event == expected {
+                return Ok(());
+            }
+        }
+    }
+
+    fn fixture_target(backend: &mut dyn Backend, title: &str) -> Result<Target> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let target = loop {
+        loop {
             if let Some(target) = backend
                 .targets()?
                 .into_iter()
                 .find(|target| target.title == title)
             {
-                break target;
+                return Ok(target);
             }
             ensure!(
                 Instant::now() < deadline,
                 "fixture window was not visible to ScreenCaptureKit"
             );
             thread::sleep(Duration::from_millis(50));
-        };
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive macOS desktop, an authorized helper, and the native smoke fixture"]
+    fn native_desktop() -> Result<()> {
+        let (mut fixture, title, receive) = launch_fixture()?;
+        let await_event = |expected| await_fixture_event(&receive, expected);
+        let mut backend = connect()?;
+        ensure!(
+            backend.capabilities().keyboard,
+            "grant macOS Accessibility before running this test"
+        );
+        let target = fixture_target(&mut *backend, &title)?;
 
         let cancelled = AtomicBool::new(false);
         let accessibility = backend.accessibility(&target, &cancelled)?;
@@ -905,6 +915,97 @@ done
         await_event("release")?;
         backend.release()?;
         verify_frame_coordinates(backend, target, &mut fixture, &receive, &cancelled)
+    }
+
+    #[test]
+    #[ignore = "requires an interactive macOS desktop and manual Accessibility and Screen Recording changes"]
+    fn native_permission_revocation() -> Result<()> {
+        let (_fixture, title, _events) = launch_fixture()?;
+        let open = |access, session_id: &str| -> Result<DesktopSession> {
+            let mut backend = connect()?;
+            let target = fixture_target(&mut *backend, &title)?;
+            let scope = match access {
+                Access::Control => Scope::TestDesktop,
+                Access::Observe => Scope::Target {
+                    target_id: target.id.clone(),
+                },
+            };
+            let (mut desktop, reply) = DesktopSession::open(
+                backend,
+                Grant {
+                    desktop_session_id: session_id.into(),
+                    scope,
+                    access,
+                    max_image_width: 128,
+                    max_image_height: 128,
+                },
+            )?;
+            assert!(matches!(reply, Reply::Session { frame: Some(_), .. }));
+            if access == Access::Control {
+                assert!(matches!(
+                    desktop.execute(
+                        Request::Select {
+                            desktop_session_id: session_id.into(),
+                            target_id: target.id,
+                        },
+                        &AtomicBool::new(false),
+                    ),
+                    Reply::Session { frame: Some(_), .. }
+                ));
+            }
+            Ok(desktop)
+        };
+        let mut control = open(Access::Control, "macos-revocation-control")?;
+        let mut observe = open(Access::Observe, "macos-revocation-observe")?;
+        let observation = |desktop: &mut DesktopSession| {
+            desktop.execute(
+                Request::Observe {
+                    desktop_session_id: desktop.desktop_session_id().into(),
+                    crop: None,
+                },
+                &AtomicBool::new(false),
+            )
+        };
+
+        eprintln!(
+            "In System Settings → Privacy & Security → Accessibility, turn off Vanora Desktop. Leave Screen Recording enabled."
+        );
+        await_permission_revocation(&mut control, "requires Accessibility")?;
+        assert!(matches!(
+            observation(&mut observe),
+            Reply::Observation { .. }
+        ));
+
+        eprintln!(
+            "The control grant closed and observation still works. Turn off Vanora Desktop under Screen Recording (Screen & System Audio Recording on newer macOS)."
+        );
+        await_permission_revocation(&mut observe, "Screen Recording access was revoked")?;
+        for desktop in [&mut control, &mut observe] {
+            assert!(matches!(
+                observation(desktop),
+                Reply::Error { error } if error.code == ErrorCode::SessionClosed
+            ));
+        }
+        Ok(())
+    }
+
+    fn await_permission_revocation(desktop: &mut DesktopSession, reason: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Err(error) = desktop.validate_grant() {
+                ensure!(
+                    error.code == ErrorCode::SessionClosed && error.message.contains(reason),
+                    "the grant closed for an unexpected reason: {error}"
+                );
+                ensure!(desktop.is_closed(), "the grant remained active");
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "the helper did not detect the permission change within 90 seconds ({reason})"
+            );
+            thread::sleep(Duration::from_millis(250));
+        }
     }
 
     fn verify_frame_coordinates(

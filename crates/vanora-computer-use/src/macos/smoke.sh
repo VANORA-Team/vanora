@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app>\n' "$0" >&2
+if [[ $# -lt 1 || $# -gt 2 || ($# -eq 2 && ${2:-} != --verify-revocation) ]]; then
+  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation]\n' "$0" >&2
   exit 2
 fi
 
@@ -23,6 +23,7 @@ codesign --verify --strict "$bundle"
 
 temporary=$(mktemp -d)
 fixture_pid=
+revocation_started=false
 stop_fixture() {
   if [[ -n $fixture_pid ]]; then
     kill "$fixture_pid" 2>/dev/null || true
@@ -33,6 +34,9 @@ stop_fixture() {
 cleanup() {
   stop_fixture
   rm -rf -- "$temporary"
+  if $revocation_started; then
+    printf 'Restore Accessibility and Screen Recording for Vanora Desktop in System Settings.\n' >&2
+  fi
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -89,4 +93,15 @@ VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
 if ! grep -Fxq 'running 1 test' "$temporary/native-tests.log"; then
   printf 'Expected the native macOS desktop smoke test.\n' >&2
   exit 1
+fi
+
+if [[ ${2:-} == --verify-revocation ]]; then
+  revocation_started=true
+  VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
+    cargo test -p vanora-computer-use --lib --locked macos::tests::native_permission_revocation -- --ignored --exact --nocapture \
+    | tee "$temporary/revocation-tests.log"
+  if ! grep -Fxq 'running 1 test' "$temporary/revocation-tests.log"; then
+    printf 'Expected the native macOS permission revocation test.\n' >&2
+    exit 1
+  fi
 fi
