@@ -50,9 +50,8 @@ vanora workspace-trust restrict /path/to/project
 vanora workspace-trust list
 ```
 
-From a local TUI tab, use `/workspace-trust` to see the current decision,
-`/workspace-trust trust` to save trust, or `/workspace-trust restrict` to
-revoke it. Reopen the session to apply a changed decision.
+From a local TUI tab, open the Host menu and choose **Workspace trust** to
+review or change the saved decision. Reopen the session to apply a change.
 
 ## Saved sessions
 

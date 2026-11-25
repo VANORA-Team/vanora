@@ -123,11 +123,11 @@ Paths use the host's conventions, including Windows drive letters.
 
 The first time you open a workspace, choose whether to trust its project
 settings and instructions or open it in restricted mode with user-level
-resources. The Core that owns the directory saves the decision. From a
-workspace tab, use `/workspace-trust` to view it, `/workspace-trust trust` to
-enable project resources for new and reopened sessions, or
-`/workspace-trust restrict` to revoke trust. Revoking trust closes the
-affected workers so saved sessions can reopen in restricted mode.
+resources. The trust page names the host and directory and selects restricted
+mode by default. The Core that owns the directory saves the decision. To
+review or change it, open the Host menu from the workspace tab and select
+**Workspace trust**. Revoking remote trust closes the affected workers so
+saved sessions can reopen in restricted mode.
 
 Tabs are scoped to a host and workspace. Opening a workspace focuses an
 existing tab for it or opens its most recent saved session. New sessions

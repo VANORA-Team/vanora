@@ -413,7 +413,7 @@ async fn run_with_args(
                 // A previously configured project store is only visible after workspace review.
                 trust = workspace_trust.set(
                     &trust.workspace,
-                    trust_prompt::prompt_workspace(&trust.workspace)?,
+                    trust_prompt::prompt_workspace("Local", &trust.workspace.to_string_lossy())?,
                 )?;
                 if trust.allows_project_resources() {
                     store = VanoraSettings::read_for_workspace(&trust.workspace, &user_config_dir)
@@ -436,7 +436,7 @@ async fn run_with_args(
         if interactive && trust.trusted.is_none() {
             trust = workspace_trust.set(
                 &trust.workspace,
-                trust_prompt::prompt_workspace(&trust.workspace)?,
+                trust_prompt::prompt_workspace("Local", &trust.workspace.to_string_lossy())?,
             )?;
         }
         let workspace_trusted = trust.allows_project_resources();
@@ -1267,6 +1267,7 @@ async fn run_with_args(
                     &last_rows.transcript,
                 );
             let app = &mut tabs[active_tab].app;
+            let trust_dialog_open = trust_prompt::workspace_dialog_open(app);
             // The history search's tab keeps the tab strip: the tab keys and a press on the strip
             // switch tabs from it the way they do from any tab.
             let switches_tab = match &terminal_event {
@@ -1280,7 +1281,8 @@ async fn run_with_args(
                 }
                 _ => false,
             };
-            if !switches_tab
+            if !trust_dialog_open
+                && !switches_tab
                 && matches!(
                     &terminal_event,
                     Event::Key(_) | Event::Mouse(_) | Event::Paste(_)
@@ -1328,7 +1330,9 @@ async fn run_with_args(
                 continue;
             }
             tui_plugins::bind(&mut tabs[active_tab], &tui_plugin_catalog);
-            if tui_plugins::dispatch(&mut tabs[active_tab].app, &terminal_event) {
+            if !trust_dialog_open
+                && tui_plugins::dispatch(&mut tabs[active_tab].app, &terminal_event)
+            {
                 continue;
             }
             // Hit rows are the ones the terminal is currently showing.
@@ -1387,8 +1391,17 @@ async fn run_with_args(
                     );
                     let tab_id = tabs[active_tab].id;
                     let path_source = prompt_path_source(&tabs[active_tab], &hosts);
-                    let host_action = host_tasks::handle_key(&mut tabs[active_tab].app, key)
-                        .or_else(|| hosts::handle_picker_key(&mut tabs[active_tab].app, key));
+                    let host_action = if trust_dialog_open {
+                        let app = &mut tabs[active_tab].app;
+                        if trust_prompt::handle_workspace_key(app, key) {
+                            Some(Action::None)
+                        } else {
+                            hosts::handle_picker_key(app, key)
+                        }
+                    } else {
+                        host_tasks::handle_key(&mut tabs[active_tab].app, key)
+                            .or_else(|| hosts::handle_picker_key(&mut tabs[active_tab].app, key))
+                    };
                     let login_handled =
                         host_action.is_none() && login::handle_key(&mut tabs[active_tab].app, key);
                     let im_handled = host_action.is_none()

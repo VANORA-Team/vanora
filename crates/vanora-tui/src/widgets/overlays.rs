@@ -338,10 +338,6 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
     push_block(lines, crate::host_tasks::render(app, width));
     push_block(
         lines,
-        crate::trust_prompt::render_workspace_prompt(app, width),
-    );
-    push_block(
-        lines,
         crate::im_setup::render_panel(app, width).unwrap_or_default(),
     );
     rows

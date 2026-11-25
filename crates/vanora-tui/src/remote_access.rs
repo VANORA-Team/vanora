@@ -108,8 +108,7 @@ pub(crate) async fn review_startup_workspace(
 ) -> Result<()> {
     if workspace.trusted.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
         let path = workspace.path;
-        println!("Workspace trust on {}", host.unwrap_or("remote Core"));
-        let trusted = trust_prompt::prompt_workspace(Path::new(&sanitize_single_line(&path)))?;
+        let trusted = trust_prompt::prompt_workspace(host.unwrap_or("Remote Core"), &path)?;
         client.set_host_workspace_trust(&path, trusted).await?;
     }
     Ok(())

@@ -1,8 +1,4 @@
-//! First-run trust question for project plugins.
-//!
-//! The prompt runs before the alternate screen is entered so trusting a
-//! project reads like a plain terminal question. Trusting writes the plugin
-//! hashes to the user settings; skipping leaves project plugins unloaded.
+//! Workspace trust dialogs and the separate project plugin trust prompt.
 
 use std::{
     collections::BTreeMap,
@@ -10,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -18,67 +14,238 @@ use crossterm::{
     style::Print,
     terminal::{self, Clear, ClearType},
 };
-use ratatui::text::Line;
+use ratatui::{layout::Rect, style::Modifier, text::Line, widgets::Paragraph};
+use vanora_tui_sdk::{ScreenMode, TerminalOptions, TerminalRuntime, TerminalSession};
+
+use super::{sanitize_single_line, theme, widgets::text};
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkspaceTrustMode {
+    Open,
+    Review(Option<bool>),
+}
 
 pub(crate) struct WorkspaceTrustPrompt {
     pub(crate) workspace: PathBuf,
-    pub(crate) answer: tokio::sync::oneshot::Sender<bool>,
-    pub(crate) selected: usize,
+    pub(crate) answer: Option<tokio::sync::oneshot::Sender<bool>>,
+    pub(crate) mode: WorkspaceTrustMode,
+    pub(crate) selected: bool,
+}
+
+pub(crate) fn workspace_choice(key: KeyEvent, selected: &mut bool) -> Option<bool> {
+    match prompt_key(key) {
+        Some(PromptKey::MoveUp | PromptKey::Skip) => *selected = false,
+        Some(PromptKey::MoveDown | PromptKey::Trust) => *selected = true,
+        Some(PromptKey::Accept) => return Some(*selected),
+        None => {}
+    }
+    None
+}
+
+pub(crate) fn workspace_cancel(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Esc | KeyCode::Char('c'))
+        && prompt_key(key) == Some(PromptKey::Skip)
 }
 
 pub(crate) fn handle_workspace_key(app: &mut super::App, key: KeyEvent) -> bool {
     let Some(mut prompt) = app.local_workspace_trust.take() else {
         return false;
     };
-    let answer = match prompt_key(key) {
-        Some(PromptKey::MoveUp) => {
-            prompt.selected = 0;
-            None
+    if workspace_cancel(key) {
+        if let Some(answer) = prompt.answer {
+            let _ = answer.send(false);
         }
-        Some(PromptKey::MoveDown) => {
-            prompt.selected = 1;
-            None
+    } else if let Some(trusted) = workspace_choice(key, &mut prompt.selected) {
+        if let Some(answer) = prompt.answer {
+            let _ = answer.send(trusted);
+        } else if !matches!(prompt.mode, WorkspaceTrustMode::Review(Some(saved)) if saved == trusted)
+        {
+            let result = super::user_config_dir().and_then(|dir| {
+                vanora_core::workspace_trust::WorkspaceTrustStore::new(dir)
+                    .set(&prompt.workspace, trusted)
+            });
+            let status = match result {
+                Ok(_) if trusted => {
+                    "Workspace trusted · Reopen the session to load project settings".into()
+                }
+                Ok(_) => "Workspace restricted · Reopen the session to apply the decision".into(),
+                Err(error) => format!("Could not save workspace trust · {error:#}"),
+            };
+            app.status = sanitize_single_line(&status);
+            app.set_flash(app.status.clone(), std::time::Duration::from_secs(5));
         }
-        Some(PromptKey::Accept) => Some(prompt.selected == 0),
-        Some(PromptKey::Trust) => Some(true),
-        Some(PromptKey::Skip) => Some(false),
-        None => None,
-    };
-    match answer {
-        Some(trust) => {
-            let _ = prompt.answer.send(trust);
-        }
-        None => app.local_workspace_trust = Some(prompt),
+    } else {
+        app.local_workspace_trust = Some(prompt);
     }
     true
 }
 
-pub(crate) fn render_workspace_prompt(app: &super::App, width: u16) -> Vec<Line<'static>> {
-    let Some(prompt) = app.local_workspace_trust.as_ref() else {
-        return Vec::new();
-    };
-    let terminal_width = usize::from(width.max(1));
-    let path = super::sanitize_terminal_text(&prompt.workspace.to_string_lossy());
-    let mut lines = vec![
-        Line::styled("Open local workspace", super::theme::fg("accent")),
-        Line::raw(super::widgets::text::clip_text(&path, terminal_width)),
-    ];
-    for (index, label) in ["Trust workspace", "Open in restricted mode"]
-        .into_iter()
-        .enumerate()
-    {
-        let marker = if index == prompt.selected {
-            "› "
-        } else {
-            "  "
-        };
-        lines.push(Line::raw(format!("{marker}{label}")));
+pub(crate) fn review_local_workspace(tab: &mut super::Tab) -> Result<()> {
+    let resources = tab
+        .local_resources
+        .as_ref()
+        .context("the working directory is unavailable")?;
+    let status = vanora_core::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?)
+        .status(&resources.directory)?;
+    tab.app.local_workspace_trust = Some(WorkspaceTrustPrompt {
+        workspace: status.workspace,
+        answer: None,
+        mode: WorkspaceTrustMode::Review(status.trusted),
+        selected: status.trusted == Some(true),
+    });
+    Ok(())
+}
+
+pub(crate) fn workspace_rows(
+    host: &str,
+    path: &str,
+    mode: WorkspaceTrustMode,
+    selected: bool,
+    restricted_on_escape: bool,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let inner = usize::from(width.clamp(6, 72)) - text::FRAME_COLUMNS;
+    let mut body = vec![text::line(vec![
+        text::span(theme::fg("muted"), sanitize_single_line(host)),
+        text::plain("  ›  "),
+        text::span(theme::fg("text"), sanitize_single_line(path)),
+    ])];
+    body = text::wrap_lines(&body, inner);
+    if body.len() > 4 {
+        let last = body
+            .pop()
+            .expect("wrapped directory has at least five rows");
+        body.truncate(2);
+        body.extend([Line::raw("…"), last]);
     }
-    lines.push(Line::styled(
-        "↑/↓ select · Enter confirm",
-        super::theme::fg("dim"),
+    let (title, restricted, trusted, confirm) = match mode {
+        WorkspaceTrustMode::Open => (
+            "Trust this workspace?",
+            "Open in restricted mode",
+            "Trust and open",
+            "Enter open",
+        ),
+        WorkspaceTrustMode::Review(saved) => {
+            let state = match saved {
+                Some(true) => "Trusted",
+                Some(false) => "Restricted",
+                None => "Unreviewed",
+            };
+            body.push(Line::styled(
+                format!("Saved decision  {state}"),
+                theme::fg("muted"),
+            ));
+            ("Workspace trust", "Restricted", "Trusted", "Enter save")
+        }
+    };
+    body.push(Line::default());
+    for (choice, label, explanation) in [
+        (
+            false,
+            restricted,
+            "Use your user-level settings for this folder.",
+        ),
+        (
+            true,
+            trusted,
+            "Load this folder’s project settings and instructions.",
+        ),
+    ] {
+        let active = choice == selected;
+        let style = if active {
+            theme::style(Some("accent"), Some("selectedBg")).add_modifier(Modifier::BOLD)
+        } else {
+            theme::fg("text")
+        };
+        let label = format!("{} {label}", if active { "›" } else { " " });
+        let padding = " ".repeat(inner.saturating_sub(super::display_width(&label)));
+        body.push(Line::styled(format!("{label}{padding}"), style));
+        body.push(Line::styled(format!("  {explanation}"), theme::fg("muted")));
+    }
+    body.push(Line::default());
+    let escape = if restricted_on_escape {
+        "Esc restricted"
+    } else {
+        "Esc cancel"
+    };
+    body.push(Line::styled(
+        format!("↑/↓ select · {confirm} · {escape}"),
+        theme::fg("dim"),
     ));
-    lines
+    text::framed_box(
+        vec![text::span(
+            theme::fg("accent").add_modifier(Modifier::BOLD),
+            title,
+        )],
+        &body,
+        None,
+        theme::fg("border"),
+        None,
+        inner,
+    )
+}
+
+pub(crate) fn workspace_dialog_open(app: &super::App) -> bool {
+    app.local_workspace_trust.is_some()
+        || matches!(
+            app.host_picker,
+            Some(super::hosts::HostPicker::WorkspaceTrust { .. })
+        )
+}
+
+pub(crate) fn draw_workspace_dialog(app: &super::App, frame: &mut ratatui::Frame<'_>) -> bool {
+    if let Some(prompt) = &app.local_workspace_trust {
+        paint_workspace_dialog(
+            frame,
+            "Local",
+            &prompt.workspace.to_string_lossy(),
+            prompt.mode,
+            prompt.selected,
+            prompt.answer.is_some(),
+        );
+    } else if let Some(super::hosts::HostPicker::WorkspaceTrust {
+        host,
+        path,
+        mode,
+        selected,
+        ..
+    }) = &app.host_picker
+    {
+        paint_workspace_dialog(
+            frame,
+            host.as_deref().unwrap_or("Remote Core"),
+            path,
+            *mode,
+            *selected,
+            false,
+        );
+    } else {
+        return false;
+    }
+    true
+}
+
+fn paint_workspace_dialog(
+    frame: &mut ratatui::Frame<'_>,
+    host: &str,
+    path: &str,
+    mode: WorkspaceTrustMode,
+    selected: bool,
+    restricted_on_escape: bool,
+) {
+    let area = frame.area();
+    let width = area.width.min(72);
+    let rows = workspace_rows(host, path, mode, selected, restricted_on_escape, width);
+    let height = area
+        .height
+        .min(u16::try_from(rows.len()).unwrap_or(u16::MAX));
+    let dialog = Rect::new(
+        (area.width - width) / 2,
+        (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Paragraph::new(rows), dialog);
 }
 
 /// Project plugins whose trusted hash is missing or does not match the
@@ -148,28 +315,40 @@ pub(crate) fn prompt(entries: &[(String, String)]) -> io::Result<TrustPromptChoi
 }
 
 /// Ask before startup applies any settings from a workspace.
-pub(crate) fn prompt_workspace(workspace: &Path) -> io::Result<bool> {
-    let mut stdout = io::stdout();
-    writeln!(
-        stdout,
-        "Open workspace {}",
-        super::sanitize_terminal_text(&workspace.to_string_lossy())
+pub(crate) fn prompt_workspace(host: &str, path: &str) -> Result<bool> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(false);
+    }
+    let session = TerminalSession::enter(
+        TerminalOptions {
+            mode: ScreenMode::Fullscreen,
+            show_hardware_cursor: false,
+            clear_on_shrink: true,
+        },
+        (),
     )?;
-    writeln!(
-        stdout,
-        "Trust this workspace to load its project settings and instructions?"
-    )?;
-    writeln!(
-        stdout,
-        "[y] Trust workspace  [n/Enter] Open in restricted mode"
-    )?;
-    stdout.flush()?;
-    let mut choice = String::new();
-    io::stdin().read_line(&mut choice)?;
-    Ok(matches!(
-        choice.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    let terminal_io = session.terminal_io();
+    let mut runtime = TerminalRuntime::new(&terminal_io)?;
+    let mut selected = false;
+    loop {
+        runtime.draw(
+            &terminal_io,
+            terminal::size()?,
+            |_| Vec::new(),
+            |frame| {
+                paint_workspace_dialog(frame, host, path, WorkspaceTrustMode::Open, selected, true);
+            },
+            |_| Vec::new(),
+        )?;
+        if let Event::Key(key) = event::read()? {
+            if workspace_cancel(key) {
+                return Ok(false);
+            }
+            if let Some(trusted) = workspace_choice(key, &mut selected) {
+                return Ok(trusted);
+            }
+        }
+    }
 }
 
 pub(crate) fn workspace_trust_action(tab: &mut super::Tab, argument: &str) {
@@ -349,6 +528,47 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn workspace_trust_requires_confirming_the_selection() {
+        let mut selected = false;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            workspace_choice(key(KeyCode::Enter), &mut selected),
+            Some(false)
+        );
+        assert_eq!(workspace_choice(key(KeyCode::Down), &mut selected), None);
+        assert!(selected);
+        assert_eq!(
+            workspace_choice(key(KeyCode::Enter), &mut selected),
+            Some(true)
+        );
+        assert!(workspace_cancel(key(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn workspace_trust_panel_shows_host_directory_and_saved_decision() {
+        crate::widgets::init_test_theme();
+        let rows = workspace_rows(
+            "build-win",
+            r"C:\work\engine",
+            WorkspaceTrustMode::Review(Some(false)),
+            false,
+            false,
+            44,
+        );
+        let text = rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("build-win"));
+        assert!(text.contains(r"C:\work\engine"));
+        assert!(text.contains("Saved decision  Restricted"));
+        assert!(text.contains("› Restricted"));
+        assert!(text.contains("Enter save"));
+        assert!(rows.iter().all(|row| super::text::line_width(row) <= 44));
     }
 
     #[test]

@@ -31,8 +31,9 @@ impl App {
                 self.cancel_prompt_autocomplete();
                 self.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt {
                     workspace,
-                    answer,
-                    selected: 1,
+                    answer: Some(answer),
+                    mode: trust_prompt::WorkspaceTrustMode::Open,
+                    selected: false,
                 });
             }
             // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
@@ -43,6 +44,9 @@ impl App {
             | UiEvent::LanPairingFinished { .. } => {}
             UiEvent::HostWorkspaceBrowsed { name, path, result } => {
                 crate::hosts::finish_workspace_browse(self, name, path, result);
+            }
+            UiEvent::HostWorkspaceTrustReview { host, path, result } => {
+                crate::hosts::finish_workspace_trust_review(self, host, path, result);
             }
             UiEvent::HostWorkspaceTrustChanged { decision, result } => {
                 crate::hosts::finish_workspace_trust(self, decision, result);

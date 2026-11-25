@@ -147,7 +147,7 @@ impl Tab {
         );
         if !settings.workspace_trusted {
             app.status = format!(
-                "Restricted workspace · {} · /workspace-trust trust",
+                "Restricted workspace · {} · Workspace trust in the Host menu",
                 sanitize_terminal_text(&settings.tool_dir.to_string_lossy()),
             );
         }

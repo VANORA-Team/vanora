@@ -52,6 +52,11 @@ pub(crate) enum UiEvent {
         path: Option<String>,
         result: std::result::Result<vanora_protocol::workspace::HostWorkspace, String>,
     },
+    HostWorkspaceTrustReview {
+        host: Option<Arc<str>>,
+        path: String,
+        result: std::result::Result<vanora_protocol::workspace::WorkspaceTrustStatus, String>,
+    },
     HostWorkspaceTrustChanged {
         decision: Option<bool>,
         result: std::result::Result<vanora_protocol::workspace::WorkspaceTrustStatus, String>,
