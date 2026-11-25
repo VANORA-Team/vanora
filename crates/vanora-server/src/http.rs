@@ -1093,8 +1093,13 @@ pub(crate) async fn attach_http_session(
     let session =
         if let Some(task) = authorized_task_session(state, principal, session_id).await? {
             state.sessions.attach_task_session(session_id, &task).await
-        } else {
+        } else if matches!(principal, AuthenticatedPrincipal::Grant { .. }) {
             state.sessions.attach_session(session_id).await
+        } else {
+            state
+                .sessions
+                .attach_host_session(session_id, Arc::clone(&state.grants))
+                .await
         }
         .map_err(SessionHttpError::Access)?;
     recheck_session_grant(principal, session_id, &state.grants)?;

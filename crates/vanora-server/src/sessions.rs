@@ -44,6 +44,8 @@ use crate::session_worker::run_worker;
 use anyhow::Context;
 use std::{path::Path, time::Duration};
 
+mod legacy;
+
 const EVENT_CAPACITY: usize = 256;
 const EVENT_JOURNAL_CAPACITY: usize = 256;
 const EVENT_JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -1532,38 +1534,56 @@ impl SessionManager {
         tokio::task::spawn_blocking(move || {
             // Let a committing import keep the gate if its HTTP caller disconnects.
             let _attached = attached;
-            let runtime = sessions.runtime_store()?;
-            if runtime.archived_at(id)?.is_some() {
-                return Err(SessionImportError::Archived(id));
-            }
-            if runtime.session_retired(id)? {
-                return Err(SessionImportError::Retired(id));
-            }
-            if sessions.supervisor.get(id).is_some() || runtime.session_id_reserved(id)? {
-                return Err(SessionImportError::AlreadyExists(id));
-            }
-            // Older Core versions did not record tombstones for ordinary
-            // deletions. An orphaned grant must not become usable again.
-            if !sessions
-                .store
-                .session_path(id)
-                .try_exists()
-                .context("check saved session destination")?
-                && !grants.list_active_grants_for_session(id)?.is_empty()
-            {
-                return Err(SessionImportError::Retired(id));
-            }
-            match sessions.store.import_session(import) {
-                Ok(_) => Ok(id),
-                Err(SessionError::SessionAlreadyExists(_)) => {
-                    Err(SessionImportError::AlreadyExists(id))
-                }
-                Err(error) => Err(anyhow::Error::from(error).into()),
-            }
+            sessions.persist_session_import(import, &grants)
         })
         .await
         .context("join session import")
         .map_err(SessionImportError::Failed)?
+    }
+
+    fn check_session_import_slot(
+        &self,
+        id: SessionId,
+        grants: &SessionGrantStore,
+    ) -> std::result::Result<(), SessionImportError> {
+        let runtime = self.runtime_store()?;
+        if runtime.archived_at(id)?.is_some() {
+            return Err(SessionImportError::Archived(id));
+        }
+        if runtime.session_retired(id)? {
+            return Err(SessionImportError::Retired(id));
+        }
+        if self.supervisor.get(id).is_some() || runtime.session_id_reserved(id)? {
+            return Err(SessionImportError::AlreadyExists(id));
+        }
+        // Older Core versions did not record tombstones for ordinary
+        // deletions. An orphaned grant must not become usable again.
+        if !self
+            .store
+            .session_path(id)
+            .try_exists()
+            .context("check saved session destination")?
+            && !grants.list_active_grants_for_session(id)?.is_empty()
+        {
+            return Err(SessionImportError::Retired(id));
+        }
+        Ok(())
+    }
+
+    fn persist_session_import(
+        &self,
+        import: SessionImport,
+        grants: &SessionGrantStore,
+    ) -> std::result::Result<SessionId, SessionImportError> {
+        let id = import.session_id();
+        self.check_session_import_slot(id, grants)?;
+        match self.store.import_session(import) {
+            Ok(_) => Ok(id),
+            Err(SessionError::SessionAlreadyExists(_)) => {
+                Err(SessionImportError::AlreadyExists(id))
+            }
+            Err(error) => Err(anyhow::Error::from(error).into()),
+        }
     }
 
     /// Create a new session containing a branch from an existing session.
@@ -1676,7 +1696,7 @@ impl SessionManager {
         session_id: SessionId,
         config: RunConfig,
     ) -> Result<SessionHandle> {
-        self.attach_session_with_config(session_id, Some(config))
+        self.attach_session_with_config(session_id, Some(config), None)
             .await
             .map_err(anyhow::Error::new)
     }
@@ -1702,8 +1722,9 @@ impl SessionManager {
     pub(crate) fn workspace_session_summaries(
         &self,
         workspace: &Path,
+        grants: &SessionGrantStore,
     ) -> Result<Vec<SessionListItem>> {
-        self.session_summaries_filtered(false, Some(workspace))
+        self.session_summaries_filtered(false, Some((workspace, grants)))
     }
 
     pub(crate) fn session_workspace(&self, session_id: SessionId) -> Result<PathBuf> {
@@ -1721,10 +1742,30 @@ impl SessionManager {
         resolve_workspace(path)
     }
 
+    pub(crate) fn host_session_workspace(
+        &self,
+        id: SessionId,
+        grants: &SessionGrantStore,
+    ) -> Result<PathBuf> {
+        match self.session_workspace(id) {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<SessionError>(),
+                    Some(SessionError::SessionNotFound(_))
+                ) =>
+            {
+                self.find_legacy_session(id, grants)?
+                    .map(|(workspace, _)| workspace)
+                    .ok_or(error)
+            }
+            result => result,
+        }
+    }
+
     fn session_summaries_filtered(
         &self,
         archived_only: bool,
-        workspace: Option<&Path>,
+        workspace: Option<(&Path, &SessionGrantStore)>,
     ) -> Result<Vec<SessionListItem>> {
         let archived = self.runtime_store()?.archived_sessions()?;
         let mut summaries = Vec::new();
@@ -1735,9 +1776,14 @@ impl SessionManager {
             }
             // A summary validates the session like a load but skips entry
             // payloads, so listing long sessions stays cheap.
-            if let Some(summary) = self.read_list_summary(session_id, archived_at_ms, workspace) {
+            if let Some(summary) =
+                self.read_list_summary(session_id, archived_at_ms, workspace.map(|(path, _)| path))
+            {
                 summaries.push(summary);
             }
+        }
+        if let Some((workspace, grants)) = workspace {
+            summaries.extend(self.legacy_workspace_summaries(workspace, grants)?);
         }
         summaries.sort_by(|left, right| {
             right
@@ -1960,18 +2006,28 @@ impl SessionManager {
         &self,
         session_id: SessionId,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
-        self.attach_session_with_config(session_id, None).await
+        self.attach_session_with_config(session_id, None, None)
+            .await
+    }
+
+    pub(crate) async fn attach_host_session(
+        &self,
+        session_id: SessionId,
+        grants: Arc<SessionGrantStore>,
+    ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        self.attach_session_with_config(session_id, None, Some(grants))
+            .await
     }
 
     async fn attach_session_with_config(
         &self,
         session_id: SessionId,
         config_override: Option<RunConfig>,
+        legacy_grants: Option<Arc<SessionGrantStore>>,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
-        let _change = self.workspace_gate.lock().await;
+        let change = Arc::clone(&self.workspace_gate).lock_owned().await;
         // Archive, restore, and opening an existing worker share this gate.
-        let attach_gate = self.supervisor.attach_gate(session_id);
-        let _attach = attach_gate.lock().await;
+        let attach = self.supervisor.attach_gate(session_id).lock_owned().await;
         if self
             .archived_at(session_id)
             .map_err(SessionAccessError::Failed)?
@@ -1985,7 +2041,20 @@ impl SessionManager {
 
         // The shared load caches the parsed session, so the resume below and
         // the worker's first reads reuse it instead of parsing the file again.
-        let snapshot = self.store.load_shared(session_id)?;
+        let gates = (change, attach);
+        let (snapshot, _gates) = match (self.store.load_shared(session_id), legacy_grants) {
+            (Err(SessionError::SessionNotFound(_)), Some(grants)) => {
+                let sessions = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let snapshot = sessions.recover_legacy_session(session_id, &grants)?;
+                    Ok::<_, SessionAccessError>((snapshot, gates))
+                })
+                .await
+                .context("join legacy session recovery")
+                .map_err(SessionAccessError::Failed)??
+            }
+            (result, _) => (result?, gates),
+        };
 
         let reclaim_idle = config_override.is_none();
         let resources = self

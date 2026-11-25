@@ -137,6 +137,13 @@ that session. Use `vanora --host build --workspace /srv/projects/engine`
 to select a workspace at startup. With an upgraded Core,
 `vanora --host build` starts from the host's startup directory.
 
+A trusted workspace can show older sessions from its project `sessionDir`.
+Relative history paths resolve from that workspace, and each eligible session
+records that same working directory. When a host client opens a matching
+session, the Core saves a copy under its original ID in the active store.
+Future changes go to that copy, so the session can reopen in restricted mode
+after trust is revoked. Existing Core sessions take precedence for the same ID.
+
 `/host ` offers host name completion. When started locally, `/host local`
 returns to a local tab. Each host keeps its own provider credentials, tools,
 and session history. Existing host credentials authorize workspace selection

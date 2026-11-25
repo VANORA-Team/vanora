@@ -1,8 +1,9 @@
 use std::{fs, net::Ipv4Addr, path::Path, time::Duration};
 
+use serde_json::json;
 use tokio::{net::TcpListener, time::timeout};
 use vanora_client::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
-use vanora_core::{SessionStore, ThinkingSelection};
+use vanora_core::{SessionMetadata, SessionStore, ThinkingSelection};
 use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
 use vanora_server::{SessionManager, serve_without_durable};
 
@@ -221,6 +222,176 @@ async fn remote_workspace_trust_controls_project_templates_per_directory() {
         assert_eq!(has_project_prompt, decision == Some(true));
     }
     assert_eq!(client.host_workspace(None).await.unwrap().trusted, None);
+    server.abort();
+    let _ = server.await;
+    manager.shutdown_workers().await.unwrap();
+}
+
+#[tokio::test]
+async fn trusted_remote_workspace_recovers_legacy_history_on_open() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let startup = files.path().join("startup");
+    let project = files.path().join("project");
+    fs::create_dir_all(project.join(".vanora")).unwrap();
+    fs::create_dir(&startup).unwrap();
+    fs::write(
+        project.join(".vanora/settings.json"),
+        r#"{"sessionDir":".vanora/old-sessions"}"#,
+    )
+    .unwrap();
+    let legacy = SessionStore::from_sessions_dir(project.join(".vanora/old-sessions"));
+    let old = saved_session(&legacy, &project, MODEL);
+    let untouched = saved_session(&legacy, &project, MODEL);
+    let foreign = saved_session(&legacy, &startup, MODEL);
+    let unscoped = legacy
+        .create(SessionMetadata::new(
+            json!({"provider": "openai", "model": MODEL}),
+        ))
+        .unwrap()
+        .id;
+    let original = fs::read(legacy.session_path(old)).unwrap();
+
+    let current = SessionStore::project(&startup);
+    let collision = saved_session(&current, &startup, MODEL);
+    let history =
+        || SessionMetadata::new(json!({"provider": "openai", "model": MODEL, "cwd": project}));
+    legacy.create_with_id(collision, history(), None).unwrap();
+
+    let mut config = test_config(&startup, MODEL, ThinkingSelection::Unspecified);
+    config.agent_user_dir = files.path().join("user/config/agents");
+    config.workspace_trusted = false;
+    let manager = SessionManager::new(current.clone(), config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_without_durable(
+        listener,
+        manager.clone(),
+        OWNER.to_owned(),
+        files.path().join("grants.sqlite"),
+    ));
+    let client = RemoteServerClient::new(&url, OWNER).unwrap();
+    let startup = client.host_workspace(None).await.unwrap();
+    let workspace = client.host_workspace(project.to_str()).await.unwrap();
+    let live = client
+        .create_workspace_session(&startup.path)
+        .await
+        .unwrap();
+    legacy
+        .create_with_id(live.parse().unwrap(), history(), None)
+        .unwrap();
+
+    let old_id = old.to_string();
+    assert_eq!(workspace.trusted, None);
+    assert!(
+        client
+            .list_workspace_sessions(&workspace.path)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(client.session_workspace(&old_id).await.is_err());
+    assert!(client.session_snapshot(&old_id).await.is_err());
+    assert!(!current.session_path(old).exists());
+
+    client
+        .set_host_workspace_trust(&workspace.path, true)
+        .await
+        .unwrap();
+    let listed = client
+        .list_workspace_sessions(&workspace.path)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|item| item.session_id == old_id));
+    assert!(
+        listed
+            .iter()
+            .any(|item| item.session_id == untouched.to_string())
+    );
+    assert_eq!(
+        client.session_workspace(&old_id).await.unwrap().path,
+        workspace.path
+    );
+    assert!(
+        client
+            .session_workspace(&foreign.to_string())
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .session_workspace(&unscoped.to_string())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        client
+            .session_workspace(&collision.to_string())
+            .await
+            .unwrap()
+            .path,
+        startup.path
+    );
+    assert_eq!(
+        client.session_workspace(&live).await.unwrap().path,
+        startup.path
+    );
+    assert!(!current.session_path(old).exists());
+
+    let (first, retry) = tokio::join!(
+        client.session_snapshot(&old_id),
+        client.session_snapshot(&old_id)
+    );
+    first.unwrap();
+    retry.unwrap();
+    assert_eq!(current.load(old).unwrap(), legacy.load(old).unwrap());
+    assert!(!current.session_path(untouched).exists());
+    client
+        .rename_saved_session(&old_id, "Resumed on B")
+        .await
+        .unwrap();
+    assert_eq!(
+        current.load(old).unwrap().display_name(),
+        Some("Resumed on B")
+    );
+    assert_eq!(fs::read(legacy.session_path(old)).unwrap(), original);
+
+    client
+        .set_host_workspace_trust(&workspace.path, false)
+        .await
+        .unwrap();
+    let listed = client
+        .list_workspace_sessions(&workspace.path)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, old_id);
+    assert_eq!(
+        client.session_workspace(&old_id).await.unwrap().trusted,
+        Some(false)
+    );
+    client.session_snapshot(&old_id).await.unwrap();
+    assert!(
+        client
+            .session_snapshot(&untouched.to_string())
+            .await
+            .is_err()
+    );
+
+    client.delete_saved_session(&old_id).await.unwrap();
+    client
+        .set_host_workspace_trust(&workspace.path, true)
+        .await
+        .unwrap();
+    let listed = client
+        .list_workspace_sessions(&workspace.path)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, untouched.to_string());
+    assert!(client.session_snapshot(&old_id).await.is_err());
+    assert_eq!(fs::read(legacy.session_path(old)).unwrap(), original);
+
     server.abort();
     let _ = server.await;
     manager.shutdown_workers().await.unwrap();

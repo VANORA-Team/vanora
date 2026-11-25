@@ -114,22 +114,25 @@ pub(crate) async fn session_workspace(
         }));
     }
     let sessions = state.sessions;
+    let grants = state.grants;
     blocking(move || {
-        let workspace = sessions.session_workspace(id).map_err(|error| {
-            if matches!(
-                error.downcast_ref::<SessionError>(),
-                Some(SessionError::SessionNotFound(_))
-            ) {
-                StatusCode::NOT_FOUND
-            } else if matches!(
-                error.downcast_ref::<SessionAccessError>(),
-                Some(SessionAccessError::Archived(_))
-            ) {
-                StatusCode::CONFLICT
-            } else {
-                internal_error(error)
-            }
-        })?;
+        let workspace = sessions
+            .host_session_workspace(id, &grants)
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<SessionError>(),
+                    Some(SessionError::SessionNotFound(_))
+                ) {
+                    StatusCode::NOT_FOUND
+                } else if matches!(
+                    error.downcast_ref::<SessionAccessError>(),
+                    Some(SessionAccessError::Archived(_))
+                ) {
+                    StatusCode::CONFLICT
+                } else {
+                    internal_error(error)
+                }
+            })?;
         read_trust(&sessions.workspace_trust_store(), &workspace).and_then(trust_response)
     })
     .await
@@ -146,7 +149,7 @@ pub(crate) async fn list_sessions(
         let path = canonical_directory(Path::new(&query.path))?;
         state
             .sessions
-            .workspace_session_summaries(&path)
+            .workspace_session_summaries(&path, &state.grants)
             .map_err(internal_error)
     })
     .await?;

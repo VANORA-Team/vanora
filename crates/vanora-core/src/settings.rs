@@ -292,6 +292,20 @@ impl VanoraSettings {
         }
     }
 
+    /// Read the project-specific store for a workspace the caller has trusted.
+    pub fn project_session_store(workspace: &Path) -> Result<Option<SessionStore>> {
+        let path = workspace.join(".vanora/settings.json");
+        let Some(fields) = read_settings(&path, Some(workspace))? else {
+            return Ok(None);
+        };
+        read_nonempty_string(&path, &fields, "sessionDir")
+            .map(|directory| {
+                resolve_session_dir(Path::new(&directory), workspace)
+                    .map(SessionStore::from_sessions_dir)
+            })
+            .transpose()
+    }
+
     /// Resolve whether install telemetry is on. `VANORA_TELEMETRY` overrides the
     /// stored `enableInstallTelemetry` value; an unrecognized value is ignored.
     pub fn install_telemetry_enabled(&self) -> bool {

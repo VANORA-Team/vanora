@@ -418,6 +418,11 @@ impl SessionImport {
     pub fn session_id(&self) -> SessionId {
         self.0.id
     }
+
+    /// The working directory recorded by the imported session.
+    pub fn cwd(&self) -> Option<&Path> {
+        self.0.cwd()
+    }
 }
 
 impl SessionSnapshot {
@@ -1033,6 +1038,11 @@ impl SessionStore {
     /// itself: its caller takes ownership of the snapshot.
     pub fn load(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
         self.load_cached(id, false).map(Arc::unwrap_or_clone)
+    }
+
+    /// Read a consistent saved session for copying to another store.
+    pub fn load_for_import(&self, id: SessionId) -> Result<SessionImport, SessionError> {
+        self.load(id).map(SessionImport)
     }
 
     /// Load a session through the parsed-snapshot cache shared by this store's
