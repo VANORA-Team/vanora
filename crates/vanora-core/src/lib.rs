@@ -14,6 +14,7 @@ mod context_files;
 mod control;
 pub mod daemon;
 pub mod durable_agent;
+pub mod host_capacity;
 mod events;
 mod export_html;
 pub mod goal;

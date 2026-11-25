@@ -154,6 +154,15 @@ reads a decision and `PUT /v2/workspaces/trust` accepts the reviewed canonical
 `path` and a boolean `trusted`. A path that resolves differently since review
 returns HTTP 409.
 
+### Compare Host capacity
+
+The owner and paired devices can query `GET /v2/host-capacity?workspace=<path>`.
+Omit the path to sample the Host's startup workspace. A sample includes the
+operating system, architecture, CPU and memory information, recent CPU usage,
+and the free space on the selected workspace's filesystem. GPU information is
+included where available. Missing measurements are reported as unknown, and
+dynamic measurements carry the Host's sampling time.
+
 ### Manage a host's provider credentials
 
 From a host tab, use `/login` or `/login <provider>` to sign in on that Core.

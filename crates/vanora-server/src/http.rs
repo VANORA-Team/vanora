@@ -286,6 +286,7 @@ async fn serve_inner(
     let shutdown_signal = shutdown_signal()?;
     let mut app = Router::new()
         .route("/v2/health", get(health))
+        .route("/v2/host-capacity", get(crate::host_capacity::capacity))
         .route("/v2/models", get(list_models))
         .route("/v2/access", get(access_info))
         .route("/v2/provider-auth/ws", get(crate::provider_auth::websocket))

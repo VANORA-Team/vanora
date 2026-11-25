@@ -11,6 +11,7 @@ mod active_run;
 mod compaction_activity;
 mod durable;
 mod grants;
+mod host_capacity;
 mod http;
 mod pairing;
 mod provider_auth;

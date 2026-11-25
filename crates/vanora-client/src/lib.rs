@@ -35,6 +35,7 @@ use vanora_protocol::{
 mod coordinator;
 mod durable;
 mod history;
+mod host_capacity;
 mod lan;
 mod lan_discovery;
 mod provider_auth;
