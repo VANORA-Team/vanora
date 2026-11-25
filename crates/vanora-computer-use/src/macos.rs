@@ -18,7 +18,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use vanora_protocol::computer_use::{Access, Delivery, ErrorCode, Failure, Grant};
+use vanora_protocol::computer_use::{
+    Access, AccessibilityTree, Delivery, ErrorCode, Failure, Grant,
+};
 
 use crate::{
     Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Point, Target,
@@ -127,6 +129,37 @@ impl Backend for MacDesktop {
     fn targets(&mut self) -> Result<Vec<Target>> {
         let targets = self.helper.call(json!({"op":"targets"}), CAPTURE_TIMEOUT)?;
         Ok(self.target_ids.refresh(targets))
+    }
+
+    fn accessibility(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+    ) -> Result<AccessibilityTree, Failure> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Failure::new(
+                ErrorCode::Cancelled,
+                "Accessibility observation was cancelled.",
+            ));
+        }
+        let target = self.target_ids.resolve(target).map_err(|_| {
+            Failure::new(
+                ErrorCode::TargetChanged,
+                "The selected macOS target is no longer available.",
+            )
+        })?;
+        self.helper
+            .call(
+                json!({"op":"accessibility", "target":target.id}),
+                INPUT_TIMEOUT,
+            )
+            .map_err(|error| match error.downcast::<BackendInputFailure>() {
+                Ok(failure) => failure.error,
+                Err(_) => Failure::new(
+                    ErrorCode::BackendUnavailable,
+                    "The macOS helper did not return an accessibility observation.",
+                ),
+            })
     }
 
     fn capture(&mut self, target: &Target) -> Result<Capture> {
@@ -441,7 +474,40 @@ impl Drop for Helper {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use vanora_protocol::computer_use::Scope;
+    use vanora_protocol::computer_use::{Scope, TargetKind};
+
+    #[test]
+    fn accessibility_uses_the_native_id_of_the_selected_window() -> Result<()> {
+        let mut desktop = MacDesktop {
+            helper: Helper::spawn(Command::new("/bin/sh").args([
+                "-eu",
+                "-c",
+                r#"
+IFS= read -r request
+test "$request" = '{"op":"accessibility","target":"window:39:10:0.000000"}'
+printf '%s\n' '{"result":{"nodes":[{"depth":0,"role":"AXWindow","label":"fixture"}],"truncated":false}}'
+"#,
+            ]))?,
+            input_allowed: false,
+            target_ids: TargetIds::default(),
+        };
+        let native = Target {
+            id: "window:39:10:0.000000".into(),
+            title: "fixture".into(),
+            kind: TargetKind::Window,
+        };
+        let target = desktop.target_ids.refresh(vec![native.clone()]).remove(0);
+        assert_ne!(target.id, native.id);
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            desktop.accessibility(&native, &cancelled).unwrap_err().code,
+            ErrorCode::TargetChanged
+        );
+        let tree = desktop.accessibility(&target, &cancelled)?;
+        assert_eq!(tree.nodes[0].role, "AXWindow");
+        assert_eq!(tree.nodes[0].label.as_deref(), Some("fixture"));
+        Ok(())
+    }
 
     #[test]
     fn probe_rechecks_screen_and_input_permissions() -> Result<()> {
@@ -554,6 +620,19 @@ done
             thread::sleep(Duration::from_millis(50));
         };
 
+        let cancelled = AtomicBool::new(false);
+        let accessibility = backend.accessibility(&target, &cancelled)?;
+        ensure!(
+            accessibility.nodes.iter().any(|node| {
+                node.label.as_deref() == Some("Vanora accessibility fixture")
+                    || node.text.as_deref() == Some("Vanora accessibility fixture")
+            }),
+            "the accessibility snapshot did not include the fixture's visible label"
+        );
+        ensure!(
+            !serde_json::to_string(&accessibility)?.contains("private-ax-fixture-value"),
+            "the accessibility snapshot included the secure fixture value"
+        );
         let initial = backend.capture(&target)?;
         let center = Point {
             x: initial.geometry.width / 2,
@@ -564,7 +643,6 @@ done
             red > green.saturating_add(60),
             "initial screenshot did not contain the red fixture view"
         );
-        let cancelled = AtomicBool::new(false);
         backend.perform(
             &target,
             initial.geometry,

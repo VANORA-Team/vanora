@@ -49,6 +49,8 @@ KDE's RemoteDesktop portal can deliver wheel steps as smooth pointer-axis moveme
 
 On macOS, the current desktop grant ends when the helper detects a lock, login-session switch, or sleep. Losing Screen Recording closes either kind of grant. Losing Accessibility closes a control grant. Open a new grant after unlocking or restoring permissions. With the bundled helper, `computer-use status` distinguishes an unavailable login session from missing Screen Recording access. Vanora checks idle helpers for revocation so the preview and any desktop-bound process sessions are cleared even while the model is waiting.
 
+The macOS backend also supports `computer_use` with the `accessibility` action. Grant Accessibility to the bundled helper to let the model read control roles, labels, and visible static text in the authorized window. A display grant reads the focused window when it fits within the selected display. The model receives the result for the live grant, and tool history keeps the node count and truncation status. Password fields are skipped. Screenshots still provide the pixels and coordinate frame for visual verification and pointer input. [Apple Accessibility API](https://developer.apple.com/documentation/applicationservices/axuielement_h)
+
 Run `vanora computer-use status` on the execution host to see the current backend's reported capture and input availability. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
 
 ### macOS packaging and signing

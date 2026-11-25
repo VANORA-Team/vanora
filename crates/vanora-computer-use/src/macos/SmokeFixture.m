@@ -47,6 +47,12 @@ int main(int argc, const char *argv[]) {
         window.title = [NSString stringWithUTF8String:argv[1]];
         FixtureView *view = [[FixtureView alloc] initWithFrame:window.contentView.bounds];
         window.contentView = view;
+        NSTextField *label = [NSTextField labelWithString:@"Vanora accessibility fixture"];
+        label.frame = NSMakeRect(14, 194, 280, 22);
+        [view addSubview:label];
+        NSSecureTextField *password = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(14, 18, 180, 24)];
+        password.stringValue = @"private-ax-fixture-value";
+        [view addSubview:password];
         [window center];
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:view];

@@ -484,6 +484,299 @@ static BOOL ProtectedApplication(NSRunningApplication *app) {
         containsObject:app.bundleIdentifier ?: @""];
 }
 
+static const NSUInteger AXNodeLimit = 128;
+static const NSUInteger AXDepthLimit = 12;
+static const CFIndex AXChildLimit = 32;
+static const CFIndex AXWindowLimit = 64;
+
+static BOOL AXTimeRemaining(NSTimeInterval deadline) {
+    return NSProcessInfo.processInfo.systemUptime < deadline;
+}
+
+static id AXRead(AXUIElementRef element, CFStringRef attribute, NSTimeInterval deadline) {
+    if (!element || !AXTimeRemaining(deadline)) return nil;
+    CFTypeRef value = NULL;
+    AXError error = AXUIElementCopyAttributeValue(element, attribute, &value);
+    id object = CFBridgingRelease(value);
+    return error == kAXErrorSuccess ? object : nil;
+}
+
+static NSArray *AXReadAttributes(AXUIElementRef element, NSArray *attributes, NSTimeInterval deadline) {
+    if (!element || !AXTimeRemaining(deadline)) return nil;
+    CFArrayRef values = NULL;
+    AXError error = AXUIElementCopyMultipleAttributeValues(element, (__bridge CFArrayRef)attributes, 0, &values);
+    NSArray *objects = CFBridgingRelease(values);
+    return error == kAXErrorSuccess && objects.count == attributes.count ? objects : nil;
+}
+
+static AXUIElementRef AXElement(id object) {
+    return object && CFGetTypeID((__bridge CFTypeRef)object) == AXUIElementGetTypeID()
+        ? (__bridge AXUIElementRef)object : NULL;
+}
+
+static NSString *AXString(id object) {
+    return object && CFGetTypeID((__bridge CFTypeRef)object) == CFStringGetTypeID() ? object : nil;
+}
+
+static BOOL AXSubroleIsReadable(id value) {
+    if (!value || CFGetTypeID((__bridge CFTypeRef)value) != AXValueGetTypeID()) return YES;
+    AXError error;
+    return AXValueGetValue((__bridge AXValueRef)value, kAXValueAXErrorType, &error)
+        && (error == kAXErrorAttributeUnsupported || error == kAXErrorNoValue);
+}
+
+static CGRect AXBounds(id position, id size) {
+    if (!position || CFGetTypeID((__bridge CFTypeRef)position) != AXValueGetTypeID()
+        || !size || CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID()) return CGRectNull;
+    CGPoint origin;
+    CGSize dimensions;
+    if (!AXValueGetValue((__bridge AXValueRef)position, kAXValueCGPointType, &origin)
+        || !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &dimensions)
+        || !isfinite(origin.x) || !isfinite(origin.y) || !isfinite(dimensions.width)
+        || !isfinite(dimensions.height) || dimensions.width <= 0 || dimensions.height <= 0) return CGRectNull;
+    return (CGRect){origin, dimensions};
+}
+
+static BOOL AXHasOwner(AXUIElementRef element, pid_t owner) {
+    pid_t pid = 0;
+    return element && AXUIElementGetPid(element, &pid) == kAXErrorSuccess && pid == owner;
+}
+
+// Core Graphics and Accessibility both describe visible bounds in global, top-left screen coordinates.
+static NSDictionary *UniqueGraphicsWindow(NSArray<NSDictionary *> *windows, pid_t pid, NSString *title, CGRect bounds) {
+    if (!title.length || CGRectIsEmpty(bounds)) return nil;
+    NSDictionary *match = nil;
+    for (NSDictionary *window in windows) {
+        if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid
+            && [window[(__bridge NSString *)kCGWindowLayer] intValue] == 0
+            && [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] > 0.01
+            && CGRectEqualToRect(bounds, WindowBounds(window))) {
+            NSString *candidateTitle = window[(__bridge NSString *)kCGWindowName];
+            if (!candidateTitle.length) return nil;
+            if (![title isEqualToString:candidateTitle]) continue;
+            if (match) return nil;
+            match = window;
+        }
+    }
+    return match;
+}
+
+static NSArray *AXWindowAttributes(AXUIElementRef window, NSTimeInterval deadline) {
+    return AXReadAttributes(window, @[(__bridge NSString *)kAXRoleAttribute, (__bridge NSString *)kAXTitleAttribute,
+        (__bridge NSString *)kAXPositionAttribute, (__bridge NSString *)kAXSizeAttribute], deadline);
+}
+
+static id AXWindowForGraphicsWindow(AXUIElementRef app, NSDictionary *window, NSArray<NSDictionary *> *windows,
+    pid_t pid, NSTimeInterval deadline) {
+    NSString *title = window[(__bridge NSString *)kCGWindowName];
+    CGRect bounds = WindowBounds(window);
+    if (!app || !window || UniqueGraphicsWindow(windows, pid, title, bounds) != window || !AXTimeRemaining(deadline)) return nil;
+    CFArrayRef elements = NULL;
+    AXError error = AXUIElementCopyAttributeValues(app, kAXWindowsAttribute, 0, AXWindowLimit + 1, &elements);
+    NSArray *candidates = CFBridgingRelease(elements);
+    if (error != kAXErrorSuccess || candidates.count > (NSUInteger)AXWindowLimit) return nil;
+
+    // Public AX does not expose a Core Graphics window number. Require a unique match in both lists.
+    id match = nil;
+    for (id candidate in candidates) {
+        AXUIElementRef element = AXElement(candidate);
+        if (!AXHasOwner(element, pid)) continue;
+        NSArray *attributes = AXWindowAttributes(element, deadline);
+        NSString *role = AXString(attributes[0]);
+        if (!role) return nil;
+        if (![role isEqualToString:(__bridge NSString *)kAXWindowRole]) continue;
+        NSString *candidateTitle = AXString(attributes[1]);
+        if (candidateTitle && ![candidateTitle isEqualToString:title]) continue;
+        CGRect candidateBounds = AXBounds(attributes[2], attributes[3]);
+        if (CGRectIsNull(candidateBounds)) return nil;
+        if (CGRectEqualToRect(bounds, candidateBounds)) {
+            if (!candidateTitle.length) return nil;
+            if (match) return nil;
+            match = candidate;
+        }
+    }
+    return match;
+}
+
+static NSString *AXOutputString(id object) {
+    NSString *text = AXString(object);
+    if (text.length > 256) {
+        NSUInteger end = 256;
+        if (CFStringIsSurrogateHighCharacter([text characterAtIndex:end - 1])) end--;
+        text = [text substringToIndex:end];
+    }
+    NSArray *parts = [text componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet];
+    NSString *clean = [[parts componentsJoinedByString:@" "]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return clean.length ? clean : nil;
+}
+
+static NSArray *AXChildElements(AXUIElementRef element, NSTimeInterval deadline, BOOL *truncated) {
+    for (NSString *attribute in @[(__bridge NSString *)kAXVisibleChildrenAttribute, (__bridge NSString *)kAXChildrenAttribute]) {
+        if (!AXTimeRemaining(deadline)) break;
+        CFArrayRef children = NULL;
+        AXError error = AXUIElementCopyAttributeValues(element, (__bridge CFStringRef)attribute,
+            0, AXChildLimit + 1, &children);
+        NSArray *objects = CFBridgingRelease(children);
+        if (error == kAXErrorSuccess) {
+            if (objects.count <= (NSUInteger)AXChildLimit) return objects;
+            *truncated = YES;
+            return [objects subarrayWithRange:NSMakeRange(0, AXChildLimit)];
+        }
+        if (error == kAXErrorCannotComplete) {
+            *truncated = YES;
+            return nil;
+        }
+    }
+    if (!AXTimeRemaining(deadline)) *truncated = YES;
+    return nil;
+}
+
+static void CollectAXNodes(id object, AXUIElementRef root, pid_t pid, CGRect visible, NSUInteger depth,
+    NSTimeInterval deadline, NSMutableSet *visited, NSMutableArray *nodes, BOOL *truncated) {
+    if (visited.count >= AXNodeLimit || depth > AXDepthLimit || !AXTimeRemaining(deadline)) {
+        *truncated = YES;
+        return;
+    }
+    AXUIElementRef element = AXElement(object);
+    if (!AXHasOwner(element, pid) || [visited containsObject:object]) return;
+    [visited addObject:object];
+
+    NSArray *attributes = AXReadAttributes(element, @[(__bridge NSString *)kAXRoleAttribute,
+        (__bridge NSString *)kAXSubroleAttribute, (__bridge NSString *)kAXPositionAttribute,
+        (__bridge NSString *)kAXSizeAttribute, (__bridge NSString *)kAXWindowAttribute], deadline);
+    if (!attributes || !AXSubroleIsReadable(attributes[1])) {
+        *truncated = YES;
+        return;
+    }
+    NSString *role = AXString(attributes[0]);
+    NSString *subrole = AXString(attributes[1]);
+    if (!role.length || [role isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]
+        || [subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) return;
+    AXUIElementRef window = AXElement(attributes[4]);
+    if (depth != 0 && (!window || !CFEqual(window, root))) return;
+
+    CGRect bounds = AXBounds(attributes[2], attributes[3]);
+    CGRect clipped = CGRectIntersection(bounds, visible);
+    if (CGRectIsEmpty(clipped)) return;
+
+    NSString *safeRole = AXOutputString(role);
+    if (!safeRole) return;
+    NSMutableDictionary *node = [@{@"depth": @(depth), @"role": safeRole} mutableCopy];
+    if (CGRectEqualToRect(bounds, clipped)) {
+        NSString *label = AXOutputString(AXRead(element, kAXTitleAttribute, deadline));
+        if (!label && [@[(__bridge NSString *)kAXButtonRole, (__bridge NSString *)kAXLinkRole,
+                (__bridge NSString *)kAXImageRole] containsObject:role]) {
+            label = AXOutputString(AXRead(element, kAXDescriptionAttribute, deadline));
+        }
+        if (label) node[@"label"] = label;
+        Boolean writable = true;
+        if ([role isEqualToString:(__bridge NSString *)kAXStaticTextRole] && AXTimeRemaining(deadline)
+            && AXUIElementIsAttributeSettable(element, kAXValueAttribute, &writable) == kAXErrorSuccess && !writable) {
+            NSString *text = AXOutputString(AXRead(element, kAXValueAttribute, deadline));
+            if (text) node[@"text"] = text;
+        }
+    }
+    [nodes addObject:node];
+    for (id child in AXChildElements(element, deadline, truncated)) {
+        if (visited.count >= AXNodeLimit || depth >= AXDepthLimit || !AXTimeRemaining(deadline)) {
+            *truncated = YES;
+            break;
+        }
+        CollectAXNodes(child, root, pid, clipped, depth + 1, deadline, visited, nodes, truncated);
+    }
+}
+
+static NSDictionary *ReadAccessibility(NSString *target) {
+    if (!ScreenAuthorized() || !AXIsProcessTrusted()) {
+        return Failure(@"permission_denied", @"An active desktop with Screen Recording and Accessibility access is required.", NO);
+    }
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    AXError timeout = system ? AXUIElementSetMessagingTimeout(system, 0.12f) : kAXErrorFailure;
+    if (system) CFRelease(system);
+    if (timeout != kAXErrorSuccess) {
+        return Failure(@"capability_unavailable", @"Accessibility messaging could not be bounded.", NO);
+    }
+
+    const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2.2;
+    NSArray *displays = DisplaySnapshot();
+    CGRect displayBounds = CGRectNull;
+    for (NSArray *display in displays) {
+        if ([target isEqualToString:DisplayID([display[0] unsignedIntValue])]) {
+            displayBounds = CGRectMake([display[1] doubleValue], [display[2] doubleValue],
+                [display[3] doubleValue], [display[4] doubleValue]);
+            break;
+        }
+    }
+    BOOL displayRead = !CGRectIsEmpty(displayBounds);
+    NSArray<NSDictionary *> *windows = WindowInfo();
+    NSDictionary *window = displayRead ? nil : WindowForTarget(windows, target);
+    if (!displays || !windows || (!displayRead && !window)) {
+        return Failure(@"target_changed", @"The selected desktop source is unavailable.", NO);
+    }
+
+    NSRunningApplication *owner = displayRead ? NSWorkspace.sharedWorkspace.frontmostApplication
+        : [NSRunningApplication runningApplicationWithProcessIdentifier:[window[(__bridge NSString *)kCGWindowOwnerPID] intValue]];
+    if (ProtectedApplication(owner)) {
+        return Failure(@"target_unsafe", @"Accessibility data cannot be read from this application.", NO);
+    }
+
+    pid_t pid = owner.processIdentifier;
+    id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    AXUIElementRef app = AXElement(application);
+    id focused = nil;
+    if (displayRead) {
+        focused = AXRead(app, kAXFocusedWindowAttribute, deadline);
+        AXUIElementRef element = AXElement(focused);
+        NSArray *attributes = AXWindowAttributes(element, deadline);
+        if (attributes && AXHasOwner(element, pid) && [AXString(attributes[0]) isEqualToString:(__bridge NSString *)kAXWindowRole]) {
+            CGRect bounds = AXBounds(attributes[2], attributes[3]);
+            if (!CGRectIsEmpty(bounds) && CGRectContainsRect(displayBounds, bounds)) {
+                window = UniqueGraphicsWindow(windows, pid, AXString(attributes[1]), bounds);
+            }
+        }
+    }
+    id rootObject = AXWindowForGraphicsWindow(app, window, windows, pid, deadline);
+    AXUIElementRef root = AXElement(rootObject);
+    AXUIElementRef focusedWindow = AXElement(focused);
+    if (!root || (displayRead && (!focusedWindow || !CFEqual(focusedWindow, root)))) {
+        return Failure(@"capability_unavailable", @"The authorized window does not have an unambiguous visible accessibility root.", NO);
+    }
+    CGRect bounds = WindowBounds(window);
+    NSString *windowId = displayRead ? WindowID([window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue], pid) : target;
+    NSMutableArray *nodes = [NSMutableArray array];
+    BOOL truncated = NO;
+    // Keep time in reserve to confirm the window and its authorization before returning any content.
+    CollectAXNodes(rootObject, root, pid, bounds, 0, deadline - 0.35, [NSMutableSet set], nodes, &truncated);
+
+    if (!ScreenAuthorized() || !AXIsProcessTrusted()) {
+        return Failure(@"permission_denied", @"Desktop or Accessibility access ended during the read.", NO);
+    }
+    NSArray<NSDictionary *> *currentWindows = WindowInfo();
+    NSDictionary *current = WindowForTarget(currentWindows, windowId);
+    id checkObject = AXWindowForGraphicsWindow(app, current, currentWindows, pid, deadline);
+    AXUIElementRef check = AXElement(checkObject);
+    if (!check || !CFEqual(root, check) || !CGRectEqualToRect(bounds, WindowBounds(current))
+        || ![displays isEqualToArray:DisplaySnapshot()]) {
+        return Failure(@"target_changed", @"The desktop source changed during the accessibility read.", NO);
+    }
+    if (displayRead) {
+        id finalFocused = AXRead(app, kAXFocusedWindowAttribute, deadline);
+        AXUIElementRef finalWindow = AXElement(finalFocused);
+        NSRunningApplication *foreground = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!finalWindow || !CFEqual(root, finalWindow) || foreground.processIdentifier != pid || ProtectedApplication(foreground)) {
+            return Failure(@"target_changed", @"The focused window changed during the accessibility read.", NO);
+        }
+    }
+    if (!ScreenAuthorized() || !AXIsProcessTrusted()) {
+        return Failure(@"permission_denied", @"Desktop or Accessibility access ended during the read.", NO);
+    }
+    if (!nodes.count) {
+        return Failure(@"capability_unavailable", @"No visible accessibility data was available for the authorized window.", NO);
+    }
+    return Result(@{@"nodes": nodes, @"truncated": @(truncated)});
+}
+
 static NSDictionary *Input(NSDictionary *request) {
     NSString *target = request[@"target"];
     NSDictionary *input = request[@"input"];
@@ -652,6 +945,7 @@ static NSDictionary *Handle(NSDictionary *request) {
     }
     if ([op isEqualToString:@"targets"]) return Targets();
     if ([op isEqualToString:@"capture"]) return Capture(request[@"target"]);
+    if ([op isEqualToString:@"accessibility"]) return ReadAccessibility(request[@"target"]);
     if ([op isEqualToString:@"input"]) return Input(request);
     if ([op isEqualToString:@"release"]) {
         return ReleaseInput() ? Result(nil) : Failure(@"delivery_unknown", @"Could not release desktop input.", YES);
