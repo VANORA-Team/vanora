@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::InteractionRequestMessage;
+
 /// Model-originated requests serviced by an attached user frontend.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -142,6 +144,15 @@ pub struct HostTaskRecord {
     pub result: Option<String>,
     pub error: Option<String>,
     pub changes_available: bool,
+}
+
+/// A task record with the live requests awaiting a reply from its frontend.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HostTaskObservation {
+    #[serde(flatten)]
+    pub record: HostTaskRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactions: Vec<InteractionRequestMessage>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

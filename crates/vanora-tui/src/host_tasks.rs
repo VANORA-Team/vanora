@@ -8,10 +8,11 @@ use tokio::task::JoinHandle;
 use vanora_client::RemoteServerHttpError;
 use vanora_core::{host_capacity, host_task_files};
 use vanora_protocol::{
+    InteractionRequestMessage,
     host_capacity::HostCapacity,
     host_task::{
-        HostTaskFileChange, HostTaskRecord, HostTaskRequest, HostTaskStatus, HostTaskVersion,
-        HostTaskVersionSource,
+        HostTaskFileChange, HostTaskObservation, HostTaskRecord, HostTaskRequest, HostTaskStatus,
+        HostTaskVersion, HostTaskVersionSource,
     },
 };
 
@@ -24,6 +25,7 @@ pub(crate) struct TaskUi {
     panel: Option<Panel>,
     records: BTreeMap<(String, String), TaskRow>,
     monitors: HashMap<(String, String), JoinHandle<()>>,
+    waiting: BTreeMap<(String, String), Vec<InteractionRequestMessage>>,
     announced: HashSet<(String, String)>,
     delivering: HashSet<(String, String)>,
     delivered: HashSet<(String, String)>,
@@ -44,6 +46,12 @@ impl Drop for TaskUi {
 impl TaskUi {
     pub(crate) fn is_open(&self) -> bool {
         self.panel.is_some()
+    }
+
+    pub(crate) fn awaiting_reply_on(&self) -> Option<&str> {
+        self.waiting
+            .first_key_value()
+            .map(|((host, _), _)| host.as_str())
     }
 
     fn next_request(&mut self) -> u64 {
@@ -337,6 +345,7 @@ pub(crate) enum Event {
     Updated {
         row: Box<TaskRow>,
         observation: Observation,
+        interactions: Option<Vec<InteractionRequestMessage>>,
     },
     Capacity {
         generation: Option<u64>,
@@ -929,6 +938,7 @@ pub(crate) fn perform(
                             ..row
                         }),
                         observation: Observation::Progress,
+                        interactions: None,
                     },
                     Err(error) => Event::Notice(Err(error)),
                 }
@@ -1012,7 +1022,17 @@ fn command(
     let (verb, task) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
     dismiss(tab);
     match verb {
-        "" | "list" => refresh(tab, hosts, origin.session, true, event_tx),
+        "" => {
+            if let Some((key, _)) = tab.app.host_tasks.waiting.first_key_value() {
+                tab.app.host_tasks.panel = Some(Panel::Detail {
+                    key: key.clone(),
+                    first_row: 0,
+                });
+            } else {
+                refresh(tab, hosts, origin.session, true, event_tx);
+            }
+        }
+        "list" => refresh(tab, hosts, origin.session, true, event_tx),
         "hosts" => {
             let candidates = list_hosts(tab, hosts, &targets);
             read_capacity(tab, origin, candidates, None, event_tx);
@@ -1348,17 +1368,24 @@ async fn poll_task(
     interval: Duration,
 ) {
     let id_on_host = row.id().to_owned();
+    let mut last_interactions = Vec::new();
     loop {
         tokio::time::sleep(interval).await;
         if tx.is_closed() {
             return;
         }
-        let observation = match client.host_task(&id_on_host).await {
-            Ok(current) => {
+        let (observation, interactions) = match client.observe_host_task(&id_on_host).await {
+            Ok(HostTaskObservation {
+                record: current,
+                interactions,
+            }) => {
                 let progress = record_progress(&current);
                 if row.record.as_ref().is_some_and(|prior| {
                     let previous = record_progress(prior);
-                    progress < previous || progress == previous && row.error.is_none()
+                    progress < previous
+                        || progress == previous
+                            && row.error.is_none()
+                            && interactions == last_interactions
                 }) {
                     continue;
                 }
@@ -1374,7 +1401,8 @@ async fn poll_task(
                 };
                 row.record = Some(current);
                 row.error = None;
-                observation
+                last_interactions.clone_from(&interactions);
+                (observation, Some(interactions))
             }
             Err(error) => {
                 let absent = row.record.is_none()
@@ -1386,9 +1414,9 @@ async fn poll_task(
                 }
                 row.error = Some(format!("{error:#}"));
                 if absent {
-                    Observation::Missing
+                    (Observation::Missing, None)
                 } else {
-                    Observation::Progress
+                    (Observation::Progress, None)
                 }
             }
         };
@@ -1398,6 +1426,7 @@ async fn poll_task(
                 UiEvent::HostTask(Box::new(Event::Updated {
                     row: Box::new(row.clone()),
                     observation,
+                    interactions,
                 })),
             ))
             .is_err()
@@ -1723,9 +1752,16 @@ pub(crate) fn receive(
                 }
             }
         }
-        Event::Updated { row, observation } => {
+        Event::Updated {
+            row,
+            observation,
+            interactions,
+        } => {
             let mut row = *row;
             let fresh = remember_row(&mut tab.app.host_tasks, &mut row);
+            if fresh && let Some(interactions) = interactions {
+                update_waiting(&mut tab.app, &row, interactions);
+            }
             if observation != Observation::Progress
                 && let Some(monitor) = tab.app.host_tasks.monitors.remove(&row.key())
             {
@@ -1837,8 +1873,30 @@ fn remember_row(ui: &mut TaskUi, row: &mut TaskRow) -> bool {
             _ => {}
         }
     }
+    if row
+        .record
+        .as_ref()
+        .is_some_and(|record| record.status != HostTaskStatus::Running)
+    {
+        ui.waiting.remove(&key);
+    }
     ui.records.insert(key, row.clone());
     fresh
+}
+
+fn update_waiting(app: &mut App, row: &TaskRow, interactions: Vec<InteractionRequestMessage>) {
+    let key = row.key();
+    if interactions.is_empty() {
+        app.host_tasks.waiting.remove(&key);
+    } else if app.host_tasks.waiting.insert(key, interactions).is_none() {
+        app.set_flash(
+            format!(
+                "Host task on {} needs a reply · /host-task",
+                sanitize_single_line(&row.host)
+            ),
+            Duration::from_secs(4),
+        );
+    }
 }
 
 fn announce_completion(tab: &mut Tab, row: &TaskRow) {
@@ -2272,20 +2330,24 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
             "Enter approve and run · T change task trust · ↑/↓ scroll · Esc decline"
         }
         Panel::List { selected } => {
-            for (index, task) in app
+            for (index, (key, task)) in app
                 .host_tasks
                 .records
-                .values()
+                .iter()
                 .enumerate()
                 .skip(selected.saturating_sub(6))
                 .take(7)
             {
+                let status = if app.host_tasks.waiting.contains_key(key) {
+                    "needs a reply"
+                } else {
+                    task.status()
+                };
                 output.push(choose(
                     index == *selected,
                     &format!(
-                        "{} · {} · {} · {}",
+                        "{} · {status} · {} · {}",
                         task.host,
-                        task.status(),
                         task.id(),
                         task.request().task
                     ),
@@ -2297,11 +2359,23 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
             "↑/↓ select · Enter details · Esc close"
         }
         Panel::Detail { key, first_row } => {
+            let waiting = app.host_tasks.waiting.get(key);
             if let Some(task) = app.host_tasks.records.get(key) {
                 output.push(row(
                     "text",
                     &format!("{} · {} · {}", task.host, task.id(), task.status()),
                 ));
+                if let Some(requests) = waiting {
+                    for interaction in requests.iter().take(3) {
+                        output.push(row("warning", &interaction_summary(&interaction.kind)));
+                    }
+                    if requests.len() > 3 {
+                        output.push(row(
+                            "warning",
+                            &format!("{} more requests", requests.len() - 3),
+                        ));
+                    }
+                }
                 detail.push(format!("Task  {}", task.request().task));
                 detail.push(format!("Target workspace  {}", task.request().workspace));
                 if let Some(version) = &task.request().version {
@@ -2330,7 +2404,11 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
                 }
             }
             scroll = Some(*first_row);
-            "Enter open session · C cancel · R retry · D download · M send result to model · B list"
+            if waiting.is_some() {
+                "Enter respond in task session · C cancel · B list"
+            } else {
+                "Enter open session · C cancel · R retry · D download · M send result to model · B list"
+            }
         }
         Panel::Download { directory, .. } => {
             output.push(row(
@@ -2359,6 +2437,23 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
     }
     output.push(row("dim", footer));
     output
+}
+
+fn interaction_summary(kind: &InteractionKind) -> String {
+    match kind {
+        InteractionKind::Question { question, .. } => format!("Question · {question}"),
+        InteractionKind::Permission {
+            tool_name, reason, ..
+        } => {
+            if let Some(reason) = reason {
+                format!("Permission for {tool_name} · {reason}")
+            } else {
+                format!("Permission for {tool_name}")
+            }
+        }
+        InteractionKind::PlanApproval { .. } => "Plan approval required".to_owned(),
+        InteractionKind::HostCoordination { .. } => "Host task review required".to_owned(),
+    }
 }
 
 fn capacity_lines(candidate: &CandidateCapacity) -> Vec<String> {

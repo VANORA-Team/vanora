@@ -124,11 +124,16 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
     assert_eq!(task.id, task_id);
     assert_eq!(task.submitted_by, format!("device:{}", paired.device.id));
     assert_eq!(task.status, HostTaskStatus::Queued);
-    let Json(read) = show(State(state.clone()), header, AxumPath(task_id.clone()))
+    let read = show(State(state.clone()), header, AxumPath(task_id.clone()))
         .await
-        .map_err(status_error)?;
-    assert_eq!(read.id, task_id);
-    assert_eq!(read.workspace, opened.path);
+        .map_err(status_error)?
+        .into_response();
+    let body = axum::body::to_bytes(read.into_body(), 65_536).await?;
+    let old_record: HostTaskRecord = serde_json::from_slice(&body)?;
+    let observation: HostTaskObservation = serde_json::from_slice(&body)?;
+    assert_eq!(old_record.id, task_id);
+    assert_eq!(old_record.workspace, opened.path);
+    assert!(observation.interactions.is_empty());
 
     let grant = state
         .grants
@@ -279,6 +284,7 @@ async fn task_session_history_and_lifecycle_are_private_to_the_submitting_device
     };
     let session_text = session_id.to_string();
     let linked = session_text.clone();
+    let saved_task_id = task_id.clone();
     state
         .host_tasks
         .db(move |store| {
@@ -286,7 +292,7 @@ async fn task_session_history_and_lifecycle_are_private_to_the_submitting_device
                 store.reserve(record, &[1; 32])?,
                 Reservation::Inserted(_)
             ));
-            store.update(&task_id, move |record| {
+            store.update(&saved_task_id, move |record| {
                 record.session_id = Some(linked);
                 true
             })?;
@@ -303,6 +309,24 @@ async fn task_session_history_and_lifecycle_are_private_to_the_submitting_device
         None,
     )?;
     let grant = bearer(&grant.bearer_token)?;
+    for (headers, expected) in [
+        (&owner, StatusCode::OK),
+        (&origin, StatusCode::OK),
+        (&other, StatusCode::NOT_FOUND),
+        (&grant, StatusCode::UNAUTHORIZED),
+    ] {
+        let response = show(
+            State(state.clone()),
+            headers.clone(),
+            AxumPath(task_id.clone()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+    }
     for (headers, allowed) in [
         (&owner, true),
         (&origin, true),

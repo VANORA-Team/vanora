@@ -30,8 +30,8 @@ use vanora_protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, SessionListItem, SessionRunOutcome,
     host_capacity::{HostTaskLoad, HostTaskTiming},
     host_task::{
-        HostTaskCompletion, HostTaskFileChange, HostTaskRecord, HostTaskRequest, HostTaskStatus,
-        HostTaskVersion,
+        HostTaskCompletion, HostTaskFileChange, HostTaskObservation, HostTaskRecord,
+        HostTaskRequest, HostTaskStatus, HostTaskVersion,
     },
 };
 
@@ -554,8 +554,22 @@ async fn show(
     State(state): State<ServerState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> std::result::Result<Json<HostTaskRecord>, TaskError> {
-    Ok(Json(lookup(&state, &headers, &id).await?))
+) -> std::result::Result<impl IntoResponse, TaskError> {
+    let record = lookup(&state, &headers, &id).await?;
+    let interactions = record
+        .session_id
+        .as_deref()
+        .filter(|_| record.status == HostTaskStatus::Running)
+        .and_then(|session_id| session_id.parse().ok())
+        .and_then(|session_id| state.sessions.supervisor.get(session_id))
+        .map_or_else(Vec::new, |session| session.pending_interactions());
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(HostTaskObservation {
+            record,
+            interactions,
+        }),
+    ))
 }
 
 async fn submit(

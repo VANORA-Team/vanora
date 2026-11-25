@@ -205,7 +205,7 @@ async fn offline_receipt_observes_completed_task_without_forwarding_it() -> Resu
         ],
     )
     .await?;
-    let [(row, observation)] = updates.as_slice() else {
+    let [(row, observation, _)] = updates.as_slice() else {
         anyhow::bail!("expected one update when the Host is back online");
     };
     assert_eq!(*observation, Observation::RecoveredCompletion);
@@ -218,7 +218,7 @@ async fn offline_receipt_observes_completed_task_without_forwarding_it() -> Resu
 #[tokio::test]
 async fn missing_task_receipt_keeps_explicit_retry() -> Result<()> {
     let updates = observe(recovered_row(), [("404 Not Found", String::new())]).await?;
-    let [(row, observation)] = updates.as_slice() else {
+    let [(row, observation, _)] = updates.as_slice() else {
         anyhow::bail!("expected one update confirming the task is absent");
     };
     assert_eq!(*observation, Observation::Missing);
@@ -238,14 +238,65 @@ async fn recovered_running_task_keeps_live_completion_delivery() -> Result<()> {
     let completed = serde_json::to_string(&task_record(&row, HostTaskStatus::Completed))?;
     let updates = observe(row, [("200 OK", running), ("200 OK", completed)]).await?;
     let [
-        (running, Observation::Progress),
-        (completed, Observation::LiveCompletion),
+        (running, Observation::Progress, _),
+        (completed, Observation::LiveCompletion, _),
     ] = updates.as_slice()
     else {
         anyhow::bail!("expected the active run followed by its live completion");
     };
     assert_eq!(running.status(), "running");
     assert_eq!(completed.status(), "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_interactions_change_without_updating_the_task_record() -> Result<()> {
+    let mut row = recovered_row();
+    let record = task_record(&row, HostTaskStatus::Running);
+    row.record = Some(record.clone());
+    row.error = None;
+    let pending = vec![InteractionRequestMessage {
+        message_type: vanora_protocol::InteractionRequestType::Request,
+        id: 1,
+        kind: InteractionKind::Question {
+            question: "Which target?".to_owned(),
+            choices: vec!["debug".to_owned(), "release".to_owned()],
+        },
+        deferred: false,
+    }];
+    let waiting = serde_json::to_string(&HostTaskObservation {
+        record: record.clone(),
+        interactions: pending.clone(),
+    })?;
+    let running = serde_json::to_string(&record)?;
+    let completed = serde_json::to_string(&task_record(&row, HostTaskStatus::Completed))?;
+    let updates = observe(
+        row,
+        [
+            ("200 OK", running.clone()),
+            ("200 OK", waiting.clone()),
+            ("200 OK", waiting.clone()),
+            ("503 Service Unavailable", String::new()),
+            ("200 OK", waiting),
+            ("200 OK", running),
+            ("200 OK", completed),
+        ],
+    )
+    .await?;
+    let [
+        (_, Observation::Progress, Some(first)),
+        (offline, Observation::Progress, None),
+        (_, Observation::Progress, Some(restored)),
+        (_, Observation::Progress, Some(resolved)),
+        (_, Observation::LiveCompletion, _),
+    ] = updates.as_slice()
+    else {
+        anyhow::bail!("expected one update per request change, disconnect, and recovery");
+    };
+    assert_eq!(*first, pending);
+    assert!(offline.error.is_some());
+    assert_eq!(*restored, pending);
+    assert!(resolved.is_empty());
     Ok(())
 }
 
@@ -327,10 +378,12 @@ fn task_record(row: &TaskRow, status: HostTaskStatus) -> HostTaskRecord {
     }
 }
 
+type TaskUpdate = (TaskRow, Observation, Option<Vec<InteractionRequestMessage>>);
+
 async fn observe<const N: usize>(
     row: TaskRow,
     responses: [(&'static str, String); N],
-) -> Result<Vec<(TaskRow, Observation)>> {
+) -> Result<Vec<TaskUpdate>> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let client = RemoteServerClient::new(&format!("http://{}", listener.local_addr()?), "token")?;
     let request_line = format!("GET /v2/host-tasks/{} HTTP/1.1\r\n", row.id());
@@ -375,10 +428,15 @@ async fn observe<const N: usize>(
         let UiEvent::HostTask(event) = message else {
             anyhow::bail!("expected Host task update");
         };
-        let Event::Updated { row, observation } = *event else {
+        let Event::Updated {
+            row,
+            observation,
+            interactions,
+        } = *event
+        else {
             anyhow::bail!("expected observed task update");
         };
-        updates.push((*row, observation));
+        updates.push((*row, observation, interactions));
     }
     Ok(updates)
 }

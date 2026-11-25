@@ -2406,6 +2406,12 @@ impl SessionHandle {
         self.session_id
     }
 
+    pub(crate) fn pending_interactions(&self) -> Vec<InteractionRequestMessage> {
+        let router = read_lock(&self.pending);
+        let pending = mutex_lock(&router);
+        ordered_pending_interaction_records(&pending)
+    }
+
     pub(crate) fn post_host_task_completion(
         &self,
         completion: vanora_protocol::host_task::HostTaskCompletion,

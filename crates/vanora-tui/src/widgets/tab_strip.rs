@@ -35,7 +35,7 @@ pub(crate) fn frame_is_animated(tabs: &[Tab], active_tab: usize, _width: usize) 
 
 /// Whether the tab is running, waiting for a reply, failed, or idle.
 pub(crate) fn tab_activity(tab: &Tab) -> TabActivity {
-    if tab.app.current_interaction().is_some() {
+    if tab.app.current_interaction().is_some() || tab.app.host_tasks.awaiting_reply_on().is_some() {
         TabActivity::Waiting
     } else if matches!(
         tab.app.state,

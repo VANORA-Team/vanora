@@ -201,8 +201,11 @@ out before approving the task. Links and non-regular files require a prepared
 workspace with ordinary files and directories.
 
 Open `/host-task` in the source session to see the task list. Select a task and
-press Enter to see its details. Enter opens the remote task session, with its
-output and pending tool approvals. **C** cancels, **R** retries an unconfirmed
+press Enter to see its details. The source session shows when a task needs a
+reply. In that case, `/host-task` opens the waiting task directly and lists
+its pending requests. Press Enter to respond in the task session on A. This
+includes `ask` questions, sandbox and other tool approvals, and supported
+interaction prompts. **B** returns to the task list. **C** cancels, **R** retries an unconfirmed
 submission with its original task ID, and **D** downloads the review files to
 a new local directory. The manifest identifies changed paths and their before
 and after digests. It includes the current contents of changed files that fit
@@ -233,8 +236,10 @@ Host-authorized API clients can inspect a destination fingerprint with
 fingerprint with `GET /v2/sessions/{id}/host-task-version`. Submit a task with
 `PUT /v2/host-tasks/{id}`. A repeated request with the same ID, origin and
 approved version returns the existing task. Changing the request for an
-existing ID returns HTTP 409. `GET` reads the record, `DELETE` requests
-cancellation, and `GET /v2/host-tasks/{id}/changes` returns the review files.
+existing ID returns HTTP 409. `GET` reads the record and any pending live
+interactions, `DELETE` requests cancellation, and
+`GET /v2/host-tasks/{id}/changes` returns the review files. Authorized task
+session connections receive and answer interactions using the session protocol.
 After Core restarts, a task that was still in progress is marked interrupted
 and its workspace is retained for inspection.
 

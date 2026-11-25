@@ -963,7 +963,11 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
         }
     }
     let name = app.session_name.as_deref().map(sanitize_single_line);
-    let status = sanitize_single_line(&app.status);
+    let waiting_on = app.host_tasks.awaiting_reply_on();
+    let status = match waiting_on {
+        Some(host) => format!("/host-task · {} needs a reply", sanitize_single_line(host)),
+        None => sanitize_single_line(&app.status),
+    };
     if !status.is_empty() && !working_label(app).is_some_and(|label| status.starts_with(label)) {
         let has_activity = !left.is_empty();
         let separator = if has_activity { " · " } else { " " };
@@ -978,7 +982,11 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
         if room >= 4 {
             left.push(text::span(theme::fg("dim"), separator));
             left.push(text::span(
-                theme::fg("muted"),
+                theme::fg(if waiting_on.is_some() {
+                    "warning"
+                } else {
+                    "muted"
+                }),
                 truncate_right(&status, room),
             ));
         }

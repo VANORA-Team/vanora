@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result};
 use vanora_protocol::host_task::{
-    HostTaskCompletion, HostTaskFileChange, HostTaskRecord, HostTaskRequest, HostTaskVersion,
+    HostTaskCompletion, HostTaskFileChange, HostTaskObservation, HostTaskRecord, HostTaskRequest,
+    HostTaskVersion,
 };
 
 use crate::{RemoteServerClient, RemoteServerHttpError};
@@ -19,6 +20,11 @@ impl RemoteServerClient {
     }
 
     pub async fn host_task(&self, id: &str) -> Result<HostTaskRecord> {
+        Ok(self.observe_host_task(id).await?.record)
+    }
+
+    /// Read a task and its pending requests without opening its session.
+    pub async fn observe_host_task(&self, id: &str) -> Result<HostTaskObservation> {
         let url = self.endpoint(&["v2", "host-tasks", id])?;
         self.host_task_json(self.http.get(url))
             .await
