@@ -124,6 +124,17 @@ static NSString *WindowID(CGWindowID window, pid_t pid) {
     return [NSString stringWithFormat:@"window:%u:%d:%.6f", window, pid, launch];
 }
 
+static NSDictionary *WindowForTarget(NSArray<NSDictionary *> *windows, NSString *target) {
+    for (NSDictionary *window in windows) {
+        CGWindowID windowId = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        pid_t pid = [window[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+        if ([target isEqualToString:WindowID(windowId, pid)]) {
+            return window;
+        }
+    }
+    return nil;
+}
+
 static NSString *DisplayID(CGDirectDisplayID display) {
     return [NSString stringWithFormat:@"display:%u", display];
 }
@@ -252,6 +263,7 @@ static NSDictionary *Capture(NSString *target) {
     }
     SCContentFilter *filter;
     CGRect rect = CGRectNull;
+    BOOL windowCapture = NO;
     for (SCDisplay *display in content.displays) {
         if ([target isEqualToString:DisplayID(display.displayID)]) {
             filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
@@ -262,13 +274,9 @@ static NSDictionary *Capture(NSString *target) {
     if (!filter) {
         for (SCWindow *window in content.windows) {
             if (window.owningApplication && [target isEqualToString:WindowID(window.windowID, window.owningApplication.processID)]) {
-                for (NSDictionary *info in WindowInfo()) {
-                    if ([info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == window.windowID) {
-                        rect = WindowBounds(info);
-                        break;
-                    }
-                }
+                rect = WindowBounds(WindowForTarget(WindowInfo(), target));
                 filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+                windowCapture = YES;
                 break;
             }
         }
@@ -281,11 +289,18 @@ static NSDictionary *Capture(NSString *target) {
     if (!ScreenAuthorized()) {
         return Failure(@"permission_denied", @"Screen Recording or the desktop session ended while capturing.", NO);
     }
+    if (displays && ![displays isEqualToArray:DisplaySnapshot()]) {
+        return Failure(@"target_changed", @"The display layout changed while taking the screenshot.", NO);
+    }
+    // A window can move during the asynchronous capture without changing the display layout.
+    if (windowCapture) {
+        NSDictionary *window = WindowForTarget(WindowInfo(), target);
+        if (!CGRectEqualToRect(rect, WindowBounds(window))) {
+            return Failure(@"target_changed", @"The selected window moved, changed size, or closed during capture.", NO);
+        }
+    }
     if (!png || !displays) {
         return Failure(@"capture_unavailable", @"ScreenCaptureKit could not capture the selected target.", NO);
-    }
-    if (![displays isEqualToArray:DisplaySnapshot()]) {
-        return Failure(@"target_changed", @"The display layout changed while taking the screenshot.", NO);
     }
     savedTarget = target;
     savedRect = rect;
@@ -426,15 +441,12 @@ static BOOL MatchesFrame(NSString *target, NSArray<NSDictionary *> *windows, NSD
             return YES;
         }
     }
-    for (NSDictionary *candidate in windows) {
-        CGWindowID windowId = [candidate[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-        pid_t pid = [candidate[(__bridge NSString *)kCGWindowOwnerPID] intValue];
-        if ([target isEqualToString:WindowID(windowId, pid)] && CGRectEqualToRect(savedRect, WindowBounds(candidate))) {
-            *window = candidate;
-            return YES;
-        }
+    NSDictionary *candidate = WindowForTarget(windows, target);
+    if (!candidate || !CGRectEqualToRect(savedRect, WindowBounds(candidate))) {
+        return NO;
     }
-    return NO;
+    *window = candidate;
+    return YES;
 }
 
 static NSDictionary *HitWindow(NSArray<NSDictionary *> *windows, CGPoint point) {
