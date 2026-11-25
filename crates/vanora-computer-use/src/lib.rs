@@ -6,6 +6,8 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod session;
+#[cfg(any(target_os = "macos", windows, test))]
+mod target_ids;
 #[cfg(windows)]
 mod windows;
 

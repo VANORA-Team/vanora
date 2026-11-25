@@ -50,12 +50,14 @@ use windows::{
 
 use crate::{
     Backend, BackendInputFailure, Capabilities, Capture, Geometry, Input, Target, TargetKind,
+    target_ids::TargetIds,
 };
 use session_watch::SessionWatch;
 
 struct WindowsDesktop {
     held_input: input::HeldInput,
     session_watch: Option<SessionWatch>,
+    target_ids: TargetIds,
 }
 
 pub(crate) fn connect() -> Result<Box<dyn Backend>> {
@@ -64,6 +66,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
     Ok(Box::new(WindowsDesktop {
         held_input: input::HeldInput::default(),
         session_watch: None,
+        target_ids: TargetIds::default(),
     }))
 }
 
@@ -89,18 +92,19 @@ impl Backend for WindowsDesktop {
                 .context("enumerate displays")?;
             EnumWindows(Some(enumerate_window), data).context("enumerate windows")?;
         }
-        Ok(targets)
+        Ok(self.target_ids.refresh(targets))
     }
 
     fn capture(&mut self, target: &Target) -> Result<Capture> {
         session_watch::validate(self.session_watch.as_ref())?;
         let _dpi = PhysicalPixels::enter()?;
-        let source = Source::resolve(target)?;
+        let target = self.target_ids.resolve(target)?;
+        let source = Source::resolve(&target)?;
         let geometry = source.geometry()?;
         let image = capture::read(&source, geometry)?;
         session_watch::validate(self.session_watch.as_ref())?;
         ensure!(
-            Source::resolve(target)?.geometry()? == geometry,
+            Source::resolve(&target)?.geometry()? == geometry,
             "target changed while Windows was capturing it"
         );
         Ok(Capture { image, geometry })
@@ -114,10 +118,14 @@ impl Backend for WindowsDesktop {
         cancelled: &AtomicBool,
     ) -> Result<()> {
         let _dpi = PhysicalPixels::enter().map_err(target_unsafe)?;
+        let target = self
+            .target_ids
+            .resolve(target)
+            .map_err(|error| input_failure(ErrorCode::TargetChanged, error, Delivery::NotSent))?;
         input::perform(
             &mut self.held_input,
             self.session_watch.as_ref(),
-            target,
+            &target,
             geometry,
             action,
             cancelled,
@@ -141,6 +149,7 @@ impl Backend for WindowsDesktop {
     fn close(&mut self) -> Result<()> {
         let released = self.release();
         self.session_watch = None;
+        self.target_ids.clear();
         released
     }
 }

@@ -22,6 +22,7 @@ use vanora_protocol::computer_use::{Access, Delivery, ErrorCode, Failure, Grant}
 
 use crate::{
     Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Point, Target,
+    target_ids::TargetIds,
 };
 
 const BUNDLE_EXECUTABLE: &str = "VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos";
@@ -53,12 +54,14 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
     Ok(Box::new(MacDesktop {
         helper,
         input_allowed: permissions.input,
+        target_ids: TargetIds::default(),
     }))
 }
 
 struct MacDesktop {
     helper: Helper,
     input_allowed: bool,
+    target_ids: TargetIds,
 }
 
 #[derive(Deserialize)]
@@ -93,10 +96,12 @@ impl Backend for MacDesktop {
     }
 
     fn targets(&mut self) -> Result<Vec<Target>> {
-        self.helper.call(json!({"op":"targets"}), CAPTURE_TIMEOUT)
+        let targets = self.helper.call(json!({"op":"targets"}), CAPTURE_TIMEOUT)?;
+        Ok(self.target_ids.refresh(targets))
     }
 
     fn capture(&mut self, target: &Target) -> Result<Capture> {
+        let target = self.target_ids.resolve(target)?;
         let shot: Screenshot = self
             .helper
             .call(json!({"op":"capture", "target":target.id}), CAPTURE_TIMEOUT)?;
@@ -139,6 +144,14 @@ impl Backend for MacDesktop {
         if cancelled.load(Ordering::Acquire) {
             return Err(cancelled_input(Delivery::NotSent));
         }
+        let target = self
+            .target_ids
+            .resolve(target)
+            .map_err(|error| BackendInputFailure {
+                error: Failure::new(ErrorCode::TargetChanged, error.to_string()),
+                delivery: Delivery::NotSent,
+            })?;
+        let target = &target;
         match input {
             Input::Move { point } => self.pointer(target, geometry, *point, "move"),
             Input::Click { point, button, count } => self.command(target, geometry, json!({
@@ -215,6 +228,11 @@ impl Backend for MacDesktop {
 
     fn release(&mut self) -> Result<()> {
         self.helper.call(json!({"op":"release"}), INPUT_TIMEOUT)
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.target_ids.clear();
+        self.release()
     }
 }
 
@@ -412,6 +430,7 @@ done
 "#,
             ]))?,
             input_allowed: true,
+            target_ids: TargetIds::default(),
         };
         let mut grant = Grant {
             desktop_session_id: "test".into(),
