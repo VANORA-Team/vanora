@@ -587,7 +587,11 @@ impl Drop for Helper {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use vanora_protocol::computer_use::{Scope, TargetKind};
+    use crate::DesktopSession;
+    use vanora_protocol::computer_use::{
+        ActResult, Action, ActionOutcome, Crop, Frame, Observation, Reply, Request, Scope,
+        TargetKind,
+    };
 
     #[test]
     fn accessibility_uses_the_native_id_of_the_selected_window() -> Result<()> {
@@ -734,6 +738,7 @@ done
         let mut fixture = Fixture(
             Command::new(program)
                 .arg(&title)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?,
         );
@@ -899,6 +904,183 @@ done
         }
         await_event("release")?;
         backend.release()?;
+        verify_frame_coordinates(backend, target, &mut fixture, &receive, &cancelled)
+    }
+
+    fn verify_frame_coordinates(
+        backend: Box<dyn Backend>,
+        target: Target,
+        fixture: &mut Fixture,
+        events: &mpsc::Receiver<String>,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let session_id = "macos-coordinate-fixture";
+        let (mut desktop, _) = DesktopSession::open(
+            backend,
+            Grant {
+                desktop_session_id: session_id.into(),
+                scope: Scope::TestDesktop,
+                access: Access::Control,
+                max_image_width: 128,
+                max_image_height: 128,
+            },
+        )?;
+        let Reply::Session {
+            frame: Some(full), ..
+        } = desktop.execute(
+            Request::Select {
+                desktop_session_id: session_id.into(),
+                target_id: target.id,
+            },
+            cancelled,
+        )
+        else {
+            anyhow::bail!("expected a scaled frame of the native fixture");
+        };
+        assert_eq!(full.width, 128);
+
+        let click = |desktop: &mut DesktopSession, frame: &Frame| -> Result<ActResult> {
+            let point = blue_marker(frame)?;
+            let reply = desktop.execute(
+                Request::Act {
+                    desktop_session_id: session_id.into(),
+                    frame_id: frame.frame_id.clone(),
+                    actions: vec![Action::Click {
+                        x: point.x,
+                        y: point.y,
+                        button: Button::Left,
+                        count: 1,
+                    }],
+                    observe_after: true,
+                },
+                cancelled,
+            );
+            let Reply::Act { result } = reply else {
+                anyhow::bail!("expected a macOS click result, got {reply:?}");
+            };
+            Ok(result)
+        };
+        let expect_click = |result: ActResult| -> Result<Frame> {
+            assert_eq!(result.outcome, ActionOutcome::Completed, "{result:?}");
+            assert_eq!(result.delivery, Delivery::Sent);
+            assert_eq!(result.observation, Observation::Fresh);
+            let event = events.recv_timeout(Duration::from_secs(5))?;
+            let (x, y) = event
+                .strip_prefix("point ")
+                .and_then(|position| position.split_once(' '))
+                .with_context(|| format!("expected a native pointer position, got {event:?}"))?;
+            let (x, y) = (x.parse::<f64>()?, y.parse::<f64>()?);
+            // A pixel in the scaled presentation spans two to three AppKit points.
+            ensure!(
+                (x - 260.0).abs() <= 3.0 && (y - 126.0).abs() <= 3.0,
+                "the native click landed at ({x}, {y}) outside the center of the blue marker"
+            );
+            for expected in ["click", "release"] {
+                assert_eq!(events.recv_timeout(Duration::from_secs(5))?, expected);
+            }
+            result
+                .frame
+                .context("click did not refresh the fixture frame")
+        };
+
+        let full = expect_click(click(&mut desktop, &full)?)?;
+        let point = blue_marker(&full)?;
+        ensure!(
+            point.x >= 10
+                && point.y >= 10
+                && point.x + 10 <= full.width
+                && point.y + 10 <= full.height,
+            "the fixture marker is too close to a capture boundary"
+        );
+        let Reply::Observation { frame: crop } = desktop.execute(
+            Request::Observe {
+                desktop_session_id: session_id.into(),
+                crop: Some(Crop {
+                    frame_id: full.frame_id,
+                    x: point.x - 10,
+                    y: point.y - 10,
+                    width: 20,
+                    height: 20,
+                }),
+            },
+            cancelled,
+        ) else {
+            anyhow::bail!("expected a zoomed crop around the fixture marker");
+        };
+        assert!(crop.width > 20 && crop.height > 20);
+        let old = expect_click(click(&mut desktop, &crop)?)?;
+
+        let commands = fixture
+            .0
+            .stdin
+            .as_mut()
+            .context("fixture stdin unavailable")?;
+        let mut change_window = |command: &str, event: &str| -> Result<()> {
+            writeln!(commands, "{command}")?;
+            commands.flush()?;
+            assert_eq!(events.recv_timeout(Duration::from_secs(5))?, event);
+            Ok(())
+        };
+        let expect_rejection = |result: &ActResult| {
+            assert_eq!(result.outcome, ActionOutcome::Failed, "{result:?}");
+            assert_eq!(result.delivery, Delivery::NotSent);
+            assert_eq!(
+                result.error.as_ref().map(|error| error.code),
+                Some(ErrorCode::TargetChanged)
+            );
+            assert!(matches!(
+                events.recv_timeout(Duration::from_millis(250)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+        };
+
+        change_window("move", "moved")?;
+        let stale = click(&mut desktop, &old)?;
+        expect_rejection(&stale);
+        assert_eq!(stale.observation, Observation::Fresh);
+        let moved = stale
+            .frame
+            .context("move did not refresh the fixture frame")?;
+        let visible = expect_click(click(&mut desktop, &moved)?)?;
+
+        change_window("minimize", "miniaturized")?;
+        let minimized = click(&mut desktop, &visible)?;
+        expect_rejection(&minimized);
+        assert_eq!(minimized.observation, Observation::Unavailable);
+        assert!(minimized.frame.is_none());
+        assert!(matches!(
+            desktop.execute(
+                Request::Observe {
+                    desktop_session_id: session_id.into(),
+                    crop: None,
+                },
+                cancelled,
+            ),
+            Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable
+        ));
+        desktop.close()?;
         Ok(())
+    }
+
+    fn blue_marker(frame: &Frame) -> Result<Point> {
+        let capture = image::load_from_memory(&STANDARD.decode(&frame.data)?)?.into_rgba8();
+        assert_eq!(capture.dimensions(), (frame.width, frame.height));
+        let (points, sum_x, sum_y) = capture
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| {
+                let [r, g, b, a] = pixel.0;
+                a == 255 && b > r.saturating_add(90) && b > g.saturating_add(90)
+            })
+            .fold((0, 0, 0), |(points, sum_x, sum_y), (x, y, _)| {
+                (points + 1, sum_x + x, sum_y + y)
+            });
+        ensure!(
+            points >= 16,
+            "captured fixture did not show its blue marker"
+        );
+        Ok(Point {
+            x: (sum_x + points / 2) / points,
+            y: (sum_y + points / 2) / points,
+        })
     }
 }

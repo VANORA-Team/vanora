@@ -56,7 +56,7 @@ env -u VANORA_MACOS_DESKTOP_HELPER "$vanora" computer-use status
 
 fixture="$temporary/vanora-desktop-fixture"
 xcrun --sdk macosx clang -O2 -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra \
-  -framework AppKit -framework Carbon "$source_dir/SmokeFixture.m" -o "$fixture"
+  -framework AppKit -framework Carbon -framework CoreGraphics "$source_dir/SmokeFixture.m" -o "$fixture"
 
 cargo test -p vanora-core --lib --locked --no-run
 title="Vanora desktop installed smoke ${temporary##*/}"
