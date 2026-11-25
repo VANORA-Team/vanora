@@ -316,22 +316,6 @@ pub(crate) fn handle_tui_btw_command(
     true
 }
 
-/// `/usage` opens the session's token and spend details in place of the transcript; the status
-/// band keeps only the cache hit rate, the token speed and the spend. An argument leaves it to
-/// the dispatcher to say the command takes none.
-pub(crate) fn handle_tui_usage_command(app: &mut App, prompt: &str, argument: &str) -> bool {
-    if !argument.trim().is_empty() {
-        return false;
-    }
-    app.show_info_page = true;
-    app.info_page = InfoPage::Usage;
-    app.info_page_scroll_from_bottom = 0;
-    (app.show_todos, app.show_goal) = (false, false);
-    app.status = "Usage · ↑/↓ scroll · Esc close".to_owned();
-    clear_submitted_command(app, prompt);
-    true
-}
-
 pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str, argument: &str) -> bool {
     let argument = argument.trim();
     if argument.eq_ignore_ascii_case("close") {

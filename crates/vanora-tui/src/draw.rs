@@ -988,8 +988,8 @@ pub(crate) fn draw(
     // An open access or durable panel takes precedence over the TODO panel; input handling keeps
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
-    let usage_body = app.show_info_page && app.durable_panel.is_none() && !todos_body;
-    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body && !usage_body;
+    let info_body = app.show_info_page && app.durable_panel.is_none() && !todos_body;
+    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body && !info_body;
     let tasks_body = app.show_tasks && app.durable_panel.is_none();
     let workflows_body = app.show_workflows && app.durable_panel.is_none();
     let team_body = app.show_team && app.durable_panel.is_none();
@@ -1000,7 +1000,7 @@ pub(crate) fn draw(
     // being appended to the document, so scrolling the history cannot carry it off the screen.
     // The rows come out of the transcript window, which keeps at least one row of history.
     let (dock_overlay, dock_picker_rows) =
-        if base_lines.is_none() && !todos_body && !usage_body && !goal_body {
+        if base_lines.is_none() && !todos_body && !info_body && !goal_body {
             widgets::overlays::transcript_dock(app, overlay_width, output_width)
         } else {
             (Vec::new(), widgets::overlays::DockPickerRows::default())
@@ -1011,7 +1011,7 @@ pub(crate) fn draw(
     // when it has no room for steps.
     let transcript_body = base_lines.is_none()
         && !todos_body
-        && !usage_body
+        && !info_body
         && !goal_body
         && !tasks_body
         && !workflows_body
@@ -1153,18 +1153,12 @@ pub(crate) fn draw(
                 selectable: false,
             },
         )
-    } else if usage_body {
+    } else if info_body {
         // A page stands on its own: the transcript's welcome block and progress summary stay with
         // the transcript, and the page opens one row below the tab strip.
         let lines = TranscriptLines::from_text(
             vec![widgets::text::line(Vec::new())],
-            widgets::text::wrap_lines(
-                &match app.info_page {
-                    InfoPage::Usage => render_usage_panel(app),
-                    InfoPage::Session => render_session_panel(app, output_width),
-                },
-                output_width,
-            ),
+            widgets::text::wrap_lines(&render_session_panel(app, output_width), output_width),
         );
         draw_transcript_lines(
             frame,

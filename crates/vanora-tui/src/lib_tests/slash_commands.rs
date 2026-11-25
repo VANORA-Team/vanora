@@ -388,12 +388,12 @@ fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
     };
     let rows = session_page_rows(&mut app, None, stats, 100);
     assert!(
-        row_with(&rows, "Prompt").ends_with("1,700 · 600 from the cache (35%)"),
+        row_with(&rows, "Prompt").ends_with("1.7K · 600 from the cache (35%)"),
         "{rows:?}"
     );
     assert!(row_with(&rows, "Cache write").ends_with("100"), "{rows:?}");
     assert!(row_with(&rows, "Output").ends_with("200"), "{rows:?}");
-    assert!(row_with(&rows, "Total").ends_with("1,900"), "{rows:?}");
+    assert!(row_with(&rows, "Total").ends_with("1.9K"), "{rows:?}");
     assert!(
         row_with(&rows, "Messages").ends_with("7 · 3 from you · 4 from the agent"),
         "{rows:?}"
@@ -422,6 +422,68 @@ fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
     assert!(row_with(&rows, "Prompt").ends_with("40"), "{rows:?}");
     assert!(
         !rows.iter().any(|row| row.contains("Cache write")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn session_page_token_counts_take_the_largest_unit_they_reach() {
+    for (count, expected) in [
+        (0, "0"),
+        (999, "999"),
+        (1_000, "1K"),
+        (1_050, "1.05K"),
+        (1_234, "1.23K"),
+        (1_500, "1.5K"),
+        (9_995, "10K"),
+        (12_345, "12.3K"),
+        (99_950, "100K"),
+        (123_456, "123K"),
+        (999_499, "999K"),
+        // Rounding up to a thousand of one unit reads as one of the next.
+        (999_500, "1M"),
+        (999_999, "1M"),
+        (1_000_000, "1M"),
+        (1_234_567, "1.23M"),
+        (45_600_000, "45.6M"),
+        (999_999_999, "1B"),
+        (1_500_000_000, "1.5B"),
+        (123_456_789_012, "123B"),
+        // Past the last unit the whole part grows, grouped like other large numbers.
+        (u64::MAX, "18,446,744,074B"),
+    ] {
+        assert_eq!(format_session_tokens(count), expected, "{count}");
+    }
+}
+
+#[test]
+fn session_page_reads_large_token_counts_with_unit_suffixes() {
+    let mut app = test_app();
+    app.context_window = Some(1_000_000);
+    app.context_percent = Some(12.0);
+    let stats = vanora_core::SessionStatsSnapshot {
+        tokens: vanora_core::SessionStatsTokens {
+            input: 2_400_000,
+            output: 356_000,
+            cache_read: 41_600_000,
+            cache_write: 1_250_000_000,
+            total: 1_294_356_000,
+        },
+        ..vanora_core::SessionStatsSnapshot::default()
+    };
+    let rows = session_page_rows(&mut app, None, stats, 100);
+    assert!(
+        row_with(&rows, "Prompt").ends_with("1.29B · 41.6M from the cache (3%)"),
+        "{rows:?}"
+    );
+    assert!(
+        row_with(&rows, "Cache write").ends_with("1.25B"),
+        "{rows:?}"
+    );
+    assert!(row_with(&rows, "Output").ends_with("356K"), "{rows:?}");
+    assert!(row_with(&rows, "Total").ends_with("1.29B"), "{rows:?}");
+    assert!(
+        row_with(&rows, "In use").ends_with("12% of 1M tokens"),
         "{rows:?}"
     );
 }
@@ -502,7 +564,7 @@ fn session_page_shows_each_plan_quota_window_and_the_context_as_bars() {
     let week = row_with(&rows, "7d window");
     assert!(week.ends_with("  8% left"), "{week:?}");
     let in_use = row_with(&rows, "In use");
-    assert!(in_use.ends_with("39% of 200,000 tokens"), "{in_use:?}");
+    assert!(in_use.ends_with("39% of 200K tokens"), "{in_use:?}");
     assert!(in_use.contains('━') && in_use.contains('─'), "{in_use:?}");
 
     // A provider without a quota shows no quota section.
@@ -534,7 +596,7 @@ async fn session_opens_a_page_that_esc_closes_and_leaves_nothing_in_the_conversa
         &event_tx,
         "/session"
     ));
-    assert!(app.show_info_page && app.info_page == InfoPage::Session);
+    assert!(app.show_info_page);
     assert!(app.prompt.is_empty());
     assert!(matches!(
         setting_rx.try_recv(),
@@ -1371,122 +1433,10 @@ fn goal_and_todos_panels_are_mutually_exclusive() {
     assert!(app.show_goal);
     assert!(!app.show_todos);
 
-    assert!(handle_tui_usage_command(&mut app, "/usage", ""));
+    app.open_session_page();
     assert!(app.show_info_page && !app.show_goal && !app.show_todos);
     assert!(handle_tui_todos_command(&mut app, "/todos"));
     assert!(app.show_todos && !app.show_info_page, "one page at a time");
-}
-
-#[test]
-fn the_usage_page_holds_the_token_details_the_band_leaves_out() {
-    init_test_theme();
-    let tabs = vec![crate::widgets::equivalence::test_tab(
-        1,
-        "Session 1",
-        RunState::Editing,
-    )];
-    let mut app = test_app();
-    app.state = RunState::Editing;
-    app.current_model_value = Some("anthropic/claude-opus-4-5".to_owned());
-    app.session_usage = Some(SessionUsageTotals {
-        input: 48_200,
-        output: 6_150,
-        cache_read: 212_000,
-        cache_write: 18_400,
-        cost: 0.4821,
-    });
-    app.last_cache_hit_rate = Some(76.4);
-    app.context_window = Some(200_000);
-    app.context_percent = Some(38.6);
-
-    assert!(
-        !handle_tui_usage_command(&mut app, "/usage tokens", "tokens"),
-        "an argument leaves the dispatcher to say /usage takes none"
-    );
-    assert!(!app.show_info_page);
-    assert!(handle_tui_usage_command(&mut app, "/usage", ""));
-    assert!(app.show_info_page);
-    let rows = render_usage_panel(&app)
-        .iter()
-        .map(line_text)
-        .collect::<Vec<_>>();
-    for expected in [
-        "  └ Model        claude-opus-4-5 (anthropic)",
-        "    Spend        $0.482",
-        "    Cache        76% of the last request's prompt came from the cache",
-        "    Context      39% of 200,000 tokens · automatic compaction",
-        "  └ Input        48,200",
-        "    Output       6,150",
-        "    Cache read   212,000",
-        "    Cache write  18,400",
-        "    Total        284,750",
-    ] {
-        assert!(
-            rows.iter().any(|row| row.starts_with(expected)),
-            "{expected:?} missing from {rows:?}"
-        );
-    }
-    assert!(
-        rows.iter()
-            .any(|row| row.starts_with("    Speed        no response timed yet")),
-        "{rows:?}"
-    );
-    assert!(
-        rows.iter()
-            .any(|row| row.starts_with("    Plan         no quota reported by this provider")),
-        "{rows:?}"
-    );
-    let now = 1_764_000_000;
-    let quota = vanora_core::PlanQuota {
-        plan: Some("plus".to_owned()),
-        windows: vec![
-            vanora_core::PlanQuotaWindow {
-                used_percent: 23.0,
-                window_minutes: Some(300),
-                resets_at: Some(now + 2 * 3_600 + 14 * 60),
-            },
-            vanora_core::PlanQuotaWindow {
-                used_percent: 61.0,
-                window_minutes: Some(10_080),
-                resets_at: Some(now + 3 * 86_400 + 4 * 3_600),
-            },
-        ],
-    };
-    let plan = crate::line_text(&text::line(plan_quota_spans(&quota, now)));
-    assert_eq!(
-        plan,
-        "plus · 5h 77% left, resets in 2h 14m · 7d 39% left, resets in 3d 4h"
-    );
-    let first_token = Instant::now();
-    for (tokens, seconds) in [(900, 20), (300, 10)] {
-        app.token_speed.start();
-        app.token_speed.first_token(first_token);
-        app.token_speed
-            .finish(tokens, first_token + Duration::from_secs(seconds));
-    }
-    let rows = render_usage_panel(&app)
-        .iter()
-        .map(line_text)
-        .collect::<Vec<_>>();
-    assert!(
-        rows.iter().any(|row| row.starts_with(
-            "    Speed        30 tok/s on the last response · 40 tok/s over 2 responses"
-        )),
-        "the last response and the average: {rows:?}"
-    );
-
-    // The page takes the transcript's rows, and Esc gives them back.
-    let (frame, _) = draw_rows(&app, &tabs, 80, 24);
-    assert!(
-        frame.iter().any(|row| row.contains("Tokens this session")),
-        "{frame:?}"
-    );
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        80,
-    );
-    assert!(!app.show_info_page);
 }
 
 #[test]

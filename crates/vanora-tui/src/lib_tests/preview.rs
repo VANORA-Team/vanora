@@ -330,13 +330,7 @@ fn conversation_app() -> App {
             ]
         }))
         .expect("todos");
-    app.session_usage = Some(SessionUsageTotals {
-        input: 48_200,
-        output: 6_150,
-        cache_read: 212_000,
-        cache_write: 18_400,
-        cost: 0.4821,
-    });
+    app.session_cost = 0.4821;
     app.last_cache_hit_rate = Some(76.4);
     let first_token = Instant::now();
     app.token_speed.start();
@@ -563,13 +557,6 @@ fn preview_gallery() {
         "Conversation, running · 110×56",
         render(&conversation, 110, 56),
     ));
-
-    let mut usage = conversation_app();
-    usage.state = RunState::Editing;
-    usage.show_info_page = true;
-    usage.prompt.clear();
-    usage.cursor = 0;
-    sections.push(("Usage page · 110×30", render(&usage, 110, 30)));
 
     let mut session = conversation_app();
     session.state = RunState::Editing;

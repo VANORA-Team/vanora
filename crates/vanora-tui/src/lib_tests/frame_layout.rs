@@ -55,7 +55,7 @@ fn draft_images_have_previews_and_labels_above_the_editor() {
 }
 
 #[test]
-fn the_info_pages_leave_the_welcome_block_to_the_transcript() {
+fn the_session_page_leaves_the_welcome_block_to_the_transcript() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
         1,
@@ -77,14 +77,6 @@ fn the_info_pages_leave_the_welcome_block_to_the_transcript() {
     );
     assert!(rows[1].trim().is_empty(), "{rows:?}");
     assert!(rows[2].trim_start().starts_with("• Session"), "{rows:?}");
-
-    app.info_page = InfoPage::Usage;
-    let (rows, _) = draw_rows(&app, &tabs, 100, 30);
-    assert!(
-        !rows.iter().any(|row| row.contains("Ask it how to use")),
-        "{rows:?}"
-    );
-    assert!(rows[2].trim_start().starts_with("• Usage"), "{rows:?}");
 }
 
 #[test]

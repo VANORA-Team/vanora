@@ -35,10 +35,6 @@ pub(crate) struct TokenSpeed {
     first_token_at: Option<Instant>,
     /// The last timed response's speed.
     pub(crate) last: Option<f64>,
-    /// The timed responses: their output tokens, their streaming seconds, and how many.
-    tokens: u64,
-    seconds: f64,
-    pub(crate) responses: usize,
 }
 
 impl TokenSpeed {
@@ -62,33 +58,21 @@ impl TokenSpeed {
         if output_tokens == 0 || elapsed < MIN_TIMED_STREAM {
             return;
         }
-        let seconds = elapsed.as_secs_f64();
-        self.last = Some(output_tokens as f64 / seconds);
-        self.tokens += output_tokens;
-        self.seconds += seconds;
-        self.responses += 1;
+        self.last = Some(output_tokens as f64 / elapsed.as_secs_f64());
     }
 
-    /// Takes the speeds the session saved with its responses, which cover its whole history, not
-    /// only the responses this tab streamed. A session with no timed response leaves the live
-    /// measurement alone.
+    /// Takes the last speed the session saved with its responses, so a resumed session shows it
+    /// before its next message. A session with no timed response leaves the live measurement
+    /// alone.
     pub(crate) fn adopt(&mut self, saved: &vanora_core::SessionTokenSpeed) {
         if saved.responses == 0 {
             return;
         }
         self.last = saved.last.or(self.last);
-        self.tokens = saved.tokens;
-        self.seconds = saved.seconds;
-        self.responses = saved.responses;
-    }
-
-    /// The speed over every timed response: their tokens over their streaming time.
-    pub(crate) fn average(&self) -> Option<f64> {
-        (self.seconds > 0.0).then(|| self.tokens as f64 / self.seconds)
     }
 }
 
-/// A token speed the way the band and `/usage` print it: `42 tok/s`, with a decimal below ten.
+/// A token speed the way the band prints it: `42 tok/s`, with a decimal below ten.
 pub(crate) fn format_token_speed(speed: f64) -> String {
     if speed < 10.0 {
         format!("{speed:.1} tok/s")

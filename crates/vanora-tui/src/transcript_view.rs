@@ -443,7 +443,7 @@ pub(crate) struct TranscriptRows {
 pub(crate) enum TranscriptScroll {
     Transcript,
     Todos,
-    /// The `/usage` or `/session` page.
+    /// The `/session` page.
     InfoPage,
     Goal,
     Tasks,

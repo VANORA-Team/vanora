@@ -2558,11 +2558,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         {
             app.show_info_page = false;
             app.info_page_scroll_from_bottom = 0;
-            app.status = match app.info_page {
-                InfoPage::Usage => "Closed usage",
-                InfoPage::Session => "Closed session",
-            }
-            .to_owned();
+            app.status = "Closed session".to_owned();
             return Action::None;
         }
         let scroll = &mut app.info_page_scroll_from_bottom;

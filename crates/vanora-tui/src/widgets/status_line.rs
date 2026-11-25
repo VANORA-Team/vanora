@@ -3,10 +3,9 @@
 //! The band is one powerline-style run that replaces the old two-row footer. The left group names
 //! the activity, the model and its thinking level, the working directory and the git branch; the
 //! right group carries the cache hit rate, how fast the model writes, and the session spend; the
-//! token counts behind them are on the `/usage` page. The gap between them is a context gauge: a
-//! rule whose
-//! filled part is the share of the context window the session uses, with the percentage riding on
-//! the boundary and the window size at its end.
+//! token counts behind them are on the `/session` page. The gap between them is a context gauge:
+//! a rule whose filled part is the share of the context window the session uses, with the
+//! percentage riding on the boundary and the window size at its end.
 //!
 //! The band's surface is the theme's `toolPendingBg` panel, so every pi theme (and the generated
 //! `system` theme) dresses it without new color tokens. A theme that leaves that panel unset gets a
@@ -402,9 +401,8 @@ fn mark_segment(app: &App, surface: Style) -> Segment {
 
 /// The band's right group: the cache hit rate of the last request, how fast the model writes, and
 /// what the plan has left, or the session's spend when the provider reports no plan. The token
-/// counts behind them are on the `/usage` page.
+/// counts behind them are on the `/session` page.
 fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
-    let usage = app.session_usage.unwrap_or_default();
     let muted = surface.patch(theme::fg("muted"));
     let mut segments = Vec::new();
     if let Some(rate) = app.last_cache_hit_rate.filter(|rate| rate.is_finite()) {
@@ -460,10 +458,10 @@ fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
             ));
         }
         segments.push(Segment::new(SegmentKind::Quota, spans));
-    } else if usage.cost > 0.0 || app.subscription_credential {
+    } else if app.session_cost > 0.0 || app.subscription_credential {
         let mut spans = vec![text::span(
             surface.patch(theme::fg("warning")),
-            format!("${:.3}", usage.cost),
+            format!("${:.3}", app.session_cost),
         )];
         if app.subscription_credential {
             spans.push(text::span(muted, " sub"));
@@ -1043,13 +1041,7 @@ mod tests {
         app.token_speed.first_token(first_token);
         app.token_speed
             .finish(420, first_token + std::time::Duration::from_secs(10));
-        app.session_usage = Some(crate::SessionUsageTotals {
-            input: 12_000,
-            output: 3_400,
-            cache_read: 50_000,
-            cache_write: 0,
-            cost: 0.25,
-        });
+        app.session_cost = 0.25;
         app
     }
 
@@ -1090,10 +1082,6 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part:?} missing from {text:?}");
         }
-        assert!(
-            !text.contains("↑12k") && !text.contains("R50k"),
-            "the token counts live on the /usage page: {text:?}"
-        );
         assert!(
             text.find("cache 76%") < text.find("↯ 42 tok/s")
                 && text.find("↯ 42 tok/s") < text.find("$0.250"),
@@ -1286,12 +1274,6 @@ mod tests {
         speed.first_token(at(5_000));
         speed.finish(100, at(9_000));
         assert_eq!(speed.last, Some(25.0));
-        assert_eq!(speed.responses, 2);
-        assert_eq!(
-            speed.average(),
-            Some(400.0 / 6.0),
-            "the average weighs every timed token"
-        );
 
         assert_eq!(crate::format_token_speed(150.0), "150 tok/s");
         assert_eq!(crate::format_token_speed(7.46), "7.5 tok/s");

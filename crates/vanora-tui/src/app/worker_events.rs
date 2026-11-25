@@ -1154,7 +1154,7 @@ impl App {
                     }
                     self.token_speed.adopt(&stats.token_speed);
                 }
-                self.session_usage = stats.as_ref().map(session_usage_totals);
+                self.session_cost = stats.as_ref().map_or(0.0, session_cost);
             }
             UiEvent::Interaction(request) => {
                 if self.is_view_only() && request.remote_id().is_some() {

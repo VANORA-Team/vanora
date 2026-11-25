@@ -209,7 +209,7 @@ pub(crate) struct App {
     pub(crate) status: String,
     pub(crate) computer_use: crate::computer_use::ComputerUseUi,
     pub(crate) last_cache_hit_rate: Option<f64>,
-    /// How fast the model writes, timed over the responses this tab streamed.
+    /// How fast the model wrote its last timed response.
     pub(crate) token_speed: TokenSpeed,
     /// What the account's plan has left, when the current provider reports it; the band shows it
     /// in place of the session's cost.
@@ -218,7 +218,8 @@ pub(crate) struct App {
     pub(crate) plan_quota_window: Option<usize>,
     pub(crate) context_window: Option<u64>,
     pub(crate) context_percent: Option<f64>,
-    pub(crate) session_usage: Option<SessionUsageTotals>,
+    /// The session's spend, which the band shows when the provider reports no plan quota.
+    pub(crate) session_cost: f64,
     /// Queued steering texts reported by a remote session snapshot.
     pub(crate) remote_queue_steering: Vec<String>,
     /// Queued follow-up texts reported by a remote session snapshot.
@@ -254,10 +255,9 @@ pub(crate) struct App {
     pub(crate) plan_collapsed: bool,
     pub(crate) show_todos: bool,
     pub(crate) todos_scroll_from_bottom: usize,
-    /// The info page shown in place of the transcript, `/usage` or `/session`: one page at a time,
-    /// closed by Esc like the other panels, and never written into the conversation.
+    /// The `/session` page, shown in place of the transcript: one page at a time, closed by Esc
+    /// like the other panels, and never written into the conversation.
     pub(crate) show_info_page: bool,
-    pub(crate) info_page: InfoPage,
     pub(crate) info_page_scroll_from_bottom: usize,
     /// What the `/session` page shows, from the last time it was read.
     pub(crate) session_page: Option<SessionPage>,
@@ -607,7 +607,7 @@ impl App {
             plan_quota_window: None,
             context_window: None,
             context_percent: None,
-            session_usage: None,
+            session_cost: 0.0,
             remote_queue_steering: Vec::new(),
             remote_queue_follow_up: Vec::new(),
             subscription_credential: false,
@@ -632,7 +632,6 @@ impl App {
             show_todos: false,
             todos_scroll_from_bottom: 0,
             show_info_page: false,
-            info_page: InfoPage::Usage,
             info_page_scroll_from_bottom: 0,
             session_page: None,
             show_goal: false,

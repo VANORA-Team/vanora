@@ -4,15 +4,6 @@
 
 use super::*;
 
-/// Which page the info page shows in place of the transcript.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InfoPage {
-    /// `/usage`: what the status band sums up.
-    Usage,
-    /// `/session`: the session's details.
-    Session,
-}
-
 /// What the `/session` page shows: the session's identity and statistics as last read.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SessionPage {
@@ -28,7 +19,6 @@ impl App {
     /// fresh read arrives.
     pub(crate) fn open_session_page(&mut self) {
         self.show_info_page = true;
-        self.info_page = InfoPage::Session;
         self.info_page_scroll_from_bottom = 0;
         (self.show_todos, self.show_goal) = (false, false);
         let page = self.session_page.get_or_insert_with(SessionPage::default);
@@ -36,7 +26,7 @@ impl App {
         self.status = "Session · ↑/↓ scroll · Esc close".to_owned();
     }
 
-    /// Takes a finished `/session` read: the statistics fill the page and the usage the band
+    /// Takes a finished `/session` read: the statistics fill the page and the spend the band
     /// shows; an error is shown on the page instead.
     pub(crate) fn finish_session_page(
         &mut self,
@@ -48,7 +38,7 @@ impl App {
         match (stats, error) {
             (Some(stats), None) => {
                 self.apply_context_usage(&stats);
-                self.session_usage = Some(session_usage_totals(&stats));
+                self.session_cost = session_cost(&stats);
                 self.session_page = Some(SessionPage {
                     name,
                     file,
@@ -69,28 +59,13 @@ impl App {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SessionUsageTotals {
-    pub(crate) input: u64,
-    pub(crate) output: u64,
-    pub(crate) cache_read: u64,
-    pub(crate) cache_write: u64,
-    pub(crate) cost: f64,
-}
-
-pub(crate) fn session_usage_totals(
-    stats: &vanora_core::SessionStatsSnapshot,
-) -> SessionUsageTotals {
-    SessionUsageTotals {
-        input: stats.tokens.input,
-        output: stats.tokens.output,
-        cache_read: stats.tokens.cache_read,
-        cache_write: stats.tokens.cache_write,
-        cost: if stats.cost.is_finite() && stats.cost > 0.0 {
-            stats.cost
-        } else {
-            0.0
-        },
+/// The session's spend for the status band, or nothing when the statistics carry no usable
+/// amount.
+pub(crate) fn session_cost(stats: &vanora_core::SessionStatsSnapshot) -> f64 {
+    if stats.cost.is_finite() && stats.cost > 0.0 {
+        stats.cost
+    } else {
+        0.0
     }
 }
 
@@ -291,7 +266,7 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
     if let Some(window) = app.context_window {
         in_use.push(value(
             "muted",
-            format!(" of {} tokens", format_session_integer(window)),
+            format!(" of {} tokens", format_session_tokens(window)),
         ));
     }
     lines.push(row(true, "In use", in_use));
@@ -349,14 +324,14 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
         .input
         .saturating_add(tokens.cache_read)
         .saturating_add(tokens.cache_write);
-    let mut prompt_spans = vec![value("text", format_session_integer(prompt))];
+    let mut prompt_spans = vec![value("text", format_session_tokens(prompt))];
     if prompt > 0 && tokens.cache_read > 0 {
         let rate = tokens.cache_read as f64 / prompt as f64 * 100.0;
         prompt_spans.push(value(
             "muted",
             format!(
                 " · {} from the cache ({rate:.0}%)",
-                format_session_integer(tokens.cache_read)
+                format_session_tokens(tokens.cache_read)
             ),
         ));
     }
@@ -365,18 +340,18 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
         lines.push(row(
             false,
             "Cache write",
-            vec![value("text", format_session_integer(tokens.cache_write))],
+            vec![value("text", format_session_tokens(tokens.cache_write))],
         ));
     }
     lines.push(row(
         false,
         "Output",
-        vec![value("text", format_session_integer(tokens.output))],
+        vec![value("text", format_session_tokens(tokens.output))],
     ));
     lines.push(row(
         false,
         "Total",
-        vec![value("text", format_session_integer(tokens.total))],
+        vec![value("text", format_session_tokens(tokens.total))],
     ));
 
     // The spend, by model in ascending `provider/model` order so it reads the same every time.
@@ -431,6 +406,45 @@ pub(crate) fn format_session_integer(value: u64) -> String {
         .collect::<Vec<_>>();
     groups.reverse();
     groups.join(",")
+}
+
+/// A token count for the `/session` page: exact under a thousand, then in the largest of K, M
+/// and B it reaches, to three significant digits with trailing zeros dropped (`1.23K`, `45.6M`,
+/// `1.5B`, `200K`), so a long session's totals read at a glance.
+pub(crate) fn format_session_tokens(count: u64) -> String {
+    const UNITS: [(u64, &str); 3] = [(1_000, "K"), (1_000_000, "M"), (1_000_000_000, "B")];
+    let Some(mut index) = UNITS.iter().rposition(|&(scale, _)| count >= scale) else {
+        return count.to_string();
+    };
+    loop {
+        let (scale, suffix) = UNITS[index];
+        // Two decimals under ten units, one under a hundred, none above: three significant
+        // digits whatever the size.
+        let decimals: u32 = match count / scale {
+            0..=9 => 2,
+            10..=99 => 1,
+            _ => 0,
+        };
+        let factor = 10_u128.pow(decimals);
+        let scale = u128::from(scale);
+        // Integer arithmetic rounds half up exactly, where floats would misround counts that
+        // sit on a half.
+        let rounded = (u128::from(count) * factor + scale / 2) / scale;
+        // A count that rounds up to a thousand of one unit reads as one of the next, so
+        // 999,999 is `1M` rather than `1000K`. Past the last unit the whole part just grows.
+        if rounded >= 1_000 * factor && index + 1 < UNITS.len() {
+            index += 1;
+            continue;
+        }
+        let whole = format_session_integer(u64::try_from(rounded / factor).unwrap_or(u64::MAX));
+        let fraction = format!("{:0width$}", rounded % factor, width = decimals as usize);
+        let fraction = fraction.trim_end_matches('0');
+        return if fraction.is_empty() {
+            format!("{whole}{suffix}")
+        } else {
+            format!("{whole}.{fraction}{suffix}")
+        };
+    }
 }
 
 pub(crate) fn format_token_count(count: u64) -> String {

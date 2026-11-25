@@ -657,8 +657,6 @@ fn a_resumed_session_shows_its_saved_cache_rate_and_speed_at_once() {
     )));
     assert_eq!(app.last_cache_hit_rate, Some(64.0));
     assert_eq!(app.token_speed.last, Some(48.0));
-    assert_eq!(app.token_speed.average(), Some(40.0));
-    assert_eq!(app.token_speed.responses, 3);
 
     // A new session with nothing saved leaves what this tab measured.
     app.handle_worker_event(UiEvent::SessionStats(Some(

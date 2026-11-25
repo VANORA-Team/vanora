@@ -26,9 +26,9 @@ can be reopened.
 - **Stays out of the conversation.** Neither the question nor the answer is
   sent with later requests. The session keeps them beside the conversation, in
   a `model_usage` entry with reason `side_question`, together with the
-  request's token usage. That entry feeds `/usage` and the spend in the status
-  band, and lets the `/btw` list show the question after a restart or
-  `/resume`. The entry is written once the running turn finishes.
+  request's token usage. That entry feeds the token and spend totals on the
+  `/session` page and in the status band, and lets the `/btw` list show the
+  question after a restart or `/resume`. The entry is written once the running turn finishes.
 - **Reuses the prompt cache.** The request carries the same system prompt and
   tools as the conversation's own requests, with tool choice set to none, so
   providers with prompt caching serve most of it from the cache. It uses no
@@ -63,7 +63,7 @@ The transcript keeps scrolling above it.
 - **Esc**, or a click on the rule, closes the card. While the card is open,
   the first Esc closes it and the next one interrupts the agent; the working
   row's hint changes to match.
-- A full-screen panel (`/usage`, `/todos`, a picker) hides the card until the
+- A full-screen panel (`/session`, `/todos`, a picker) hides the card until the
   panel closes.
 
 ## Earlier questions
