@@ -23,16 +23,16 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::SetFocus,
+            Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_F2},
             WindowsAndMessaging::{
                 BN_CLICKED, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 DispatchMessageW, ES_PASSWORD, GetClientRect, GetForegroundWindow, GetWindowTextW,
                 HMENU, IsIconic, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_MINIMIZE,
                 SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-                SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
-                WINDOW_STYLE, WM_COMMAND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
-                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
-                WS_POPUP, WS_VISIBLE,
+                SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW,
+                WS_CHILD, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
             },
         },
     },
@@ -40,9 +40,10 @@ use windows::{
 };
 
 use super::{Input, PhysicalPixels, TargetKind, connect, from_wide, monitor_info};
-use crate::{DesktopSession, Point};
+use crate::{DesktopSession, Modifier, Point};
 
 static NATIVE_DESKTOP: Mutex<()> = Mutex::new(());
+const SHORTCUT_LABEL: &str = "Vanora Ctrl+F2 received";
 
 thread_local! {
     static FIXTURE_INVOKE: RefCell<Option<(HWND, mpsc::Sender<()>)>> =
@@ -98,26 +99,34 @@ fn captures_and_types_into_a_native_window() {
         )
         .unwrap();
 
-    let mut text = [0_u16; 128];
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        unsafe { GetWindowTextW(handle, &mut text) };
-        if from_wide(&text).contains("视觉验收") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "fixture never received the injected Unicode text"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_editor_text(handle, "视觉验收");
     let after = desktop.capture(&target).unwrap();
     assert_ne!(
         before.image, after.image,
         "the native window did not visibly change"
     );
 
-    let geometry = after.geometry;
+    desktop
+        .perform(
+            &target,
+            after.geometry,
+            &Input::Keypress {
+                key: "F2".to_owned(),
+                modifiers: vec![Modifier::Ctrl],
+                hold_ms: 30,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    wait_for_editor_text(handle, SHORTCUT_LABEL);
+    unsafe { DwmFlush() }.unwrap();
+    let shortcut = desktop.capture(&target).unwrap();
+    assert_ne!(
+        after.image, shortcut.image,
+        "the native shortcut did not visibly change the fixture"
+    );
+
+    let geometry = shortcut.geometry;
     let [start, end] = gesture_points(handle).unwrap();
     let frame_point = |(x, y): (i32, i32)| Point {
         x: (x - geometry.x).try_into().unwrap(),
@@ -166,6 +175,22 @@ fn captures_and_types_into_a_native_window() {
 
     drop(stop);
     window_thread.join().unwrap().unwrap();
+}
+
+fn wait_for_editor_text(window: HWND, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut text = [0_u16; 128];
+        unsafe { GetWindowTextW(window, &mut text) };
+        if from_wide(&text).contains(expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fixture never showed {expected:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -464,7 +489,7 @@ fn run_marker_fixture(
         .send((window.0 as usize, other.0 as usize, origin))
         .is_ok()
     {
-        pump_messages(window, stopped, Some(&pointer_messages));
+        pump_messages(window, stopped, Some(&pointer_messages), |_| false);
     }
     unsafe {
         DestroyWindow(other)?;
@@ -712,7 +737,16 @@ fn run_editor(
     let _ = unsafe { SetForegroundWindow(window) };
     let _ = unsafe { SetFocus(Some(window)) };
     if ready.send(window.0 as usize).is_ok() {
-        pump_messages(window, stopped, Some(&pointer_messages));
+        pump_messages(window, stopped, Some(&pointer_messages), |message| {
+            if message.message == WM_KEYDOWN
+                && message.wParam.0 == usize::from(VK_F2.0)
+                && unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0
+            {
+                unsafe { SetWindowTextW(window, &HSTRING::from(SHORTCUT_LABEL)) }.unwrap();
+                return true;
+            }
+            false
+        });
     }
     unsafe { DestroyWindow(window) }.context("close native Windows test editor")
 }
@@ -793,7 +827,7 @@ fn run_accessibility_fixture(
     }
     let _ = unsafe { SetForegroundWindow(window) };
     if ready.send(window.0 as usize).is_ok() {
-        pump_messages(window, stopped, None);
+        pump_messages(window, stopped, None, |_| false);
     }
     let _ = FIXTURE_INVOKE.with(|handler| handler.take());
     unsafe { DestroyWindow(outside) }.context("close the other native Windows test window")?;
@@ -850,15 +884,20 @@ fn pump_messages(
     window: HWND,
     stopped: mpsc::Receiver<()>,
     pointer_messages: Option<&mpsc::Sender<PointerEvent>>,
+    mut consume: impl FnMut(&MSG) -> bool,
 ) {
     let mut message = MSG::default();
     while let Err(mpsc::TryRecvError::Empty) = stopped.try_recv() {
         while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() } {
-            if let Some(pointer_messages) = pointer_messages
-                && message.hwnd == window
-                && let Some(event) = pointer_event(&message)
-            {
-                let _ = pointer_messages.send(event);
+            if message.hwnd == window {
+                if consume(&message) {
+                    continue;
+                }
+                if let Some(pointer_messages) = pointer_messages
+                    && let Some(event) = pointer_event(&message)
+                {
+                    let _ = pointer_messages.send(event);
+                }
             }
             unsafe {
                 let _ = TranslateMessage(&message);
