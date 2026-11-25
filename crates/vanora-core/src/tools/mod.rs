@@ -471,7 +471,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             name: "agent".to_owned(),
             description: concat!(
                 "Delegate a bounded task to a subagent. Use list_agents to find a suitable role. ",
-                "Use one tasks batch for independent work with separate write scopes, or chain for ordered handoffs. ",
+                "For large tasks, delegate useful independent work before editing while you advance the critical path. Use agent for one assignment, tasks for one independent batch with separate write scopes, or chain for ordered handoffs. ",
                 "Give each task its own deliverable and verification criteria. Set owns for edits. ",
                 "When you need the result before you can proceed, pass background: false. ",
                 "Background runs return a taskId for task_get, send_message, and task_stop. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
@@ -604,7 +604,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workflow".to_owned(),
-            description: "Run a multi-stage subagent workflow with read-only script tools. Await agent({ agent, task, cwd?, schema?, isolation? }). Set cwd to the project directory for each step that targets another project. A schema makes a single step return a JSON value. Use isolation: 'worktree' for a Git copy. The script receives args. For independent steps, pass promises returned by agent() to parallel, not task objects. Use pipeline for ordered handoffs and phase to label output. Start yields a run_id. Use status for subagent progress, result to collect outputs, or cancel to stop the run.".to_owned(),
+            description: "Run a multi-stage subagent workflow with read-only script tools. Use agent.tasks for a single independent batch or chain for a simple handoff. Await agent({ agent, task, cwd?, schema?, isolation? }). Set cwd to the project directory for each step that targets another project. A schema makes a single step return a JSON value. Use isolation: 'worktree' for a Git copy. The script receives args. For independent steps, pass promises returned by agent() to parallel, not task objects. Use pipeline for ordered handoffs and phase to label output. Start yields a run_id. Use status for subagent progress, result to collect outputs, or cancel to stop the run.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
