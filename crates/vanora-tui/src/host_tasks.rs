@@ -5,11 +5,13 @@ use std::{future::Future, io::Write as _, time::SystemTime};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
+use vanora_client::RemoteServerHttpError;
 use vanora_core::{host_capacity, host_task_files};
 use vanora_protocol::{
     host_capacity::HostCapacity,
     host_task::{
-        HostTaskFileChange, HostTaskRecord, HostTaskRequest, HostTaskVersion, HostTaskVersionSource,
+        HostTaskFileChange, HostTaskRecord, HostTaskRequest, HostTaskStatus, HostTaskVersion,
+        HostTaskVersionSource,
     },
 };
 
@@ -308,6 +310,14 @@ pub(crate) enum TaskAction {
     Save(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Observation {
+    Progress,
+    Missing,
+    RecoveredCompletion,
+    LiveCompletion,
+}
+
 pub(crate) enum Event {
     VersionInspected {
         generation: u64,
@@ -326,7 +336,7 @@ pub(crate) enum Event {
     },
     Updated {
         row: Box<TaskRow>,
-        terminal_notification: bool,
+        observation: Observation,
     },
     Capacity {
         generation: Option<u64>,
@@ -918,7 +928,7 @@ pub(crate) fn perform(
                             record: Some(record),
                             ..row
                         }),
-                        terminal_notification: false,
+                        observation: Observation::Progress,
                     },
                     Err(error) => Event::Notice(Err(error)),
                 }
@@ -1304,74 +1314,98 @@ pub(crate) fn poll(tab: &mut Tab, hosts: &hosts::Hosts, event_tx: &EventTx) {
 
 fn monitor(tab: &mut Tab, hosts: &hosts::Hosts, row: &TaskRow, event_tx: &EventTx) {
     let key = row.key();
-    if tab.app.host_tasks.monitors.contains_key(&key) {
+    if tab
+        .app
+        .host_tasks
+        .monitors
+        .get(&key)
+        .is_some_and(|handle| !handle.is_finished())
+        || row
+            .record
+            .as_ref()
+            .is_some_and(|record| record.status.is_terminal())
+    {
         return;
     }
-    let Some(record) = row
-        .record
-        .as_ref()
-        .filter(|record| !record.status.is_terminal())
-    else {
-        return;
-    };
     let Ok(client) = hosts.client_for(&row.host) else {
         return;
     };
-    let id = tab.id;
-    let tx = event_tx.clone();
-    let row = row.clone();
-    let mut version = (record.status, record.updated_at_ms);
-    let id_on_host = record.id.clone();
-    let task = tokio::spawn(async move {
-        let mut missed = false;
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            if tx.is_closed() {
-                return;
-            }
-            match client.host_task(&id_on_host).await {
-                Ok(current) => {
-                    let terminal = current.status.is_terminal();
-                    let current_version = (current.status, current.updated_at_ms);
-                    if version != current_version || missed {
-                        missed = false;
-                        version = current_version;
-                        let row = TaskRow {
-                            record: Some(current),
-                            error: None,
-                            ..row.clone()
-                        };
-                        let _ = tx.send((
-                            id,
-                            UiEvent::HostTask(Box::new(Event::Updated {
-                                row: Box::new(row),
-                                terminal_notification: terminal,
-                            })),
-                        ));
-                    }
-                    if terminal {
-                        return;
-                    }
-                }
-                Err(error) if !missed => {
-                    missed = true;
-                    let row = TaskRow {
-                        error: Some(format!("{error:#}")),
-                        ..row.clone()
-                    };
-                    let _ = tx.send((
-                        id,
-                        UiEvent::HostTask(Box::new(Event::Updated {
-                            row: Box::new(row),
-                            terminal_notification: false,
-                        })),
-                    ));
-                }
-                Err(_) => {}
-            }
-        }
-    });
+    let task = tokio::spawn(poll_task(
+        client,
+        tab.id,
+        event_tx.clone(),
+        row.clone(),
+        Duration::from_secs(2),
+    ));
     tab.app.host_tasks.monitors.insert(key, task);
+}
+
+async fn poll_task(
+    client: RemoteServerClient,
+    tab_id: usize,
+    tx: EventTx,
+    mut row: TaskRow,
+    interval: Duration,
+) {
+    let id_on_host = row.id().to_owned();
+    loop {
+        tokio::time::sleep(interval).await;
+        if tx.is_closed() {
+            return;
+        }
+        let observation = match client.host_task(&id_on_host).await {
+            Ok(current) => {
+                let progress = record_progress(&current);
+                if row.record.as_ref().is_some_and(|prior| {
+                    let previous = record_progress(prior);
+                    progress < previous || progress == previous && row.error.is_none()
+                }) {
+                    continue;
+                }
+                let terminal = current.status.is_terminal();
+                let observation = if !terminal {
+                    Observation::Progress
+                } else if row.record.is_some() {
+                    Observation::LiveCompletion
+                } else {
+                    // A detached source may already have attempted delivery.
+                    // Only forward automatically after observing an active run.
+                    Observation::RecoveredCompletion
+                };
+                row.record = Some(current);
+                row.error = None;
+                observation
+            }
+            Err(error) => {
+                let absent = row.record.is_none()
+                    && error
+                        .downcast_ref::<RemoteServerHttpError>()
+                        .is_some_and(|http| http.status() == 404);
+                if row.error.is_some() && !absent {
+                    continue;
+                }
+                row.error = Some(format!("{error:#}"));
+                if absent {
+                    Observation::Missing
+                } else {
+                    Observation::Progress
+                }
+            }
+        };
+        if tx
+            .send((
+                tab_id,
+                UiEvent::HostTask(Box::new(Event::Updated {
+                    row: Box::new(row.clone()),
+                    observation,
+                })),
+            ))
+            .is_err()
+            || observation != Observation::Progress
+        {
+            return;
+        }
+    }
 }
 
 fn open_task_session(
@@ -1613,7 +1647,8 @@ pub(crate) fn receive(
             row,
             requester,
         } => {
-            let row = *row;
+            let mut row = *row;
+            let fresh = remember_row(&mut tab.app.host_tasks, &mut row);
             let status = row.status();
             let mut message = format!("Host task {} · {} · {status}", row.id(), row.host);
             if let Some(error) = &row.error {
@@ -1642,10 +1677,11 @@ pub(crate) fn receive(
                 };
                 reply(tab, requester, result);
             }
-            let finished_before_poll = row
-                .record
-                .as_ref()
-                .is_some_and(|record| record.status.is_terminal());
+            let finished_before_poll = fresh
+                && row
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| record.status.is_terminal());
             if finished_before_poll {
                 announce_completion(tab, &row);
                 deliver_if_model_requested(tab, hosts, &row, event_tx);
@@ -1657,12 +1693,13 @@ pub(crate) fn receive(
                 });
             }
             monitor(tab, hosts, &row, event_tx);
-            remember_row(&mut tab.app.host_tasks, row);
         }
         Event::Records { generation, rows } => {
             let empty = rows.is_empty();
-            for row in rows {
-                if generation.is_none()
+            for mut row in rows {
+                let fresh = remember_row(&mut tab.app.host_tasks, &mut row);
+                if fresh
+                    && generation.is_none()
                     && row
                         .receipt
                         .as_ref()
@@ -1678,7 +1715,6 @@ pub(crate) fn receive(
                     announce_completion(tab, &row);
                 }
                 monitor(tab, hosts, &row, event_tx);
-                remember_row(&mut tab.app.host_tasks, row);
             }
             if generation.is_some_and(|id| id == tab.app.host_tasks.request_id) {
                 tab.app.host_tasks.panel = Some(Panel::List { selected: 0 });
@@ -1687,17 +1723,34 @@ pub(crate) fn receive(
                 }
             }
         }
-        Event::Updated {
-            row,
-            terminal_notification,
-        } => {
-            let row = *row;
-            if terminal_notification {
-                tab.app.host_tasks.monitors.remove(&row.key());
-                announce_completion(tab, &row);
-                deliver_if_model_requested(tab, hosts, &row, event_tx);
+        Event::Updated { row, observation } => {
+            let mut row = *row;
+            let fresh = remember_row(&mut tab.app.host_tasks, &mut row);
+            if observation != Observation::Progress
+                && let Some(monitor) = tab.app.host_tasks.monitors.remove(&row.key())
+            {
+                monitor.abort();
             }
-            remember_row(&mut tab.app.host_tasks, row);
+            match observation {
+                Observation::Missing if row.record.is_some() => {
+                    // This lookup can race a successful manual retry.
+                    monitor(tab, hosts, &row, event_tx);
+                }
+                Observation::RecoveredCompletion
+                    if fresh
+                        && row
+                            .receipt
+                            .as_ref()
+                            .is_none_or(|receipt| !receipt.delivered) =>
+                {
+                    announce_completion(tab, &row);
+                }
+                Observation::LiveCompletion if fresh => {
+                    announce_completion(tab, &row);
+                    deliver_if_model_requested(tab, hosts, &row, event_tx);
+                }
+                _ => {}
+            }
         }
         Event::Capacity {
             generation,
@@ -1746,21 +1799,46 @@ pub(crate) fn receive(
     }
 }
 
-fn remember_row(ui: &mut TaskUi, mut row: TaskRow) {
-    if let Some(prior) = ui.records.get(&row.key()) {
+fn record_progress(record: &HostTaskRecord) -> (u8, u64, bool) {
+    let phase = match record.status {
+        HostTaskStatus::AwaitingInput => 0,
+        HostTaskStatus::Queued => 1,
+        HostTaskStatus::Preparing => 2,
+        HostTaskStatus::Running => 3,
+        HostTaskStatus::Cancelling => 4,
+        _ => 5,
+    };
+    // Core can record the verified working directory during the same
+    // millisecond in which preparation started.
+    (
+        phase,
+        record.updated_at_ms,
+        record.working_directory.is_some(),
+    )
+}
+
+fn remember_row(ui: &mut TaskUi, row: &mut TaskRow) -> bool {
+    let key = row.key();
+    let mut fresh = true;
+    if let Some(prior) = ui.records.get(&key) {
         if let Some(old) = &prior.record
             && row
                 .record
                 .as_ref()
-                .is_none_or(|current| old.updated_at_ms > current.updated_at_ms)
+                .is_none_or(|current| record_progress(current) < record_progress(old))
         {
             row.record = Some(old.clone());
+            row.error = prior.error.clone();
+            fresh = false;
         }
-        if row.receipt.is_none() {
-            row.receipt = prior.receipt.clone();
+        match (&mut row.receipt, &prior.receipt) {
+            (Some(current), Some(old)) => current.delivered |= old.delivered,
+            (None, Some(old)) => row.receipt = Some(old.clone()),
+            _ => {}
         }
     }
-    ui.records.insert(row.key(), row);
+    ui.records.insert(key, row.clone());
+    fresh
 }
 
 fn announce_completion(tab: &mut Tab, row: &TaskRow) {

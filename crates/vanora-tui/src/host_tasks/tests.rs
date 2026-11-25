@@ -1,4 +1,8 @@
 use super::*;
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    net::TcpListener,
+};
 use vanora_protocol::host_task::HostTaskFile;
 
 #[test]
@@ -187,4 +191,194 @@ fn recovery_requires_explicit_retry_after_an_uncertain_result_delivery() -> Resu
     drop(explicit);
     assert!(claim_delivery(directory.path(), false)?.is_none());
     Ok(())
+}
+
+#[tokio::test]
+async fn offline_receipt_observes_completed_task_without_forwarding_it() -> Result<()> {
+    let row = recovered_row();
+    let completed = task_record(&row, HostTaskStatus::Completed);
+    let updates = observe(
+        row,
+        [
+            ("503 Service Unavailable", String::new()),
+            ("200 OK", serde_json::to_string(&completed)?),
+        ],
+    )
+    .await?;
+    let [(row, observation)] = updates.as_slice() else {
+        anyhow::bail!("expected one update when the Host is back online");
+    };
+    assert_eq!(*observation, Observation::RecoveredCompletion);
+    assert_eq!(row.status(), "completed");
+    assert!(row.error.is_none());
+    assert!(!row.can_retry());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_task_receipt_keeps_explicit_retry() -> Result<()> {
+    let updates = observe(recovered_row(), [("404 Not Found", String::new())]).await?;
+    let [(row, observation)] = updates.as_slice() else {
+        anyhow::bail!("expected one update confirming the task is absent");
+    };
+    assert_eq!(*observation, Observation::Missing);
+    assert!(row.can_retry());
+    assert!(
+        row.error
+            .as_deref()
+            .is_some_and(|error| error.contains("404"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_running_task_keeps_live_completion_delivery() -> Result<()> {
+    let row = recovered_row();
+    let running = serde_json::to_string(&task_record(&row, HostTaskStatus::Running))?;
+    let completed = serde_json::to_string(&task_record(&row, HostTaskStatus::Completed))?;
+    let updates = observe(row, [("200 OK", running), ("200 OK", completed)]).await?;
+    let [
+        (running, Observation::Progress),
+        (completed, Observation::LiveCompletion),
+    ] = updates.as_slice()
+    else {
+        anyhow::bail!("expected the active run followed by its live completion");
+    };
+    assert_eq!(running.status(), "running");
+    assert_eq!(completed.status(), "completed");
+    Ok(())
+}
+
+#[test]
+fn stale_refresh_preserves_newer_task_status_and_receipt() {
+    let mut ui = TaskUi::default();
+    let mut row = recovered_row();
+    let mut stale = row.clone();
+    row.record = Some(task_record(&row, HostTaskStatus::Running));
+    row.receipt.as_mut().unwrap().delivered = true;
+    row.error = None;
+    assert!(remember_row(&mut ui, &mut row));
+
+    let mut preparing = task_record(&row, HostTaskStatus::Preparing);
+    stale.record = Some(preparing.clone());
+    assert!(!remember_row(&mut ui, &mut stale));
+    assert_eq!(stale.status(), "running");
+    assert!(stale.error.is_none());
+    assert!(stale.receipt.as_ref().unwrap().delivered);
+
+    row.record = Some(task_record(&row, HostTaskStatus::Completed));
+    assert!(remember_row(&mut ui, &mut row));
+    preparing.updated_at_ms += 1;
+    stale.record = Some(preparing);
+    assert!(!remember_row(&mut ui, &mut stale));
+    assert_eq!(ui.records[&row.key()].status(), "completed");
+}
+
+fn recovered_row() -> TaskRow {
+    let receipt = Receipt {
+        id: uuid::Uuid::new_v4().to_string(),
+        target_host: "worker".to_owned(),
+        version_source: Some(HostTaskVersionSource::DestinationWorkspace),
+        reason: None,
+        request: HostTaskRequest {
+            source_session_id: uuid::Uuid::new_v4().to_string(),
+            source_host: "local".to_owned(),
+            workspace: "/workspace".to_owned(),
+            working_directory: ".".to_owned(),
+            task: "build".to_owned(),
+            version: Some(HostTaskVersion {
+                sha256: host_task_files::digest(b"code"),
+                files: 1,
+                bytes: 4,
+            }),
+            trust_workspace: false,
+            legacy_snapshot: None,
+        },
+        model_requested: true,
+        delivered: false,
+    };
+    TaskRow {
+        host: receipt.target_host.clone(),
+        receipt: Some(receipt),
+        record: None,
+        error: Some("Host unavailable during initial refresh".to_owned()),
+    }
+}
+
+fn task_record(row: &TaskRow, status: HostTaskStatus) -> HostTaskRecord {
+    HostTaskRecord {
+        id: row.id().to_owned(),
+        submitted_by: "origin".to_owned(),
+        request: row.request().clone(),
+        workspace: row.request().workspace.clone(),
+        checkout: checkout_path(&row.request().workspace, row.id()),
+        observed_version: row.request().version.clone(),
+        working_directory: None,
+        session_id: None,
+        status,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        preparing_at_ms: None,
+        started_at_ms: None,
+        finished_at_ms: status.is_terminal().then_some(2),
+        result: status.is_terminal().then(|| "finished".to_owned()),
+        error: None,
+        changes_available: false,
+    }
+}
+
+async fn observe<const N: usize>(
+    row: TaskRow,
+    responses: [(&'static str, String); N],
+) -> Result<Vec<(TaskRow, Observation)>> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let client = RemoteServerClient::new(&format!("http://{}", listener.local_addr()?), "token")?;
+    let request_line = format!("GET /v2/host-tasks/{} HTTP/1.1\r\n", row.id());
+    let server = async move {
+        for (status, body) in responses {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await?;
+            assert_eq!(line, request_line);
+            loop {
+                line.clear();
+                ensure!(stream.read_line(&mut line).await? > 0, "incomplete request");
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let length = body.len();
+            stream
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(server, async {
+            poll_task(client, 7, tx, row, Duration::ZERO).await;
+            Ok(())
+        })
+    })
+    .await??;
+    let mut updates = Vec::new();
+    while let Ok((tab_id, message)) = rx.try_recv() {
+        assert_eq!(tab_id, 7);
+        let UiEvent::HostTask(event) = message else {
+            anyhow::bail!("expected Host task update");
+        };
+        let Event::Updated { row, observation } = *event else {
+            anyhow::bail!("expected observed task update");
+        };
+        updates.push((*row, observation));
+    }
+    Ok(updates)
 }
