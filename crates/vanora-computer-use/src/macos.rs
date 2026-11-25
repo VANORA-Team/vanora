@@ -67,7 +67,28 @@ struct MacDesktop {
 #[derive(Deserialize)]
 struct Permissions {
     screen: bool,
+    #[serde(deserialize_with = "input_permission")]
     input: bool,
+}
+
+fn input_permission<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Boolean(bool),
+        Number(u8),
+    }
+
+    match Input::deserialize(deserializer)? {
+        Input::Boolean(allowed) => Ok(allowed),
+        // Older helper builds boxed a C logical expression as an integer.
+        Input::Number(0) => Ok(false),
+        Input::Number(1) => Ok(true),
+        Input::Number(_) => Err(serde::de::Error::custom("invalid macOS input permission")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -421,8 +442,8 @@ mod tests {
                 "-eu",
                 "-c",
                 r#"
-for response in '{"screen":true,"input":true}' '{"screen":true,"input":false}' \
-                '{"screen":true,"input":false}' '{"screen":false,"input":false}'; do
+for response in '{"screen":true,"input":1}' '{"screen":true,"input":false}' \
+                '{"screen":true,"input":0}' '{"screen":false,"input":false}'; do
     IFS= read -r request
     test "$request" = '{"op":"probe"}'
     printf '{"result":%s}\n' "$response"

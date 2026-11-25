@@ -634,7 +634,8 @@ static NSDictionary *Handle(NSDictionary *request) {
     NSString *op = request[@"op"];
     if ([op isEqualToString:@"probe"]) {
         BOOL screen = ScreenAuthorized();
-        return Result(@{@"screen": @(screen), @"input": @(screen && InputAuthorized())});
+        BOOL input = screen && InputAuthorized();
+        return Result(@{@"screen": @(screen), @"input": @(input)});
     }
     if ([op isEqualToString:@"targets"]) return Targets();
     if ([op isEqualToString:@"capture"]) return Capture(request[@"target"]);
