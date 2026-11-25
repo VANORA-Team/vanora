@@ -2,19 +2,24 @@ use std::{env, ffi::OsString, io::Cursor, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader, Limits};
-use tokio::{process::Command, time::timeout};
+use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use tokio::{
+    process::Command,
+    time::{sleep, timeout},
+};
 use vanora_protocol::computer_use::{
-    Access, Action, ActionOutcome, Capabilities, Delivery, ErrorCode, Grant, HelperCommand,
-    HelperReply, Observation, PROTOCOL_VERSION, Reply, Request, Scope, SessionState, TargetKind,
+    Access, Action, ActionOutcome, Capabilities, Delivery, ErrorCode, Frame, Grant, HelperCommand,
+    HelperReply, Observation, PROTOCOL_VERSION, Reply, Request, Scope, SessionState, Target,
+    TargetKind,
 };
 
 use super::Transport;
 use crate::CancellationToken;
 
-#[tokio::test]
-#[ignore = "requires an installed Vanora and an explicitly named window on a dedicated test desktop"]
-async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
+const MAX_WIDTH: u32 = 320;
+const MAX_HEIGHT: u32 = 240;
+
+fn installed_fixture() -> Result<(PathBuf, Vec<OsString>, String)> {
     let binary = env::var_os("VANORA_DESKTOP_SMOKE_BINARY")
         .map(PathBuf::from)
         .context("set VANORA_DESKTOP_SMOKE_BINARY to the absolute installed executable path")?;
@@ -39,6 +44,57 @@ async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
     if let Some(display) = env::var_os("VANORA_DESKTOP_SMOKE_X11_DISPLAY") {
         args.extend([OsString::from("--display"), display]);
     }
+    Ok((binary, args, title))
+}
+
+async fn find_target(
+    helper: &mut Transport,
+    title: &str,
+    token: &CancellationToken,
+) -> Result<Target> {
+    let targets = match helper
+        .request(HelperCommand::AvailableTargets, token)
+        .await?
+    {
+        HelperReply::Targets { targets } => targets,
+        HelperReply::Error { error } => return Err(error.into()),
+        _ => bail!("expected desktop target candidates"),
+    };
+    let mut matches = targets
+        .into_iter()
+        .filter(|target| target.kind == TargetKind::Window && target.title == title);
+    let target = matches
+        .next()
+        .context("the fixture window was not listed")?;
+    ensure!(
+        matches.next().is_none(),
+        "the fixture window title is ambiguous"
+    );
+    Ok(target)
+}
+
+fn pixels(frame: &Frame) -> Result<RgbaImage> {
+    assert_eq!(frame.mime_type, "image/png");
+    let bytes = STANDARD
+        .decode(&frame.data)
+        .context("decode native PNG body")?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_WIDTH);
+    limits.max_image_height = Some(MAX_HEIGHT);
+    reader.limits(limits);
+    let pixels = reader
+        .decode()
+        .context("decode native PNG pixels")?
+        .into_rgba8();
+    assert_eq!(pixels.dimensions(), (frame.width, frame.height));
+    Ok(pixels)
+}
+
+#[tokio::test]
+#[ignore = "requires an installed Vanora and an explicitly named window on a dedicated test desktop"]
+async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
+    let (binary, mut args, title) = installed_fixture()?;
     let status = timeout(
         Duration::from_secs(20),
         Command::new(&binary)
@@ -61,24 +117,7 @@ async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
     let token = CancellationToken::new();
     let mut helper = Transport::start(&binary, &args, &token).await?;
     assert_eq!(helper.protocol_version, PROTOCOL_VERSION);
-    let targets = match helper
-        .request(HelperCommand::AvailableTargets, &token)
-        .await?
-    {
-        HelperReply::Targets { targets } => targets,
-        HelperReply::Error { error } => return Err(error.into()),
-        _ => bail!("expected desktop target candidates"),
-    };
-    let mut matches = targets
-        .into_iter()
-        .filter(|target| target.kind == TargetKind::Window && target.title == title);
-    let target = matches
-        .next()
-        .context("the fixture window was not listed")?;
-    ensure!(
-        matches.next().is_none(),
-        "the fixture window title is ambiguous"
-    );
+    let target = find_target(&mut helper, &title, &token).await?;
 
     let mut contender = Transport::start(&binary, &args, &token).await?;
     let busy = contender
@@ -97,8 +136,8 @@ async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
         desktop_session_id: session_id.clone(),
         scope: scope.clone(),
         access: Access::Observe,
-        max_image_width: 320,
-        max_image_height: 240,
+        max_image_width: MAX_WIDTH,
+        max_image_height: MAX_HEIGHT,
     };
     let opened = result(
         helper
@@ -136,20 +175,7 @@ async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
         "the observation grant exposed another target"
     );
 
-    assert_eq!(frame.mime_type, "image/png");
-    let bytes = STANDARD
-        .decode(frame.data)
-        .context("decode native PNG body")?;
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(320);
-    limits.max_image_height = Some(240);
-    reader.limits(limits);
-    let pixels = reader
-        .decode()
-        .context("decode native PNG pixels")?
-        .into_rgba8();
-    assert_eq!(pixels.dimensions(), (frame.width, frame.height));
+    let pixels = pixels(&frame)?;
     let mut colors = pixels
         .pixels()
         .filter(|pixel| pixel[3] > 128)
@@ -221,6 +247,146 @@ async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
     );
     stop(contender).await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an installed Vanora and a focused, stateful button fixture on a dedicated test desktop"]
+async fn installed_desktop_helper_invokes_the_selected_control() -> Result<()> {
+    let (binary, mut args, title) = installed_fixture()?;
+    let label = env::var("VANORA_DESKTOP_SMOKE_INITIAL_LABEL")
+        .context("set VANORA_DESKTOP_SMOKE_INITIAL_LABEL to the fixture button's name")?;
+    let activated = env::var("VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL")
+        .context("set VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL to the button's name after one press")?;
+    ensure!(
+        !label.is_empty() && !activated.is_empty() && label != activated,
+        "the initial and activated labels must be nonempty and distinct"
+    );
+    args.push(OsString::from("helper"));
+    let token = CancellationToken::new();
+    let mut helper = Transport::start(&binary, &args, &token).await?;
+    assert_eq!(helper.protocol_version, PROTOCOL_VERSION);
+    let target = find_target(&mut helper, &title, &token).await?;
+    let session_id = "installed-desktop-invoke-smoke".to_owned();
+    let grant = Grant {
+        desktop_session_id: session_id.clone(),
+        scope: Scope::TestDesktop,
+        access: Access::Control,
+        max_image_width: MAX_WIDTH,
+        max_image_height: MAX_HEIGHT,
+    };
+    let Reply::Session { session, .. } = result(
+        helper
+            .request(HelperCommand::Open { grant }, &token)
+            .await?,
+    )?
+    else {
+        bail!("expected a control grant on the dedicated test desktop");
+    };
+    assert_eq!(session.state, SessionState::Active);
+    assert_eq!(session.access, Access::Control);
+
+    let selected = helper
+        .execute(
+            Request::Select {
+                desktop_session_id: session_id.clone(),
+                target_id: target.id.clone(),
+            },
+            &token,
+        )
+        .await?;
+    let Reply::Session {
+        session,
+        frame: Some(frame),
+    } = result(selected)?
+    else {
+        bail!("selecting the fixture did not capture a frame");
+    };
+    assert_eq!(session.target, Some(target));
+    let before = pixels(&frame)?;
+
+    let accessibility = Request::Accessibility {
+        desktop_session_id: session_id.clone(),
+    };
+    let Reply::AccessibilityInteractive {
+        snapshot_id,
+        tree,
+        invokable,
+    } = result(helper.execute(accessibility.clone(), &token).await?)?
+    else {
+        bail!("the installed helper did not advertise an interactive accessibility snapshot");
+    };
+    let mut controls = invokable.into_iter().filter(|control| {
+        tree.nodes
+            .get(control.node_index)
+            .and_then(|node| node.label.as_deref())
+            == Some(label.as_str())
+    });
+    let control = controls
+        .next()
+        .context("the named fixture control is not invokable")?;
+    ensure!(
+        controls.next().is_none(),
+        "the named fixture control is ambiguous"
+    );
+    let invoke = |operation_id| HelperCommand::Execute {
+        request: Request::Invoke {
+            desktop_session_id: session_id.clone(),
+            snapshot_id: snapshot_id.clone(),
+            element_id: control.element_id.clone(),
+            observe_after: true,
+        },
+        operation_id: Some(operation_id),
+    };
+    let first = result(helper.request(invoke(1), &token).await?)?;
+    let Reply::Act { result: pressed } = &first else {
+        bail!("expected an invocation result");
+    };
+    assert_eq!(pressed.outcome, ActionOutcome::Completed);
+    assert_eq!(pressed.delivery, Delivery::Sent);
+    assert_eq!(pressed.completed_actions, 1);
+    assert_eq!(pressed.observation, Observation::Fresh);
+    ensure!(pressed.error.is_none(), "the invocation reported an error");
+    pixels(
+        pressed
+            .frame
+            .as_ref()
+            .context("invocation did not return its new frame")?,
+    )?;
+
+    let replay = result(helper.request(invoke(1), &token).await?)?;
+    ensure!(
+        replay == first,
+        "replaying the same operation ID did not return the recorded invocation"
+    );
+    let Reply::Act { result: stale } = result(helper.request(invoke(2), &token).await?)? else {
+        bail!("expected a rejection for the consumed element reference");
+    };
+    assert_eq!(stale.delivery, Delivery::NotSent);
+    assert_eq!(stale.completed_actions, 0);
+    assert_eq!(
+        stale.error.map(|error| error.code),
+        Some(ErrorCode::SnapshotStale)
+    );
+
+    let observe = Request::Observe {
+        desktop_session_id: session_id,
+        crop: None,
+    };
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot = result(helper.execute(accessibility.clone(), &token).await?)?;
+            if let Reply::Accessibility { tree, .. } | Reply::AccessibilityInteractive { tree, .. } = snapshot
+                && tree.nodes.iter().any(|node| node.label.as_deref() == Some(activated.as_str()))
+            {
+                let Reply::Observation { frame } = result(helper.execute(observe.clone(), &token).await?)? else {
+                    bail!("expected a screenshot of the activated fixture window");
+                };
+                if pixels(&frame)? != before { return Ok::<(), anyhow::Error>(()); }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.context("the fixture did not show one invocation in its accessible label and PNG pixels")??;
+    stop(helper).await
 }
 
 fn result(reply: HelperReply) -> Result<Reply> {

@@ -86,7 +86,17 @@ CI accepts the same identity as an Actions variable when the runner's keychain a
 
 ## Verification
 
-`cargo test -p vanora-protocol -p vanora-computer-use --locked` runs the protocol, session, framing, capture pipeline, and cancellation tests. The ignored Xvfb tests create private displays and exercise true window capture and input. On a graphical Mac login, grant Screen Recording and Accessibility to the unpacked helper and run `bash crates/vanora-computer-use/src/macos/smoke.sh /path/to/install` from the repository root. It verifies the signature and runs the installed CLI with its bundled helper before exercising native capture and input. On an unlocked Windows test VM, the ignored `captures_and_types_into_a_native_window` test checks real frame changes after typing, drag endpoints in physical screen coordinates, and both wheel axes. The ignored `reads_only_visible_labels_from_the_authorized_window` test checks UI Automation against a real Win32 window with visible text, a password field, a hidden child, and a separate window.
+`cargo test -p vanora-protocol -p vanora-computer-use --locked` runs the protocol, session, framing, capture pipeline, and cancellation tests. The ignored Xvfb tests create private displays and exercise window capture and input, including scaled and cropped frame coordinates and rejection of an old frame after resizing.
+
+From a dedicated graphical test login, run the smoke script for the unpacked release. On macOS, grant Screen Recording and Accessibility to `VanoraDesktop.app` before running the script. The macOS script verifies the bundle signature. Both scripts run packaged observation and invocation tests before running the platform's native capture, input, and accessibility fixtures.
+
+```sh
+bash crates/vanora-computer-use/src/macos/smoke.sh /path/to/install
+```
+
+```powershell
+powershell -NoProfile -File crates/vanora-computer-use/src/windows/smoke.ps1 -VanoraPath C:\path\to\vanora.exe
+```
 
 To exercise the unpacked CLI and its private helper connection on X11, macOS, or Windows, open a visible test window with a unique title and contrasting content on a dedicated desktop. Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed `vanora` or `vanora.exe` path and `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title. For a private X11 display, set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` to its display number, such as `:91`. On macOS, leave `VANORA_MACOS_DESKTOP_HELPER` unset so the installed CLI finds its bundled helper.
 
@@ -95,5 +105,11 @@ cargo test -p vanora-core --lib --locked installed_desktop_helper_observes_the_s
 ```
 
 The test checks the installed diagnostics, captures and decodes a PNG of the selected window, verifies the observation grant refuses an action batch, and waits for the helper to release the desktop so another process can acquire it. Wayland uses the portal's native source picker for window selection.
+
+On a dedicated test desktop with a focused button fixture, set `VANORA_DESKTOP_SMOKE_INITIAL_LABEL` to its exact accessible name and `VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL` to its name after one invocation. The corresponding test opens a control grant, verifies that the button changes both its accessible name and captured pixels, and checks that replaying the operation ID or submitting the consumed reference again causes no new invocation.
+
+```sh
+cargo test -p vanora-core --lib --locked installed_desktop_helper_invokes_the_selected_control -- --ignored
+```
 
 On Linux, `cargo test -p vanora-computer-use --locked accessibility_runtime -- --ignored` verifies the X11 accessibility scope on a private Xvfb display and AT-SPI bus. The fixture requires `dbus-run-session`, the AT-SPI bus service, and Python 3 with D-Bus and GTK 3 bindings.

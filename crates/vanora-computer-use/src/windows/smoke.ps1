@@ -1,0 +1,165 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [string]$VanoraPath
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    throw 'Run this smoke test on Windows.'
+}
+if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+    throw 'Run this smoke test from an unlocked, dedicated Windows test desktop.'
+}
+
+$binary = Get-Item -LiteralPath $VanoraPath
+if ($binary.PSIsContainer -or $binary.Name -ne 'vanora.exe') {
+    throw 'Pass the path of an unpacked vanora.exe.'
+}
+
+function Invoke-DesktopSmoke {
+    param(
+        [string]$Package,
+        [string]$Filter,
+        [int]$ExpectedTests,
+        [switch]$Exact
+    )
+
+    $harnessArgs = @('--ignored', '--test-threads=1', '--nocapture')
+    if ($Exact) {
+        $harnessArgs += '--exact'
+    }
+    $output = @()
+    & cargo test --locked -p $Package --lib $Filter -- @harnessArgs | Tee-Object -Variable output
+    if ($LASTEXITCODE -ne 0) {
+        throw "Desktop smoke test failed for $Filter."
+    }
+    if ($ExpectedTests -eq 1) {
+        $testCount = '^running 1 test$'
+    } else {
+        $testCount = "^running $ExpectedTests tests$"
+    }
+    if (-not ($output -match $testCount)) {
+        throw "Expected $ExpectedTests desktop smoke tests for $Filter."
+    }
+}
+
+function Set-SmokeEnvironment {
+    param([hashtable]$Values)
+
+    foreach ($name in $Values.Keys) {
+        if ($null -eq $Values[$name]) {
+            Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $Values[$name], 'Process')
+        }
+    }
+}
+
+$fixtureScript = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$form = [System.Windows.Forms.Form]::new()
+try {
+    $form.Text = $env:VANORA_DESKTOP_SMOKE_WINDOW
+    $form.StartPosition = 'CenterScreen'
+    $form.ClientSize = [System.Drawing.Size]::new(360, 180)
+    $form.BackColor = [System.Drawing.Color]::White
+
+    $button = [System.Windows.Forms.Button]::new()
+    $button.Text = $env:VANORA_DESKTOP_SMOKE_INITIAL_LABEL
+    $button.Bounds = [System.Drawing.Rectangle]::new(45, 64, 265, 41)
+    $button.FlatStyle = 'System'
+    $button.Tag = 0
+    $button.Add_Click({
+        param($sender, $eventArgs)
+        $sender.Tag = [int]$sender.Tag + 1
+        $sender.Text = '{0} {1}' -f $env:VANORA_DESKTOP_SMOKE_INITIAL_LABEL, $sender.Tag
+    })
+    $form.Controls.Add($button)
+    $form.Add_Shown({
+        param($sender, $eventArgs)
+        $sender.Activate()
+    })
+    [void]$form.ShowDialog()
+} finally {
+    $form.Dispose()
+}
+'@
+
+$smokeEnvironment = @{
+    VANORA_DESKTOP_SMOKE_BINARY = $binary.FullName
+    VANORA_DESKTOP_SMOKE_WINDOW = "Vanora installed desktop fixture $([Guid]::NewGuid())"
+    VANORA_DESKTOP_SMOKE_INITIAL_LABEL = 'Vanora press fixture'
+    VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL = 'Vanora press fixture 1'
+    VANORA_DESKTOP_SMOKE_X11_DISPLAY = $null
+}
+$previousEnvironment = @{}
+foreach ($name in $smokeEnvironment.Keys) {
+    $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+
+$repository = Join-Path $PSScriptRoot '..\..\..\..'
+Push-Location -LiteralPath $repository
+try {
+    & cargo test --locked -p vanora-core --lib --no-run
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not build the installed desktop smoke tests.'
+    }
+
+    Set-SmokeEnvironment $smokeEnvironment
+
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $encodedFixture = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fixtureScript))
+    $startInfo.Arguments = "-NoProfile -NonInteractive -STA -EncodedCommand $encodedFixture"
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardError = $true
+    $fixture = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $fixture.Refresh()
+            if ($fixture.HasExited) {
+                throw "The Windows desktop fixture exited early. $($fixture.StandardError.ReadToEnd())"
+            }
+            if ($fixture.MainWindowTitle -ceq $env:VANORA_DESKTOP_SMOKE_WINDOW) {
+                break
+            }
+            if ($timer.Elapsed.TotalSeconds -ge 15) {
+                throw 'The Windows desktop fixture did not show its window.'
+            }
+            Start-Sleep -Milliseconds 100
+        }
+
+        Invoke-DesktopSmoke -Package vanora-core -Filter 'installed_desktop_helper_' -ExpectedTests 2
+    } finally {
+        if (-not $fixture.HasExited) {
+            [void]$fixture.CloseMainWindow()
+            if (-not $fixture.WaitForExit(1000)) {
+                Stop-Process -InputObject $fixture -ErrorAction SilentlyContinue
+                if (-not $fixture.WaitForExit(3000)) {
+                    throw 'The Windows desktop fixture did not stop.'
+                }
+            }
+        }
+        $fixture.Dispose()
+    }
+
+    foreach ($case in @(
+        'captures_and_types_into_a_native_window',
+        'reads_only_visible_labels_from_the_authorized_window',
+        'invokes_a_native_button_once_from_its_scoped_snapshot'
+    )) {
+        Invoke-DesktopSmoke -Package vanora-computer-use -Filter "windows::native_tests::$case" -ExpectedTests 1 -Exact
+    }
+} finally {
+    Set-SmokeEnvironment $previousEnvironment
+    Pop-Location
+}
