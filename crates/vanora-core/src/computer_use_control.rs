@@ -22,6 +22,8 @@ struct ControlState {
     previews: watch::Sender<Option<Preview>>,
     local_target_selection: AtomicBool,
     shared_session: AtomicBool,
+    #[cfg(test)]
+    test_config: Mutex<Option<std::path::PathBuf>>,
 }
 
 struct Active {
@@ -31,6 +33,24 @@ struct Active {
 }
 
 impl ComputerUseControl {
+    #[cfg(test)]
+    pub(crate) fn install_test_config(&self, path: std::path::PathBuf) {
+        *self
+            .inner
+            .test_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_config(&self) -> Option<std::path::PathBuf> {
+        self.inner
+            .test_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Revoke desktop use for this worker after a non-owner can send agent input.
     pub fn disable_for_shared_session(&self) {
         self.inner.shared_session.store(true, Ordering::Release);

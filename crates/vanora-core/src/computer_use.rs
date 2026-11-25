@@ -52,9 +52,8 @@ struct Environment {
 }
 
 impl Config {
-    fn load() -> Result<Self> {
-        let path = crate::settings::user_settings_path()?.with_file_name(CONFIG_FILENAME);
-        let file = match File::open(&path) {
+    fn load(path: &Path) -> Result<Self> {
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
@@ -131,7 +130,10 @@ impl DesktopTool {
         if !control.is_available() {
             return Ok(None);
         }
-        let mut config = Config::load()?;
+        let path = crate::settings::user_settings_path()?.with_file_name(CONFIG_FILENAME);
+        #[cfg(test)]
+        let path = control.test_config().unwrap_or(path);
+        let mut config = Config::load(&path)?;
         if config.test_desktops.is_empty() && config.personal_desktop.is_none() {
             return Ok(None);
         }

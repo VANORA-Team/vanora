@@ -2,6 +2,8 @@
 
 pub(crate) mod branch_summary;
 mod compaction;
+#[cfg(all(test, unix))]
+mod computer_use_context_tests;
 
 use std::{
     collections::HashSet,
