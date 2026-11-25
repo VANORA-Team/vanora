@@ -118,10 +118,21 @@ script later fails.
 ## Workflow helpers
 
 `agent(input)`, `parallel(tasks)`, `pipeline(items, mapper)`, and `phase(name)`
-are available in every script. `agent` calls `tools.agent`; `parallel` waits
-for an array of promises; `pipeline` runs a mapper over items one at a time;
-`phase` prints a `## phase: <name>` marker. CodeMode exposes the script's
-returned value and console output.
+are available in every script. `agent` calls `tools.agent`. Call `agent()`
+first and pass its promises to `parallel`. Passing task objects directly
+raises a type error.
+
+```js
+const results = await parallel([
+  agent({ agent: "explorer", task: "Inspect the config" }),
+  agent({ agent: "explorer", task: "Check the tests" }),
+]);
+return results;
+```
+
+`pipeline` runs a mapper over items one at a time. `phase` prints a
+`## phase: <name>` marker. Intermediate results stay in script variables.
+CodeMode exposes the script's returned value and console output.
 
 The separate `workflow` tool exposes `agent`, the read-only file tools
 (`read`, `grep`, `find`, `ls`), and read-only web tools. Its script delegates

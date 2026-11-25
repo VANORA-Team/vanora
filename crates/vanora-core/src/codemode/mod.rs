@@ -1177,10 +1177,10 @@ mod tests {
         let result = run_codemode(
             &mut host,
             &mut session,
-            json!({"code": r#"
+            json!({"workflow": true, "code": r#"
                 phase("scan");
                 const doubled = await pipeline([1, 2, 3], async (value) => value * 2);
-                const values = await parallel([Promise.resolve("a"), "b"]);
+                const values = await parallel([Promise.resolve("a"), Promise.resolve("b")]);
                 return { doubled, values };
             "#}),
             None,
@@ -1200,6 +1200,109 @@ mod tests {
             "{}",
             result.content
         );
+    }
+
+    #[tokio::test]
+    async fn workflow_parallel_rejects_task_objects() {
+        let result = run_codemode(
+            &mut TestHost::new(),
+            &mut TestSession::default(),
+            json!({
+                "workflow": true,
+                "code": "return await parallel([{agent: 'explorer', task: 'inspect'}]);"
+            }),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("parallel item 1 must be a Promise"),
+            "{}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_passes_parallel_agent_outputs_to_a_later_agent() {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+        use crate::tools::subagent_sync_tests::text_response;
+
+        let mut host = TestHost::new();
+        host.subagent_config.api_key = "fixture-key".to_owned();
+        std::fs::create_dir_all(&host.subagent_config.agent_user_dir).unwrap();
+        std::fs::write(
+            host.subagent_config.agent_user_dir.join("explorer.toml"),
+            "name = \"explorer\"\ndescription = \"Workflow fixture\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Answer.\"\n",
+        ).unwrap();
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(200, text_response("first child finished")),
+            MockResponse::new(200, text_response("second child finished")),
+            MockResponse::new(200, text_response("review child finished")),
+        ]);
+        host.subagent_config.request_options.http_transport = Some(transport.clone());
+        let mut session = TestSession {
+            subagents: Some(crate::BackgroundSubagentManager::new()),
+            ..Default::default()
+        };
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"workflow": true, "code": r#"
+                phase("parallel validation");
+                const lanes = await parallel([
+                    agent({agent: 'explorer', task: 'inspect boundaries'}),
+                    agent({agent: 'explorer', task: 'inspect session identity'})
+                ]);
+                phase("cross-check");
+                return await agent({agent: 'explorer', task: 'Cross-check: ' + JSON.stringify(lanes)});
+            "#}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("## phase: cross-check"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("review child finished"),
+            "{}",
+            result.content
+        );
+        assert_eq!(transport.request_count(), 3);
+        let review_request = transport.request_body(2).to_string();
+        assert!(review_request.contains("first child finished"));
+        assert!(review_request.contains("second child finished"));
+    }
+
+    #[tokio::test]
+    async fn workflow_without_bridge_calls_returns_the_script_result() {
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        for _ in 0..16 {
+            let result = run_codemode(
+                &mut host,
+                &mut session,
+                json!({"workflow": true, "code": "phase('finished'); return 'done';"}),
+                None,
+                PermissionMode::Allow,
+                &cancellation,
+            )
+            .await;
+            assert!(!result.is_error, "{}", result.content);
+            assert!(
+                result.content.contains("## phase: finished"),
+                "{}",
+                result.content
+            );
+            assert!(result.content.contains("done"), "{}", result.content);
+        }
     }
 
     #[tokio::test]

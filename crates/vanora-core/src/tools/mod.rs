@@ -604,7 +604,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workflow".to_owned(),
-            description: "Run a multi-stage subagent workflow with read-only script tools. Await agent({ agent, task, cwd?, schema?, isolation? }). Set cwd to the project directory for each step that targets another project. A schema makes a single step return a JSON value. Use isolation: 'worktree' for a Git copy. The script receives args. Use parallel for independent steps, pipeline for ordered handoffs, and phase to label output. Start yields a run_id. Use status for subagent progress, result to collect outputs, or cancel to stop the run.".to_owned(),
+            description: "Run a multi-stage subagent workflow with read-only script tools. Await agent({ agent, task, cwd?, schema?, isolation? }). Set cwd to the project directory for each step that targets another project. A schema makes a single step return a JSON value. Use isolation: 'worktree' for a Git copy. The script receives args. For independent steps, pass promises returned by agent() to parallel, not task objects. Use pipeline for ordered handoffs and phase to label output. Start yields a run_id. Use status for subagent progress, result to collect outputs, or cancel to stop the run.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -6619,7 +6619,7 @@ mod flat_tool_tests {
 }
 
 #[cfg(test)]
-mod subagent_sync_tests {
+pub(crate) mod subagent_sync_tests {
     use std::collections::HashSet;
     use std::fs;
     use std::sync::Arc;
@@ -6633,6 +6633,10 @@ mod subagent_sync_tests {
 
     fn sse(event: &str, data: serde_json::Value) -> String {
         format!("event: {event}\ndata: {data}\n\n")
+    }
+
+    pub(crate) fn text_response(text: &str) -> Vec<u8> {
+        agent_response(json!({"type": "text", "text": text}), "end_turn").body
     }
 
     fn agent_response(block: Value, stop_reason: &str) -> MockResponse {

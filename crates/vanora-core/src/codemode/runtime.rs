@@ -1526,6 +1526,8 @@ async fn run_cell<S: CellEventSink>(
         &job.subagent_config,
     ));
     let mut model_running: FuturesUnordered<ModelCallFuture<'_>> = FuturesUnordered::new();
+    let mut model_receiver_open = true;
+    let mut tool_receiver_open = true;
     let mut model_call_count = 0usize;
     let mut model_usage: Option<ProviderUsage> = None;
     let approval_lifetime = job.permissions.approval_lifetime.clone();
@@ -1612,11 +1614,11 @@ async fn run_cell<S: CellEventSink>(
                     let _ = reply_sender.send(reply);
                 }
             }
-            model = model_receiver.recv() => {
+            model = model_receiver.recv(), if model_receiver_open => {
                 let Some(model) = model else {
-                    break Err(ScriptFailure::Sandbox(
-                        "model bridge stopped before the script completed".to_owned(),
-                    ));
+                    // The JavaScript context can release its bridge before its task publishes the result.
+                    model_receiver_open = false;
+                    continue;
                 };
                 let record_index = if matches!(model.operation.as_str(), "classify" | "generateImages") {
                     let name = format!("models.{}", model.operation);
@@ -1692,11 +1694,10 @@ async fn run_cell<S: CellEventSink>(
                     let _ = reply_sender.send(outcome.reply);
                 }
             }
-            nested = receiver.recv() => {
+            nested = receiver.recv(), if tool_receiver_open => {
                 let Some(nested) = nested else {
-                    break Err(ScriptFailure::Sandbox(
-                        "JavaScript runtime stopped before the script completed".to_owned(),
-                    ));
+                    tool_receiver_open = false;
+                    continue;
                 };
                 if !job.available.contains(&nested.name) {
                     let _ = nested.reply.send(BridgeReply {

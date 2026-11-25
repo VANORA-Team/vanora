@@ -322,6 +322,11 @@ async function agent(input) {
 }
 async function parallel(tasks) {
     if (!Array.isArray(tasks)) throw new TypeError("parallel expects an array");
+    for (const [index, task] of tasks.entries()) {
+        if (!(task instanceof Promise)) {
+            throw new TypeError("parallel item " + (index + 1) + " must be a Promise; call agent(...) before passing it to parallel");
+        }
+    }
     if (!__VANORA_WORKFLOW__) return Promise.all(tasks);
     const results = await Promise.allSettled(tasks);
     return results.map((result) => result.status === "fulfilled" ? result.value : {
