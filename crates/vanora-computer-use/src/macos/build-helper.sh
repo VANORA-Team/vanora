@@ -19,6 +19,7 @@ xcrun --sdk macosx clang -arch "$arch" -O2 -fobjc-arc -fblocks -mmacosx-version-
   -framework AppKit -framework ApplicationServices -framework Carbon -framework Foundation \
   -framework ImageIO -framework ScreenCaptureKit \
   "$source_dir/VanoraDesktop.m" -o "$temporary"
+chmod 755 "$temporary"
 mv -- "$temporary" "$executable"
 cp -- "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
 codesign --force --sign "${VANORA_MACOS_HELPER_SIGNING_IDENTITY:--}" "$bundle"

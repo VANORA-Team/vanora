@@ -40,10 +40,23 @@ Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to i
 | --- | --- |
 | Linux X11 | A reachable local X11 display with Composite and XTEST. Xvfb can provide a dedicated test display. Run `vanora computer-use --display :91 status` to check capabilities in that display. |
 | Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Install GStreamer with `pipewiresrc` and `pngenc` for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
-| macOS | A macOS 14 or later graphical login and the signed `VanoraDesktop.app` beside `vanora`. Build it on a Mac with `bash crates/vanora-computer-use/src/macos/build-helper.sh /path/to/install`. Grant the helper Screen Recording and, for input, Accessibility in System Settings. |
+| macOS | A macOS 14 or later graphical login and the signed `VanoraDesktop.app` beside `vanora`. Extract both from the macOS CI archive for your architecture, or build the helper from source. Grant the helper Screen Recording and, for input, Accessibility in System Settings. |
 | Windows | An unlocked, interactive Windows desktop with Windows Graphics Capture. Input requires the target to permit normal input at the helper's integrity level. Run the helper in the same login session as the test application. |
 
 Run `vanora computer-use status` on the execution host to see the current backend's reported capture and input availability. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
+
+### macOS packaging and signing
+
+The macOS CI jobs produce `vanora-aarch64-apple-darwin.tar.gz` and `vanora-x86_64-apple-darwin.tar.gz`. For private submodules, configure the Actions secret `VANORA_CI_REPOSITORIES_TOKEN` with read access to this repository and its Sandbox and TUI SDK submodule repositories. Public submodules work with the standard workflow token.
+
+The helper build uses an ad hoc signature by default and verifies the bundle with strict `codesign` checks. For deployments that need a persistent signing identity across updates, install the signing certificate and its private key in the build Mac's keychain and build the helper beside `vanora` with that identity. Keep the bundle identifier and signing identity consistent between releases.
+
+```bash
+VANORA_MACOS_HELPER_SIGNING_IDENTITY='Developer ID Application: Your Team (TEAMID)' \
+  bash crates/vanora-computer-use/src/macos/build-helper.sh /path/to/install
+```
+
+CI accepts the same identity as an Actions variable when the runner's keychain already contains the certificate and private key.
 
 ## Verification
 

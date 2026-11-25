@@ -174,3 +174,61 @@ jobs:
             target/release/sandbox-provisioner.exe
           if-no-files-found: error
           retention-days: 14
+
+  macos-checks:
+    name: macOS checks and binaries (${{ matrix.target }})
+    needs: linux-checks
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Hosted runners use HTTPS for the submodules. A private submodule
+          # needs repository read access beyond the workflow token.
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build macOS release binary
+        run: >-
+          cargo build --release --locked
+          --package vanora-cli
+
+      - name: Build and verify signed macOS desktop helper
+        env:
+          VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
+        run: bash crates/vanora-computer-use/src/macos/build-helper.sh target/release
+
+      - name: Package macOS release archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: >-
+          tar -czf "target/vanora-${TARGET}.tar.gz"
+          -C target/release vanora VanoraDesktop.app
+
+      - name: Upload macOS release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanora-${{ matrix.target }}
+          path: target/vanora-${{ matrix.target }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
