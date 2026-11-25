@@ -578,6 +578,14 @@ fn main() -> ExitCode {
         .name("vanora".into())
         .stack_size(CLI_THREAD_STACK_BYTES)
         .spawn(|| {
+            let argv = env::args_os().collect::<Vec<_>>();
+            if argv
+                .get(1)
+                .is_some_and(|argument| argument == "computer-use")
+            {
+                // The Wayland backend owns a runtime for its synchronous portal calls.
+                return computer_use::run(argv.into_iter().skip(1));
+            }
             // What `#[tokio::main]` builds, but on this thread instead of
             // the main one. The runtime drops once the CLI returns, before
             // the process exits, as it did there.
@@ -586,7 +594,7 @@ fn main() -> ExitCode {
                 .thread_stack_size(CLI_THREAD_STACK_BYTES)
                 .build()
                 .context("start the async runtime")?
-                .block_on(run_cli())
+                .block_on(run_cli(argv))
         });
     let result = match cli {
         // A panic was already reported by the hook on the CLI thread;
@@ -653,14 +661,7 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
     vanora_tui::is_interactive_invocation(argv.iter().cloned())
 }
 
-async fn run_cli() -> Result<ExitCode> {
-    let argv = env::args_os().collect::<Vec<_>>();
-    if argv
-        .get(1)
-        .is_some_and(|argument| argument == "computer-use")
-    {
-        return computer_use::run(argv.into_iter().skip(1));
-    }
+async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     if argv
         .get(1)
         .is_some_and(|argument| argument == "workspace-trust")
