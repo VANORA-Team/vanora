@@ -207,7 +207,9 @@ submission with its original task ID, and **D** downloads the review files to
 a new local directory. The manifest identifies changed paths and their before
 and after digests. It includes the current contents of changed files that fit
 within the review limit. The task directory on the destination retains larger
-files. **M** sends a finished result to the source session's model.
+files, links and special entries. The task record reports links and special
+entries omitted from the review. **M** sends a finished result to the source
+session's model.
 
 ### Host task records and API
 

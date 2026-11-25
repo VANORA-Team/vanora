@@ -1,9 +1,9 @@
 //! Content verification and isolated local files for delegated work.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fmt::Write as _,
+    fmt::{self, Write as _},
     fs::{self, File, Metadata},
     io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
@@ -25,11 +25,29 @@ pub struct Baseline {
     files: BTreeMap<String, HostTaskFile>,
 }
 
+#[derive(Debug)]
+pub struct ReviewChanges {
+    pub files: Vec<HostTaskFileChange>,
+    pub omitted_entries: usize,
+}
+
+#[derive(Debug)]
+struct UnsupportedEntry;
+
+impl fmt::Display for UnsupportedEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .write_str("task trees cannot contain symbolic links, reparse points or special files")
+    }
+}
+
+impl std::error::Error for UnsupportedEntry {}
+
 /// Compute the identity of the current files without storing their contents.
 pub fn inspect(root: &Path) -> Result<HostTaskVersion> {
     let root = Directory::open(root)?;
     let mut version = TreeVersion::new();
-    walk(&root, "", None, &|| false, &mut |path, file| {
+    walk(&root, "", None, None, &|| false, &mut |path, file| {
         version.record(&path, file.as_ref().map(|(identity, _)| identity))
     })?;
     Ok(version.finish())
@@ -71,19 +89,31 @@ pub fn prepare_with_cancel(
     );
     // The destination is opened a second time for verification. The identity
     // recorded for the run describes what it will actually read.
-    walk(&root, "", Some(&destination), &is_cancelled, &mut |_, _| {
-        Ok(())
-    })?;
+    walk(
+        &root,
+        "",
+        Some(&destination),
+        None,
+        &is_cancelled,
+        &mut |_, _| Ok(()),
+    )?;
     let destination = Directory::open(&destination.path)?;
     let mut version = TreeVersion::new();
     let mut files = BTreeMap::new();
-    walk(&destination, "", None, &is_cancelled, &mut |path, file| {
-        version.record(&path, file.as_ref().map(|(identity, _)| identity))?;
-        if let Some((identity, _)) = file {
-            files.insert(path, identity);
-        }
-        Ok(())
-    })?;
+    walk(
+        &destination,
+        "",
+        None,
+        None,
+        &is_cancelled,
+        &mut |path, file| {
+            version.record(&path, file.as_ref().map(|(identity, _)| identity))?;
+            if let Some((identity, _)) = file {
+                files.insert(path, identity);
+            }
+            Ok(())
+        },
+    )?;
     check_cancelled(&is_cancelled)?;
     let actual = version.finish();
     ensure!(
@@ -96,44 +126,59 @@ pub fn prepare_with_cancel(
 }
 
 /// Collect file-level changes, including reviewable content up to the budget.
-pub fn changes(root: &Path, baseline: &Baseline) -> Result<Vec<HostTaskFileChange>> {
+pub fn changes(root: &Path, baseline: &Baseline) -> Result<ReviewChanges> {
     let root = Directory::open(root)?;
     let mut removed = baseline.files.clone();
     let mut result = Vec::new();
+    let mut omitted = BTreeSet::new();
     let mut remaining = MAX_REVIEW_CONTENT_BYTES;
-    walk(&root, "", None, &|| false, &mut |path, entry| {
-        let Some((after, mut file)) = entry else {
-            return Ok(());
-        };
-        let before = removed.remove(&path);
-        if before.as_ref() == Some(&after) {
-            return Ok(());
-        }
-        ensure!(
-            result.len() < MAX_REVIEW_FILES,
-            "too many changed task files"
-        );
-        let content_base64 = if after.bytes <= remaining as u64 {
-            file.rewind()?;
-            let mut content = Vec::with_capacity(after.bytes as usize);
-            file.take(after.bytes + 1).read_to_end(&mut content)?;
+    walk(
+        &root,
+        "",
+        None,
+        Some(&mut omitted),
+        &|| false,
+        &mut |path, entry| {
+            let Some((after, mut file)) = entry else {
+                return Ok(());
+            };
+            let before = removed.remove(&path);
+            if before.as_ref() == Some(&after) {
+                return Ok(());
+            }
             ensure!(
-                content.len() as u64 == after.bytes && digest(&content) == after.sha256,
-                "task file {path} changed during review collection"
+                result.len() < MAX_REVIEW_FILES,
+                "too many changed task files"
             );
-            remaining -= content.len();
-            Some(STANDARD.encode(content))
-        } else {
-            None
-        };
-        result.push(HostTaskFileChange {
-            path,
-            before,
-            after: Some(after),
-            content_base64,
-        });
-        Ok(())
-    })?;
+            let content_base64 = if after.bytes <= remaining as u64 {
+                file.rewind()?;
+                let mut content = Vec::with_capacity(after.bytes as usize);
+                file.take(after.bytes + 1).read_to_end(&mut content)?;
+                ensure!(
+                    content.len() as u64 == after.bytes && digest(&content) == after.sha256,
+                    "task file {path} changed during review collection"
+                );
+                remaining -= content.len();
+                Some(STANDARD.encode(content))
+            } else {
+                None
+            };
+            result.push(HostTaskFileChange {
+                path,
+                before,
+                after: Some(after),
+                content_base64,
+            });
+            Ok(())
+        },
+    )?;
+    // When an output replaces a directory with a link, its previous files
+    // were not inspected. Do not report them as ordinary removals.
+    removed.retain(|path, _| {
+        !Path::new(path)
+            .ancestors()
+            .any(|ancestor| ancestor.to_str().is_some_and(|name| omitted.contains(name)))
+    });
     ensure!(
         result.len() + removed.len() <= MAX_REVIEW_FILES,
         "too many changed task files"
@@ -149,7 +194,10 @@ pub fn changes(root: &Path, baseline: &Baseline) -> Result<Vec<HostTaskFileChang
             }),
     );
     result.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-    Ok(result)
+    Ok(ReviewChanges {
+        files: result,
+        omitted_entries: omitted.len(),
+    })
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -210,6 +258,7 @@ fn walk(
     directory: &Directory,
     prefix: &str,
     destination: Option<&Directory>,
+    mut omitted: Option<&mut BTreeSet<String>>,
     is_cancelled: &dyn Fn() -> bool,
     visit: &mut impl FnMut(String, Option<(HostTaskFile, File)>) -> Result<()>,
 ) -> Result<()> {
@@ -241,21 +290,39 @@ fn walk(
             format!("{prefix}/{name}")
         };
         if name == VANORA_DIRECTORY {
-            visit_permissions(directory, &relative, destination, is_cancelled, visit)?;
+            if let Err(error) =
+                visit_permissions(directory, &relative, destination, is_cancelled, visit)
+            {
+                omit_unsupported(omitted.as_deref_mut(), relative, error)?;
+            }
             continue;
         }
         let child_path = directory.path.join(&name);
         let name = OsStr::new(&name);
-        let (mut file, metadata) = directory
+        let (mut file, metadata) = match directory
             .open_child(name, &child_path)
-            .with_context(|| format!("open task path {}", child_path.display()))?;
+            .with_context(|| format!("open task path {}", child_path.display()))
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                omit_unsupported(omitted.as_deref_mut(), relative, error)?;
+                continue;
+            }
+        };
         if metadata.is_dir() {
             let target = destination
                 .map(|destination| destination.create_directory(name))
                 .transpose()?;
             visit(relative.clone(), None)?;
             let child = Directory::from_opened(child_path, file);
-            walk(&child, &relative, target.as_ref(), is_cancelled, visit)?;
+            walk(
+                &child,
+                &relative,
+                target.as_ref(),
+                omitted.as_deref_mut(),
+                is_cancelled,
+                visit,
+            )?;
         } else {
             let output = destination
                 .map(|destination| destination.create_file(name))
@@ -266,6 +333,21 @@ fn walk(
         }
     }
     Ok(())
+}
+
+fn omit_unsupported(
+    omitted: Option<&mut BTreeSet<String>>,
+    path: String,
+    error: anyhow::Error,
+) -> Result<()> {
+    if let Some(omitted) = omitted
+        && error.is::<UnsupportedEntry>()
+    {
+        omitted.insert(path);
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 fn visit_permissions(
@@ -291,11 +373,11 @@ fn visit_permissions(
         Err(error) if not_found(&error) => return Ok(()),
         Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
     };
-    ensure!(
-        metadata.is_file(),
-        "{} must be a regular file",
-        path.display()
-    );
+    if !metadata.is_file() {
+        return Err(
+            anyhow::Error::new(UnsupportedEntry).context(format!("open {}", path.display()))
+        );
+    }
     let output = destination
         .map(|destination| destination.create_directory(admin_name)?.create_file(name))
         .transpose()?;
@@ -442,10 +524,9 @@ impl Directory {
 
         let stat = statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let file_type = FileType::from_raw_mode(stat.st_mode);
-        ensure!(
-            matches!(file_type, FileType::Directory | FileType::RegularFile),
-            "task trees cannot contain symbolic links or special files"
-        );
+        if !matches!(file_type, FileType::Directory | FileType::RegularFile) {
+            return Err(UnsupportedEntry.into());
+        }
         let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         if file_type == FileType::Directory {
             flags |= OFlags::DIRECTORY;
@@ -521,10 +602,9 @@ impl Directory {
         const BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         let metadata = fs::symlink_metadata(path)?;
-        ensure!(
-            !is_redirect(&metadata) && (metadata.is_file() || metadata.is_dir()),
-            "task trees cannot contain reparse points or special files"
-        );
+        if is_redirect(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
+            return Err(UnsupportedEntry.into());
+        }
         ensure!(
             dunce::canonicalize(path)? == path,
             "task path was redirected"
@@ -614,6 +694,8 @@ mod tests {
         assert_eq!(fs::read(b.path().join(".git/HEAD"))?, b"other private HEAD");
 
         let result = changes(&task, &baseline)?;
+        assert_eq!(result.omitted_entries, 0);
+        let result = result.files;
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].path, "new file");
         assert_eq!(
@@ -634,6 +716,38 @@ mod tests {
         assert_eq!(result[2].path, "submodule/file");
         assert!(result[2].after.is_none());
         assert!(result[2].content_base64.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_keeps_regular_changes_when_task_creates_links() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let source = tempfile::tempdir()?;
+        files(source.path())?;
+        let task = tempfile::tempdir()?;
+        let baseline = prepare(source.path(), task.path(), &inspect(source.path())?)?;
+
+        fs::write(task.path().join("new file"), b"edited")?;
+        fs::remove_dir_all(task.path().join("submodule"))?;
+        symlink(
+            source.path().join("submodule"),
+            task.path().join("submodule"),
+        )?;
+        symlink(
+            source.path().join("new file"),
+            task.path().join("generated-link"),
+        )?;
+
+        let review = changes(task.path(), &baseline)?;
+        assert_eq!(review.omitted_entries, 2);
+        assert_eq!(review.files.len(), 1);
+        assert_eq!(review.files[0].path, "new file");
+        assert_eq!(
+            review.files[0].after.as_ref().unwrap().sha256,
+            digest(b"edited")
+        );
         Ok(())
     }
 
@@ -719,7 +833,7 @@ mod tests {
         let baseline = prepare(source.path(), work.path(), &inspect(source.path())?)?;
         let size = MAX_REVIEW_CONTENT_BYTES as u64 + 1;
         File::create(work.path().join("large"))?.set_len(size)?;
-        let result = changes(work.path(), &baseline)?;
+        let result = changes(work.path(), &baseline)?.files;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].after.as_ref().unwrap().bytes, size);
         assert!(result[0].content_base64.is_none());

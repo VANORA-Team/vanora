@@ -273,10 +273,10 @@ impl HostTasks {
         sessions.finish_task_session(session_id).await;
         let (outcome, error) = match run {
             Ok(run) => run,
-            Err(error) => (SessionRunOutcome::Failed, Some(format!("{error:#}"))),
+            Err(error) => (SessionRunOutcome::Interrupted, Some(format!("{error:#}"))),
         };
         let changes = if outcome == SessionRunOutcome::Interrupted {
-            Ok(false)
+            Ok((false, 0))
         } else {
             tokio::task::spawn_blocking(move || collect_changes(&checkout, &baseline))
                 .await
@@ -291,14 +291,21 @@ impl HostTasks {
             };
             record.result = result;
             record.error = error;
-            match changes {
-                Ok(available) => record.changes_available = available,
-                Err(error) => {
-                    let previous = record
-                        .error
-                        .take()
-                        .map_or(String::new(), |error| format!("{error}\n"));
-                    record.error = Some(format!("{previous}Could not collect changes: {error:#}"));
+            let review_notice = match changes {
+                Ok((available, omitted_entries)) => {
+                    record.changes_available = available;
+                    (omitted_entries > 0).then(|| format!(
+                        "The review omitted {omitted_entries} link or special entries in the task workspace"
+                    ))
+                }
+                Err(error) => Some(format!("Could not collect changes: {error:#}")),
+            };
+            if let Some(notice) = review_notice {
+                if let Some(error) = record.error.as_mut() {
+                    error.push('\n');
+                    error.push_str(&notice);
+                } else {
+                    record.error = Some(notice);
                 }
             }
             true
@@ -801,19 +808,19 @@ fn changes_path(checkout: &Path) -> Result<PathBuf> {
         .join(CHANGES_FILE))
 }
 
-fn collect_changes(checkout: &Path, baseline: &host_task_files::Baseline) -> Result<bool> {
-    let changes = host_task_files::changes(checkout, baseline)?;
-    if changes.is_empty() {
-        return Ok(false);
+fn collect_changes(checkout: &Path, baseline: &host_task_files::Baseline) -> Result<(bool, usize)> {
+    let review = host_task_files::changes(checkout, baseline)?;
+    if review.files.is_empty() {
+        return Ok((false, review.omitted_entries));
     }
     let path = changes_path(checkout)?;
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().context("missing result directory")?)?;
-    serde_json::to_writer(&mut temp, &changes)?;
+    serde_json::to_writer(&mut temp, &review.files)?;
     temp.flush()?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path)?;
-    Ok(true)
+    Ok((true, review.omitted_entries))
 }
 
 async fn abort_session(session: &SessionHandle) {
