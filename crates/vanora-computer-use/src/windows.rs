@@ -51,12 +51,16 @@ use crate::{
     Backend, BackendInputFailure, Capabilities, Capture, Geometry, Input, Target, TargetKind,
 };
 
-struct WindowsDesktop;
+struct WindowsDesktop {
+    held_input: input::HeldInput,
+}
 
 pub(crate) fn connect() -> Result<Box<dyn Backend>> {
     interactive_desktop()?;
     capture::check_support()?;
-    Ok(Box::new(WindowsDesktop))
+    Ok(Box::new(WindowsDesktop {
+        held_input: input::HeldInput::default(),
+    }))
 }
 
 impl Backend for WindowsDesktop {
@@ -97,7 +101,7 @@ impl Backend for WindowsDesktop {
         cancelled: &AtomicBool,
     ) -> Result<()> {
         let _dpi = PhysicalPixels::enter().map_err(target_unsafe)?;
-        input::perform(target, geometry, action, cancelled)
+        input::perform(&mut self.held_input, target, geometry, action, cancelled)
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -108,6 +112,16 @@ impl Backend for WindowsDesktop {
             // SendInput targets the active desktop even when a window supplies the pixels.
             window_control: false,
         }
+    }
+
+    fn release(&mut self) -> Result<()> {
+        self.held_input.release()
+    }
+}
+
+impl Drop for WindowsDesktop {
+    fn drop(&mut self) {
+        let _ = self.release();
     }
 }
 

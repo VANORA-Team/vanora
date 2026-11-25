@@ -35,6 +35,7 @@ use super::{
 use crate::{Button, Modifier, Point};
 
 pub(super) fn perform(
+    held: &mut HeldInput,
     target: &Target,
     geometry: Geometry,
     action: &Input,
@@ -46,6 +47,13 @@ pub(super) fn perform(
         cancelled,
         delivery: Delivery::NotSent,
     };
+    if !held.releases.is_empty() {
+        context.delivery = Delivery::Unknown;
+        return Err(context.failure(
+            ErrorCode::DeliveryUnknown,
+            anyhow!("Windows did not confirm release of previous input"),
+        ));
+    }
     match action {
         Input::Move { point } => context.move_to(*point),
         Input::Click {
@@ -58,9 +66,8 @@ pub(super) fn perform(
             context.ensure_keys_free(&[key])?;
             for _ in 0..*count {
                 let motion = context.motion(*point)?;
-                let mut held = HeldInput::default();
                 held.press(&mut context, &[motion, down], up)?;
-                held.release(&mut context)?;
+                context.release(held)?;
             }
             Ok(())
         }
@@ -70,7 +77,6 @@ pub(super) fn perform(
             for point in path {
                 context.pointer(*point)?;
             }
-            let mut held = HeldInput::default();
             let (key, down, up) = button_events(Button::Left);
             context.ensure_keys_free(&[key])?;
             let motion = context.motion(*start)?;
@@ -78,7 +84,7 @@ pub(super) fn perform(
             for point in rest {
                 context.move_to(*point)?;
             }
-            held.release(&mut context)
+            context.release(held)
         }
         Input::Scroll {
             point,
@@ -107,8 +113,8 @@ pub(super) fn perform(
             key,
             modifiers,
             hold_ms,
-        } => context.keypress(key, modifiers, *hold_ms),
-        Input::Type { text } => context.type_text(text),
+        } => context.keypress(held, key, modifiers, *hold_ms),
+        Input::Type { text } => context.type_text(held, text),
     }
 }
 
@@ -235,7 +241,21 @@ impl ActionContext<'_> {
         ))
     }
 
-    fn keypress(&mut self, key: &str, modifiers: &[Modifier], hold_ms: u32) -> Result<()> {
+    fn release(&mut self, held: &mut HeldInput) -> Result<()> {
+        if let Err(error) = held.release() {
+            self.delivery = Delivery::Unknown;
+            return Err(self.failure(ErrorCode::DeliveryUnknown, error));
+        }
+        self.check_cancelled()
+    }
+
+    fn keypress(
+        &mut self,
+        held: &mut HeldInput,
+        key: &str,
+        modifiers: &[Modifier],
+        hold_ms: u32,
+    ) -> Result<()> {
         let foreground = self.keyboard()?;
         let (key, layout_modifiers) = virtual_key(key, foreground)
             .map_err(|error| self.failure(ErrorCode::CapabilityUnavailable, error))?;
@@ -255,7 +275,6 @@ impl ActionContext<'_> {
         }
         self.ensure_keys_free(&keys)?;
 
-        let mut held = HeldInput::default();
         for key in keys {
             self.keyboard()?;
             held.press(
@@ -269,7 +288,7 @@ impl ActionContext<'_> {
             self.check_cancelled()?;
             std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
-        held.release(self)
+        self.release(held)
     }
 
     fn ensure_keys_free(&self, keys: &[VIRTUAL_KEY]) -> Result<()> {
@@ -288,7 +307,7 @@ impl ActionContext<'_> {
         Ok(())
     }
 
-    fn type_text(&mut self, text: &str) -> Result<()> {
+    fn type_text(&mut self, held: &mut HeldInput, text: &str) -> Result<()> {
         let mut characters = text.chars().peekable();
         while characters.peek().is_some() {
             self.keyboard()?;
@@ -310,7 +329,8 @@ impl ActionContext<'_> {
             if !sent.is_multiple_of(2)
                 && let Some(release) = events.get(sent)
             {
-                send_input(std::slice::from_ref(release));
+                held.releases.push(*release);
+                let _ = held.release();
             }
             self.check_delivery(events.len(), sent)?;
         }
@@ -319,7 +339,9 @@ impl ActionContext<'_> {
 }
 
 #[derive(Default)]
-struct HeldInput(Vec<INPUT>);
+pub(super) struct HeldInput {
+    releases: Vec<INPUT>,
+}
 
 impl HeldInput {
     fn press(
@@ -330,28 +352,25 @@ impl HeldInput {
     ) -> Result<()> {
         // The down event is last. A partial prefix cannot hold the button or key.
         context.send(events)?;
-        self.0.push(up);
+        self.releases.push(up);
         Ok(())
     }
 
-    fn release(&mut self, context: &mut ActionContext<'_>) -> Result<()> {
-        while let Some(up) = self.0.last() {
-            // Release our own input even if the action has just been cancelled.
-            let sent = send_input(std::slice::from_ref(up));
-            if sent == 0 {
-                context.delivery = Delivery::Unknown;
-            }
-            context.check_delivery(1, sent)?;
-            self.0.pop();
-        }
-        context.check_cancelled()
+    pub(super) fn release(&mut self) -> Result<()> {
+        // Release our own input even if focus changed or the action was cancelled.
+        self.release_with(|event| send_input(std::slice::from_ref(event)) == 1);
+        ensure!(
+            self.releases.is_empty(),
+            "Windows did not accept all held input releases"
+        );
+        Ok(())
     }
-}
 
-impl Drop for HeldInput {
-    fn drop(&mut self) {
-        for event in self.0.iter().rev() {
-            send_input(std::slice::from_ref(event));
+    fn release_with(&mut self, mut send: impl FnMut(&INPUT) -> bool) {
+        for index in (0..self.releases.len()).rev() {
+            if send(&self.releases[index]) {
+                self.releases.remove(index);
+            }
         }
     }
 }
@@ -505,6 +524,32 @@ fn virtual_key(name: &str, foreground: HWND) -> Result<(VIRTUAL_KEY, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_unconfirmed_releases() {
+        let mut held = HeldInput {
+            releases: vec![
+                keyboard_event(VK_CONTROL, true),
+                keyboard_event(VK_SHIFT, true),
+                keyboard_event(VK_MENU, true),
+            ],
+        };
+        let mut attempted = Vec::new();
+        held.release_with(|event| {
+            let key = unsafe { event.Anonymous.ki.wVk };
+            attempted.push(key);
+            key == VK_SHIFT
+        });
+        assert_eq!(attempted, [VK_MENU, VK_SHIFT, VK_CONTROL]);
+
+        attempted.clear();
+        held.release_with(|event| {
+            attempted.push(unsafe { event.Anonymous.ki.wVk });
+            true
+        });
+        assert_eq!(attempted, [VK_MENU, VK_CONTROL]);
+        assert!(held.releases.is_empty());
+    }
 
     #[test]
     fn maps_coordinates_on_a_display_left_of_the_primary() {
