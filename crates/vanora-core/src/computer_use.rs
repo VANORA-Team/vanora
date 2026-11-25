@@ -8,12 +8,16 @@ use std::{
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::{
+    sync::Mutex,
+    time::{sleep, timeout},
+};
 use vanora_protocol::computer_use::{
     Access, ErrorCode, Failure, Grant, HelperCommand, HelperReply, Reply, Request, Scope,
     SessionState, Source, TargetKind,
@@ -30,6 +34,8 @@ use crate::{
 pub(crate) const TOOL_NAME: &str = "computer_use";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const CONFIG_FILENAME: &str = "computer-use.json";
+const GRANT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const GRANT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -89,12 +95,46 @@ impl ActiveDesktop {
         transport: Transport,
         lease: ComputerUseLease,
         launch_environment: Option<String>,
+        control: ComputerUseControl,
     ) -> Self {
         let transport = Arc::new(Mutex::new(Some(transport)));
         let close = Arc::downgrade(&transport);
         let cancellation = lease.cancellation.clone();
+        let session_id = lease.id.clone();
         tokio::spawn(async move {
-            cancellation.cancelled().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => break,
+                    () = sleep(GRANT_CHECK_INTERVAL) => {}
+                }
+                let Some(slot) = close.upgrade() else { return };
+                // Foreground requests already check the grant. Poll only an idle helper.
+                let Ok(mut slot) = slot.try_lock() else {
+                    continue;
+                };
+                let Some(transport) = slot.as_mut() else {
+                    return;
+                };
+                let status = timeout(
+                    GRANT_CHECK_TIMEOUT,
+                    transport.execute(
+                        Request::Status {
+                            desktop_session_id: session_id.clone(),
+                        },
+                        &cancellation,
+                    ),
+                )
+                .await;
+                if !matches!(status, Ok(Ok(HelperReply::Result {
+                    result: Reply::Session { session, .. },
+                })) if session.desktop_session_id == session_id && session.state != SessionState::Closed)
+                {
+                    control.stop_lease(&session_id);
+                    slot.take();
+                    return;
+                }
+            }
             if let Some(transport) = close.upgrade() {
                 transport.lock().await.take();
             }
@@ -385,7 +425,12 @@ impl DesktopTool {
             let launch_environment = environment_id
                 .filter(|_| access == Access::Control)
                 .map(str::to_owned);
-            self.active = Some(ActiveDesktop::new(transport, lease, launch_environment));
+            self.active = Some(ActiveDesktop::new(
+                transport,
+                lease,
+                launch_environment,
+                self.control.clone(),
+            ));
         }
         reply
     }
@@ -710,6 +755,78 @@ fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
 mod tests {
     use super::*;
     use vanora_protocol::computer_use::Frame;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backend_revocation_clears_an_idle_desktop_preview() -> Result<()> {
+        use vanora_protocol::computer_use::{
+            Capabilities, HelperResponse, PROTOCOL_VERSION, SessionInfo,
+        };
+
+        let control = ComputerUseControl::default();
+        let lease = control.begin().context("create desktop lease")?;
+        let mut session = SessionInfo {
+            desktop_session_id: lease.id.clone(),
+            state: SessionState::Active,
+            access: Access::Observe,
+            scope: Scope::TestDesktop,
+            target: None,
+            capabilities: Capabilities::default(),
+        };
+        lease.publish(&Reply::Session {
+            session: session.clone(),
+            frame: Some(Frame {
+                frame_id: "idle-frame".into(),
+                width: 1,
+                height: 1,
+                mime_type: "image/png".into(),
+                data: "fixture".into(),
+            }),
+        });
+        let mut previews = control.subscribe();
+        assert!(previews.borrow_and_update().is_some());
+        let hello = serde_json::to_string(&HelperResponse {
+            id: 1,
+            reply: HelperReply::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        })?;
+        session.state = SessionState::Closed;
+        let revoked = serde_json::to_string(&HelperResponse {
+            id: 2,
+            reply: HelperReply::Result {
+                result: Reply::Session {
+                    session,
+                    frame: None,
+                },
+            },
+        })?;
+        let body = r#"
+IFS= read -r hello
+printf '%s\n' "$1"
+IFS= read -r status
+case "$status" in *'"action":"status"'*) ;; *) exit 1 ;; esac
+printf '%s\n' "$2"
+while IFS= read -r ignored; do :; done
+"#;
+        let args = [
+            "-eu".into(),
+            "-c".into(),
+            body.into(),
+            "probe".into(),
+            hello.into(),
+            revoked.into(),
+        ];
+        let cancellation = lease.cancellation.clone();
+        let transport = Transport::start(Path::new("/bin/sh"), &args, &cancellation).await?;
+        let active = ActiveDesktop::new(transport, lease, None, control.clone());
+        timeout(Duration::from_secs(4), previews.changed()).await??;
+        assert!(previews.borrow_and_update().is_none());
+        assert!(cancellation.is_cancelled());
+        assert!(control.snapshot().is_none());
+        assert!(active.transport.lock().await.is_none());
+        Ok(())
+    }
 
     #[test]
     fn desktop_observations_keep_coordinate_metadata_without_serializing_pixels() -> Result<()> {

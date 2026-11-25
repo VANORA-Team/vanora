@@ -124,8 +124,16 @@ impl ComputerUseControl {
 
     /// Revoke the current desktop grant, including any active mouse or keyboard action.
     pub fn stop(&self) -> bool {
+        self.stop_matching(None)
+    }
+
+    pub(crate) fn stop_lease(&self, id: &str) -> bool {
+        self.stop_matching(Some(id))
+    }
+
+    fn stop_matching(&self, id: Option<&str>) -> bool {
         let mut active = self.active();
-        let Some(active) = active.take() else {
+        let Some(active) = active.take_if(|active| id.is_none_or(|id| id == active.id)) else {
             return false;
         };
         active.cancellation.cancel();
@@ -210,11 +218,7 @@ impl ComputerUseLease {
 impl Drop for ComputerUseLease {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        let mut guard = self.control.active();
-        if guard.as_ref().is_some_and(|active| active.id == self.id) {
-            *guard = None;
-            self.control.inner.previews.send_replace(None);
-        }
+        self.control.stop_lease(&self.id);
     }
 }
 
