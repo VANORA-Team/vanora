@@ -15,7 +15,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use vanora_protocol::computer_use::{AccessibilityTree, Delivery, ErrorCode, Failure, Grant};
+use vanora_protocol::computer_use::{
+    Access, AccessibilityTree, Delivery, ErrorCode, Failure, Grant, Scope,
+};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT},
@@ -50,8 +52,8 @@ use windows::{
 };
 
 use crate::{
-    Backend, BackendInputFailure, Capabilities, Capture, Geometry, Input, Target, TargetKind,
-    target_ids::TargetIds,
+    AccessibilitySnapshot, Backend, BackendInputFailure, Capabilities, Capture, Geometry, Input,
+    Target, TargetKind, target_ids::TargetIds,
 };
 use session_watch::SessionWatch;
 
@@ -59,6 +61,8 @@ struct WindowsDesktop {
     held_input: input::HeldInput,
     session_watch: Option<SessionWatch>,
     target_ids: TargetIds,
+    action_scope: Option<Scope>,
+    accessibility: Option<accessibility::Snapshot>,
 }
 
 pub(crate) fn connect() -> Result<Box<dyn Backend>> {
@@ -68,13 +72,22 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         held_input: input::HeldInput::default(),
         session_watch: None,
         target_ids: TargetIds::default(),
+        action_scope: None,
+        accessibility: None,
     }))
 }
 
 impl Backend for WindowsDesktop {
-    fn authorize(&mut self, _grant: &Grant, _cancelled: &AtomicBool) -> Result<()> {
+    fn authorize(&mut self, grant: &Grant, _cancelled: &AtomicBool) -> Result<()> {
+        self.action_scope = None;
+        self.discard_accessibility_snapshot();
+        self.session_watch = None;
         self.session_watch = Some(SessionWatch::start()?);
-        session_watch::validate(self.session_watch.as_ref())
+        session_watch::validate(self.session_watch.as_ref())?;
+        if grant.access == Access::Control {
+            self.action_scope = Some(grant.scope.clone());
+        }
+        Ok(())
     }
 
     fn validate_grant(&mut self, _grant: &Grant) -> Result<()> {
@@ -119,6 +132,27 @@ impl Backend for WindowsDesktop {
         accessibility::read(self, target, cancelled)
     }
 
+    fn accessibility_snapshot(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+    ) -> Result<AccessibilitySnapshot, Failure> {
+        accessibility::snapshot(self, target, cancelled)
+    }
+
+    fn invoke_accessibility(
+        &mut self,
+        target: &Target,
+        node_index: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<(), BackendInputFailure> {
+        accessibility::invoke(self, target, node_index, cancelled)
+    }
+
+    fn discard_accessibility_snapshot(&mut self) {
+        self.accessibility = None;
+    }
+
     fn perform(
         &mut self,
         target: &Target,
@@ -157,6 +191,8 @@ impl Backend for WindowsDesktop {
 
     fn close(&mut self) -> Result<()> {
         let released = self.release();
+        self.discard_accessibility_snapshot();
+        self.action_scope = None;
         self.session_watch = None;
         self.target_ids.clear();
         released
@@ -169,7 +205,7 @@ impl Drop for WindowsDesktop {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Source {
     Display(HMONITOR),
     Window {

@@ -1,11 +1,12 @@
 use std::{
+    cell::RefCell,
     sync::{Mutex, atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use vanora_protocol::computer_use::{Access, Grant, Reply, Request, Scope};
+use vanora_protocol::computer_use::{Access, Delivery, Grant, Reply, Request, Scope};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -14,12 +15,12 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
-                CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-                ES_PASSWORD, GetClientRect, GetForegroundWindow, GetWindowTextW, MSG, PM_REMOVE,
-                PeekMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage,
-                UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSW, WS_CHILD,
-                WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                BN_CLICKED, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                DispatchMessageW, ES_PASSWORD, GetClientRect, GetForegroundWindow, GetWindowTextW,
+                HMENU, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetForegroundWindow,
+                TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
             },
         },
     },
@@ -30,6 +31,11 @@ use super::{Input, PhysicalPixels, TargetKind, connect, from_wide};
 use crate::{DesktopSession, Point};
 
 static NATIVE_DESKTOP: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static FIXTURE_INVOKE: RefCell<Option<(HWND, mpsc::Sender<()>)>> =
+        const { RefCell::new(None) };
+}
 
 #[derive(Debug, Eq, PartialEq)]
 enum PointerEvent {
@@ -159,7 +165,7 @@ fn reads_only_visible_labels_from_the_authorized_window() -> Result<()> {
     let (stop, stopped) = mpsc::channel();
     let window_thread = thread::spawn({
         let title = title.clone();
-        move || run_accessibility_fixture(&title, ready, stopped)
+        move || run_accessibility_fixture(&title, ready, stopped, None)
     });
     startup.recv_timeout(Duration::from_secs(3))?;
 
@@ -212,6 +218,106 @@ fn reads_only_visible_labels_from_the_authorized_window() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires an unlocked, dedicated Windows test desktop and invokes its fixture button"]
+fn invokes_a_native_button_once_from_its_scoped_snapshot() -> Result<()> {
+    let _desktop = NATIVE_DESKTOP.lock().unwrap();
+    let title = format!("Vanora UIA invoke fixture {}", std::process::id());
+    let (ready, startup) = mpsc::sync_channel(1);
+    let (stop, stopped) = mpsc::channel();
+    let (click, clicked) = mpsc::channel();
+    let window_thread = thread::spawn({
+        let title = title.clone();
+        move || run_accessibility_fixture(&title, ready, stopped, Some(click))
+    });
+    let handle = HWND(startup.recv_timeout(Duration::from_secs(3))? as _);
+    ensure!(
+        unsafe { GetForegroundWindow() } == handle,
+        "the native UIA invoke fixture must be in the foreground"
+    );
+
+    let mut backend = connect()?;
+    let target = backend
+        .targets()?
+        .into_iter()
+        .find(|target| target.kind == TargetKind::Window && target.title == title)
+        .context("native UIA invoke fixture was not enumerated")?;
+    let desktop_session_id = "windows-uia-invoke-fixture".to_owned();
+    let grant = Grant {
+        desktop_session_id: desktop_session_id.clone(),
+        access: Access::Control,
+        scope: Scope::TestDesktop,
+        max_image_width: 700,
+        max_image_height: 500,
+    };
+    let cancelled = AtomicBool::new(false);
+    backend.authorize(&grant, &cancelled)?;
+    let (mut desktop, _) = DesktopSession::open(backend, grant)?;
+    ensure!(
+        matches!(
+            desktop.execute(
+                Request::Select {
+                    desktop_session_id: desktop_session_id.clone(),
+                    target_id: target.id
+                },
+                &cancelled,
+            ),
+            Reply::Session { .. },
+        ),
+        "select the native UIA invoke fixture"
+    );
+    let observed = desktop.execute(
+        Request::Accessibility {
+            desktop_session_id: desktop_session_id.clone(),
+        },
+        &cancelled,
+    );
+    let Reply::AccessibilityInteractive {
+        snapshot_id,
+        tree,
+        invokable,
+    } = observed
+    else {
+        anyhow::bail!("fixture should offer a native default action: {observed:?}");
+    };
+    let button = invokable
+        .iter()
+        .find(|entry| {
+            tree.nodes[entry.node_index].label.as_deref() == Some("Invoke native fixture button")
+        })
+        .context("the native fixture button has no default action")?;
+    let request = Request::Invoke {
+        desktop_session_id,
+        snapshot_id,
+        element_id: button.element_id.clone(),
+        observe_after: false,
+    };
+    let invoked = desktop.execute(request.clone(), &cancelled);
+    ensure!(
+        matches!(&invoked, Reply::Act { result } if result.delivery == Delivery::Sent && result.completed_actions == 1),
+        "native UIA invoke was not delivered: {invoked:?}"
+    );
+    clicked
+        .recv_timeout(Duration::from_secs(3))
+        .context("the native button did not receive BN_CLICKED")?;
+    ensure!(
+        matches!(
+            desktop.execute(request, &cancelled),
+            Reply::Act { result } if result.delivery == Delivery::NotSent
+        ),
+        "the consumed native element reference must not dispatch again"
+    );
+    assert_eq!(
+        clicked.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    desktop.close()?;
+
+    drop(stop);
+    window_thread.join().unwrap()?;
+    Ok(())
+}
+
 fn gesture_points(window: HWND) -> Result<[(i32, i32); 2]> {
     let _dpi = PhysicalPixels::enter()?;
     let mut client = RECT::default();
@@ -254,8 +360,9 @@ fn run_editor(
 
 fn run_accessibility_fixture(
     title: &str,
-    ready: mpsc::SyncSender<()>,
+    ready: mpsc::SyncSender<usize>,
     stopped: mpsc::Receiver<()>,
+    invoked: Option<mpsc::Sender<()>>,
 ) -> Result<()> {
     let _dpi = PhysicalPixels::enter()?;
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
@@ -305,10 +412,31 @@ fn run_accessibility_fixture(
         }
         .context("create native Windows UIA fixture control")?;
     }
+    if let Some(invoked) = invoked {
+        let button = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("Invoke native fixture button"),
+                WS_CHILD | WS_VISIBLE,
+                16,
+                111,
+                252,
+                31,
+                Some(window),
+                Some(HMENU(1usize as _)),
+                None,
+                None,
+            )
+        }
+        .context("create the native fixture button")?;
+        let _ = FIXTURE_INVOKE.with(|handler| handler.replace(Some((button, invoked))));
+    }
     let _ = unsafe { SetForegroundWindow(window) };
-    if ready.send(()).is_ok() {
+    if ready.send(window.0 as usize).is_ok() {
         pump_messages(window, stopped, None);
     }
+    let _ = FIXTURE_INVOKE.with(|handler| handler.take());
     unsafe { DestroyWindow(outside) }.context("close the other native Windows test window")?;
     unsafe { DestroyWindow(window) }.context("close native Windows UIA test window")?;
     unsafe { UnregisterClassW(class, Some(instance)) }
@@ -321,6 +449,15 @@ unsafe extern "system" fn fixture_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_COMMAND && u32::from((wparam.0 >> 16) as u16) == BN_CLICKED {
+        FIXTURE_INVOKE.with(|handler| {
+            if let Some((button, sender)) = handler.borrow().as_ref()
+                && *button == HWND(lparam.0 as _)
+            {
+                let _ = sender.send(());
+            }
+        });
+    }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 

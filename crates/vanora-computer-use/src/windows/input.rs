@@ -351,6 +351,10 @@ pub(super) struct HeldInput {
 }
 
 impl HeldInput {
+    pub(super) fn has_pending_releases(&self) -> bool {
+        !self.releases.is_empty()
+    }
+
     fn press(
         &mut self,
         context: &mut ActionContext<'_>,
