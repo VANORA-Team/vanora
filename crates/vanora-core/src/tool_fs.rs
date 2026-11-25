@@ -22,6 +22,9 @@ use tokio::{fs, io::AsyncRead};
 
 use crate::{CancellationToken, lsp::WorkspaceLsp, skills::SkillCatalog};
 
+#[cfg(target_os = "linux")]
+mod linux_task_files;
+
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
@@ -413,6 +416,11 @@ impl ToolWorkspace {
                 ToolPath::new(root.to_string_lossy().into_owned()),
                 Arc::new(LocalToolFileSystem {
                     host_task_checkout: host_task_checkout.map(Path::to_path_buf),
+                    #[cfg(target_os = "linux")]
+                    linux_task_files: host_task_checkout
+                        .map(linux_task_files::TaskFiles::open)
+                        .transpose()?
+                        .map(Arc::new),
                     ..Default::default()
                 }),
             )
@@ -498,6 +506,8 @@ pub struct LocalToolFileSystem {
     write_outside: AtomicBool,
     /// The checked-out task root, which can be above its working directory.
     host_task_checkout: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    linux_task_files: Option<Arc<linux_task_files::TaskFiles>>,
 }
 
 impl LocalToolFileSystem {
@@ -618,6 +628,13 @@ impl ToolFileSystem for LocalToolFileSystem {
         path: &'a ToolPath,
     ) -> ToolFileSystemFuture<'a, ()> {
         Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(files) = self.linux_task_files.clone() {
+                let path = local_path(path);
+                return tokio::task::spawn_blocking(move || files.prepare_parent(&path, true))
+                    .await
+                    .context("prepare Host task write")?;
+            }
             let root = local_path(root);
             let root = self.host_task_checkout.as_deref().unwrap_or(&root);
             let write_outside =
@@ -736,6 +753,13 @@ impl ToolFileSystem for LocalToolFileSystem {
         path: &'a ToolPath,
     ) -> ToolFileSystemFuture<'a, ()> {
         Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(files) = self.linux_task_files.clone() {
+                let path = local_path(path);
+                return tokio::task::spawn_blocking(move || files.prepare_parent(&path, false))
+                    .await
+                    .context("verify Host task edit parent")?;
+            }
             let root = local_path(root);
             let root = self.host_task_checkout.as_deref().unwrap_or(&root);
             let write_outside =
@@ -1084,6 +1108,13 @@ impl ToolFileSystem for LocalToolFileSystem {
 
     fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String> {
         Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(files) = self.linux_task_files.clone() {
+                let path = local_path(path);
+                return tokio::task::spawn_blocking(move || files.read_text(&path))
+                    .await
+                    .context("read Host task edit target")?;
+            }
             let path = self.check_read_target(local_path(path))?;
             let bytes = fs::read(&path)
                 .await
@@ -1095,6 +1126,12 @@ impl ToolFileSystem for LocalToolFileSystem {
     fn write<'a>(&'a self, path: &'a ToolPath, contents: Vec<u8>) -> ToolFileSystemFuture<'a, ()> {
         Box::pin(async move {
             let path = local_path(path);
+            #[cfg(target_os = "linux")]
+            if let Some(files) = self.linux_task_files.clone() {
+                return tokio::task::spawn_blocking(move || files.write(&path, &contents))
+                    .await
+                    .context("write Host task file")?;
+            }
             fs::write(&path, contents)
                 .await
                 .with_context(|| format!("write {}", path.display()))

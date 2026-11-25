@@ -40,6 +40,11 @@ pub fn prepare(root: &Path, destination: &Path, expected: &HostTaskVersion) -> R
     prepare_with_cancel(root, destination, expected, || false)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn open_task_directory(path: &Path) -> Result<File> {
+    Ok(Directory::open(path)?.handle)
+}
+
 /// Prepare a local task copy, checking for cancellation during filesystem work.
 pub fn prepare_with_cancel(
     root: &Path,
