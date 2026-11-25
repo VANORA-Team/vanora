@@ -1319,7 +1319,7 @@ impl AgentSession {
 
     /// Limit model tool use to the named tools for this session. An empty list disables tools.
     pub fn set_tool_allowlist(&mut self, tools: std::collections::HashSet<String>) {
-        self.tool_allowlist = Some(tools);
+        self.tool_allowlist = Some(crate::tools::normalize_shell_tool_names(tools));
         self.invalidate_context_usage();
     }
 
@@ -1334,7 +1334,16 @@ impl AgentSession {
         self.subagent_catalog.clear();
         self.set_tool_allowlist(
             [
-                "read", "grep", "find", "ls", "edit", "write", "ask", "todo", "bash", "process",
+                "read",
+                "grep",
+                "find",
+                "ls",
+                "edit",
+                "write",
+                "ask",
+                "todo",
+                "bash",
+                "write_stdin",
             ]
             .into_iter()
             .map(str::to_owned)

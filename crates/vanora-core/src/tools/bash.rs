@@ -5,7 +5,8 @@ use super::{
     string_arg, truncation_details, tty_arg, validate_escalation,
 };
 use crate::{
-    AgentEvent, BashExecutionResult, CancellationToken,
+    AgentEvent, BashExecutionResult, CancellationToken, DesktopLaunch,
+    computer_use::DesktopProcessGrant,
     tool_command::{
         SandboxPermissions, ToolCommandExecutor, ToolCommandOutputCallback, ToolCommandRequest,
         ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
@@ -147,10 +148,39 @@ pub(super) async fn run_shell(
     input: &Value,
     root: &Path,
     executor: &dyn ToolCommandExecutor,
+    desktop_launch: Option<DesktopProcessGrant<'_>>,
     cancellation: &CancellationToken,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
+    let desktop = if input.get("desktopSessionId").is_some() {
+        let desktop_session = string_arg(input, "desktopSessionId")?;
+        let grant = desktop_launch
+            .as_ref()
+            .context("no test desktop launch granted for this run")?;
+        if desktop_session != grant.id {
+            bail!("the requested test desktop is not active in this run");
+        }
+        if grant.lifetime.is_cancelled() {
+            bail!("Desktop launch grant was revoked");
+        }
+        if grant.launch_cancellation.is_cancelled() {
+            bail!("Desktop launch was interrupted by user takeover");
+        }
+        let launch = match &grant.launch {
+            Ok(launch) => *launch,
+            Err(error) => {
+                let details = json!({"error": error});
+                return Ok(tool_error_result(
+                    format!("tool error: {details}"),
+                    Some(details),
+                ));
+            }
+        };
+        Some((launch, grant.lifetime, &grant.launch_cancellation))
+    } else {
+        None
+    };
     let command_text = string_arg(input, "command")?;
     let timeout = bash_timeout(input)?;
     let sandbox_permissions = sandbox_permissions_arg(input)?;
@@ -159,6 +189,8 @@ pub(super) async fn run_shell(
     let working_directory = tokio::select! {
         biased;
         _ = cancellation.cancelled() => bail!("Operation aborted"),
+        _ = desktop_revoked(desktop) => bail!("Desktop launch grant was revoked"),
+        _ = desktop_taken_over(desktop) => bail!("Desktop launch was interrupted by user takeover"),
         result = executor.working_directory(root) => result?,
     };
     let yield_wait = bash_yield(input)?;
@@ -172,6 +204,7 @@ pub(super) async fn run_shell(
         sandbox_permissions,
         started_at,
         executor,
+        desktop,
         cancellation,
         call_id,
         emit_event,
@@ -181,7 +214,7 @@ pub(super) async fn run_shell(
 
 /// Run a command in a persistent session and yield its session ID when it is
 /// still running after `yield_wait`. This keeps a long command from holding the
-/// conversation: the model can keep working and use the `process` tool to read
+/// conversation: the model can keep working and use `write_stdin` to read
 /// output, write stdin, or terminate the process.
 #[allow(clippy::too_many_arguments)]
 async fn run_shell_with_session(
@@ -193,6 +226,7 @@ async fn run_shell_with_session(
     sandbox_permissions: SandboxPermissions,
     started_at: Instant,
     executor: &dyn ToolCommandExecutor,
+    desktop: Option<(&DesktopLaunch, &CancellationToken, &CancellationToken)>,
     cancellation: &CancellationToken,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
@@ -209,16 +243,28 @@ async fn run_shell_with_session(
             // result as the running path instead of a permission-style error.
             return Ok(tool_error_result("Command aborted".to_owned(), None));
         }
-        result = executor.start_session(ToolCommandSessionStart {
+        _ = desktop_revoked(desktop) => bail!("Desktop launch grant was revoked"),
+        result = executor.start_session_with_desktop(ToolCommandSessionStart {
             command: command_text.to_owned(),
             working_directory,
             initial_wait: Duration::ZERO,
             timeout,
             tty,
             sandbox_permissions,
-        }) => result?,
+        }, desktop.map(|(launch, lifetime, _)| (launch, lifetime))) => result?,
     };
     let session_id = snapshot.id.clone();
+    // A launch that raced user takeover still returns its ID so we can settle it.
+    if desktop.is_some_and(|(_, _, takeover)| takeover.is_cancelled()) {
+        return match executor.terminate_session(&session_id).await {
+            Ok(_) => Err(anyhow::anyhow!(
+                "Desktop launch was interrupted by user takeover"
+            )),
+            Err(error) => {
+                Err(error.context("Could not terminate launch interrupted by user takeover"))
+            }
+        };
+    }
     push_session_output(
         &mut snapshot,
         &mut decoder,
@@ -242,6 +288,10 @@ async fn run_shell_with_session(
                 aborted = true;
                 break;
             }
+            _ = desktop_revoked(desktop) => {
+                aborted = true;
+                break;
+            }
             result = executor.read_session(&session_id, wait) => result?,
         };
         push_session_output(
@@ -254,7 +304,7 @@ async fn run_shell_with_session(
         )?;
     }
 
-    if aborted {
+    if aborted || desktop.is_some_and(|(_, lease, _)| lease.is_cancelled()) {
         // The model never received this session ID, so terminate the process
         // group instead of leaving an unreachable background process.
         if let Ok(mut final_snapshot) = executor.terminate_session(&session_id).await {
@@ -411,6 +461,26 @@ async fn run_shell_with_session(
                 codemode_value: structured_output,
             })
         }
+    }
+}
+
+async fn desktop_revoked(
+    desktop: Option<(&DesktopLaunch, &CancellationToken, &CancellationToken)>,
+) {
+    if let Some((_, lease, _)) = desktop {
+        lease.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn desktop_taken_over(
+    desktop: Option<(&DesktopLaunch, &CancellationToken, &CancellationToken)>,
+) {
+    if let Some((_, _, takeover)) = desktop {
+        takeover.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -981,5 +1051,228 @@ mod tests {
                 true
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    use crate::tool_command::{ToolCommandFuture, ToolCommandOutput};
+    #[cfg(target_os = "linux")]
+    use std::sync::Mutex;
+    use vanora_protocol::computer_use::{ErrorCode, Failure};
+
+    #[tokio::test]
+    async fn registered_windows_launch_reports_unavailable_without_starting_a_process() -> Result<()>
+    {
+        struct Executor;
+        impl ToolCommandExecutor for Executor {
+            fn execute(&self, _: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+                panic!("an unavailable launch must not execute a command");
+            }
+
+            fn start_session_with_desktop<'a>(
+                &'a self,
+                _: ToolCommandSessionStart,
+                _: Option<(&'a crate::DesktopLaunch, &'a CancellationToken)>,
+            ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+                panic!("an unavailable launch must not start a process session");
+            }
+        }
+
+        let workspace = tempfile::tempdir()?;
+        let cancellation = CancellationToken::new();
+        let lifetime = CancellationToken::new();
+        let grant = || DesktopProcessGrant {
+            id: "registered",
+            launch: Err(Failure::new(
+                ErrorCode::CapabilityUnavailable,
+                "No verified launcher is available in the graphical login.",
+            )),
+            lifetime: &lifetime,
+            launch_cancellation: CancellationToken::new(),
+        };
+        let input = |id| json!({"desktopSessionId":id,"command":"fixture"});
+        let denied = run_shell(
+            &input("registered"),
+            workspace.path(),
+            &Executor,
+            Some(grant()),
+            &cancellation,
+            "unavailable",
+            &mut |_| panic!("an unavailable launch must not emit process output"),
+        )
+        .await?;
+        assert!(denied.is_error);
+        assert!(denied.content.contains("capability_unavailable"));
+        assert_eq!(
+            denied.details.context("structured launch error")?["error"]["code"],
+            "capability_unavailable"
+        );
+        for (id, grant, message) in [
+            (
+                "unrelated",
+                Some(grant()),
+                "the requested test desktop is not active in this run",
+            ),
+            (
+                "registered",
+                None,
+                "no test desktop launch granted for this run",
+            ),
+        ] {
+            assert!(
+                run_shell(
+                    &input(id),
+                    workspace.path(),
+                    &Executor,
+                    grant,
+                    &cancellation,
+                    "invalid",
+                    &mut |_| panic!("an invalid launch must not emit process output"),
+                )
+                .await
+                .is_err_and(|error| error.to_string() == message)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_launch_rechecks_revocation_and_applies_only_the_granted_display() -> Result<()>
+    {
+        let workspace = tempfile::tempdir()?;
+        let executor = crate::LocalToolCommandExecutor::default();
+        let lease = CancellationToken::new();
+        let cancelled = CancellationToken::new();
+        let launch = DesktopLaunch::X11 {
+            display: ":91".to_owned(),
+            xauthority: workspace.path().join("Xauthority"),
+            accessibility_bus: Some("unix:path=/tmp/fixture-a11y-bus".into()),
+        };
+        let input = json!({
+            "desktopSessionId": "granted",
+            "command": "printf '%s|%s|%s' \"$DISPLAY\" \"$XAUTHORITY\" \"$AT_SPI_BUS_ADDRESS\""
+        });
+        let grant = || DesktopProcessGrant {
+            id: "granted",
+            launch: Ok(&launch),
+            lifetime: &lease,
+            launch_cancellation: CancellationToken::new(),
+        };
+        let result = run_shell(
+            &input,
+            workspace.path(),
+            &executor,
+            Some(grant()),
+            &cancelled,
+            "launch",
+            &mut |_| Ok(()),
+        )
+        .await?;
+        assert!(result.content.contains(&format!(
+            ":91|{}|unix:path=/tmp/fixture-a11y-bus",
+            workspace.path().join("Xauthority").display()
+        )));
+
+        lease.cancel();
+        let denied = run_shell(
+            &input,
+            workspace.path(),
+            &executor,
+            Some(grant()),
+            &cancelled,
+            "revoked",
+            &mut |_| Ok(()),
+        )
+        .await;
+        assert!(denied.is_err_and(|error| error.to_string().contains("grant was revoked")));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_takeover_terminates_only_a_launch_that_raced_pause() -> Result<()> {
+        struct Executor {
+            pause: CancellationToken,
+            terminated: Mutex<Vec<String>>,
+        }
+
+        fn snapshot() -> ToolCommandSessionSnapshot {
+            ToolCommandSessionSnapshot {
+                id: "new-process".into(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                combined_output: None,
+                combined_output_text: None,
+                stdout_truncated_bytes: 0,
+                stderr_truncated_bytes: 0,
+                status: ToolCommandSessionStatus::Running,
+                timed_out: false,
+            }
+        }
+
+        impl ToolCommandExecutor for Executor {
+            fn execute(&self, _: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+                Box::pin(async { unreachable!("fixture only starts process sessions") })
+            }
+
+            fn start_session_with_desktop<'a>(
+                &'a self,
+                _: ToolCommandSessionStart,
+                desktop: Option<(&'a DesktopLaunch, &'a CancellationToken)>,
+            ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+                Box::pin(async move {
+                    let (_, lifetime) = desktop.context("expected desktop launch")?;
+                    self.pause.cancel();
+                    assert!(!lifetime.is_cancelled());
+                    tokio::task::yield_now().await;
+                    Ok(snapshot())
+                })
+            }
+
+            fn terminate_session<'a>(
+                &'a self,
+                id: &'a str,
+            ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+                Box::pin(async move {
+                    self.terminated.lock().unwrap().push(id.into());
+                    Ok(snapshot())
+                })
+            }
+        }
+
+        let workspace = tempfile::tempdir()?;
+        let pause = CancellationToken::new();
+        let lease = CancellationToken::new();
+        let executor = Executor {
+            pause: pause.clone(),
+            terminated: Mutex::new(Vec::new()),
+        };
+        let launch = DesktopLaunch::X11 {
+            display: ":91".into(),
+            xauthority: workspace.path().join("Xauthority"),
+            accessibility_bus: None,
+        };
+        let result = run_shell(
+            &json!({ "desktopSessionId":"granted", "command":"fixture"}),
+            workspace.path(),
+            &executor,
+            Some(DesktopProcessGrant {
+                id: "granted",
+                launch: Ok(&launch),
+                lifetime: &lease,
+                launch_cancellation: pause,
+            }),
+            &CancellationToken::new(),
+            "paused-process",
+            &mut |_| panic!("interrupted start must not publish process output"),
+        )
+        .await;
+        assert!(result.is_err_and(|error| error.to_string().contains("user takeover")));
+        assert_eq!(*executor.terminated.lock().unwrap(), ["new-process"]);
+        assert!(!lease.is_cancelled());
+        Ok(())
     }
 }

@@ -50,8 +50,7 @@ const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
 
 /// The default system prompt after its sentence about the shell.
 const SYSTEM_PROMPT_AFTER_SHELL: &str = concat!(
-    "Use bash for short commands and process for commands that need ongoing interaction. ",
-    "When either returns a process session ID, use process to read output, send input, or terminate it. ",
+    "Use bash to start shell commands. If bash returns a session ID, use write_stdin to read output, send input, or terminate it. ",
     "Use ask when an unresolved user decision or missing preference blocks progress. ",
     "Use goal to track the outcome of substantial work, how it will be verified, and evidence for completion. ",
     "Pause, resume, or clear a goal only when the user explicitly asks. ",
@@ -2366,7 +2365,7 @@ async fn run_prompt_inner(
                         | "write"
                         | "edit"
                         | "bash"
-                        | "process"
+                        | "write_stdin"
                         | "ask"
                         | "web_fetch"
                         | "web_search"
@@ -3550,7 +3549,7 @@ where
 fn settles_before_cancel(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "bash" | "write" | "edit" => true,
-        "process" => call.input.get("action").and_then(Value::as_str) == Some("terminate"),
+        "write_stdin" => call.input.get("terminate").and_then(Value::as_bool) == Some(true),
         _ => false,
     }
 }
@@ -4285,7 +4284,7 @@ mod system_prompt_tests {
         let prompt = build_system_prompt(None, &[], &[]);
         let sentence = crate::tool_shell::tool_shell().system_prompt_sentence();
         assert!(
-            prompt.contains(&format!("{sentence} Use bash for short commands")),
+            prompt.contains(&format!("{sentence} Use bash to start shell commands")),
             "{prompt}"
         );
     }

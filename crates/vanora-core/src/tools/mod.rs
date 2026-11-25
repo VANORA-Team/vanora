@@ -7,7 +7,6 @@ mod find;
 mod grep;
 pub(crate) mod host_coordination;
 mod ls;
-mod process;
 mod read;
 mod session_search;
 mod subagent_dispatch;
@@ -15,10 +14,11 @@ mod web;
 
 use self::subagent_dispatch::dispatch_subagent_work;
 mod write;
+mod write_stdin;
 
 use self::{
     bash::run_shell, edit::edit_file, find::find_files, grep::grep_files, ls::list_directory,
-    process::run_process, read::read_file, write::write_file,
+    read::read_file, write::write_file, write_stdin::run_write_stdin,
 };
 use crate::{
     AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, ConstrainedSampling, GoalState,
@@ -236,38 +236,25 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use the process tool for a command that should keep running (a server, a watch, an interactive program). If a running command will send an exit notification, continue independent work instead of polling. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 1000 ms and caps the effective wait at 1000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
+            description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use write_stdin with that ID to collect output, send stdin, or terminate the process group. If a running command will send an exit notification, continue independent work instead of polling. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"desktopSessionId":{"type":"string","description":"ID of an active, launch-enabled computer_use test desktop."},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 1000 ms and caps the effective wait at 1000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
             execution_mode: None,
         },
         ToolSpec {
-            name: "process".to_owned(),
-            description: "Start or control a background command. `start` returns a session ID quickly, `read` collects buffered output, `write` sends stdin, and `terminate` stops the process group. When an exit notification is enabled, continue independent work or finish the turn and let the notification arrive. Read output only when needed; avoid repeated polls.".to_owned(),
+            name: "write_stdin".to_owned(),
+            description: "Continue a running bash session by ID. Pass chars to write exact input, including a newline when the program expects Enter. Omit chars or pass an empty string to collect output without writing. Use terminate to stop the process group.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "read", "write", "terminate"]},
-                    "command": {"type": "string", "description": shell.process_command_description()},
-                    "sessionId": {"type": "string", "description": "ID returned by process start."},
-                    "desktopSessionId": {"type": "string", "description": "For start only. ID of an active, launch-enabled computer_use test desktop."},
-                    "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
-                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Short output collection window. Start defaults to 250 ms and read to 0 ms. Both cap the effective wait at 1000 ms."},
-                    "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
-                    "tty": {"type": "boolean", "description": "Allocate a PTY for `start`. Defaults to false (separate stdout/stderr pipes)."},
-                    "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated"], "description": "use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},
-                    "justification": {"type": "string", "description": "Why this process must leave the sandbox; required for escalation."},
-                    "prefixRule": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 8, "description": "For start, optional literal command words the user can approve for this session."}
+                    "sessionId": {"type": "string", "description": "Session ID returned by bash."},
+                    "chars": {"type": "string", "description": "Exact input to send. Empty or omitted reads without writing."},
+                    "yieldMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Time to wait for output. Defaults to 0 ms and caps the effective wait at 1000 ms."},
+                    "terminate": {"type": "boolean", "description": "Stop the process group. Omit chars and yieldMs when terminating."}
                 },
-                "required": ["action"],
-                "oneOf": [
-                    {"required": ["command"], "properties": {"action": {"const": "start"}}, "not": {"anyOf": [{"required": ["sessionId"]}, {"required": ["input"]}]}},
-                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["prefixRule"]}, {"required": ["command"]}, {"required": ["input"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
-                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["prefixRule"]}, {"required": ["command"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
-                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["prefixRule"]}, {"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}}
-                ],
+                "required": ["sessionId"],
                 "additionalProperties": false
             }),
             constrained_sampling: None,
@@ -716,6 +703,13 @@ pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
     vanora_protocol::browser::TOOL_NAME,
 ];
 
+pub(crate) fn normalize_shell_tool_names(mut tools: HashSet<String>) -> HashSet<String> {
+    if tools.remove("process") {
+        tools.extend(["bash".to_owned(), "write_stdin".to_owned()]);
+    }
+    tools
+}
+
 pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result<Vec<ToolSpec>> {
     let definitions = definitions();
     let Some(allowed_tools) = allowed_tools else {
@@ -956,17 +950,14 @@ where
     *execution_started_at = Some(Instant::now());
     let call = authorized.call();
 
-    if call.name == "process"
-        && call.input["action"].as_str() == Some("start")
-        && call.input.get("desktopSessionId").is_some()
-    {
+    if call.name == "bash" && call.input.get("desktopSessionId").is_some() {
         // Keep the desktop transport and launch state off the shared tool dispatch future.
         return Box::pin(async {
             let desktop_launch = match (desktop, call.input["desktopSessionId"].as_str()) {
                 (Some(desktop), Some(id)) => desktop.process_launch(id, cancellation).await,
                 _ => None,
             };
-            match process::run_process_with_desktop(
+            match run_shell(
                 &call.input,
                 root,
                 command_executor.as_ref(),
@@ -977,7 +968,10 @@ where
             )
             .await
             {
-                Ok(result) => finalize_tool_result(result),
+                Ok(mut result) => {
+                    register_process_completion(&mut result, command_executor.as_ref(), queue).await;
+                    finalize_tool_result(result)
+                }
                 Err(error) => error_result(format!("tool error: {error:#}")),
             }
         })
@@ -1591,7 +1585,7 @@ pub(crate) fn is_stateless_tool(name: &str) -> bool {
                 | "write"
                 | "edit"
                 | "bash"
-                | "process"
+                | "write_stdin"
                 | "ask"
                 | "lsp"
                 | "lsp_diagnostics"
@@ -1870,39 +1864,43 @@ async fn dispatch_stateless(
                 },
             );
         }
-        "bash" | "process" => {
-            let starts_process = call.name == "bash" || call.input["action"] == "start";
-            let result = if call.name == "bash" {
-                run_shell(
+        "bash" => {
+            return Some(
+                match run_shell(
                     &call.input,
                     root,
                     command_executor.as_ref(),
+                    None,
                     cancellation,
                     &call.id,
                     emit_event,
                 )
                 .await
-            } else {
-                run_process(
-                    &call.input,
-                    root,
-                    command_executor.as_ref(),
-                    cancellation,
-                    &call.id,
-                    emit_event,
-                )
-                .await
-            };
-            return Some(match result {
-                Ok(mut result) => {
-                    if starts_process {
+                {
+                    Ok(mut result) => {
                         register_process_completion(&mut result, command_executor.as_ref(), queue)
                             .await;
+                        finalize_tool_result(result)
                     }
-                    finalize_tool_result(result)
-                }
-                Err(error) => error_result(format!("tool error: {error:#}")),
-            });
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "write_stdin" => {
+            return Some(
+                match run_write_stdin(
+                    &call.input,
+                    command_executor.as_ref(),
+                    cancellation,
+                    &call.id,
+                    emit_event,
+                )
+                .await
+                {
+                    Ok(result) => finalize_tool_result(result),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
         }
         "lsp" => {
             return Some(
@@ -2058,9 +2056,12 @@ fn check_authorization(
     permissions: &SessionPermissions,
     session_allowed_tools: &HashSet<String>,
 ) -> Result<Option<PendingAuthorization>> {
-    if call.input.get("sandboxPermissions").is_some()
-        && matches!(call.name.as_str(), "bash" | "process")
-    {
+    if call.name == "write_stdin" && call.input.get("sandboxPermissions").is_some() {
+        bail!(
+            "write_stdin does not accept sandboxPermissions and uses the existing session permissions"
+        );
+    }
+    if call.name == "bash" {
         sandbox_permissions_arg(&call.input)?;
     }
     if call.name == "exit_plan_mode" {
@@ -2166,11 +2167,11 @@ struct ProposedExecGrant {
 }
 
 struct ExecApprovalScope<'a> {
-    tool: &'a str,
     root: &'a Path,
     boundary: Boundary,
     permissions: &'a SessionPermissions,
     escalation: &'a str,
+    desktop_session: Option<&'a str>,
     words: Vec<&'a str>,
 }
 
@@ -2181,18 +2182,16 @@ impl<'a> ExecApprovalScope<'a> {
         permissions: &'a SessionPermissions,
         boundary: Boundary,
     ) -> Option<Self> {
-        let tool = match call.name.as_str() {
-            "bash" => "bash",
-            "process" if call.input["action"] == "start" => "process:start",
-            _ => return None,
-        };
+        if call.name != "bash" {
+            return None;
+        }
         let words = crate::permissions::literal_exec_words(call.input.get("command")?.as_str()?)?;
         Some(Self {
-            tool,
             root,
             boundary,
             permissions,
             escalation: sandbox_permissions(&call.input).unwrap_or("use_default"),
+            desktop_session: call.input.get("desktopSessionId").and_then(Value::as_str),
             words,
         })
     }
@@ -2200,11 +2199,11 @@ impl<'a> ExecApprovalScope<'a> {
     fn key(&self, prefix: &[&str]) -> String {
         grant_key(
             "exec-prefix",
-            self.tool,
+            "bash",
             self.root,
             self.permissions,
             self.boundary,
-            &(self.escalation, prefix),
+            &(self.escalation, self.desktop_session, prefix),
         )
     }
 
@@ -2405,10 +2404,7 @@ fn is_side_effecting(call: &ToolCall) -> bool {
         // Treat only output inspection as read-only. Fail closed for missing
         // or future action variants so adding a process operation cannot
         // accidentally bypass the permission guard.
-        "process" => !matches!(
-            call.input.get("action").and_then(Value::as_str),
-            Some("read")
-        ),
+        "write_stdin" => classify_tool(&call.name, &call.input) != ToolCapability::ReadOnly,
         "subagent" => !matches!(
             call.input.get("action").and_then(Value::as_str),
             Some("list" | "workspaces" | "status" | "wait" | "result")
@@ -2429,7 +2425,7 @@ fn session_permission_key(
     {
         args.remove("agent");
     }
-    if (call.name == "bash" || (call.name == "process" && input["action"] == "start"))
+    if call.name == "bash"
         && let Some(args) = input.as_object_mut()
     {
         // These fields describe the requested approval but do not affect execution.
@@ -3943,11 +3939,9 @@ async fn run_child_agent(
     } else {
         definition.tools.iter().cloned().collect::<HashSet<_>>()
     };
-    let disallowed = definition
-        .disallowed_tools
-        .iter()
-        .cloned()
-        .collect::<HashSet<_>>();
+    let allowed_tools = normalize_shell_tool_names(allowed_tools);
+    let disallowed =
+        normalize_shell_tool_names(definition.disallowed_tools.iter().cloned().collect());
     let mut allowed_tools = allowed_tools
         .difference(&disallowed)
         .cloned()
@@ -4535,7 +4529,7 @@ mod tool_alignment_tests {
     use super::{
         bash::{BashTruncation, bash_timeout_status},
         grep::MAX_GREP_LINE_BYTES,
-        process::format_process_snapshot,
+        write_stdin::format_process_snapshot,
     };
     use crate::permissions::{
         ApprovalPolicy, PermissionAxes, PermissionCall, PermissionPreset, ReviewFuture, SandboxMode,
@@ -4598,10 +4592,7 @@ mod tool_alignment_tests {
         for (call, sandbox_active, reason) in [
             (review_call(), true, "permission rule"),
             (
-                tool_call(
-                    "process",
-                    json!({"action": "start", "command": "echo ready"}),
-                ),
+                tool_call("bash", json!({"command": "echo ready"})),
                 false,
                 "no sandbox is available",
             ),
@@ -5248,6 +5239,7 @@ mod tool_alignment_tests {
             }),
             &root,
             &executor,
+            None,
             &cancellation,
             "call-bash-tail",
             &mut emit,
@@ -5287,6 +5279,7 @@ mod tool_alignment_tests {
             }),
             &root,
             &executor,
+            None,
             &cancellation,
             "call-bash-utf8",
             &mut emit,
@@ -5295,9 +5288,8 @@ mod tool_alignment_tests {
         let session_id = process_session_id(&start.content);
         let mut output = start.content;
         for _ in 0..5 {
-            let read = run_process(
-                &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
-                &root,
+            let read = run_write_stdin(
+                &json!({"sessionId": session_id, "yieldMs": 250}),
                 &executor,
                 &cancellation,
                 "call-process-utf8",
@@ -5327,13 +5319,13 @@ mod tool_alignment_tests {
         let executor = LocalToolCommandExecutor::default();
         let cancellation = CancellationToken::new();
         let mut emit = |_event: AgentEvent| Ok(());
-        let mut start = run_process(
+        let mut start = run_shell(
             &json!({
-                "action": "start",
                 "command": "while [ ! -f ready ]; do sleep 0.05; done; printf 'kept output'; exit 7"
             }),
             &root,
             &executor,
+            None,
             &cancellation,
             "process-start",
             &mut emit,
@@ -5350,9 +5342,8 @@ mod tool_alignment_tests {
             event.contains(id) && event.contains("\"exitCode\":7"),
             "{event}"
         );
-        let read = run_process(
-            &json!({"action": "read", "sessionId": id}),
-            &root,
+        let read = run_write_stdin(
+            &json!({"sessionId": id}),
             &executor,
             &cancellation,
             "process-read",
@@ -5371,10 +5362,14 @@ mod tool_alignment_tests {
         let executor = LocalToolCommandExecutor::default();
         let cancellation = CancellationToken::new();
         let mut emit = |_event: AgentEvent| Ok(());
-        let start = run_process(
-            &json!({"action": "start", "command": "sleep 5", "waitMs": 250}),
+        let start = run_shell(
+            &json!({
+                "command": "IFS= read -r line; printf 'received: %s' \"$line\"; sleep 5",
+                "yieldMs": 250
+            }),
             &root,
             &executor,
+            None,
             &cancellation,
             "call-process-fields",
             &mut emit,
@@ -5388,9 +5383,22 @@ mod tool_alignment_tests {
             .expect("running results name their session")
             .to_owned();
 
-        let ended = run_process(
-            &json!({"action": "terminate", "sessionId": session_id}),
-            &root,
+        let received = run_write_stdin(
+            &json!({"sessionId": session_id, "chars": "fixture input\n", "yieldMs": 250}),
+            &executor,
+            &cancellation,
+            "write-test-input",
+            &mut emit,
+        )
+        .await?;
+        assert!(
+            received.content.contains("received: fixture input"),
+            "{}",
+            received.content
+        );
+
+        let ended = run_write_stdin(
+            &json!({"terminate": true, "sessionId": session_id}),
             &executor,
             &cancellation,
             "call-process-fields-end",
@@ -5412,16 +5420,17 @@ mod tool_alignment_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn process_wait_windows_match_codex() -> Result<()> {
+    async fn command_start_and_output_poll_use_bounded_waits() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let executor = LocalToolCommandExecutor::default();
         let cancellation = CancellationToken::new();
         let mut emit = |_event: AgentEvent| Ok(());
-        let error = run_process(
-            &json!({"action": "start", "command": "true", "waitMs": 100}),
+        let error = run_shell(
+            &json!({"command": "true", "yieldMs": 100}),
             &root,
             &executor,
+            None,
             &cancellation,
             "call-process-short-start-wait",
             &mut emit,
@@ -5434,10 +5443,11 @@ mod tool_alignment_tests {
             "unexpected error: {error:#}"
         );
 
-        let start = run_process(
-            &json!({"action": "start", "command": "sleep 5", "waitMs": 250}),
+        let start = run_shell(
+            &json!({"command": "sleep 5", "yieldMs": 250}),
             &root,
             &executor,
+            None,
             &cancellation,
             "call-process-long-read-wait",
             &mut emit,
@@ -5445,9 +5455,8 @@ mod tool_alignment_tests {
         .await?;
         let session_id = process_session_id(&start.content);
         let started = std::time::Instant::now();
-        run_process(
-            &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
-            &root,
+        run_write_stdin(
+            &json!({"sessionId": session_id, "yieldMs": 250}),
             &executor,
             &cancellation,
             "call-process-short-read",
@@ -5464,20 +5473,20 @@ mod tool_alignment_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn process_reads_keep_a_split_utf8_sequence() -> Result<()> {
+    async fn write_stdin_reads_keep_a_split_utf8_sequence() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let executor = LocalToolCommandExecutor::default();
         let cancellation = CancellationToken::new();
         let mut emit = |_event: AgentEvent| Ok(());
-        let start = run_process(
+        let start = run_shell(
             &json!({
-                "action": "start",
                 "command": "printf '\\342'; sleep 0.4; printf '\\202\\254'; sleep 0.2",
-                "waitMs": 250
+                "yieldMs": 250
             }),
             &root,
             &executor,
+            None,
             &cancellation,
             "call-process-split-start",
             &mut emit,
@@ -5486,9 +5495,8 @@ mod tool_alignment_tests {
         let session_id = process_session_id(&start.content);
         let mut output = start.content;
         for _ in 0..5 {
-            let read = run_process(
-                &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
-                &root,
+            let read = run_write_stdin(
+                &json!({"sessionId": session_id, "yieldMs": 250}),
                 &executor,
                 &cancellation,
                 "call-process-split-read",
@@ -5899,21 +5907,22 @@ mod tool_alignment_tests {
 
     #[tokio::test]
     async fn additional_sandbox_permissions_are_rejected_before_execution() {
-        for (name, input) in [
+        for (name, input, expected) in [
             (
                 "bash",
                 json!({
                     "command": "true",
                     "sandboxPermissions": "with_additional_permissions"
                 }),
+                "not supported by this sandbox",
             ),
             (
-                "process",
+                "write_stdin",
                 json!({
-                    "action": "start",
-                    "command": "true",
+                    "sessionId": "command-1",
                     "sandboxPermissions": "with_additional_permissions"
                 }),
+                "does not accept sandboxPermissions",
             ),
         ] {
             let mut permissions = test_permissions(PermissionMode::Allow);
@@ -5932,7 +5941,7 @@ mod tool_alignment_tests {
                 Err(error) => error,
             };
             assert!(
-                error.to_string().contains("not supported by this sandbox"),
+                error.to_string().contains(expected),
                 "{name} returned {error:?}"
             );
         }
@@ -6088,8 +6097,8 @@ mod tool_alignment_tests {
                 json!({"command": "cargo test --locked", "sandboxPermissions": "require_escalated"}),
             ),
             tool_call(
-                "process",
-                json!({"action": "start", "command": "cargo test --locked"}),
+                "bash",
+                json!({"command": "cargo test --locked", "desktopSessionId": "desktop"}),
             ),
         ] {
             assert!(
@@ -6127,7 +6136,7 @@ mod tool_alignment_tests {
     }
 
     #[tokio::test]
-    async fn allow_session_is_scoped_to_the_process_action() {
+    async fn allow_session_is_scoped_to_the_shell_operation() {
         let (client, mut receiver) = InteractionClient::channel();
         let responder = tokio::spawn(async move {
             let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
@@ -6141,7 +6150,7 @@ mod tool_alignment_tests {
         });
         let mut allowed = HashSet::new();
         let mut permissions = test_permissions(PermissionMode::Ask);
-        let terminate = tool_call("process", json!({"action": "terminate", "sessionId": "x"}));
+        let terminate = tool_call("write_stdin", json!({"terminate": true, "sessionId": "x"}));
         authorize(
             &terminate,
             Path::new("."),
@@ -6167,8 +6176,8 @@ mod tool_alignment_tests {
         .await
         .unwrap();
         for different in [
-            tool_call("process", json!({"action": "terminate", "sessionId": "y"})),
-            tool_call("process", json!({"action": "start", "command": "true"})),
+            tool_call("write_stdin", json!({"terminate": true, "sessionId": "y"})),
+            tool_call("bash", json!({"command": "true"})),
         ] {
             let error = authorize(
                 &different,

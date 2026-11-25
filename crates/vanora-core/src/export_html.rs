@@ -744,7 +744,9 @@ fn render_tool_result_text(
 ) {
     match tool_name.unwrap_or_default() {
         "edit" => render_edit_result(html, text, details),
-        "bash" | "process" => render_preformatted_tool_output(html, text, "shell-output"),
+        "bash" | "write_stdin" | "process" => {
+            render_preformatted_tool_output(html, text, "shell-output")
+        }
         "read" => render_preformatted_tool_output(html, text, "read-output"),
         "write" => {
             if !text.is_empty() {

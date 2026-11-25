@@ -1,6 +1,6 @@
 //! The shell that runs commands on the local machine.
 //!
-//! The `bash` and `process` tools and the frontends' `!` commands all run
+//! The `bash` tool and the frontends' `!` commands all run
 //! through [`tool_shell`]. Unix runs `bash -lc`. Windows runs Git Bash, or
 //! another `bash.exe` that is not the WSL launcher, with `-c` when one is
 //! installed, and Windows PowerShell otherwise. The tool descriptions and the
@@ -297,11 +297,6 @@ impl ToolShell {
         summary
     }
 
-    /// The description of the `process` tool's `command` argument.
-    pub(crate) fn process_command_description(&self) -> String {
-        format!("Command to start; it runs in {}.", self.shell_on_platform())
-    }
-
     /// The default system prompt's sentence about where shell commands run.
     pub(crate) fn system_prompt_sentence(&self) -> String {
         let mut sentence = match self.kind {
@@ -495,11 +490,6 @@ mod tests {
             git_bash
                 .system_prompt_sentence()
                 .starts_with("Shell commands run in Git Bash on Windows")
-        );
-        assert!(
-            git_bash
-                .process_command_description()
-                .contains("Git Bash on Windows")
         );
     }
 

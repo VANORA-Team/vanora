@@ -403,6 +403,20 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         "workflow_directory" if input_action(input) == Some("read") => ToolCapability::ReadOnly,
         "write" | "edit" | "workflow_directory" => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
+        "write_stdin" => {
+            if matches!(input.get("chars"), None | Some(Value::String(_)))
+                && input
+                    .get("chars")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .is_empty()
+                && matches!(input.get("terminate"), None | Some(Value::Bool(false)))
+            {
+                ToolCapability::ReadOnly
+            } else {
+                ToolCapability::Shell
+            }
+        }
         "web_fetch" | "web_search" => ToolCapability::ReadOnly,
         "computer_use" => match input_action(input) {
             Some("status" | "close") => ToolCapability::State,
@@ -607,7 +621,12 @@ impl RuleMatcher {
     /// rule can also select a segment of a compound command.
     pub fn matches(&self, call: &PermissionCall<'_>, action: RuleAction) -> bool {
         match self {
-            Self::Tool(tool) => call.name.eq_ignore_ascii_case(tool),
+            Self::Tool(tool) => {
+                call.name.eq_ignore_ascii_case(tool)
+                    || (tool == "process"
+                        && (call.name.eq_ignore_ascii_case("bash")
+                            || call.name.eq_ignore_ascii_case("write_stdin")))
+            }
             Self::BashPrefix(prefix) => {
                 call.name.eq_ignore_ascii_case("bash")
                     && call
@@ -615,8 +634,9 @@ impl RuleMatcher {
                         .is_some_and(|command| exec_prefix_matches(prefix, command, action))
             }
             Self::ProcessStartPrefix(prefix) => {
-                call.name.eq_ignore_ascii_case("process")
-                    && input_action(call.input) == Some("start")
+                (call.name.eq_ignore_ascii_case("bash")
+                    || (call.name.eq_ignore_ascii_case("process")
+                        && input_action(call.input) == Some("start")))
                     && call
                         .command()
                         .is_some_and(|command| exec_prefix_matches(prefix, command, action))
@@ -1290,7 +1310,7 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         if context.boundary == Boundary::InsideSandbox && approval != ApprovalPolicy::UnlessTrusted
         {
             text.push_str(
-                "Shell commands (bash, process start/write/terminate) run inside this sandbox. Matching permission rules still apply.\n",
+                "Shell commands started by bash run inside this sandbox. write_stdin continues a bash session. Matching permission rules still apply.\n",
             );
         } else if context.boundary != Boundary::InsideSandbox {
             text.push_str(
@@ -2190,7 +2210,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_permission_grant_respects_tool_scope_and_hard_bounds() {
+    fn legacy_process_prefix_applies_to_bash_with_the_same_bounds() {
         let directory = tempfile::tempdir().unwrap();
         let user_path = directory.path().join("permissions.json");
         fs::write(
@@ -2206,31 +2226,24 @@ mod tests {
             &rules,
         );
         let bash = json!({"command": "git status --short"});
-        let process = json!({"action": "start", "command": "cargo test --locked"});
+        let legacy_prefix = json!({"command": "cargo test --locked"});
         assert_eq!(
             decide_for("bash", &bash, &allowed).action,
             DecisionAction::Allow
         );
         assert_eq!(
-            decide_for("process", &process, &allowed).action,
+            decide_for("bash", &legacy_prefix, &allowed).action,
             DecisionAction::Allow
         );
 
         for (tool, input) in [
-            ("bash", json!({"command": "cargo test --locked"})),
             ("bash", json!({"command": "git status $path"})),
             (
-                "process",
-                json!({"action": "start", "command": "git status --short"}),
+                "write_stdin",
+                json!({"sessionId": "s", "chars": "cargo test\n"}),
             ),
-            (
-                "process",
-                json!({"action": "start", "command": "cargo test --release"}),
-            ),
-            (
-                "process",
-                json!({"action": "start", "command": "cargo test; echo done"}),
-            ),
+            ("bash", json!({"command": "cargo test --release"})),
+            ("bash", json!({"command": "cargo test; echo done"})),
         ] {
             assert_eq!(
                 decide_for(tool, &input, &allowed).action,
@@ -2248,7 +2261,7 @@ mod tests {
             DecisionAction::Deny
         );
         assert_eq!(
-            decide_for("process", &process, &never).action,
+            decide_for("bash", &legacy_prefix, &never).action,
             DecisionAction::Deny
         );
     }

@@ -26,13 +26,13 @@ Set `VANORA_COMPUTER_USE_CONFIG` to an absolute configuration file path when lau
 }
 ```
 
-`control` defaults to `false`. With control enabled, the model can open the desktop, use `process.start` with its returned `desktopSessionId`, and navigate the application by taking screenshots and sending actions. The helper and subprocess use the same configured X11 display and authority. On a dedicated macOS or Windows graphical test login, use `"launch": {"kind": "current_session"}` to launch the app in that login.
+`control` defaults to `false`. With control enabled, the model can open the desktop, use `bash` with its returned `desktopSessionId`, and navigate the application by taking screenshots and sending actions. The helper and subprocess use the same configured X11 display and authority. On a dedicated macOS or Windows graphical test login, use `"launch": {"kind": "current_session"}` to launch the app in that login.
 
 To allow clipboard writes, add `"clipboardWrite": true` alongside `"control": true`. The model requests the same flag when opening a control grant. Paste is available when the resulting session reports `capabilities.clipboardWrite`. An `act` with `{"type":"type","method":"paste","text":"Example"}` replaces the desktop clipboard with that text and sends the platform paste shortcut to the verified target. It accepts up to 4 KiB of printable UTF-8. This requires helper protocol v7 and a backend with clipboard support.
 
 If the dedicated X11 desktop has its own AT-SPI bus, set `launch.accessibilityBus` to its single local Unix address, such as `unix:path=/path/to/test-display/at-spi-bus`. Vanora passes the address to the helper and sets `AT_SPI_BUS_ADDRESS` for applications launched through that desktop grant. Configure a bus belonging to the dedicated test session.
 
-A `process.start` launch still goes through command permission checks. If the configured shell sandbox keeps the test display socket or desktop out of reach, the launch requires an explicitly authorized command outside that shell sandbox. Run untrusted test projects in a dedicated test account or VM so this access remains within the test environment. When a grant ends, Vanora releases input and terminates still-running process sessions it started through that grant. [Shell sandbox](sandbox.md)
+A `bash` launch still goes through command permission checks. If the configured shell sandbox keeps the test display socket or desktop out of reach, the launch requires an explicitly authorized command outside that shell sandbox. Run untrusted test projects in a dedicated test account or VM so this access remains within the test environment. When a grant ends, Vanora releases input and terminates still-running process sessions it started through that grant. [Shell sandbox](sandbox.md)
 
 ### Verify a delegated Host task
 

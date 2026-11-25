@@ -165,7 +165,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             name: "worker".to_owned(),
             builtin: true,
             description: "Use for a scoped implementation or fix that can run independently.".to_owned(),
-            tools: ["read", "write", "edit", "bash", "process", "grep", "find", "ls"]
+            tools: ["read", "write", "edit", "bash", "write_stdin", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),

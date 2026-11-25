@@ -236,11 +236,10 @@ session. Terminal-only one-shot runs can use `ask` with `blocking: true`
 when stdin is a TTY. A one-shot run can also put a question in its final
 response for a caller to handle.
 
-In interactive sessions, `process start` collects initial output for up to
-250 ms by default and `process read` returns buffered output immediately.
-Explicit waits cap at one second. For a running command, Core sends its exit
-status back to the originating session. Use `process read` to collect the
-remaining output when needed.
+In interactive sessions, `bash` returns a session ID if the command outlives
+its initial wait. Use `write_stdin` with that ID to collect output, send
+input, or stop the process group. Reading returns buffered output immediately
+by default. Core also sends the final exit status to the originating session.
 
 ### Live Computer Use controls
 

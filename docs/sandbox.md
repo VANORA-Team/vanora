@@ -37,8 +37,8 @@ When approval is needed, the Core sends its policy reason to the frontend.
 The approval panel also shows the justification requested by the tool when
 one is supplied. **Allow once** approves one call. **Allow this session**
 applies to the same tool and execution arguments in the same working directory,
-permission settings, and confinement. **Allow prefix** appears when `bash` or
-`process start` proposes a matching literal command prefix. It can cover
+permission settings, and confinement. **Allow prefix** appears when `bash`
+proposes a matching literal command prefix. It can cover
 different literal arguments for that tool in the same working directory,
 permission settings, confinement, and escalation scope. The frontend shows
 the words to be approved. Compound commands and explicit ask rules keep
@@ -59,13 +59,16 @@ permissions cannot reuse their approvals or apply pending script effects.
 For a command prefix that should carry across sessions, add a standing
 `allow` rule to `~/.vanora/permissions.json`. The working-directory
 overlay at `.vanora/permissions.json` can add `deny` and `ask` rules.
-For example, the following user rules cover separate execution tools.
+For example, the following user rules cover two command prefixes.
 
 ```json
 {
-  "allow": ["Bash(git status:*)", "ProcessStart(cargo test:*)"]
+  "allow": ["Bash(git status:*)", "Bash(cargo test:*)"]
 }
 ```
+
+Existing `ProcessStart(...)` rules match the same command prefix on `bash`.
+Existing whole-tool `Process` rules apply to `bash` and `write_stdin`.
 
 Standing prefix allows cover literal commands. Shell expansions, shell
 operators, and command launchers still follow the ordinary permission

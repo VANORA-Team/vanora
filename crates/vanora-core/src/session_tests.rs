@@ -146,7 +146,8 @@ mod session_initialization_tests {
         assert!(tools.contains("read"));
         assert!(tools.contains("write"));
         assert!(tools.contains("bash"));
-        assert!(tools.contains("process"));
+        assert!(tools.contains("write_stdin"));
+        assert!(!tools.contains("process"));
         Ok(())
     }
 
