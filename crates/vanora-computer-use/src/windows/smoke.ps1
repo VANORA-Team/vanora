@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)]
     [string]$VanoraPath,
     [switch]$NativePicker,
-    [switch]$NativePickerDisplayControl
+    [switch]$NativePickerDisplayControl,
+    [switch]$VerifySessionLock
 )
 
 Set-StrictMode -Version Latest
@@ -183,6 +184,9 @@ try {
         Invoke-DesktopSmoke -Package vanora-computer-use -Filter "windows::native_tests::$case" -ExpectedTests 1 -Exact
     }
     Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::session_watch::tests::queued_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
+    if ($VerifySessionLock) {
+        Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::session_watch::tests::real_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
+    }
 } finally {
     Set-SmokeEnvironment $previousEnvironment
     if ($smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS) {

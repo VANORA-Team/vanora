@@ -108,6 +108,8 @@ On macOS, add `--verify-revocation` for the interactive lock and permission test
 
 On the dedicated Windows test desktop, add `-NativePicker` to exercise a cancelled chooser, a rejected window control request, and a successful window capture. The script identifies the fixture window at each prompt. On a host where Windows exposes the monitor identity, also add `-NativePickerDisplayControl` and choose the display showing the fixture. The fixture checks that it receives pointer input at the location found in the screenshot.
 
+Add `-VerifySessionLock` to exercise actual Windows session notifications. When prompted, press Win+L, keep the desktop locked for at least two seconds, then unlock the same session. The old control grant must remain closed after unlock, and a new grant must capture the display.
+
 To exercise negative screen coordinates on Windows, arrange a second display to the left of or above the primary display before running the smoke script. The coordinate fixture prefers a suitable display with a negative origin and prints its actual screen origin.
 
 To exercise the unpacked CLI and its private helper connection on X11, macOS, or Windows, open a visible test window with a unique title and contrasting content on a dedicated desktop. Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed `vanora` or `vanora.exe` path and `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title. For a private X11 display, set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` to its display number, such as `:91`. On macOS, leave `VANORA_MACOS_DESKTOP_HELPER` unset so the installed CLI finds its bundled helper.

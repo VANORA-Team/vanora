@@ -228,11 +228,25 @@ unsafe extern "system" fn window_proc(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        mem::size_of,
+        time::{Duration, Instant},
+    };
 
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    use crate::DesktopSession;
+    use vanora_protocol::computer_use::{
+        Access, ErrorCode, Grant, Reply, Request, Scope, SessionState,
+    };
+    use windows::{
+        Win32::{
+            System::RemoteDesktop::{
+                WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
+                WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+            },
+            UI::WindowsAndMessaging::{PostMessageW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK},
+        },
+        core::PWSTR,
     };
 
     #[test]
@@ -263,5 +277,106 @@ mod tests {
         assert!(watch.validate().is_err());
         drop(watch);
         SessionWatch::start().unwrap().validate().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated Windows desktop and an operator to lock and unlock it"]
+    fn real_lock_and_unlock_revoke_an_existing_grant() -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        let open_grant = |id: &str| -> Result<DesktopSession> {
+            let grant = Grant {
+                desktop_session_id: id.to_owned(),
+                scope: Scope::TestDesktop,
+                access: Access::Control,
+                max_image_width: 320,
+                max_image_height: 320,
+            };
+            let mut backend = super::super::connect()?;
+            backend.authorize(&grant, &cancelled)?;
+            let (session, reply) = DesktopSession::open(backend, grant)?;
+            ensure!(
+                matches!(reply, Reply::Session { session, frame: Some(_) }
+                    if session.state == SessionState::Active),
+                "the Windows desktop grant did not capture a frame"
+            );
+            Ok(session)
+        };
+
+        ensure!(
+            session_lock_state()? == WTS_SESSIONSTATE_UNLOCK,
+            "start the test from the unlocked Windows session"
+        );
+        let mut previous = open_grant("before-lock")?;
+        eprintln!(
+            "Press Win+L, keep it locked for at least two seconds, then unlock the same Windows session."
+        );
+
+        wait_for("timed out waiting for the operator to lock Windows", || {
+            Ok(session_lock_state()? == WTS_SESSIONSTATE_LOCK)
+        })?;
+        wait_for(
+            "timed out waiting for the operator to unlock Windows",
+            || Ok(session_lock_state()? == WTS_SESSIONSTATE_UNLOCK),
+        )?;
+        // Leave the grant idle until the desktop is usable again so the background watcher must
+        // revoke it even without a request while the session is locked.
+        wait_for(
+            "the unlocked Windows desktop did not become interactive",
+            || Ok(interactive_desktop().is_ok()),
+        )?;
+
+        let desktop_session_id = previous.desktop_session_id().to_owned();
+        let reply = previous.execute(
+            Request::Observe {
+                desktop_session_id: desktop_session_id.clone(),
+                crop: None,
+            },
+            &cancelled,
+        );
+        ensure!(
+            matches!(reply, Reply::Error { error }
+                if error.code == ErrorCode::SessionClosed
+                    && error.message.contains("Windows login changed after this desktop grant was authorized")),
+            "the session watcher did not close the old grant after the lock and unlock"
+        );
+        let reply = previous.execute(Request::Status { desktop_session_id }, &cancelled);
+        ensure!(
+            matches!(reply, Reply::Session { session, frame: None }
+                if session.state == SessionState::Closed),
+            "the old Windows desktop grant did not stay closed"
+        );
+        open_grant("after-unlock")?.close()?;
+        Ok(())
+    }
+
+    fn wait_for(message: &str, mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !condition()? {
+            ensure!(Instant::now() < deadline, "{message}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    fn session_lock_state() -> Result<u32> {
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0;
+        unsafe {
+            WTSQuerySessionInformationW(
+                None,
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            )
+        }
+        .context("query current Windows session state")?;
+        ensure!(!buffer.is_null(), "Windows session state buffer is empty");
+        let info = (bytes as usize >= size_of::<WTSINFOEXW>())
+            .then(|| unsafe { buffer.0.cast::<WTSINFOEXW>().read_unaligned() });
+        unsafe { WTSFreeMemory(buffer.0.cast()) };
+        let info = info.context("Windows session state buffer is incomplete")?;
+        ensure!(info.Level == 1, "unexpected Windows session state level");
+        Ok(unsafe { info.Data.WTSInfoExLevel1.SessionFlags } as u32)
     }
 }
