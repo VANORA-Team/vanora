@@ -746,7 +746,8 @@ pub(crate) async fn run_worker(
             RunInput::GoalContinuation | RunInput::Background(_) => None,
         };
         let desktop_control = agent.computer_use_control();
-        let run = run_session(RunSessionParams {
+        // Keep the session future off the worker stack when wrapping it for disconnects.
+        let run = Box::pin(run_session(RunSessionParams {
             agent: &mut agent,
             queue: &queue,
             run,
@@ -760,7 +761,7 @@ pub(crate) async fn run_worker(
             shutdown: &mut shutdown,
             operation_gate: &operation_gate,
             model_snapshot: &model_snapshot,
-        });
+        }));
         let pending_compaction = match desktop_connection {
             Some(connection) => {
                 desktop_control
