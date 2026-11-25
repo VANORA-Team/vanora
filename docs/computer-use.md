@@ -53,7 +53,7 @@ Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to i
 | Platform | Requirements |
 | --- | --- |
 | Linux X11 | A reachable local X11 display with Composite and XTEST. Xvfb can provide a dedicated test display. Run `vanora computer-use --display :91 status` to check capabilities in that display. |
-| Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Install GStreamer with `pipewiresrc`, `videoflip`, and `pngenc` for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
+| Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Install `gst-launch-1.0` and the GStreamer `pipewiresrc`, `videoflip`, and `pngenc` elements for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
 | macOS | A macOS 14 or later graphical login and the signed `VanoraDesktop.app` beside `vanora`. Extract both from the macOS CI archive for your architecture, or build the helper from source. Grant the helper Screen Recording and, for input, Accessibility in System Settings. |
 | Windows | An unlocked, interactive Windows desktop with Windows Graphics Capture. Input requires the target to permit normal input at the helper's integrity level. Run the helper in the same login session as the test application. |
 
@@ -75,7 +75,7 @@ On Linux X11, select a window whose X11 process ID, title, and bounds uniquely m
 
 On an X11 test desktop, a focused GTK 3 window can also offer `invoke` for visible, enabled buttons whose AT-SPI bridge supplies a stable identity and a single default click action. Other toolkits can provide read-only snapshots when their window identity matches.
 
-Run `vanora computer-use status` on the execution host to check the selected backend. On Wayland it checks whether the ScreenCast portal advertises display or window capture. Input capabilities stay disabled until a portal grant is opened. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
+Run `vanora computer-use status` on the execution host to check the selected backend. On Wayland it checks whether the ScreenCast portal advertises display or window capture and verifies that `gst-launch-1.0` runs. Input capabilities stay disabled until a portal grant is opened. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
 
 ### macOS packaging and signing
 

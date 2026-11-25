@@ -35,6 +35,8 @@ use crate::{
 
 const DISPLAY: &str = "wayland-portal-display";
 const WINDOW: &str = "wayland-portal-window";
+const GST_LAUNCH: &str = "gst-launch-1.0";
+const GST_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_SETTLE: Duration = Duration::from_millis(50);
@@ -474,6 +476,10 @@ impl Backend for WaylandBackend {
             sources & supported != 0,
             "the Wayland ScreenCast portal offers no display or window capture sources"
         );
+        self.runtime.block_on(check_gstreamer(
+            tokio::process::Command::new(GST_LAUNCH),
+            GST_CHECK_TIMEOUT,
+        ))?;
         Ok(self.capabilities())
     }
 
@@ -536,6 +542,28 @@ fn video_direction(configured: Option<&OsStr>) -> Result<&'static str> {
     }
 }
 
+async fn check_gstreamer(mut launcher: tokio::process::Command, timeout: Duration) -> Result<()> {
+    // The core version option exits before scanning plugins or constructing a pipeline.
+    let check = launcher
+        .arg("--gst-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    let status = tokio::time::timeout(timeout, check)
+        .await
+        .with_context(|| format!("timed out checking {GST_LAUNCH} for Wayland capture"))?
+        .with_context(|| {
+            format!("could not run {GST_LAUNCH} for Wayland capture. Check that it is installed and available on PATH")
+        })?;
+    ensure!(
+        status.success(),
+        "{GST_LAUNCH} failed its version check for Wayland capture ({status})"
+    );
+    Ok(())
+}
+
 fn pipewire_frame(fd: OwnedFd, source: &Source, video_direction: &str) -> Result<RgbaImage> {
     // Passing the authorized PipeWire socket as stdin keeps all other PipeWire
     // nodes outside the scope of the GStreamer process.
@@ -543,7 +571,7 @@ fn pipewire_frame(fd: OwnedFd, source: &Source, video_direction: &str) -> Result
         Some(serial) => format!("target-object={serial}"),
         None => format!("path={}", source.node),
     };
-    let mut child = Command::new("gst-launch-1.0")
+    let mut child = Command::new(GST_LAUNCH)
         .args([
             "-q",
             "pipewiresrc",
@@ -675,6 +703,55 @@ mod tests {
             "video-direction=vert"
         );
         assert!(video_direction(Some(OsStr::new("90r"))).is_err());
+    }
+
+    #[tokio::test]
+    async fn wayland_capture_check_runs_the_core_version_command() {
+        let mut launcher = tokio::process::Command::new("sh");
+        launcher.args(["-c", "test \"$1\" = --gst-version", "gst-launch-fixture"]);
+        check_gstreamer(launcher, GST_CHECK_TIMEOUT).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wayland_capture_check_reports_a_missing_or_failing_launcher() {
+        let missing = check_gstreamer(
+            tokio::process::Command::new("/proc/self/nonexistent-vanora-gstreamer-launcher"),
+            GST_CHECK_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing.to_string().contains(GST_LAUNCH));
+        assert_eq!(
+            missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let unstartable =
+            check_gstreamer(tokio::process::Command::new("/dev/null"), GST_CHECK_TIMEOUT)
+                .await
+                .unwrap_err();
+        assert!(unstartable.to_string().contains(GST_LAUNCH));
+        assert_eq!(
+            unstartable.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let mut failure = tokio::process::Command::new("sh");
+        failure.args(["-c", "exit 9"]);
+        let failure = check_gstreamer(failure, GST_CHECK_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("failed its version check"));
+    }
+
+    #[tokio::test]
+    async fn wayland_capture_check_has_a_timeout() {
+        let mut launcher = tokio::process::Command::new("sh");
+        launcher.args(["-c", "kill -STOP $$"]);
+        let timeout = check_gstreamer(launcher, Duration::from_millis(25))
+            .await
+            .unwrap_err();
+        assert!(timeout.to_string().contains("timed out checking"));
     }
 
     #[test]
