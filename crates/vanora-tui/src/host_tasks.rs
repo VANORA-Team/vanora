@@ -22,6 +22,7 @@ type EventTx = mpsc::UnboundedSender<(usize, UiEvent)>;
 
 #[derive(Default)]
 pub(crate) struct TaskUi {
+    pub(crate) managed_task_id: Option<String>,
     panel: Option<Panel>,
     records: BTreeMap<(String, String), TaskRow>,
     monitors: HashMap<(String, String), JoinHandle<()>>,
@@ -436,6 +437,28 @@ fn event(tx: EventTx, id: usize, job: impl Future<Output = Event> + Send + 'stat
         let next = job.await;
         let _ = tx.send((id, UiEvent::HostTask(Box::new(next))));
     });
+}
+
+pub(crate) fn cancel_managed_task(tab: &mut Tab, mode: &SessionMode, event_tx: &EventTx) -> bool {
+    let (Some(id), SessionMode::Remote(remote)) =
+        (tab.app.host_tasks.managed_task_id.clone(), mode)
+    else {
+        return false;
+    };
+    let client = remote.client.clone();
+    // The destination worker withdraws the prompt when cancellation takes effect.
+    tab.app
+        .set_flash("Cancelling Host task…".to_owned(), Duration::from_secs(4));
+    event(event_tx.clone(), tab.id, async move {
+        Event::Notice(
+            client
+                .cancel_host_task(&id)
+                .await
+                .map(|record| format!("Host task · {}", record.status.as_str()))
+                .context("Could not cancel Host task"),
+        )
+    });
+    true
 }
 
 fn list_hosts(
@@ -917,6 +940,7 @@ pub(crate) fn perform(
                 .position(|tab| tab.is_remote_session(Some(&row.host), &session))
             {
                 tabs[*active].app.host_tasks.panel = None;
+                tabs[index].app.host_tasks.managed_task_id = Some(row.id().to_owned());
                 *active = index;
                 return;
             }
@@ -1446,6 +1470,7 @@ fn open_task_session(
     event_tx: &EventTx,
 ) {
     let client = hosts.client_for(&row.host);
+    let managed_task_id = row.id().to_owned();
     let name: Arc<str> = Arc::from(row.host);
     let keymap = tab.app.keymap.clone();
     let tx = event_tx.clone();
@@ -1474,6 +1499,7 @@ fn open_task_session(
                     workspace,
                     prefill: None,
                     history_anchor: None,
+                    managed_task_id: Some(managed_task_id),
                 },
             ))
         }

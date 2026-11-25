@@ -840,7 +840,22 @@ impl Hosts {
                 };
             }
         }
-        if let Some(selected) = matching_workspace_tab(tabs, &name, &path) {
+        let managed = result.as_ref().ok().and_then(|connected| {
+            connected
+                .managed_task_id
+                .as_ref()
+                .map(|id| (id, connected.connection.session_id()))
+        });
+        let existing = if let Some((_, session)) = managed {
+            tabs.iter()
+                .position(|tab| tab.is_remote_session(Some(&name), session))
+        } else {
+            matching_workspace_tab(tabs, &name, &path)
+        };
+        if let Some(selected) = existing {
+            if let Some((id, _)) = managed {
+                tabs[selected].app.host_tasks.managed_task_id = Some(id.clone());
+            }
             if requester_is_active {
                 *active = selected;
                 reset_double_key_timers(&mut tabs[selected].app);
@@ -852,11 +867,13 @@ impl Hosts {
             remote,
             connection,
             workspace,
+            managed_task_id,
             ..
         }) = result
         {
             let mut tab =
                 Tab::new_remote(id, connection, &remote, workspace, None, event_tx.clone());
+            tab.app.host_tasks.managed_task_id = managed_task_id;
             tab.app.host_autocomplete_items = Arc::clone(&self.autocomplete);
             self.modes
                 .insert(Some(name), SessionMode::Remote(Box::new(remote)));
@@ -1156,6 +1173,7 @@ pub(crate) fn request_host_tab(
                 workspace: Some(workspace),
                 prefill: None,
                 history_anchor: None,
+                managed_task_id: None,
             })
         }
         .await

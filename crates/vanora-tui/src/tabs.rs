@@ -953,6 +953,7 @@ pub(crate) fn place_remote_tab(
             workspace,
             prefill,
             history_anchor,
+            managed_task_id,
         }) => {
             let mut tab = Tab::new_remote(
                 id,
@@ -962,6 +963,7 @@ pub(crate) fn place_remote_tab(
                 history_anchor,
                 event_tx.clone(),
             );
+            tab.app.host_tasks.managed_task_id = managed_task_id;
             if let Some(prefill) = prefill {
                 prefill.install(&mut tab.app);
                 finish_branch_loading(tabs, requester);

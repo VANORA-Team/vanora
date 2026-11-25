@@ -450,6 +450,7 @@ impl PendingRemoteTab {
             workspace: self.workspace,
             prefill: self.prefill,
             history_anchor: self.history_anchor,
+            managed_task_id: None,
         })
     }
 }
@@ -474,6 +475,7 @@ pub(crate) struct ConnectedRemoteTab {
     pub(crate) workspace: Option<vanora_protocol::workspace::WorkspaceTrustStatus>,
     pub(crate) prefill: Option<BranchPrefill>,
     pub(crate) history_anchor: Option<EntryId>,
+    pub(crate) managed_task_id: Option<String>,
 }
 
 pub(crate) struct BranchPrefill {

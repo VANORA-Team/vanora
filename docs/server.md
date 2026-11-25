@@ -206,7 +206,8 @@ reply. In that case, `/host-task` opens the waiting task directly and lists
 its pending requests. Press Enter to respond in the task session from the
 client that submitted the task. Prompts include `ask` questions, sandbox
 approvals, and other tool approvals. A delegated `ask` waits for a reply before
-continuing. **B** returns to the task list. **C** cancels, **R** retries an
+continuing. **B** returns to the task list. **C** cancels from task details,
+and Esc cancels while answering in the task session. **R** retries an
 unconfirmed submission with its original task ID, and **D** downloads the
 review files to a new local directory. The manifest identifies changed paths
 and their before and after digests. It includes the current contents of

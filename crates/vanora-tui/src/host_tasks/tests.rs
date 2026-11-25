@@ -300,6 +300,65 @@ async fn pending_interactions_change_without_updating_the_task_record() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn cancelling_a_managed_tab_preserves_the_prompt_until_core_withdraws_it() -> Result<()> {
+    let row = recovered_row();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let client = RemoteServerClient::new(&format!("http://{}", listener.local_addr()?), "token")?;
+    let mut tab = crate::widgets::equivalence::test_tab(7, "Task", RunState::Running);
+    let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        host: Some(row.host.clone().into()),
+        client,
+        access: vanora_client::RemoteAccess::Owner,
+        model_catalog: Default::default(),
+        keymap: tab.app.keymap.clone(),
+    }));
+    tab.app
+        .handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Remote {
+            id: 23,
+            kind: InteractionKind::Question {
+                question: "Continue the delegated run?".to_owned(),
+                choices: Vec::new(),
+            },
+            deferred: false,
+        }));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(!cancel_managed_task(&mut tab, &mode, &tx));
+
+    tab.app.host_tasks.managed_task_id = Some(row.id().to_owned());
+    assert!(cancel_managed_task(&mut tab, &mode, &tx));
+    assert_eq!(tab.app.state, RunState::AwaitingInteraction);
+    assert!(matches!(*tab.cancel_tx.borrow(), CancelCommand::Idle));
+
+    let request_line = format!("DELETE /v2/host-tasks/{} HTTP/1.1\r\n", row.id());
+    let response = serde_json::to_string(&task_record(&row, HostTaskStatus::Cancelling))?;
+    let (_, (tab_id, event)) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            serve_response(&listener, &request_line, "200 OK", &response),
+            async { rx.recv().await.context("no cancellation result") }
+        )
+    })
+    .await??;
+    assert_eq!(tab_id, tab.id);
+    let UiEvent::HostTask(event) = event else {
+        anyhow::bail!("expected Host task cancellation result");
+    };
+    let Event::Notice(Ok(message)) = *event else {
+        anyhow::bail!("expected cancellation acknowledgement");
+    };
+    assert!(message.contains("cancelling"));
+    assert_eq!(
+        tab.app
+            .current_interaction()
+            .and_then(UiInteractionRequest::remote_id),
+        Some(23)
+    );
+    tab.app
+        .handle_worker_event(UiEvent::RemoteInteractionResolved(23));
+    assert!(tab.app.current_interaction().is_none());
+    Ok(())
+}
+
 #[test]
 fn stale_refresh_preserves_newer_task_status_and_receipt() {
     let mut ui = TaskUi::default();
@@ -389,28 +448,7 @@ async fn observe<const N: usize>(
     let request_line = format!("GET /v2/host-tasks/{} HTTP/1.1\r\n", row.id());
     let server = async move {
         for (status, body) in responses {
-            let (stream, _) = listener.accept().await?;
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).await?;
-            assert_eq!(line, request_line);
-            loop {
-                line.clear();
-                ensure!(stream.read_line(&mut line).await? > 0, "incomplete request");
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let length = body.len();
-            stream
-                .get_mut()
-                .write_all(
-                    format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-                    )
-                    .as_bytes(),
-                )
-                .await?;
+            serve_response(&listener, &request_line, status, &body).await?;
         }
         Ok::<_, anyhow::Error>(())
     };
@@ -439,4 +477,35 @@ async fn observe<const N: usize>(
         updates.push((*row, observation, interactions));
     }
     Ok(updates)
+}
+
+async fn serve_response(
+    listener: &TcpListener,
+    request_line: &str,
+    status: &str,
+    body: &str,
+) -> Result<()> {
+    let (stream, _) = listener.accept().await?;
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).await?;
+    assert_eq!(line, request_line);
+    loop {
+        line.clear();
+        ensure!(stream.read_line(&mut line).await? > 0, "incomplete request");
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let length = body.len();
+    stream
+        .get_mut()
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    Ok(())
 }
