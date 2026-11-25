@@ -90,7 +90,7 @@ CI accepts the same identity as an Actions variable when the runner's keychain a
 
 `cargo test -p vanora-protocol -p vanora-computer-use --locked` runs the protocol, session, framing, capture pipeline, and cancellation tests. The ignored Xvfb tests create private displays and exercise window capture and input, including scaled and cropped frame coordinates and rejection of an old frame after resizing.
 
-From a dedicated graphical test login, run the smoke script for the unpacked release. On macOS, grant Screen Recording and Accessibility to `VanoraDesktop.app` before running the script. The macOS script verifies the bundle signature. Both scripts run packaged observation and invocation tests before running the platform's native capture, input, and accessibility fixtures.
+From a dedicated graphical test login, run the smoke script for the unpacked release. On macOS, grant Screen Recording and Accessibility to `VanoraDesktop.app` before running the script. The macOS script verifies the bundle signature and checks the CLI's diagnostic in a temporary installation without the bundle. Both scripts run packaged observation and invocation tests before running the platform's native capture, input, and accessibility fixtures.
 
 ```sh
 bash crates/vanora-computer-use/src/macos/smoke.sh /path/to/install

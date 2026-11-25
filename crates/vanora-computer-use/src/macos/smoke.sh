@@ -20,7 +20,6 @@ if [[ ! -x $helper ]]; then
   exit 1
 fi
 codesign --verify --strict "$bundle"
-env -u VANORA_MACOS_DESKTOP_HELPER "$vanora" computer-use status
 
 temporary=$(mktemp -d)
 fixture_pid=
@@ -39,6 +38,22 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# A real copy gives current_exe a sibling path where the helper is absent.
+mkdir "$temporary/without-helper"
+cp -p "$vanora" "$temporary/without-helper/vanora"
+status=0
+env -u VANORA_MACOS_DESKTOP_HELPER "$temporary/without-helper/vanora" computer-use status \
+  > "$temporary/missing-helper.out" 2> "$temporary/missing-helper.err" || status=$?
+if [[ $status != 1 || -s $temporary/missing-helper.out ]] ||
+  ! grep -Fq 'Install VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos beside Vanora' \
+    "$temporary/missing-helper.err"; then
+  printf 'The installed CLI did not diagnose a missing macOS helper bundle.\n' >&2
+  cat "$temporary/missing-helper.err" >&2
+  exit 1
+fi
+env -u VANORA_MACOS_DESKTOP_HELPER "$vanora" computer-use status
+
 fixture="$temporary/vanora-desktop-fixture"
 xcrun --sdk macosx clang -O2 -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra \
   -framework AppKit -framework Carbon "$source_dir/SmokeFixture.m" -o "$fixture"
@@ -69,4 +84,9 @@ fi
 stop_fixture
 
 VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
-  cargo test -p vanora-computer-use --locked macos::tests::native_desktop -- --ignored --nocapture
+  cargo test -p vanora-computer-use --lib --locked macos::tests::native_desktop -- --ignored --exact --nocapture \
+  | tee "$temporary/native-tests.log"
+if ! grep -Fxq 'running 1 test' "$temporary/native-tests.log"; then
+  printf 'Expected the native macOS desktop smoke test.\n' >&2
+  exit 1
+fi
