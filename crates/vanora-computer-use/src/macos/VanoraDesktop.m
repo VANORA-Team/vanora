@@ -508,16 +508,6 @@ static BOOL OnDisplay(CGPoint point) {
     return NO;
 }
 
-static NSDictionary *FrontWindow(NSArray<NSDictionary *> *windows, pid_t foreground) {
-    for (NSDictionary *window in windows) {
-        if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == foreground
-            && [window[(__bridge NSString *)kCGWindowLayer] intValue] == 0) {
-            return window;
-        }
-    }
-    return nil;
-}
-
 static BOOL ProtectedApplication(NSRunningApplication *app) {
     return !app || [@[@"com.apple.loginwindow", @"com.apple.SecurityAgent", @"com.apple.systempreferences"]
         containsObject:app.bundleIdentifier ?: @""];
@@ -972,6 +962,59 @@ static NSDictionary *InvokeAccessibility(NSString *target, NSNumber *index) {
         : Failure(@"delivery_unknown", @"macOS did not confirm the accessibility action.", YES);
 }
 
+static NSDictionary *CheckKeyboardTarget(NSString *target, NSDictionary *targetWindow,
+    NSArray<NSDictionary *> *windows, pid_t pid) {
+    NSString *focusError = @"The target window does not have confirmed keyboard focus.";
+    const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.0;
+    if (!AXSystemWithTimeout()) return Failure(@"target_unsafe", focusError, NO);
+
+    __attribute__((objc_precise_lifetime)) id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    AXUIElementRef app = AXElement(application);
+    __attribute__((objc_precise_lifetime)) id focusObject = AXRead(app, kAXFocusedWindowAttribute, deadline);
+    AXUIElementRef focus = AXElement(focusObject);
+    NSArray *attributes = AXHasOwner(focus, pid) ? AXWindowAttributes(focus, deadline) : nil;
+    if (![AXString(attributes[0]) isEqualToString:(__bridge NSString *)kAXWindowRole]) {
+        return Failure(@"target_unsafe", focusError, NO);
+    }
+    NSString *title = AXString(attributes[1]);
+    CGRect bounds = AXBounds(attributes[2], attributes[3]);
+    NSDictionary *front = UniqueGraphicsWindow(windows, pid, title, bounds);
+    NSNumber *windowNumber = front[(__bridge NSString *)kCGWindowNumber];
+    if (!windowNumber || (targetWindow && front != targetWindow)) {
+        return Failure(@"target_unsafe", focusError, NO);
+    }
+
+    // A foreground application can give keyboard focus to a panel in front of its normal window.
+    __attribute__((objc_precise_lifetime)) id root = AXWindowForGraphicsWindow(app, front, windows, pid, deadline);
+    AXUIElementRef focusedWindow = AXElement(root);
+    if (!focusedWindow || !CFEqual(focusedWindow, focus)) {
+        return Failure(@"target_unsafe", focusError, NO);
+    }
+
+    // AX queries can block while the layout or the visible window set changes.
+    NSArray<NSDictionary *> *currentWindows = WindowInfo();
+    NSDictionary *currentTarget = nil;
+    if (!currentWindows || !MatchesFrame(target, currentWindows, &currentTarget)) {
+        return Failure(@"target_changed", @"The selected desktop target moved, closed or changed displays.", NO);
+    }
+    NSDictionary *currentFocus = UniqueGraphicsWindow(currentWindows, pid, title, bounds);
+    if (![windowNumber isEqual:currentFocus[(__bridge NSString *)kCGWindowNumber]]
+        || (currentTarget && currentFocus != currentTarget)) {
+        return Failure(@"target_unsafe", focusError, NO);
+    }
+    CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    if (!currentTarget && !CGRectContainsPoint(savedRect, center)) {
+        return Failure(@"target_unsafe", @"The focused window is outside the selected display.", NO);
+    }
+    if (!AXWindowFocused(app, focus, pid, deadline) || !AXTimeRemaining(deadline)) {
+        return Failure(@"target_unsafe", focusError, NO);
+    }
+    if (!ScreenAuthorized() || !InputAuthorized()) {
+        return Failure(@"permission_denied", @"Desktop or Accessibility input access has ended.", NO);
+    }
+    return nil;
+}
+
 static NSDictionary *Input(NSDictionary *request) {
     accessibilitySnapshot = nil;
     NSString *target = request[@"target"];
@@ -1080,15 +1123,8 @@ static NSDictionary *Input(NSDictionary *request) {
             return Result(nil);
         }
     } else {
-        NSDictionary *front = FrontWindow(windows, frontmost.processIdentifier);
-        if (!front || (targetWindow && front != targetWindow)) {
-            return Failure(@"target_unsafe", @"The target window lacks keyboard focus.", NO);
-        }
-        CGRect frontRect = WindowBounds(front);
-        CGPoint center = CGPointMake(CGRectGetMidX(frontRect), CGRectGetMidY(frontRect));
-        if (!targetWindow && !CGRectContainsPoint(savedRect, center)) {
-            return Failure(@"target_unsafe", @"The focused window is outside the selected display.", NO);
-        }
+        NSDictionary *targetFailure = CheckKeyboardTarget(target, targetWindow, windows, frontmost.processIdentifier);
+        if (targetFailure) return targetFailure;
         if ([kind isEqualToString:@"type"]) {
             NSString *text = input[@"text"];
             if (!PostKey(0, 0, YES, text)) {

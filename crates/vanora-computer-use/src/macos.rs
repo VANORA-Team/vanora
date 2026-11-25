@@ -589,8 +589,8 @@ mod tests {
     use super::*;
     use crate::DesktopSession;
     use vanora_protocol::computer_use::{
-        ActResult, Action, ActionOutcome, Crop, Frame, Observation, Reply, Request, Scope,
-        TargetKind,
+        ActResult, Action, ActionOutcome, Crop, Frame, Modifier, Observation, Reply, Request,
+        Scope, TargetKind,
     };
 
     #[test]
@@ -939,26 +939,33 @@ done
         };
         assert_eq!(full.width, 128);
 
-        let click = |desktop: &mut DesktopSession, frame: &Frame| -> Result<ActResult> {
-            let point = blue_marker(frame)?;
+        let act = |desktop: &mut DesktopSession, frame: &Frame, action| -> Result<ActResult> {
             let reply = desktop.execute(
                 Request::Act {
                     desktop_session_id: session_id.into(),
                     frame_id: frame.frame_id.clone(),
-                    actions: vec![Action::Click {
-                        x: point.x,
-                        y: point.y,
-                        button: Button::Left,
-                        count: 1,
-                    }],
+                    actions: vec![action],
                     observe_after: true,
                 },
                 cancelled,
             );
             let Reply::Act { result } = reply else {
-                anyhow::bail!("expected a macOS click result, got {reply:?}");
+                anyhow::bail!("expected a macOS input result, got {reply:?}");
             };
             Ok(result)
+        };
+        let click = |desktop: &mut DesktopSession, frame: &Frame| -> Result<ActResult> {
+            let point = blue_marker(frame)?;
+            act(
+                desktop,
+                frame,
+                Action::Click {
+                    x: point.x,
+                    y: point.y,
+                    button: Button::Left,
+                    count: 1,
+                },
+            )
         };
         let expect_click = |result: ActResult| -> Result<Frame> {
             assert_eq!(result.outcome, ActionOutcome::Completed, "{result:?}");
@@ -1021,13 +1028,10 @@ done
             assert_eq!(events.recv_timeout(Duration::from_secs(5))?, event);
             Ok(())
         };
-        let expect_rejection = |result: &ActResult| {
+        let expect_rejection = |result: &ActResult, code| {
             assert_eq!(result.outcome, ActionOutcome::Failed, "{result:?}");
             assert_eq!(result.delivery, Delivery::NotSent);
-            assert_eq!(
-                result.error.as_ref().map(|error| error.code),
-                Some(ErrorCode::TargetChanged)
-            );
+            assert_eq!(result.error.as_ref().map(|error| error.code), Some(code));
             assert!(matches!(
                 events.recv_timeout(Duration::from_millis(250)),
                 Err(mpsc::RecvTimeoutError::Timeout)
@@ -1036,16 +1040,37 @@ done
 
         change_window("move", "moved")?;
         let stale = click(&mut desktop, &old)?;
-        expect_rejection(&stale);
+        expect_rejection(&stale, ErrorCode::TargetChanged);
         assert_eq!(stale.observation, Observation::Fresh);
         let moved = stale
             .frame
             .context("move did not refresh the fixture frame")?;
         let visible = expect_click(click(&mut desktop, &moved)?)?;
 
+        let shortcut = || Action::Keypress {
+            key: "ArrowDown".into(),
+            modifiers: vec![Modifier::Shift],
+            hold_ms: 0,
+        };
+        change_window("focus-panel", "panel-focused")?;
+        let blocked = act(&mut desktop, &visible, shortcut())?;
+        expect_rejection(&blocked, ErrorCode::TargetUnsafe);
+        let visible = blocked
+            .frame
+            .context("the unfocused window should remain visible")?;
+
+        change_window("focus-main", "main-focused")?;
+        let shortcut = act(&mut desktop, &visible, shortcut())?;
+        assert_eq!(shortcut.outcome, ActionOutcome::Completed, "{shortcut:?}");
+        assert_eq!(shortcut.delivery, Delivery::Sent);
+        assert_eq!(events.recv_timeout(Duration::from_secs(5))?, "shift-arrow");
+        let visible = shortcut
+            .frame
+            .context("the shortcut did not refresh the frame")?;
+
         change_window("minimize", "miniaturized")?;
         let minimized = click(&mut desktop, &visible)?;
-        expect_rejection(&minimized);
+        expect_rejection(&minimized, ErrorCode::TargetChanged);
         assert_eq!(minimized.observation, Observation::Unavailable);
         assert!(minimized.frame.is_none());
         assert!(matches!(

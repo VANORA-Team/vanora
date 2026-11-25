@@ -10,19 +10,22 @@ static void Signal(const char *message) {
     fflush(stdout);
 }
 
-static CGRect WindowServerBounds(NSWindow *window) {
+static NSDictionary *WindowServerEntry(NSWindow *window) {
     NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     for (NSDictionary *entry in windows) {
         if ([entry[(__bridge NSString *)kCGWindowNumber] integerValue] == window.windowNumber) {
-            NSDictionary *bounds = entry[(__bridge NSString *)kCGWindowBounds];
-            CGRect rect;
-            if (bounds && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect)) {
-                return rect;
-            }
+            return entry;
         }
     }
-    return CGRectNull;
+    return nil;
+}
+
+static CGRect WindowServerBounds(NSWindow *window) {
+    NSDictionary *bounds = WindowServerEntry(window)[(__bridge NSString *)kCGWindowBounds];
+    CGRect rect;
+    return bounds && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect)
+        ? rect : CGRectNull;
 }
 
 static void MoveFixture(NSWindow *window) {
@@ -61,6 +64,42 @@ static void MiniaturizeFixture(NSWindow *window) {
     }];
 }
 
+@interface FocusFixturePanel : NSPanel
+@end
+
+@implementation FocusFixturePanel
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown && event.keyCode == kVK_DownArrow) Signal("panel-arrow");
+    [super sendEvent:event];
+}
+@end
+
+static FocusFixturePanel *ShowFocusPanel(NSWindow *window) {
+    const CGRect targetBounds = WindowServerBounds(window);
+    NSRect target = window.frame;
+    FocusFixturePanel *panel = [[FocusFixturePanel alloc]
+        initWithContentRect:NSMakeRect(NSMinX(target) + 24, NSMinY(target) + 32, 166, 85)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    panel.title = @"Vanora focus panel";
+    panel.floatingPanel = YES;
+    panel.level = NSFloatingWindowLevel;
+    NSTextField *entry = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 30, 145, 22)];
+    [panel.contentView addSubview:entry];
+    [panel makeFirstResponder:entry];
+    [panel makeKeyAndOrderFront:nil];
+    [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *timer) {
+        NSInteger layer = [WindowServerEntry(panel)[(__bridge NSString *)kCGWindowLayer] integerValue];
+        NSInteger targetLayer = [WindowServerEntry(window)[(__bridge NSString *)kCGWindowLayer] integerValue];
+        // A floating panel can take key focus without replacing the layer-zero window.
+        if (panel.isKeyWindow && NSApplication.sharedApplication.isActive && layer > 0 && targetLayer == 0
+            && !CGRectIsNull(targetBounds) && CGRectEqualToRect(WindowServerBounds(window), targetBounds)) {
+            [timer invalidate];
+            Signal("panel-focused");
+        }
+    }];
+    return panel;
+}
+
 @interface FixtureView : NSView
 @property BOOL clicked;
 @property NSUInteger activationCount;
@@ -88,7 +127,9 @@ static void MiniaturizeFixture(NSWindow *window) {
 - (void)mouseUp:(NSEvent *)event { (void)event; Signal("release"); }
 - (void)scrollWheel:(NSEvent *)event { (void)event; Signal("scroll"); }
 - (void)keyDown:(NSEvent *)event {
-    if (event.keyCode == kVK_DownArrow) Signal("arrow");
+    if (event.keyCode == kVK_DownArrow) {
+        Signal(event.modifierFlags & NSEventModifierFlagShift ? "shift-arrow" : "arrow");
+    }
     if ([event.characters isEqualToString:@"视觉"]) Signal("text");
 }
 - (void)activateFixture:(NSButton *)sender {
@@ -134,6 +175,7 @@ int main(int argc, const char *argv[]) {
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:view];
         [app activate];
+        __block FocusFixturePanel *panel = nil;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             char command[16];
             while (fgets(command, sizeof(command), stdin)) {
@@ -141,6 +183,21 @@ int main(int argc, const char *argv[]) {
                     dispatch_async(dispatch_get_main_queue(), ^{ MoveFixture(window); });
                 } else if (strcmp(command, "minimize\n") == 0) {
                     dispatch_async(dispatch_get_main_queue(), ^{ MiniaturizeFixture(window); });
+                } else if (strcmp(command, "focus-panel\n") == 0) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ panel = ShowFocusPanel(window); });
+                } else if (strcmp(command, "focus-main\n") == 0) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [panel orderOut:nil];
+                        [window makeKeyAndOrderFront:nil];
+                        [window makeFirstResponder:view];
+                        [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *timer) {
+                            if (window.isKeyWindow && NSApplication.sharedApplication.isActive && !panel.isVisible) {
+                                [timer invalidate];
+                                panel = nil;
+                                Signal("main-focused");
+                            }
+                        }];
+                    });
                 }
             }
         });
