@@ -8,6 +8,7 @@ use vanora_client::{
     LanHostCredentials, LanInvitation, LanPairingInvitation, RemoteServerHttpError,
 };
 use vanora_protocol::lan::INVITE_TTL_SECONDS;
+use vanora_protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
 
 use super::*;
 
@@ -22,25 +23,78 @@ pub(crate) struct HostInvitation {
 }
 
 pub(crate) enum HostPicker {
-    List { names: Vec<String>, selected: usize },
-    RemoteMenu { selected: usize },
-    Invitation { input: String },
+    List {
+        names: Vec<String>,
+        selected: usize,
+    },
+    RemoteMenu {
+        selected: usize,
+    },
+    Invitation {
+        input: String,
+    },
     Pairing,
     StartingHost,
     HostError(String),
     ShowInvitation(HostInvitation),
+    WorkspaceLoading {
+        host: Arc<str>,
+    },
+    WorkspaceBrowser {
+        host: Arc<str>,
+        workspace: HostWorkspace,
+        selected: usize,
+    },
+    WorkspacePath {
+        host: Arc<str>,
+        input: String,
+    },
+    WorkspaceTrust {
+        host: Option<Arc<str>>,
+        path: String,
+        attached: bool,
+        pending: Option<Box<session::PendingRemoteTab>>,
+        selected: usize,
+    },
+}
+
+pub(crate) enum HostWorkspaceAction {
+    Browse {
+        host: Arc<str>,
+        path: String,
+        create: bool,
+    },
+    Open {
+        host: Arc<str>,
+        path: String,
+        decision: Option<bool>,
+    },
+    TrustAttached {
+        path: String,
+        trusted: bool,
+    },
+    Resume {
+        pending: Box<session::PendingRemoteTab>,
+        trusted: bool,
+    },
 }
 
 pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> {
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        return None;
-    }
     let picker = app.host_picker.as_mut()?;
     if key.code == KeyCode::Esc {
-        if !matches!(picker, HostPicker::Pairing | HostPicker::StartingHost) {
+        if !matches!(
+            picker,
+            HostPicker::Pairing | HostPicker::StartingHost | HostPicker::WorkspaceLoading { .. }
+        ) {
             app.host_picker = None;
         }
         return Some(Action::None);
+    }
+    if key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !matches!(picker, HostPicker::WorkspacePath { .. })
+    {
+        return None;
     }
     match picker {
         HostPicker::List { names, selected } => match key.code {
@@ -103,6 +157,131 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         }
         HostPicker::HostError(_) => {}
         HostPicker::Pairing | HostPicker::StartingHost => {}
+        HostPicker::WorkspaceLoading { .. } => {}
+        HostPicker::WorkspaceBrowser {
+            host,
+            workspace,
+            selected,
+        } => {
+            let parent_rows = usize::from(workspace.parent.is_some());
+            match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => {
+                    *selected = (*selected + 1).min(workspace.directories.len() + parent_rows)
+                }
+                KeyCode::Char('p' | 'P') => {
+                    app.host_picker = Some(HostPicker::WorkspacePath {
+                        host: host.clone(),
+                        input: String::new(),
+                    });
+                }
+                KeyCode::Enter if *selected == 0 => {
+                    let host = host.clone();
+                    let path = workspace.path.clone();
+                    if workspace.trusted.is_some() {
+                        return Some(Action::HostWorkspace(HostWorkspaceAction::Open {
+                            host,
+                            path,
+                            decision: None,
+                        }));
+                    }
+                    app.host_picker = Some(HostPicker::WorkspaceTrust {
+                        host: Some(host),
+                        path,
+                        attached: false,
+                        pending: None,
+                        selected: 0,
+                    });
+                }
+                KeyCode::Enter => {
+                    let path = if *selected == 1 && workspace.parent.is_some() {
+                        workspace.parent.clone()
+                    } else {
+                        workspace
+                            .directories
+                            .get(*selected - parent_rows - 1)
+                            .map(|item| item.path.clone())
+                    };
+                    if let Some(path) = path {
+                        return Some(Action::HostWorkspace(HostWorkspaceAction::Browse {
+                            host: host.clone(),
+                            path,
+                            create: false,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        HostPicker::WorkspacePath { host, input } => match key.code {
+            _ if app
+                .keymap
+                .current()
+                .matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) =>
+            {
+                return Some(Action::PasteClipboard);
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Enter | KeyCode::Char('n')
+                if !input.trim().is_empty()
+                    && (key.code == KeyCode::Enter
+                        || key.modifiers.contains(KeyModifiers::CONTROL)) =>
+            {
+                return Some(Action::HostWorkspace(HostWorkspaceAction::Browse {
+                    host: host.clone(),
+                    path: input.trim().to_owned(),
+                    create: key.code != KeyCode::Enter,
+                }));
+            }
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && input.len() < 8192 =>
+            {
+                input.push(ch);
+            }
+            _ => {}
+        },
+        HostPicker::WorkspaceTrust {
+            host,
+            path,
+            attached,
+            pending,
+            selected,
+        } => match key.code {
+            KeyCode::Up => *selected = 0,
+            KeyCode::Down => *selected = 1,
+            KeyCode::Enter => {
+                let trusted = *selected == 1;
+                if let Some(pending) = pending.take() {
+                    app.host_picker = None;
+                    return Some(Action::HostWorkspace(HostWorkspaceAction::Resume {
+                        pending,
+                        trusted,
+                    }));
+                }
+                let path = path.clone();
+                if *attached {
+                    app.host_picker = None;
+                    return Some(Action::HostWorkspace(HostWorkspaceAction::TrustAttached {
+                        path,
+                        trusted,
+                    }));
+                }
+                if let Some(host) = host.clone() {
+                    return Some(Action::HostWorkspace(HostWorkspaceAction::Open {
+                        host,
+                        path,
+                        decision: Some(trusted),
+                    }));
+                }
+            }
+            _ => {}
+        },
     }
     Some(Action::None)
 }
@@ -111,7 +290,7 @@ pub(crate) fn handle_picker_paste(app: &mut App, pasted: &str) -> bool {
     let Some(picker) = app.host_picker.as_mut() else {
         return false;
     };
-    if let HostPicker::Invitation { input } = picker {
+    if let HostPicker::Invitation { input } | HostPicker::WorkspacePath { input, .. } = picker {
         let pasted = pasted.trim();
         if pasted.len() <= 8192 {
             *input = pasted.to_owned();
@@ -193,10 +372,98 @@ pub(crate) fn render_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             rows.extend(text::wrap_lines(&[Line::raw(error.clone())], width));
             rows.push(row("dim", "R retry · Esc close"));
         }
+        HostPicker::WorkspaceLoading { host } => {
+            rows.push(row("text", &format!("Opening workspace on {host}…")));
+        }
+        HostPicker::WorkspaceBrowser {
+            host,
+            workspace,
+            selected,
+        } => {
+            rows[1] = row("accent", &format!("── Workspaces on {host} ──"));
+            rows.push(row("text", &sanitize_single_line(&workspace.path)));
+            let mut items = vec!["Open this workspace"];
+            if workspace.parent.is_some() {
+                items.push("..");
+            }
+            items.extend(workspace.directories.iter().map(|item| item.name.as_str()));
+            for (index, item) in items
+                .into_iter()
+                .enumerate()
+                .skip(selected.saturating_sub(5))
+                .take(6)
+            {
+                let (token, prefix) = if index == *selected {
+                    ("accent", "› ")
+                } else {
+                    ("text", "  ")
+                };
+                rows.push(row(
+                    token,
+                    &format!("{prefix}{}", sanitize_single_line(item)),
+                ));
+            }
+            rows.push(row(
+                "dim",
+                "↑/↓ select · Enter open · P enter absolute path · Esc close",
+            ));
+        }
+        HostPicker::WorkspacePath { host, input } => {
+            rows[1] = row("accent", &format!("── Workspace path on {host} ──"));
+            rows.push(row("text", &format!("› {}", sanitize_single_line(input))));
+            rows.push(row(
+                "dim",
+                "Enter browse · Ctrl+N create directory · Esc close",
+            ));
+        }
+        HostPicker::WorkspaceTrust {
+            host,
+            path,
+            selected,
+            ..
+        } => {
+            let host = host.as_deref().unwrap_or("remote Core");
+            rows[1] = row("accent", &format!("── Workspace trust on {host} ──"));
+            rows.push(row("text", &sanitize_single_line(path)));
+            for (index, choice) in ["Open in restricted mode", "Trust this workspace"]
+                .into_iter()
+                .enumerate()
+            {
+                let (token, prefix) = if index == *selected {
+                    ("accent", "› ")
+                } else {
+                    ("text", "  ")
+                };
+                rows.push(row(token, &format!("{prefix}{choice}")));
+            }
+            rows.push(row("dim", "↑/↓ select · Enter confirm · Esc close"));
+        }
         HostPicker::ShowInvitation(_) => return Vec::new(),
     }
     rows.push(Line::default());
     rows
+}
+
+pub(crate) fn review_attached_workspace(app: &mut App, host: Option<Arc<str>>, path: &str) {
+    app.host_picker = Some(HostPicker::WorkspaceTrust {
+        host,
+        path: path.to_owned(),
+        attached: true,
+        pending: None,
+        selected: 0,
+    });
+}
+
+pub(crate) fn review_pending_workspace(app: &mut App, pending: Box<session::PendingRemoteTab>) {
+    if let Some((host, path)) = pending.workspace_review() {
+        app.host_picker = Some(HostPicker::WorkspaceTrust {
+            host,
+            path: path.to_owned(),
+            attached: false,
+            pending: Some(pending),
+            selected: 0,
+        });
+    }
 }
 
 pub(crate) fn begin_hosting(
@@ -304,7 +571,7 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
 pub(crate) struct Hosts {
     profiles: HostProfiles,
     modes: HashMap<Option<Arc<str>>, SessionMode>,
-    pending: HashSet<Arc<str>>,
+    pending: HashSet<(Arc<str>, Arc<str>)>,
     primary: Option<Arc<str>>,
     pub(crate) autocomplete: Arc<[PromptAutocompleteItem]>,
 }
@@ -333,6 +600,16 @@ impl Hosts {
         &self.modes[&self.primary]
     }
 
+    pub(crate) fn client_for(&self, name: &str) -> Result<RemoteServerClient> {
+        if let Some(SessionMode::Remote(remote)) = self.modes.get(&Some(Arc::from(name))) {
+            return Ok(remote.client.clone());
+        }
+        self.profiles
+            .get(name)
+            .with_context(|| format!("unknown Host {name:?}"))?
+            .client(name)
+    }
+
     pub(crate) async fn open(
         &mut self,
         name: String,
@@ -353,17 +630,19 @@ impl Hosts {
             });
             return;
         }
-        let selected = tabs.iter().position(|tab| {
-            tab.app.state != RunState::Unavailable
-                && (tab.host.as_deref() == Some(name.as_str())
-                    || (name == "local" && tab.remote_session_id.is_none()))
-        });
-        if let Some(selected) = selected {
-            *active = selected;
-            reset_double_key_timers(&mut tabs[selected].app);
-            return;
-        }
+        let (name, path) = name
+            .split_once(char::is_whitespace)
+            .map_or((name.as_str(), None), |(name, path)| {
+                (name, Some(path.trim()))
+            });
         if name == "local" && matches!(self.primary(), SessionMode::Local(_)) {
+            if let Some(selected) = tabs.iter().position(|tab| {
+                tab.app.state != RunState::Unavailable && tab.remote_session_id.is_none()
+            }) {
+                *active = selected;
+                reset_double_key_timers(&mut tabs[selected].app);
+                return;
+            }
             match self
                 .primary()
                 .create_tab(*next_tab_id, event_tx.clone())
@@ -381,34 +660,126 @@ impl Hosts {
             }
             return;
         }
-        let Some(profile) = self.profiles.get(&name).cloned() else {
-            tabs[*active].app.status = format!("Unknown Host · {}", sanitize_terminal_text(&name));
-            return;
+        let tab = &mut tabs[*active];
+        let path = path
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                (tab.host.as_deref() == Some(name))
+                    .then(|| tab.remote_workspace.as_deref().map(str::to_owned))
+                    .flatten()
+            });
+        self.browse_workspace(Arc::from(name), path, false, tab, event_tx);
+    }
+
+    fn browse_workspace(
+        &self,
+        name: Arc<str>,
+        path: Option<String>,
+        create: bool,
+        requester: &mut Tab,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        let client = match self.client_for(&name) {
+            Ok(client) => client,
+            Err(error) => {
+                requester.app.status = sanitize_single_line(&format!("{error:#}"));
+                requester
+                    .app
+                    .set_flash(requester.app.status.clone(), Duration::from_secs(4));
+                return;
+            }
         };
-        let name: Arc<str> = name.into();
-        tabs[*active].app.status = format!("Connecting to {name}…");
-        if self.pending.insert(Arc::clone(&name)) {
-            request_host_tab(
-                name,
-                profile,
-                &tabs[*active],
-                *next_tab_id,
-                event_tx.clone(),
-            );
-            *next_tab_id += 1;
+        requester.app.host_picker = Some(HostPicker::WorkspaceLoading { host: name.clone() });
+        let id = requester.id;
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            let result = match (create, path.as_deref()) {
+                (true, Some(path)) => client.create_host_workspace(path).await,
+                _ => client.host_workspace(path.as_deref()).await,
+            }
+            .map_err(|error| format!("{error:#}"));
+            let _ = event_tx.send((id, UiEvent::HostWorkspaceBrowsed { name, path, result }));
+        });
+    }
+
+    pub(crate) fn workspace_action(
+        &mut self,
+        action: HostWorkspaceAction,
+        tabs: &mut [Tab],
+        active: &mut usize,
+        next_tab_id: &mut usize,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        match action {
+            HostWorkspaceAction::Browse { host, path, create } => {
+                self.browse_workspace(host, Some(path), create, &mut tabs[*active], event_tx);
+            }
+            HostWorkspaceAction::Open {
+                host,
+                path,
+                decision,
+            } => {
+                let requester = &mut tabs[*active];
+                requester.app.host_picker = None;
+                if decision.is_none()
+                    && let Some(selected) = matching_workspace_tab(tabs, &host, &path)
+                {
+                    *active = selected;
+                    reset_double_key_timers(&mut tabs[selected].app);
+                    return;
+                }
+                let requester = &mut tabs[*active];
+                let client = match self.client_for(&host) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        requester.app.status = sanitize_single_line(&format!("{error:#}"));
+                        return;
+                    }
+                };
+                let path: Arc<str> = Arc::from(path);
+                if self.pending.insert((host.clone(), path.clone())) {
+                    requester.app.status = format!("Connecting to {host}…");
+                    request_host_tab(
+                        client,
+                        host,
+                        path,
+                        decision,
+                        requester,
+                        *next_tab_id,
+                        event_tx.clone(),
+                    );
+                    *next_tab_id += 1;
+                }
+            }
+            HostWorkspaceAction::TrustAttached { path, trusted } => {
+                if let SessionMode::Remote(remote) = self.mode(&tabs[*active]) {
+                    set_remote_workspace_trust(
+                        &mut tabs[*active],
+                        &remote.client,
+                        path,
+                        Some(trusted),
+                        event_tx,
+                    );
+                }
+            }
+            HostWorkspaceAction::Resume { pending, trusted } => {
+                pending.confirm(trusted, tabs[*active].id, event_tx.clone());
+            }
         }
     }
 
     pub(crate) fn finish_open(
         &mut self,
-        name: Arc<str>,
+        workspace: (Arc<str>, Arc<str>),
         requester: usize,
         result: std::result::Result<ConnectedRemoteTab, String>,
         tabs: &mut Vec<Tab>,
         active: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
-        self.pending.remove(&name);
+        self.pending.remove(&workspace);
+        let (name, path) = workspace;
         let requester_is_active = tabs[*active].id == requester;
         if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
             let connecting = format!("Connecting to {name}…");
@@ -422,14 +793,23 @@ impl Hosts {
                 };
             }
         }
+        if let Some(selected) = matching_workspace_tab(tabs, &name, &path) {
+            if requester_is_active {
+                *active = selected;
+                reset_double_key_timers(&mut tabs[selected].app);
+            }
+            return;
+        }
         if let Ok(ConnectedRemoteTab {
             id,
             remote,
             connection,
+            workspace,
             ..
         }) = result
         {
-            let mut tab = Tab::new_remote(id, connection, &remote, None, event_tx.clone());
+            let mut tab =
+                Tab::new_remote(id, connection, &remote, workspace, None, event_tx.clone());
             tab.app.host_autocomplete_items = Arc::clone(&self.autocomplete);
             self.modes
                 .insert(Some(name), SessionMode::Remote(Box::new(remote)));
@@ -490,7 +870,6 @@ impl Hosts {
         requester: usize,
         result: std::result::Result<(String, LanHostCredentials), String>,
         tabs: &mut [Tab],
-        next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
         match result {
@@ -502,13 +881,7 @@ impl Hosts {
                     matches!(self.primary(), SessionMode::Local(_)),
                 );
                 if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                    tab.app.host_picker = None;
-                    tab.app.status = format!("Connecting to {name}…");
-                    let name: Arc<str> = name.into();
-                    if self.pending.insert(Arc::clone(&name)) {
-                        request_host_tab(name, profile, tab, *next_tab_id, event_tx.clone());
-                        *next_tab_id += 1;
-                    }
+                    self.browse_workspace(name.into(), None, false, tab, event_tx);
                 }
             }
             Err(error) => {
@@ -524,6 +897,14 @@ impl Hosts {
             }
         }
     }
+}
+
+fn matching_workspace_tab(tabs: &[Tab], host: &str, path: &str) -> Option<usize> {
+    tabs.iter().position(|tab| {
+        tab.app.state != RunState::Unavailable
+            && tab.host.as_deref() == Some(host)
+            && tab.remote_workspace.as_deref() == Some(path)
+    })
 }
 
 #[derive(Clone, Deserialize)]
@@ -680,8 +1061,10 @@ pub(crate) fn autocomplete_items(
 }
 
 pub(crate) fn request_host_tab(
+    client: RemoteServerClient,
     name: Arc<str>,
-    profile: HostProfile,
+    path: Arc<str>,
+    decision: Option<bool>,
     requester: &Tab,
     tab_id: usize,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -690,15 +1073,30 @@ pub(crate) fn request_host_tab(
     let keymap = requester.app.keymap.clone();
     tokio::spawn(async move {
         let result = async {
-            let client = profile.client(&name)?;
             let remote =
                 RemoteSessionMode::connect(client, Some(Arc::clone(&name)), keymap).await?;
-            let session_id = if let Some(id) = remote.access.session_id() {
-                id.to_owned()
-            } else if let Some(id) = remote.client.list_sessions().await?.into_iter().next() {
-                id
+            let workspace = if let Some(trusted) = decision {
+                remote
+                    .client
+                    .set_host_workspace_trust(&path, trusted)
+                    .await?
             } else {
-                remote.client.create_session().await?
+                remote.client.host_workspace_trust(&path).await?
+            };
+            anyhow::ensure!(
+                workspace.path == path.as_ref(),
+                "workspace moved; reopen it by its actual path"
+            );
+            let session_id = if let Some(item) = remote
+                .client
+                .list_workspace_sessions(&path)
+                .await?
+                .into_iter()
+                .next()
+            {
+                item.session_id
+            } else {
+                remote.client.create_workspace_session(&path).await?
             };
             let connection = remote
                 .client
@@ -708,6 +1106,7 @@ pub(crate) fn request_host_tab(
                 id: tab_id,
                 remote,
                 connection,
+                workspace: Some(workspace),
                 prefill: None,
                 history_anchor: None,
             })
@@ -718,10 +1117,110 @@ pub(crate) fn request_host_tab(
             requester_id,
             UiEvent::HostTabOpened {
                 name,
+                path,
                 result: Box::new(result),
             },
         ));
     });
+}
+
+pub(crate) fn finish_workspace_browse(
+    app: &mut App,
+    name: Arc<str>,
+    path: Option<String>,
+    result: std::result::Result<HostWorkspace, String>,
+) {
+    if !matches!(&app.host_picker, Some(HostPicker::WorkspaceLoading { host }) if host == &name) {
+        return;
+    }
+    match result {
+        Ok(workspace) => {
+            app.host_picker = Some(HostPicker::WorkspaceBrowser {
+                host: name,
+                workspace,
+                selected: 0,
+            });
+        }
+        Err(error) => {
+            app.host_picker = Some(HostPicker::WorkspacePath {
+                host: name,
+                input: path.unwrap_or_default(),
+            });
+            app.status = sanitize_single_line(&error);
+            app.set_flash(app.status.clone(), Duration::from_secs(5));
+        }
+    }
+}
+
+pub(crate) fn remote_workspace_trust_action(
+    tab: &mut Tab,
+    remote: &RemoteSessionMode,
+    argument: &str,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let decision = match argument.trim() {
+        "" | "status" => None,
+        "trust" => Some(true),
+        "restrict" => Some(false),
+        _ => {
+            tab.app.status = "Use /workspace-trust [status|trust|restrict]".to_owned();
+            return;
+        }
+    };
+    let Some(workspace) = tab.remote_workspace.as_deref() else {
+        tab.app.status = "The remote workspace is unavailable".to_owned();
+        return;
+    };
+    set_remote_workspace_trust(
+        tab,
+        &remote.client,
+        workspace.to_owned(),
+        decision,
+        event_tx,
+    );
+}
+
+fn set_remote_workspace_trust(
+    tab: &mut Tab,
+    client: &RemoteServerClient,
+    path: String,
+    decision: Option<bool>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let id = tab.id;
+    let client = client.clone();
+    let event_tx = event_tx.clone();
+    tab.app.status = "Checking workspace trust on the Core host…".to_owned();
+    tokio::spawn(async move {
+        let result = match decision {
+            Some(trusted) => client.set_host_workspace_trust(&path, trusted).await,
+            None => client.host_workspace_trust(&path).await,
+        }
+        .map_err(|error| format!("{error:#}"));
+        let _ = event_tx.send((id, UiEvent::HostWorkspaceTrustChanged { decision, result }));
+    });
+}
+
+pub(crate) fn finish_workspace_trust(
+    app: &mut App,
+    decision: Option<bool>,
+    result: std::result::Result<WorkspaceTrustStatus, String>,
+) {
+    app.status = match result {
+        Ok(status) => {
+            let state = match (status.trusted, decision) {
+                (Some(true), Some(_)) => {
+                    "Trusted · Project resources load in new or reopened sessions"
+                }
+                (Some(true), None) => "Trusted workspace",
+                (Some(false), _) => "Restricted workspace",
+                (None, _) => "Workspace trust has not been reviewed",
+            };
+            format!("{state} · {}", sanitize_single_line(&status.path))
+        }
+        Err(error) => format!("Workspace trust · {}", sanitize_single_line(&error)),
+    };
+    app.set_flash(app.status.clone(), Duration::from_secs(5));
 }
 
 #[cfg(test)]
@@ -772,5 +1271,47 @@ mod tests {
         assert!(validate_host_url("http://[::1]:7717").is_ok());
         assert!(validate_host_url("http://localhost:7717").is_ok());
         assert!(validate_host_url("http://example.test/vanora").is_err());
+    }
+
+    #[test]
+    fn workspace_picker_preserves_host_paths_and_requires_a_trust_choice() {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        let name = Arc::<str>::from("windows");
+        let directory = r"D:\Projects\Build Tools";
+        app.host_picker = Some(HostPicker::WorkspacePath {
+            host: name.clone(),
+            input: String::new(),
+        });
+        assert!(handle_picker_paste(&mut app, directory));
+        let browse = handle_picker_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            browse,
+            Some(Action::HostWorkspace(HostWorkspaceAction::Browse { host, path, create: false }))
+                if host == name && path == directory
+        ));
+
+        app.host_picker = Some(HostPicker::WorkspaceLoading { host: name.clone() });
+        finish_workspace_browse(
+            &mut app,
+            name.clone(),
+            None,
+            Ok(HostWorkspace {
+                path: directory.to_owned(),
+                parent: Some(r"D:\Projects".to_owned()),
+                directories: Vec::new(),
+                trusted: None,
+            }),
+        );
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            handle_picker_key(&mut app, enter),
+            Some(Action::None)
+        ));
+        let open = handle_picker_key(&mut app, enter);
+        assert!(matches!(
+            open,
+            Some(Action::HostWorkspace(HostWorkspaceAction::Open { host, path, decision: Some(false) }))
+                if host == name && path == directory
+        ));
     }
 }

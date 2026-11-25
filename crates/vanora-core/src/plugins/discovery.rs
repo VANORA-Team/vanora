@@ -35,6 +35,7 @@ pub(crate) struct DiscoveryConfig<'a> {
     pub user_config_dir: &'a Path,
     pub settings: &'a VanoraSettings,
     pub cli_plugins: &'a [PathBuf],
+    pub workspace_trusted: bool,
     pub trust_project: bool,
 }
 
@@ -45,6 +46,7 @@ impl<'a> From<&PluginLoadConfig<'a>> for DiscoveryConfig<'a> {
             user_config_dir: config.user_config_dir,
             settings: config.settings,
             cli_plugins: config.cli_plugins,
+            workspace_trusted: config.workspace_trusted,
             trust_project: config.trust_project,
         }
     }
@@ -85,17 +87,19 @@ fn discover_with_diagnostics(
             );
         }
     }
-    add_project_plugins(
-        config.workspace,
-        if config.settings.plugins_from_project {
-            paths
-        } else {
-            &[]
-        },
-        &mut plugins,
-        &mut names,
-        report,
-    );
+    if config.workspace_trusted {
+        add_project_plugins(
+            config.workspace,
+            if config.settings.plugins_from_project {
+                paths
+            } else {
+                &[]
+            },
+            &mut plugins,
+            &mut names,
+            report,
+        );
+    }
     add_directory(
         &config.user_config_dir.join("plugins"),
         PluginSource::Global,
@@ -522,6 +526,7 @@ mod tests {
             user_config_dir: user.path(),
             settings: &settings,
             cli_plugins: &[],
+            workspace_trusted: true,
             trust_project: false,
         };
         let (entries, errors) = discover_tui_plugins(&config);
@@ -573,6 +578,7 @@ mod tests {
             user_config_dir: user.path(),
             settings: &VanoraSettings::default(),
             cli_plugins: &[package],
+            workspace_trusted: true,
             trust_project: false,
         });
         assert!(entries.is_empty());
@@ -602,6 +608,7 @@ mod tests {
             user_config_dir: user.path(),
             settings: &settings_value,
             cli_plugins: std::slice::from_ref(&cli_plugin),
+            workspace_trusted: true,
             trust_project: false,
         };
         let discovered = discover(&config);
@@ -673,6 +680,7 @@ mod tests {
             user_config_dir: user.path(),
             settings: &settings,
             cli_plugins: &[],
+            workspace_trusted: true,
             trust_project: false,
         };
         let plugins = discover(&config);
@@ -739,6 +747,7 @@ mod tests {
             user_config_dir: user.path(),
             settings: &trusted,
             cli_plugins: &[],
+            workspace_trusted: true,
             trust_project: false,
         };
         let discovered = discover(&config);
@@ -773,6 +782,7 @@ mod tests {
             user_config_dir: user.path(),
             settings: &trusted,
             cli_plugins: &[],
+            workspace_trusted: true,
             trust_project: false,
         };
         let discovered = discover(&config);

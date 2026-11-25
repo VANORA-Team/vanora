@@ -28,14 +28,20 @@ impl Catalog {
         workspace: &Path,
         user_config_dir: &Path,
         cli_plugins: &[PathBuf],
+        workspace_trusted: bool,
         trust_project: bool,
     ) -> (Arc<Self>, Vec<String>) {
-        let settings = VanoraSettings::load(workspace, user_config_dir);
+        let settings = if workspace_trusted {
+            VanoraSettings::read_for_workspace(workspace, user_config_dir)
+        } else {
+            VanoraSettings::read_for_user(user_config_dir)
+        };
         let (entries, errors) = discover_tui_plugins(&PluginLoadConfig {
             workspace,
             user_config_dir,
             settings: &settings,
             cli_plugins,
+            workspace_trusted,
             trust_project,
         });
         let mut diagnostics: Vec<_> = errors.into_iter().map(|error| error.to_string()).collect();

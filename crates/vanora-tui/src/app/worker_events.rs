@@ -27,11 +27,28 @@ impl App {
                 }
             }
             UiEvent::TuiPluginResult(result) => tui_plugins::deliver(self, *result),
+            UiEvent::LocalWorkspaceTrustRequired { workspace, answer } => {
+                self.cancel_prompt_autocomplete();
+                self.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt {
+                    workspace,
+                    answer,
+                    selected: 1,
+                });
+            }
             // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
             UiEvent::TabResumed { .. } => {}
             UiEvent::RemoteTabReady { .. }
             | UiEvent::HostTabOpened { .. }
             | UiEvent::LanPairingFinished { .. } => {}
+            UiEvent::HostWorkspaceBrowsed { name, path, result } => {
+                crate::hosts::finish_workspace_browse(self, name, path, result);
+            }
+            UiEvent::HostWorkspaceTrustChanged { decision, result } => {
+                crate::hosts::finish_workspace_trust(self, decision, result);
+            }
+            UiEvent::RemoteTabWorkspaceReview(pending) => {
+                crate::hosts::review_pending_workspace(self, pending);
+            }
             UiEvent::LanInvitationCreated(result) => hosts::finish_hosting(self, result),
             UiEvent::BranchedTabReady { .. } => {}
             UiEvent::PromptAutocompleteResults {

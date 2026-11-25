@@ -120,6 +120,10 @@ pub(crate) struct Args {
     #[arg(long, conflicts_with = "session")]
     pub(crate) new_session: bool,
 
+    /// Select an absolute directory on the remote Core.
+    #[arg(long = "workspace", value_name = "PATH", conflicts_with = "session")]
+    pub(crate) remote_workspace: Option<String>,
+
     /// Working directory exposed to file tools and used for shell commands.
     /// Defaults to the current directory. Resumed sessions use their recorded
     /// working directory unless this flag is supplied.

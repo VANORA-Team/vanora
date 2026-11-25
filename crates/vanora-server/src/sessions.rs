@@ -14,6 +14,7 @@ use tokio::{
 };
 use uuid::Uuid;
 use vanora_core::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
+use vanora_core::workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,
     ImageContent, InteractionRequest, ModelConfig, ModelRecord, ModelSpeed, PromptTemplates,
@@ -41,7 +42,7 @@ use crate::active_bash;
 use crate::session_worker::run_worker;
 
 use anyhow::Context;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 const EVENT_CAPACITY: usize = 256;
 const EVENT_JOURNAL_CAPACITY: usize = 256;
@@ -1003,6 +1004,7 @@ pub struct SessionManager {
     session_defaults: SessionDefaults,
     settings: Arc<VanoraSettings>,
     workspace_resource_options: WorkspaceResourceOptions,
+    workspace_gate: Arc<AsyncMutex<()>>,
 }
 
 fn user_data_directory() -> PathBuf {
@@ -1057,16 +1059,23 @@ impl SessionManager {
     pub fn with_prompt_resources_at(
         store: SessionStore,
         database_directory: PathBuf,
-        config: RunConfig,
+        mut config: RunConfig,
         prompt_templates: Arc<PromptTemplates>,
         skills: Arc<SkillCatalog>,
     ) -> Self {
+        if let Ok(workspace) = resolve_workspace(&config.tool_dir) {
+            config.tool_dir = workspace;
+        }
         let user_config_dir = config
             .agent_user_dir
             .parent()
             .map(PathBuf::from)
             .unwrap_or_else(user_data_directory);
-        let settings = Arc::new(VanoraSettings::load(&config.tool_dir, &user_config_dir));
+        let settings = Arc::new(if config.workspace_trusted {
+            VanoraSettings::load(&config.tool_dir, &user_config_dir)
+        } else {
+            VanoraSettings::load_user(&user_config_dir)
+        });
         Self {
             supervisor: SessionSupervisor::with_rpc_request_store(
                 database_directory.join("rpc-requests.sqlite"),
@@ -1080,6 +1089,7 @@ impl SessionManager {
             session_defaults: SessionDefaults::default(),
             settings,
             workspace_resource_options: WorkspaceResourceOptions::new(user_config_dir),
+            workspace_gate: Arc::new(AsyncMutex::new(())),
         }
     }
 
@@ -1107,16 +1117,89 @@ impl SessionManager {
             .join("settings.json")
     }
 
+    pub(crate) fn default_workspace(&self) -> &Path {
+        &self.config.tool_dir
+    }
+
+    pub(crate) fn workspace_trust_store(&self) -> WorkspaceTrustStore {
+        WorkspaceTrustStore::new(self.workspace_resource_options.user_config_dir.clone())
+    }
+
+    pub(crate) async fn set_workspace_trust(
+        &self,
+        reviewed: &Path,
+        trusted: bool,
+    ) -> Result<Option<WorkspaceTrust>> {
+        let sessions = self.clone();
+        let reviewed = reviewed.to_owned();
+        // Keep the update and worker retirement together when the HTTP requester disconnects.
+        tokio::spawn(async move {
+            let _change = sessions.workspace_gate.lock().await;
+            let trust = sessions.workspace_trust_store();
+            let changed = tokio::task::spawn_blocking(move || {
+                let previous = trust.status(&reviewed)?;
+                // A redirected path must receive a new review.
+                if previous.workspace != reviewed {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                let updated = trust.set(&reviewed, trusted)?;
+                Ok(Some((previous, updated)))
+            })
+            .await
+            .context("join workspace trust write")??;
+            let Some((previous, updated)) = changed else {
+                return Ok(None);
+            };
+            let previously_trusted = previous.trusted.unwrap_or_else(|| {
+                sessions.config.workspace_trusted
+                    && same_workspace(sessions.default_workspace(), &updated.workspace)
+            });
+            if previously_trusted && !trusted {
+                for id in sessions.supervisor.session_ids() {
+                    let gate = sessions.supervisor.attach_gate(id);
+                    let _attach = gate.lock().await;
+                    if sessions.supervisor.get(id).is_some_and(|session| {
+                        same_workspace(
+                            session.session_reader.working_directory(),
+                            &updated.workspace,
+                        )
+                    }) {
+                        sessions.supervisor.stop_session(id).await;
+                    }
+                }
+            }
+            Ok(Some(updated))
+        })
+        .await
+        .context("join workspace trust update")?
+    }
+
+    async fn workspace_resources(
+        &self,
+        workspace: &Path,
+    ) -> Result<Option<WorkspaceSessionResources>> {
+        let decision = self.workspace_trust_store().status(workspace)?;
+        if same_workspace(self.default_workspace(), workspace)
+            && decision
+                .trusted
+                .is_none_or(|trusted| trusted == self.config.workspace_trusted)
+        {
+            // The startup workspace already has the CLI-selected resources.
+            Ok(None)
+        } else {
+            self.workspace_resource_options
+                .load_with_trust(workspace, decision.allows_project_resources())
+                .await
+                .map(Some)
+        }
+    }
+
     async fn scoped_workspace_resources(
         &self,
         snapshot: &vanora_core::SessionSnapshot,
     ) -> Result<Option<WorkspaceSessionResources>> {
-        match vanora_core::session_working_directory(snapshot) {
-            Some(cwd) if cwd != self.config.tool_dir => {
-                self.workspace_resource_options.load(&cwd).await.map(Some)
-            }
-            _ => Ok(None),
-        }
+        self.workspace_resources(snapshot.cwd().unwrap_or(self.default_workspace()))
+            .await
     }
 
     fn base_run_config(&self) -> RunConfig {
@@ -1135,18 +1218,22 @@ impl SessionManager {
         config
     }
 
-    async fn start_config(&self) -> Result<SessionStartConfig> {
-        let mut config = self.base_run_config();
-        let mut defaults = self.session_defaults;
+    async fn start_config(
+        &self,
+        mut config: RunConfig,
+        resources: Option<&WorkspaceSessionResources>,
+    ) -> Result<SessionStartConfig> {
+        let settings = resources.map_or(self.settings.as_ref(), |resources| {
+            resources.configure(&mut config);
+            resources.settings.as_ref()
+        });
+        let mut signed_in = false;
         if self.refresh_provider_auth {
             if vanora_core::is_signed_out_model(config.provider.id(), &config.model) {
-                if config.select_model_after_sign_in(&self.settings).await? {
-                    defaults = self
-                        .settings
-                        .session_defaults_for_model(config.provider.id(), &config.model);
+                if config.select_model_after_sign_in(settings).await? {
+                    signed_in = true;
                     if config.thinking_selection == ThinkingSelection::Unspecified {
-                        config.thinking_selection = self
-                            .settings
+                        config.thinking_selection = settings
                             .default_thinking_selection_for_model(
                                 config.provider.id(),
                                 &config.model,
@@ -1158,6 +1245,11 @@ impl SessionManager {
                 config.refresh_provider_auth().await?;
             }
         }
+        let defaults = if signed_in || resources.is_some() {
+            settings.session_defaults_for_model(config.provider.id(), &config.model)
+        } else {
+            self.session_defaults
+        };
         Ok(config.with_session_defaults(defaults))
     }
 
@@ -1192,7 +1284,7 @@ impl SessionManager {
         let config = self
             .base_run_config()
             .with_session_defaults(self.session_defaults);
-        self.start_worker(SessionId::new(), None, config)
+        self.start_worker(SessionId::new(), None, config, None)
     }
 
     /// Start a live session at a new or reserved ID, optionally recording its parent.
@@ -1201,7 +1293,44 @@ impl SessionManager {
         session_id: SessionId,
         parent_session: Option<&str>,
     ) -> Result<SessionHandle> {
-        self.start_worker(session_id, parent_session, self.start_config().await?)
+        self.create_workspace_session_with_parent(
+            session_id,
+            self.default_workspace(),
+            parent_session,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_workspace_session(
+        &self,
+        session_id: SessionId,
+        workspace: &Path,
+    ) -> Result<SessionHandle> {
+        self.create_workspace_session_with_parent(session_id, workspace, None)
+            .await
+    }
+
+    pub(crate) async fn create_workspace_session_with_parent(
+        &self,
+        session_id: SessionId,
+        workspace: &Path,
+        parent_session: Option<&str>,
+    ) -> Result<SessionHandle> {
+        let _change = self.workspace_gate.lock().await;
+        let resources = self.workspace_resources(workspace).await?;
+        let config = self
+            .start_config(self.workspace_run_config(workspace), resources.as_ref())
+            .await?;
+        self.start_worker(session_id, parent_session, config, resources)
+    }
+
+    fn workspace_run_config(&self, workspace: &Path) -> RunConfig {
+        let mut config = self.base_run_config();
+        if workspace != config.tool_dir {
+            config.tool_dir = workspace.to_path_buf();
+            config.agent_project_dir = workspace.join(".vanora/agents");
+        }
+        config
     }
 
     fn start_worker(
@@ -1209,6 +1338,7 @@ impl SessionManager {
         session_id: SessionId,
         parent_session: Option<&str>,
         config: SessionStartConfig,
+        resources: Option<WorkspaceSessionResources>,
     ) -> Result<SessionHandle> {
         self.supervisor.ensure_rpc_request_store()?;
         let agent = AgentSession::create_with_parent_and_id(
@@ -1217,7 +1347,10 @@ impl SessionManager {
             parent_session,
             session_id,
         )?;
-        self.register(agent)
+        match resources {
+            Some(resources) => self.register_worker(agent, true, Some(resources)),
+            None => self.register(agent),
+        }
     }
 
     /// Save validated history under the same ID without starting a worker.
@@ -1292,6 +1425,7 @@ impl SessionManager {
         target_session_id: Option<SessionId>,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
+        let _change = self.workspace_gate.lock().await;
         let attach_gate = self.supervisor.attach_gate(source_id);
         let _attach = attach_gate.lock().await;
         if self
@@ -1335,7 +1469,7 @@ impl SessionManager {
             .map_err(ForkSessionError::Failed)?;
         let mut base = self.base_run_config();
         if let Some(resources) = &resources {
-            base.mcp = resources.mcp.clone();
+            resources.configure(&mut base);
         }
         let (config, initial_entry) = vanora_core::prepare_session_fork_with_auth(
             &base,
@@ -1399,6 +1533,36 @@ impl SessionManager {
         &self,
         archived_only: bool,
     ) -> Result<Vec<SessionListItem>> {
+        self.session_summaries_filtered(archived_only, None)
+    }
+
+    pub(crate) fn workspace_session_summaries(
+        &self,
+        workspace: &Path,
+    ) -> Result<Vec<SessionListItem>> {
+        self.session_summaries_filtered(false, Some(workspace))
+    }
+
+    pub(crate) fn session_workspace(&self, session_id: SessionId) -> Result<PathBuf> {
+        if self.archived_at(session_id)?.is_some() {
+            return Err(SessionAccessError::Archived(session_id).into());
+        }
+        if let Some(handle) = self.supervisor.get(session_id) {
+            return Ok(handle.session_reader.working_directory().to_path_buf());
+        }
+        let summary = self.store.session_summary(session_id)?;
+        let path = summary
+            .cwd
+            .as_deref()
+            .map_or(self.default_workspace(), Path::new);
+        resolve_workspace(path)
+    }
+
+    fn session_summaries_filtered(
+        &self,
+        archived_only: bool,
+        workspace: Option<&Path>,
+    ) -> Result<Vec<SessionListItem>> {
         let archived = self.runtime_store()?.archived_sessions()?;
         let mut summaries = Vec::new();
         for session_id in self.store.list_session_ids()? {
@@ -1408,7 +1572,7 @@ impl SessionManager {
             }
             // A summary validates the session like a load but skips entry
             // payloads, so listing long sessions stays cheap.
-            if let Some(summary) = self.read_list_summary(session_id, archived_at_ms) {
+            if let Some(summary) = self.read_list_summary(session_id, archived_at_ms, workspace) {
                 summaries.push(summary);
             }
         }
@@ -1435,7 +1599,7 @@ impl SessionManager {
     ) -> Result<Vec<SessionListItem>> {
         let mut summaries = Vec::new();
         for session_id in session_ids {
-            let summary = self.read_list_summary(session_id, None);
+            let summary = self.read_list_summary(session_id, None, None);
             if self.archived_at(session_id)?.is_none()
                 && let Some(mut summary) = summary
             {
@@ -1451,9 +1615,18 @@ impl SessionManager {
         &self,
         session_id: SessionId,
         archived_at_ms: Option<u64>,
+        workspace: Option<&Path>,
     ) -> Option<SessionListItem> {
         match self.store.session_summary(session_id) {
-            Ok(summary) => Some(session_list_item(summary, archived_at_ms)),
+            Ok(summary) => {
+                let cwd = summary
+                    .cwd
+                    .as_deref()
+                    .map_or(self.default_workspace(), Path::new);
+                workspace
+                    .is_none_or(|workspace| same_workspace(cwd, workspace))
+                    .then(|| session_list_item(summary, archived_at_ms))
+            }
             Err(error) => {
                 eprintln!(
                     "vanora: skip unreadable session {session_id} in session list: {error:#}"
@@ -1632,6 +1805,7 @@ impl SessionManager {
         session_id: SessionId,
         config_override: Option<RunConfig>,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        let _change = self.workspace_gate.lock().await;
         // Archive, restore, and opening an existing worker share this gate.
         let attach_gate = self.supervisor.attach_gate(session_id);
         let _attach = attach_gate.lock().await;
@@ -1673,7 +1847,7 @@ impl SessionManager {
             }
         };
         if let Some(resources) = &resources {
-            config.mcp = resources.mcp.clone();
+            resources.configure(&mut config);
         }
         let agent = AgentSession::resume(config, self.store.clone(), session_id)
             .map_err(SessionAccessError::Failed)?;
@@ -1685,6 +1859,14 @@ impl SessionManager {
                 .ok_or(SessionAccessError::Failed(error)),
         }
     }
+}
+
+fn same_workspace(path: &Path, workspace: &Path) -> bool {
+    path == workspace
+        || resolve_workspace(path).is_ok_and(|path| {
+            path == workspace
+                || resolve_workspace(workspace).is_ok_and(|workspace| workspace == path)
+        })
 }
 
 fn session_list_item(

@@ -7,7 +7,7 @@
 use std::{
     collections::BTreeMap,
     io::{self, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::Result;
@@ -18,6 +18,68 @@ use crossterm::{
     style::Print,
     terminal::{self, Clear, ClearType},
 };
+use ratatui::text::Line;
+
+pub(crate) struct WorkspaceTrustPrompt {
+    pub(crate) workspace: PathBuf,
+    pub(crate) answer: tokio::sync::oneshot::Sender<bool>,
+    pub(crate) selected: usize,
+}
+
+pub(crate) fn handle_workspace_key(app: &mut super::App, key: KeyEvent) -> bool {
+    let Some(mut prompt) = app.local_workspace_trust.take() else {
+        return false;
+    };
+    let answer = match prompt_key(key) {
+        Some(PromptKey::MoveUp) => {
+            prompt.selected = 0;
+            None
+        }
+        Some(PromptKey::MoveDown) => {
+            prompt.selected = 1;
+            None
+        }
+        Some(PromptKey::Accept) => Some(prompt.selected == 0),
+        Some(PromptKey::Trust) => Some(true),
+        Some(PromptKey::Skip) => Some(false),
+        None => None,
+    };
+    match answer {
+        Some(trust) => {
+            let _ = prompt.answer.send(trust);
+        }
+        None => app.local_workspace_trust = Some(prompt),
+    }
+    true
+}
+
+pub(crate) fn render_workspace_prompt(app: &super::App, width: u16) -> Vec<Line<'static>> {
+    let Some(prompt) = app.local_workspace_trust.as_ref() else {
+        return Vec::new();
+    };
+    let terminal_width = usize::from(width.max(1));
+    let path = super::sanitize_terminal_text(&prompt.workspace.to_string_lossy());
+    let mut lines = vec![
+        Line::styled("Open local workspace", super::theme::fg("accent")),
+        Line::raw(super::widgets::text::clip_text(&path, terminal_width)),
+    ];
+    for (index, label) in ["Trust workspace", "Open in restricted mode"]
+        .into_iter()
+        .enumerate()
+    {
+        let marker = if index == prompt.selected {
+            "› "
+        } else {
+            "  "
+        };
+        lines.push(Line::raw(format!("{marker}{label}")));
+    }
+    lines.push(Line::styled(
+        "↑/↓ select · Enter confirm",
+        super::theme::fg("dim"),
+    ));
+    lines
+}
 
 /// Project plugins whose trusted hash is missing or does not match the
 /// current contents of `<workspace>/.vanora/plugins`.
@@ -83,6 +145,69 @@ pub(crate) fn prompt(entries: &[(String, String)]) -> io::Result<TrustPromptChoi
     prompt_when(entries, || {
         io::stdout().is_terminal() && io::stdin().is_terminal()
     })
+}
+
+/// Ask before startup applies any settings from a workspace.
+pub(crate) fn prompt_workspace(workspace: &Path) -> io::Result<bool> {
+    let mut stdout = io::stdout();
+    writeln!(
+        stdout,
+        "Open workspace {}",
+        super::sanitize_terminal_text(&workspace.to_string_lossy())
+    )?;
+    writeln!(
+        stdout,
+        "Trust this workspace to load its project settings and instructions?"
+    )?;
+    writeln!(
+        stdout,
+        "[y] Trust workspace  [n/Enter] Open in restricted mode"
+    )?;
+    stdout.flush()?;
+    let mut choice = String::new();
+    io::stdin().read_line(&mut choice)?;
+    Ok(matches!(
+        choice.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+pub(crate) fn workspace_trust_action(tab: &mut super::Tab, argument: &str) {
+    let result = (|| -> Result<_> {
+        let resources = tab
+            .local_resources
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the working directory is unavailable"))?;
+        let store =
+            vanora_core::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?);
+        let current = resources.workspace_trusted;
+        let status = match argument.trim() {
+            "" | "status" => store.status(&resources.directory)?,
+            "trust" => store.set(&resources.directory, true)?,
+            "restrict" => store.set(&resources.directory, false)?,
+            _ => anyhow::bail!("use /workspace-trust status, trust, or restrict"),
+        };
+        let label = if status.allows_project_resources() {
+            "Trusted workspace"
+        } else {
+            "Restricted workspace"
+        };
+        let workspace = super::sanitize_terminal_text(&status.workspace.to_string_lossy());
+        let suffix = if current != status.allows_project_resources() {
+            " · Reopen the session to apply the decision"
+        } else {
+            ""
+        };
+        Ok(format!("{label} · {workspace}{suffix}"))
+    })();
+    let status = result.unwrap_or_else(|error| {
+        super::sanitize_terminal_text(&format!("Workspace trust · {error:#}"))
+    });
+    if !argument.trim().is_empty() || tab.app.status != status {
+        tab.app
+            .set_flash(status.clone(), std::time::Duration::from_secs(5));
+    }
+    tab.app.status = status;
 }
 
 fn prompt_when(

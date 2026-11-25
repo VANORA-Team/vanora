@@ -394,8 +394,8 @@ use SuggestDuring::{Both, Running};
 pub(crate) static COMMANDS: &[SlashCommand] = &[
     Command::new(
         "host",
-        "Open a named Vanora host",
-        "[name]",
+        "Open a workspace on a named Vanora Host",
+        "[name [path]]",
         Handler::ImmediateWithArgument(|name| Action::OpenHost(name.to_owned())),
     )
     .arguments(Dynamic(|prefix, items| {
@@ -608,7 +608,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                         tab.app.status = IMPORT_LOADING_STATUS.to_owned();
                         remote.request_tab(
                             RemoteTabTarget::Import(PathBuf::from(path)),
-                            tab.id,
+                            tab,
                             ctx.next_tab_id,
                             ctx.event_tx,
                         );
@@ -707,7 +707,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             let tab = &mut ctx.tabs[ctx.active_tab];
             let source = match ctx.mode {
                 SessionMode::Local(local) => ResumeListSource::Local(&local.settings.store),
-                SessionMode::Remote(remote) => ResumeListSource::Remote(&remote.client),
+                SessionMode::Remote(remote) => {
+                    ResumeListSource::Remote(&remote.client, tab.remote_workspace.as_deref())
+                }
             };
             handle_tui_resume_command(
                 &mut tab.app,
@@ -908,6 +910,24 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             }
         }),
     )
+    .requires_host_access(),
+    Command::new(
+        "workspace-trust",
+        "View or change the selected working directory's trust",
+        "[status|trust|restrict]",
+        Session(|ctx, prompt, argument| {
+            let tab = &mut ctx.tabs[ctx.active_tab];
+            match ctx.mode {
+                SessionMode::Local(_) => trust_prompt::workspace_trust_action(tab, argument),
+                SessionMode::Remote(remote) => {
+                    hosts::remote_workspace_trust_action(tab, remote, argument, ctx.event_tx);
+                }
+            }
+            clear_submitted_command(&mut tab.app, prompt);
+            true
+        }),
+    )
+    .arguments(Values(&["status", "trust", "restrict"]))
     .requires_host_access(),
     Command::new(
         "usage",

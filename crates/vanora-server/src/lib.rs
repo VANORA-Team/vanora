@@ -25,6 +25,7 @@ mod session_worker;
 mod sessions;
 mod store_thread;
 mod sync;
+mod workspace;
 
 pub use durable::{
     AGENT_TASK_KIND, DurableManager, DurableSubmission, DurableTaskKind, WAIT_FOR_SIGNAL_TASK_KIND,

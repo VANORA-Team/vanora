@@ -120,6 +120,9 @@ async fn restored_and_forked_sessions_use_their_own_workspace_commands() {
     let store = SessionStore::project(&startup);
     let mut config = test_config(&startup, "chat-latest", ThinkingSelection::Unspecified);
     config.agent_user_dir = root.path().join("user/agents");
+    let trust = vanora_core::workspace_trust::WorkspaceTrustStore::new(root.path().join("user"));
+    trust.set(&startup, true).expect("trust startup directory");
+    trust.set(&workspace, true).expect("trust scoped workspace");
     let manager = SessionManager::new(store.clone(), config);
     let startup_id = common::saved_session(&store, &startup, "chat-latest");
     let id = common::saved_session(&store, &workspace, "chat-latest");

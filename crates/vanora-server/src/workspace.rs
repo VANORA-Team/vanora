@@ -1,0 +1,256 @@
+//! Host-authorized directory selection and workspace session routes.
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+use axum::{
+    Json,
+    extract::{Path as RoutePath, Query, State},
+    http::{HeaderMap, StatusCode},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use vanora_core::{
+    SessionError, SessionId,
+    workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace},
+};
+use vanora_protocol::{
+    PROTOCOL_VERSION,
+    workspace::{
+        HostWorkspace, HostWorkspaceDirectory, WorkspacePathRequest, WorkspaceTrustStatus,
+        WorkspaceTrustUpdate,
+    },
+};
+
+use crate::{
+    ServerState, SessionAccessError,
+    access::authorize_host_session,
+    http::{created_session_response, parse_session_id},
+};
+
+const MAX_DIRECTORY_ENTRIES: usize = 500;
+
+#[derive(Deserialize)]
+pub(crate) struct BrowseQuery {
+    path: Option<String>,
+}
+
+pub(crate) async fn browse(
+    State(state): State<ServerState>,
+    Query(query): Query<BrowseQuery>,
+    headers: HeaderMap,
+) -> Result<Json<HostWorkspace>, StatusCode> {
+    authorize_host_session(&headers, &state)?;
+    let path = query
+        .path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| state.sessions.default_workspace().to_path_buf());
+    let store = state.sessions.workspace_trust_store();
+    blocking(move || read_directory(&store, &path))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn create(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<WorkspacePathRequest>,
+) -> Result<Json<HostWorkspace>, StatusCode> {
+    authorize_host_session(&headers, &state)?;
+    let store = state.sessions.workspace_trust_store();
+    blocking(move || {
+        let path = Path::new(&request.path);
+        check_absolute_path(path)?;
+        fs::create_dir_all(path).map_err(path_io_error)?;
+        read_directory(&store, path)
+    })
+    .await
+    .map(Json)
+}
+
+pub(crate) async fn trust_status(
+    State(state): State<ServerState>,
+    Query(query): Query<WorkspacePathRequest>,
+    headers: HeaderMap,
+) -> Result<Json<WorkspaceTrustStatus>, StatusCode> {
+    authorize_host_session(&headers, &state)?;
+    let store = state.sessions.workspace_trust_store();
+    blocking(move || read_trust(&store, Path::new(&query.path)).and_then(trust_response))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn set_trust(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(update): Json<WorkspaceTrustUpdate>,
+) -> Result<Json<WorkspaceTrustStatus>, StatusCode> {
+    authorize_host_session(&headers, &state)?;
+    let path = Path::new(&update.path);
+    check_absolute_path(path)?;
+    state
+        .sessions
+        .set_workspace_trust(path, update.trusted)
+        .await
+        .map_err(internal_error)?
+        .map(trust_response)
+        .transpose()?
+        .map(Json)
+        .ok_or(StatusCode::CONFLICT)
+}
+
+pub(crate) async fn session_workspace(
+    State(state): State<ServerState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<WorkspaceTrustStatus>, StatusCode> {
+    authorize_host_session(&headers, &state)?;
+    let id = parse_session_id(&id)?;
+    let sessions = state.sessions;
+    blocking(move || {
+        let workspace = sessions.session_workspace(id).map_err(|error| {
+            if matches!(
+                error.downcast_ref::<SessionError>(),
+                Some(SessionError::SessionNotFound(_))
+            ) {
+                StatusCode::NOT_FOUND
+            } else if matches!(
+                error.downcast_ref::<SessionAccessError>(),
+                Some(SessionAccessError::Archived(_))
+            ) {
+                StatusCode::CONFLICT
+            } else {
+                internal_error(error)
+            }
+        })?;
+        read_trust(&sessions.workspace_trust_store(), &workspace).and_then(trust_response)
+    })
+    .await
+    .map(Json)
+}
+
+pub(crate) async fn list_sessions(
+    State(state): State<ServerState>,
+    Query(query): Query<WorkspacePathRequest>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize_host_session(&headers, &state)?;
+    let summaries = blocking(move || {
+        let path = canonical_directory(Path::new(&query.path))?;
+        state
+            .sessions
+            .workspace_session_summaries(&path)
+            .map_err(internal_error)
+    })
+    .await?;
+    let ids = summaries
+        .iter()
+        .map(|item| &item.session_id)
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sessions": ids,
+        "sessionSummaries": summaries,
+    })))
+}
+
+pub(crate) async fn create_session(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<WorkspacePathRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    authorize_host_session(&headers, &state)?;
+    let path = blocking(move || canonical_directory(Path::new(&request.path))).await?;
+    let session = state
+        .sessions
+        .create_workspace_session(SessionId::new(), &path)
+        .await
+        .map_err(internal_error)?;
+    Ok(created_session_response(session.session_id()))
+}
+
+fn check_absolute_path(path: &Path) -> Result<(), StatusCode> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(StatusCode::BAD_REQUEST)
+    }
+}
+
+fn canonical_directory(path: &Path) -> Result<std::path::PathBuf, StatusCode> {
+    check_absolute_path(path)?;
+    resolve_workspace(path).map_err(|error| {
+        error
+            .downcast::<std::io::Error>()
+            .map_or(StatusCode::BAD_REQUEST, path_io_error)
+    })
+}
+
+fn path_string(path: &Path) -> Result<String, StatusCode> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)
+}
+
+fn read_trust(store: &WorkspaceTrustStore, path: &Path) -> Result<WorkspaceTrust, StatusCode> {
+    let path = canonical_directory(path)?;
+    store.status(&path).map_err(internal_error)
+}
+
+fn trust_response(trust: WorkspaceTrust) -> Result<WorkspaceTrustStatus, StatusCode> {
+    Ok(WorkspaceTrustStatus {
+        path: path_string(&trust.workspace)?,
+        trusted: trust.trusted,
+    })
+}
+
+fn read_directory(store: &WorkspaceTrustStore, path: &Path) -> Result<HostWorkspace, StatusCode> {
+    let trust = read_trust(store, path)?;
+    let path = trust.workspace;
+    let mut directories = BTreeMap::new();
+    for entry in fs::read_dir(&path)
+        .map_err(path_io_error)?
+        .filter_map(Result::ok)
+    {
+        let child = entry.path();
+        if child.is_dir()
+            && let (Some(name), Ok(path)) =
+                (entry.file_name().into_string().ok(), path_string(&child))
+        {
+            directories.insert(name.clone(), HostWorkspaceDirectory { name, path });
+            // Keep the first page in sorted order even when the filesystem enumerates randomly.
+            if directories.len() > MAX_DIRECTORY_ENTRIES {
+                directories.pop_last();
+            }
+        }
+    }
+    Ok(HostWorkspace {
+        path: path_string(&path)?,
+        parent: path.parent().map(path_string).transpose()?,
+        directories: directories.into_values().collect(),
+        trusted: trust.trusted,
+    })
+}
+
+fn internal_error(error: anyhow::Error) -> StatusCode {
+    eprintln!("vanora: remote workspace operation: {error:#}");
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+fn path_io_error(error: std::io::Error) -> StatusCode {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        std::io::ErrorKind::AlreadyExists
+        | std::io::ErrorKind::InvalidInput
+        | std::io::ErrorKind::NotADirectory => StatusCode::BAD_REQUEST,
+        _ => internal_error(error.into()),
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, StatusCode> + Send + 'static,
+) -> Result<T, StatusCode> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| internal_error(error.into()))?
+}

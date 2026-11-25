@@ -322,23 +322,82 @@ async fn run_with_args(
         if remote.access.is_view_only() && !prompt.trim().is_empty() {
             bail!("view-only session grants cannot submit a startup prompt");
         }
+        let workspace = if args.remote_workspace.is_some()
+            || (args.host.is_some()
+                && args.session.is_none()
+                && remote.access.session_id().is_none())
+        {
+            match remote
+                .client
+                .host_workspace(args.remote_workspace.as_deref())
+                .await
+            {
+                Ok(workspace) => {
+                    remote_access::review_startup_workspace(
+                        &remote.client,
+                        args.host.as_deref(),
+                        vanora_protocol::workspace::WorkspaceTrustStatus {
+                            path: workspace.path.clone(),
+                            trusted: workspace.trusted,
+                        },
+                    )
+                    .await?;
+                    Some(workspace.path)
+                }
+                Err(error)
+                    if args.remote_workspace.is_none()
+                        && error
+                            .downcast_ref::<vanora_client::RemoteServerHttpError>()
+                            .is_some_and(|error| error.status() == 404) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let session_id = choose_remote_session(
             &remote.client,
             &remote.access,
             args.session.as_deref(),
             args.new_session,
+            workspace.as_deref(),
         )
         .await?;
+        if workspace.is_none()
+            && let Some(workspace) = remote.workspace_for_session(&session_id).await?
+        {
+            remote_access::review_startup_workspace(
+                &remote.client,
+                args.host.as_deref(),
+                workspace,
+            )
+            .await?;
+        }
         let tab = remote.open_tab(1, &session_id, event_tx.clone()).await?;
         (SessionMode::Remote(Box::new(remote)), tab, None, Vec::new())
     } else {
-        if args.server_token.is_some() || args.session.is_some() || args.new_session {
-            bail!("--server-token, --session, and --new-session require --server or --host");
+        if args.server_token.is_some()
+            || args.session.is_some()
+            || args.new_session
+            || args.remote_workspace.is_some()
+        {
+            bail!(
+                "--server-token, --session, --new-session, and --workspace require --server or --host"
+            );
         }
         let explicit_tool_dir = args.tool_dir_is_explicit();
         let mut tool_dir = args.tool_dir();
         let user_config_dir = user_config_dir()?;
-        let mut vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
+        let workspace_trust =
+            vanora_core::workspace_trust::WorkspaceTrustStore::new(&user_config_dir);
+        let mut trust = workspace_trust.status(&tool_dir)?;
+        let mut vanora_settings = if trust.allows_project_resources() {
+            VanoraSettings::load(&trust.workspace, &user_config_dir)
+        } else {
+            VanoraSettings::load_user(&user_config_dir)
+        };
         let store = vanora_settings
             .session_store()
             .context("locate the session store")?;
@@ -354,11 +413,32 @@ async fn run_with_args(
             {
                 tool_dir = cwd;
                 args.tool_dir = Some(tool_dir.clone());
-                vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
+                trust = workspace_trust.status(&tool_dir)?;
             }
             restore_session_model_selection(&mut args, &snapshot)?;
             resumed_snapshot = Some((id, snapshot));
         }
+        if interactive && trust.trusted.is_none() {
+            trust = workspace_trust.set(
+                &trust.workspace,
+                trust_prompt::prompt_workspace(&trust.workspace)?,
+            )?;
+        }
+        let workspace_trusted = trust.allows_project_resources();
+        tool_dir = trust.workspace;
+        args.tool_dir = Some(tool_dir.clone());
+        vanora_settings = if workspace_trusted {
+            VanoraSettings::load(&tool_dir, &user_config_dir)
+        } else {
+            VanoraSettings::load_user(&user_config_dir)
+        };
+        let store = if resumed_snapshot.is_some() {
+            store
+        } else {
+            vanora_settings
+                .session_store()
+                .context("locate the session store")?
+        };
         // Resolve project plugin trust before any tab loads plugins. This runs
         // while the terminal is still on the normal screen, so an Ask prompt
         // can use plain stdout and temporary raw mode.
@@ -366,7 +446,7 @@ async fn run_with_args(
             preferences::current().default_project_trust,
             interactive,
             args.trust_project,
-            args.no_plugins,
+            args.no_plugins || !workspace_trusted,
         ) {
             ProjectTrustDecision::Trust => args.trust_project = true,
             ProjectTrustDecision::Skip => {}
@@ -606,6 +686,7 @@ async fn run_with_args(
                 user_config_dir: &user_config_dir,
                 settings: &vanora_settings,
                 cli_plugins: &args.plugins,
+                workspace_trusted,
                 trust_project: args.trust_project,
             };
             for error in load_plugins(&mut plugin_manager, &plugin_config).await {
@@ -613,7 +694,6 @@ async fn run_with_args(
             }
         }
         let plugin_manager = Arc::new(plugin_manager);
-        vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
         let mut settings_prompt_paths = vanora_settings.prompt_paths();
         let mut settings_skill_paths = vanora_settings.skill_paths();
         settings_prompt_paths.extend(
@@ -628,12 +708,15 @@ async fn run_with_args(
                 .into_iter()
                 .map(|(_, path)| path),
         );
-        let (prompt_templates, skills) = discover_prompt_resources(
-            &tool_dir,
-            &agent_user_dir,
-            &settings_prompt_paths,
-            &settings_skill_paths,
-        );
+        let (prompt_templates, skills) =
+            vanora_core::workspace_resources::discover_workspace_catalogs_with_trust(
+                workspace_trusted.then_some(tool_dir.as_path()),
+                agent_user_dir.parent(),
+                true,
+                true,
+                &settings_prompt_paths,
+                &settings_skill_paths,
+            );
         let scope_patterns = args
             .models
             .last()
@@ -661,7 +744,11 @@ async fn run_with_args(
             }
             resolved.models
         };
-        let mut mcp = vanora_core::McpConfig::load_for_project(&tool_dir)?;
+        let mut mcp = if workspace_trusted {
+            vanora_core::McpConfig::load_for_project(&tool_dir)?
+        } else {
+            vanora_core::McpConfig::load_default()?
+        };
         for (plugin, path) in plugin_manager.mcp_paths() {
             match vanora_core::McpConfig::load_from_path(&path) {
                 Ok(plugin_mcp) => {
@@ -733,6 +820,8 @@ async fn run_with_args(
                         .filter(|value| !value.is_empty())
                 }),
             tool_dir: tool_dir.clone(),
+            workspace_trusted,
+            plugins: plugin_manager,
             agent_user_dir,
             agent_project_dir: project_agent_dir,
             settings_skill_paths,
@@ -765,14 +854,10 @@ async fn run_with_args(
             .api
             .or_else(|| model_record.as_ref()?.api.parse::<ProviderApi>().ok())
             .or_else(|| provider.chat_apis().first().copied());
-        let (session, resumed_transcript, resumed_prompts) = match args.resume {
+        let (mut session, resumed_transcript, resumed_prompts) = match args.resume {
             Some(id) => {
                 let config = settings.run_config();
-                let session = if explicit_tool_dir {
-                    AgentSession::resume_with_tool_dir(config, store.clone(), id)?
-                } else {
-                    AgentSession::resume(config, store.clone(), id)?
-                };
+                let session = AgentSession::resume_with_tool_dir(config, store.clone(), id)?;
                 // A session picked from the history search lands on the picked match's entry.
                 let anchor = search
                     .as_ref()
@@ -795,6 +880,7 @@ async fn run_with_args(
             }
             None => (settings.create_session()?, None, Vec::new()),
         };
+        session.set_plugins(Arc::clone(&settings.plugins));
         let tab = Tab::new(NewTabParams {
             id: 1,
             session,
@@ -849,6 +935,9 @@ async fn run_with_args(
                     &tui_plugin_workspace,
                     config_dir,
                     &args.plugins,
+                    vanora_core::workspace_trust::WorkspaceTrustStore::new(config_dir)
+                        .status(&tui_plugin_workspace)
+                        .is_ok_and(|status| status.allows_project_resources()),
                     trust_project,
                 )
             },
@@ -963,9 +1052,16 @@ async fn run_with_args(
                 } else if let UiEvent::RemoteTabReady { result } = event {
                     place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
                 } else if let UiEvent::LanPairingFinished { result } = event {
-                    hosts.finish_pair(tab_id, result, &mut tabs, &mut next_tab_id, &event_tx);
-                } else if let UiEvent::HostTabOpened { name, result } = event {
-                    hosts.finish_open(name, tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
+                    hosts.finish_pair(tab_id, result, &mut tabs, &event_tx);
+                } else if let UiEvent::HostTabOpened { name, path, result } = event {
+                    hosts.finish_open(
+                        (name, path),
+                        tab_id,
+                        *result,
+                        &mut tabs,
+                        &mut active_tab,
+                        &event_tx,
+                    );
                 } else if let UiEvent::BranchedTabReady { result, .. } = event {
                     place_branched_tab(
                         &mut tabs,
@@ -1339,6 +1435,16 @@ async fn run_with_args(
                                 &event_tx,
                             )
                             .await;
+                        continue;
+                    }
+                    if let Action::HostWorkspace(action) = action {
+                        hosts.workspace_action(
+                            action,
+                            &mut tabs,
+                            &mut active_tab,
+                            &mut next_tab_id,
+                            &event_tx,
+                        );
                         continue;
                     }
                     if let Action::PairHost(link) = action {
@@ -1886,6 +1992,7 @@ async fn run_with_args(
                         Action::OpenResume => {
                             let tab = &tabs[active_tab];
                             let current_dir = tab.autocomplete_root.clone();
+                            let workspace = tab.remote_workspace.clone();
                             let session_id = tab
                                 .session_id
                                 .or_else(|| tab.remote_session_id.as_deref()?.parse().ok());
@@ -1897,9 +2004,10 @@ async fn run_with_args(
                                     SessionMode::Local(local) => {
                                         ResumeListSource::Local(&local.settings.store)
                                     }
-                                    SessionMode::Remote(remote) => {
-                                        ResumeListSource::Remote(&remote.client)
-                                    }
+                                    SessionMode::Remote(remote) => ResumeListSource::Remote(
+                                        &remote.client,
+                                        workspace.as_deref(),
+                                    ),
                                 },
                                 current_dir,
                                 session_id,
@@ -2759,6 +2867,7 @@ async fn run_with_args(
                             }
                         },
                         Action::OpenHost(_)
+                        | Action::HostWorkspace(_)
                         | Action::PairHost(_)
                         | Action::OpenRemote
                         | Action::HostOnLan
@@ -3264,9 +3373,9 @@ async fn run_with_args(
                     } else if let UiEvent::RemoteTabReady { result } = event {
                         place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
                     } else if let UiEvent::LanPairingFinished { result } = event {
-                        hosts.finish_pair(tab_id, result, &mut tabs, &mut next_tab_id, &event_tx);
-                    } else if let UiEvent::HostTabOpened { name, result } = event {
-                        hosts.finish_open(name, tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
+                        hosts.finish_pair(tab_id, result, &mut tabs, &event_tx);
+                    } else if let UiEvent::HostTabOpened { name, path, result } = event {
+                        hosts.finish_open((name, path), tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
                     } else if let UiEvent::BranchedTabReady { result, .. } = event {
                         place_branched_tab(
                             &mut tabs,

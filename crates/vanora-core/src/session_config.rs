@@ -234,6 +234,8 @@ pub struct RunConfig {
     /// Google Cloud location used by Google Vertex when using ADC.
     pub google_cloud_location: Option<String>,
     pub tool_dir: PathBuf,
+    /// Allow use of project-supplied resources from the selected workspace.
+    pub workspace_trusted: bool,
     /// Skip automatic AGENTS.md/CLAUDE.md instruction discovery.
     pub no_context_files: bool,
     /// Replace the default system prompt when present.
@@ -446,7 +448,11 @@ impl SubagentConfig {
             google_cloud_project: config.google_cloud_project.clone(),
             google_cloud_location: config.google_cloud_location.clone(),
             agent_user_dir: config.agent_user_dir.clone(),
-            agent_project_dir: config.agent_project_dir.clone(),
+            agent_project_dir: if config.workspace_trusted {
+                config.agent_project_dir.clone()
+            } else {
+                PathBuf::new()
+            },
             subagent_models: SubagentModels::default(),
             fork_messages: std::sync::Arc::new(Mutex::new(None)),
             request_options: config.request_options.clone(),

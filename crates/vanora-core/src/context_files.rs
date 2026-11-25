@@ -23,7 +23,7 @@ const CONTEXT_FILE_NAMES: &[&str] = &[
 
 /// Load the global instruction file followed by the closest applicable file
 /// from each directory between the filesystem root and the working directory.
-pub(crate) fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFile> {
+pub(crate) fn load_context_files(cwd: Option<&Path>, agent_dir: &Path) -> Vec<ContextFile> {
     let mut files = Vec::new();
     let mut seen = HashSet::new();
 
@@ -32,7 +32,10 @@ pub(crate) fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<Co
         files.push(file);
     }
 
-    let mut directories = cwd.ancestors().collect::<Vec<_>>();
+    let mut directories = cwd
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .collect::<Vec<_>>();
     directories.reverse();
     for directory in directories {
         let Some(file) = load_context_file(directory) else {

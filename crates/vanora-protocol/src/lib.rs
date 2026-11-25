@@ -35,6 +35,7 @@ pub mod durable;
 pub mod lan;
 pub mod provider_auth;
 pub mod session_search;
+pub mod workspace;
 
 /// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
 /// `protocolVersion` reject clients that do not understand session event

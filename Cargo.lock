@@ -4461,6 +4461,7 @@ dependencies = [
  "aws-smithy-types",
  "base64 0.22.1",
  "dunce",
+ "fs2",
  "futures-util",
  "globset",
  "google-cloud-auth",

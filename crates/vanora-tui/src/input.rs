@@ -26,6 +26,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.settings_picker.is_some()
         || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
+        || app.local_workspace_trust.is_some()
         || app.side_question_picker.is_some()
         || app.compact_confirm.is_some()
         || app.branch_picker.is_some()
@@ -3088,6 +3089,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             _ => {}
         }
         app.durable_panel = Some(panel);
+        return Action::None;
+    }
+
+    if trust_prompt::handle_workspace_key(app, key) {
         return Action::None;
     }
 

@@ -109,6 +109,7 @@ const WORKSPACE_INTERRUPTED: u8 = 3;
 pub(crate) struct IsolatedSubagentWorkspace {
     state: std::sync::Arc<WorkspaceState>,
     command_executor: std::sync::Arc<dyn ToolCommandExecutor>,
+    workspace_trusted: bool,
 }
 
 struct WorkspaceState {
@@ -228,6 +229,7 @@ impl IsolatedSubagentWorkspace {
                 lifecycle: std::sync::atomic::AtomicU8::new(WORKSPACE_ACTIVE),
             }),
             command_executor: guarded_executor,
+            workspace_trusted: workspace.workspace_trusted,
         })
     }
 
@@ -253,7 +255,7 @@ impl IsolatedSubagentWorkspace {
         })
         .await
         .context("resolve isolated subagent working directory")??;
-        let workspace = ToolWorkspace::local(&child_root)?;
+        let workspace = ToolWorkspace::local_with_trust(&child_root, self.workspace_trusted)?;
         Ok((child_root, workspace))
     }
 

@@ -848,7 +848,7 @@ fn request_session_picker(
 /// Where `/resume` lists sessions from: this machine's store or a server.
 pub(crate) enum ResumeListSource<'a> {
     Local(&'a SessionStore),
-    Remote(&'a RemoteServerClient),
+    Remote(&'a RemoteServerClient, Option<&'a str>),
 }
 
 pub(crate) fn handle_tui_resume_command(
@@ -887,9 +887,10 @@ pub(crate) fn handle_tui_resume_command(
             current_session,
             event_tx,
         ),
-        ResumeListSource::Remote(client) => request_remote_session_picker(
+        ResumeListSource::Remote(client, workspace) => request_remote_session_picker(
             tab_id,
             client.clone(),
+            workspace.map(str::to_owned),
             app.session_picker_request_id,
             current_session,
             event_tx,
@@ -903,42 +904,42 @@ pub(crate) fn handle_tui_resume_command(
 fn request_remote_session_picker(
     tab_id: usize,
     client: RemoteServerClient,
+    workspace: Option<String>,
     request_id: u64,
     current_session: Option<SessionId>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     let event_tx = event_tx.clone();
     tokio::spawn(async move {
-        let listed = client
-            .list_session_summaries()
-            .await
-            .map(|items| {
-                items
-                    .into_iter()
-                    .filter(|item| {
-                        item.archived_at_ms.is_none() && item.last_message_at_ms.is_some()
-                    })
-                    .filter_map(|item| {
-                        item.session_id
-                            .parse::<SessionId>()
-                            .ok()
-                            .map(|id| SessionPickerItem {
-                                id,
-                                name: session_title(
-                                    item.session_name.clone(),
-                                    item.first_message_preview,
-                                ),
-                                display_name: item.session_name,
-                                entries: item.entry_count,
-                                cwd: None,
-                                last_message_at_ms: item.last_message_at_ms,
-                                path: None,
-                                parent_session: item.parent_session,
-                            })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|error| format!("{error:#}"));
+        let listed = match workspace.as_deref() {
+            Some(path) => client.list_workspace_sessions(path).await,
+            None => client.list_session_summaries().await,
+        }
+        .map(|items| {
+            items
+                .into_iter()
+                .filter(|item| item.archived_at_ms.is_none() && item.last_message_at_ms.is_some())
+                .filter_map(|item| {
+                    item.session_id
+                        .parse::<SessionId>()
+                        .ok()
+                        .map(|id| SessionPickerItem {
+                            id,
+                            name: session_title(
+                                item.session_name.clone(),
+                                item.first_message_preview,
+                            ),
+                            display_name: item.session_name,
+                            entries: item.entry_count,
+                            cwd: None,
+                            last_message_at_ms: item.last_message_at_ms,
+                            path: None,
+                            parent_session: item.parent_session,
+                        })
+                })
+                .collect::<Vec<_>>()
+        })
+        .map_err(|error| format!("{error:#}"));
         let _ = event_tx.send((
             tab_id,
             UiEvent::SessionsLoaded {
@@ -2608,8 +2609,11 @@ pub(crate) fn prompt_paste_target_available(app: &App) -> bool {
 
 fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
     if let Some(picker) = &app.host_picker {
-        return matches!(picker, hosts::HostPicker::Invitation { .. })
-            .then_some(ClipboardPasteTarget::LanInvitation);
+        return matches!(
+            picker,
+            hosts::HostPicker::Invitation { .. } | hosts::HostPicker::WorkspacePath { .. }
+        )
+        .then_some(ClipboardPasteTarget::LanInvitation);
     }
     if app.is_view_only() {
         return None;
@@ -4703,6 +4707,7 @@ pub(crate) fn handle_tui_queue_mode_command(
     true
 }
 
+#[cfg(test)]
 pub(crate) fn discover_prompt_resources(
     tool_dir: &Path,
     agent_user_dir: &Path,
@@ -4721,14 +4726,23 @@ pub(crate) fn discover_prompt_resources(
 
 /// The resource groups the startup header lists. Each name list is sorted and deduplicated;
 /// callers cap what one line shows.
+#[cfg(test)]
 pub(crate) fn startup_resources(
     tool_dir: &Path,
     templates: &PromptTemplates,
     skills: &SkillCatalog,
 ) -> Vec<(String, Vec<String>)> {
+    startup_resources_with_trust(Some(tool_dir), templates, skills)
+}
+
+pub(crate) fn startup_resources_with_trust(
+    project_dir: Option<&Path>,
+    templates: &PromptTemplates,
+    skills: &SkillCatalog,
+) -> Vec<(String, Vec<String>)> {
     let context: Vec<String> = ["AGENTS.md", "CLAUDE.md"]
         .into_iter()
-        .filter(|name| tool_dir.join(name).is_file())
+        .filter(|name| project_dir.is_some_and(|dir| dir.join(name).is_file()))
         .map(str::to_owned)
         .collect();
     let skill_names: Vec<String> = skills.iter().map(|skill| skill.name.clone()).collect();
@@ -4842,23 +4856,36 @@ pub(crate) fn handle_tui_reload_command(
                 clear_submitted_command(app, prompt);
                 return true;
             };
-            let (templates, skills) = discover_prompt_resources(
-                &resources.directory,
-                &resources.agent_user_dir,
-                &resources.prompt_paths,
-                &resources.skill_paths,
-            );
+            let (templates, skills) =
+                vanora_core::workspace_resources::discover_workspace_catalogs_with_trust(
+                    resources
+                        .workspace_trusted
+                        .then_some(resources.directory.as_path()),
+                    resources.agent_user_dir.parent(),
+                    true,
+                    true,
+                    &resources.prompt_paths,
+                    &resources.skill_paths,
+                );
             let template_count = templates.commands().count();
             let skill_count = skills.iter().count();
             resources.templates = Arc::clone(&templates);
             resources.skills = Arc::clone(&skills);
             app.prompt_resource_items = resources.autocomplete_items(app.enable_skill_commands);
             let autocomplete_count = app.prompt_resource_items.len();
-            if resources.directory == local.settings.tool_dir {
+            if resources.directory == local.settings.tool_dir
+                && resources.workspace_trusted == local.settings.workspace_trusted
+            {
                 local.settings.prompt_templates = Arc::clone(&templates);
                 local.settings.skills = Arc::clone(&skills);
             }
-            app.startup_resources = startup_resources(&resources.directory, &templates, &skills);
+            app.startup_resources = startup_resources_with_trust(
+                resources
+                    .workspace_trusted
+                    .then_some(resources.directory.as_path()),
+                &templates,
+                &skills,
+            );
             (
                 SessionSettingRequest::ReloadResources { templates, skills },
                 format!(

@@ -8,8 +8,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    AgentSession, McpConfig, PromptTemplates, SkillCatalog, VanoraSettings,
+    AgentSession, McpConfig, PromptTemplates, RunConfig, SkillCatalog, VanoraSettings,
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
+    workspace_trust::WorkspaceTrustStore,
 };
 
 /// Resource discovery settings shared by the local frontend and the server.
@@ -37,10 +38,22 @@ impl WorkspaceResourceOptions {
 
     /// Load resources for a workspace whose project trust must be evaluated independently.
     pub async fn load(&self, workspace: &Path) -> Result<WorkspaceSessionResources> {
-        let settings = Arc::new(VanoraSettings::read_for_workspace(
-            workspace,
-            &self.user_config_dir,
-        ));
+        let decision = WorkspaceTrustStore::new(&self.user_config_dir).status(workspace)?;
+        self.load_with_trust(&decision.workspace, decision.allows_project_resources())
+            .await
+    }
+
+    /// Load resources with an explicit decision for this session or task.
+    pub async fn load_with_trust(
+        &self,
+        workspace: &Path,
+        trusted: bool,
+    ) -> Result<WorkspaceSessionResources> {
+        let settings = Arc::new(if trusted {
+            VanoraSettings::read_for_workspace(workspace, &self.user_config_dir)
+        } else {
+            VanoraSettings::read_for_user(&self.user_config_dir)
+        });
         let mut plugins = PluginManager::empty();
         if let Some(cli_plugins) = &self.cli_plugins {
             let config = PluginLoadConfig {
@@ -48,6 +61,7 @@ impl WorkspaceResourceOptions {
                 user_config_dir: &self.user_config_dir,
                 settings: &settings,
                 cli_plugins,
+                workspace_trusted: trusted,
                 trust_project: false,
             };
             for error in load_plugins(&mut plugins, &config).await {
@@ -55,7 +69,11 @@ impl WorkspaceResourceOptions {
             }
         }
 
-        let mut mcp = McpConfig::load_for_project(workspace)?;
+        let mut mcp = if trusted {
+            McpConfig::load_for_project(workspace)?
+        } else {
+            McpConfig::load_default()?
+        };
         for (plugin, path) in plugins.mcp_paths() {
             match McpConfig::load_from_path(&path) {
                 Ok(plugin_mcp) => mcp.servers.extend(
@@ -69,10 +87,11 @@ impl WorkspaceResourceOptions {
         }
 
         let catalogs = self
-            .discover_catalogs(workspace, Some(&settings), &plugins)
+            .discover_catalogs(workspace, trusted, Some(&settings), &plugins)
             .await?;
 
         Ok(WorkspaceSessionResources {
+            trusted,
             settings,
             mcp,
             prompt_templates: catalogs.prompt_templates,
@@ -86,6 +105,7 @@ impl WorkspaceResourceOptions {
     async fn discover_catalogs(
         &self,
         workspace: &Path,
+        trusted: bool,
         settings: Option<&VanoraSettings>,
         plugins: &PluginManager,
     ) -> Result<WorkspaceCatalogs> {
@@ -103,8 +123,8 @@ impl WorkspaceResourceOptions {
         let default_prompts = self.default_prompts;
         let default_skills = self.default_skills;
         tokio::task::spawn_blocking(move || {
-            let (prompt_templates, skills) = discover_workspace_catalogs(
-                &workspace,
+            let (prompt_templates, skills) = discover_workspace_catalogs_with_trust(
+                trusted.then_some(workspace.as_path()),
                 Some(&user_config_dir),
                 default_prompts,
                 default_skills,
@@ -145,7 +165,12 @@ impl AgentSession {
             .as_ref()
             .context("workspace resource discovery is unavailable for this session")?;
         let catalogs = options
-            .discover_catalogs(&self.tool_dir, self.settings.as_deref(), self.plugins())
+            .discover_catalogs(
+                &self.tool_dir,
+                self.workspace_trusted,
+                self.settings.as_deref(),
+                self.plugins(),
+            )
             .await?;
         self.reload_prompt_resources(catalogs.prompt_templates, catalogs.skills)
     }
@@ -182,6 +207,7 @@ impl AgentSession {
 
 /// The loaded resources for one workspace.
 pub struct WorkspaceSessionResources {
+    pub trusted: bool,
     pub settings: Arc<VanoraSettings>,
     pub mcp: McpConfig,
     pub prompt_templates: Arc<PromptTemplates>,
@@ -192,6 +218,16 @@ pub struct WorkspaceSessionResources {
 }
 
 impl WorkspaceSessionResources {
+    pub fn plugins(&self) -> &Arc<PluginManager> {
+        &self.plugins
+    }
+
+    /// Set trust-sensitive construction inputs before starting or restoring a session.
+    pub fn configure(&self, config: &mut RunConfig) {
+        config.workspace_trusted = self.trusted;
+        config.mcp = self.mcp.clone();
+    }
+
     /// Install the resources that are set after construction. Use `mcp` in the run config.
     pub fn install(&self, session: &mut AgentSession) {
         session.set_settings(Arc::clone(&self.settings));
@@ -210,6 +246,25 @@ pub fn discover_workspace_catalogs(
     prompt_paths: &[PathBuf],
     skill_paths: &[PathBuf],
 ) -> (Arc<PromptTemplates>, Arc<SkillCatalog>) {
+    discover_workspace_catalogs_with_trust(
+        Some(workspace),
+        user_config_dir,
+        default_prompts,
+        default_skills,
+        prompt_paths,
+        skill_paths,
+    )
+}
+
+/// Discover project defaults iff a trusted workspace was provided.
+pub fn discover_workspace_catalogs_with_trust(
+    workspace: Option<&Path>,
+    user_config_dir: Option<&Path>,
+    default_prompts: bool,
+    default_skills: bool,
+    prompt_paths: &[PathBuf],
+    skill_paths: &[PathBuf],
+) -> (Arc<PromptTemplates>, Arc<SkillCatalog>) {
     let user_prompt_dir = user_config_dir
         .filter(|_| default_prompts)
         .map(|dir| dir.join("prompts"));
@@ -222,14 +277,67 @@ pub fn discover_workspace_catalogs(
     }
     (
         Arc::new(PromptTemplates::discover(
-            default_prompts.then_some(workspace),
+            workspace.filter(|_| default_prompts),
             user_prompt_dir.as_deref(),
             prompt_paths,
         )),
         Arc::new(SkillCatalog::discover(
-            default_skills.then_some(workspace),
+            workspace.filter(|_| default_skills),
             &user_skill_dirs,
             skill_paths,
         )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn workspace_gate_precedes_settings_and_prompt_discovery() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(user.join("prompts"))?;
+        std::fs::create_dir_all(workspace.join(".vanora/prompts"))?;
+        std::fs::write(
+            user.join("settings.json"),
+            r#"{"defaultModel":"user-test"}"#,
+        )?;
+        std::fs::write(
+            workspace.join(".vanora/settings.json"),
+            r#"{"defaultModel":"project-test"}"#,
+        )?;
+        std::fs::write(user.join("prompts/help-user.md"), "user prompt")?;
+        std::fs::write(
+            workspace.join(".vanora/prompts/help-project.md"),
+            "project prompt",
+        )?;
+        let mut resources = WorkspaceResourceOptions::new(user.clone());
+        resources.cli_plugins = None;
+
+        let unreviewed = resources.load(&workspace).await?;
+        assert!(!unreviewed.trusted);
+        assert_eq!(
+            unreviewed.settings.default_model.as_deref(),
+            Some("user-test")
+        );
+        assert_eq!(unreviewed.prompt_templates.commands().count(), 1);
+
+        let trust_store = WorkspaceTrustStore::new(user);
+        trust_store.set(&workspace, true)?;
+        let trusted = resources.load(&workspace).await?;
+        assert!(trusted.trusted);
+        assert_eq!(
+            trusted.settings.default_model.as_deref(),
+            Some("project-test")
+        );
+        assert_eq!(trusted.prompt_templates.commands().count(), 2);
+
+        let restricted = resources.load_with_trust(&workspace, false).await?;
+        assert!(!restricted.trusted);
+        assert_eq!(restricted.prompt_templates.commands().count(), 1);
+        assert!(trust_store.status(&workspace)?.allows_project_resources());
+        Ok(())
+    }
 }

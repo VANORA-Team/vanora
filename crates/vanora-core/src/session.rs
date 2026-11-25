@@ -16,6 +16,7 @@ pub struct AgentSession {
     pub(crate) subagent_catalog: String,
     /// Whether construction was allowed to discover AGENTS.md/CLAUDE.md.
     pub(crate) context_files_enabled: bool,
+    pub(crate) workspace_trusted: bool,
     /// Directory whose parent supplies the global user instruction file.
     pub(crate) context_agent_dir: PathBuf,
     /// Explicit system prompt supplied at construction, before context files.
@@ -220,9 +221,17 @@ pub(crate) struct SessionToolRuntime {
 }
 
 impl SessionToolRuntime {
-    pub(crate) fn new(tool_dir: &Path, axes: crate::permissions::PermissionAxes) -> Result<Self> {
-        let workspace = ToolWorkspace::local(tool_dir)?;
-        let rules = PermissionRules::load_project(tool_dir)?;
+    pub(crate) fn new(
+        tool_dir: &Path,
+        axes: crate::permissions::PermissionAxes,
+        workspace_trusted: bool,
+    ) -> Result<Self> {
+        let workspace = ToolWorkspace::local_with_trust(tool_dir, workspace_trusted)?;
+        let rules = if workspace_trusted {
+            PermissionRules::load_project(tool_dir)?
+        } else {
+            PermissionRules::load_user()?
+        };
         let command_executor = build_command_executor(tool_dir, axes.sandbox_mode);
         let permissions = SessionPermissions::from_axes(
             axes,
@@ -266,7 +275,11 @@ impl AgentSession {
             workspace: tool_workspace,
             command_executor,
             permissions: permission,
-        } = SessionToolRuntime::new(&tool_dir, permission_axes_for_config(&config))?;
+        } = SessionToolRuntime::new(
+            &tool_dir,
+            permission_axes_for_config(&config),
+            config.workspace_trusted,
+        )?;
         let legacy_permission_mode = crate::tools::permission_mode_for(&permission);
         config.permission_mode = legacy_permission_mode;
         let context_files_enabled = !config.no_context_files;
@@ -278,7 +291,10 @@ impl AgentSession {
         let custom_system_prompt = config.system_prompt.clone();
         let append_system_prompt = config.append_system_prompt.clone();
         let context_files = if context_files_enabled {
-            context_files::load_project_context_files(&tool_dir, &context_agent_dir)
+            context_files::load_context_files(
+                config.workspace_trusted.then_some(tool_dir.as_path()),
+                &context_agent_dir,
+            )
         } else {
             Vec::new()
         };
@@ -287,9 +303,10 @@ impl AgentSession {
             &append_system_prompt,
             &context_files,
         );
+        let mut subagent_config = SubagentConfig::from_run_config(&config);
         let subagent_catalog = match discover_agents(
-            &config.agent_user_dir,
-            &config.agent_project_dir,
+            &subagent_config.agent_user_dir,
+            &subagent_config.agent_project_dir,
             AgentScope::Both,
         ) {
             Ok(definitions) => available_subagents_prompt(&definitions),
@@ -298,7 +315,6 @@ impl AgentSession {
                 String::new()
             }
         };
-        let mut subagent_config = SubagentConfig::from_run_config(&config);
         subagent_config.system_prompt = system_prompt.clone();
         subagent_config.codemode_mode = defaults.codemode_mode;
         subagent_config.codemode_inline_budget = defaults.codemode_inline_budget;
@@ -316,13 +332,19 @@ impl AgentSession {
             RuntimeProviderOverrides::from(&config),
         )]);
         subagent_config.provider_overrides = runtime_provider_overrides.clone();
+        if !config.workspace_trusted {
+            config.mcp.clear_project_overlay();
+        }
         let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());
         let background_task_store = tool_dir
             .join(".vanora")
             .join("subagents")
             .join("tasks.json");
-        let plugins =
-            plugins::global_plugins().unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
+        let plugins = config
+            .workspace_trusted
+            .then(plugins::global_plugins)
+            .flatten()
+            .unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
         let session = Self {
             provider,
             credential_type,
@@ -330,6 +352,7 @@ impl AgentSession {
             system_prompt,
             subagent_catalog,
             context_files_enabled,
+            workspace_trusted: config.workspace_trusted,
             context_agent_dir,
             custom_system_prompt,
             append_system_prompt,
@@ -1166,6 +1189,11 @@ impl AgentSession {
         self.permission.effective_sandbox_mode()
     }
 
+    /// Whether the current tool command executor enforces a sandbox.
+    pub fn sandbox_active(&self) -> bool {
+        self.command_executor.confinement().is_sandboxed()
+    }
+
     /// The approval policy chosen for this session.
     pub fn approval_policy(&self) -> crate::permissions::ApprovalPolicy {
         self.permission.axes.approval
@@ -1602,8 +1630,10 @@ impl AgentSession {
         if !self.context_files_enabled {
             return Ok(false);
         }
-        let context_files =
-            context_files::load_project_context_files(&self.tool_dir, &self.context_agent_dir);
+        let context_files = context_files::load_context_files(
+            self.workspace_trusted.then_some(self.tool_dir.as_path()),
+            &self.context_agent_dir,
+        );
         let system_prompt = agent::build_system_prompt(
             self.custom_system_prompt.as_deref(),
             &self.append_system_prompt,

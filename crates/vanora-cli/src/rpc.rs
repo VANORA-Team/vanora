@@ -115,6 +115,8 @@ pub(crate) struct SessionSwitchContext {
     pub config: RunConfig,
     pub prompt_templates: Arc<PromptTemplates>,
     pub skill_catalog: Arc<SkillCatalog>,
+    pub plugins: Arc<vanora_core::plugins::PluginManager>,
+    pub load_mcp: bool,
     pub task_completion_notification_mode: TaskCompletionNotificationMode,
     pub session_search_enabled: bool,
     pub workspace_resources: vanora_core::workspace_resources::WorkspaceResourceOptions,
@@ -422,12 +424,41 @@ async fn prepare_switched_agent(
         .with_context(|| format!("load Vanora session {}", target.id))?;
     let mut config = vanora_core::restore_session_run_config(&context.config, &snapshot).await?;
     config.scoped_models = scoped_models;
-    let mut agent = AgentSession::resume(config, target.store.clone(), target.id)?;
+    let workspace = vanora_core::session_working_directory(&snapshot)
+        .unwrap_or_else(|| config.tool_dir.clone());
+    let trust = vanora_core::workspace_trust::WorkspaceTrustStore::new(
+        &context.workspace_resources.user_config_dir,
+    )
+    .status(&workspace)?;
+    let changed_workspace = trust.workspace
+        != vanora_core::workspace_trust::resolve_workspace(&context.config.tool_dir)?;
+    let resources =
+        if changed_workspace || config.workspace_trusted != trust.allows_project_resources() {
+            let resources = context
+                .workspace_resources
+                .load_with_trust(&trust.workspace, trust.allows_project_resources())
+                .await?;
+            resources.configure(&mut config);
+            if !context.load_mcp {
+                config.mcp = vanora_core::McpConfig::default();
+            }
+            Some(resources)
+        } else {
+            None
+        };
+    config.tool_dir = trust.workspace;
+    config.agent_project_dir = config.tool_dir.join(".vanora/agents");
+    let mut agent = AgentSession::resume_with_tool_dir(config, target.store.clone(), target.id)?;
     if context.session_search_enabled {
         agent.enable_session_search();
     }
-    agent.set_prompt_templates(Arc::clone(&context.prompt_templates));
-    agent.set_skill_catalog(Arc::clone(&context.skill_catalog));
+    if let Some(resources) = resources {
+        resources.install(&mut agent);
+    } else {
+        agent.set_prompt_templates(Arc::clone(&context.prompt_templates));
+        agent.set_skill_catalog(Arc::clone(&context.skill_catalog));
+        agent.set_plugins(Arc::clone(&context.plugins));
+    }
     agent.set_workspace_resource_options(context.workspace_resources.clone());
     Ok(agent)
 }

@@ -24,3 +24,4 @@ mod session_requests;
 mod session_restart;
 mod skills;
 mod websocket_rpc;
+mod workspaces;

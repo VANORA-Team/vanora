@@ -30,6 +30,30 @@ working directory, and `parentSession` metadata instead of regenerating them.
 {"type":"session","version":3,"id":"<session-id>","timestamp":"2026-11-18T00:00:00.000Z","cwd":"/path/to/project"}
 ```
 
+## Workspace trust
+
+The interactive TUI asks whether to trust a directory the first time you open
+it. In restricted mode, Vanora uses user configuration and can still open
+conversations and read the workspace. Trust the directory to enable its
+settings, context files, prompts, skills, subagent definitions, language-server
+configuration, and project permission rules. Project plugins and MCP servers
+continue to use their existing approval mechanisms.
+
+Headless commands and Core hosts use the saved decision for the resolved
+directory. Without a saved decision they open in restricted mode. Set or
+inspect the decision on the machine that owns the workspace.
+
+```sh
+vanora workspace-trust status /path/to/project
+vanora workspace-trust trust /path/to/project
+vanora workspace-trust restrict /path/to/project
+vanora workspace-trust list
+```
+
+From a local TUI tab, use `/workspace-trust` to see the current decision,
+`/workspace-trust trust` to save trust, or `/workspace-trust restrict` to
+revoke it. Reopen the session to apply a changed decision.
+
 ## Saved sessions
 
 ```sh

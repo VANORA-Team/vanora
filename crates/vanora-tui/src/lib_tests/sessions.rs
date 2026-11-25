@@ -97,6 +97,7 @@ async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
         queue_control: None,
         host: None,
         remote_session_id: None,
+        remote_workspace: None,
         prompt_tx: Some(prompt_tx),
         queue_tx,
         dequeue_tx,
@@ -154,6 +155,7 @@ async fn detach_tab_returns_without_waiting_for_a_busy_worker() {
         queue_control: None,
         host: None,
         remote_session_id: None,
+        remote_workspace: None,
         prompt_tx: Some(prompt_tx),
         queue_tx,
         dequeue_tx,
@@ -1648,6 +1650,8 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         closing_sessions: Arc::default(),
         pending_sessions: Arc::default(),
         settings: SessionSettings {
+            workspace_trusted: false,
+            plugins: Arc::new(PluginManager::empty()),
             provider,
             api: Some(ProviderApi::OpenAiResponses),
             model: "gpt-4.1-mini".to_owned(),
@@ -1679,12 +1683,32 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
             settings: Arc::new(VanoraSettings::default()),
         },
     }));
+    let restricted = mode
+        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
+        .await
+        .unwrap();
+    assert!(!restricted.settings.workspace_trusted);
+    assert!(
+        restricted
+            .settings
+            .prompt_templates
+            .commands()
+            .next()
+            .is_none()
+    );
+
+    vanora_core::workspace_trust::WorkspaceTrustStore::new(workspace.path())
+        .set(previous.path(), true)
+        .unwrap();
     let loaded = mode
         .load_resumed_session(SessionResumeTarget::Id(session.id), None)
         .await
         .unwrap();
     assert_eq!(loaded.session.model_info().unwrap()["id"], "gpt-4o-mini");
-    assert_eq!(loaded.settings.tool_dir, previous.path());
+    assert_eq!(
+        loaded.settings.tool_dir,
+        vanora_core::workspace_trust::resolve_workspace(previous.path()).unwrap()
+    );
     assert!(
         loaded
             .settings
@@ -2898,6 +2922,7 @@ fn stored_session_reader(directory: &Path) -> (SessionReadHandle, SessionId, Ses
         google_cloud_project: None,
         google_cloud_location: None,
         tool_dir: directory.to_path_buf(),
+        workspace_trusted: true,
         no_context_files: true,
         system_prompt: None,
         append_system_prompt: Vec::new(),

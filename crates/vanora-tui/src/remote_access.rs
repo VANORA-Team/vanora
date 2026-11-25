@@ -7,13 +7,14 @@ pub(crate) async fn choose_remote_session(
     access: &RemoteAccess,
     selected_session: Option<&str>,
     create_new: bool,
+    workspace: Option<&str>,
 ) -> Result<String> {
     if selected_session.is_some() && create_new {
         bail!("choose either --session or --new-session");
     }
     if let RemoteAccess::Grant { session_id, .. } = access {
-        if create_new {
-            bail!("session grants cannot create new sessions");
+        if create_new || workspace.is_some() {
+            bail!("session grants cannot create sessions or select workspaces");
         }
         if let Some(selected_session) = selected_session
             && selected_session != session_id
@@ -29,14 +30,22 @@ pub(crate) async fn choose_remote_session(
         return Ok(session_id.to_owned());
     }
     if create_new {
-        return client.create_session().await;
+        return create_remote_session(client, workspace).await;
     }
 
-    let sessions = client.list_sessions().await?;
+    let sessions = match workspace {
+        Some(path) => client
+            .list_workspace_sessions(path)
+            .await?
+            .into_iter()
+            .map(|summary| summary.session_id)
+            .collect(),
+        None => client.list_sessions().await?,
+    };
     match sessions.as_slice() {
         [] => {
             println!("No remote sessions found; creating one.");
-            client.create_session().await
+            create_remote_session(client, workspace).await
         }
         [session_id] => {
             println!("Attaching to remote session {session_id}");
@@ -66,7 +75,7 @@ pub(crate) async fn choose_remote_session(
                 }
                 let choice = choice.trim();
                 if choice.eq_ignore_ascii_case("n") || choice.eq_ignore_ascii_case("new") {
-                    return client.create_session().await;
+                    return create_remote_session(client, workspace).await;
                 }
                 if let Some(session_id) = sessions.iter().find(|id| id.as_str() == choice) {
                     return Ok(session_id.clone());
@@ -80,6 +89,30 @@ pub(crate) async fn choose_remote_session(
             }
         }
     }
+}
+
+async fn create_remote_session(
+    client: &RemoteServerClient,
+    workspace: Option<&str>,
+) -> Result<String> {
+    match workspace {
+        Some(path) => client.create_workspace_session(path).await,
+        None => client.create_session().await,
+    }
+}
+
+pub(crate) async fn review_startup_workspace(
+    client: &RemoteServerClient,
+    host: Option<&str>,
+    workspace: vanora_protocol::workspace::WorkspaceTrustStatus,
+) -> Result<()> {
+    if workspace.trusted.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let path = workspace.path;
+        println!("Workspace trust on {}", host.unwrap_or("remote Core"));
+        let trusted = trust_prompt::prompt_workspace(Path::new(&sanitize_single_line(&path)))?;
+        client.set_host_workspace_trust(&path, trusted).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn open_access_panel(

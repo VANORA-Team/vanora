@@ -970,7 +970,11 @@ async fn dispatch_requests(
             }
 
             let new_session = match sessions
-                .create_session_at(SessionId::new(), parent_session.as_deref())
+                .create_workspace_session_with_parent(
+                    SessionId::new(),
+                    session.session_reader.working_directory(),
+                    parent_session.as_deref(),
+                )
                 .await
             {
                 Ok(session) => session,

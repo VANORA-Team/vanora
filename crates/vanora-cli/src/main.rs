@@ -337,6 +337,26 @@ struct DaemonArgs {
     command: DaemonCommand,
 }
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "vanora workspace-trust",
+    about = "Manage local workspace trust"
+)]
+struct WorkspaceTrustArgs {
+    #[arg(value_enum)]
+    action: WorkspaceTrustAction,
+    #[arg(default_value = ".")]
+    workspace: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum WorkspaceTrustAction {
+    Status,
+    Trust,
+    Restrict,
+    List,
+}
+
 #[derive(Debug, Subcommand)]
 enum DaemonCommand {
     /// Start a detached server and wait for it to publish its endpoint.
@@ -634,6 +654,24 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
 
 async fn run_cli() -> Result<ExitCode> {
     let argv = env::args_os().collect::<Vec<_>>();
+    if argv
+        .get(1)
+        .is_some_and(|argument| argument == "workspace-trust")
+    {
+        let args = WorkspaceTrustArgs::parse_from(argv.into_iter().skip(1));
+        let store = vanora_core::workspace_trust::WorkspaceTrustStore::new(user_config_dir()?);
+        let rows = match args.action {
+            WorkspaceTrustAction::Status => vec![store.status(&args.workspace)?],
+            WorkspaceTrustAction::Trust => vec![store.set(&args.workspace, true)?],
+            WorkspaceTrustAction::Restrict => vec![store.set(&args.workspace, false)?],
+            WorkspaceTrustAction::List => store.list()?,
+        };
+        let mut output = io::stdout().lock();
+        for trust in rows {
+            write_json_line(&mut output, &trust)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     // Older IM configurations may still call this launcher as a command.
     if argv.get(1).is_some_and(|argument| argument == "channel") {
         let args = ChannelArgs::parse_from(argv.into_iter().skip(1));
@@ -716,7 +754,7 @@ async fn run_cli() -> Result<ExitCode> {
     let args = Args::parse_from(argv);
     let tool_dir = args.runtime.tool_dir();
     let user_config_dir = user_config_dir()?;
-    let startup_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
+    let (startup_settings, _) = load_workspace_settings(&tool_dir, &user_config_dir)?;
     let store = startup_settings
         .session_store()
         .context("locate the session store")?;
@@ -766,7 +804,7 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
         "provide a query to search without an interactive terminal"
     );
     let tool_dir = args.tool_dir.unwrap_or_else(|| PathBuf::from("."));
-    let settings = VanoraSettings::load(&tool_dir, &user_config_dir()?);
+    let (settings, _) = load_workspace_settings(&tool_dir, &user_config_dir()?)?;
     let store = settings
         .session_store()
         .context("locate the session store")?;
@@ -849,11 +887,13 @@ async fn run_agent(
         restore_session_model_selection(&mut args.runtime, &session_store, id)?;
     }
     let user_config_dir = user_config_dir()?;
-    let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
+    let (settings, workspace_trusted) =
+        load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
     let mut config = build_run_config(
         &args.runtime,
         &settings,
         &user_config_dir,
+        workspace_trusted,
         RunConfigMode::Headless {
             load_mcp: relay.is_none(),
         },
@@ -869,6 +909,7 @@ async fn run_agent(
             user_config_dir: &user_config_dir,
             settings: &settings,
             cli_plugins: &args.runtime.plugins,
+            workspace_trusted,
             trust_project: args.runtime.trust_project,
         };
         for error in load_plugins(&mut plugin_manager, &plugin_config).await {
@@ -898,17 +939,21 @@ async fn run_agent(
         &settings,
         Some(&config.agent_user_dir),
         Some(plugin_manager.as_ref()),
+        workspace_trusted,
     );
     let skills = runtime_skill_catalog(
         &args.runtime,
         &settings,
         Some(&config.agent_user_dir),
         Some(plugin_manager.as_ref()),
+        workspace_trusted,
     );
     let switch_context = rpc::SessionSwitchContext {
         config: config.clone(),
         prompt_templates: Arc::clone(&templates),
         skill_catalog: Arc::clone(&skills),
+        plugins: Arc::clone(&plugin_manager),
+        load_mcp: relay.is_none(),
         task_completion_notification_mode: settings.task_completion_notification_mode,
         session_search_enabled: relay.is_none(),
         workspace_resources: workspace_resource_options(&args.runtime, user_config_dir.clone()),
@@ -1573,7 +1618,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     };
 
     let user_config_dir = user_config_dir()?;
-    let startup_settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
+    let (startup_settings, _) =
+        load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
     let mut store = startup_settings
         .session_store()
         .context("locate the session store")?;
@@ -1595,7 +1641,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     }
     fs::create_dir_all(&user_config_dir)
         .with_context(|| format!("create Vanora data directory {}", user_config_dir.display()))?;
-    let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
+    let (settings, workspace_trusted) =
+        load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
     let mut plugin_manager = PluginManager::empty();
     if !args.runtime.no_plugins {
         let plugin_config = PluginLoadConfig {
@@ -1603,6 +1650,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
             user_config_dir: &user_config_dir,
             settings: &settings,
             cli_plugins: &args.runtime.plugins,
+            workspace_trusted,
             trust_project: args.runtime.trust_project,
         };
         for error in load_plugins(&mut plugin_manager, &plugin_config).await {
@@ -1615,6 +1663,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         &args.runtime,
         &settings,
         &user_config_dir,
+        workspace_trusted,
         RunConfigMode::CoreHost,
     )
     .await?;
@@ -1679,12 +1728,14 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         &settings,
         Some(&config.agent_user_dir),
         Some(plugin_manager.as_ref()),
+        workspace_trusted,
     );
     let skills = runtime_skill_catalog(
         &args.runtime,
         &settings,
         Some(&config.agent_user_dir),
         Some(plugin_manager.as_ref()),
+        workspace_trusted,
     );
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
     let resource_options = workspace_resource_options(&args.runtime, user_config_dir.clone());
@@ -1900,6 +1951,7 @@ async fn build_run_config(
     args: &RuntimeArgs,
     settings: &VanoraSettings,
     user_config_dir: &Path,
+    workspace_trusted: bool,
     mode: RunConfigMode,
 ) -> Result<RunConfig> {
     let tool_dir = args.tool_dir();
@@ -2062,6 +2114,7 @@ async fn build_run_config(
         google_cloud_project,
         google_cloud_location,
         tool_dir,
+        workspace_trusted,
         no_context_files: args.no_context_files,
         system_prompt: args
             .system_prompt
@@ -2094,7 +2147,8 @@ async fn build_run_config(
         tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: match mode {
             RunConfigMode::Headless { load_mcp: false } => McpConfig::default(),
-            _ => McpConfig::load_for_project(&project_root)?,
+            _ if workspace_trusted => McpConfig::load_for_project(&project_root)?,
+            _ => McpConfig::load_default()?,
         },
         scoped_models: Vec::new(),
         auto_resize_images: vanora_core::image_auto_resize_default_at(
@@ -2160,6 +2214,20 @@ fn user_config_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".vanora"))
 }
 
+fn load_workspace_settings(
+    workspace: &Path,
+    user_config_dir: &Path,
+) -> Result<(VanoraSettings, bool)> {
+    let trust = vanora_core::workspace_trust::WorkspaceTrustStore::new(user_config_dir)
+        .status(workspace)?;
+    let settings = if trust.allows_project_resources() {
+        VanoraSettings::load(&trust.workspace, user_config_dir)
+    } else {
+        VanoraSettings::load_user(user_config_dir)
+    };
+    Ok((settings, trust.allows_project_resources()))
+}
+
 fn workspace_resource_options(
     args: &RuntimeArgs,
     user_config_dir: PathBuf,
@@ -2179,6 +2247,7 @@ fn runtime_prompt_templates(
     settings: &VanoraSettings,
     agent_user_dir: Option<&Path>,
     plugins: Option<&PluginManager>,
+    workspace_trusted: bool,
 ) -> Arc<PromptTemplates> {
     let defaults = !args.no_prompt_templates;
     let tool_dir = args.tool_dir();
@@ -2192,7 +2261,7 @@ fn runtime_prompt_templates(
         explicit_paths.extend(plugins.prompt_paths().into_iter().map(|(_, path)| path));
     }
     Arc::new(PromptTemplates::discover(
-        defaults.then_some(tool_dir.as_path()),
+        (defaults && workspace_trusted).then_some(tool_dir.as_path()),
         user_dir.as_deref(),
         &explicit_paths,
     ))
@@ -2203,6 +2272,7 @@ fn runtime_skill_catalog(
     settings: &VanoraSettings,
     agent_user_dir: Option<&Path>,
     plugins: Option<&PluginManager>,
+    workspace_trusted: bool,
 ) -> Arc<SkillCatalog> {
     let defaults = !args.no_skills;
     let tool_dir = args.tool_dir();
@@ -2219,7 +2289,7 @@ fn runtime_skill_catalog(
         explicit_paths.extend(plugins.skill_roots().into_iter().map(|(_, path)| path));
     }
     Arc::new(SkillCatalog::discover(
-        defaults.then_some(tool_dir.as_path()),
+        (defaults && workspace_trusted).then_some(tool_dir.as_path()),
         &user_dirs,
         &explicit_paths,
     ))
@@ -3011,8 +3081,9 @@ mod tests {
         .unwrap();
         let agent_user_dir = directory.join("user/agents");
         let templates =
-            runtime_prompt_templates(&args.runtime, &settings, Some(&agent_user_dir), None);
-        let skills = runtime_skill_catalog(&args.runtime, &settings, Some(&agent_user_dir), None);
+            runtime_prompt_templates(&args.runtime, &settings, Some(&agent_user_dir), None, true);
+        let skills =
+            runtime_skill_catalog(&args.runtime, &settings, Some(&agent_user_dir), None, true);
         assert!(templates.commands().any(|command| command.name == "ship"));
         assert!(skills.iter().any(|skill| skill.name == "review"));
         std::fs::remove_dir_all(directory).unwrap();

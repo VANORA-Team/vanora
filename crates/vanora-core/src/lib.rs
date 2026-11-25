@@ -64,6 +64,7 @@ mod tool_sampling;
 mod tool_shell;
 pub mod tools;
 pub mod workspace_resources;
+pub mod workspace_trust;
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};

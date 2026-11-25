@@ -246,6 +246,10 @@ fn apply_auto_enable_codemode(config: &mut McpConfig, value: Option<&Value>, sou
 }
 
 impl McpConfig {
+    pub(crate) fn clear_project_overlay(&mut self) {
+        self.project_config = None;
+    }
+
     /// Load the user MCP file. A missing file means that MCP is disabled.
     pub fn load_default() -> Result<Self> {
         let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {

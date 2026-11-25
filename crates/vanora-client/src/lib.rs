@@ -38,6 +38,7 @@ mod history;
 mod lan;
 mod lan_discovery;
 mod provider_auth;
+mod workspace;
 pub use lan::{LanHostCredentials, LanInvitation, LanPairingInvitation};
 pub use lan_discovery::LanPairingCode;
 pub use provider_auth::RemoteProviderAuthLogin;

@@ -954,6 +954,7 @@ pub(crate) mod branch_navigation_tests {
             google_cloud_project: None,
             google_cloud_location: None,
             tool_dir: directory.to_path_buf(),
+            workspace_trusted: true,
             no_context_files: true,
             system_prompt: None,
             append_system_prompt: Vec::new(),

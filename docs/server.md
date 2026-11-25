@@ -113,13 +113,46 @@ and bearer-token environment variable. `VANORA_HOSTS_PATH` selects a different f
 }
 ```
 
-Start with `vanora --host build` or enter `/host build` in a running TUI. The
-command focuses a tab already open on that host or opens its most recent
-session. `/host` opens the host picker, and `/host ` offers name completion.
-When started locally, `/host local` returns to a local tab. New sessions,
-session history, approvals, and sharing use the host shown on the active tab.
-Each host keeps its own workspace, provider credentials, tools, and session
-history. Host URLs use HTTPS, with HTTP available for loopback endpoints.
+Enter `/host` to select a host, or `/host build` to browse directories on
+that host. Use the arrow keys and Enter to navigate. Choose **Open this
+workspace** to open the directory shown at the top of the picker. Press
+**P** to type or paste an absolute path on the host. Enter browses the
+path and **Ctrl+N** creates a directory there. You can also enter
+`/host build /srv/projects/engine` to start browsing at a specific path.
+Paths use the host's conventions, including Windows drive letters.
+
+The first time you open a workspace, choose whether to trust its project
+settings and instructions or open it in restricted mode with user-level
+resources. The Core that owns the directory saves the decision. From a
+workspace tab, use `/workspace-trust` to view it, `/workspace-trust trust` to
+enable project resources for new and reopened sessions, or
+`/workspace-trust restrict` to revoke trust. Revoking trust closes the
+affected workers so saved sessions can reopen in restricted mode.
+
+Tabs are scoped to a host and workspace. Opening a workspace focuses an
+existing tab for it or opens its most recent saved session. New sessions
+start in the active tab's directory. `/resume` shows sessions for that
+directory and an explicit full session ID opens the saved directory for
+that session. Use `vanora --host build --workspace /srv/projects/engine`
+to select a workspace at startup. With an upgraded Core,
+`vanora --host build` starts from the host's startup directory.
+
+`/host ` offers host name completion. When started locally, `/host local`
+returns to a local tab. Each host keeps its own provider credentials, tools,
+and session history. Existing host credentials authorize workspace selection
+and trust management. Host URLs use HTTPS, with HTTP available for loopback
+endpoints.
+
+Host-authorized API clients can browse or create directories with
+`GET /v2/workspaces?path=...` and `POST /v2/workspaces` with a JSON
+`path`. Omit the browse path for the host's startup directory. Use
+`GET /v2/workspaces/sessions?path=...` to list the active saved sessions
+for a directory and `POST /v2/workspaces/sessions` with a JSON `path` to
+create one there. `GET /v2/sessions/{session_id}/workspace` returns the
+session's actual directory and saved trust. `GET /v2/workspaces/trust?path=...`
+reads a decision and `PUT /v2/workspaces/trust` accepts the reviewed canonical
+`path` and a boolean `trusted`. A path that resolves differently since review
+returns HTTP 409.
 
 ### Manage a host's provider credentials
 

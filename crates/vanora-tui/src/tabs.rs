@@ -16,6 +16,8 @@ pub(crate) struct Tab {
     pub(crate) bash_control: BashControlHandle,
     pub(crate) queue_control: Option<AgentQueueHandle>,
     pub(crate) host: Option<Arc<str>>,
+    /// Canonical working directory reported by the remote Core.
+    pub(crate) remote_workspace: Option<Arc<str>>,
     pub(crate) remote_session_id: Option<String>,
     /// Remote tabs send prompts here; a local session takes them on `setting_tx` so prompts
     /// and settings keep one order, and has no prompt channel.
@@ -31,6 +33,7 @@ pub(crate) struct Tab {
 
 pub(crate) struct LocalTabResources {
     pub(crate) directory: PathBuf,
+    pub(crate) workspace_trusted: bool,
     pub(crate) agent_user_dir: PathBuf,
     pub(crate) prompt_paths: Vec<PathBuf>,
     pub(crate) skill_paths: Vec<PathBuf>,
@@ -99,6 +102,7 @@ impl Tab {
         session.set_skill_catalog(Arc::clone(&settings.skills));
         let resources = LocalTabResources {
             directory: settings.tool_dir.clone(),
+            workspace_trusted: settings.workspace_trusted,
             agent_user_dir: settings.agent_user_dir.clone(),
             prompt_paths: settings.settings_prompt_paths.clone(),
             skill_paths: settings.settings_skill_paths.clone(),
@@ -124,11 +128,19 @@ impl Tab {
             String::new(),
             session_id,
         );
-        app.startup_resources = startup_resources(
-            &settings.tool_dir,
+        app.startup_resources = startup_resources_with_trust(
+            settings
+                .workspace_trusted
+                .then_some(settings.tool_dir.as_path()),
             &settings.prompt_templates,
             &settings.skills,
         );
+        if !settings.workspace_trusted {
+            app.status = format!(
+                "Restricted workspace · {} · /workspace-trust trust",
+                sanitize_terminal_text(&settings.tool_dir.to_string_lossy()),
+            );
+        }
         app.keymap = keymap;
         if !app.keymap.current().diagnostics().is_empty() {
             app.status = format!(
@@ -205,6 +217,7 @@ impl Tab {
             bash_control,
             queue_control,
             host: None,
+            remote_workspace: None,
             remote_session_id: None,
             prompt_tx: None,
             queue_tx,
@@ -221,6 +234,7 @@ impl Tab {
         id: usize,
         connection: RemoteSessionConnection,
         remote: &RemoteSessionMode,
+        workspace: Option<vanora_protocol::workspace::WorkspaceTrustStatus>,
         history_anchor: Option<EntryId>,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
@@ -252,6 +266,11 @@ impl Tab {
             ));
         }
         app.remote_access = Some(remote.access.clone());
+        if let Some(workspace) = &workspace
+            && workspace.trusted.is_none()
+        {
+            hosts::review_attached_workspace(&mut app, remote.host.clone(), &workspace.path);
+        }
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
         if !app.keymap.current().diagnostics().is_empty() {
@@ -286,7 +305,11 @@ impl Tab {
         }));
         Self {
             id,
-            title: host_tab_title(remote.host.as_deref(), format!("Session {id}")),
+            title: host_tab_title(
+                remote.host.as_deref(),
+                workspace.as_ref().map(|workspace| workspace.path.as_str()),
+                format!("Session {id}"),
+            ),
             app,
             autocomplete_root: None,
             git_branch: None,
@@ -298,6 +321,7 @@ impl Tab {
             bash_control: BashControlHandle::default(),
             queue_control: None,
             host: remote.host.clone(),
+            remote_workspace: workspace.map(|workspace| Arc::from(workspace.path)),
             remote_session_id: Some(session_id),
             prompt_tx: Some(prompt_tx),
             queue_tx,
@@ -315,13 +339,25 @@ impl Tab {
     }
 
     pub(crate) fn set_session_title(&mut self, name: &str) {
-        self.title = host_tab_title(self.host.as_deref(), tab_title(name, self.id));
+        self.title = host_tab_title(
+            self.host.as_deref(),
+            self.remote_workspace.as_deref(),
+            tab_title(name, self.id),
+        );
     }
 }
 
-fn host_tab_title(host: Option<&str>, title: String) -> String {
+fn host_tab_title(host: Option<&str>, workspace: Option<&str>, title: String) -> String {
     match host {
-        Some(host) => format!("{host} · {title}"),
+        Some(host) => {
+            let label = workspace
+                .and_then(|workspace| workspace.rsplit(['/', '\\']).find(|name| !name.is_empty()))
+                .map(sanitize_single_line);
+            label.map_or_else(
+                || format!("{host} · {title}"),
+                |label| format!("{host} · {label} · {title}"),
+            )
+        }
         None => title,
     }
 }
@@ -904,11 +940,18 @@ pub(crate) fn place_remote_tab(
             id,
             remote,
             connection,
+            workspace,
             prefill,
             history_anchor,
         }) => {
-            let mut tab =
-                Tab::new_remote(id, connection, &remote, history_anchor, event_tx.clone());
+            let mut tab = Tab::new_remote(
+                id,
+                connection,
+                &remote,
+                workspace,
+                history_anchor,
+                event_tx.clone(),
+            );
             if let Some(prefill) = prefill {
                 prefill.install(&mut tab.app);
                 finish_branch_loading(tabs, requester);
@@ -1178,7 +1221,7 @@ pub(crate) async fn open_new_tab(
         SessionMode::Remote(remote) => {
             let tab = &mut tabs[*active_tab];
             tab.app.status = RESUME_LOADING_STATUS.to_owned();
-            remote.request_tab(RemoteTabTarget::New, tab.id, next_tab_id, event_tx);
+            remote.request_tab(RemoteTabTarget::New, tab, next_tab_id, event_tx);
         }
         SessionMode::Local(_) => match mode.create_tab(*next_tab_id, event_tx.clone()).await {
             Ok(tab) => {

@@ -8,6 +8,8 @@ use vanora_protocol::MAX_SESSION_IMPORT_BYTES;
 
 #[derive(Clone)]
 pub(crate) struct SessionSettings {
+    pub(crate) workspace_trusted: bool,
+    pub(crate) plugins: Arc<PluginManager>,
     pub(crate) provider: ProviderKind,
     pub(crate) api: Option<ProviderApi>,
     pub(crate) model: String,
@@ -54,6 +56,7 @@ impl SessionSettings {
             google_cloud_project: self.google_cloud_project.clone(),
             google_cloud_location: self.google_cloud_location.clone(),
             tool_dir: self.tool_dir.clone(),
+            workspace_trusted: self.workspace_trusted,
             no_context_files: false,
             system_prompt: None,
             append_system_prompt: Vec::new(),
@@ -80,6 +83,7 @@ impl SessionSettings {
             self.store.clone(),
         )?;
         session.set_settings(Arc::clone(&self.settings));
+        session.set_plugins(Arc::clone(&self.plugins));
         session.set_prompt_templates(Arc::clone(&self.prompt_templates));
         session.set_skill_catalog(Arc::clone(&self.skills));
         Ok(session)
@@ -251,38 +255,65 @@ impl RemoteSessionMode {
         session_id: &str,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
+        let workspace = self.workspace_for_session(session_id).await?;
         let connection = self
             .client
             .connect_session_with_subagents(session_id, None)
             .await?;
-        Ok(Tab::new_remote(id, connection, self, None, event_tx))
+        Ok(Tab::new_remote(
+            id, connection, self, workspace, None, event_tx,
+        ))
     }
 
-    async fn new_session_id(&self) -> Result<String> {
-        match self.access.session_id() {
-            Some(id) => Ok(id.to_owned()),
-            None => self.client.create_session().await,
+    pub(crate) async fn workspace_for_session(
+        &self,
+        id: &str,
+    ) -> Result<Option<vanora_protocol::workspace::WorkspaceTrustStatus>> {
+        if self.access.session_id().is_some() {
+            return Ok(None);
+        }
+        match self.client.session_workspace(id).await {
+            Ok(workspace) => Ok(Some(workspace)),
+            // An older Core can still open sessions through its original routes.
+            Err(error)
+                if error
+                    .downcast_ref::<vanora_client::RemoteServerHttpError>()
+                    .is_some_and(|error| error.status() == 404) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn new_session_id(&self, workspace: Option<&str>) -> Result<String> {
+        match (self.access.session_id(), workspace) {
+            (Some(id), _) => Ok(id.to_owned()),
+            (None, Some(workspace)) => self.client.create_workspace_session(workspace).await,
+            (None, None) => self.client.create_session().await,
         }
     }
 
     pub(crate) fn request_tab(
         &self,
         target: RemoteTabTarget,
-        requester: usize,
+        requester: &Tab,
         next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
         let id = *next_tab_id;
         *next_tab_id += 1;
+        let workspace = requester.remote_workspace.clone();
+        let requester = requester.id;
         let remote = self.clone();
         let event_tx = event_tx.clone();
         tokio::spawn(async move {
-            let result = async {
+            let planned = async {
                 let mut prefill = None;
                 let mut history_anchor = None;
                 let importing = matches!(&target, RemoteTabTarget::Import(_));
                 let session_id = match target {
-                    RemoteTabTarget::New => remote.new_session_id().await?,
+                    RemoteTabTarget::New => remote.new_session_id(workspace.as_deref()).await?,
                     RemoteTabTarget::Import(path) => {
                         let jsonl = read_session_import(&path).await?;
                         remote.client.import_session_jsonl(jsonl).await?
@@ -309,7 +340,16 @@ impl RemoteSessionMode {
                         match target {
                             SessionResumeTarget::Id(id) => id.to_string(),
                             SessionResumeTarget::Prefix(prefix) => {
-                                let ids = remote.client.list_sessions().await?;
+                                let ids = match workspace.as_deref() {
+                                    Some(path) => remote
+                                        .client
+                                        .list_workspace_sessions(path)
+                                        .await?
+                                        .into_iter()
+                                        .map(|item| item.session_id)
+                                        .collect(),
+                                    None => remote.client.list_sessions().await?,
+                                };
                                 resolve_session_prefix(
                                     &prefix,
                                     ids.iter().filter_map(|id| id.parse().ok()),
@@ -319,40 +359,114 @@ impl RemoteSessionMode {
                         }
                     }
                 };
-                let connection = remote
-                    .client
-                    .connect_session_with_subagents(&session_id, None)
-                    .await;
-                let connection = if importing {
-                    connection
-                        .with_context(|| format!("Session {session_id} was imported and saved"))
-                } else {
-                    connection
-                }?;
-                Ok::<_, anyhow::Error>(ConnectedRemoteTab {
+                let workspace = remote.workspace_for_session(&session_id).await?;
+                Ok::<_, anyhow::Error>(PendingRemoteTab {
                     id,
                     remote,
-                    connection,
+                    session_id,
+                    workspace,
                     prefill,
                     history_anchor,
+                    importing,
                 })
             }
-            .await
-            .map_err(|error| format!("{error:#}"));
-            let _ = event_tx.send((
-                requester,
-                UiEvent::RemoteTabReady {
-                    result: Box::new(result),
-                },
-            ));
+            .await;
+            match planned {
+                Ok(plan)
+                    if plan
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|workspace| workspace.trusted.is_none()) =>
+                {
+                    let _ = event_tx
+                        .send((requester, UiEvent::RemoteTabWorkspaceReview(Box::new(plan))));
+                }
+                Ok(plan) => {
+                    send_remote_tab_result(&event_tx, requester, plan.attach(None).await);
+                }
+                Err(error) => send_remote_tab_result(&event_tx, requester, Err(error)),
+            }
         });
     }
+}
+
+pub(crate) struct PendingRemoteTab {
+    id: usize,
+    remote: RemoteSessionMode,
+    session_id: String,
+    workspace: Option<vanora_protocol::workspace::WorkspaceTrustStatus>,
+    prefill: Option<BranchPrefill>,
+    history_anchor: Option<EntryId>,
+    importing: bool,
+}
+
+impl PendingRemoteTab {
+    pub(crate) fn workspace_review(&self) -> Option<(Option<Arc<str>>, &str)> {
+        let workspace = self.workspace.as_ref()?;
+        Some((self.remote.host.clone(), &workspace.path))
+    }
+
+    pub(crate) fn confirm(
+        self,
+        trusted: bool,
+        requester: usize,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        tokio::spawn(async move {
+            send_remote_tab_result(&event_tx, requester, self.attach(Some(trusted)).await);
+        });
+    }
+
+    async fn attach(mut self, decision: Option<bool>) -> Result<ConnectedRemoteTab> {
+        if let Some(trusted) = decision
+            && let Some(workspace) = self.workspace.as_mut()
+        {
+            *workspace = self
+                .remote
+                .client
+                .set_host_workspace_trust(&workspace.path, trusted)
+                .await?;
+        }
+        let connection = self
+            .remote
+            .client
+            .connect_session_with_subagents(&self.session_id, None)
+            .await;
+        let connection = if self.importing {
+            connection
+                .with_context(|| format!("Session {} was imported and saved", self.session_id))
+        } else {
+            connection
+        }?;
+        Ok(ConnectedRemoteTab {
+            id: self.id,
+            remote: self.remote,
+            connection,
+            workspace: self.workspace,
+            prefill: self.prefill,
+            history_anchor: self.history_anchor,
+        })
+    }
+}
+
+fn send_remote_tab_result(
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    requester: usize,
+    result: Result<ConnectedRemoteTab>,
+) {
+    let _ = event_tx.send((
+        requester,
+        UiEvent::RemoteTabReady {
+            result: Box::new(result.map_err(|error| format!("{error:#}"))),
+        },
+    ));
 }
 
 pub(crate) struct ConnectedRemoteTab {
     pub(crate) id: usize,
     pub(crate) remote: RemoteSessionMode,
     pub(crate) connection: RemoteSessionConnection,
+    pub(crate) workspace: Option<vanora_protocol::workspace::WorkspaceTrustStatus>,
     pub(crate) prefill: Option<BranchPrefill>,
     pub(crate) history_anchor: Option<EntryId>,
 }
@@ -398,6 +512,39 @@ pub(crate) struct LoadedLocalSession {
 }
 
 impl LocalSessionMode {
+    async fn settings_for_workspace(&self, workspace: &Path) -> Result<SessionSettings> {
+        use vanora_core::{
+            workspace_resources::WorkspaceResourceOptions, workspace_trust::WorkspaceTrustStore,
+        };
+        let config_dir = self
+            .settings
+            .agent_user_dir
+            .parent()
+            .context("missing Vanora user configuration directory")?;
+        let trust = WorkspaceTrustStore::new(config_dir).status(workspace)?;
+        let mut settings = self.settings.clone();
+        let trusted = trust.allows_project_resources();
+        if trust.workspace == settings.tool_dir && trusted == settings.workspace_trusted {
+            return Ok(settings);
+        }
+        let mut options = WorkspaceResourceOptions::new(config_dir.to_path_buf());
+        options.cli_plugins = self.cli_plugins.clone();
+        let resources = options.load_with_trust(&trust.workspace, trusted).await?;
+        settings.settings_prompt_paths = resources.prompt_paths.clone();
+        settings.settings_skill_paths = resources.skill_paths.clone();
+        settings.tool_dir = trust.workspace;
+        settings.workspace_trusted = trusted;
+        settings.agent_project_dir = settings.tool_dir.join(".vanora/agents");
+        settings.task_completion_notification_mode =
+            resources.settings.task_completion_notification_mode;
+        settings.settings = Arc::clone(&resources.settings);
+        settings.prompt_templates = Arc::clone(&resources.prompt_templates);
+        settings.skills = Arc::clone(&resources.skills);
+        settings.plugins = Arc::clone(resources.plugins());
+        settings.mcp = resources.mcp;
+        Ok(settings)
+    }
+
     pub(crate) fn delete_session(&self, tabs: &[Tab], id: SessionId) -> Result<()> {
         if existing_local_tab(tabs, Some(id)).is_some() {
             bail!("close the session's tab before deleting it");
@@ -416,35 +563,12 @@ impl LocalSessionMode {
         new_branch: bool,
         anchor: Option<EntryId>,
     ) -> Result<LoadedLocalSession> {
-        let mut settings = self.settings.clone();
+        let workspace = vanora_core::session_working_directory(&snapshot)
+            .unwrap_or_else(|| self.settings.tool_dir.clone());
+        let settings = self.settings_for_workspace(&workspace).await?;
         let mut config = settings.run_config();
         config.thinking_selection = ThinkingSelection::Unspecified;
-        let mut config = vanora_core::restore_session_run_config(&config, &snapshot).await?;
-
-        let scoped_resources = if let Some(cwd) = vanora_core::session_working_directory(&snapshot)
-            && cwd != settings.tool_dir
-        {
-            let mut options =
-                vanora_core::workspace_resources::WorkspaceResourceOptions::new(user_config_dir()?);
-            options.cli_plugins = self.cli_plugins.clone();
-            let resources = options.load(&cwd).await?;
-            settings
-                .settings_prompt_paths
-                .clone_from(&resources.prompt_paths);
-            settings
-                .settings_skill_paths
-                .clone_from(&resources.skill_paths);
-            settings.tool_dir = cwd;
-            settings.task_completion_notification_mode =
-                resources.settings.task_completion_notification_mode;
-            settings.settings = Arc::clone(&resources.settings);
-            settings.prompt_templates = Arc::clone(&resources.prompt_templates);
-            settings.skills = Arc::clone(&resources.skills);
-            config.mcp = resources.mcp.clone();
-            Some(resources)
-        } else {
-            None
-        };
+        let config = vanora_core::restore_session_run_config(&config, &snapshot).await?;
 
         tokio::task::spawn_blocking(move || {
             let (provider, api, model) =
@@ -455,13 +579,12 @@ impl LocalSessionMode {
             let mut session = if new_branch {
                 AgentSession::start_branch(config, settings.store.clone(), snapshot)?
             } else {
-                AgentSession::resume(config, settings.store.clone(), snapshot.id)?
+                AgentSession::resume_with_tool_dir(config, settings.store.clone(), snapshot.id)?
             };
-            if let Some(resources) = scoped_resources {
-                resources.install(&mut session);
-            } else {
-                session.set_settings(Arc::clone(&settings.settings));
-            }
+            session.set_settings(Arc::clone(&settings.settings));
+            session.set_plugins(Arc::clone(&settings.plugins));
+            session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
+            session.set_skill_catalog(Arc::clone(&settings.skills));
             Ok(LoadedLocalSession {
                 session,
                 settings,
@@ -515,10 +638,13 @@ impl SessionMode {
     ) -> Result<Tab> {
         match self {
             Self::Local(local) => {
+                let settings = local
+                    .settings_for_workspace(&local.settings.tool_dir)
+                    .await?;
                 let mut tab = Tab::new(NewTabParams {
                     id,
-                    session: local.settings.create_session()?,
-                    settings: local.settings.clone(),
+                    session: settings.create_session()?,
+                    settings,
                     provider: local.provider.clone(),
                     api: local.api,
                     model: local.model.clone(),
@@ -534,7 +660,7 @@ impl SessionMode {
                 Ok(tab)
             }
             Self::Remote(remote) => {
-                let session_id = remote.new_session_id().await?;
+                let session_id = remote.new_session_id(None).await?;
                 remote.open_tab(id, &session_id, event_tx).await
             }
         }
@@ -542,10 +668,21 @@ impl SessionMode {
 
     /// Read the branch snapshot off the input loop and restore its provider and project settings.
     /// `anchor` names the entry the tab should land on, for [`LoadedLocalSession::anchor_at`].
+    #[cfg(test)]
     pub(crate) async fn load_resumed_session(
         &self,
         target: SessionResumeTarget,
         anchor: Option<EntryId>,
+    ) -> Result<LoadedLocalSession> {
+        self.load_resumed_session_with_prompt(target, anchor, None)
+            .await
+    }
+
+    async fn load_resumed_session_with_prompt(
+        &self,
+        target: SessionResumeTarget,
+        anchor: Option<EntryId>,
+        requester: Option<(usize, &mpsc::UnboundedSender<(usize, UiEvent)>)>,
     ) -> Result<LoadedLocalSession> {
         let Self::Local(local) = self else {
             bail!("resume is not available for remote tabs");
@@ -563,6 +700,33 @@ impl SessionMode {
             store.load(session_id).map_err(anyhow::Error::from)
         })
         .await??;
+        if let Some((tab, events)) = requester {
+            let workspace = vanora_core::session_working_directory(&snapshot)
+                .unwrap_or_else(|| local.settings.tool_dir.clone());
+            let config_dir = local
+                .settings
+                .agent_user_dir
+                .parent()
+                .context("missing Vanora user configuration directory")?;
+            let store = vanora_core::workspace_trust::WorkspaceTrustStore::new(config_dir);
+            let status = store.status(&workspace)?;
+            if status.trusted.is_none() {
+                let (answer, response) = tokio::sync::oneshot::channel();
+                events
+                    .send((
+                        tab,
+                        UiEvent::LocalWorkspaceTrustRequired {
+                            workspace: status.workspace.clone(),
+                            answer,
+                        },
+                    ))
+                    .map_err(|_| {
+                        anyhow::anyhow!("the terminal closed before reviewing workspace trust")
+                    })?;
+                let trusted = response.await.context("workspace review cancelled")?;
+                store.set(&status.workspace, trusted)?;
+            }
+        }
         local.resume_snapshot(snapshot, false, anchor).await
     }
 
@@ -598,9 +762,9 @@ impl SessionMode {
         }
         let requester = &mut tabs[*active_tab];
         requester.app.status = RESUME_LOADING_STATUS.to_owned();
-        let requester = requester.id;
         match self {
             Self::Local(local) => {
+                let requester = requester.id;
                 let mode = self.clone();
                 let event_tx = event_tx.clone();
                 let target = match target {
@@ -612,7 +776,11 @@ impl SessionMode {
                 let reservation = local.pending_sessions.reserve(target);
                 tokio::spawn(async move {
                     let result = mode
-                        .load_resumed_session(reservation.as_ref().clone(), anchor)
+                        .load_resumed_session_with_prompt(
+                            reservation.as_ref().clone(),
+                            anchor,
+                            Some((requester, &event_tx)),
+                        )
                         .await
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send((
@@ -686,7 +854,7 @@ impl SessionMode {
                 } else {
                     remote.request_tab(
                         RemoteTabTarget::Branch(source_id, point),
-                        tab.id,
+                        tab,
                         next_tab_id,
                         event_tx,
                     );

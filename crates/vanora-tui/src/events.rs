@@ -27,6 +27,10 @@ pub(crate) enum UiEvent {
         explicit_tab: bool,
     },
     PromptCommandsLoaded(Vec<PromptAutocompleteItem>),
+    LocalWorkspaceTrustRequired {
+        workspace: PathBuf,
+        answer: tokio::sync::oneshot::Sender<bool>,
+    },
     /// A stored session loaded off the event loop, ready to become a tab.
     TabResumed {
         result: Box<ResumedSessionResult>,
@@ -36,9 +40,20 @@ pub(crate) enum UiEvent {
     RemoteTabReady {
         result: Box<std::result::Result<ConnectedRemoteTab, String>>,
     },
+    RemoteTabWorkspaceReview(Box<crate::session::PendingRemoteTab>),
     HostTabOpened {
         name: Arc<str>,
+        path: Arc<str>,
         result: Box<std::result::Result<ConnectedRemoteTab, String>>,
+    },
+    HostWorkspaceBrowsed {
+        name: Arc<str>,
+        path: Option<String>,
+        result: std::result::Result<vanora_protocol::workspace::HostWorkspace, String>,
+    },
+    HostWorkspaceTrustChanged {
+        decision: Option<bool>,
+        result: std::result::Result<vanora_protocol::workspace::WorkspaceTrustStatus, String>,
     },
     LanPairingFinished {
         result: std::result::Result<(String, vanora_client::LanHostCredentials), String>,
@@ -709,6 +724,7 @@ pub(crate) enum Action {
     Respond(InteractionResponse),
     NewTab,
     OpenHost(String),
+    HostWorkspace(crate::hosts::HostWorkspaceAction),
     OpenRemote,
     PairHost(String),
     HostOnLan,

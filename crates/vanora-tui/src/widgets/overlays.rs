@@ -335,6 +335,7 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
     );
     push_block(lines, login_panel(app, width));
     push_block(lines, crate::hosts::render_picker(app, width));
+    push_block(lines, crate::trust_prompt::render_workspace_prompt(app, width));
     push_block(
         lines,
         crate::im_setup::render_panel(app, width).unwrap_or_default(),
@@ -1952,8 +1953,7 @@ fn trust_hint_runs(app: &App, width: u16) -> Vec<RowRun> {
 /// The project trust picker: pi's title and path over the saved decision, the
 /// open session's trust state, the project plugin hashes, and the two options.
 ///
-/// Vanora has no directory-level trust chain, so the list is the project's
-/// plugin hashes and the saved decision is `trusted`, `untrusted`, or `partial`.
+/// The list shows the plugin hashes and whether their saved trust matches.
 fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.trust_picker else {
         return PickerBlock::default();

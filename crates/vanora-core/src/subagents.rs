@@ -246,7 +246,9 @@ pub(crate) fn discover_agent_catalog(
     }
 
     let mut project_definitions = BTreeMap::new();
-    if matches!(scope, AgentScope::Project | AgentScope::Both) {
+    if !project_dir.as_os_str().is_empty()
+        && matches!(scope, AgentScope::Project | AgentScope::Both)
+    {
         read_scope(project_dir, &mut project_definitions)?;
     }
     let project_ids = project_definitions.keys().cloned().collect();

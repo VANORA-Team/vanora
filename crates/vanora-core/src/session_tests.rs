@@ -22,6 +22,7 @@ mod session_initialization_tests {
             google_cloud_project: None,
             google_cloud_location: None,
             tool_dir: directory.to_path_buf(),
+            workspace_trusted: true,
             no_context_files: true,
             system_prompt: None,
             append_system_prompt: Vec::new(),
@@ -39,6 +40,42 @@ mod session_initialization_tests {
             scoped_models: Vec::new(),
             auto_resize_images: true,
         }
+    }
+
+    #[test]
+    fn restricted_workspace_keeps_user_context_and_skips_project_resources() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        let project = directory.path().join("project");
+        std::fs::create_dir(&user)?;
+        std::fs::create_dir_all(project.join(".vanora"))?;
+        std::fs::write(user.join("AGENTS.md"), "user context marker")?;
+        std::fs::write(project.join("AGENTS.md"), "project context marker")?;
+
+        let mut config = run_config(&project);
+        config.no_context_files = false;
+        config.agent_user_dir = user.join("agents");
+        let trusted = AgentSession::new(config.clone())?;
+        assert!(trusted.system_prompt.contains("user context marker"));
+        assert!(trusted.system_prompt.contains("project context marker"));
+
+        std::fs::write(
+            project.join(".vanora/permissions.json"),
+            "invalid project rules",
+        )?;
+        config.workspace_trusted = false;
+        let mut restricted = AgentSession::new(config)?;
+        assert!(restricted.system_prompt.contains("user context marker"));
+        assert!(!restricted.system_prompt.contains("project context marker"));
+        assert!(
+            restricted
+                .subagent_config
+                .agent_project_dir
+                .as_os_str()
+                .is_empty()
+        );
+        assert!(!restricted.reload_context_files()?);
+        Ok(())
     }
 
     async fn apply_pending(session: &mut AgentSession, pending: &PendingSwitchHandle) {

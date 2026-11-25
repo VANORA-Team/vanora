@@ -353,6 +353,7 @@ pub trait ToolFileSystem: Send + Sync {
 pub struct ToolWorkspace {
     pub(crate) file_system: Arc<dyn ToolFileSystem>,
     pub(crate) root: ToolPath,
+    pub(crate) workspace_trusted: bool,
     /// Readable skill resources are supported by the native local backend.
     skills: Option<Arc<SkillCatalog>>,
     /// Per-path locks shared by cloned/scoped handles, used to serialize
@@ -368,6 +369,7 @@ impl ToolWorkspace {
         Self {
             file_system,
             root,
+            workspace_trusted: false,
             skills: None,
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             lsp: None,
@@ -376,6 +378,13 @@ impl ToolWorkspace {
 
     /// Construct the default local filesystem workspace.
     pub fn local(root: impl AsRef<Path>) -> Result<Self> {
+        Self::local_with_trust(root, true)
+    }
+
+    pub(crate) fn local_with_trust(
+        root: impl AsRef<Path>,
+        workspace_trusted: bool,
+    ) -> Result<Self> {
         let root = root
             .as_ref()
             .canonicalize()
@@ -383,10 +392,12 @@ impl ToolWorkspace {
         if !root.is_dir() {
             bail!("tool directory {} is not a directory", root.display());
         }
-        let lsp = Arc::new(WorkspaceLsp::new(&root));
+        // Even a user-configured language server can run workspace build scripts.
+        let lsp = workspace_trusted.then(|| Arc::new(WorkspaceLsp::new(&root)));
         Ok(Self {
+            workspace_trusted,
             skills: Some(Arc::default()),
-            lsp: Some(lsp),
+            lsp,
             ..Self::new(
                 ToolPath::new(root.to_string_lossy().into_owned()),
                 Arc::new(LocalToolFileSystem::default()),

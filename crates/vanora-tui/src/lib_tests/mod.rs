@@ -144,6 +144,7 @@ fn test_tab(id: usize) -> Tab {
         queue_control: None,
         host: None,
         remote_session_id: None,
+        remote_workspace: None,
         prompt_tx: Some(prompt_tx),
         queue_tx,
         dequeue_tx,

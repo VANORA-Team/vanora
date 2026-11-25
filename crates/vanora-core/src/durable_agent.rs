@@ -92,6 +92,7 @@ struct Runtime {
     system_prompt: String,
     permission_mode: PermissionMode,
     permission_axes: PermissionAxes,
+    workspace_trusted: bool,
     request_options: ProviderRequestOptions,
     subagent_config: SubagentConfig,
     mcp_config: mcp::McpConfig,
@@ -139,7 +140,10 @@ impl DurableAgentBackend {
                 .agent_user_dir
                 .parent()
                 .unwrap_or(&config.agent_user_dir);
-            context_files::load_project_context_files(&tool_dir, agent_dir)
+            context_files::load_context_files(
+                config.workspace_trusted.then_some(tool_dir.as_path()),
+                agent_dir,
+            )
         };
         let system_prompt = agent::build_system_prompt(
             config.system_prompt.as_deref(),
@@ -153,12 +157,16 @@ impl DurableAgentBackend {
             .model_image_resize()
             .cloned();
         let permission_axes = crate::permission_axes_for_config(&config);
+        if !config.workspace_trusted {
+            config.mcp.clear_project_overlay();
+        }
         Ok(Self {
             runtime: Arc::new(Runtime {
                 tool_dir,
                 system_prompt,
                 permission_mode: config.permission_mode,
                 permission_axes,
+                workspace_trusted: config.workspace_trusted,
                 request_options: config.request_options,
                 subagent_config,
                 mcp_config: config.mcp,
@@ -199,7 +207,11 @@ impl Runtime {
             codemode_store: codemode::CodeModeStore::default(),
             codemode_cells: codemode::CellRegistry::default(),
             session_allowed_tools: HashSet::new(),
-            tool_runtime: SessionToolRuntime::new(&self.tool_dir, self.permission_axes)?,
+            tool_runtime: SessionToolRuntime::new(
+                &self.tool_dir,
+                self.permission_axes,
+                self.workspace_trusted,
+            )?,
         }));
         let mut conversations = self.conversations.lock().await;
         Ok(Arc::clone(conversations.entry(id).or_insert(state)))

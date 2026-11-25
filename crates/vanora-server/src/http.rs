@@ -268,6 +268,7 @@ async fn serve_inner(
     validate_owner_token(&owner_token)?;
     sessions.supervisor.ensure_rpc_request_store()?;
     let sessions_for_shutdown = sessions.clone();
+    let grants_database = grants_database.as_ref();
     let grants = SessionGrantStore::open(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
 
@@ -288,6 +289,22 @@ async fn serve_inner(
         .route("/v2/models", get(list_models))
         .route("/v2/access", get(access_info))
         .route("/v2/provider-auth/ws", get(crate::provider_auth::websocket))
+        .route(
+            "/v2/workspaces",
+            get(crate::workspace::browse).post(crate::workspace::create),
+        )
+        .route(
+            "/v2/workspaces/trust",
+            get(crate::workspace::trust_status).put(crate::workspace::set_trust),
+        )
+        .route(
+            "/v2/workspaces/sessions",
+            get(crate::workspace::list_sessions).post(crate::workspace::create_session),
+        )
+        .route(
+            "/v2/sessions/{session_id}/workspace",
+            get(crate::workspace::session_workspace),
+        )
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route(
             "/v2/sessions/import",

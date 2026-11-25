@@ -40,6 +40,7 @@ fn run_config(tool_dir: &Path, permission_mode: PermissionMode) -> RunConfig {
         google_cloud_project: None,
         google_cloud_location: None,
         tool_dir: tool_dir.to_path_buf(),
+        workspace_trusted: true,
         no_context_files: true,
         system_prompt: None,
         append_system_prompt: Vec::new(),

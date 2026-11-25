@@ -255,6 +255,8 @@ pub struct PluginLoadConfig<'a> {
     pub user_config_dir: &'a Path,
     pub settings: &'a crate::settings::VanoraSettings,
     pub cli_plugins: &'a [PathBuf],
+    /// Discover plugins from the selected workspace.
+    pub workspace_trusted: bool,
     pub trust_project: bool,
 }
 

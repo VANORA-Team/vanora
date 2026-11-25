@@ -123,6 +123,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
 
     let directory = tempfile::tempdir().unwrap();
     tabs[0].local_resources = Some(LocalTabResources {
+        workspace_trusted: true,
         directory: directory.path().to_owned(),
         agent_user_dir: directory.path().to_owned(),
         prompt_paths: Vec::new(),
