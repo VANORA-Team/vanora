@@ -21,7 +21,16 @@ def window_at(x, label):
     window.set_default_size(130, 105)
     window.move(x, 22)
     layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-    layout.pack_start(Gtk.Button(label=label), False, False, 0)
+    button = Gtk.Button(label=label)
+    clicks = 0
+
+    def clicked(widget):
+        nonlocal clicks
+        clicks += 1
+        widget.set_label(f"clicked {clicks}")
+
+    button.connect("clicked", clicked)
+    layout.pack_start(button, False, False, 0)
     password = Gtk.Entry()
     password.set_width_chars(8)
     password.set_visibility(False)

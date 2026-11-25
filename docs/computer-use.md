@@ -57,6 +57,8 @@ When a control grant returns an `invokable` list in its accessibility snapshot, 
 
 On Linux X11, select a window whose X11 process ID, title, and bounds uniquely match an AT-SPI window. For a dedicated desktop, set `launch.accessibilityBus` as shown above. For a personal desktop, set `VANORA_COMPUTER_USE_X11_A11Y_BUS` on the execution host to the trusted local AT-SPI bus for that session. Ambiguous windows and toolkits that report different coordinates can still be observed by screenshot. Wayland portal sources currently support screenshot observation. [AT-SPI Accessible interface](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Accessible.html)
 
+On an X11 test desktop, a focused GTK 3 window can also offer `invoke` for visible, enabled buttons whose AT-SPI bridge supplies a stable identity and a single default click action. Other toolkits can provide read-only snapshots when their window identity matches.
+
 Run `vanora computer-use status` on the execution host to see the current backend's reported capture and input availability. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
 
 ### macOS packaging and signing

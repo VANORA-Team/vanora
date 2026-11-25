@@ -178,7 +178,9 @@ fn accessibility_runtime_reads_the_selected_window_without_passwords() -> Result
         })
         .context("GTK fixture window is unavailable")?;
     let cancelled = AtomicBool::new(false);
-    let tree = backend.accessibility_from_address(target, &cancelled, address.clone())?;
+    let tree = backend
+        .accessibility_from_address(target, &cancelled, address.clone())
+        .context("read the initial GTK fixture tree")?;
     let content = tree
         .nodes
         .iter()
@@ -198,6 +200,61 @@ fn accessibility_runtime_reads_the_selected_window_without_passwords() -> Result
         .find(|candidate| candidate.title == target.title && candidate.id != target.id)
         .context("sibling GTK fixture window is unavailable")?;
     let (sibling_xid, _) = backend.resolve(sibling)?;
+
+    let snapshot = |backend: &mut X11Backend, focus| -> Result<usize> {
+        backend
+            .connection
+            .set_input_focus(InputFocus::PARENT, focus, x11rb::CURRENT_TIME)?
+            .check()?;
+        let snapshot = backend
+            .capture_accessibility(target, &cancelled, address.clone(), true)
+            .context("read the focused interactive GTK fixture tree")?;
+        let [index] = snapshot.invokable_nodes.as_slice() else {
+            bail!("the selected GTK window should expose one default button action");
+        };
+        assert_eq!(
+            snapshot.tree.nodes[*index].label.as_deref(),
+            Some("selected AT-SPI control")
+        );
+        Ok(*index)
+    };
+    let node = snapshot(&mut backend, xid)?;
+    backend
+        .connection
+        .set_input_focus(InputFocus::PARENT, sibling_xid, x11rb::CURRENT_TIME)?
+        .check()?;
+    let error = backend
+        .invoke_accessibility(target, node, &cancelled)
+        .unwrap_err();
+    assert_eq!(error.error.code, ErrorCode::TargetUnsafe);
+    assert_eq!(error.delivery, Delivery::NotSent);
+
+    let node = snapshot(&mut backend, xid)?;
+    let error = backend
+        .invoke_accessibility(target, node, &AtomicBool::new(true))
+        .unwrap_err();
+    assert_eq!(error.error.code, ErrorCode::Cancelled);
+    assert_eq!(error.delivery, Delivery::NotSent);
+
+    let node = snapshot(&mut backend, xid)?;
+    backend
+        .invoke_accessibility(target, node, &cancelled)
+        .context("invoke the selected GTK fixture button")?;
+    let replay = backend
+        .invoke_accessibility(target, node, &cancelled)
+        .unwrap_err();
+    assert_eq!(replay.error.code, ErrorCode::SnapshotStale);
+    assert_eq!(replay.delivery, Delivery::NotSent);
+    let after = backend
+        .accessibility_from_address(target, &cancelled, address.clone())
+        .context("read the GTK fixture after the accepted button action")?;
+    assert!(
+        after
+            .nodes
+            .iter()
+            .any(|node| node.label.as_deref() == Some("clicked 1"))
+    );
+
     let (geometry, _) = backend.geometry(xid, 0)?;
     backend
         .connection

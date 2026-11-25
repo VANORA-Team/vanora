@@ -1,4 +1,8 @@
-//! Read-only AT-SPI snapshots bound to an X11 client window.
+//! AT-SPI observations and default actions bound to an X11 client window.
+
+mod action;
+
+pub(super) use action::LiveSnapshot;
 
 use std::{
     collections::HashSet,
@@ -23,6 +27,7 @@ use zbus::{
 };
 
 use super::{AtomEnum, Geometry, Target, TargetKind, Window, X11Backend};
+use crate::AccessibilitySnapshot;
 
 pub(super) const BUS_ENV: &str = "VANORA_COMPUTER_USE_X11_A11Y_BUS";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -55,7 +60,7 @@ const STATE_VISIBLE: u32 = 1 << 30;
 type Object = (String, OwnedObjectPath);
 type Bounds = (i32, i32, i32, i32);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct WindowIdentity {
     xid: Window,
     owner_pid: u32,
@@ -69,18 +74,15 @@ impl X11Backend {
         target: &Target,
         cancelled: &AtomicBool,
     ) -> Result<AccessibilityTree, Failure> {
-        if target.kind != TargetKind::Window {
-            return Err(unavailable(
-                "Select a window before reading X11 accessibility.",
-            ));
-        }
-        let address = env::var(BUS_ENV)
-            .ok()
-            .and_then(|configured| trusted_address(&configured))
-            .ok_or_else(|| {
-                unavailable(format!("Set {BUS_ENV} to the trusted local AT-SPI bus."))
-            })?;
-        self.accessibility_from_address(target, cancelled, address)
+        self.accessibility_from_address(target, cancelled, configured_address()?)
+    }
+
+    pub(super) fn read_interactive_accessibility(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+    ) -> Result<AccessibilitySnapshot, Failure> {
+        self.capture_accessibility(target, cancelled, configured_address()?, true)
     }
 
     pub(super) fn accessibility_from_address(
@@ -89,19 +91,38 @@ impl X11Backend {
         cancelled: &AtomicBool,
         address: Address,
     ) -> Result<AccessibilityTree, Failure> {
+        Ok(self
+            .capture_accessibility(target, cancelled, address, false)?
+            .tree)
+    }
+
+    pub(super) fn capture_accessibility(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+        address: Address,
+        interactive: bool,
+    ) -> Result<AccessibilitySnapshot, Failure> {
+        self.semantic_snapshot = None;
+        if target.kind != TargetKind::Window {
+            return Err(unavailable(
+                "Select a window before reading X11 accessibility.",
+            ));
+        }
         let before = self.accessible_identity(target)?;
+        let interactive = interactive && self.check_focus(before.xid).is_ok();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| unavailable("Could not start the X11 accessibility reader."))?;
-        let tree = runtime.block_on(async {
+        let (tree, mut semantic) = runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = wait_for_cancel(cancelled) => Err(Failure::new(
                     ErrorCode::Cancelled, "X11 accessibility observation was cancelled."
                 )),
-                result = tokio::time::timeout(CAPTURE_TIMEOUT, read_tree(address, &before)) => {
-                    result.ok().and_then(Result::ok).ok_or_else(|| unavailable(
+                result = read_tree(address, &before, interactive) => {
+                    result.map_err(|_| unavailable(
                         "Could not verify and read the selected window's AT-SPI tree."
                     ))
                 }
@@ -113,7 +134,17 @@ impl X11Backend {
                 "The X11 window changed during accessibility observation.",
             ));
         }
-        Ok(tree)
+        let invokable_nodes = semantic.as_mut().map_or_else(Vec::new, |snapshot| {
+            snapshot.retain_current_buttons(self);
+            snapshot.indices()
+        });
+        if !invokable_nodes.is_empty() {
+            self.semantic_snapshot = semantic;
+        }
+        Ok(AccessibilitySnapshot {
+            tree,
+            invokable_nodes,
+        })
     }
 
     fn accessible_identity(&mut self, target: &Target) -> Result<WindowIdentity, Failure> {
@@ -224,6 +255,13 @@ impl X11Backend {
     }
 }
 
+fn configured_address() -> Result<Address, Failure> {
+    env::var(BUS_ENV)
+        .ok()
+        .and_then(|configured| trusted_address(&configured))
+        .ok_or_else(|| unavailable(format!("Set {BUS_ENV} to the trusted local AT-SPI bus.")))
+}
+
 fn unavailable(message: impl Into<String>) -> Failure {
     Failure::new(ErrorCode::CapabilityUnavailable, message)
 }
@@ -249,12 +287,34 @@ async fn wait_for_cancel(cancelled: &AtomicBool) {
     }
 }
 
-async fn read_tree(address: Address, window: &WindowIdentity) -> Result<AccessibilityTree> {
-    let connection = zbus::connection::Builder::address(address)?.build().await?;
-    let root = find_window(&connection, window).await?;
-    let tree = read_subtree(&connection, &root, window).await?;
-    ensure!(!tree.nodes.is_empty() && find_window(&connection, window).await? == root);
-    Ok(tree)
+async fn read_tree(
+    address: Address,
+    window: &WindowIdentity,
+    interactive: bool,
+) -> Result<(AccessibilityTree, Option<LiveSnapshot>)> {
+    let read = async {
+        let connection = zbus::connection::Builder::address(address.clone())?
+            .build()
+            .await?;
+        let root = find_window(&connection, window).await?;
+        let (tree, candidates) = read_subtree(&connection, &root, window, interactive).await?;
+        ensure!(!tree.nodes.is_empty() && find_window(&connection, window).await? == root);
+        Ok::<_, anyhow::Error>((connection, root, tree, candidates))
+    };
+    let (connection, root, tree, candidates) =
+        tokio::time::timeout(CAPTURE_TIMEOUT, read).await??;
+    let controls = if candidates.is_empty() {
+        None
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            action::remember(address, &connection, window, root, candidates),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    };
+    Ok((tree, controls))
 }
 
 async fn find_window(connection: &Connection, window: &WindowIdentity) -> Result<Object> {
@@ -319,12 +379,14 @@ async fn read_subtree(
     connection: &Connection,
     root: &Object,
     window: &WindowIdentity,
-) -> Result<AccessibilityTree> {
+    interactive: bool,
+) -> Result<(AccessibilityTree, Vec<action::ButtonSeed>)> {
     let mut tree = AccessibilityTree {
         nodes: Vec::new(),
         truncated: false,
     };
     let mut visited = HashSet::new();
+    let mut buttons = Vec::new();
     let mut pending = vec![(root.clone(), None, 0)];
     let mut remaining = MAX_NODES * 2;
     while let Some((node, parent, depth)) = pending.pop() {
@@ -410,6 +472,17 @@ async fn read_subtree(
             tree.truncated = true;
             continue;
         }
+        if interactive
+            && action::ordinary_button(role, state)
+            && let Some(label) = &label
+        {
+            buttons.push(action::ButtonSeed {
+                index: tree.nodes.len(),
+                node: node.clone(),
+                bounds: node_bounds,
+                label: label.clone(),
+            });
+        }
         tree.nodes.push(AccessibilityNode {
             depth,
             role: role_name,
@@ -430,7 +503,7 @@ async fn read_subtree(
             Err(_) => tree.truncated = true,
         }
     }
-    Ok(tree)
+    Ok((tree, buttons))
 }
 
 async fn read_text(

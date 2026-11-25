@@ -32,8 +32,8 @@ use x11rb::{
 
 use self::keyboard::{Key, Keymap};
 use crate::{
-    Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Point, Target,
-    TargetKind,
+    AccessibilitySnapshot, Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry,
+    Input, Point, Target, TargetKind,
 };
 
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
@@ -63,6 +63,7 @@ pub(super) struct X11Backend {
     has_xtest: bool,
     held_keys: Vec<u8>,
     held_buttons: Vec<u8>,
+    semantic_snapshot: Option<accessibility::LiveSnapshot>,
 }
 
 impl X11Backend {
@@ -111,6 +112,7 @@ impl X11Backend {
             has_xtest,
             held_keys: Vec::new(),
             held_buttons: Vec::new(),
+            semantic_snapshot: None,
         })
     }
 
@@ -658,6 +660,27 @@ impl Backend for X11Backend {
         self.read_accessibility(target, cancelled)
     }
 
+    fn accessibility_snapshot(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+    ) -> Result<AccessibilitySnapshot, Failure> {
+        self.read_interactive_accessibility(target, cancelled)
+    }
+
+    fn invoke_accessibility(
+        &mut self,
+        target: &Target,
+        node_index: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<(), BackendInputFailure> {
+        self.invoke_button(target, node_index, cancelled)
+    }
+
+    fn discard_accessibility_snapshot(&mut self) {
+        self.semantic_snapshot = None;
+    }
+
     fn perform(
         &mut self,
         target: &Target,
@@ -709,6 +732,7 @@ impl Backend for X11Backend {
     }
 
     fn release(&mut self) -> Result<()> {
+        self.semantic_snapshot = None;
         let mut result = Ok(());
         for button in self.held_buttons.clone().into_iter().rev() {
             if let Err(error) = self.button(button, false) {
