@@ -203,16 +203,17 @@ workspace with ordinary files and directories.
 Open `/host-task` in the source session to see the task list. Select a task and
 press Enter to see its details. The source session shows when a task needs a
 reply. In that case, `/host-task` opens the waiting task directly and lists
-its pending requests. Press Enter to respond in the task session on A. This
-includes `ask` questions, sandbox and other tool approvals, and supported
-interaction prompts. **B** returns to the task list. **C** cancels, **R** retries an unconfirmed
-submission with its original task ID, and **D** downloads the review files to
-a new local directory. The manifest identifies changed paths and their before
-and after digests. It includes the current contents of changed files that fit
-within the review limit. The task directory on the destination retains larger
-files, links and special entries. The task record reports links and special
-entries omitted from the review. **M** sends a finished result to the source
-session's model.
+its pending requests. Press Enter to respond in the task session from the
+client that submitted the task. Prompts include `ask` questions, sandbox
+approvals, and other tool approvals. A delegated `ask` waits for a reply before
+continuing. **B** returns to the task list. **C** cancels, **R** retries an
+unconfirmed submission with its original task ID, and **D** downloads the
+review files to a new local directory. The manifest identifies changed paths
+and their before and after digests. It includes the current contents of
+changed files that fit within the review limit. The task directory on the
+destination retains larger files, links and special entries. The task record
+reports links and special entries omitted from the review. **M** sends a
+finished result to the source session's model.
 
 ### Host task records and API
 

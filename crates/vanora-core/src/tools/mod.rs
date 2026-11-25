@@ -955,7 +955,7 @@ where
     }
 
     if let Some(result) = dispatch_stateless(
-        call,
+        &authorized,
         root,
         workspace,
         command_executor,
@@ -1573,7 +1573,7 @@ pub(crate) async fn execute_parallel_tool(
     }
 
     match dispatch_stateless(
-        call,
+        &authorized,
         root,
         workspace,
         command_executor,
@@ -1733,7 +1733,7 @@ async fn register_process_completion(
 /// the direct path's mutable session state.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_stateless(
-    call: &ToolCall,
+    authorized: &AuthorizedCall,
     root: &Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
@@ -1744,6 +1744,7 @@ async fn dispatch_stateless(
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Option<ToolResult> {
+    let call = authorized.call();
     if is_mcp_resource_tool(&call.name) {
         return Some(finalize_tool_result(
             execute_mcp_resource_tool(
@@ -1859,7 +1860,7 @@ async fn dispatch_stateless(
                 },
             );
         }
-        "ask" => ask_user(&call.input, interaction).await,
+        "ask" => ask_user(&call.input, interaction, authorized.host_task).await,
         name if name.starts_with("mcp__") => {
             return Some(finalize_tool_result(
                 mcp.call_tool(name, &call.input, cancellation).await,
@@ -1880,6 +1881,7 @@ async fn dispatch_stateless(
 pub(crate) struct AuthorizedCall {
     call: ToolCall,
     approval_lifetime: CancellationToken,
+    host_task: bool,
 }
 
 impl AuthorizedCall {
@@ -1918,6 +1920,7 @@ pub(crate) async fn authorize(
     Ok(AuthorizedCall {
         call: call.clone(),
         approval_lifetime,
+        host_task: permissions.host_task_checkout.is_some(),
     })
 }
 
@@ -2536,7 +2539,11 @@ fn optional_string_arg<'a>(input: &'a Value, name: &str) -> Result<Option<&'a st
     }
 }
 
-async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Result<String> {
+async fn ask_user(
+    input: &Value,
+    interaction: Option<&InteractionClient>,
+    host_task: bool,
+) -> Result<String> {
     let question = string_arg(input, "question")?;
     let choices = match input.get("choices") {
         None => Vec::new(),
@@ -2559,7 +2566,9 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
         Some(Value::Bool(blocking)) => *blocking,
         Some(_) => bail!("ask tool field \"blocking\" must be a boolean"),
     };
-    if !blocking {
+    // A delegated task retires its worker when the run settles. Keeping the
+    // question in the run ensures it can still be answered after reconnect.
+    if !blocking && !host_task {
         let id = interaction.defer_question(question.to_owned(), choices)?;
         return Ok(json!({"status": "pending", "questionId": id}).to_string());
     }

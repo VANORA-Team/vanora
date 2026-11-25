@@ -1120,6 +1120,12 @@ async fn run_prompt_inner(
         subagent_config.codemode_inline_budget,
         session_search.is_some(),
     )?;
+    if permissions.host_task_checkout.is_some()
+        && let Some(ask) = tool_specs.iter_mut().find(|tool| tool.name == "ask")
+    {
+        ask.description = "Ask the user on the originating Host and wait for the answer before resuming the task.".to_owned();
+        ask.input_schema["properties"]["blocking"]["default"] = serde_json::json!(true);
+    }
     if allowed_tools.is_none()
         && interaction.is_some_and(|client| client.host_coordination_available())
     {

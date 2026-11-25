@@ -22,8 +22,8 @@ use vanora_core::{
     permissions::{ApprovalPolicy, PermissionAxes, SandboxMode},
 };
 use vanora_protocol::{
-    GranularApprovalPolicy, InteractionKind, InteractionResponse, PermissionDecision,
-    PermissionSettings, RpcCommand, RpcInputRecord, RpcOutputRecord,
+    GranularApprovalPolicy, InteractionKind, InteractionRequestMessage, InteractionResponse,
+    PermissionDecision, PermissionSettings, RpcCommand, RpcInputRecord, RpcOutputRecord,
     host_task::{HostTaskRecord, HostTaskRequest, HostTaskStatus},
 };
 use vanora_server::{SessionManager, read_local_host_tasks, serve_without_durable};
@@ -44,7 +44,19 @@ const WRITTEN: &str = "approved on A";
 const SHELL_MARKER: &str = "confined task shell";
 const NATIVE_TASK: &str = "Run a native shell command in the task's nested directory.";
 const NATIVE_COMMAND: &str = "echo delegated-shell > shell.txt; echo delegated-shell-finished";
+const ESCALATION_TASK: &str = "Ask the requester to approve two explicit sandbox exceptions.";
+const ESCALATION_OUTPUT: &str = "escalated-shell-finished";
+const ESCALATION_CASES: [(&str, PermissionDecision); 2] = [
+    ("denied.txt", PermissionDecision::Deny),
+    ("approved.txt", PermissionDecision::AllowOnce),
+];
 const READ_ONLY_TASK: &str = "Check whether B permits a file write.";
+const ASK_TASK: &str = "Ask the requester three questions.";
+const QUESTIONS: [(&str, &str, Option<bool>); 3] = [
+    ("Which profile should the task use?", "development", None),
+    ("Which target should the task use?", "x86_64", Some(false)),
+    ("Which output should the task use?", "binary", Some(true)),
+];
 const WAIT: Duration = Duration::from_secs(20);
 
 #[test]
@@ -434,6 +446,83 @@ fn delegated_native_command_uses_b_policy_and_gets_approval_from_a() {
 }
 
 #[test]
+fn delegated_sandbox_escalation_waits_for_requester_decisions() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let target = files.path().join("existing-B");
+    let data = files.path().join("B-data");
+    fs::create_dir_all(target.join(WORKING_DIRECTORY)).unwrap();
+    fs::create_dir(&data).unwrap();
+    let request = policy_task_request(&target, ESCALATION_TASK);
+    let id = uuid::Uuid::new_v4().to_string();
+    let axes = PermissionAxes::new(
+        SandboxMode::WorkspaceWrite,
+        ApprovalPolicy::Granular(GranularApprovalPolicy {
+            sandbox_approval: true,
+            ..Default::default()
+        }),
+    );
+    let model = Router::new().route("/v1/chat/completions", post(escalation_model_reply));
+
+    run_on_core(
+        &target,
+        &data,
+        SessionStore::from_data_dir(&data),
+        axes,
+        model,
+        async |client, _| {
+            client.host_task_submit(&id, &request).await.unwrap();
+            let running = wait_started(&client, &id).await;
+            let working_directory = Path::new(&running.checkout).join(WORKING_DIRECTORY);
+            let mut observed = wait_pending_task_interaction(&client, &id).await;
+            let mut socket = Socket::connect(&client, session_id(&running)).await;
+            for (index, (path, decision)) in ESCALATION_CASES.into_iter().enumerate() {
+                if index != 0 {
+                    observed = wait_pending_task_interaction(&client, &id).await;
+                }
+                let pending = socket.interaction().await;
+                assert_eq!(pending, observed);
+                let InteractionKind::Permission {
+                    tool_name,
+                    input,
+                    reason,
+                    ..
+                } = pending.kind
+                else {
+                    panic!("expected sandbox escalation: {pending:?}");
+                };
+                assert_eq!(tool_name, "bash");
+                assert_eq!(input, escalation_input(path));
+                assert_eq!(reason.as_deref(), Some("outside the session's confinement"));
+                assert!(!working_directory.join(path).exists());
+                let reply = socket
+                    .reply(
+                        &format!("decide-escalation-{index}"),
+                        pending.id,
+                        InteractionResponse::Permission(decision),
+                        None,
+                    )
+                    .await;
+                assert!(reply.success, "{reply:?}");
+            }
+
+            let finished = wait_terminal(&client, &id).await;
+            assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
+            assert_eq!(finished.result.as_deref(), Some(RESULT));
+            let changes = client.host_task_changes(&id).await.unwrap();
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].path, format!("{WORKING_DIRECTORY}/approved.txt"));
+            assert!(!working_directory.join("denied.txt").exists());
+            assert!(working_directory.join("approved.txt").is_file());
+            assert!(!target.join(WORKING_DIRECTORY).join("approved.txt").exists());
+            assert_eq!(
+                reported_permissions(&client, session_id(&finished)).await,
+                permission_settings(axes)
+            );
+        },
+    );
+}
+
+#[test]
 fn delegated_task_respects_b_read_only_policy() {
     let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let target = files.path().join("existing-B");
@@ -471,6 +560,82 @@ fn delegated_task_respects_b_read_only_policy() {
             assert_eq!(
                 reported_permissions(&client, session_id(&finished)).await,
                 permission_settings(axes)
+            );
+        },
+    );
+}
+
+#[test]
+fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let target = files.path().join("existing-B");
+    let data = files.path().join("B-data");
+    fs::create_dir_all(target.join(WORKING_DIRECTORY)).unwrap();
+    fs::create_dir(&data).unwrap();
+    let request = policy_task_request(&target, ASK_TASK);
+    let id = uuid::Uuid::new_v4().to_string();
+    let model = Router::new().route("/v1/chat/completions", post(ask_model_reply));
+
+    run_on_core(
+        &target,
+        &data,
+        SessionStore::from_data_dir(&data),
+        PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never),
+        model,
+        async |client, _| {
+            client.host_task_submit(&id, &request).await.unwrap();
+            let running = wait_started(&client, &id).await;
+            assert_eq!(running.status, HostTaskStatus::Running, "{running:?}");
+            let session = session_id(&running);
+            let pending = wait_pending_task_interaction(&client, &id).await;
+
+            let mut socket = Socket::connect(&client, session).await;
+            assert_eq!(socket.interaction().await, pending);
+            socket.disconnect().await;
+            let observed = client.observe_host_task(&id).await.unwrap();
+            assert_eq!(observed.record.status, HostTaskStatus::Running);
+            assert_eq!(
+                observed.interactions.as_slice(),
+                std::slice::from_ref(&pending)
+            );
+            let mut socket = Socket::connect(&client, session).await;
+            let replayed = socket.interaction().await;
+            assert_eq!(replayed, pending);
+
+            for (index, (prompt, answer, _)) in QUESTIONS.into_iter().enumerate() {
+                let question = if index == 0 {
+                    replayed.clone()
+                } else {
+                    socket.interaction().await
+                };
+                assert!(!question.deferred);
+                assert_eq!(
+                    question.kind,
+                    InteractionKind::Question {
+                        question: prompt.to_owned(),
+                        choices: vec![answer.to_owned()],
+                    }
+                );
+                let reply = socket
+                    .reply(
+                        &format!("answer-question-{index}"),
+                        question.id,
+                        InteractionResponse::Answer(answer.to_owned()),
+                        None,
+                    )
+                    .await;
+                assert!(reply.success, "{reply:?}");
+            }
+            let finished = wait_terminal(&client, &id).await;
+            assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
+            assert_eq!(finished.result.as_deref(), Some(RESULT));
+            assert!(
+                client
+                    .observe_host_task(&id)
+                    .await
+                    .unwrap()
+                    .interactions
+                    .is_empty()
             );
         },
     );
@@ -657,6 +822,24 @@ async fn wait_terminal(client: &RemoteServerClient, id: &str) -> HostTaskRecord 
     poll_task(client, id, HostTaskStatus::is_terminal).await
 }
 
+async fn wait_pending_task_interaction(
+    client: &RemoteServerClient,
+    id: &str,
+) -> InteractionRequestMessage {
+    timeout(WAIT, async {
+        loop {
+            let observed = client.observe_host_task(id).await.unwrap();
+            assert_eq!(observed.record.status, HostTaskStatus::Running);
+            if let [request] = observed.interactions.as_slice() {
+                break request.clone();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out awaiting a Host task interaction")
+}
+
 async fn poll_task(
     client: &RemoteServerClient,
     id: &str,
@@ -760,6 +943,103 @@ async fn native_model_reply(Json(request): Json<Value>) -> impl IntoResponse {
             0,
             tool_call("native_shell", "bash", json!({ "command": NATIVE_COMMAND })),
             "tool_calls",
+        )
+    }
+}
+
+fn escalation_input(path: &str) -> Value {
+    json!({
+        "command": format!("echo approved > {path}; echo {ESCALATION_OUTPUT}"),
+        "sandboxPermissions": "require_escalated",
+        "justification": "Exercise a one-time sandbox exception in the test workspace.",
+    })
+}
+
+async fn escalation_model_reply(Json(request): Json<Value>) -> impl IntoResponse {
+    let messages = request["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"] == ESCALATION_TASK)
+    );
+    let results = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect::<Vec<_>>();
+    if let Some(denied) = results.first() {
+        assert!(
+            denied["content"]
+                .to_string()
+                .contains("user denied permission")
+        );
+    }
+    let step = results.len();
+    if let Some((path, _)) = ESCALATION_CASES.get(step) {
+        model_sse(
+            step,
+            tool_call(
+                &format!("escalation_{step}"),
+                "bash",
+                escalation_input(path),
+            ),
+            "tool_calls",
+        )
+    } else {
+        assert_eq!(step, ESCALATION_CASES.len());
+        assert!(
+            results[1]["content"]
+                .to_string()
+                .contains(ESCALATION_OUTPUT)
+        );
+        model_sse(
+            step,
+            json!({ "role": "assistant", "content": RESULT }),
+            "stop",
+        )
+    }
+}
+
+async fn ask_model_reply(Json(request): Json<Value>) -> impl IntoResponse {
+    let messages = request["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"] == ASK_TASK)
+    );
+    let ask = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "ask")
+        .unwrap();
+    assert_eq!(
+        ask["function"]["parameters"]["properties"]["blocking"]["default"],
+        true
+    );
+    let answered = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect::<Vec<_>>();
+    for (message, (_, answer, _)) in answered.iter().zip(QUESTIONS) {
+        assert_eq!(message["content"], answer);
+    }
+    let step = answered.len();
+    if let Some((question, answer, blocking)) = QUESTIONS.get(step) {
+        let mut input = json!({ "question": question, "choices": [answer] });
+        if let Some(blocking) = blocking {
+            input["blocking"] = json!(blocking);
+        }
+        model_sse(
+            step,
+            tool_call(&format!("host_question_{step}"), "ask", input),
+            "tool_calls",
+        )
+    } else {
+        assert_eq!(step, QUESTIONS.len());
+        model_sse(
+            step,
+            json!({ "role": "assistant", "content": RESULT }),
+            "stop",
         )
     }
 }
