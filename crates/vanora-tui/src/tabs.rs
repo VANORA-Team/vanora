@@ -283,6 +283,7 @@ impl Tab {
             app.computer_use = crate::computer_use::ComputerUseUi::remote(
                 remote.client.clone(),
                 session_id.clone(),
+                remote.host.as_deref(),
             );
         }
         if let Some(workspace) = &workspace

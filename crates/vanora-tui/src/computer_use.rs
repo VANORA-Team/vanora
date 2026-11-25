@@ -13,7 +13,8 @@ use tokio::{
 use vanora_client::RemoteServerClient;
 use vanora_core::ComputerUseControl;
 use vanora_protocol::{
-    ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW, RpcOutputRecord,
+    COMMAND_COMPUTER_USE_STATUS, ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW,
+    RpcOutputRecord,
     computer_use::{Access, Preview, SessionInfo, SessionState},
 };
 
@@ -24,6 +25,7 @@ use crate::{
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_REQUEST_ID: &str = "computer-use-control";
+const PREVIEW_STATUS_ID: &str = "computer-use-preview-status";
 
 #[derive(Clone)]
 enum Endpoint {
@@ -31,6 +33,7 @@ enum Endpoint {
     Remote {
         client: RemoteServerClient,
         session_id: String,
+        host: String,
     },
 }
 
@@ -42,6 +45,7 @@ pub(crate) struct ComputerUseUi {
 
 struct PreviewView {
     latest: watch::Receiver<Option<Preview>>,
+    status: Option<watch::Receiver<Option<SessionInfo>>>,
     task: JoinHandle<()>,
     thumbnail: RefCell<Option<Thumbnail>>,
 }
@@ -68,9 +72,18 @@ impl ComputerUseUi {
         }
     }
 
-    pub(crate) fn remote(client: RemoteServerClient, session_id: String) -> Self {
+    pub(crate) fn remote(
+        client: RemoteServerClient,
+        session_id: String,
+        host: Option<&str>,
+    ) -> Self {
+        let host = sanitize_single_line(host.unwrap_or_else(|| client.server_authority()));
         Self {
-            endpoint: Some(Endpoint::Remote { client, session_id }),
+            endpoint: Some(Endpoint::Remote {
+                client,
+                session_id,
+                host,
+            }),
             preview: None,
         }
     }
@@ -96,15 +109,26 @@ impl ComputerUseUi {
                 });
                 self.preview = Some(PreviewView {
                     latest,
+                    status: None,
                     task,
                     thumbnail: RefCell::default(),
                 });
             }
-            Endpoint::Remote { client, session_id } => {
+            Endpoint::Remote {
+                client, session_id, ..
+            } => {
                 let (publish, latest) = watch::channel(None);
+                let (publish_status, status) = watch::channel(None);
                 let task = tokio::spawn(async move {
-                    let result =
-                        receive_preview(&client, &session_id, &publish, tab_id, &events).await;
+                    let result = receive_preview(
+                        &client,
+                        &session_id,
+                        &publish,
+                        &publish_status,
+                        tab_id,
+                        &events,
+                    )
+                    .await;
                     publish.send_replace(None);
                     let _ = events.send((tab_id, UiEvent::ComputerUsePreviewChanged));
                     if let Err(error) = result {
@@ -118,6 +142,7 @@ impl ComputerUseUi {
                 });
                 self.preview = Some(PreviewView {
                     latest,
+                    status: Some(status),
                     task,
                     thumbnail: RefCell::default(),
                 });
@@ -162,7 +187,9 @@ pub(crate) fn command(
                 status_message(control.snapshot())
             };
         }
-        Endpoint::Remote { client, session_id } => {
+        Endpoint::Remote {
+            client, session_id, ..
+        } => {
             app.status = if stop {
                 "Stopping Computer Use…"
             } else {
@@ -261,27 +288,30 @@ async fn remote_control(
             } else if data["restrictedBySharing"].as_bool() == Some(true) {
                 Ok("Computer Use is disabled in this shared session".to_owned())
             } else {
-                let session = data
-                    .get_mut("session")
-                    .context("missing Computer Use session state")?
-                    .take();
-                Ok(status_message(
-                    serde_json::from_value(session).context("invalid Computer Use status reply")?,
-                ))
+                Ok(status_message(read_status(&mut data)?))
             };
         }
     }
     bail!("owner connection closed before acknowledging the request")
 }
 
+fn read_status(data: &mut Value) -> Result<Option<SessionInfo>> {
+    let session = data
+        .get_mut("session")
+        .context("missing Computer Use session state")?
+        .take();
+    serde_json::from_value(session).context("invalid Computer Use status reply")
+}
+
 async fn receive_preview(
     client: &RemoteServerClient,
     session_id: &str,
     publish: &watch::Sender<Option<Preview>>,
+    publish_status: &watch::Sender<Option<SessionInfo>>,
     tab_id: usize,
     events: &EventSink,
 ) -> Result<()> {
-    let (_writer, mut reader) = timeout(
+    let (mut writer, mut reader) = timeout(
         CONTROL_TIMEOUT,
         client.connect_computer_use(session_id, true),
     )
@@ -290,6 +320,9 @@ async fn receive_preview(
     .into_parts();
     let ready_deadline = Instant::now() + CONTROL_TIMEOUT;
     let mut ready = false;
+    let mut source = None;
+    let mut requested_source = None;
+    let mut status_pending = false;
     loop {
         let next = if ready {
             reader.receive_record().await?
@@ -299,26 +332,74 @@ async fn receive_preview(
                 .context("server did not enable live Computer Use previews")??
         };
         let Some(record) = next else { break };
-        if let RpcOutputRecord::Event(Value::Object(mut event)) = record
-            && event.get("type").and_then(Value::as_str) == Some(EVENT_COMPUTER_USE_PREVIEW)
-            && event.get("sessionId").and_then(Value::as_str) == Some(session_id)
-        {
-            ready = true;
-            let preview = serde_json::from_value(
-                event
-                    .remove("preview")
-                    .context("missing Computer Use preview field")?,
-            )?;
-            publish.send_replace(preview);
-            if events
-                .send((tab_id, UiEvent::ComputerUsePreviewChanged))
-                .is_err()
+        match record {
+            RpcOutputRecord::Event(Value::Object(mut event))
+                if event.get("type").and_then(Value::as_str)
+                    == Some(EVENT_COMPUTER_USE_PREVIEW)
+                    && event.get("sessionId").and_then(Value::as_str) == Some(session_id) =>
             {
-                return Ok(());
+                ready = true;
+                let preview: Option<Preview> = serde_json::from_value(
+                    event
+                        .remove("preview")
+                        .context("missing Computer Use preview field")?,
+                )?;
+                source = preview.as_ref().and_then(|preview| {
+                    Some((
+                        preview.desktop_session_id.clone(),
+                        preview.target_id.clone()?,
+                    ))
+                });
+                if source.is_none() {
+                    requested_source = None;
+                    publish_status.send_replace(None);
+                }
+                publish.send_replace(preview);
             }
+            RpcOutputRecord::Response(mut reply)
+                if reply.id.as_deref() == Some(PREVIEW_STATUS_ID)
+                    && reply.command == COMMAND_COMPUTER_USE_STATUS =>
+            {
+                status_pending = false;
+                let session = reply
+                    .data
+                    .as_mut()
+                    .filter(|_| reply.success)
+                    .and_then(|data| read_status(data).ok().flatten());
+                publish_status.send_replace(session);
+            }
+            _ => continue,
+        }
+        if events
+            .send((tab_id, UiEvent::ComputerUsePreviewChanged))
+            .is_err()
+        {
+            return Ok(());
+        }
+        if !status_pending && source.is_some() && source != requested_source {
+            requested_source = source.clone();
+            status_pending = writer
+                .send_computer_use(ComputerUseControlRequest::Status {
+                    id: PREVIEW_STATUS_ID.to_owned(),
+                })
+                .await
+                .is_ok();
         }
     }
     Ok(())
+}
+
+fn preview_source_title(session: Option<&SessionInfo>, preview: &Preview) -> Option<String> {
+    let session = session.filter(|session| {
+        session.state == SessionState::Active
+            && session.desktop_session_id == preview.desktop_session_id
+    })?;
+    let target = session
+        .target
+        .as_ref()
+        .filter(|target| Some(target.id.as_str()) == preview.target_id.as_deref())?;
+    let title = sanitize_single_line(&target.title);
+    (!title.trim().is_empty()).then_some(title)
 }
 
 pub(crate) fn preview_visible(app: &App) -> bool {
@@ -345,8 +426,21 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
     let width = area.width.clamp(1, 160);
     let height = area.height.saturating_sub(3).clamp(1, 80);
     let mut thumbnail = view.thumbnail.borrow_mut();
-    {
+    let (host, session) = match app.computer_use.endpoint.as_ref() {
+        Some(Endpoint::Local(control)) => ("Local desktop", control.snapshot()),
+        Some(Endpoint::Remote { host, .. }) => (
+            host.as_str(),
+            view.status
+                .as_ref()
+                .and_then(|status| status.borrow().clone()),
+        ),
+        None => ("Desktop", None),
+    };
+    let source_title = {
         let latest = view.latest.borrow();
+        let source_title = latest
+            .as_ref()
+            .and_then(|preview| preview_source_title(session.as_ref(), preview));
         match latest.as_ref() {
             Some(preview)
                 if !thumbnail.as_ref().is_some_and(|cached| {
@@ -374,12 +468,15 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
             None => *thumbnail = None,
             _ => {}
         }
-    }
-    let title = match app.computer_use.endpoint.as_ref() {
-        Some(Endpoint::Local(_)) => "Computer Use · Local desktop · Esc close · S stop",
-        _ => "Computer Use · Remote desktop · Esc close · S stop",
+        source_title
     };
-    let mut lines = vec![Line::from(title), Line::from(app.status.clone())];
+    let heading = format!("Computer Use · {host} · Esc close · S stop");
+    let status = match source_title {
+        Some(source) if !app.status.is_empty() => format!("{source} · {}", app.status),
+        Some(source) => source,
+        None => app.status.clone(),
+    };
+    let mut lines = vec![Line::from(heading), Line::from(status)];
     if let Some(preview) = thumbnail.as_ref() {
         lines.extend_from_slice(&preview.rows);
     } else if view.task.is_finished() {
@@ -396,6 +493,64 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vanora_protocol::computer_use::{
+        Capabilities, Frame as DesktopFrame, Scope, Target, TargetKind,
+    };
+
+    #[test]
+    fn remote_preview_uses_the_profile_name_or_only_the_server_authority() {
+        let client =
+            RemoteServerClient::new("https://[2001:db8::1]:8420/private-prefix", "token").unwrap();
+        for (profile, expected) in [
+            (Some("Build workstation"), "Build workstation"),
+            (None, "[2001:db8::1]:8420"),
+        ] {
+            let ui = ComputerUseUi::remote(client.clone(), "session".to_owned(), profile);
+            let Some(Endpoint::Remote { host, .. }) = ui.endpoint else {
+                panic!("expected a remote preview endpoint");
+            };
+            assert_eq!(host, expected);
+        }
+    }
+
+    #[test]
+    fn preview_source_title_requires_the_same_live_desktop_and_target() {
+        let mut session = SessionInfo {
+            desktop_session_id: "desktop".to_owned(),
+            state: SessionState::Active,
+            access: Access::Control,
+            scope: Scope::TestDesktop,
+            target: Some(Target {
+                id: "editor".to_owned(),
+                title: "Editor\nBuild".to_owned(),
+                kind: TargetKind::Window,
+            }),
+            capabilities: Capabilities::default(),
+        };
+        let mut preview = Preview {
+            desktop_session_id: session.desktop_session_id.clone(),
+            target_id: Some("editor".to_owned()),
+            frame: DesktopFrame {
+                frame_id: "frame".to_owned(),
+                width: 1,
+                height: 1,
+                mime_type: "image/png".to_owned(),
+                data: String::new(),
+            },
+        };
+        assert_eq!(
+            preview_source_title(Some(&session), &preview).as_deref(),
+            Some("Editor Build")
+        );
+        preview.target_id = Some("terminal".to_owned());
+        assert_eq!(preview_source_title(Some(&session), &preview), None);
+        preview.target_id = Some("editor".to_owned());
+        session.desktop_session_id = "other-desktop".to_owned();
+        assert_eq!(preview_source_title(Some(&session), &preview), None);
+        session.desktop_session_id = preview.desktop_session_id.clone();
+        session.state = SessionState::Closed;
+        assert_eq!(preview_source_title(Some(&session), &preview), None);
+    }
 
     #[tokio::test]
     async fn preview_is_hidden_while_the_user_answers_an_interaction() {

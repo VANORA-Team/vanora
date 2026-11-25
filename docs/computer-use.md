@@ -32,7 +32,7 @@ A `process.start` launch still goes through command permission checks. If the co
 
 In the local TUI, add a `personalDesktop` entry to the same user configuration. Set its `helper`, `args`, `workspace`, and optional `control` fields as above. When the model requests the source, Vanora asks the user to authorize observation or control, then prompts for a target. Screen images are sent to the current model service. A single window can be shared for observation. Sending global mouse or keyboard input requires selecting a display.
 
-Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to inspect or revoke the current grant. Stopping is independent of the model's current call. The remote server offers live controls and preview on an explicitly opted-in owner connection. [Server desktop events](server.md)
+Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to inspect or revoke the current grant. The preview shows the execution host and the selected source's name when available. Stopping is independent of the model's current call. The remote server offers live controls and preview on an explicitly opted-in owner connection. [Server desktop events](server.md)
 
 ## Platform setup
 

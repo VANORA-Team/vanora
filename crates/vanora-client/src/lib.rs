@@ -291,6 +291,11 @@ impl RemoteServerClient {
         })
     }
 
+    /// Display the server host and optional port without the reverse-proxy path.
+    pub fn server_authority(&self) -> &str {
+        self.base_url.authority()
+    }
+
     /// Create a client that additionally trusts one or more PEM-encoded CA
     /// certificates for HTTPS and WSS connections.
     ///
