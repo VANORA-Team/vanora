@@ -260,6 +260,17 @@ pub(crate) fn tool_title_segments(
     };
     match detail.name.as_str() {
         "bash" => plain(bash_call_summary(detail, workspace_root)),
+        "agent" => {
+            let mut segments = vec![name("agent")];
+            if let Some(summary) = agent_call_summary(&detail.input) {
+                segments.push(ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" {}", compact_tool_summary(&summary)),
+                });
+            }
+            segments
+        }
         "ask" => {
             let questions = ask_questions(&detail.input);
             let mut segments = vec![name("ask")];
@@ -351,6 +362,35 @@ pub(crate) fn tool_title_segments(
         }
         _ => plain(sanitize_single_line(&detail.name)),
     }
+}
+
+/// What an `agent` call delegates: one agent and its task, or a batch or chain by its agents.
+fn agent_call_summary(input: &Value) -> Option<String> {
+    let agents = |key: &str| {
+        input.get(key).and_then(Value::as_array).map(|tasks| {
+            tasks
+                .iter()
+                .filter_map(|task| task.get("agent").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(batch) = agents("tasks") {
+        return Some(format!("batch of {}: {}", batch.len(), batch.join(", ")));
+    }
+    if let Some(chain) = agents("chain") {
+        return Some(format!("chain of {}: {}", chain.len(), chain.join(" → ")));
+    }
+    let agent = input.get("agent").and_then(Value::as_str)?;
+    let task = input
+        .get("task")
+        .and_then(Value::as_str)
+        .and_then(|task| task.lines().find(|line| !line.trim().is_empty()))
+        .unwrap_or_default();
+    Some(if task.is_empty() {
+        agent.to_owned()
+    } else {
+        format!("{agent}: {}", task.trim())
+    })
 }
 
 /// The questions an `ask` call put to the user, read from its input. A call recorded before forms

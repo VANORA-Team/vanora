@@ -130,7 +130,14 @@ impl App {
                 }
                 self.queue_modes_initialized = true;
             }
-            UiEvent::Agent(event) => self.handle_agent_event(event),
+            UiEvent::Agent(event) => {
+                // A workflow the agent started, waited on or stopped shows in the sidebar at once.
+                if matches!(&event, vanora_core::AgentEvent::ToolCallEnd { name, .. } if name == "workflow")
+                {
+                    self.workflows_stale = true;
+                }
+                self.handle_agent_event(event);
+            }
             UiEvent::WorkflowCells(cells) => self.workflow_cells = cells,
             UiEvent::SessionMessageResult(message) => {
                 self.status = sanitize_terminal_text(&message)
@@ -164,19 +171,35 @@ impl App {
                             | BackgroundSubagentStatus::Interrupted
                     ) && was_running.contains(&run.task_id)
                     {
-                        self.unread_subagent_runs.insert(run.task_id.clone());
+                        // A run the reader is looking at is not news to them.
+                        let viewing = self.agent_view.as_ref().and_then(AgentKey::task_id)
+                            == Some(run.task_id.as_str());
+                        if !viewing {
+                            self.unread_subagent_runs.insert(run.task_id.clone());
+                        }
                         self.status = format!(
-                            "Subagent run {} {}",
-                            run.steps
-                                .first()
-                                .map(|step| step.agent.as_str())
-                                .unwrap_or(run.task_id.as_str()),
-                            run_status_label(run.status)
+                            "Subagent {}",
+                            crate::widgets::agents::run_status_sentence(run)
                         );
                     }
                 }
+                if self
+                    .stop_armed
+                    .as_ref()
+                    .is_some_and(|(task_id, _)| !was_running.contains(task_id))
+                {
+                    self.stop_armed = None;
+                }
                 self.subagent_runs = runs;
+                self.prune_agent_histories();
             }
+            UiEvent::SubagentControl(control) => self.subagent_control = Some(control),
+            UiEvent::SubagentHistory {
+                task_id,
+                step,
+                result,
+            } => self.apply_agent_history(task_id, step, result),
+            UiEvent::TeamHistory { session, result } => self.apply_team_history(session, result),
             UiEvent::AgentState {
                 goal,
                 todos,

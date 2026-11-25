@@ -4,6 +4,8 @@
 //! checks the rows against the ANSI strings their builders used to produce, row by
 //! row.
 
+pub(crate) mod agent_page;
+pub(crate) mod agents;
 pub(crate) mod ansi;
 pub(crate) mod composer;
 pub(crate) mod header;

@@ -145,6 +145,22 @@ pub(crate) fn gutter_rows(
 pub(crate) fn placeholder_row(app: &App, width: usize) -> Line<'static> {
     let cursor = text::span(theme::fg("text").add_modifier(Modifier::REVERSED), " ");
     let mut spans = vec![cursor];
+    // A message addressed to a subagent run says so where it is typed.
+    if let Some(steer) = &app.subagent_steer {
+        let verb = if steer.follow_up {
+            "Follow up"
+        } else {
+            "Steer"
+        };
+        let room = width.saturating_sub(2);
+        let label = format!("{verb} {} · Esc cancel", sanitize_single_line(&steer.label));
+        let (label, _) = crate::truncate_fragment_to_width(&label, room);
+        spans.push(text::span(
+            theme::fg("accent").add_modifier(Modifier::ITALIC),
+            label,
+        ));
+        return text::line(spans);
+    }
     let placeholder_width = display_width(PLACEHOLDER);
     if width > placeholder_width + 1 {
         spans.push(text::span(

@@ -31,6 +31,7 @@ use tokio::{
 
 use crate::{
     AgentQueueHandle, CancellationToken, PromptBehavior,
+    subagent_history::{Recorded, StepHistory, SubagentHistoryPage},
     subagent_request::{SubagentInvocation, SubagentTask},
 };
 
@@ -155,8 +156,49 @@ pub struct SubagentStepSnapshot {
     pub started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<u64>,
+    /// What the agent is doing now: the tool it runs, or that it is thinking.
+    /// Cleared once the step ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    /// The agent's recent activity, oldest first: the tools it called and the
+    /// first line of what it wrote, at most [`MAX_SUBAGENT_STEP_LOG`] entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<String>,
+    /// Model turns the agent has started.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns: u32,
+    /// Tool calls the agent has made.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tool_calls: u32,
+    /// Tokens the agent's model requests have used.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tokens: u64,
+    /// The revision of the agent's detailed history, which
+    /// [`SubagentControl::history`] reads. It moves whenever the history
+    /// changes, so a frontend showing the history knows when to read it again.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub history_revision: u64,
 }
 
+/// Most entries a step keeps in its activity log.
+pub const MAX_SUBAGENT_STEP_LOG: usize = 40;
+
+/// Most characters one activity entry keeps.
+const MAX_SUBAGENT_ACTIVITY_CHARS: usize = 160;
+
+/// Most characters a step keeps of its agent's output or error.
+const MAX_SUBAGENT_STEP_OUTPUT_CHARS: usize = 16_000;
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// The steps of a run built from its task specs. A pending step has not
+/// started, so it has no start time.
 fn steps_from_specs(
     specs: &[BackgroundSubagentTaskSpec],
     status: SubagentStepStatus,
@@ -176,10 +218,57 @@ fn steps_from_specs(
             branch: None,
             output: None,
             error: None,
-            started_at_ms: Some(started_at_ms),
+            started_at_ms: (status != SubagentStepStatus::Pending).then_some(started_at_ms),
             ended_at_ms: None,
+            activity: None,
+            log: Vec::new(),
+            turns: 0,
+            tool_calls: 0,
+            tokens: 0,
+            history_revision: 0,
         })
         .collect()
+}
+
+/// `text` on one line, cut to `limit` characters with an ellipsis.
+fn activity_line(text: &str, limit: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= limit {
+        return line;
+    }
+    let mut cut = line
+        .chars()
+        .take(limit.saturating_sub(1))
+        .collect::<String>();
+    cut.push('…');
+    cut
+}
+
+/// A short description of a tool call for the activity line: the tool name
+/// and its most telling argument, such as a command, path or pattern.
+fn tool_activity(name: &str, input: &serde_json::Value) -> String {
+    let argument = [
+        "command",
+        "path",
+        "pattern",
+        "url",
+        "query",
+        "question",
+        "file_path",
+    ]
+    .iter()
+    .find_map(|key| input.get(*key).and_then(serde_json::Value::as_str))
+    .or_else(|| {
+        input
+            .get("questions")
+            .and_then(|questions| questions.get(0))
+            .and_then(|question| question.get("question"))
+            .and_then(serde_json::Value::as_str)
+    });
+    match argument {
+        Some(argument) => activity_line(&format!("{name} {argument}"), MAX_SUBAGENT_ACTIVITY_CHARS),
+        None => name.to_owned(),
+    }
 }
 
 /// One requested child task retained with a background task record.
@@ -208,6 +297,8 @@ pub(crate) struct BackgroundSubagentStart {
     pub kind: BackgroundSubagentKind,
     pub tasks: Vec<BackgroundSubagentTaskSpec>,
     pub parent_session_id: Option<String>,
+    /// The background workflow or code-mode cell that started the run.
+    pub origin: Option<String>,
 }
 
 impl BackgroundSubagentStart {
@@ -240,6 +331,7 @@ impl BackgroundSubagentStart {
                 })
                 .collect(),
             parent_session_id,
+            origin: None,
         }
     }
 }
@@ -317,6 +409,7 @@ impl PersistedBackgroundSubagentTask {
             error: self.error.clone(),
             started_at_ms: self.started_at_ms,
             ended_at_ms: self.ended_at_ms,
+            origin: None,
         }
     }
 
@@ -394,7 +487,8 @@ impl BackgroundSubagentPersistence {
                 changed = true;
             }
         }
-        changed |= prune_persisted_records(&mut records);
+        let pruned = prune_persisted_records(&mut records);
+        changed |= !pruned.is_empty();
 
         let persistence = Self {
             path,
@@ -404,14 +498,77 @@ impl BackgroundSubagentPersistence {
             let records = lock(&persistence.records);
             persistence.persist(&records);
         }
+        persistence.remove_orphan_histories();
         persistence
     }
 
     fn upsert(&self, record: PersistedBackgroundSubagentTask) {
         let mut records = lock(&self.records);
         records.insert(record.task_id.clone(), record);
-        prune_persisted_records(&mut records);
+        let pruned = prune_persisted_records(&mut records);
         self.persist(&records);
+        drop(records);
+        self.remove_histories(&pruned);
+    }
+
+    /// Where the history of run `task_id` is kept, when its ID is safe as a file name.
+    fn history_path(&self, task_id: &str) -> Option<PathBuf> {
+        let safe = !task_id.is_empty()
+            && task_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        if !safe {
+            return None;
+        }
+        Some(self.history_dir()?.join(format!("{task_id}.jsonl")))
+    }
+
+    fn history_dir(&self) -> Option<PathBuf> {
+        Some(self.path.parent()?.join("history"))
+    }
+
+    /// What the agents of the persisted run `task_id` did, as its journal recorded it.
+    fn load_history(
+        &self,
+        task_id: &str,
+        steps: usize,
+        interrupted_at_ms: Option<u64>,
+    ) -> Option<Vec<StepHistory>> {
+        read_journal(&self.history_path(task_id)?, steps, interrupted_at_ms)
+    }
+
+    fn remove_histories(&self, task_ids: &[String]) {
+        for task_id in task_ids {
+            if let Some(path) = self.history_path(task_id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Delete the histories of runs the store no longer keeps, such as runs pruned while
+    /// another process held the store.
+    fn remove_orphan_histories(&self) {
+        let Some(directory) = self.history_dir() else {
+            return;
+        };
+        let Ok(files) = std::fs::read_dir(&directory) else {
+            return;
+        };
+        let records = lock(&self.records);
+        for file in files.flatten() {
+            let path = file.path();
+            let kept = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|task_id| records.contains_key(task_id));
+            if !kept
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     fn settle(&self, task_id: &str, snapshot: &BackgroundSubagentSnapshot, ended_at_ms: u64) {
@@ -429,8 +586,10 @@ impl BackgroundSubagentPersistence {
             .error
             .as_deref()
             .map(|error| truncate_persisted_text(error, MAX_PERSISTED_SUBAGENT_RESULT_CHARS));
-        prune_persisted_records(&mut records);
+        let pruned = prune_persisted_records(&mut records);
         self.persist(&records);
+        drop(records);
+        self.remove_histories(&pruned);
     }
 
     fn persist(&self, records: &BTreeMap<String, PersistedBackgroundSubagentTask>) {
@@ -447,10 +606,11 @@ impl BackgroundSubagentPersistence {
     }
 }
 
+/// Drop the oldest finished records past the store's bound, and return their IDs.
 fn prune_persisted_records(
     records: &mut BTreeMap<String, PersistedBackgroundSubagentTask>,
-) -> bool {
-    let mut changed = false;
+) -> Vec<String> {
+    let mut pruned = Vec::new();
     while records.len() > MAX_BACKGROUND_SUBAGENT_TASKS {
         let removable = records
             .iter()
@@ -461,9 +621,9 @@ fn prune_persisted_records(
             break;
         };
         records.remove(&task_id);
-        changed = true;
+        pruned.push(task_id);
     }
-    changed
+    pruned
 }
 
 fn truncate_persisted_text(text: &str, max_chars: usize) -> String {
@@ -479,31 +639,39 @@ fn truncate_persisted_text(text: &str, max_chars: usize) -> String {
 fn write_persisted_file(path: &Path, file: &PersistedBackgroundSubagentFile) -> Result<()> {
     let serialized =
         serde_json::to_vec_pretty(file).context("serialize background subagent task store")?;
-    let parent = path
-        .parent()
-        .context("background subagent task store has no parent directory")?;
-    std::fs::create_dir_all(parent).with_context(|| {
-        format!(
-            "create background subagent task directory {}",
-            parent.display()
-        )
-    })?;
+    write_private_file(path, &serialized, "background subagent task store")
+}
+
+/// Create `directory` and its parents, readable only by the owner on Unix.
+fn create_private_dir(directory: &Path, what: &str) -> Result<()> {
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("create {what} directory {}", directory.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).with_context(
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).with_context(
             || {
                 format!(
-                    "restrict permissions on background subagent task directory {}",
-                    parent.display()
+                    "restrict permissions on {what} directory {}",
+                    directory.display()
                 )
             },
         )?;
     }
+    Ok(())
+}
+
+/// Replace `path` with `contents` atomically: written to a private temporary file beside it,
+/// then renamed over it.
+fn write_private_file(path: &Path, serialized: &[u8], what: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("{what} has no parent directory"))?;
+    create_private_dir(parent, what)?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .context("background subagent task store has an invalid file name")?;
+        .with_context(|| format!("{what} has an invalid file name"))?;
 
     let mut staged = None;
     let mut temporary_path = PathBuf::new();
@@ -528,24 +696,16 @@ fn write_persisted_file(path: &Path, file: &PersistedBackgroundSubagentFile) -> 
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!(
-                        "create temporary background subagent task store {}",
-                        temporary_path.display()
-                    )
+                    format!("create temporary {what} {}", temporary_path.display())
                 });
             }
         }
     }
-    let mut staged = staged.context("could not allocate a background subagent task store")?;
+    let mut staged = staged.with_context(|| format!("could not allocate a {what}"))?;
     let write_result = staged
-        .write_all(&serialized)
+        .write_all(serialized)
         .and_then(|()| staged.sync_all())
-        .with_context(|| {
-            format!(
-                "write background subagent task store {}",
-                temporary_path.display()
-            )
-        });
+        .with_context(|| format!("write {what} {}", temporary_path.display()));
     drop(staged);
     if let Err(error) = write_result {
         let _ = std::fs::remove_file(&temporary_path);
@@ -553,19 +713,159 @@ fn write_persisted_file(path: &Path, file: &PersistedBackgroundSubagentFile) -> 
     }
     if let Err(error) = std::fs::rename(&temporary_path, path) {
         let _ = std::fs::remove_file(&temporary_path);
-        return Err(error)
-            .with_context(|| format!("replace background subagent task store {}", path.display()));
+        return Err(error).with_context(|| format!("replace {what} {}", path.display()));
     }
     #[cfg(unix)]
     std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
-        .with_context(|| {
-            format!(
-                "sync background subagent task directory {}",
-                parent.display()
-            )
-        })?;
+        .with_context(|| format!("sync {what} directory {}", parent.display()))?;
     Ok(())
+}
+
+/// Most bytes a run's history journal grows to before it is rewritten from the bounded history
+/// it records.
+const MAX_HISTORY_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// One line of a history journal: a version of one agent's entry.
+#[derive(Serialize, Deserialize)]
+struct JournalLine<Entry> {
+    step: usize,
+    entry: Entry,
+}
+
+/// What a background run's agents did, kept on disk beside the task store so a run restored
+/// after a restart still shows it. Each version of an entry is appended as it changes, except
+/// the output a running command prints, which the next version carries. The file is rewritten
+/// from the bounded history once it grows past [`MAX_HISTORY_JOURNAL_BYTES`] and when the run
+/// settles, so it stays about as large as the history itself.
+struct HistoryJournal {
+    path: PathBuf,
+    histories: StepHistories,
+    state: Mutex<JournalState>,
+}
+
+#[derive(Default)]
+struct JournalState {
+    file: Option<std::fs::File>,
+    bytes: u64,
+    /// A write failed; the journal stops so one broken disk does not warn on every event.
+    failed: bool,
+}
+
+impl HistoryJournal {
+    fn new(path: PathBuf, histories: StepHistories) -> Self {
+        Self {
+            path,
+            histories,
+            state: Mutex::new(JournalState::default()),
+        }
+    }
+
+    /// Append the entries of the agent at `step` that changed.
+    fn append(&self, step: usize, entries: &[crate::SubagentHistoryEntry]) {
+        let mut state = lock(&self.state);
+        if state.failed || entries.is_empty() {
+            return;
+        }
+        let mut lines = Vec::new();
+        for entry in entries {
+            if serde_json::to_writer(&mut lines, &JournalLine { step, entry }).is_ok() {
+                lines.push(b'\n');
+            }
+        }
+        let written = match state.file.as_mut() {
+            Some(file) => file.write_all(&lines),
+            None => open_journal(&self.path).and_then(|mut file| {
+                file.write_all(&lines)?;
+                state.file = Some(file);
+                Ok(())
+            }),
+        };
+        match written {
+            Ok(()) => {
+                state.bytes += lines.len() as u64;
+                if state.bytes > MAX_HISTORY_JOURNAL_BYTES {
+                    self.rewrite(&mut state);
+                }
+            }
+            Err(error) => self.fail(&mut state, &anyhow::Error::from(error)),
+        }
+    }
+
+    /// Rewrite the journal from the histories the run keeps now.
+    fn compact(&self) {
+        let mut state = lock(&self.state);
+        if !state.failed {
+            self.rewrite(&mut state);
+        }
+    }
+
+    fn rewrite(&self, state: &mut JournalState) {
+        let mut lines = Vec::new();
+        for (step, history) in self.histories.iter().enumerate() {
+            for entry in lock(history).entries() {
+                if serde_json::to_writer(&mut lines, &JournalLine { step, entry }).is_ok() {
+                    lines.push(b'\n');
+                }
+            }
+        }
+        // The open handle goes first: a file still open cannot be replaced on Windows.
+        state.file = None;
+        match write_private_file(&self.path, &lines, "subagent history journal") {
+            Ok(()) => state.bytes = lines.len() as u64,
+            Err(error) => self.fail(state, &error),
+        }
+    }
+
+    fn fail(&self, state: &mut JournalState, error: &anyhow::Error) {
+        state.failed = true;
+        state.file = None;
+        eprintln!(
+            "vanora: warning: could not keep the subagent history {}: {error:#}",
+            self.path.display()
+        );
+    }
+}
+
+fn open_journal(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent, "subagent history").map_err(std::io::Error::other)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// The histories a journal recorded for a run of `steps` agents. A run the process stopped
+/// marks what was still running as cut short at `interrupted_at_ms`.
+fn read_journal(
+    path: &Path,
+    steps: usize,
+    interrupted_at_ms: Option<u64>,
+) -> Option<Vec<StepHistory>> {
+    let source = std::fs::read_to_string(path).ok()?;
+    let mut entries = vec![Vec::new(); steps];
+    for line in source.lines().filter(|line| !line.trim().is_empty()) {
+        // A line cut off by a crash, or written by another version, is skipped.
+        let Ok(line) = serde_json::from_str::<JournalLine<crate::SubagentHistoryEntry>>(line)
+        else {
+            continue;
+        };
+        if let Some(step) = entries.get_mut(line.step) {
+            step.push(line.entry);
+        }
+    }
+    Some(
+        entries
+            .into_iter()
+            .map(|entries| StepHistory::restore(entries, interrupted_at_ms))
+            .collect(),
+    )
 }
 
 fn now_ms() -> u64 {
@@ -592,6 +892,10 @@ pub struct BackgroundSubagentSnapshot {
     pub error: Option<String>,
     pub started_at_ms: u64,
     pub ended_at_ms: Option<u64>,
+    /// The background workflow or code-mode cell whose script started the run,
+    /// such as `cell-2`. A run the agent started itself has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// Final output from a background invocation. Per-agent failures are retained
@@ -610,11 +914,14 @@ pub(crate) struct BackgroundSubagentResult {
 pub(crate) struct BackgroundSubagentContext {
     cancellation: CancellationToken,
     inbox: AgentQueueHandle,
+    run: RunHandle,
 }
 
 impl BackgroundSubagentContext {
-    pub(crate) fn into_parts(self) -> (CancellationToken, AgentQueueHandle) {
-        (self.cancellation, self.inbox)
+    /// The run's cancellation, its inbox, and the handle that reports its
+    /// steps' progress.
+    pub(crate) fn into_parts(self) -> (CancellationToken, AgentQueueHandle, RunHandle) {
+        (self.cancellation, self.inbox, self.run)
     }
 }
 
@@ -636,6 +943,23 @@ struct BackgroundSubagentTask {
     /// Live inbox for a task started by this process. Restored and settled
     /// tasks have no inbox, so queued input is dropped with the task.
     inbox: Option<AgentQueueHandle>,
+    /// What each agent of a run this process started did. A run restored
+    /// after a restart kept no record of it.
+    histories: Option<StepHistories>,
+}
+
+/// The detailed history of each agent in a run, in step order.
+type StepHistories = std::sync::Arc<Vec<Mutex<StepHistory>>>;
+
+/// Read access to the team registry and the sessions its members saved, for frontends.
+#[derive(Clone)]
+pub(crate) struct TeamAccess {
+    /// The team registry's directory.
+    pub(crate) root: PathBuf,
+    /// The store this session saves to, where members on the same host save theirs.
+    pub(crate) store: Option<vanora_session::SessionStore>,
+    /// This session's display name, which it registers under when it lists the team.
+    pub(crate) name: crate::SessionNameHandle,
 }
 
 /// Cloneable handle for updating one run's snapshot as it executes.
@@ -646,11 +970,50 @@ pub(crate) struct RunHandle {
     active_threads: std::sync::Arc<Mutex<usize>>,
     reserved_threads: usize,
     released: std::sync::Arc<AtomicBool>,
+    /// The session's run list, republished whenever this run changes so a
+    /// frontend watching the list sees progress, not only starts and ends.
+    registry: RunRegistry,
+    histories: StepHistories,
+    /// Where a persisted run keeps its history on disk.
+    journal: Option<std::sync::Arc<HistoryJournal>>,
+}
+
+/// The session's runs and the watch that publishes their snapshots together.
+#[derive(Clone)]
+struct RunRegistry {
+    tasks: std::sync::Arc<Mutex<BTreeMap<String, BackgroundSubagentTask>>>,
+    runs: watch::Sender<Vec<BackgroundSubagentSnapshot>>,
+}
+
+impl RunRegistry {
+    fn publish(&self) {
+        let runs = lock(&self.tasks)
+            .values()
+            .map(|task| task.state.borrow().clone())
+            .collect();
+        self.runs.send_replace(runs);
+    }
 }
 
 impl RunHandle {
     pub(crate) fn task_id(&self) -> &str {
         &self.task_id
+    }
+
+    /// Change this run's snapshot and republish the session's run list when
+    /// `change` says it changed anything.
+    fn update(&self, change: impl FnOnce(&mut BackgroundSubagentSnapshot) -> bool) {
+        if self.state.send_if_modified(change) {
+            self.registry.publish();
+        }
+    }
+
+    /// Progress reporting for the step at `index`, in request order.
+    pub(crate) fn step(&self, index: usize) -> StepProgress {
+        StepProgress {
+            run: self.clone(),
+            index,
+        }
     }
 
     /// Build the terminal snapshot without publishing it. The caller persists
@@ -668,9 +1031,18 @@ impl RunHandle {
         snapshot.error = error;
         snapshot.ended_at_ms = Some(now_ms());
         for step in &mut snapshot.steps {
+            step.activity = None;
             if !step.status.is_terminal() {
+                // A step that never started was skipped, unless the run stopped short.
+                let never_started = step.status == SubagentStepStatus::Pending;
                 step.status = match status {
+                    BackgroundSubagentStatus::Completed if never_started => {
+                        SubagentStepStatus::Skipped
+                    }
                     BackgroundSubagentStatus::Completed => SubagentStepStatus::Completed,
+                    BackgroundSubagentStatus::Failed if never_started => {
+                        SubagentStepStatus::Skipped
+                    }
                     BackgroundSubagentStatus::Failed => SubagentStepStatus::Failed,
                     BackgroundSubagentStatus::Cancelled => SubagentStepStatus::Cancelled,
                     BackgroundSubagentStatus::Interrupted => SubagentStepStatus::Interrupted,
@@ -686,6 +1058,7 @@ impl RunHandle {
 
     fn publish(&self, snapshot: BackgroundSubagentSnapshot) {
         self.state.send_replace(snapshot);
+        self.registry.publish();
     }
 
     pub(crate) fn settle(
@@ -695,8 +1068,16 @@ impl RunHandle {
         error: Option<String>,
     ) {
         let snapshot = self.terminal_snapshot(status, output, error);
+        self.compact_journal();
         self.publish(snapshot);
         self.release_threads();
+    }
+
+    /// Rewrite the run's history journal from what it keeps, once it has ended.
+    fn compact_journal(&self) {
+        if let Some(journal) = &self.journal {
+            journal.compact();
+        }
     }
 
     /// Release this run's share of the session thread cap exactly once.
@@ -709,6 +1090,182 @@ impl RunHandle {
     }
 }
 
+/// Progress reporting for one step of a run, from the executor running its
+/// child agent. Every report republishes the session's run list, so a
+/// frontend sees the step start, what its agent does, and how it ended.
+#[derive(Clone)]
+pub(crate) struct StepProgress {
+    run: RunHandle,
+    index: usize,
+}
+
+impl StepProgress {
+    /// Change the step and republish the run when `change` says it changed.
+    fn update_step(&self, change: impl FnOnce(&mut SubagentStepSnapshot) -> bool) {
+        let index = self.index;
+        self.run
+            .update(|snapshot| snapshot.steps.get_mut(index).is_some_and(change));
+    }
+
+    /// The child agent started.
+    pub(crate) fn started(&self) {
+        self.update_step(|step| {
+            step.status = SubagentStepStatus::Running;
+            step.started_at_ms = Some(now_ms());
+            step.activity = Some("starting".to_owned());
+            true
+        });
+    }
+
+    /// Record the child agent's event in its history, and what it says about
+    /// its progress in the step. Streaming text is left out, so the run list
+    /// changes per turn, tool call and message, not per token; a running
+    /// command's output reaches the history at once and the run list at a
+    /// slower pace.
+    pub(crate) fn observe(&self, event: &crate::AgentEvent) {
+        // A command's running output reaches the journal with the next version of its call.
+        let journaled = self.run.journal.is_some()
+            && !matches!(event, crate::AgentEvent::ToolCallOutput { .. });
+        let (revision, unjournaled) = match self.run.histories.get(self.index) {
+            Some(history) => {
+                let mut history = lock(history);
+                let recorded = history.record(event, now_ms());
+                let revision = (recorded == Recorded::Changed).then(|| history.revision());
+                let unjournaled = if journaled && recorded != Recorded::Nothing {
+                    history.take_unjournaled()
+                } else {
+                    Vec::new()
+                };
+                (revision, unjournaled)
+            }
+            None => (None, Vec::new()),
+        };
+        if let Some(journal) = &self.run.journal {
+            journal.append(self.index, &unjournaled);
+        }
+        self.update_step(|step| {
+            let mut changed = observe_progress(step, event);
+            if let Some(revision) = revision {
+                step.history_revision = revision;
+                changed = true;
+            }
+            changed
+        });
+    }
+
+    /// The child agent ended with `result`; `cancelled` says the run was
+    /// stopped, which outranks the error that stopping caused.
+    pub(crate) fn finished(&self, result: &std::result::Result<String, String>, cancelled: bool) {
+        let ended = now_ms();
+        self.update_step(|step| {
+            step.activity = None;
+            step.ended_at_ms = Some(ended);
+            match result {
+                Ok(output) => {
+                    step.status = if cancelled {
+                        SubagentStepStatus::Cancelled
+                    } else {
+                        SubagentStepStatus::Completed
+                    };
+                    step.output = Some(truncate_persisted_text(
+                        output,
+                        MAX_SUBAGENT_STEP_OUTPUT_CHARS,
+                    ));
+                }
+                Err(error) => {
+                    step.status = if cancelled {
+                        SubagentStepStatus::Cancelled
+                    } else {
+                        SubagentStepStatus::Failed
+                    };
+                    step.error = Some(truncate_persisted_text(
+                        error,
+                        MAX_SUBAGENT_STEP_OUTPUT_CHARS,
+                    ));
+                }
+            }
+            true
+        });
+    }
+}
+
+/// Apply what a child agent's event says about its progress to its step:
+/// turns, tool calls, tokens, what it does now and its recent activity.
+/// Returns whether the step changed.
+fn observe_progress(step: &mut SubagentStepSnapshot, event: &crate::AgentEvent) -> bool {
+    use crate::AgentEvent;
+    match event {
+        AgentEvent::TurnStart { .. } => {
+            step.turns = step.turns.saturating_add(1);
+            step.activity = Some("thinking".to_owned());
+        }
+        AgentEvent::ToolCallStart { name, input, .. } => {
+            let activity = tool_activity(name, input);
+            step.tool_calls = step.tool_calls.saturating_add(1);
+            push_log(step, format!("▸ {activity}"));
+            step.activity = Some(activity);
+        }
+        AgentEvent::ToolCallEnd {
+            name,
+            content,
+            is_error,
+            ..
+        } => {
+            if *is_error {
+                push_log(
+                    step,
+                    activity_line(
+                        &format!("✗ {name}: {}", content.lines().next().unwrap_or_default()),
+                        MAX_SUBAGENT_ACTIVITY_CHARS,
+                    ),
+                );
+            }
+            step.activity = Some("thinking".to_owned());
+        }
+        AgentEvent::MessageEnd { message }
+            if message.get("role").and_then(serde_json::Value::as_str) == Some("assistant") =>
+        {
+            let Some(line) = assistant_first_line(message) else {
+                return false;
+            };
+            push_log(step, format!("“{line}”"));
+        }
+        AgentEvent::TurnEnd {
+            usage: Some(usage), ..
+        } => {
+            let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+            step.tokens = step.tokens.saturating_add(tokens);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn push_log(step: &mut SubagentStepSnapshot, entry: String) {
+    if step.log.len() >= MAX_SUBAGENT_STEP_LOG {
+        step.log.remove(0);
+    }
+    step.log.push(entry);
+}
+
+/// The first non-empty line of an assistant message's text.
+fn assistant_first_line(message: &serde_json::Value) -> Option<String> {
+    let text = match message.get("content") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| activity_line(line, MAX_SUBAGENT_ACTIVITY_CHARS))
+}
+
 /// A run registered with the session, plus the handles its executor needs.
 pub(crate) struct RunRegistration {
     pub run: RunHandle,
@@ -719,7 +1276,6 @@ pub(crate) struct RunRegistration {
 /// Session-local task registry. Spawned tasks own only their cancellation and
 /// state handles, so dropping the session can request cancellation for every
 /// outstanding job.
-#[derive(Clone)]
 pub(crate) struct BackgroundSubagentManager {
     tasks: std::sync::Arc<Mutex<BTreeMap<String, BackgroundSubagentTask>>>,
     /// Number of child agents reserved by live runs in this session.
@@ -729,6 +1285,25 @@ pub(crate) struct BackgroundSubagentManager {
     namespace: std::sync::Arc<str>,
     next_id: std::sync::Arc<AtomicU64>,
     handle: Option<Handle>,
+    /// Whether this is the session's own handle. Only that one cancels the
+    /// outstanding runs when it is dropped; the clones that executors, child
+    /// agents and frontends hold come and go while runs keep going.
+    owner: bool,
+}
+
+impl Clone for BackgroundSubagentManager {
+    fn clone(&self) -> Self {
+        Self {
+            tasks: self.tasks.clone(),
+            active_threads: self.active_threads.clone(),
+            runs: self.runs.clone(),
+            persistence: self.persistence.clone(),
+            namespace: self.namespace.clone(),
+            next_id: self.next_id.clone(),
+            handle: self.handle.clone(),
+            owner: false,
+        }
+    }
 }
 
 impl BackgroundSubagentManager {
@@ -762,6 +1337,7 @@ impl BackgroundSubagentManager {
                         cancellation: CancellationToken::new(),
                         state,
                         inbox: None,
+                        histories: None,
                     },
                 );
             }
@@ -777,17 +1353,21 @@ impl BackgroundSubagentManager {
             )),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
             handle: Handle::try_current().ok(),
+            owner: true,
         };
         manager.publish_runs();
         manager
     }
 
+    fn registry(&self) -> RunRegistry {
+        RunRegistry {
+            tasks: self.tasks.clone(),
+            runs: self.runs.clone(),
+        }
+    }
+
     fn publish_runs(&self) {
-        let runs = lock(&self.tasks)
-            .values()
-            .map(|task| task.state.borrow().clone())
-            .collect();
-        self.runs.send_replace(runs);
+        self.registry().publish();
     }
 
     pub(crate) fn runs(&self) -> Vec<BackgroundSubagentSnapshot> {
@@ -825,13 +1405,60 @@ impl BackgroundSubagentManager {
         start: BackgroundSubagentStart,
         background: bool,
     ) -> Result<RunRegistration> {
+        self.begin_run_with(start, background, CancellationToken::new())
+    }
+
+    /// Register a foreground run the current turn waits on. Its cancellation
+    /// is a child of the turn's, so interrupting the turn stops the run while
+    /// stopping the run from a frontend leaves the turn going.
+    ///
+    /// The caller cancels the returned token once the run settles, which also
+    /// ends the task that forwards the turn's cancellation to it.
+    pub(crate) fn begin_foreground_run(
+        &self,
+        start: BackgroundSubagentStart,
+        turn: &CancellationToken,
+    ) -> Result<RunRegistration> {
+        let run = CancellationToken::new();
+        if turn.is_cancelled() {
+            run.cancel();
+        } else if let Some(runtime) = self.handle.clone().or_else(|| Handle::try_current().ok()) {
+            let (turn, linked) = (turn.clone(), run.clone());
+            runtime.spawn(async move {
+                tokio::select! {
+                    _ = turn.cancelled() => linked.cancel(),
+                    _ = linked.cancelled() => {}
+                }
+            });
+        }
+        self.begin_run_with(start, false, run)
+    }
+
+    fn begin_run_with(
+        &self,
+        start: BackgroundSubagentStart,
+        background: bool,
+        cancellation: CancellationToken,
+    ) -> Result<RunRegistration> {
         let number = self.next_id.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("subagent-{}-{number:08}", self.namespace);
-        let cancellation = CancellationToken::new();
         let inbox = AgentQueueHandle::new_detached();
         let started_at_ms = now_ms();
         let reserved_threads = start.tasks.len();
-        let steps = steps_from_specs(&start.tasks, SubagentStepStatus::Running, started_at_ms);
+        // Each step starts when the executor reaches it, which is what a chain
+        // or a batch larger than the parallel limit waits for.
+        let steps = steps_from_specs(&start.tasks, SubagentStepStatus::Pending, started_at_ms);
+        let histories: StepHistories = std::sync::Arc::new(
+            steps
+                .iter()
+                .map(|_| Mutex::new(StepHistory::default()))
+                .collect(),
+        );
+        // A persisted run keeps its history on disk too, so it outlives the process.
+        let journal = background
+            .then(|| self.persistence.as_ref()?.history_path(&task_id))
+            .flatten()
+            .map(|path| std::sync::Arc::new(HistoryJournal::new(path, histories.clone())));
         let initial = BackgroundSubagentSnapshot {
             task_id: task_id.clone(),
             parent_session_id: start.parent_session_id.clone(),
@@ -842,6 +1469,7 @@ impl BackgroundSubagentManager {
             error: None,
             started_at_ms,
             ended_at_ms: None,
+            origin: start.origin.clone(),
         };
         let (state, _) = watch::channel(initial);
 
@@ -891,6 +1519,7 @@ impl BackgroundSubagentManager {
                     cancellation: cancellation.clone(),
                     state: state.clone(),
                     inbox: Some(inbox.clone()),
+                    histories: Some(histories.clone()),
                 },
             );
         }
@@ -911,6 +1540,9 @@ impl BackgroundSubagentManager {
                 active_threads: self.active_threads.clone(),
                 reserved_threads,
                 released: std::sync::Arc::new(AtomicBool::new(false)),
+                registry: self.registry(),
+                histories,
+                journal,
             },
             cancellation,
             inbox,
@@ -942,10 +1574,10 @@ impl BackgroundSubagentManager {
         let task_id_for_persistence = task_id.clone();
         let task_persistence = self.persistence.clone();
         let task_registry = self.tasks.clone();
-        let task_runs = self.runs.clone();
         let context = BackgroundSubagentContext {
             cancellation: cancellation.clone(),
             inbox: inbox.clone(),
+            run: registration.run.clone(),
         };
         let task_runtime = runtime.clone();
         drop(runtime.spawn_blocking(move || {
@@ -988,6 +1620,7 @@ impl BackgroundSubagentManager {
                 ),
             };
             let snapshot = run_for_task.terminal_snapshot(status, output, error);
+            run_for_task.compact_journal();
             if let Some(persistence) = &task_persistence {
                 persistence.settle(&task_id_for_persistence, &snapshot, now_ms());
             }
@@ -1001,25 +1634,77 @@ impl BackgroundSubagentManager {
             }
             run_for_task.publish(snapshot);
             run_for_task.release_threads();
-            let runs = lock(&task_registry)
-                .values()
-                .map(|task| task.state.borrow().clone())
-                .collect();
-            task_runs.send_replace(runs);
         }));
 
         Ok(task_id)
     }
 
+    /// The run's current snapshot. A run this process holds reports its live
+    /// state, with step progress and the untruncated result; one evicted from
+    /// memory falls back to its persisted record.
     pub(crate) fn snapshot(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
-        if let Some(snapshot) = self.persisted_snapshot(task_id) {
-            return Ok(snapshot);
+        if let Some(task) = lock(&self.tasks).get(task_id) {
+            return Ok(task.state.borrow().clone());
         }
-        let tasks = lock(&self.tasks);
-        let task = tasks
+        self.persisted_snapshot(task_id)
+            .with_context(|| format!("background subagent task {task_id:?} was not found"))
+    }
+
+    /// What the agent at `step` of the run did, from after the history
+    /// revision `after`, or all of it without one. A run restored after a
+    /// restart reads the history its journal kept, and has an empty one
+    /// without a journal.
+    pub(crate) fn history(
+        &self,
+        task_id: &str,
+        step: usize,
+        after: Option<u64>,
+    ) -> Result<SubagentHistoryPage> {
+        let held = lock(&self.tasks)
             .get(task_id)
-            .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
-        Ok(task.state.borrow().clone())
+            .map(|task| (task.state.borrow().clone(), task.histories.clone()));
+        let (snapshot, histories) = match held {
+            Some(held) => held,
+            None => {
+                let snapshot = self.persisted_snapshot(task_id).with_context(|| {
+                    format!("background subagent task {task_id:?} was not found")
+                })?;
+                (snapshot, None)
+            }
+        };
+        let steps = snapshot.steps.len();
+        if step >= steps {
+            bail!("subagent run {task_id:?} has no agent {step}; it has {steps}");
+        }
+        let histories = histories.or_else(|| self.restore_histories(&snapshot));
+        Ok(histories
+            .as_ref()
+            .and_then(|histories| histories.get(step))
+            .map_or_else(
+                || SubagentHistoryPage::empty(task_id, step),
+                |history| lock(history).page(task_id, step, after),
+            ))
+    }
+
+    /// Read a restored run's histories from its journal once, and keep them
+    /// with the run so later reads continue from them.
+    fn restore_histories(&self, snapshot: &BackgroundSubagentSnapshot) -> Option<StepHistories> {
+        let interrupted_at = (snapshot.status == BackgroundSubagentStatus::Interrupted)
+            .then(|| snapshot.ended_at_ms.unwrap_or_else(now_ms));
+        let histories: StepHistories = std::sync::Arc::new(
+            self.persistence
+                .as_ref()?
+                .load_history(&snapshot.task_id, snapshot.steps.len(), interrupted_at)?
+                .into_iter()
+                .map(Mutex::new)
+                .collect(),
+        );
+        let mut tasks = lock(&self.tasks);
+        match tasks.get_mut(&snapshot.task_id) {
+            // Another read may have restored them first; both read the same journal.
+            Some(task) => Some(task.histories.get_or_insert(histories).clone()),
+            None => Some(histories),
+        }
     }
 
     pub(crate) fn active_count(&self) -> usize {
@@ -1067,24 +1752,36 @@ impl BackgroundSubagentManager {
     }
 
     pub(crate) fn cancel(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
-        let tasks = lock(&self.tasks);
-        let task = tasks
-            .get(task_id)
-            .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
-        task.cancellation.cancel();
-        task.state.send_if_modified(|snapshot| {
-            if snapshot.status.is_terminal() {
-                false
-            } else {
-                snapshot.status = BackgroundSubagentStatus::Cancelling;
-                true
+        let (snapshot, changed) = {
+            let tasks = lock(&self.tasks);
+            let task = tasks
+                .get(task_id)
+                .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
+            task.cancellation.cancel();
+            let changed = task.state.send_if_modified(|snapshot| {
+                if snapshot.status.is_terminal() {
+                    false
+                } else {
+                    snapshot.status = BackgroundSubagentStatus::Cancelling;
+                    for step in &mut snapshot.steps {
+                        if step.status == SubagentStepStatus::Running {
+                            step.activity = Some("stopping".to_owned());
+                        }
+                    }
+                    true
+                }
+            });
+            let snapshot = task.state.borrow().clone();
+            if snapshot.status == BackgroundSubagentStatus::Cancelling
+                && let Some(inbox) = task.inbox.as_ref()
+            {
+                inbox.clear_queue();
             }
-        });
-        let snapshot = task.state.borrow().clone();
-        if snapshot.status == BackgroundSubagentStatus::Cancelling
-            && let Some(inbox) = task.inbox.as_ref()
-        {
-            inbox.clear_queue();
+            (snapshot, changed)
+        };
+        // Frontends see the run stopping now, not only once it settles.
+        if changed {
+            self.publish_runs();
         }
         Ok(snapshot)
     }
@@ -1157,9 +1854,170 @@ impl Default for BackgroundSubagentManager {
     }
 }
 
+/// A frontend's handle on the agents a session orchestrates: read and watch
+/// its subagent runs and what their agents did, steer or queue input for a
+/// running one, stop one, list its workflow cells, and read its team.
+///
+/// It holds the run registry, the cell registry and the team registry instead
+/// of the session, so it keeps working while the session is busy with a turn,
+/// which is when agents usually need watching. It sees only the runs the
+/// session started: the workspace's run store also keeps records other
+/// sessions left behind.
+#[derive(Clone)]
+pub struct SubagentControl {
+    manager: BackgroundSubagentManager,
+    session_id: std::sync::Arc<dyn Fn() -> String + Send + Sync>,
+    workflows: Option<crate::codemode::WorkflowCells>,
+    team: Option<TeamAccess>,
+}
+
+impl SubagentControl {
+    pub(crate) fn new(
+        manager: BackgroundSubagentManager,
+        session_id: std::sync::Arc<dyn Fn() -> String + Send + Sync>,
+    ) -> Self {
+        Self {
+            manager,
+            session_id,
+            workflows: None,
+            team: None,
+        }
+    }
+
+    /// List the session's workflow cells through `cells`.
+    pub(crate) fn with_workflows(mut self, cells: crate::codemode::WorkflowCells) -> Self {
+        self.workflows = Some(cells);
+        self
+    }
+
+    /// Read the team through `team`, when the session has a registry.
+    pub(crate) fn with_team(mut self, team: Option<TeamAccess>) -> Self {
+        self.team = team;
+        self
+    }
+
+    /// The session's workflow cells, running and finished.
+    pub fn workflow_cells(&self) -> Vec<crate::WorkflowCellSnapshot> {
+        self.workflows
+            .as_ref()
+            .map(crate::codemode::WorkflowCells::snapshot)
+            .unwrap_or_default()
+    }
+
+    fn team(&self) -> Result<&TeamAccess> {
+        self.team
+            .as_ref()
+            .context("this session has no team registry")
+    }
+
+    /// The team's registered sessions and shared tasks. A saved session
+    /// registers itself first, under its current name, so it lists itself.
+    pub fn team_snapshot(&self) -> Result<crate::TeamSnapshot> {
+        let team = self.team()?;
+        if team.store.is_some() {
+            let _ = crate::team::register_named(
+                &team.root,
+                &(self.session_id)(),
+                team.name.get().as_deref(),
+            );
+        }
+        Ok(crate::TeamSnapshot {
+            sessions: crate::team::list(&team.root)?,
+            tasks: crate::team::list_tasks(&team.root)?,
+        })
+    }
+
+    /// What the registered team session `session` did, read from the
+    /// conversation it saved. Pass the revision of the last read as `known`
+    /// to receive no entries when nothing changed since.
+    pub fn team_history(
+        &self,
+        session: &str,
+        known: Option<u64>,
+    ) -> Result<crate::TeamSessionHistory> {
+        let team = self.team()?;
+        let store = team
+            .store
+            .as_ref()
+            .context("this session saves no sessions, so it cannot read another one")?;
+        crate::team::session_history(&team.root, store, session, known)
+    }
+
+    /// Keep the runs this session started, newest first.
+    pub fn own(&self, runs: Vec<BackgroundSubagentSnapshot>) -> Vec<BackgroundSubagentSnapshot> {
+        let session_id = (self.session_id)();
+        let mut runs = runs
+            .into_iter()
+            .filter(|run| run.parent_session_id.as_deref() == Some(session_id.as_str()))
+            .collect::<Vec<_>>();
+        runs.sort_by_key(|run| std::cmp::Reverse(run.started_at_ms));
+        runs
+    }
+
+    /// This session's runs, newest first.
+    pub fn runs(&self) -> Vec<BackgroundSubagentSnapshot> {
+        self.own(self.manager.runs())
+    }
+
+    /// Watch every run in the registry; pass what it yields through
+    /// [`SubagentControl::own`] for this session's.
+    pub fn subscribe(&self) -> watch::Receiver<Vec<BackgroundSubagentSnapshot>> {
+        self.manager.subscribe()
+    }
+
+    fn owned(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
+        let snapshot = self.manager.snapshot(task_id)?;
+        if snapshot.parent_session_id.as_deref() != Some((self.session_id)().as_str()) {
+            bail!("subagent run {task_id:?} belongs to another session");
+        }
+        Ok(snapshot)
+    }
+
+    /// One of this session's runs.
+    pub fn snapshot(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
+        self.owned(task_id)
+    }
+
+    /// What the agent at `step` of one of this session's runs did: the
+    /// messages it received and wrote, its reasoning, its tool calls with
+    /// their input and results, and its turns. Pass the revision of the last
+    /// page read as `after` to receive only the entries changed since; a page
+    /// with `more` set has further changes waiting.
+    pub fn history(
+        &self,
+        task_id: &str,
+        step: usize,
+        after: Option<u64>,
+    ) -> Result<SubagentHistoryPage> {
+        self.owned(task_id)?;
+        self.manager.history(task_id, step, after)
+    }
+
+    /// Steer a running run at its agents' next turn boundary, or queue a
+    /// follow-up for when they would otherwise stop.
+    pub fn message(
+        &self,
+        task_id: &str,
+        message: impl Into<String>,
+        behavior: PromptBehavior,
+    ) -> Result<BackgroundSubagentMessageOutcome> {
+        self.owned(task_id)?;
+        self.manager.message(task_id, message, behavior)
+    }
+
+    /// Stop a run: every agent in it is cancelled, and branches already
+    /// committed are kept. A finished run is returned unchanged.
+    pub fn stop(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
+        self.owned(task_id)?;
+        self.manager.cancel(task_id)
+    }
+}
+
 impl Drop for BackgroundSubagentManager {
     fn drop(&mut self) {
-        self.cancel_all();
+        if self.owner {
+            self.cancel_all();
+        }
     }
 }
 
@@ -1204,10 +2062,24 @@ where
     Fut: Future<Output = Result<T>>,
     T: Display,
 {
+    execute_indexed_subagent_invocation(invocation, |_, task| executor(task)).await
+}
+
+/// [`execute_subagent_invocation`], passing each task's index in request
+/// order, which is also the index of its step in the run's snapshot.
+pub(crate) async fn execute_indexed_subagent_invocation<F, Fut, T>(
+    invocation: &SubagentInvocation,
+    executor: F,
+) -> Result<Vec<SubagentExecutionResult<T>>>
+where
+    F: Fn(usize, SubagentTask) -> Fut,
+    Fut: Future<Output = Result<T>>,
+    T: Display,
+{
     match invocation {
         SubagentInvocation::Single(task) => {
             validate_task(task, "single subagent task")?;
-            let result = executor(task.clone())
+            let result = executor(0, task.clone())
                 .await
                 .map_err(|error| error.to_string());
             Ok(vec![execution_result(task, result)])
@@ -1216,9 +2088,10 @@ where
             validate_tasks(tasks, "parallel subagent tasks")?;
 
             let mut results = Vec::with_capacity(tasks.len());
-            for batch in tasks.chunks(MAX_PARALLEL_SUBAGENTS) {
-                let futures = batch.iter().cloned().map(|task| {
-                    let future = executor(task.clone());
+            for (batch_index, batch) in tasks.chunks(MAX_PARALLEL_SUBAGENTS).enumerate() {
+                let futures = batch.iter().cloned().enumerate().map(|(offset, task)| {
+                    let future =
+                        executor(batch_index * MAX_PARALLEL_SUBAGENTS + offset, task.clone());
                     async move { (task, future.await.map_err(|error| error.to_string())) }
                 });
                 for (task, result) in poll_all(futures.collect()).await {
@@ -1233,11 +2106,11 @@ where
 
             let mut results = Vec::with_capacity(tasks.len());
             let mut previous = String::new();
-            for original_task in tasks {
+            for (index, original_task) in tasks.iter().enumerate() {
                 let mut task = original_task.clone();
                 task.task = task.task.replace("{previous}", &previous);
 
-                let result = executor(task.clone())
+                let result = executor(index, task.clone())
                     .await
                     .map_err(|error| error.to_string());
                 previous = match &result {
@@ -1365,6 +2238,7 @@ mod background_persistence_tests {
                 },
             ],
             parent_session_id: parent_session_id.map(str::to_owned),
+            origin: None,
         }
     }
 
@@ -1523,7 +2397,7 @@ mod background_persistence_tests {
             .start(
                 test_start(BackgroundSubagentKind::Single, None),
                 move |context| async move {
-                    let (cancellation, inbox) = context.into_parts();
+                    let (cancellation, inbox, _run) = context.into_parts();
                     let _ = inbox_tx.send(inbox.clone());
                     job_ready.notify_one();
                     job_release.notified().await;
@@ -1649,7 +2523,7 @@ mod background_persistence_tests {
             .start(
                 test_start(BackgroundSubagentKind::Single, None),
                 move |context| async move {
-                    let (cancellation, inbox) = context.into_parts();
+                    let (cancellation, inbox, _run) = context.into_parts();
                     let _ = inbox_tx.send(inbox);
                     job_ready.notify_one();
                     cancellation.cancelled().await;
@@ -1789,5 +2663,387 @@ mod background_persistence_tests {
         let manager = BackgroundSubagentManager::with_persistence(path);
         assert_eq!(manager.active_count(), 0);
         assert!(manager.snapshot("missing").is_err());
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use crate::AgentEvent;
+    use serde_json::json;
+
+    fn start(parent: &str) -> BackgroundSubagentStart {
+        BackgroundSubagentStart {
+            kind: BackgroundSubagentKind::Parallel,
+            tasks: ["reviewer", "tester"]
+                .into_iter()
+                .map(|agent| BackgroundSubagentTaskSpec {
+                    agent: agent.to_owned(),
+                    prompt: format!("{agent} the change"),
+                    cwd: None,
+                    owns: Vec::new(),
+                    context: crate::SubagentContext::Fresh,
+                    model: None,
+                    model_source: None,
+                    schema: None,
+                })
+                .collect(),
+            parent_session_id: Some(parent.to_owned()),
+            origin: None,
+        }
+    }
+
+    fn listed(manager: &BackgroundSubagentManager, task_id: &str) -> BackgroundSubagentSnapshot {
+        manager
+            .subscribe()
+            .borrow()
+            .iter()
+            .find(|run| run.task_id == task_id)
+            .cloned()
+            .expect("the run is listed")
+    }
+
+    #[test]
+    fn steps_report_their_progress_through_the_run_list() {
+        let manager = BackgroundSubagentManager::new();
+        let registration = manager.begin_run(start("session"), false).unwrap();
+        let task_id = registration.run.task_id().to_owned();
+        let initial = listed(&manager, &task_id);
+        assert!(
+            initial
+                .steps
+                .iter()
+                .all(|step| step.status == SubagentStepStatus::Pending
+                    && step.started_at_ms.is_none())
+        );
+
+        let step = registration.run.step(1);
+        step.started();
+        step.observe(&AgentEvent::TurnStart { turn: 1 });
+        step.observe(&AgentEvent::ToolCallStart {
+            id: "call".to_owned(),
+            name: "bash".to_owned(),
+            input: json!({"command": "cargo test -p vanora-core"}),
+            arguments_error: None,
+        });
+        // Deltas are not progress; they would republish per token.
+        step.observe(&AgentEvent::TextDelta {
+            text: "partial".to_owned(),
+        });
+        step.observe(&AgentEvent::MessageEnd {
+            message: json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "\n  Tests pass.\nMore"}]
+            }),
+        });
+        step.observe(&AgentEvent::ToolCallEnd {
+            id: "call2".to_owned(),
+            name: "read".to_owned(),
+            content: "no such file\nsecond".to_owned(),
+            is_error: true,
+            details: None,
+            duration_ms: None,
+        });
+        let running = listed(&manager, &task_id);
+        let tester = &running.steps[1];
+        assert_eq!(tester.status, SubagentStepStatus::Running);
+        assert!(tester.started_at_ms.is_some());
+        assert_eq!((tester.turns, tester.tool_calls), (1, 1));
+        assert_eq!(tester.activity.as_deref(), Some("thinking"));
+        assert_eq!(
+            tester.log,
+            [
+                "▸ bash cargo test -p vanora-core",
+                "“Tests pass.”",
+                "✗ read: no such file"
+            ]
+        );
+        assert_eq!(running.steps[0].status, SubagentStepStatus::Pending);
+
+        step.finished(&Ok("All green".to_owned()), false);
+        registration
+            .run
+            .step(0)
+            .finished(&Err("boom".to_owned()), false);
+        let finished = listed(&manager, &task_id);
+        assert_eq!(finished.steps[1].status, SubagentStepStatus::Completed);
+        assert_eq!(finished.steps[1].output.as_deref(), Some("All green"));
+        assert_eq!(finished.steps[1].activity, None);
+        assert_eq!(finished.steps[0].status, SubagentStepStatus::Failed);
+        assert_eq!(finished.steps[0].error.as_deref(), Some("boom"));
+
+        // Settling keeps each step's own outcome and publishes the run's.
+        registration.run.settle(
+            BackgroundSubagentStatus::Failed,
+            Some("combined".to_owned()),
+            None,
+        );
+        let settled = listed(&manager, &task_id);
+        assert_eq!(settled.status, BackgroundSubagentStatus::Failed);
+        assert_eq!(settled.steps[1].status, SubagentStepStatus::Completed);
+        assert_eq!(settled.steps[0].status, SubagentStepStatus::Failed);
+    }
+
+    #[test]
+    fn each_agent_keeps_a_history_the_control_handle_reads() {
+        let manager = BackgroundSubagentManager::new();
+        let control = SubagentControl::new(
+            manager.clone(),
+            std::sync::Arc::new(|| "session".to_owned()),
+        );
+        let registration = manager.begin_run(start("session"), false).unwrap();
+        let task_id = registration.run.task_id().to_owned();
+        let step = registration.run.step(1);
+        step.started();
+        step.observe(&AgentEvent::MessageEnd {
+            message: json!({"role": "user", "content": "tester the change"}),
+        });
+        step.observe(&AgentEvent::TurnStart { turn: 1 });
+        step.observe(&AgentEvent::ToolCallStart {
+            id: "call".to_owned(),
+            name: "bash".to_owned(),
+            input: json!({"command": "cargo test"}),
+            arguments_error: None,
+        });
+        let revision = listed(&manager, &task_id).steps[1].history_revision;
+        assert!(revision > 0, "the run list says the history moved");
+        assert_eq!(listed(&manager, &task_id).steps[0].history_revision, 0);
+
+        let page = control.history(&task_id, 1, None).unwrap();
+        assert_eq!(page.revision, revision);
+        assert_eq!(page.entries.len(), 3);
+        assert!(matches!(
+            &page.entries[0].event,
+            crate::SubagentHistoryEvent::Prompt { text } if text == "tester the change"
+        ));
+
+        step.observe(&AgentEvent::ToolCallEnd {
+            id: "call".to_owned(),
+            name: "bash".to_owned(),
+            content: "ok".to_owned(),
+            is_error: false,
+            details: None,
+            duration_ms: Some(5),
+        });
+        let next = control.history(&task_id, 1, Some(page.revision)).unwrap();
+        assert_eq!(next.entries.len(), 1, "only the call that ended");
+        assert_eq!(
+            listed(&manager, &task_id).steps[1].history_revision,
+            next.revision
+        );
+
+        assert!(
+            control.history(&task_id, 2, None).is_err(),
+            "no third agent"
+        );
+        let other = manager.begin_run(start("other"), false).unwrap();
+        assert!(control.history(other.run.task_id(), 0, None).is_err());
+    }
+
+    #[test]
+    fn a_persisted_runs_history_outlives_the_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".vanora/subagents/tasks.json");
+        let task_id = {
+            let manager = BackgroundSubagentManager::with_persistence(path.clone());
+            let registration = manager.begin_run(start("session"), true).unwrap();
+            let step = registration.run.step(0);
+            step.started();
+            step.observe(&AgentEvent::MessageEnd {
+                message: json!({"role": "user", "content": "reviewer the change"}),
+            });
+            step.observe(&AgentEvent::ToolCallStart {
+                id: "call".to_owned(),
+                name: "bash".to_owned(),
+                input: json!({"command": "make"}),
+                arguments_error: None,
+            });
+            step.observe(&AgentEvent::ToolCallOutput {
+                id: "call".to_owned(),
+                delta: "building".to_owned(),
+                truncated: false,
+            });
+            registration.run.task_id().to_owned()
+            // The process stops here, the command still running.
+        };
+        let stray = path.parent().unwrap().join("history/subagent-gone.jsonl");
+        std::fs::write(&stray, "").unwrap();
+
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        assert!(!stray.exists(), "a history without a record is let go");
+        let control = SubagentControl::new(manager, std::sync::Arc::new(|| "session".to_owned()));
+        assert_eq!(
+            control.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Interrupted
+        );
+        let page = control.history(&task_id, 0, None).unwrap();
+        assert_eq!(page.entries.len(), 3, "{:#?}", page.entries);
+        assert!(matches!(
+            &page.entries[0].event,
+            crate::SubagentHistoryEvent::Prompt { text } if text == "reviewer the change"
+        ));
+        let crate::SubagentHistoryEvent::Tool(call) = &page.entries[1].event else {
+            panic!("the command is kept: {:#?}", page.entries);
+        };
+        assert_eq!(call.status, crate::SubagentToolStatus::Failed);
+        assert!(call.output.as_deref().unwrap().contains("interrupted"));
+        assert!(matches!(
+            &page.entries[2].event,
+            crate::SubagentHistoryEvent::Notice { message, .. } if message.contains("stopped")
+        ));
+        // The restored history stays with the run, so a later read continues from it.
+        assert!(
+            control
+                .history(&task_id, 0, Some(page.revision))
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(
+            control
+                .history(&task_id, 1, None)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_settled_runs_journal_is_rewritten_from_its_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.json");
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let registration = manager.begin_run(start("session"), true).unwrap();
+        let step = registration.run.step(1);
+        for index in 0..3 {
+            step.observe(&AgentEvent::Warning {
+                message: format!("note {index}"),
+            });
+        }
+        registration
+            .run
+            .settle(BackgroundSubagentStatus::Completed, None, None);
+        let journal = path
+            .parent()
+            .unwrap()
+            .join(format!("history/{}.jsonl", registration.run.task_id()));
+        let lines = std::fs::read_to_string(journal).unwrap();
+        assert_eq!(lines.lines().count(), 3);
+        assert!(lines.lines().all(|line| line.contains("\"step\":1")));
+    }
+
+    #[test]
+    fn a_step_that_never_started_is_skipped_when_the_run_ends() {
+        let manager = BackgroundSubagentManager::new();
+        let registration = manager.begin_run(start("session"), false).unwrap();
+        registration.run.step(0).started();
+        registration
+            .run
+            .step(0)
+            .finished(&Err("setup failed".to_owned()), false);
+        registration
+            .run
+            .settle(BackgroundSubagentStatus::Failed, None, None);
+        let settled = listed(&manager, registration.run.task_id());
+        assert_eq!(settled.steps[1].status, SubagentStepStatus::Skipped);
+    }
+
+    #[test]
+    fn only_the_sessions_own_handle_cancels_runs_when_dropped() {
+        let manager = BackgroundSubagentManager::new();
+        let registration = manager.begin_run(start("session"), false).unwrap();
+        drop(manager.clone());
+        assert!(!registration.cancellation.is_cancelled());
+        assert_eq!(manager.active_count(), 1);
+        drop(manager);
+        assert!(registration.cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn the_control_handle_sees_and_stops_only_its_sessions_runs() {
+        let manager = BackgroundSubagentManager::new();
+        let session = std::sync::Arc::new(Mutex::new("session-a".to_owned()));
+        let control = SubagentControl::new(manager.clone(), {
+            let session = session.clone();
+            std::sync::Arc::new(move || lock(&session).clone())
+        });
+        let own = manager.begin_run(start("session-a"), false).unwrap();
+        let other = manager.begin_run(start("session-b"), false).unwrap();
+        let runs = control.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].task_id, own.run.task_id());
+        assert!(control.stop(other.run.task_id()).is_err());
+        assert!(!other.cancellation.is_cancelled());
+
+        let mut watch = control.subscribe();
+        watch.borrow_and_update();
+        let stopping = control.stop(own.run.task_id()).unwrap();
+        assert_eq!(stopping.status, BackgroundSubagentStatus::Cancelling);
+        assert!(own.cancellation.is_cancelled());
+        // The list publishes the stop at once, not only when the run settles.
+        assert!(watch.has_changed().unwrap());
+        assert_eq!(
+            control.runs()[0].status,
+            BackgroundSubagentStatus::Cancelling
+        );
+        assert_eq!(
+            control
+                .message(own.run.task_id(), "more", PromptBehavior::Steer)
+                .unwrap(),
+            BackgroundSubagentMessageOutcome::NotRunning(BackgroundSubagentStatus::Cancelling)
+        );
+
+        // A switch to another session shows that session's runs instead.
+        *lock(&session) = "session-b".to_owned();
+        assert_eq!(control.runs()[0].task_id, other.run.task_id());
+    }
+
+    #[tokio::test]
+    async fn a_foreground_run_stops_with_its_turn_but_not_the_other_way() {
+        let manager = BackgroundSubagentManager::new();
+        let turn = CancellationToken::new();
+        let first = manager.begin_foreground_run(start("s"), &turn).unwrap();
+        first.cancellation.cancel();
+        tokio::task::yield_now().await;
+        assert!(!turn.is_cancelled());
+
+        let second = manager.begin_foreground_run(start("s"), &turn).unwrap();
+        turn.cancel();
+        tokio::time::timeout(Duration::from_secs(5), second.cancellation.cancelled())
+            .await
+            .expect("the run follows its turn's cancellation");
+    }
+
+    #[tokio::test]
+    async fn the_indexed_executor_passes_each_tasks_step_index() {
+        let task = |agent: &str| SubagentTask {
+            agent: agent.to_owned(),
+            task: format!("{agent} task"),
+            cwd: None,
+            owns: Vec::new(),
+            context: crate::SubagentContext::Fresh,
+            schema: None,
+        };
+        let parallel =
+            SubagentInvocation::Parallel(["a", "b", "c", "d", "e", "f"].map(task).to_vec());
+        let results = execute_indexed_subagent_invocation(&parallel, |index, task| async move {
+            Ok::<_, anyhow::Error>(format!("{index}:{}", task.agent))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            results
+                .into_iter()
+                .map(|result| result.result.unwrap())
+                .collect::<Vec<_>>(),
+            ["0:a", "1:b", "2:c", "3:d", "4:e", "5:f"]
+        );
+        let chain = SubagentInvocation::Chain(["x", "y"].map(task).to_vec());
+        let results = execute_indexed_subagent_invocation(&chain, |index, task| async move {
+            Ok::<_, anyhow::Error>(format!("{index}:{}", task.agent))
+        })
+        .await
+        .unwrap();
+        assert_eq!(results[1].result.as_deref(), Ok("1:y"));
     }
 }

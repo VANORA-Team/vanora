@@ -34,8 +34,8 @@ use crate::{
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentManager, BackgroundSubagentMessageOutcome, BackgroundSubagentResult,
-        BackgroundSubagentSnapshot, BackgroundSubagentStart, BackgroundSubagentStatus,
-        execute_subagent_invocation,
+        BackgroundSubagentSnapshot, BackgroundSubagentStart, BackgroundSubagentStatus, RunHandle,
+        StepProgress, execute_indexed_subagent_invocation,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog, strip_subagent_catalog},
@@ -2875,23 +2875,7 @@ async fn run_subagents(
         .get("background")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if action == Some("start") && !background {
-        return execute_subagent_work(
-            parsed.invocation,
-            definitions,
-            root.to_path_buf(),
-            workspace.clone(),
-            Arc::clone(command_executor),
-            config.clone(),
-            permission.clone(),
-            interaction.cloned(),
-            cancellation.clone(),
-            None,
-            background_subagents,
-        )
-        .await;
-    }
-    if action == Some("start") {
+    if action == Some("start") && background {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
         if cancellation.is_cancelled() {
@@ -2905,7 +2889,7 @@ async fn run_subagents(
         let command_executor = Arc::clone(command_executor);
         let child_manager = manager.clone();
         let task_id = manager.start(start, move |context| async move {
-            let (task_cancellation, inbox) = context.into_parts();
+            let (task_cancellation, inbox, run) = context.into_parts();
             let (output, is_error) = execute_subagent_work(
                 invocation,
                 definitions,
@@ -2918,6 +2902,7 @@ async fn run_subagents(
                 task_cancellation,
                 Some(&inbox),
                 Some(&child_manager),
+                Some(run),
             )
             .await?;
             Ok(BackgroundSubagentResult {
@@ -2936,13 +2921,22 @@ async fn run_subagents(
         return Ok((content, false));
     }
 
-    let run = if let Some(manager) = background_subagents {
-        let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
-        Some(manager.begin_run(start, false)?.run)
-    } else {
-        None
-    };
-    let result = execute_subagent_work(
+    // A foreground run is registered too, so frontends can follow, steer and
+    // stop it while the turn waits on it. Its cancellation follows the turn's,
+    // and stopping it from a frontend ends only the run.
+    let registration = background_subagents
+        .map(|manager| {
+            let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
+            manager.begin_foreground_run(start, cancellation)
+        })
+        .transpose()?;
+    let run_cancellation = registration.as_ref().map_or_else(
+        || cancellation.clone(),
+        |registration| registration.cancellation.clone(),
+    );
+    // The child's whole agent loop runs inside this call. Keep its state on the
+    // heap, off the stack of whatever polls the parent's turn.
+    let result = Box::pin(execute_subagent_work(
         parsed.invocation,
         definitions,
         root.to_path_buf(),
@@ -2951,15 +2945,21 @@ async fn run_subagents(
         config.clone(),
         permission.clone(),
         interaction.cloned(),
-        cancellation.clone(),
-        None,
+        run_cancellation.clone(),
+        registration
+            .as_ref()
+            .map(|registration| &registration.inbox),
         background_subagents,
-    )
+        registration
+            .as_ref()
+            .map(|registration| registration.run.clone()),
+    ))
     .await;
-    if let Some(run) = &run {
+    if let Some(registration) = &registration {
+        let run = &registration.run;
         match &result {
             Ok((output, any_error)) => run.settle(
-                if cancellation.is_cancelled() {
+                if run_cancellation.is_cancelled() {
                     BackgroundSubagentStatus::Cancelled
                 } else if *any_error {
                     BackgroundSubagentStatus::Failed
@@ -2974,11 +2974,18 @@ async fn run_subagents(
                 },
             ),
             Err(error) => run.settle(
-                BackgroundSubagentStatus::Failed,
+                if run_cancellation.is_cancelled() {
+                    BackgroundSubagentStatus::Cancelled
+                } else {
+                    BackgroundSubagentStatus::Failed
+                },
                 None,
                 Some(format!("{error:#}")),
             ),
         }
+        // The run is over; this also ends the task that forwarded the turn's
+        // cancellation to it.
+        run_cancellation.cancel();
     }
     let (output, any_error) = result?;
     Ok((output, any_error))
@@ -3191,6 +3198,7 @@ async fn execute_subagent_work(
     cancellation: CancellationToken,
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
+    run: Option<RunHandle>,
 ) -> Result<(String, bool)> {
     let background_subagents = background_subagents.cloned();
     let unisolated = invocation_tasks(&invocation).iter().all(|task| {
@@ -3211,9 +3219,11 @@ async fn execute_subagent_work(
             cancellation,
             inbox,
             background_subagents.as_ref(),
+            run,
         )
         .await;
     }
+    let step = |index: usize| run.as_ref().map(|run| run.step(index));
     let managed_root = config
         .agent_user_dir
         .parent()
@@ -3227,9 +3237,10 @@ async fn execute_subagent_work(
         SubagentInvocation::Parallel(tasks) => {
             // Every parallel child creates its own branch/worktree. A failed
             // setup is a task error; it never falls back to the parent tree.
-            let results = execute_subagent_invocation(
+            let results = execute_indexed_subagent_invocation(
                 &SubagentInvocation::Parallel(tasks),
-                |task| {
+                |index, task| {
+                    let step = step(index);
                     let definition = definitions.get(&task.agent).cloned();
                     let root = root.clone();
                     let workspace = workspace.clone();
@@ -3256,7 +3267,17 @@ async fn execute_subagent_work(
                                 "subagent {:?} was not started because an isolated Git worktree could not be created",
                                 task.agent
                             )
-                        })?;
+                        });
+                        let isolated = match isolated {
+                            Ok(isolated) => isolated,
+                            Err(error) => {
+                                // The step never started its agent; say why on the step.
+                                if let Some(step) = &step {
+                                    step.finished(&Err(format!("{error:#}")), cancellation.is_cancelled());
+                                }
+                                return Err(error);
+                            }
+                        };
                         let result = run_isolated_subagent_task(
                             task,
                             definition,
@@ -3267,6 +3288,7 @@ async fn execute_subagent_work(
                             &cancellation,
                             inbox,
                             background_subagents.as_ref(),
+                            step,
                         )
                         .await;
                         let delivery = match isolated.finish().await {
@@ -3298,7 +3320,8 @@ async fn execute_subagent_work(
             .context(
                 "subagent was not started because an isolated Git worktree could not be created",
             )?;
-            let results = execute_subagent_invocation(&invocation, |task| {
+            let results = execute_indexed_subagent_invocation(&invocation, |index, task| {
+                let step = step(index);
                 let definition = definitions.get(&task.agent).cloned();
                 let isolated = isolated.clone();
                 let config = config.clone();
@@ -3320,6 +3343,7 @@ async fn execute_subagent_work(
                         &cancellation,
                         inbox,
                         background_subagents.as_ref(),
+                        step,
                     )
                     .await
                 }
@@ -3354,9 +3378,11 @@ async fn execute_unisolated_work(
     cancellation: CancellationToken,
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
+    run: Option<RunHandle>,
 ) -> Result<(String, bool)> {
     let background_subagents = background_subagents.cloned();
-    let results = execute_subagent_invocation(&invocation, |task| {
+    let results = execute_indexed_subagent_invocation(&invocation, |index, task| {
+        let step = run.as_ref().map(|run| run.step(index));
         let definition = definitions.get(&task.agent).cloned();
         let root = root.clone();
         let workspace = workspace.clone();
@@ -3382,6 +3408,7 @@ async fn execute_unisolated_work(
                 &cancellation,
                 inbox,
                 background_subagents.as_ref(),
+                step,
             )
             .await
         }
@@ -3401,8 +3428,17 @@ async fn run_isolated_subagent_task(
     cancellation: &CancellationToken,
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
+    step: Option<StepProgress>,
 ) -> Result<String> {
-    let (child_root, child_workspace) = isolated.task_workspace(task.cwd.as_deref()).await?;
+    let (child_root, child_workspace) = match isolated.task_workspace(task.cwd.as_deref()).await {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            if let Some(step) = &step {
+                step.finished(&Err(format!("{error:#}")), cancellation.is_cancelled());
+            }
+            return Err(error);
+        }
+    };
     run_one_subagent(
         task,
         definition,
@@ -3416,6 +3452,7 @@ async fn run_isolated_subagent_task(
         cancellation,
         inbox,
         background_subagents,
+        step,
     )
     .await
 }
@@ -3518,6 +3555,7 @@ fn subagent_start(
         invocation,
         config.request_options.session_id.clone(),
     );
+    start.origin.clone_from(&config.origin);
     for (spec, task) in start.tasks.iter_mut().zip(tasks.iter()) {
         if let Some(definition) = definitions.get(&task.agent) {
             let resolved = config.resolve_subagent_model(definition);
@@ -3689,6 +3727,9 @@ fn definition_thinking_level(definition: &SubagentDefinition) -> Result<Option<T
     Ok(Some(level))
 }
 
+/// Run one child agent, reporting its progress on `step` when the run is
+/// registered: the step starts here, follows the child's events, and ends
+/// with the child's result.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_subagent(
     task: SubagentTask,
@@ -3703,6 +3744,52 @@ async fn run_one_subagent(
     cancellation: &CancellationToken,
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
+    step: Option<StepProgress>,
+) -> Result<String> {
+    if let Some(step) = &step {
+        step.started();
+    }
+    let result = run_child_agent(
+        task,
+        definition,
+        child_root,
+        child_workspace,
+        command_executor,
+        worktree_root,
+        config,
+        permission,
+        interaction,
+        cancellation,
+        inbox,
+        background_subagents,
+        step.as_ref(),
+    )
+    .await;
+    if let Some(step) = &step {
+        let outcome = match &result {
+            Ok(output) => Ok(output.clone()),
+            Err(error) => Err(format!("{error:#}")),
+        };
+        step.finished(&outcome, cancellation.is_cancelled());
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_child_agent(
+    task: SubagentTask,
+    definition: SubagentDefinition,
+    child_root: &Path,
+    child_workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    worktree_root: Option<&Path>,
+    config: &SubagentConfig,
+    permission: &ChildPermission,
+    interaction: Option<&InteractionClient>,
+    cancellation: &CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
+    background_subagents: Option<&BackgroundSubagentManager>,
+    step: Option<&StepProgress>,
 ) -> Result<String> {
     if cancellation.is_cancelled() {
         bail!("subagent execution cancelled before start");
@@ -3837,7 +3924,11 @@ async fn run_one_subagent(
     let mut no_persist_todos = |_todos: &TodoState| -> Result<()> { Ok(()) };
     let limit_flag = Arc::clone(&limit_reached);
     let limit_cancel = child_cancellation.clone();
+    let progress = step.cloned();
     let mut sink = move |event: AgentEvent| -> Result<()> {
+        if let Some(progress) = &progress {
+            progress.observe(&event);
+        }
         if let AgentEvent::TurnStart { turn } = event
             && turn_limit_exceeded(turn, max_turns)
         {
@@ -6083,6 +6174,7 @@ mod subagent_list_tests {
             codemode_inline_budget: None,
             tool_execution_mode: crate::ToolExecutionMode::Sequential,
             system_prompt: String::new(),
+            origin: None,
         }
     }
 
@@ -6236,6 +6328,7 @@ mod subagent_result_tests {
             codemode_inline_budget: None,
             tool_execution_mode: crate::ToolExecutionMode::Sequential,
             system_prompt: String::new(),
+            origin: None,
         }
     }
 
@@ -6320,6 +6413,7 @@ mod flat_tool_tests {
                 schema: None,
             }],
             parent_session_id: None,
+            origin: None,
         };
         let registration = manager.begin_run(start, false).expect("run registration");
         let roster = super::sibling_roster(&manager);
@@ -6487,6 +6581,7 @@ mod subagent_sync_tests {
             codemode_inline_budget: None,
             tool_execution_mode: crate::ToolExecutionMode::Sequential,
             system_prompt: "test system prompt".to_owned(),
+            origin: None,
         };
         let cancellation = CancellationToken::new();
         let result = super::run_subagents(

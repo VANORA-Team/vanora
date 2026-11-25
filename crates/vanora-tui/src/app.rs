@@ -3,6 +3,7 @@
 use super::*;
 
 mod agent_events;
+mod agents;
 mod ask_form;
 mod model_catalog;
 mod prompt_edit;
@@ -11,6 +12,7 @@ mod view_state;
 mod worker_events;
 
 pub(crate) use agent_events::*;
+pub(crate) use agents::*;
 pub(crate) use ask_form::*;
 pub(crate) use model_catalog::*;
 pub(crate) use side_question::*;
@@ -431,10 +433,38 @@ pub(crate) struct App {
     /// Explicitly opened with /sidebar or Ctrl-B, so it stays open without an active run.
     pub(crate) sidebar_forced: bool,
     pub(crate) sidebar_focused: bool,
-    pub(crate) sidebar_selected: Option<String>,
-    pub(crate) sidebar_preview: Option<String>,
-    pub(crate) subagent_steer: Option<String>,
+    /// The selected sidebar entry, kept by agent so it stays put while the list changes.
+    pub(crate) sidebar_selection: Option<AgentKey>,
+    /// The agent page open beside the sidebar, drawn live from the run it names.
+    pub(crate) agent_view: Option<AgentKey>,
+    /// Where the composer sends the next message instead of the session.
+    pub(crate) subagent_steer: Option<SubagentSteer>,
+    /// The agent page's scroll, in rows from its bottom.
     pub(crate) sidebar_preview_scroll_from_bottom: usize,
+    /// The local session's handle on its runs, which steers and stops them at once, even
+    /// during a turn. A remote tab sends those requests to its Core instead.
+    pub(crate) subagent_control: Option<vanora_core::SubagentControl>,
+    /// The run a first stop key asked to stop, and when.
+    pub(crate) stop_armed: Option<(String, Instant)>,
+    /// The last sidebar entry clicked, and when, which a second click opens.
+    pub(crate) sidebar_last_click: Option<(AgentKey, Instant)>,
+    /// The first sidebar row on screen, which the last frame settled on.
+    pub(crate) sidebar_scroll: usize,
+    /// What the tab has read of each agent's history, by run and agent index.
+    pub(crate) agent_histories: HashMap<(String, usize), AgentHistory>,
+    /// The open agent page's focused entry, what it expanded, and its last layout.
+    pub(crate) agent_page: AgentPageState,
+    /// The workflow cells runs named that the tab already refreshed the cell list for, so a run
+    /// from a cell the session no longer lists does not refresh it again and again.
+    pub(crate) requested_run_origins: HashSet<String>,
+    /// The workflow cells should be listed again: the agent's workflow tool ran.
+    pub(crate) workflows_stale: bool,
+    /// When the workflow cells were last asked for.
+    pub(crate) workflows_requested_at: Option<Instant>,
+    /// The team sessions should be listed again.
+    pub(crate) team_stale: bool,
+    /// What the tab has read of each team session's conversation, by session ID.
+    pub(crate) team_histories: HashMap<String, TeamHistoryRead>,
     pub(crate) tasks_scroll_from_bottom: usize,
     pub(crate) team_sessions: Vec<TeamSession>,
     pub(crate) team_tasks: Vec<TeamTask>,
@@ -737,9 +767,20 @@ impl App {
             sidebar_dismissed: false,
             sidebar_forced: false,
             sidebar_focused: false,
-            sidebar_selected: None,
-            sidebar_preview: None,
+            sidebar_selection: None,
+            agent_view: None,
             subagent_steer: None,
+            subagent_control: None,
+            stop_armed: None,
+            sidebar_last_click: None,
+            sidebar_scroll: 0,
+            agent_histories: HashMap::new(),
+            agent_page: AgentPageState::default(),
+            requested_run_origins: HashSet::new(),
+            workflows_stale: false,
+            workflows_requested_at: None,
+            team_stale: false,
+            team_histories: HashMap::new(),
             sidebar_preview_scroll_from_bottom: 0,
             tasks_scroll_from_bottom: 0,
             team_sessions: Vec::new(),

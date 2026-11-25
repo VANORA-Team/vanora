@@ -641,6 +641,8 @@ pub(crate) enum BandTarget {
     Speed,
     /// The plan quota: shows the plan's next window.
     Quota,
+    /// The subagent runs, counted while the sidebar is off screen: focuses the agents list.
+    Agents,
 }
 
 /// One click target on the band: its first and last column.
@@ -659,7 +661,8 @@ fn band_target(kind: SegmentKind) -> Option<BandTarget> {
         SegmentKind::Cache => Some(BandTarget::Cache),
         SegmentKind::Speed => Some(BandTarget::Speed),
         SegmentKind::Quota => Some(BandTarget::Quota),
-        SegmentKind::Mark | SegmentKind::Git | SegmentKind::Runs | SegmentKind::Cost => None,
+        SegmentKind::Runs => Some(BandTarget::Agents),
+        SegmentKind::Mark | SegmentKind::Git | SegmentKind::Cost => None,
     }
 }
 

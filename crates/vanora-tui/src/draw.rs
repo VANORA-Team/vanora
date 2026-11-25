@@ -368,7 +368,9 @@ pub(crate) fn draw_transcript_lines(
         TranscriptScroll::Team
     } else if app.show_tasks {
         TranscriptScroll::Tasks
-    } else if app.sidebar_preview.is_some() {
+    } else if app.agent_view.is_some()
+        || (app.sidebar_focused && !crate::subagent_sidebar_visible(app, frame.area().width))
+    {
         TranscriptScroll::Preview
     } else if app.show_workflows {
         TranscriptScroll::Workflows
@@ -387,6 +389,9 @@ pub(crate) fn draw_transcript_lines(
     let max_offset = total.saturating_sub(output_rows);
     let scroll_from_bottom = if scroll == TranscriptScroll::Transcript {
         app.transcript_offset_for_frame(max_offset)
+    } else if scroll == TranscriptScroll::Preview && app.agent_view.is_some() {
+        // The agent page keeps the rows a reader scrolled to while it grows.
+        app.agent_page_offset(total).min(max_offset)
     } else {
         scroll.offset(app).min(max_offset)
     };
@@ -765,13 +770,103 @@ pub(crate) fn transcript_output_width(
         .max(1)
 }
 
-pub(crate) fn main_column_width(app: &App, width: u16) -> u16 {
-    let sidebar_width = if crate::subagent_sidebar_visible(app, width) {
-        34u16.min(width / 3)
+/// Paint the agents sidebar on the right, under the tab strip, and report where its entries
+/// landed. The body scrolls to keep the selected entry in view; the focused panel keeps its last
+/// row for the keys it takes, and its border turns the accent color.
+fn paint_agents_sidebar(
+    frame: &mut Frame,
+    app: &App,
+    width: u16,
+    sidebar_width: u16,
+    height: u16,
+) -> widgets::agents::SidebarHits {
+    let mut hits = widgets::agents::SidebarHits::default();
+    if sidebar_width < 8 || height < 4 {
+        return hits;
+    }
+    let area = Rect::new(width - sidebar_width, 1, sidebar_width, height - 1);
+    frame.render_widget(ratatui::widgets::Clear, area);
+    let border = if app.sidebar_focused {
+        theme::fg("accent")
     } else {
-        0
+        theme::fg("borderMuted")
     };
-    width.saturating_sub(sidebar_width)
+    let block = ratatui::widgets::Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(border)
+        .title(widgets::agents::sidebar_title(app));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let inner_width = usize::from(inner.width);
+    let footer = app
+        .sidebar_focused
+        .then(|| widgets::agents::sidebar_footer(app, inner_width));
+    let body_height = usize::from(inner.height).saturating_sub(usize::from(footer.is_some()));
+    let rows = widgets::agents::sidebar_rows(app, inner_width, widgets::agents::now_ms());
+    let selected = app.sidebar_focused.then(|| app.selected_agent()).flatten();
+    let scroll = widgets::agents::sidebar_scroll(
+        app.sidebar_scroll,
+        rows.len(),
+        body_height,
+        widgets::agents::selected_row(&rows, selected.as_ref()),
+    );
+    for (offset, row) in rows.iter().skip(scroll).take(body_height).enumerate() {
+        let y = inner.y + offset as u16;
+        frame.render_widget(
+            ratatui::widgets::Paragraph::new(row.line.clone()),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        if let Some(key) = &row.key {
+            hits.rows.push((y, key.clone()));
+        }
+    }
+    if rows.len() > scroll + body_height && body_height > 0 {
+        let hidden = rows.len() - scroll - body_height;
+        let note = text::line(vec![text::span(
+            theme::fg("dim"),
+            format!(
+                "{:>width$}",
+                format!("↓ {hidden} more "),
+                width = inner_width
+            ),
+        )]);
+        frame.render_widget(
+            ratatui::widgets::Paragraph::new(note),
+            Rect::new(inner.x, inner.y + body_height as u16 - 1, inner.width, 1),
+        );
+        hits.rows
+            .retain(|(row, _)| *row != inner.y + body_height as u16 - 1);
+    }
+    if let Some(footer) = footer {
+        frame.render_widget(
+            ratatui::widgets::Paragraph::new(footer),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+    hits.area = Some(area);
+    hits.scroll = scroll;
+    hits
+}
+
+pub(crate) fn main_column_width(app: &App, width: u16) -> u16 {
+    width.saturating_sub(sidebar_width(app, width))
+}
+
+/// The agents sidebar's columns: wider on a wide terminal, so an agent's current activity fits
+/// on its line, and never more than a third of the screen.
+pub(crate) fn sidebar_width(app: &App, width: u16) -> u16 {
+    if !crate::subagent_sidebar_visible(app, width) {
+        return 0;
+    }
+    let preferred = if width >= 160 {
+        46
+    } else if width >= 130 {
+        40
+    } else {
+        34
+    };
+    preferred.min(width / 3)
 }
 
 /// Paints the visible transcript window and reports the screen row of every visible tool block and
@@ -976,12 +1071,25 @@ pub(crate) fn draw(
         width: prompt_input_width,
         scroll: prompt_scroll,
     });
+    // The agent page also says where each of its entries lies, for the keys and the mouse.
+    let mut agent_page_entries = None;
     let base_lines = if let Some(panel) = &app.durable_panel {
         Some(render_durable_panel(panel))
     } else if let Some(panel) = app.access_panel.as_ref() {
         Some(render_access_panel(panel))
-    } else if app.sidebar_preview.is_some() {
-        Some(crate::render_sidebar_preview(app))
+    } else if let Some(key) = app.agent_view.as_ref() {
+        let page =
+            widgets::agent_page::agent_page(app, key, output_width, widgets::agents::now_ms());
+        agent_page_entries = Some(page.entries);
+        Some(page.lines)
+    } else if app.sidebar_focused && !sidebar_visible {
+        // A terminal too narrow for the sidebar shows its list as the page, so the keys it takes
+        // act on what the reader sees.
+        Some(widgets::agents::agents_page(
+            app,
+            output_width,
+            widgets::agents::now_ms(),
+        ))
     } else {
         None
     };
@@ -1060,14 +1168,28 @@ pub(crate) fn draw(
         .saturating_sub(transcript_start)
         .max(1);
 
+    let mut agent_page_frame = None;
     let hits = if let Some(base_lines) = base_lines {
         let mut content = base_lines;
         let overlay = widgets::overlays::transcript_overlay(app, overlay_width);
         widgets::text::append_rows(&mut content, &overlay);
+        let prefix_rows = document_prefix.len();
         let lines = TranscriptLines::from_text(
             document_prefix,
             widgets::text::wrap_lines(&content, output_width),
         );
+        if let Some(entries) = agent_page_entries {
+            agent_page_frame = Some(crate::AgentPageFrame {
+                view: app.agent_view.clone(),
+                total: lines.line_count(),
+                rows: output_rows,
+                first_screen_row: u16::try_from(transcript_start).unwrap_or(u16::MAX),
+                entries: entries
+                    .into_iter()
+                    .map(|(entry, start, end)| (entry, start + prefix_rows, end + prefix_rows))
+                    .collect(),
+            });
+        }
         draw_transcript_lines(
             frame,
             app,
@@ -1102,7 +1224,10 @@ pub(crate) fn draw(
     } else if tasks_body {
         let lines = TranscriptLines::from_text(
             document_prefix,
-            widgets::text::wrap_lines(&crate::render_tasks_panel(app), output_width),
+            widgets::text::wrap_lines(
+                &widgets::agents::agents_page(app, output_width, widgets::agents::now_ms()),
+                output_width,
+            ),
         );
         draw_transcript_lines(
             frame,
@@ -1390,32 +1515,14 @@ pub(crate) fn draw(
     // The flash is the last layer, the way pi composites it after every overlay: a copy
     // confirmation stays visible even over an open picker.
     paint_flash(frame, app);
-    if sidebar_visible {
-        let bottom = usize::from(height);
-        if sidebar_width > 0 && bottom > 2 {
-            let area = Rect::new(
-                width.saturating_sub(sidebar_width),
-                1,
-                sidebar_width,
-                (bottom - 1) as u16,
-            );
-            frame.render_widget(ratatui::widgets::Clear, area);
-            let block = ratatui::widgets::Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .border_type(ratatui::widgets::BorderType::Rounded)
-                .border_style(theme::fg("borderMuted"))
-                .title(text::line(vec![
-                    text::span(theme::fg("borderMuted"), "─ "),
-                    text::span(theme::fg("accent").add_modifier(Modifier::BOLD), "⧉ runs"),
-                    text::span(theme::fg("borderMuted"), " "),
-                ]));
-            frame.render_widget(
-                ratatui::widgets::Paragraph::new(crate::render_tasks_panel(app)).block(block),
-                area,
-            );
-        }
-    }
+    let sidebar = if sidebar_visible {
+        paint_agents_sidebar(frame, app, width, sidebar_width, height)
+    } else {
+        widgets::agents::SidebarHits::default()
+    };
     DrawnRows {
+        sidebar,
+        agent_page: agent_page_frame,
         tabs: tab_hits,
         picker: picker_hits,
         editor_input: prompt_input,

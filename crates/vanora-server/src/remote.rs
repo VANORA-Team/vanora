@@ -47,6 +47,8 @@ const SOCKET_INBOUND_CAPACITY: usize = 64;
 const SUBAGENT_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 const SUBAGENT_METADATA_BYTES: usize = 256;
 const SUBAGENT_DETAIL_BYTES: usize = 1_024;
+/// What an agent wrote is what its detail view shows, so it keeps more.
+const SUBAGENT_OUTPUT_BYTES: usize = 4_096;
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 pub(crate) const WEBSOCKET_PING_AFTER: Duration = Duration::from_secs(15);
 pub(crate) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -477,25 +479,42 @@ fn bounded_subagent_runs(
                     output: step
                         .output
                         .as_deref()
-                        .map(|value| prefix(value, SUBAGENT_DETAIL_BYTES)),
+                        .map(|value| prefix(value, SUBAGENT_OUTPUT_BYTES)),
                     error: step
                         .error
                         .as_deref()
-                        .map(|value| prefix(value, SUBAGENT_DETAIL_BYTES)),
+                        .map(|value| prefix(value, SUBAGENT_OUTPUT_BYTES)),
                     started_at_ms: step.started_at_ms,
                     ended_at_ms: step.ended_at_ms,
+                    activity: step
+                        .activity
+                        .as_deref()
+                        .map(|value| prefix(value, SUBAGENT_METADATA_BYTES)),
+                    log: step
+                        .log
+                        .iter()
+                        .map(|entry| prefix(entry, SUBAGENT_METADATA_BYTES))
+                        .collect(),
+                    turns: step.turns,
+                    tool_calls: step.tool_calls,
+                    tokens: step.tokens,
+                    history_revision: step.history_revision,
                 })
                 .collect(),
             output: run
                 .output
                 .as_deref()
-                .map(|value| prefix(value, SUBAGENT_DETAIL_BYTES)),
+                .map(|value| prefix(value, SUBAGENT_OUTPUT_BYTES)),
             error: run
                 .error
                 .as_deref()
-                .map(|value| prefix(value, SUBAGENT_DETAIL_BYTES)),
+                .map(|value| prefix(value, SUBAGENT_OUTPUT_BYTES)),
             started_at_ms: run.started_at_ms,
             ended_at_ms: run.ended_at_ms,
+            origin: run
+                .origin
+                .as_deref()
+                .map(|origin| prefix(origin, SUBAGENT_METADATA_BYTES)),
         })
         .collect()
 }
@@ -1495,7 +1514,7 @@ mod tests {
         use vanora_core::{BackgroundSubagentKind, SubagentStepStatus};
 
         let session_id = SessionId::new();
-        let long = "界".repeat(SUBAGENT_DETAIL_BYTES);
+        let long = "界".repeat(SUBAGENT_OUTPUT_BYTES);
         let step = SubagentStepSnapshot {
             id: "1".into(),
             agent: "worker".into(),
@@ -1509,6 +1528,12 @@ mod tests {
             error: None,
             started_at_ms: Some(1),
             ended_at_ms: None,
+            activity: Some(long.clone()),
+            log: vec![long.clone()],
+            turns: 2,
+            tool_calls: 3,
+            tokens: 400,
+            history_revision: 9,
         };
         let mut runs = (0..MAX_BACKGROUND_SUBAGENT_TASKS)
             .map(|index| BackgroundSubagentSnapshot {
@@ -1521,6 +1546,7 @@ mod tests {
                 error: None,
                 started_at_ms: 2,
                 ended_at_ms: Some(3),
+                origin: None,
             })
             .collect::<Vec<_>>();
         runs.push(BackgroundSubagentSnapshot {
@@ -1529,10 +1555,11 @@ mod tests {
             kind: BackgroundSubagentKind::Parallel,
             status: BackgroundSubagentStatus::Running,
             steps: vec![step; MAX_SUBAGENT_TASKS + 1],
-            output: Some(long),
+            output: Some(long.clone()),
             error: None,
             started_at_ms: 1,
             ended_at_ms: None,
+            origin: Some(long),
         });
 
         let bounded = bounded_subagent_runs(&runs, session_id);
@@ -1541,9 +1568,33 @@ mod tests {
         assert_eq!(current.task_id, "subagent-host-00000001");
         assert_eq!(current.steps.len(), MAX_SUBAGENT_TASKS);
         assert_eq!(current.steps[0].prompt.len(), SUBAGENT_DETAIL_BYTES - 1);
+        // What the agents wrote keeps more, for the detail view.
         assert_eq!(
-            current.output.as_deref(),
-            Some(current.steps[0].prompt.as_str())
+            current.output.as_deref().map(str::len),
+            Some(SUBAGENT_OUTPUT_BYTES - 1)
+        );
+        assert_eq!(
+            current.steps[0].output.as_deref(),
+            current.output.as_deref()
+        );
+        // Progress fields are bounded like the other metadata.
+        assert_eq!(
+            current.steps[0].activity.as_deref().map(str::len),
+            Some(SUBAGENT_METADATA_BYTES - 1)
+        );
+        assert_eq!(current.steps[0].log[0].len(), SUBAGENT_METADATA_BYTES - 1);
+        assert_eq!(
+            (
+                current.steps[0].turns,
+                current.steps[0].tool_calls,
+                current.steps[0].tokens,
+                current.steps[0].history_revision
+            ),
+            (2, 3, 400, 9)
+        );
+        assert_eq!(
+            current.origin.as_deref().map(str::len),
+            Some(SUBAGENT_METADATA_BYTES - 1)
         );
     }
 

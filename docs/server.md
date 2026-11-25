@@ -1051,19 +1051,87 @@ sessions. A read-only grant can see the active setting.
 
 ## Team and workflow views
 
-The `get_team` and `send_team_message` commands require owner or paired-device
-credentials. Team operations use the registry on the connected Core host.
-`get_workflows` lists workflow cells owned by the attached session, and
-`send_subagent_message` sends input to that session's background task.
-These session-scoped commands require write access. The Core services these
-requests when the current action releases the session.
+The `get_team`, `get_team_session` and `send_team_message` commands require
+owner or paired-device credentials. Team operations use the registry on the
+connected Core host. `get_workflows` lists workflow cells owned by the attached
+session. These session-scoped commands require write access. `get_team`,
+`get_team_session` and `get_workflows` are answered at once, also while a turn
+is running; the Core services `send_team_message` when the current action
+releases the session.
+
+`get_team_session` reads what a registered team session did, from the
+conversation it saved in the host's session store. It takes `session` (the
+session ID) and an optional `known` revision. `data` holds `sessionId`, `name`,
+`revision`, `messageCount`, `earlier` (whether older parts were left out) and
+`entries`, the latest part of the conversation (about 160 session entries) as
+history entries in the shape `get_subagent_history` uses: each assistant
+message is a `turn` with its `thinking`, `reply` and `tool` entries, and each
+tool result fills in its call. When `known` matches the current revision the
+reply sets `unchanged: true` and leaves `entries` empty. A session ID that is
+not registered with the team is refused.
+
+`send_subagent_message` sends input to one of the session's running subagent
+runs by `taskId`. `mode` is `steer` (the default), which the run's agents read
+at their next turn boundary, or `follow_up`, which they read when they would
+otherwise stop. `stop_subagent` stops a run by `taskId`: every agent in it is
+cancelled and branches already committed are kept. Both require write access
+and are answered at once, also while a turn is running, since a run is usually
+managed while the turn that started it goes on. Both reply with
+`data.message`, such as `Subagent message queued.` or `Stopping subagent run.`;
+a run that has ended reports its state instead.
+
+`get_subagent_history` reads what one agent of a run did. It takes `taskId`,
+`step` (the agent's index in the run, `0` when left out) and an optional
+`after` revision, and is answered at once like the two above, with write
+access. `data` is a page:
+
+```json
+{
+  "taskId": "subagent-…",
+  "step": 0,
+  "revision": 42,
+  "firstSeq": 1,
+  "dropped": 0,
+  "entries": [
+    { "seq": 1, "revision": 1, "atMs": 1764000000000, "kind": "prompt", "text": "Review …" },
+    { "seq": 2, "revision": 9, "atMs": 1764000000100, "turn": 1, "kind": "turn",
+      "endedAtMs": 1764000004100, "tokens": 3100, "stopReason": "toolUse" },
+    { "seq": 5, "revision": 8, "atMs": 1764000002000, "turn": 1, "kind": "tool",
+      "id": "call_1", "name": "bash", "input": { "command": "cargo test" },
+      "status": "completed", "output": "…", "endedAtMs": 1764000003900, "durationMs": 1900 }
+  ]
+}
+```
+
+Entry kinds are `prompt` (a message the agent received), `turn`, `thinking`
+(with `redacted` when the provider hid it), `reply`, `tool` (`status` is
+`running`, `completed` or `failed`; `output` is what a running command printed
+so far, then its result, and `details` the tool's structured result), `retry`
+and `notice` (`level` is `info`, `warning` or `error`). Without `after` the page
+holds every entry; with it, only those that are new or changed since that
+revision, ordered by revision, so a reader keeps its entries by `seq` and asks
+again from the page's `revision`. Entries before `firstSeq` were dropped to
+bound the history. A page carries at most 256 KiB; `more: true` says further
+changes wait. A background run restored after a restart returns the history
+its journal kept (see [subagents](subagents.md)); a run without one returns an
+empty page.
 
 Open the session WebSocket with `subagents=true` to receive a `subagent_runs`
-event with the current background runs for the attached session. It includes
-`sessionId` and a bounded `runs` array. A new snapshot follows changes, a
-reconnect, or a session switch. These snapshots use no history cursor and
-require write access. Restored task records appear only when they identify the
-attached session as their parent.
+event with the current runs for the attached session, background runs and
+runs a turn waits on alike. It includes `sessionId` and a bounded `runs` array.
+A new snapshot follows changes, at most every 100 ms: a run republishes as each
+of its agents starts, takes a turn, calls a tool, writes, and ends. Each step
+reports `status`, `activity` (what the agent does now), `log` (its recent tool
+calls and the first line of what it wrote), `turns`, `toolCalls`, `tokens`,
+`startedAtMs` and `endedAtMs`, its own `output` or `error` once it ends, and
+`historyRevision`, which moves whenever its history does. A command's running
+output moves the history at once and the snapshot at most every 250 ms, so a
+reader following a running command also reads the history now and then. A run
+a background workflow started names its cell in `origin`. Prompts are cut to
+1 KiB, outputs and errors to 4 KiB, and activity, log entries and the origin to
+256 bytes. These snapshots use no history cursor and require write access.
+Restored task records appear only when they identify the attached session as
+their parent.
 
 ## Searching saved history on a host
 

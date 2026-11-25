@@ -128,8 +128,15 @@ pub const COMMAND_GET_TEAM: &str = "get_team";
 pub const COMMAND_GET_WORKFLOWS: &str = "get_workflows";
 /// Queue a message for another team session on the same host.
 pub const COMMAND_SEND_TEAM_MESSAGE: &str = "send_team_message";
-/// Send steering input to a background subagent task.
+/// Send steering or follow-up input to a running subagent run.
 pub const COMMAND_SEND_SUBAGENT_MESSAGE: &str = "send_subagent_message";
+/// Stop a running subagent run and every agent in it.
+pub const COMMAND_STOP_SUBAGENT: &str = "stop_subagent";
+/// Read what one agent of a subagent run did: its messages, reasoning, tool
+/// calls and turns, all of them or only those changed after a revision.
+pub const COMMAND_GET_SUBAGENT_HISTORY: &str = "get_subagent_history";
+/// Read what a registered team session did, from the conversation it saved.
+pub const COMMAND_GET_TEAM_SESSION: &str = "get_team_session";
 /// A current snapshot of the attached session's background subagent runs.
 pub const EVENT_SUBAGENT_RUNS: &str = "subagent_runs";
 /// The active branch changed and subscribers need a fresh history snapshot.
@@ -422,6 +429,38 @@ pub enum RpcCommand {
         #[serde(rename = "taskId")]
         task_id: String,
         message: String,
+        /// When the run's agents read the message; steering when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<SubagentMessageMode>,
+    },
+    StopSubagent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "taskId")]
+        task_id: String,
+    },
+    GetSubagentHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "taskId")]
+        task_id: String,
+        /// The agent's index in the run; the first agent when left out.
+        #[serde(default)]
+        step: usize,
+        /// The revision of the last page read: only entries changed after it
+        /// are returned. Every entry when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
+    },
+    GetTeamSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// The registered team session's ID.
+        session: String,
+        /// The revision of the last read: an unchanged conversation is
+        /// answered without its entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known: Option<u64>,
     },
     SetGoal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -606,6 +645,9 @@ impl RpcCommand {
             | Self::GetWorkflows { id }
             | Self::SendTeamMessage { id, .. }
             | Self::SendSubagentMessage { id, .. }
+            | Self::StopSubagent { id, .. }
+            | Self::GetSubagentHistory { id, .. }
+            | Self::GetTeamSession { id, .. }
             | Self::SetGoal { id, .. }
             | Self::SetPlan { id, .. }
             | Self::SetPermissionPreset { id, .. }
@@ -978,6 +1020,17 @@ pub struct EntryLabelResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMessageReply {
     pub message: String,
+}
+
+/// When a subagent run's agents read a message sent to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentMessageMode {
+    /// At the agents' next turn boundary, changing what they do next.
+    #[default]
+    Steer,
+    /// When the agents would otherwise stop, as more work.
+    FollowUp,
 }
 
 /// The result of moving within a session tree.
@@ -1847,6 +1900,87 @@ mod tests {
             }
             .has_valid_id()
         );
+    }
+
+    #[test]
+    fn subagent_commands_steer_follow_up_and_stop_by_task_id() {
+        let stop: RpcCommand = serde_json::from_value(
+            json!({"type": "stop_subagent", "id": "s1", "taskId": "subagent-1"}),
+        )
+        .unwrap();
+        assert_eq!(
+            stop,
+            RpcCommand::StopSubagent {
+                id: Some("s1".to_owned()),
+                task_id: "subagent-1".to_owned()
+            }
+        );
+        assert_eq!(stop.command_name(), COMMAND_STOP_SUBAGENT);
+        assert!(crate::commands::RPC_COMMAND_TYPES.contains(&COMMAND_STOP_SUBAGENT));
+
+        // A message without a mode steers, as it did before modes existed.
+        let steer: RpcCommand = serde_json::from_value(json!({
+            "type": "send_subagent_message", "taskId": "subagent-1", "message": "look at x"
+        }))
+        .unwrap();
+        assert!(matches!(
+            steer,
+            RpcCommand::SendSubagentMessage { mode: None, .. }
+        ));
+        let follow_up = RpcCommand::SendSubagentMessage {
+            id: None,
+            task_id: "subagent-1".to_owned(),
+            message: "then y".to_owned(),
+            mode: Some(SubagentMessageMode::FollowUp),
+        };
+        assert_eq!(
+            serde_json::to_value(&follow_up).unwrap()["mode"],
+            "follow_up"
+        );
+    }
+
+    #[test]
+    fn subagent_history_reads_one_agent_from_a_revision() {
+        let first: RpcCommand = serde_json::from_value(
+            json!({"type": "get_subagent_history", "id": "h1", "taskId": "subagent-1"}),
+        )
+        .unwrap();
+        assert_eq!(
+            first,
+            RpcCommand::GetSubagentHistory {
+                id: Some("h1".to_owned()),
+                task_id: "subagent-1".to_owned(),
+                step: 0,
+                after: None,
+            }
+        );
+        assert_eq!(first.command_name(), COMMAND_GET_SUBAGENT_HISTORY);
+        assert!(crate::commands::RPC_COMMAND_TYPES.contains(&COMMAND_GET_SUBAGENT_HISTORY));
+
+        let next = RpcCommand::GetSubagentHistory {
+            id: None,
+            task_id: "subagent-1".to_owned(),
+            step: 2,
+            after: Some(17),
+        };
+        assert_eq!(
+            serde_json::to_value(&next).unwrap(),
+            json!({"type": "get_subagent_history", "taskId": "subagent-1", "step": 2, "after": 17})
+        );
+
+        let team: RpcCommand = serde_json::from_value(
+            json!({"type": "get_team_session", "session": "abc", "known": 9}),
+        )
+        .unwrap();
+        assert_eq!(
+            team,
+            RpcCommand::GetTeamSession {
+                id: None,
+                session: "abc".to_owned(),
+                known: Some(9),
+            }
+        );
+        assert!(crate::commands::RPC_COMMAND_TYPES.contains(&COMMAND_GET_TEAM_SESSION));
     }
 
     fn session_event(event: Value) -> SessionEventEnvelope {

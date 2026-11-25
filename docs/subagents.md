@@ -146,9 +146,184 @@ not valid JSON or misses the schema's required fields/types.
 the parent session when a background run settles. It is delivered at the next
 turn boundary; it does not start a turn by itself.
 
-In the TUI sidebar, `Ctrl-B` focuses the run list, `Up`/`Down` select a run,
-`Enter` previews its output, and `s` steers a running run: type the message in
-the prompt and submit it. `Esc` cancels the selection or the steer draft.
+### Watching and managing agents in the TUI
+
+Every run reports its progress while it works: each agent's state (waiting,
+working, completed, failed, skipped, stopped), what it is doing now (the tool
+it runs, or thinking), a short log of its recent tool calls and the first line
+of what it wrote, its turns, tool calls and tokens, and its own output or
+error once it ends. Runs started with `background: false` are registered too,
+so a delegate the turn waits on shows up and can be steered and stopped like
+a background one. So are the agents a background workflow's script starts,
+which are recorded with the workflow cell that started them.
+
+Each agent also keeps a detailed **history** of what it did, in order:
+
+- the messages it received: its task first, then any steering or follow-up;
+- each model turn, with how long it took, the tokens it used, and why it
+  ended when that was unusual;
+- its reasoning, where the provider shows it;
+- what it wrote;
+- every tool call, with its arguments, its status, the output a command prints
+  while it runs, and its result, details and duration once it ends;
+- retries, compactions, warnings, errors and stops.
+
+The history lives in memory beside the run. It is bounded per agent to 400
+entries and about 768 KB: the oldest entries go first, a message or a reply
+keeps up to 16,000 characters, a tool result up to 12,000 (its beginning and its
+end), and each string in a tool's arguments up to 8,000.
+
+A background run also keeps its history on disk, in
+`<workspace>/.vanora/subagents/history/<task_id>.jsonl`, next to the task store
+and readable only by you. Each change to an entry is appended as it happens,
+except the output a running command prints, which reaches the file with the
+call's next change; the file is rewritten from the bounded history once it
+passes 4 MB and when the run ends. A run restored after a restart reads it back,
+so its agents' histories are still there; when the process stopped in the
+middle of the run, a turn or tool call that never ended is marked as cut short,
+and the history ends with a note that the process stopped. A history file goes
+when its task record is pruned. Runs a turn waits on (`background: false`) are
+not persisted, so they are not restored either.
+
+The **agents sidebar** opens on the right of a terminal at least 100 columns
+wide while a run is working, and steps aside when every run has ended unless
+it was opened on purpose. It lists the session's runs newest first, in an
+order that does not change as their state does:
+
+```
+╭─ ⧉ agents · 3 working · 1 new ───────╮
+│ ● fixer: Even out the footer gap… 40s│
+│   ↳ edit crates/vanora-tui/src/widge…│
+│ ● batch 3 agents: Review the … 1m 35s│
+│   ├ ● reviewer                 1m 35s│
+│   │   ↳ bash cargo test -p vanora-tu…│
+│   ├ ✓ explorer                 1m 16s│
+│   └ ◌ tester                         │
+│•✓ docs: Update the changelog … 1m 00s│
+│                                      │
+│ Workflows                            │
+│ ◆ cell-2 · merge               1m 02s│
+│   ● explorer: Map the callers of… 20s│
+│     ↳ grep render_band               │
+│                                      │
+│ Team                                 │
+│ ◇ Code reviewer                      │
+│   ↳ Review the status band change    │
+│ ⏎ open · s steer · x stop            │
+╰──────────────────────────────────────╯
+```
+
+A run with several agents opens into a row per agent; a working agent shows
+what it does now under its name. `•` marks a run that finished since you last
+looked at it, and the title counts the working agents and the new results.
+Workflow cells follow the runs, each with the runs its script started indented
+under it. The cells are read again while one of them runs, about once a second,
+and as soon as the agent's `workflow` tool starts, waits on or stops one, also
+in the middle of a turn. The other sessions registered with the team follow,
+each with the shared task it took, listed when the sidebar is focused. On a
+narrower terminal the status band counts the runs instead.
+
+| Key | Sidebar | Agent page |
+| --- | --- | --- |
+| `Ctrl-B` | Focus the sidebar, opening it, or give the keys back to the prompt | Same |
+| `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `Home`/`End` | Select an entry | Scroll |
+| `n`/`p`, `Tab`/`Shift-Tab` | — | Step to the next / previous entry |
+| `Enter`, `Space`, `→` | Open the agent page | Open or fold the focused entry, or open the agent or run it names |
+| `e` | — | Open or fold every entry |
+| `[` / `]` | — | The previous / next agent in the sidebar |
+| `s` | Steer the selected run or team session: the prompt shows `Steer …`; type and submit | Same |
+| `f` | Queue a follow-up for when the run's agents, or the team session, would stop | Same |
+| `x` `x` | Stop the run (the second press within three seconds confirms) | Same |
+| `r` | Refresh the workflow cells | Same on a workflow's page; read a team session again on its page |
+| `Esc` | Give the keys back to the prompt | Let go of the focused entry, then go up a page, then back to the sidebar |
+
+A click selects an entry and a second click opens it; the wheel over the
+sidebar walks the selection while it has the keys and scrolls it otherwise.
+Selection stays on the same agent while runs start, progress and end.
+
+#### The agent page
+
+The **agent page** opens in the main column beside the sidebar and redraws
+from the live run. What it shows depends on the entry:
+
+- **One agent** (a run of one, or an agent of a batch or chain): its state,
+  time, model, turns, tool calls and tokens, then its history. Model turns are
+  rules across the page; messages, reasoning and replies follow in order, and
+  each tool call is drawn as the transcript draws one, folded to a preview of
+  its result. A command still running shows its output as it prints. The
+  agent's last reply is marked as its result once it completes, and an error
+  ends the page. Here the running command is focused and open:
+
+  ```
+    ✻ Thinking
+      The change touches the band renderer and the separator. I should find
+      who calls gauge_spans, then check the gap at 80 columns.
+      The narrow layout drops segments from the right.
+
+    I'll start with the renderer and its callers.
+
+    ╭─ ✓ grep /gauge_spans/ in crates/vanora-tui/src ────────────────────────╮
+    │ crates/vanora-tui/src/widgets/status_line.rs:212                       │
+    │ crates/vanora-tui/src/status_band.rs:88                                │
+    ╰────────────────────────────────────────────────────────────────────────╯
+
+    ╭─ ✓ read crates/vanora-tui/src/widgets/status_line.rs ──────────────────╮
+    ╰────────────────────────────────────────────────────────────────────────╯
+
+  ── turn 2 · working ────────────────────────────────────────────────────────
+
+    The gap is added twice: once by the band and once by the separator.
+    Running the band tests to confirm.
+
+  ▌ $ cargo test -p vanora-tui status_band
+  ▌ ╭❯ ◌ bash · − Hide details ──────────────────────────────────────────────╮
+  ▌ │    Compiling vanora-tui v0.1.0                                         │
+  ▌ │     Finished `test` profile                                            │
+  ▌ │      Running unittests src/lib.rs                                      │
+  ▌ │                                                                        │
+  ▌ │ running 14 tests                                                       │
+  ▌ │ test status_band::narrow_band_keeps_the_gap ... ok                     │
+  ▌ │ test status_band::footer_gap_at_80 ... ok                              │
+  ▌ ╰────────────────────────────────────────────────────────────────────────╯
+  ```
+- **A run of several agents**: an overview with one entry per agent (its
+  numbers, its task, what it does now, and the first line of its result or
+  error), then the combined result its caller received. Opening an agent
+  shows its history; `Esc` comes back to the overview on that agent.
+- **A workflow cell**: the runs its script started, then its output with each
+  `phase()` marked. Opening a run shows its page; `Esc` comes back.
+- **A team session**: the shared tasks it owns, then what it did, read from
+  the conversation it saved and shown like an agent's history: its messages,
+  each assistant message as a turn with its reasoning, text and tool calls,
+  and each tool's result. The page reads the latest part of the conversation
+  (about 160 session entries) and looks again every three seconds, receiving
+  entries only when the conversation moved. A session saves at message
+  boundaries, so a reply still streaming shows once it ends. The session must
+  save to the same session store as yours, which every session on a host does
+  unless `sessionDir` sends it elsewhere. `s` and `f` send it a Team message,
+  as `send_message` does; one sent while your own session runs a turn is
+  posted when that turn ends, since posting checks your session's permissions.
+
+`n` and `p` step through the entries, marking the focused one in the gutter
+and scrolling just enough to show it. `Enter` opens a folded entry in place:
+a tool call to its whole output and details, reasoning or a long message to
+all of it. A click on an entry does the same. While the page is scrolled up it
+keeps the rows in view as the agent adds to it; at its end it follows the
+agent.
+
+The page reads an agent's history when it opens, then only what changed: when
+the run list says the history moved, and about once a second while the agent
+works, for the output of a running command. Before the first read arrives the
+page shows the agent's summary: its task, what it does now, its recent
+activity and its output.
+
+Steering, stopping and reading act at once, even while the parent turn is
+running: a local tab uses the session's registries directly, and a remote tab
+sends `send_subagent_message`, `stop_subagent`, `get_subagent_history`,
+`get_workflows`, `get_team` or `get_team_session`, which the Core answers
+without waiting for the turn.
+`/tasks` shows the same list as a full page, and `/sidebar` and
+`/sidebar close` open and close the sidebar.
 
 ## Workflow and web tools
 

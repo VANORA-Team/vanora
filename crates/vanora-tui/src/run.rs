@@ -57,6 +57,132 @@ pub(crate) fn send_prompt(tab: &Tab, remote: bool, prompt: TuiPrompt) -> bool {
         .is_ok()
 }
 
+/// Send a subagent request from the tab. A local session's runs, workflow cells and team answer
+/// at once through the tab's handle on them, even while the session runs a turn; a remote tab
+/// asks its Core, which answers these right away as well.
+pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingRequest) {
+    if let Some(control) = tab.app.subagent_control.clone() {
+        match request {
+            SessionSettingRequest::SubagentHistory {
+                task_id,
+                step,
+                after,
+            } => {
+                let result =
+                    crate::workers::local_subagent_history(&control, &task_id, step, after);
+                tab.app.apply_agent_history(task_id, step, result);
+                return;
+            }
+            SessionSettingRequest::Workflows => {
+                tab.app.workflow_cells = control.workflow_cells();
+                return;
+            }
+            SessionSettingRequest::Team => {
+                match control.team_snapshot() {
+                    Ok(team) => {
+                        tab.app.team_sessions = team.sessions;
+                        tab.app.team_tasks = team.tasks;
+                    }
+                    Err(error) => {
+                        tab.app.status = sanitize_terminal_text(&format!(
+                            "The team could not be read: {error:#}"
+                        ));
+                    }
+                }
+                return;
+            }
+            SessionSettingRequest::TeamHistory { session, known } => {
+                let result = control
+                    .team_history(&session, known)
+                    .map_err(|error| format!("{error:#}"));
+                tab.app.apply_team_history(session, result);
+                return;
+            }
+            request @ (SessionSettingRequest::SubagentMessage { .. }
+            | SessionSettingRequest::StopSubagent { .. }) => {
+                if let Some(status) = crate::workers::local_subagent_request(&control, request) {
+                    tab.app.status = status;
+                }
+                return;
+            }
+            request => {
+                if tab.setting_tx.send(request).is_err() {
+                    tab.app.status = "Session unavailable · the request was not sent".to_owned();
+                }
+                return;
+            }
+        }
+    }
+    if tab.setting_tx.send(request).is_err() {
+        tab.app.status = "Session unavailable · the request was not sent".to_owned();
+    }
+}
+
+/// Ask for what the sidebar and the open agent page need: the history of the agent or the team
+/// session the page shows, as it works; the workflow cells while one runs or when the agent
+/// started one; and the team sessions when the sidebar asked for them. A local session answers
+/// at once, so a long history arrives in a few reads here. Returns whether there is something new
+/// to show.
+pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
+    let now = Instant::now();
+    let read = |app: &App| {
+        let agent = app
+            .viewed_agent_history()
+            .map(|history| (history.revision, history.loaded, history.error.is_some()));
+        let team = match &app.agent_view {
+            Some(crate::AgentKey::Team(id)) => app.team_histories.get(id).map(|read| {
+                (
+                    read.history.revision,
+                    read.history.loaded,
+                    read.history.error.is_some(),
+                )
+            }),
+            _ => None,
+        };
+        (
+            agent,
+            team,
+            app.workflow_cells.len(),
+            app.team_sessions.len(),
+        )
+    };
+    let before = read(&tab.app);
+    let local = tab.app.subagent_control.is_some();
+    for _ in 0..8 {
+        let Some(request) = tab.app.agent_history_request(now) else {
+            break;
+        };
+        send_subagent_request(tab, request);
+        if !local {
+            break;
+        }
+    }
+    if let Some(request) = tab.app.team_history_request(now) {
+        send_subagent_request(tab, request);
+    }
+    let mut cells_moved = false;
+    if tab.app.workflows_due(now) {
+        // A local read lands at once; a running cell's phase and time move with every one.
+        let cells_before = local.then(|| tab.app.workflow_cells.clone());
+        send_subagent_request(tab, SessionSettingRequest::Workflows);
+        cells_moved = cells_before.is_some_and(|before| {
+            before.len() != tab.app.workflow_cells.len()
+                || before
+                    .iter()
+                    .zip(&tab.app.workflow_cells)
+                    .any(|(old, new)| {
+                        old.running != new.running
+                            || old.output.len() != new.output.len()
+                            || old.elapsed_ms / 1_000 != new.elapsed_ms / 1_000
+                    })
+        });
+    }
+    if tab.app.team_due() {
+        send_subagent_request(tab, SessionSettingRequest::Team);
+    }
+    cells_moved || read(&tab.app) != before
+}
+
 /// Appends the prompt a user submitted to the transcript.
 ///
 /// A `/skill:<name>` command becomes a collapsible skill card showing the name and its arguments;
@@ -1537,16 +1663,42 @@ async fn run_with_args(
                             // Pi records every submitted text, commands included, before it
                             // dispatches it. Up/Down then steps through the sent messages.
                             tabs[active_tab].app.add_prompt_history(submitted);
-                            if let Some(task_id) = tabs[active_tab].app.subagent_steer.take() {
-                                let _ = tabs[active_tab].setting_tx.send(
-                                    SessionSettingRequest::SubagentMessage {
-                                        task_id,
-                                        message: submitted.clone(),
-                                    },
-                                );
-                                tabs[active_tab].app.status = "Steering subagent…".to_owned();
+                            if let Some(steer) = tabs[active_tab].app.subagent_steer.take() {
+                                let request = match steer.target {
+                                    crate::SteerTarget::Run(task_id) => {
+                                        tabs[active_tab].app.status = if steer.follow_up {
+                                            "Queueing a follow-up for the subagent…".to_owned()
+                                        } else {
+                                            "Steering the subagent…".to_owned()
+                                        };
+                                        SessionSettingRequest::SubagentMessage {
+                                            task_id,
+                                            message: submitted.clone(),
+                                            follow_up: steer.follow_up,
+                                        }
+                                    }
+                                    crate::SteerTarget::Team(session) => {
+                                        tabs[active_tab].app.status =
+                                            "Sending to the team session…".to_owned();
+                                        SessionSettingRequest::TeamMessage {
+                                            session,
+                                            message: submitted.clone(),
+                                            mode: if steer.follow_up {
+                                                "follow_up"
+                                            } else {
+                                                "steer"
+                                            }
+                                            .to_owned(),
+                                        }
+                                    }
+                                };
+                                send_subagent_request(&mut tabs[active_tab], request);
                                 tabs[active_tab].app.clear_prompt_text();
                                 tabs[active_tab].app.cursor = 0;
+                                // A message sent from the agent page returns the keys to it.
+                                if tabs[active_tab].app.agent_view.is_some() {
+                                    tabs[active_tab].app.sidebar_focused = true;
+                                }
                                 continue;
                             }
                             if tui_plugins::execute(
@@ -2089,6 +2241,9 @@ async fn run_with_args(
                             {
                                 break 'session;
                             }
+                        }
+                        Action::Subagent(request) => {
+                            send_subagent_request(&mut tabs[active_tab], request);
                         }
                         Action::ReturnToSearch => {
                             // The tab the history search opened closes, and the search's tab,
@@ -2975,6 +3130,27 @@ async fn run_with_args(
                             .map(|(_, index)| *index);
                         if !matches!(picker_press, PickerMouseEvent::Ignored) {
                             // The picker took the press; no tab, link or selection starts from it.
+                        } else if last_rows.sidebar.contains(mouse.column, mouse.row) {
+                            // A press on an agents sidebar entry selects it, and a second one
+                            // opens it; a press elsewhere on the panel focuses it.
+                            let app = &mut tabs[active_tab].app;
+                            let action = match last_rows.sidebar.entry_at(mouse.column, mouse.row) {
+                                Some(key) => app.click_agent(key.clone()),
+                                None if !app.sidebar_focused => app.focus_agents(),
+                                None => None,
+                            };
+                            if let Some(Action::Subagent(request)) = action {
+                                send_subagent_request(&mut tabs[active_tab], request);
+                            }
+                            changed = true;
+                        } else if tabs[active_tab].app.agent_view.is_some()
+                            && tabs[active_tab].app.click_agent_page(mouse.row)
+                        {
+                            // A press on an agent page entry opens it: a tool call or a message
+                            // unfolds, and an agent or a run opens its own page. The page keeps
+                            // the keys, so the next ones step on from there.
+                            tabs[active_tab].app.sidebar_focused = true;
+                            changed = true;
                         } else if let Some(index) = autocomplete_press {
                             // A press on a candidate selects it and completes it, the way Tab
                             // does, through the key path on the next turn.
@@ -3187,6 +3363,26 @@ async fn run_with_args(
                             .is_some_and(|(first, last)| (first..=last).contains(&mouse.row));
                         if let Some(moved) = card_scroll {
                             changed |= moved;
+                        } else if last_rows.sidebar.contains(mouse.column, mouse.row) {
+                            // The wheel over the agents sidebar walks the selection while the
+                            // sidebar has the keys, and scrolls its list otherwise.
+                            let app = &mut tabs[active_tab].app;
+                            if app.sidebar_focused && app.agent_view.is_none() {
+                                app.move_agent_selection(isize::from(direction));
+                            } else if app.sidebar_focused {
+                                app.sidebar_preview_scroll_from_bottom = if direction < 0 {
+                                    app.sidebar_preview_scroll_from_bottom.saturating_add(3)
+                                } else {
+                                    app.sidebar_preview_scroll_from_bottom.saturating_sub(3)
+                                };
+                            } else {
+                                app.sidebar_scroll = if direction < 0 {
+                                    app.sidebar_scroll.saturating_sub(3)
+                                } else {
+                                    app.sidebar_scroll.saturating_add(3)
+                                };
+                            }
+                            changed = true;
                         } else if over_side_question {
                             if tabs[active_tab]
                                 .app
@@ -3290,6 +3486,10 @@ async fn run_with_args(
             resize_hold_until = None;
             changed = true;
         }
+        // The open agent page reads what its agent did while the agent works.
+        if sync_agent_requests(&mut tabs[active_tab]) {
+            changed = true;
+        }
         if changed {
             dirty = true;
         }
@@ -3336,7 +3536,13 @@ async fn run_with_args(
                 |rows| image_painter.frame(&rows.images),
             )? {
                 last_rows = frame_rows;
-                let mut frame_feedback_changed = false;
+                // The sidebar starts the next frame from the row this one scrolled to.
+                tabs[active_tab].app.sidebar_scroll = last_rows.sidebar.scroll;
+                // The agent page keeps the scroll the frame settled on and where it put each
+                // entry; a reveal of the focused entry asks for another frame.
+                let mut frame_feedback_changed = tabs[active_tab]
+                    .app
+                    .adopt_agent_page_frame(last_rows.agent_page.clone());
                 // Remember the frame's geometry so input scrolls from the position it painted.
                 if tabs[active_tab].app.history_search.is_none()
                     && !matches!(

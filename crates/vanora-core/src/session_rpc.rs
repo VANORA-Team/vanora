@@ -197,8 +197,107 @@ pub fn is_session_runtime_request(command: &RpcCommand) -> bool {
         RpcCommand::GetTeam { .. }
             | RpcCommand::GetWorkflows { .. }
             | RpcCommand::SendTeamMessage { .. }
-            | RpcCommand::SendSubagentMessage { .. }
     )
+}
+
+/// Whether a request watches or manages the agents a session orchestrates:
+/// it steers, stops or reads the history of a subagent run, lists the
+/// workflow cells, or reads the team. A Core answers these from the session's
+/// registries at once, without waiting for the session's turn to end, since
+/// agents are usually watched and managed while the turn that started them is
+/// still going.
+pub fn is_subagent_control_request(command: &RpcCommand) -> bool {
+    matches!(
+        command,
+        RpcCommand::SendSubagentMessage { .. }
+            | RpcCommand::StopSubagent { .. }
+            | RpcCommand::GetSubagentHistory { .. }
+            | RpcCommand::GetWorkflows { .. }
+            | RpcCommand::GetTeam { .. }
+            | RpcCommand::GetTeamSession { .. }
+    )
+}
+
+/// Answer a request [`is_subagent_control_request`] accepts through the
+/// session's registries.
+pub fn subagent_control_response(
+    command: &RpcCommand,
+    control: &crate::SubagentControl,
+) -> Option<RpcResponse> {
+    use crate::subagent_runtime::BackgroundSubagentMessageOutcome as Outcome;
+    let read: Option<Result<Value>> = match command {
+        RpcCommand::GetSubagentHistory {
+            task_id,
+            step,
+            after,
+            ..
+        } => Some(
+            control
+                .history(task_id, *step, *after)
+                .and_then(|page| Ok(serde_json::to_value(page)?)),
+        ),
+        RpcCommand::GetWorkflows { .. } => {
+            Some(serde_json::to_value(control.workflow_cells()).map_err(anyhow::Error::from))
+        }
+        RpcCommand::GetTeam { .. } => Some(
+            control
+                .team_snapshot()
+                .and_then(|team| Ok(serde_json::to_value(team)?)),
+        ),
+        RpcCommand::GetTeamSession { session, known, .. } => Some(
+            control
+                .team_history(session, *known)
+                .and_then(|history| Ok(serde_json::to_value(history)?)),
+        ),
+        _ => None,
+    };
+    if let Some(read) = read {
+        let id = command.id().map(str::to_owned);
+        let name = command.command_name();
+        return Some(match read {
+            Ok(value) => RpcResponse::success(id, name, Some(value)),
+            Err(error) => RpcResponse::failure(id, name, format!("{error:#}")),
+        });
+    }
+    let result = match command {
+        RpcCommand::SendSubagentMessage {
+            task_id,
+            message,
+            mode,
+            ..
+        } => {
+            let behavior = match mode.unwrap_or_default() {
+                vanora_protocol::SubagentMessageMode::Steer => crate::PromptBehavior::Steer,
+                vanora_protocol::SubagentMessageMode::FollowUp => crate::PromptBehavior::FollowUp,
+            };
+            control
+                .message(task_id, message.as_str(), behavior)
+                .map(|outcome| match outcome {
+                    Outcome::Accepted => "Subagent message queued.".to_owned(),
+                    Outcome::NotRunning(status) => {
+                        format!("Subagent run is {}.", status.as_str())
+                    }
+                    Outcome::Interrupted => "Subagent run was interrupted.".to_owned(),
+                })
+        }
+        RpcCommand::StopSubagent { task_id, .. } => {
+            control.stop(task_id).map(|snapshot| match snapshot.status {
+                crate::BackgroundSubagentStatus::Cancelling => "Stopping subagent run.".to_owned(),
+                status => format!("Subagent run is {}.", status.as_str()),
+            })
+        }
+        _ => return None,
+    };
+    let id = command.id().map(str::to_owned);
+    let name = command.command_name();
+    Some(match result {
+        Ok(message) => RpcResponse::success(
+            id,
+            name,
+            Some(json!(vanora_protocol::SessionMessageReply { message })),
+        ),
+        Err(error) => RpcResponse::failure(id, name, format!("{error:#}")),
+    })
 }
 
 /// Reload a session's catalogs and return the same command metadata as
@@ -250,15 +349,12 @@ pub fn session_runtime_response(
                     vanora_protocol::SessionMessageReply { message },
                 )?)
             }),
-        RpcCommand::SendSubagentMessage {
-            task_id, message, ..
-        } => session
-            .subagent_message_receipt(task_id, message.as_str())
-            .and_then(|message| {
-                Ok(serde_json::to_value(
-                    vanora_protocol::SessionMessageReply { message },
-                )?)
-            }),
+        RpcCommand::SendSubagentMessage { .. }
+        | RpcCommand::StopSubagent { .. }
+        | RpcCommand::GetSubagentHistory { .. }
+        | RpcCommand::GetTeamSession { .. } => {
+            return subagent_control_response(command, &session.subagent_control());
+        }
         _ => return None,
     };
     let id = command.id().map(str::to_owned);
@@ -700,7 +796,9 @@ fn pi_stop_reason(reason: &str) -> &str {
 
 /// Translate every internal message from `get_messages` into Pi's AgentMessage
 /// wire shape. A malformed internal envelope is reported instead of leaking it.
-fn pi_agent_messages(messages: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>> {
+pub(crate) fn pi_agent_messages(
+    messages: Vec<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>> {
     messages
         .into_iter()
         .map(|message| {
@@ -730,6 +828,67 @@ mod tests {
     use crate::{EntryId, SessionId, SessionMetadata, SessionSnapshot};
     use std::sync::{Arc, Mutex};
     use vanora_session::SessionEntry;
+
+    #[test]
+    fn a_subagent_history_read_answers_with_a_page_from_the_run_registry() {
+        use crate::subagent_runtime::{
+            BackgroundSubagentKind, BackgroundSubagentManager, BackgroundSubagentStart,
+            BackgroundSubagentTaskSpec,
+        };
+        let manager = BackgroundSubagentManager::new();
+        let control = crate::SubagentControl::new(manager.clone(), Arc::new(|| "s".to_owned()));
+        let registration = manager
+            .begin_run(
+                BackgroundSubagentStart {
+                    kind: BackgroundSubagentKind::Single,
+                    tasks: vec![BackgroundSubagentTaskSpec {
+                        agent: "worker".to_owned(),
+                        prompt: "inspect".to_owned(),
+                        cwd: None,
+                        owns: Vec::new(),
+                        context: crate::SubagentContext::Fresh,
+                        model: None,
+                        model_source: None,
+                        schema: None,
+                    }],
+                    parent_session_id: Some("s".to_owned()),
+                    origin: None,
+                },
+                false,
+            )
+            .unwrap();
+        let task_id = registration.run.task_id().to_owned();
+        registration
+            .run
+            .step(0)
+            .observe(&crate::AgentEvent::MessageEnd {
+                message: json!({"role": "user", "content": "inspect"}),
+            });
+
+        let command = RpcCommand::GetSubagentHistory {
+            id: Some("h".to_owned()),
+            task_id: task_id.clone(),
+            step: 0,
+            after: None,
+        };
+        assert!(is_subagent_control_request(&command));
+        let response = subagent_control_response(&command, &control).unwrap();
+        assert!(response.success, "{response:?}");
+        let page = response.data.unwrap();
+        assert_eq!(page["taskId"], task_id.as_str());
+        assert_eq!(page["revision"], 1);
+        assert_eq!(page["entries"][0]["kind"], "prompt");
+        assert_eq!(page["entries"][0]["text"], "inspect");
+
+        let missing = RpcCommand::GetSubagentHistory {
+            id: None,
+            task_id,
+            step: 3,
+            after: None,
+        };
+        let response = subagent_control_response(&missing, &control).unwrap();
+        assert!(!response.success);
+    }
 
     #[test]
     fn rpc_trees_share_sibling_order_and_keep_their_transport_entry_shape() {

@@ -1976,7 +1976,10 @@ async fn handle_idle_command(
         command @ (RpcCommand::GetTeam { .. }
         | RpcCommand::GetWorkflows { .. }
         | RpcCommand::SendTeamMessage { .. }
-        | RpcCommand::SendSubagentMessage { .. }) => write_response(
+        | RpcCommand::SendSubagentMessage { .. }
+        | RpcCommand::StopSubagent { .. }
+        | RpcCommand::GetSubagentHistory { .. }
+        | RpcCommand::GetTeamSession { .. }) => write_response(
             output,
             session_runtime_response(&command, agent).expect("matched session runtime command"),
         ),
@@ -2211,6 +2214,7 @@ async fn run_turn(
     let cancellation = CancellationToken::new();
     let mut abort_ids = Vec::new();
     let pending_switch = agent.pending_switch_handle();
+    let subagent_control = agent.subagent_control();
     let prompt = match &turn {
         CliRunInput::Prompt { id, message, .. } => Some((id.clone(), message.clone())),
         CliRunInput::GoalContinuation | CliRunInput::Background(_) => None,
@@ -2318,6 +2322,7 @@ async fn run_turn(
                                     model_snapshot,
                                     deferred_model_scope,
                                     pending_switch: &pending_switch,
+                                    subagent_control: &subagent_control,
                                 }).await?;
                                 if (is_new_session && new_session.is_some())
                                     || (is_session_switch && pending_session_switch.is_some())
@@ -2417,6 +2422,7 @@ struct CliHandleRunningCommandParams<'a> {
     model_snapshot: &'a RpcModelSnapshot,
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     pending_switch: &'a vanora_core::PendingSwitchHandle,
+    subagent_control: &'a vanora_core::SubagentControl,
 }
 
 /// Queue a prompt typed while a turn is already running and report how the
@@ -2494,8 +2500,22 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         model_snapshot,
         deferred_model_scope,
         pending_switch,
+        subagent_control,
     } = params;
     match command {
+        // Agents are usually watched, steered or stopped while the turn that
+        // started them goes on, so these are answered at once from the
+        // session's registries.
+        command @ (RpcCommand::SendSubagentMessage { .. }
+        | RpcCommand::StopSubagent { .. }
+        | RpcCommand::GetSubagentHistory { .. }
+        | RpcCommand::GetWorkflows { .. }
+        | RpcCommand::GetTeam { .. }
+        | RpcCommand::GetTeamSession { .. }) => write_response(
+            output,
+            vanora_core::session_rpc::subagent_control_response(&command, subagent_control)
+                .expect("matched subagent control request"),
+        ),
         command @ RpcCommand::GetScopedModels { .. } => write_response(
             output,
             model_read_response(&command, model_snapshot).expect("model scope read command"),
@@ -2625,10 +2645,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             vanora_protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
             "workspace resource reload requires an idle session",
         ),
-        command @ (RpcCommand::GetTeam { .. }
-        | RpcCommand::GetWorkflows { .. }
-        | RpcCommand::SendTeamMessage { .. }
-        | RpcCommand::SendSubagentMessage { .. }) => write_failure(
+        command @ RpcCommand::SendTeamMessage { .. } => write_failure(
             output,
             command.id().map(str::to_owned),
             command.command_name(),

@@ -613,6 +613,358 @@ fn preview_gallery() {
     );
     sections.push(("/session page · 110×44", render(&session, 110, 44)));
 
+    // The agents sidebar while a batch and a single delegate work, the page of one agent beside
+    // it, and the composer addressed to a run.
+    {
+        use vanora_core::{
+            BackgroundSubagentKind as Kind, BackgroundSubagentSnapshot as Run,
+            BackgroundSubagentStatus as Status, SubagentStepSnapshot as Step,
+            SubagentStepStatus as StepStatus, WorkflowCellSnapshot,
+        };
+        let now = crate::unix_now_ms();
+        let step = |agent: &str, prompt: &str, status, seconds: u64, activity: Option<&str>| Step {
+            id: format!("step-{agent}"),
+            agent: agent.to_owned(),
+            prompt: prompt.to_owned(),
+            cwd: None,
+            status,
+            model: Some("gpt-5.2-sol".to_owned()),
+            model_source: Some("role".to_owned()),
+            branch: None,
+            output: (status == StepStatus::Completed).then(|| {
+                "The footer gap comes from the band's own padding.\n\n- `MIN_GAP` is now the \
+                 only spacing\n- 909 tests pass"
+                    .to_owned()
+            }),
+            error: None,
+            started_at_ms: (status != StepStatus::Pending).then(|| now - seconds * 1_000),
+            ended_at_ms: status.is_terminal().then(|| now - 4_000),
+            activity: activity.map(str::to_owned),
+            log: vec![
+                "▸ grep MIN_GAP in crates/vanora-tui".to_owned(),
+                "▸ read crates/vanora-tui/src/widgets/status_line.rs".to_owned(),
+                "“The gap is added twice: once by the band, once by the separator.”".to_owned(),
+                "▸ bash cargo test -p vanora-tui status_band".to_owned(),
+            ],
+            turns: 6,
+            tool_calls: 11,
+            tokens: 48_300,
+            history_revision: 0,
+        };
+        let make = || {
+            let mut agents = conversation_app();
+            agents.state = RunState::Running;
+            agents.subagent_runs = vec![
+                Run {
+                    task_id: "subagent-1".to_owned(),
+                    parent_session_id: None,
+                    kind: Kind::Single,
+                    status: Status::Completed,
+                    steps: vec![step(
+                        "docs",
+                        "Update the changelog for the footer fix",
+                        StepStatus::Completed,
+                        300,
+                        None,
+                    )],
+                    output: None,
+                    error: None,
+                    started_at_ms: now - 300_000,
+                    ended_at_ms: Some(now - 240_000),
+                    origin: None,
+                },
+                Run {
+                    task_id: "subagent-2".to_owned(),
+                    parent_session_id: None,
+                    kind: Kind::Parallel,
+                    status: Status::Running,
+                    steps: vec![
+                        step(
+                            "reviewer",
+                            "Review the status band layout change for regressions",
+                            StepStatus::Running,
+                            95,
+                            Some("bash cargo test -p vanora-tui status_band"),
+                        ),
+                        step(
+                            "explorer",
+                            "Find every caller of gauge_spans",
+                            StepStatus::Completed,
+                            80,
+                            None,
+                        ),
+                        step(
+                            "tester",
+                            "Run the narrow terminal tests",
+                            StepStatus::Pending,
+                            0,
+                            None,
+                        ),
+                    ],
+                    output: None,
+                    error: None,
+                    started_at_ms: now - 95_000,
+                    ended_at_ms: None,
+                    origin: None,
+                },
+                Run {
+                    task_id: "subagent-3".to_owned(),
+                    parent_session_id: None,
+                    kind: Kind::Single,
+                    status: Status::Running,
+                    steps: vec![step(
+                        "fixer",
+                        "Even out the footer gap at 80 columns",
+                        StepStatus::Running,
+                        40,
+                        Some("edit crates/vanora-tui/src/widgets/status_line.rs"),
+                    )],
+                    output: None,
+                    error: None,
+                    started_at_ms: now - 40_000,
+                    ended_at_ms: None,
+                    origin: None,
+                },
+                Run {
+                    task_id: "subagent-4".to_owned(),
+                    parent_session_id: None,
+                    kind: Kind::Single,
+                    status: Status::Running,
+                    steps: vec![step(
+                        "explorer",
+                        "Map the callers of the band renderer",
+                        StepStatus::Running,
+                        20,
+                        Some("grep render_band"),
+                    )],
+                    output: None,
+                    error: None,
+                    started_at_ms: now - 20_000,
+                    ended_at_ms: None,
+                    origin: Some("cell-2".to_owned()),
+                },
+            ];
+            agents.unread_subagent_runs.insert("subagent-1".to_owned());
+            agents.workflow_cells = vec![WorkflowCellSnapshot {
+                id: "cell-2".to_owned(),
+                running: true,
+                elapsed_ms: 62_000,
+                output: "## phase: review\n## phase: merge\n".to_owned(),
+            }];
+            agents
+        };
+        sections.push((
+            "Agents sidebar, two runs working · 140×36",
+            render(&make(), 140, 36),
+        ));
+
+        // What the reviewer did so far: its task, a turn of searching and reading, and the tests
+        // it runs now.
+        let reviewer_history =
+            || {
+                use vanora_core::{
+                    SubagentHistoryEntry as Entry, SubagentHistoryEvent as Event,
+                    SubagentHistoryPage, SubagentToolCall, SubagentToolStatus as ToolStatus,
+                };
+                let tool = |id: &str,
+                            name: &str,
+                            input: serde_json::Value,
+                            status: ToolStatus,
+                            output: &str,
+                            duration_ms: Option<u64>| {
+                    Event::Tool(SubagentToolCall {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        input,
+                        status,
+                        output: Some(output.to_owned()),
+                        output_truncated: false,
+                        details: None,
+                        ended_at_ms: duration_ms.map(|_| now),
+                        duration_ms,
+                    })
+                };
+                let events = [
+                (95, 0, Event::Prompt {
+                    text: "Review the status band layout change for regressions. Focus on narrow \
+                           terminals and the footer gap."
+                        .to_owned(),
+                }),
+                (95, 1, Event::Turn {
+                    ended_at_ms: Some(now - 70_000),
+                    tokens: 9_800,
+                    stop_reason: Some("toolUse".to_owned()),
+                    error: None,
+                }),
+                (93, 1, Event::Thinking {
+                    text: "The change touches the band renderer and the separator. I should find \
+                           who calls gauge_spans, then check the gap at 80 columns.\nThe narrow \
+                           layout drops segments from the right."
+                        .to_owned(),
+                    redacted: false,
+                }),
+                (90, 1, Event::Reply {
+                    text: "I'll start with the renderer and its callers.".to_owned(),
+                }),
+                (89, 1, tool(
+                    "call-1",
+                    "grep",
+                    serde_json::json!({"pattern": "gauge_spans", "path": "crates/vanora-tui/src"}),
+                    ToolStatus::Completed,
+                    "crates/vanora-tui/src/widgets/status_line.rs:212\n\
+                     crates/vanora-tui/src/status_band.rs:88",
+                    Some(120),
+                )),
+                (88, 1, tool(
+                    "call-2",
+                    "read",
+                    serde_json::json!({"path": "crates/vanora-tui/src/widgets/status_line.rs"}),
+                    ToolStatus::Completed,
+                    "pub(crate) fn gauge_spans(width: usize) -> Vec<Span<'static>> {\n    \
+                     let gap = MIN_GAP + band_padding(width);\n    …\n}",
+                    Some(30),
+                )),
+                (70, 2, Event::Turn {
+                    ended_at_ms: None,
+                    tokens: 0,
+                    stop_reason: None,
+                    error: None,
+                }),
+                (68, 2, Event::Reply {
+                    text: "The gap is added **twice**: once by the band and once by the \
+                           separator. Running the band tests to confirm."
+                        .to_owned(),
+                }),
+                (66, 2, tool(
+                    "call-3",
+                    "bash",
+                    serde_json::json!({"command": "cargo test -p vanora-tui status_band"}),
+                    ToolStatus::Running,
+                    "   Compiling vanora-tui v0.1.0\n    Finished `test` profile\n     Running \
+                     unittests src/lib.rs\n\nrunning 14 tests\ntest \
+                     status_band::narrow_band_keeps_the_gap ... ok\ntest \
+                     status_band::footer_gap_at_80 ... ok",
+                    None,
+                )),
+            ];
+                let entries = events
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (seconds_ago, turn, event))| Entry {
+                        seq: index as u64 + 1,
+                        revision: index as u64 + 1,
+                        at_ms: now - seconds_ago * 1_000,
+                        turn,
+                        event,
+                    })
+                    .collect::<Vec<_>>();
+                SubagentHistoryPage {
+                    task_id: "subagent-2".to_owned(),
+                    step: 0,
+                    revision: entries.len() as u64,
+                    first_seq: 1,
+                    dropped: 0,
+                    entries,
+                    more: false,
+                }
+            };
+        let reviewer = AgentKey::Step {
+            task_id: "subagent-2".to_owned(),
+            index: 0,
+        };
+        let mut focused = make();
+        let _ = focused.focus_agents();
+        focused.select_agent(reviewer.clone());
+        focused.open_agent(reviewer.clone());
+        focused.apply_agent_history("subagent-2".to_owned(), 0, Ok(reviewer_history()));
+        sections.push((
+            "Agent history beside the focused sidebar · 140×40",
+            render(&focused, 140, 40),
+        ));
+
+        // The running command focused and opened: its whole output so far.
+        let mut opened = make();
+        let _ = opened.focus_agents();
+        opened.open_agent(reviewer.clone());
+        opened.apply_agent_history("subagent-2".to_owned(), 0, Ok(reviewer_history()));
+        opened.toggle_page_entry(crate::PageEntry::History(9));
+        sections.push((
+            "Agent history, the running command opened · 140×40",
+            render(&opened, 140, 40),
+        ));
+        // Too narrow for the sidebar, the page takes the whole width.
+        sections.push((
+            "Agent history on a narrow terminal · 78×36",
+            render(&opened, 78, 36),
+        ));
+
+        let mut overview = make();
+        let _ = overview.focus_agents();
+        overview.open_agent(AgentKey::Run("subagent-2".to_owned()));
+        overview.agent_page.focus = Some(crate::PageEntry::Agent(0));
+        sections.push((
+            "A batch's overview, one agent focused · 140×36",
+            render(&overview, 140, 36),
+        ));
+
+        let mut workflow = make();
+        let _ = workflow.focus_agents();
+        workflow.open_agent(AgentKey::Workflow("cell-2".to_owned()));
+        sections.push((
+            "A workflow and the agent it started · 140×30",
+            render(&workflow, 140, 30),
+        ));
+
+        // Another session on the team, the shared task it took, and what it did.
+        let member = "1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11";
+        let mut team = make();
+        team.team_sessions = vec![vanora_core::TeamSession {
+            id: member.to_owned(),
+            name: Some("Code reviewer".to_owned()),
+            updated_at: now / 1_000 - 40,
+        }];
+        team.team_tasks = vec![vanora_core::TeamTask {
+            id: "team-4".to_owned(),
+            title: "Review the status band change".to_owned(),
+            details: String::new(),
+            status: "in_progress".to_owned(),
+            owner: Some(member.to_owned()),
+            depends_on: Vec::new(),
+            created_by: "lead".to_owned(),
+            updated_at: now / 1_000,
+        }];
+        let _ = team.focus_agents();
+        team.open_agent(AgentKey::Team(member.to_owned()));
+        let mut read = reviewer_history();
+        read.entries.retain(|entry| entry.turn != 2);
+        team.apply_team_history(
+            member.to_owned(),
+            Ok(vanora_core::TeamSessionHistory {
+                session_id: member.to_owned(),
+                name: Some("Code reviewer".to_owned()),
+                revision: 1,
+                message_count: 9,
+                unchanged: false,
+                earlier: false,
+                entries: read.entries,
+            }),
+        );
+        sections.push((
+            "A team session's page beside the sidebar · 140×40",
+            render(&team, 140, 40),
+        ));
+
+        let mut steering = make();
+        steering.prompt.clear();
+        steering.cursor = 0;
+        let _ = steering.focus_agents();
+        steering.begin_subagent_steer(&AgentKey::Run("subagent-3".to_owned()), false);
+        sections.push((
+            "Composer addressed to a run · 140×20",
+            render(&steering, 140, 20),
+        ));
+    }
+
     let mut asking = conversation_app();
     asking.prompt.clear();
     asking.cursor = 0;

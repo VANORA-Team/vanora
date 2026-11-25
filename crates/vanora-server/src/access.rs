@@ -303,6 +303,7 @@ pub(crate) fn authorize_rpc_input(
         command,
         RpcCommand::ExportHtml { .. }
             | RpcCommand::GetTeam { .. }
+            | RpcCommand::GetTeamSession { .. }
             | RpcCommand::SendTeamMessage { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
@@ -360,9 +361,14 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SetEntryLabel { .. }
             | RpcCommand::NavigateTree { .. }
             | RpcCommand::GetTeam { .. }
+            | RpcCommand::GetTeamSession { .. }
             | RpcCommand::GetWorkflows { .. }
             | RpcCommand::SendTeamMessage { .. }
             | RpcCommand::SendSubagentMessage { .. }
+            | RpcCommand::StopSubagent { .. }
+            // Like the run snapshots it follows, a run's history needs write
+            // access.
+            | RpcCommand::GetSubagentHistory { .. }
             | RpcCommand::ReloadWorkspaceResources { .. }
             | RpcCommand::SetGoal { .. }
             | RpcCommand::SetPlan { .. }

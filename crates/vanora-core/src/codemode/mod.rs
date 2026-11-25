@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::tools::ToolResult;
 
-pub use self::runtime::WorkflowCellSnapshot;
+pub use self::runtime::{WorkflowCellSnapshot, WorkflowCells};
 pub(crate) use self::{
     declarations::{apply_model_tool_descriptions, create_description, search_tool_specs},
     runtime::{
@@ -142,6 +142,7 @@ mod tests {
                 codemode_inline_budget: None,
                 tool_execution_mode: crate::ToolExecutionMode::Sequential,
                 system_prompt: String::new(),
+                origin: None,
             };
             Self {
                 _directory: directory,

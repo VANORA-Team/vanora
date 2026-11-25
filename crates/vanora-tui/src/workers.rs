@@ -254,12 +254,37 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         SessionSettingRequest::Workflows
                         | SessionSettingRequest::Team
                         | SessionSettingRequest::TeamMessage { .. }
-                        | SessionSettingRequest::SubagentMessage { .. } => {
+                        | SessionSettingRequest::SubagentMessage { .. }
+                        | SessionSettingRequest::StopSubagent { .. } => {
                             let _ = event_tx.send((
                                 tab_id,
                                 UiEvent::SessionRuntimeError(
                                     "Connection lost before the Core replied".to_owned(),
                                 ),
+                            ));
+                        }
+                        // The page asks again once the connection is back.
+                        SessionSettingRequest::TeamHistory { session, .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::TeamHistory {
+                                    session,
+                                    result: Err(
+                                        "Connection lost before the Core replied".to_owned()
+                                    ),
+                                },
+                            ));
+                        }
+                        SessionSettingRequest::SubagentHistory { task_id, step, .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::SubagentHistory {
+                                    task_id,
+                                    step,
+                                    result: Err(
+                                        "Connection lost before the Core replied".to_owned()
+                                    ),
+                                },
                             ));
                         }
                         SessionSettingRequest::RefreshAgentSettings { sync_id } => {
@@ -540,13 +565,35 @@ fn remote_runtime_command(id: String, request: &SessionSettingRequest) -> Option
             message: message.clone(),
             mode: mode.clone(),
         },
-        SessionSettingRequest::SubagentMessage { task_id, message } => {
-            RpcCommand::SendSubagentMessage {
-                id,
-                task_id: task_id.clone(),
-                message: message.clone(),
-            }
-        }
+        SessionSettingRequest::SubagentMessage {
+            task_id,
+            message,
+            follow_up,
+        } => RpcCommand::SendSubagentMessage {
+            id,
+            task_id: task_id.clone(),
+            message: message.clone(),
+            mode: follow_up.then_some(vanora_protocol::SubagentMessageMode::FollowUp),
+        },
+        SessionSettingRequest::StopSubagent { task_id } => RpcCommand::StopSubagent {
+            id,
+            task_id: task_id.clone(),
+        },
+        SessionSettingRequest::SubagentHistory {
+            task_id,
+            step,
+            after,
+        } => RpcCommand::GetSubagentHistory {
+            id,
+            task_id: task_id.clone(),
+            step: *step,
+            after: *after,
+        },
+        SessionSettingRequest::TeamHistory { session, known } => RpcCommand::GetTeamSession {
+            id,
+            session: session.clone(),
+            known: *known,
+        },
         _ => return None,
     })
 }
@@ -565,9 +612,24 @@ fn remote_runtime_event(
             remote_response_data::<Vec<WorkflowCellSnapshot>>(response).map(UiEvent::WorkflowCells)
         }
         SessionSettingRequest::TeamMessage { .. }
-        | SessionSettingRequest::SubagentMessage { .. } => {
+        | SessionSettingRequest::SubagentMessage { .. }
+        | SessionSettingRequest::StopSubagent { .. } => {
             remote_response_data::<vanora_protocol::SessionMessageReply>(response)
                 .map(|reply| UiEvent::SessionMessageResult(reply.message))
+        }
+        // A failed read still reaches the page, which stops waiting for it.
+        SessionSettingRequest::TeamHistory { session, .. } => {
+            return UiEvent::TeamHistory {
+                session,
+                result: remote_response_data::<vanora_core::TeamSessionHistory>(response),
+            };
+        }
+        SessionSettingRequest::SubagentHistory { task_id, step, .. } => {
+            return UiEvent::SubagentHistory {
+                task_id,
+                step,
+                result: remote_response_data::<vanora_core::SubagentHistoryPage>(response),
+            };
         }
         _ => return UiEvent::SessionRuntimeError("Unexpected session response".to_owned()),
     };
@@ -968,7 +1030,10 @@ pub(crate) async fn run_remote_session_connection(
                         request @ (SessionSettingRequest::Workflows
                         | SessionSettingRequest::Team
                         | SessionSettingRequest::TeamMessage { .. }
-                        | SessionSettingRequest::SubagentMessage { .. }) => {
+                        | SessionSettingRequest::SubagentMessage { .. }
+                        | SessionSettingRequest::StopSubagent { .. }
+                        | SessionSettingRequest::SubagentHistory { .. }
+                        | SessionSettingRequest::TeamHistory { .. }) => {
                             let command = remote_runtime_command(id.clone(), &request)
                                 .expect("matched session runtime request");
                             pending_settings.insert(id, request);
@@ -2453,7 +2518,10 @@ pub(crate) async fn run_remote_session_connection(
                             vanora_protocol::COMMAND_GET_TEAM
                             | vanora_protocol::COMMAND_GET_WORKFLOWS
                             | vanora_protocol::COMMAND_SEND_TEAM_MESSAGE
-                            | vanora_protocol::COMMAND_SEND_SUBAGENT_MESSAGE) =>
+                            | vanora_protocol::COMMAND_SEND_SUBAGENT_MESSAGE
+                            | vanora_protocol::COMMAND_STOP_SUBAGENT
+                            | vanora_protocol::COMMAND_GET_SUBAGENT_HISTORY
+                            | vanora_protocol::COMMAND_GET_TEAM_SESSION) =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(request) = pending_settings.remove(id)
@@ -3441,6 +3509,107 @@ enum SessionRun {
     Background(String),
 }
 
+/// The shortest gap between two run lists the worker forwards to the tab.
+const SUBAGENT_RUNS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Forwards the session's subagent runs to its tab, during turns as well as between them, and at
+/// most once per [`SUBAGENT_RUNS_INTERVAL`]: a run republishes on every turn and tool call of
+/// every agent in it, while the sidebar only needs to keep up with a reader.
+struct SubagentRunsForwarder {
+    control: vanora_core::SubagentControl,
+    receiver: tokio::sync::watch::Receiver<Vec<BackgroundSubagentSnapshot>>,
+    open: bool,
+    /// A change arrived that the tab has not seen yet.
+    pending: bool,
+    next_send: tokio::time::Instant,
+}
+
+impl SubagentRunsForwarder {
+    fn new(control: vanora_core::SubagentControl) -> Self {
+        let receiver = control.subscribe();
+        Self {
+            control,
+            receiver,
+            open: true,
+            pending: true,
+            next_send: tokio::time::Instant::now(),
+        }
+    }
+
+    fn changed(&mut self, changed: Result<(), tokio::sync::watch::error::RecvError>) {
+        if changed.is_ok() {
+            self.pending = true;
+        } else {
+            self.open = false;
+        }
+    }
+
+    fn send(
+        &mut self,
+        tab_id: usize,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<()> {
+        self.pending = false;
+        self.next_send = tokio::time::Instant::now() + SUBAGENT_RUNS_INTERVAL;
+        let runs = self.control.own(self.receiver.borrow_and_update().clone());
+        event_tx
+            .send((tab_id, UiEvent::SubagentRuns(runs)))
+            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
+    }
+}
+
+/// Steer, queue a follow-up for, or stop a local subagent run, as the status line reports it.
+pub(crate) fn local_subagent_request(
+    control: &vanora_core::SubagentControl,
+    request: SessionSettingRequest,
+) -> Option<String> {
+    use vanora_core::BackgroundSubagentMessageOutcome as Outcome;
+    Some(match request {
+        SessionSettingRequest::SubagentMessage {
+            task_id,
+            message,
+            follow_up,
+        } => {
+            let behavior = if follow_up {
+                vanora_core::PromptBehavior::FollowUp
+            } else {
+                vanora_core::PromptBehavior::Steer
+            };
+            match control.message(&task_id, message, behavior) {
+                Ok(Outcome::Accepted) if follow_up => {
+                    "Follow-up queued for the subagent".to_owned()
+                }
+                Ok(Outcome::Accepted) => "Steering sent to the subagent".to_owned(),
+                Ok(Outcome::NotRunning(status)) => {
+                    format!("The subagent run is {}", run_status_label(status))
+                }
+                Ok(Outcome::Interrupted) => "The subagent run was interrupted".to_owned(),
+                Err(error) => format!("Subagent message failed: {error:#}"),
+            }
+        }
+        SessionSettingRequest::StopSubagent { task_id } => match control.stop(&task_id) {
+            Ok(snapshot) if snapshot.status == BackgroundSubagentStatus::Cancelling => {
+                "Stopping the subagent run…".to_owned()
+            }
+            Ok(snapshot) => format!("The subagent run is {}", run_status_label(snapshot.status)),
+            Err(error) => format!("Stopping the subagent failed: {error:#}"),
+        },
+        _ => return None,
+    })
+}
+
+/// Read a page of a local agent's history.
+pub(crate) fn local_subagent_history(
+    control: &vanora_core::SubagentControl,
+    task_id: &str,
+    step: usize,
+    after: Option<u64>,
+) -> Result<vanora_core::SubagentHistoryPage, String> {
+    control
+        .history(task_id, step, after)
+        .map_err(|error| format!("{error:#}"))
+}
+
 pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
     let SessionWorkerParams {
         tab_id,
@@ -3454,14 +3623,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     let background_queue = session.queue_handle();
     background_queue.enable_background_input();
     send_agent_state(tab_id, &session, &event_tx)?;
-    let mut runs_rx = session.subscribe_subagent_runs();
+    let subagent_control = session.subagent_control();
     event_tx
-        .send((
-            tab_id,
-            UiEvent::SubagentRuns(runs_rx.borrow_and_update().clone()),
-        ))
+        .send((tab_id, UiEvent::SubagentControl(subagent_control.clone())))
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-    let mut runs_channel_open = true;
+    let mut runs = SubagentRunsForwarder::new(subagent_control.clone());
+    runs.send(tab_id, &event_tx)?;
     let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
     let mut queue_channel_open = true;
     let mut dequeue_channel_open = true;
@@ -3475,15 +3642,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                 None
             },
             text = background_queue.next_background_input() => Some(SessionRun::Background(text)),
-            changed = runs_rx.changed(), if runs_channel_open => {
-                if changed.is_ok() {
-                    let runs = runs_rx.borrow_and_update().clone();
-                    event_tx
-                        .send((tab_id, UiEvent::SubagentRuns(runs)))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                } else {
-                    runs_channel_open = false;
-                }
+            changed = runs.receiver.changed(), if runs.open && !runs.pending => {
+                runs.changed(changed);
+                None
+            },
+            () = tokio::time::sleep_until(runs.next_send), if runs.pending => {
+                runs.send(tab_id, &event_tx)?;
                 None
             },
             request = queue_rx.recv(), if queue_channel_open => {
@@ -3560,11 +3724,26 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .send((tab_id, UiEvent::SessionMessageResult(result)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::SubagentMessage { task_id, message } => {
-                            let result = session.subagent_message_receipt(&task_id, message)
-                                .unwrap_or_else(|error| format!("Subagent message failed: {error:#}"));
+                        request @ (SessionSettingRequest::SubagentMessage { .. }
+                        | SessionSettingRequest::StopSubagent { .. }) => {
+                            if let Some(result) = local_subagent_request(&subagent_control, request) {
+                                event_tx
+                                    .send((tab_id, UiEvent::SessionMessageResult(result)))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
+                        }
+                        SessionSettingRequest::SubagentHistory { task_id, step, after } => {
+                            let result = local_subagent_history(&subagent_control, &task_id, step, after);
                             event_tx
-                                .send((tab_id, UiEvent::SessionMessageResult(result)))
+                                .send((tab_id, UiEvent::SubagentHistory { task_id, step, result }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::TeamHistory { session, known } => {
+                            let result = subagent_control
+                                .team_history(&session, known)
+                                .map_err(|error| format!("{error:#}"));
+                            event_tx
+                                .send((tab_id, UiEvent::TeamHistory { session, result }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::Name(request) => {
@@ -4048,6 +4227,13 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         let result = loop {
             tokio::select! {
                 result = &mut prompt_future => break Some(result),
+                // The turn often waits on the very runs the sidebar shows.
+                changed = runs.receiver.changed(), if runs.open && !runs.pending => {
+                    runs.changed(changed);
+                }
+                () = tokio::time::sleep_until(runs.next_send), if runs.pending => {
+                    runs.send(tab_id, &event_tx)?;
+                }
                 Some(admission) = queue_admissions.join_next(), if !queue_admissions.is_empty() => {
                     let (admission_tab_id, event) = admission
                         .context("queued image admission task failed")?;

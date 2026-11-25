@@ -464,6 +464,25 @@ fn reject_worker_request(request: WorkerRequest, reason: &str) {
     }
 }
 
+/// Steer or stop a subagent run at once from the run registry. Every state of
+/// the worker answers these instead of queueing them behind the turn, since a
+/// run is usually steered or stopped while the turn that started it goes on.
+fn answer_subagent_control(
+    request: WorkerRpcRequest,
+    control: &vanora_core::SubagentControl,
+) -> Option<WorkerRpcRequest> {
+    let RpcInputRecord::Command(command) = &request.record else {
+        return Some(request);
+    };
+    if !vanora_core::session_rpc::is_subagent_control_request(command) {
+        return Some(request);
+    }
+    let response = vanora_core::session_rpc::subagent_control_response(command, control)
+        .expect("matched subagent control request");
+    send_response(request.response, response);
+    None
+}
+
 // Local TUI settings wait for the current turn to release the session. Keep
 // the same ordering for remote views and cross-session messages.
 fn defer_runtime_request(
@@ -518,6 +537,7 @@ pub(crate) async fn run_worker(
     let bash_control = agent.bash_control_handle();
     let session_name = agent.session_name_control_handle();
     let session_reader = agent.session_read_handle();
+    let subagent_control = agent.subagent_control();
     if !agent.is_host_task() {
         queue.enable_background_input();
     }
@@ -590,6 +610,7 @@ pub(crate) async fn run_worker(
             let Some(request) = request
                 .handle_snapshot(session_reader.as_ref(), &queue, &events)
                 .and_then(|request| handle_host_coordination_reply(request, &pending, &events))
+                .and_then(|request| answer_subagent_control(request, &subagent_control))
             else {
                 continue 'worker;
             };
@@ -845,6 +866,7 @@ async fn run_bash(params: RunBashParams<'_>) {
         operation_gate,
         model_snapshot,
     } = params;
+    let subagent_control = agent.subagent_control();
     let _operation_guard = operation_gate
         .acquire()
         .await
@@ -906,6 +928,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                     };
                     let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
+                        .and_then(|request| answer_subagent_control(request, &subagent_control))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                         continue;
                     };
@@ -1052,6 +1075,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
         operation_gate,
         model_snapshot,
     } = params;
+    let subagent_control = agent.subagent_control();
     let _operation_guard = operation_gate
         .acquire()
         .await
@@ -1094,6 +1118,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                 };
                 let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
+                        .and_then(|request| answer_subagent_control(request, &subagent_control))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                     continue;
                 };
@@ -1917,6 +1942,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         operation_gate,
         model_snapshot,
     } = params;
+    let subagent_control = agent.subagent_control();
     let _operation_guard = operation_gate
         .acquire()
         .await
@@ -2036,6 +2062,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                     let Some(WorkerRpcRequest { record, response, .. }) =
                         request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
+                        .and_then(|request| answer_subagent_control(request, &subagent_control))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                             continue;
                         };

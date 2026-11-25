@@ -274,6 +274,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_registered_sessions_history_is_read() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = vanora_session::SessionStore::from_sessions_dir(directory.path().join("s"));
+        let id = vanora_session::SessionId::new().to_string();
+        let error = session_history(directory.path(), &store, &id, None).unwrap_err();
+        assert!(format!("{error:#}").contains("not registered"), "{error:#}");
+        register(directory.path(), &id)?;
+        // Registered but never saved here: the read says where it looked.
+        let error = session_history(directory.path(), &store, &id, None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no conversation saved"),
+            "{error:#}"
+        );
+        assert_ne!(
+            conversation_revision(Some("a"), 1),
+            conversation_revision(Some("b"), 1)
+        );
+        assert_ne!(
+            conversation_revision(Some("a"), 1),
+            conversation_revision(Some("a"), 2)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn unknown_session_is_refused() -> Result<()> {
         let directory = tempfile::tempdir()?;
         register(directory.path(), "session-a")?;
@@ -302,6 +327,102 @@ pub struct TeamTask {
 pub struct TeamSnapshot {
     pub sessions: Vec<TeamSession>,
     pub tasks: Vec<TeamTask>,
+}
+
+/// Most session entries a team session's history reads from the end of its conversation.
+const TEAM_HISTORY_ENTRIES: usize = 160;
+
+/// Most bytes of session entries a team session's history reads.
+const TEAM_HISTORY_BYTES: usize = 2 * 1024 * 1024;
+
+/// What a team session did, read from the conversation it saved: its latest messages as a
+/// history, the way a subagent's is kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSessionHistory {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Moves whenever the session's conversation does. Pass it back as `known` to receive no
+    /// entries while nothing changed.
+    pub revision: u64,
+    /// Messages on the session's active branch, the ones before the history included.
+    pub message_count: usize,
+    /// The conversation has not moved since `known`, so `entries` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
+    /// Whether earlier parts of the conversation were left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
+    pub entries: Vec<crate::SubagentHistoryEntry>,
+}
+
+/// What the registered team session `id` did, read from its saved conversation in `store`.
+pub(crate) fn session_history(
+    root: &Path,
+    store: &vanora_session::SessionStore,
+    id: &str,
+    known: Option<u64>,
+) -> Result<TeamSessionHistory> {
+    validate_id(id)?;
+    // Only a registered member is read; the store also holds every other saved session.
+    let member = list(root)?
+        .into_iter()
+        .find(|session| session.id == id)
+        .with_context(|| format!("team session {id:?} is not registered"))?;
+    let session_id = id
+        .parse::<vanora_session::SessionId>()
+        .with_context(|| format!("team session {id:?} has no saved conversation"))?;
+    let reader = crate::session_read::SessionReadHandle {
+        source: crate::session_read::SessionReadSource::Persistent {
+            store: store.clone(),
+            id: session_id,
+        },
+        working_directory: PathBuf::new(),
+        compaction_active: Default::default(),
+        image_auto_resize: crate::ImageAutoResizeHandle::new(false, None),
+    };
+    let (snapshot, older) = reader
+        .load_recent_active(
+            std::num::NonZeroUsize::new(TEAM_HISTORY_ENTRIES).expect("a positive entry count"),
+            TEAM_HISTORY_BYTES,
+        )
+        .with_context(|| {
+            format!("team session {id:?} has no conversation saved in this host's session store")
+        })?;
+    let revision = conversation_revision(snapshot.active_leaf.as_deref(), snapshot.message_count);
+    let mut history = TeamSessionHistory {
+        session_id: id.to_owned(),
+        name: member.name.or(snapshot.session_name.clone()),
+        revision,
+        message_count: snapshot.message_count,
+        unchanged: known == Some(revision),
+        earlier: older.is_some(),
+        entries: Vec::new(),
+    };
+    if !history.unchanged {
+        let messages = crate::session_rpc::pi_agent_messages(snapshot.messages)?;
+        let recorded = crate::subagent_history::history_from_messages(&messages);
+        history.earlier |= recorded.dropped() > 0;
+        history.entries = recorded.entries();
+    }
+    Ok(history)
+}
+
+/// A number that changes whenever the conversation does: every saved entry moves the active
+/// leaf, and a switch to another branch does too.
+fn conversation_revision(active_leaf: Option<&str>, message_count: usize) -> u64 {
+    // FNV-1a, which is stable across processes, unlike the standard hasher.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in active_leaf
+        .unwrap_or_default()
+        .bytes()
+        .chain((message_count as u64).to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

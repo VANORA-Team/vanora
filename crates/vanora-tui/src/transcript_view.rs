@@ -60,6 +60,11 @@ pub(crate) struct DrawnRows {
     /// The status band's row and its click targets: the model, the path, the compaction icon,
     /// the cache rate, the token speed and the plan quota.
     pub(crate) band: Option<(u16, Vec<widgets::status_line::BandHit>)>,
+    /// The agents sidebar the frame painted: its panel, the entry on each of its rows, and the
+    /// row it scrolled to.
+    pub(crate) sidebar: widgets::agents::SidebarHits,
+    /// The agent page the frame painted: its rows, its window, and where each entry lies.
+    pub(crate) agent_page: Option<crate::AgentPageFrame>,
 }
 
 impl DrawnRows {

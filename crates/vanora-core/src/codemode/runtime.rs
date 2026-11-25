@@ -243,9 +243,13 @@ struct CellRecord {
     started_at: StdInstant,
 }
 
+type CellMap = Arc<Mutex<HashMap<String, Arc<CellRecord>>>>;
+
+/// The session's background cells. The map is shared with [`WorkflowCells`], so a frontend can
+/// list the cells while a turn holds the registry.
 #[derive(Default)]
 pub(crate) struct CellRegistry {
-    cells: HashMap<String, Arc<CellRecord>>,
+    cells: CellMap,
 }
 
 static NEXT_CELL_ID: AtomicU64 = AtomicU64::new(1);
@@ -258,17 +262,47 @@ impl Drop for CellRegistry {
 
 impl CellRegistry {
     pub(crate) fn clear(&mut self) {
-        for (_, cell) in self.cells.drain() {
+        for (_, cell) in lock_cells(&self.cells).drain() {
             cell.cancellation.cancel();
             cell.abort.abort();
         }
     }
 
-    fn get(&self, kind: ScriptKind, id: &str) -> Option<&CellRecord> {
-        self.cells
+    fn get(&self, kind: ScriptKind, id: &str) -> Option<Arc<CellRecord>> {
+        lock_cells(&self.cells)
             .get(id)
             .filter(|record| record.kind == kind)
-            .map(AsRef::as_ref)
+            .cloned()
+    }
+
+    fn len(&self) -> usize {
+        lock_cells(&self.cells).len()
+    }
+
+    fn remove(&self, id: &str) {
+        lock_cells(&self.cells).remove(id);
+    }
+
+    /// A handle that lists the workflow cells at any time, also while a turn runs.
+    pub(crate) fn handle(&self) -> WorkflowCells {
+        WorkflowCells(Arc::clone(&self.cells))
+    }
+}
+
+fn lock_cells(cells: &CellMap) -> std::sync::MutexGuard<'_, HashMap<String, Arc<CellRecord>>> {
+    cells
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A cloneable view of a session's workflow cells, which frontends read without the session.
+#[derive(Clone, Default)]
+pub struct WorkflowCells(CellMap);
+
+impl WorkflowCells {
+    /// The workflow cells, running and finished, by ID.
+    pub fn snapshot(&self) -> Vec<WorkflowCellSnapshot> {
+        workflow_snapshots(&self.0)
     }
 }
 
@@ -283,8 +317,11 @@ pub struct WorkflowCellSnapshot {
 }
 
 pub(crate) fn workflow_cells(registry: &CellRegistry) -> Vec<WorkflowCellSnapshot> {
-    let mut cells = registry
-        .cells
+    workflow_snapshots(&registry.cells)
+}
+
+fn workflow_snapshots(cells: &CellMap) -> Vec<WorkflowCellSnapshot> {
+    let mut cells = lock_cells(cells)
         .values()
         .filter(|record| record.kind == ScriptKind::Workflow)
         .map(|record| {
@@ -310,9 +347,9 @@ pub(crate) fn workflow_cells(registry: &CellRegistry) -> Vec<WorkflowCellSnapsho
 }
 
 fn prune_finished_cells(registry: &mut CellRegistry) {
-    while registry.cells.len() >= MAX_CELLS {
-        let finished = registry
-            .cells
+    let mut cells = lock_cells(&registry.cells);
+    while cells.len() >= MAX_CELLS {
+        let finished = cells
             .iter()
             .find(|(_, record)| {
                 record
@@ -326,7 +363,7 @@ fn prune_finished_cells(registry: &mut CellRegistry) {
         let Some(id) = finished else {
             break;
         };
-        registry.cells.remove(&id);
+        cells.remove(&id);
     }
 }
 
@@ -665,7 +702,7 @@ pub(crate) async fn execute(
 
     if let Some(yield_time) = yield_time {
         prune_finished_cells(cells);
-        if cells.cells.len() >= MAX_CELLS {
+        if cells.len() >= MAX_CELLS {
             return error_result(
                 "Too many running scripts in this session. Collect or cancel a run first.",
             );
@@ -756,6 +793,7 @@ pub(crate) async fn execute_wait(
     let Some(record) = cells.get(kind, cell_id) else {
         return unknown_cell_result(kind, cell_id);
     };
+    let record = record.as_ref();
     match wait_for_cell(record, yield_time).await {
         Some((outcome, apply_effects)) => {
             let result = consume_cell_outcome(
@@ -805,6 +843,7 @@ pub(crate) async fn execute_terminate(
     let Some(record) = cells.get(kind, cell_id) else {
         return unknown_cell_result(kind, cell_id);
     };
+    let record = record.as_ref();
     if let Some((outcome, apply_effects)) = claim_cell_outcome(record) {
         let result = consume_cell_outcome(
             outcome,
@@ -826,7 +865,7 @@ pub(crate) async fn execute_terminate(
     record.cancellation.cancel();
     record.abort.abort();
     let result = terminated_cell_result(record);
-    cells.cells.remove(cell_id);
+    cells.remove(cell_id);
     result
 }
 
@@ -918,6 +957,9 @@ impl<F: FnMut(AgentEvent) -> Result<()>> CellEventSink for LiveCellEvents<'_, F>
 }
 
 fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> Arc<CellRecord> {
+    let id = format!("cell-{}", NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed));
+    // The agents the cell's script delegates to are listed under it.
+    job.subagent_config.origin = Some(id.clone());
     let started_at = job.started_at;
     let cancellation = CancellationToken::new();
     let parent_cancellation = std::mem::replace(&mut job.cancellation, cancellation.clone());
@@ -951,7 +993,6 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
         drop(state);
         task_notify.notify_waiters();
     });
-    let id = format!("cell-{}", NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed));
     let record = Arc::new(CellRecord {
         id: id.clone(),
         kind,
@@ -961,7 +1002,7 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
         notify,
         started_at,
     });
-    cells.cells.insert(id, Arc::clone(&record));
+    lock_cells(&cells.cells).insert(id, Arc::clone(&record));
     record
 }
 
@@ -1037,7 +1078,7 @@ pub(crate) fn workflow_status(cells: &CellRegistry, input: &Value) -> ToolResult
         .clone();
     match outcome {
         Some(outcome) => outcome.result.clone(),
-        None => running_cell_result(record),
+        None => running_cell_result(&record),
     }
 }
 

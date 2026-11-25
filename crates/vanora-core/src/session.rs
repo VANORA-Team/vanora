@@ -1553,6 +1553,35 @@ impl AgentSession {
         self.queue.clone()
     }
 
+    /// A handle on this session's subagent runs for a frontend: read, watch,
+    /// steer and stop them. It stays usable while the session runs a turn, and
+    /// follows the session when it switches with `/new` or a resume.
+    pub fn subagent_control(&self) -> crate::subagent_runtime::SubagentControl {
+        let snapshot = Arc::clone(&self.read_snapshot);
+        let team = self.subagent_config.agent_user_dir.parent().map(|parent| {
+            crate::subagent_runtime::TeamAccess {
+                root: parent.join("team"),
+                store: self
+                    .persistence
+                    .as_ref()
+                    .map(|persistence| persistence.store.clone()),
+                name: self.session_name_control_handle(),
+            }
+        });
+        crate::subagent_runtime::SubagentControl::new(
+            self.background_subagents.clone(),
+            Arc::new(move || {
+                snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .id
+                    .to_string()
+            }),
+        )
+        .with_workflows(self.codemode_cells.handle())
+        .with_team(team)
+    }
+
     /// Send steering input to a running background subagent task.
     pub fn message_subagent_run(
         &self,

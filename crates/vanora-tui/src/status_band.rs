@@ -14,6 +14,13 @@ pub(crate) fn press_band_target(target: BandTarget, context: CommandContext<'_>,
     let command = match target {
         BandTarget::Model => "/model",
         BandTarget::Cache => "/session",
+        BandTarget::Agents => {
+            let tab = &mut context.tabs[context.active_tab];
+            if let Some(crate::Action::Subagent(request)) = tab.app.focus_agents() {
+                crate::run::send_subagent_request(tab, request);
+            }
+            return;
+        }
         BandTarget::Quota | BandTarget::Compact | BandTarget::Speed | BandTarget::Path => {
             let tab = &mut context.tabs[context.active_tab];
             match target {

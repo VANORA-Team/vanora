@@ -764,6 +764,29 @@ async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
         writer.close().await.unwrap();
     }
 
+    // One member reads what another did, from the conversation it saved.
+    let (mut writer, mut reader) = owner.connect_session(&second).await.unwrap().into_parts();
+    let read_first = |known| {
+        RpcInputRecord::Command(RpcCommand::GetTeamSession {
+            id: None,
+            session: first.clone(),
+            known,
+        })
+    };
+    writer.send_record(read_first(None)).await.unwrap();
+    let history: vanora_core::TeamSessionHistory =
+        serde_json::from_value(next_success(&mut reader).await.data.unwrap()).unwrap();
+    assert_eq!(history.session_id, first);
+    assert!(!history.unchanged);
+    writer
+        .send_record(read_first(Some(history.revision)))
+        .await
+        .unwrap();
+    let again: vanora_core::TeamSessionHistory =
+        serde_json::from_value(next_success(&mut reader).await.data.unwrap()).unwrap();
+    assert!(again.unchanged && again.entries.is_empty());
+    writer.close().await.unwrap();
+
     let grant = owner
         .create_session_grant(&second, RemoteGrantPermission::Full)
         .await
@@ -772,6 +795,15 @@ async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
     let (mut writer, mut reader) = client.connect_session(&second).await.unwrap().into_parts();
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetTeam { id: None }))
+        .await
+        .unwrap();
+    assert!(!next_response(&mut reader).await.success);
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetTeamSession {
+            id: None,
+            session: first.clone(),
+            known: None,
+        }))
         .await
         .unwrap();
     assert!(!next_response(&mut reader).await.success);

@@ -1,5 +1,6 @@
 use super::*;
 
+mod agents_sidebar;
 mod ask_form;
 mod frame_layout;
 mod history_tabs;

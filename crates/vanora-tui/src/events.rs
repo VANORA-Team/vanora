@@ -100,6 +100,20 @@ pub(crate) enum UiEvent {
     SessionMessageResult(String),
     SessionRuntimeError(String),
     SubagentRuns(Vec<BackgroundSubagentSnapshot>),
+    /// The local session's handle on its subagent runs, which the tab keeps to steer and stop
+    /// them at once, even while the session runs a turn.
+    SubagentControl(vanora_core::SubagentControl),
+    /// A page of one agent's history, or why it could not be read.
+    SubagentHistory {
+        task_id: String,
+        step: usize,
+        result: Result<vanora_core::SubagentHistoryPage, String>,
+    },
+    /// What a team session did, or why it could not be read.
+    TeamHistory {
+        session: String,
+        result: Result<vanora_core::TeamSessionHistory, String>,
+    },
     TeamSnapshot {
         sessions: Vec<TeamSession>,
         tasks: Vec<TeamTask>,
@@ -700,10 +714,26 @@ pub(crate) enum SessionSettingRequest {
     PermissionPreset(PermissionPreset),
     /// Return the current workflow cells to the requesting tab.
     Workflows,
-    /// Deliver steering input to a running subagent task.
+    /// Steer a running subagent run, or queue a follow-up for it.
     SubagentMessage {
         task_id: String,
         message: String,
+        follow_up: bool,
+    },
+    /// Stop a running subagent run and every agent in it.
+    StopSubagent {
+        task_id: String,
+    },
+    /// Read one agent's history from after a revision, or all of it.
+    SubagentHistory {
+        task_id: String,
+        step: usize,
+        after: Option<u64>,
+    },
+    /// Read what a team session did, unless its conversation is still at `known`.
+    TeamHistory {
+        session: String,
+        known: Option<u64>,
     },
     /// Return team sessions and shared tasks to the requesting tab.
     Team,
@@ -777,6 +807,8 @@ pub(crate) enum Action {
     CloseTab,
     /// Close a tab the history search opened and go back to the search's tab.
     ReturnToSearch,
+    /// Steer, follow up or stop a subagent run, or refresh the workflow cells the sidebar lists.
+    Subagent(SessionSettingRequest),
     NextTab,
     PreviousTab,
     CycleModel(ModelCycleDirection),

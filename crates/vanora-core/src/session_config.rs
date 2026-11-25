@@ -443,6 +443,10 @@ pub(crate) struct SubagentConfig {
     pub codemode_inline_budget: Option<usize>,
     pub tool_execution_mode: ToolExecutionMode,
     pub system_prompt: String,
+    /// The background workflow or code-mode cell whose script delegates with
+    /// this configuration, recorded with the runs it starts so frontends can
+    /// show them under it.
+    pub origin: Option<String>,
 }
 
 impl SubagentConfig {
@@ -471,6 +475,7 @@ impl SubagentConfig {
             codemode_inline_budget: None,
             tool_execution_mode: config.tool_execution_mode,
             system_prompt: agent::default_system_prompt().to_owned(),
+            origin: None,
         }
     }
 

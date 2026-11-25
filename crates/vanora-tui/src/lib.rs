@@ -125,7 +125,7 @@ use vanora_core::{
     ModelConfig, ModelCycleDirection, ModelRecord, ModelSpeed, NavigateTreeOptions, PermissionMode,
     PreferredTransport, PromptTemplateCommand, PromptTemplates, ProviderApi, ProviderKind,
     ProviderRequestOptions, QueueMode, RawImageContent, RunConfig, ScopedModel, SessionDefaults,
-    SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog, SubagentStepStatus,
+    SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, TeamSession, TeamTask, ThinkingLevel,
     ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, VanoraSettings,
     WorkflowCellSnapshot, format_http_idle_timeout,
@@ -214,10 +214,15 @@ pub(crate) fn render_workflows_panel(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
+/// Whether the agents sidebar takes the right of the screen: on a terminal wide enough for it,
+/// while a run is going, while the reader keeps it open or has it focused, and while no page
+/// takes the whole screen. The agent page shows beside it, so it stays with that page open.
 pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
     width >= 100
         && !app.sidebar_dismissed
         && (app.sidebar_forced
+            || app.sidebar_focused
+            || app.agent_view.is_some()
             || app
                 .subagent_runs
                 .iter()
@@ -230,85 +235,6 @@ pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
         && !app.show_workflows
         && !app.show_tasks
         && !app.show_team
-        && app.sidebar_preview.is_none()
-}
-
-fn subagent_run_rank(status: BackgroundSubagentStatus) -> u8 {
-    match status {
-        BackgroundSubagentStatus::Failed | BackgroundSubagentStatus::Cancelling => 0,
-        BackgroundSubagentStatus::Running => 1,
-        BackgroundSubagentStatus::Completed => 2,
-        BackgroundSubagentStatus::Interrupted => 3,
-        BackgroundSubagentStatus::Cancelled => 4,
-    }
-}
-
-pub(crate) fn sorted_subagent_runs(app: &App) -> Vec<&BackgroundSubagentSnapshot> {
-    let mut runs = app.subagent_runs.iter().collect::<Vec<_>>();
-    runs.sort_by_key(|run| subagent_run_rank(run.status));
-    runs
-}
-
-pub(crate) fn render_tasks_panel(app: &App) -> Vec<Line<'static>> {
-    let runs = sorted_subagent_runs(app);
-    let mut lines = vec![text::line(vec![
-        text::span(theme::fg("dim"), "•"),
-        text::plain(" "),
-        text::span(theme::fg("text"), "Subagent runs"),
-        text::plain(format!("  {}", runs.len())),
-    ])];
-    if runs.is_empty() {
-        lines.push(text::line(vec![
-            text::plain("  "),
-            text::span(theme::fg("dim"), "└ (no runs in this session)"),
-        ]));
-        return lines;
-    }
-    for run in runs {
-        let label = run
-            .steps
-            .first()
-            .map(|step| task_label(&step.prompt))
-            .unwrap_or_else(|| run.task_id.clone());
-        let selected =
-            app.sidebar_focused && app.sidebar_selected.as_deref() == Some(run.task_id.as_str());
-        let marker = if selected {
-            " ›"
-        } else if app.unread_subagent_runs.contains(&run.task_id) {
-            " •"
-        } else {
-            "  "
-        };
-        lines.push(text::line(vec![
-            text::plain(marker),
-            text::span(
-                if selected {
-                    theme::fg("accent")
-                } else {
-                    theme::fg("text")
-                },
-                run_status_glyph(run.status),
-            ),
-            text::plain(format!(" {}: {label}", run.kind.run_label())),
-        ]));
-        for step in &run.steps {
-            let model = match (&step.model, &step.model_source) {
-                (Some(model), Some(source)) => format!("{model} ({source})"),
-                (Some(model), None) => model.clone(),
-                _ => "inherit".to_owned(),
-            };
-            lines.push(text::line(vec![
-                text::plain("    "),
-                text::span(theme::fg("dim"), step_status_glyph(step.status)),
-                text::plain(format!(
-                    " {}  {}  {model}",
-                    step.agent,
-                    task_label(&step.prompt)
-                )),
-            ]));
-        }
-    }
-    lines
 }
 
 pub(crate) fn subagent_run_terminal(status: BackgroundSubagentStatus) -> bool {
@@ -329,28 +255,6 @@ pub(crate) fn run_status_label(status: BackgroundSubagentStatus) -> &'static str
         BackgroundSubagentStatus::Failed => "failed",
         BackgroundSubagentStatus::Cancelled => "cancelled",
         BackgroundSubagentStatus::Interrupted => "interrupted",
-    }
-}
-
-pub(crate) fn run_status_glyph(status: BackgroundSubagentStatus) -> &'static str {
-    match status {
-        BackgroundSubagentStatus::Running | BackgroundSubagentStatus::Cancelling => "●",
-        BackgroundSubagentStatus::Completed => "✓",
-        BackgroundSubagentStatus::Failed => "✗",
-        BackgroundSubagentStatus::Cancelled => "×",
-        BackgroundSubagentStatus::Interrupted => "⏸",
-    }
-}
-
-pub(crate) fn step_status_glyph(status: SubagentStepStatus) -> &'static str {
-    match status {
-        SubagentStepStatus::Pending => "◌",
-        SubagentStepStatus::Running => "●",
-        SubagentStepStatus::Completed => "✓",
-        SubagentStepStatus::Failed => "✗",
-        SubagentStepStatus::Skipped => "–",
-        SubagentStepStatus::Cancelled => "×",
-        SubagentStepStatus::Interrupted => "⏸",
     }
 }
 
@@ -417,26 +321,6 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
                 ),
             ]));
         }
-    }
-    lines
-}
-
-pub(crate) fn render_sidebar_preview(app: &App) -> Vec<Line<'static>> {
-    let mut lines = vec![text::line(vec![
-        text::span(theme::fg("dim"), "•"),
-        text::plain(" "),
-        text::span(theme::fg("text"), "Subagent output"),
-    ])];
-    match app.sidebar_preview.as_deref() {
-        Some(output) if !output.trim().is_empty() => {
-            for line in output.lines() {
-                lines.push(text::line(vec![text::plain(line.to_owned())]));
-            }
-        }
-        _ => lines.push(text::line(vec![
-            text::plain("  "),
-            text::span(theme::fg("dim"), "└ (no output yet)"),
-        ])),
     }
     lines
 }

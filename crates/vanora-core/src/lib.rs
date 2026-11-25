@@ -57,6 +57,7 @@ mod session_tree;
 mod settings;
 mod side_question;
 mod skills;
+pub mod subagent_history;
 pub mod subagent_request;
 pub mod subagent_runtime;
 mod subagent_workspace;
@@ -110,7 +111,7 @@ pub use classifier::{
     ClassifierResult, ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage,
     ClassifierUsageCost,
 };
-pub use codemode::WorkflowCellSnapshot;
+pub use codemode::{WorkflowCellSnapshot, WorkflowCells};
 pub use control::*;
 pub use events::*;
 pub use export_html::{
@@ -214,6 +215,10 @@ pub use settings::{
 };
 pub use side_question::{SideAnswer, SideQuestionRecord, SideQuestionSource};
 pub use skills::{Skill, SkillCatalog};
+pub use subagent_history::{
+    MAX_SUBAGENT_HISTORY_ENTRIES, SubagentHistoryEntry, SubagentHistoryEvent, SubagentHistoryPage,
+    SubagentNoticeLevel, SubagentToolCall, SubagentToolStatus,
+};
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentContext, SubagentInvocation, SubagentTask,
     parse_subagent_invocation,
@@ -221,15 +226,15 @@ pub use subagent_request::{
 pub use subagent_runtime::{
     BackgroundSubagentKind, BackgroundSubagentMessageOutcome, BackgroundSubagentSnapshot,
     BackgroundSubagentStatus, MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS,
-    MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_TASKS, SubagentExecutionResult, SubagentStepSnapshot,
-    SubagentStepStatus, execute_subagent_invocation,
+    MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_STEP_LOG, MAX_SUBAGENT_TASKS, SubagentControl,
+    SubagentExecutionResult, SubagentStepSnapshot, SubagentStepStatus, execute_subagent_invocation,
 };
 pub use subagents::{
     AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation, SubagentModelSource,
     SubagentModels, SubagentRoleModel, available_subagents_prompt, discover_agents,
     strip_subagent_catalog, validate_definition_isolation,
 };
-pub use team::{TeamSession, TeamSnapshot, TeamTask};
+pub use team::{TeamSession, TeamSessionHistory, TeamSnapshot, TeamTask};
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
     DesktopLaunch, LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture,
