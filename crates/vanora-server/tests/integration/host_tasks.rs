@@ -17,9 +17,13 @@ use tokio::{
     time::{sleep, timeout},
 };
 use vanora_client::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
-use vanora_core::{ProviderApi, SessionId, SessionStore, ThinkingSelection, host_task_files};
+use vanora_core::{
+    ProviderApi, SessionId, SessionStore, ThinkingSelection, host_task_files,
+    permissions::{ApprovalPolicy, PermissionAxes, SandboxMode},
+};
 use vanora_protocol::{
-    InteractionKind, InteractionResponse, PermissionDecision,
+    GranularApprovalPolicy, InteractionKind, InteractionResponse, PermissionDecision,
+    PermissionSettings, RpcCommand, RpcInputRecord, RpcOutputRecord,
     host_task::{HostTaskRecord, HostTaskRequest, HostTaskStatus},
 };
 use vanora_server::{SessionManager, read_local_host_tasks, serve_without_durable};
@@ -38,7 +42,9 @@ const DEPENDENCY: &str = "already materialized dependency";
 const WORKING_DIRECTORY: &str = "deps/library";
 const WRITTEN: &str = "approved on A";
 const SHELL_MARKER: &str = "confined task shell";
-const COMPLETION_CALLS: usize = if cfg!(target_os = "linux") { 3 } else { 2 };
+const NATIVE_TASK: &str = "Run a native shell command in the task's nested directory.";
+const NATIVE_COMMAND: &str = "echo delegated-shell > shell.txt; echo delegated-shell-finished";
+const READ_ONLY_TASK: &str = "Check whether B permits a file write.";
 const WAIT: Duration = Duration::from_secs(20);
 
 #[test]
@@ -98,12 +104,28 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
     let ids = [(); 4].map(|()| uuid::Uuid::new_v4().to_string());
     let calls = Arc::new(AtomicUsize::new(0));
     let sessions = SessionStore::from_data_dir(&data);
+    let axes = PermissionAxes::new(
+        SandboxMode::WorkspaceWrite,
+        ApprovalPolicy::Granular(GranularApprovalPolicy {
+            rules: true,
+            ..Default::default()
+        }),
+    );
+    // The lifecycle can finish through built-in file tools on any test host.
+    // Opt into the operating-system boundary check with a Linux runner.
+    let exercise_sandbox =
+        cfg!(target_os = "linux") && std::env::var_os("VANORA_SANDBOX_RUNNER").is_some();
+    let completion_calls = if exercise_sandbox { 3 } else { 2 };
+    let model = Router::new()
+        .route("/v1/chat/completions", post(model_reply))
+        .with_state((calls.clone(), target.join("input.txt"), exercise_sandbox));
 
     let initial = run_on_core(
         &target,
         &data,
         sessions.clone(),
-        calls.clone(),
+        axes,
+        model.clone(),
         async |client, url| {
             assert_eq!(
                 client
@@ -214,18 +236,6 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
                 git(&target.join(WORKING_DIRECTORY), &["rev-parse", "HEAD"]),
                 original_submodule_head
             );
-            if running
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("sandbox is unavailable"))
-                && std::env::var_os("VANORA_SANDBOX_RUNNER").is_none()
-            {
-                eprintln!(
-                    "verified Host task admission and checkout; execution needs the OS sandbox"
-                );
-                return None;
-            }
-
             assert_eq!(running.status, HostTaskStatus::Running, "{running:?}");
             let session = session_id(&running);
             let mut socket = Socket::connect(&client, session).await;
@@ -246,7 +256,7 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             let finished = wait_terminal(&client, id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
-            assert_eq!(calls.load(Ordering::SeqCst), COMPLETION_CALLS);
+            assert_eq!(calls.load(Ordering::SeqCst), completion_calls);
             assert!(finished.changes_available);
             let changes = client.host_task_changes(id).await.unwrap();
             assert_eq!(changes.len(), 1);
@@ -270,7 +280,7 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             let retry = client.host_task_submit(id, &request).await.unwrap();
             assert_eq!(retry.session_id, finished.session_id);
             assert_eq!(retry.status, HostTaskStatus::Completed);
-            assert_eq!(calls.load(Ordering::SeqCst), COMPLETION_CALLS);
+            assert_eq!(calls.load(Ordering::SeqCst), completion_calls);
             drop(socket);
 
             let cancelled = open_pending(&client, &ids[1], &non_git_request).await;
@@ -287,13 +297,10 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             assert_eq!(cancelled.status, HostTaskStatus::Cancelled, "{cancelled:?}");
             assert!(!cancelled.changes_available);
             let interrupted = open_pending(&client, &ids[2], &request).await;
-            assert_eq!(calls.load(Ordering::SeqCst), COMPLETION_CALLS + 2);
-            Some([finished, cancelled, interrupted, mismatched])
+            assert_eq!(calls.load(Ordering::SeqCst), completion_calls + 2);
+            [finished, cancelled, interrupted, mismatched]
         },
     );
-    let Some(initial) = initial else {
-        return;
-    };
 
     // B can query its records and history after A and the server disconnect.
     let offline = read_local_host_tasks(&data, Some(&ids[0]))
@@ -317,36 +324,30 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             .any(|item| item.data.to_string().contains(RESULT))
     );
 
-    run_on_core(
-        &target,
-        &data,
-        sessions,
-        calls.clone(),
-        async |client, _| {
-            for (index, expected) in [
-                HostTaskStatus::Completed,
-                HostTaskStatus::Cancelled,
-                HostTaskStatus::Interrupted,
-                HostTaskStatus::Failed,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let replayed = client
-                    .host_task_submit(
-                        &ids[index],
-                        [&request, &non_git_request, &request, &non_git_request][index],
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(replayed.status, expected);
-                assert_eq!(replayed.session_id, initial[index].session_id);
-                assert_eq!(replayed.request.version.as_ref(), Some(&version));
-                assert_eq!(replayed.observed_version, initial[index].observed_version);
-            }
-            assert_eq!(calls.load(Ordering::SeqCst), COMPLETION_CALLS + 2);
-        },
-    );
+    run_on_core(&target, &data, sessions, axes, model, async |client, _| {
+        for (index, expected) in [
+            HostTaskStatus::Completed,
+            HostTaskStatus::Cancelled,
+            HostTaskStatus::Interrupted,
+            HostTaskStatus::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let replayed = client
+                .host_task_submit(
+                    &ids[index],
+                    [&request, &non_git_request, &request, &non_git_request][index],
+                )
+                .await
+                .unwrap();
+            assert_eq!(replayed.status, expected);
+            assert_eq!(replayed.session_id, initial[index].session_id);
+            assert_eq!(replayed.request.version.as_ref(), Some(&version));
+            assert_eq!(replayed.observed_version, initial[index].observed_version);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), completion_calls + 2);
+    });
     let offline = read_local_host_tasks(&data, Some(&ids[2]))
         .unwrap()
         .pop()
@@ -354,11 +355,184 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
     assert_eq!(offline.status, HostTaskStatus::Interrupted);
 }
 
+#[test]
+fn delegated_native_command_uses_b_policy_and_gets_approval_from_a() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let target = files.path().join("existing-B");
+    let data = files.path().join("B-data");
+    fs::create_dir_all(target.join(WORKING_DIRECTORY)).unwrap();
+    fs::write(target.join(WORKING_DIRECTORY).join("input.txt"), INPUT).unwrap();
+    fs::create_dir(&data).unwrap();
+    let request = policy_task_request(&target, NATIVE_TASK);
+    let id = uuid::Uuid::new_v4().to_string();
+    let axes = PermissionAxes::new(SandboxMode::DangerFullAccess, ApprovalPolicy::UnlessTrusted);
+    let model = Router::new().route("/v1/chat/completions", post(native_model_reply));
+
+    run_on_core(
+        &target,
+        &data,
+        SessionStore::from_data_dir(&data),
+        axes,
+        model,
+        async |client, _| {
+            client.host_task_submit(&id, &request).await.unwrap();
+            let running = wait_started(&client, &id).await;
+            assert_eq!(running.status, HostTaskStatus::Running, "{running:?}");
+            let session = session_id(&running);
+            let mut socket = Socket::connect(&client, session).await;
+            let required = socket.interaction().await;
+            let InteractionKind::Permission {
+                tool_name,
+                input,
+                reason,
+                ..
+            } = required.kind
+            else {
+                panic!("expected native command approval: {required:?}");
+            };
+            assert_eq!(tool_name, "bash");
+            assert_eq!(input["command"], NATIVE_COMMAND);
+            assert!(reason.as_deref().unwrap_or_default().contains("untrusted"));
+            let checkout = Path::new(&running.checkout);
+            let working_directory = checkout.join(WORKING_DIRECTORY);
+            assert_eq!(
+                running.working_directory.as_deref().map(Path::new),
+                Some(working_directory.as_path())
+            );
+            assert!(!working_directory.join("shell.txt").exists());
+            let reply = socket
+                .reply(
+                    "approve-native-command",
+                    required.id,
+                    InteractionResponse::Permission(PermissionDecision::AllowOnce),
+                    None,
+                )
+                .await;
+            assert!(reply.success, "{reply:?}");
+            let finished = wait_terminal(&client, &id).await;
+            assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
+            assert_eq!(finished.result.as_deref(), Some(RESULT));
+            let changes = client.host_task_changes(&id).await.unwrap();
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].path, format!("{WORKING_DIRECTORY}/shell.txt"));
+            let output = fs::read(working_directory.join("shell.txt")).unwrap();
+            assert_eq!(
+                changes[0].after.as_ref().unwrap().sha256,
+                host_task_files::digest(&output)
+            );
+            assert!(!target.join(WORKING_DIRECTORY).join("shell.txt").exists());
+            assert_eq!(
+                fs::read_to_string(target.join(WORKING_DIRECTORY).join("input.txt")).unwrap(),
+                INPUT
+            );
+            assert_eq!(
+                reported_permissions(&client, session).await,
+                permission_settings(axes)
+            );
+        },
+    );
+}
+
+#[test]
+fn delegated_task_respects_b_read_only_policy() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let target = files.path().join("existing-B");
+    let data = files.path().join("B-data");
+    fs::create_dir_all(target.join(WORKING_DIRECTORY)).unwrap();
+    fs::create_dir(&data).unwrap();
+    let request = policy_task_request(&target, READ_ONLY_TASK);
+    let id = uuid::Uuid::new_v4().to_string();
+    let axes = PermissionAxes {
+        sandbox_mode: SandboxMode::ReadOnly,
+        approval: ApprovalPolicy::Never,
+        auto_review: true,
+    };
+    let model = Router::new().route("/v1/chat/completions", post(read_only_model_reply));
+
+    run_on_core(
+        &target,
+        &data,
+        SessionStore::from_data_dir(&data),
+        axes,
+        model,
+        async |client, _| {
+            client.host_task_submit(&id, &request).await.unwrap();
+            let finished = wait_terminal(&client, &id).await;
+            assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
+            assert_eq!(finished.result.as_deref(), Some(RESULT));
+            assert!(!finished.changes_available);
+            assert!(
+                !Path::new(&finished.checkout)
+                    .join(WORKING_DIRECTORY)
+                    .join("denied.txt")
+                    .exists()
+            );
+            assert!(!target.join(WORKING_DIRECTORY).join("denied.txt").exists());
+            assert_eq!(
+                reported_permissions(&client, session_id(&finished)).await,
+                permission_settings(axes)
+            );
+        },
+    );
+}
+
+fn policy_task_request(target: &Path, task: &str) -> HostTaskRequest {
+    let workspace = vanora_core::workspace_trust::resolve_workspace(target).unwrap();
+    HostTaskRequest {
+        source_session_id: SessionId::new().to_string(),
+        source_host: "source-A".to_owned(),
+        workspace: workspace.to_str().unwrap().to_owned(),
+        task: task.to_owned(),
+        working_directory: WORKING_DIRECTORY.to_owned(),
+        version: Some(host_task_files::inspect(target).unwrap()),
+        trust_workspace: false,
+        legacy_snapshot: None,
+    }
+}
+
+fn permission_settings(axes: PermissionAxes) -> PermissionSettings {
+    PermissionSettings {
+        sandbox_mode: match axes.sandbox_mode {
+            SandboxMode::ReadOnly => vanora_protocol::SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite => vanora_protocol::SandboxMode::WorkspaceWrite,
+            SandboxMode::DangerFullAccess => vanora_protocol::SandboxMode::DangerFullAccess,
+        },
+        approval_policy: axes.approval.into(),
+        auto_review: axes.auto_review,
+    }
+}
+
+async fn reported_permissions(client: &RemoteServerClient, session: &str) -> PermissionSettings {
+    let (mut writer, mut reader) = client.connect_session(session).await.unwrap().into_parts();
+    let id = "report-task-state";
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+            id: Some(id.to_owned()),
+        }))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        while let Some(record) = reader.receive_record().await.unwrap() {
+            if let RpcOutputRecord::Response(response) = record
+                && response.id.as_deref() == Some(id)
+            {
+                assert!(response.success, "{response:?}");
+                let data = response.data.expect("task state");
+                return serde_json::from_value(data["permission"].clone()).unwrap();
+            }
+        }
+        panic!("session closed before reporting task state");
+    })
+    .await
+    .expect("timed out awaiting reported task policy")
+}
+
 fn run_on_core<R>(
     target: &Path,
     data: &Path,
     sessions: SessionStore,
-    calls: Arc<AtomicUsize>,
+    axes: PermissionAxes,
+    model: Router,
     test: impl AsyncFnOnce(RemoteServerClient, String) -> R,
 ) -> R {
     // Each run owns its connections and locks, as separate B processes do.
@@ -369,9 +543,6 @@ fn run_on_core<R>(
         .block_on(async {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
-            let model = Router::new()
-                .route("/v1/chat/completions", post(model_reply))
-                .with_state((calls, target.join("input.txt")));
             tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
             let mut config = test_config(target, MODEL, ThinkingSelection::Unspecified);
             config.provider = "deepseek".parse().unwrap();
@@ -379,6 +550,9 @@ fn run_on_core<R>(
             config.base_url = Some(model_url.clone());
             config.base_url_override = Some(model_url);
             config.agent_user_dir = data.join("agents");
+            config.sandbox_mode = Some(axes.sandbox_mode);
+            config.approval_policy = Some(axes.approval);
+            config.auto_review = Some(axes.auto_review);
             let manager = SessionManager::new(sessions, config);
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -502,7 +676,11 @@ async fn poll_task(
 }
 
 async fn model_reply(
-    State((calls, original_input)): State<(Arc<AtomicUsize>, std::path::PathBuf)>,
+    State((calls, original_input, exercise_sandbox)): State<(
+        Arc<AtomicUsize>,
+        std::path::PathBuf,
+        bool,
+    )>,
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
     let step = calls.fetch_add(1, Ordering::SeqCst);
@@ -530,7 +708,7 @@ async fn model_reply(
         .iter()
         .any(|message| message["role"] == "tool" && message["tool_call_id"] == "call_write")
     {
-        if !cfg!(target_os = "linux") {
+        if !exercise_sandbox {
             return model_sse(
                 step,
                 json!({ "role": "assistant", "content": RESULT }),
@@ -559,6 +737,64 @@ async fn model_reply(
     }
 }
 
+async fn native_model_reply(Json(request): Json<Value>) -> impl IntoResponse {
+    let messages = request["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"] == NATIVE_TASK)
+    );
+    if let Some(tool) = messages
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "native_shell")
+    {
+        assert!(
+            tool["content"]
+                .to_string()
+                .contains("delegated-shell-finished"),
+            "{tool:?}"
+        );
+        model_sse(1, json!({ "role": "assistant", "content": RESULT }), "stop")
+    } else {
+        model_sse(
+            0,
+            tool_call("native_shell", "bash", json!({ "command": NATIVE_COMMAND })),
+            "tool_calls",
+        )
+    }
+}
+
+async fn read_only_model_reply(Json(request): Json<Value>) -> impl IntoResponse {
+    let messages = request["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"] == READ_ONLY_TASK)
+    );
+    if let Some(tool) = messages
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "denied_write")
+    {
+        assert!(
+            tool["content"]
+                .to_string()
+                .contains("read-only sandbox denies file writes"),
+            "{tool:?}"
+        );
+        model_sse(1, json!({ "role": "assistant", "content": RESULT }), "stop")
+    } else {
+        model_sse(
+            0,
+            tool_call(
+                "denied_write",
+                "write",
+                json!({ "path": "denied.txt", "content": WRITTEN }),
+            ),
+            "tool_calls",
+        )
+    }
+}
+
 #[test]
 fn source_version_is_metadata_scoped_to_the_session_workspace() {
     let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -578,7 +814,8 @@ fn source_version_is_metadata_scoped_to_the_session_workspace() {
         &startup,
         &data,
         sessions.clone(),
-        Arc::new(AtomicUsize::new(0)),
+        PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+        Router::new(),
         async |client, url| {
             let origin = client.create_workspace_session(work).await.unwrap();
             let other = client.create_session().await.unwrap();

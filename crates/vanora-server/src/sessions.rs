@@ -1419,10 +1419,6 @@ impl SessionManager {
         self.supervisor.ensure_rpc_request_store()?;
         let mut agent =
             AgentSession::create_with_parent_and_id(config, self.store.clone(), None, session_id)?;
-        anyhow::ensure!(
-            agent.host_task_execution_available(),
-            "workspace-write sandbox is unavailable on this host"
-        );
         agent.configure_host_task_tools();
         self.register_worker(agent, false, Some(resources))
     }
@@ -1434,14 +1430,10 @@ impl SessionManager {
         trusted: bool,
     ) -> Result<(SessionStartConfig, WorkspaceSessionResources)> {
         let mut runtime = self.workspace_run_config(workspace);
-        runtime.sandbox_mode = Some(vanora_core::permissions::SandboxMode::WorkspaceWrite);
-        runtime.approval_policy = Some(vanora_core::permissions::ApprovalPolicy::Granular(
-            vanora_protocol::GranularApprovalPolicy {
-                rules: true,
-                ..Default::default()
-            },
-        ));
-        runtime.auto_review = Some(false);
+        runtime.append_system_prompt.push(
+            "Use the verified private checkout for this Host task. Tools that search parent directories can select another project. Check the directory they resolve before running project commands or relying on their results, and keep project changes in the private checkout."
+                .to_owned(),
+        );
         let resources = self
             .workspace_resource_options
             .load_for_host_task(workspace, trusted)

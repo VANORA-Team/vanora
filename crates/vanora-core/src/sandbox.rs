@@ -618,10 +618,13 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             for session in &sessions {
                 session.cancel();
             }
-            futures_util::future::join_all(
-                sessions.iter().map(|session| session.wait_for_worker()),
-            )
-            .await;
+            let (local, _) = tokio::join!(
+                self.local.settle_sessions(),
+                futures_util::future::join_all(
+                    sessions.iter().map(|session| session.wait_for_worker()),
+                ),
+            );
+            local?;
             anyhow::ensure!(
                 sessions.iter().all(|session| session.is_finished()),
                 "a Host task process did not terminate before the checkout was captured"

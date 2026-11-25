@@ -360,6 +360,32 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         }
     }
 
+    fn settle_sessions(&self) -> ToolCommandFuture<'_, ()> {
+        Box::pin(async move {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            for session in &sessions {
+                session.terminate_process_tree();
+            }
+            let exited = futures_util::future::join_all(
+                sessions
+                    .iter()
+                    .map(|session| wait_for_session_termination(session, Duration::from_secs(1))),
+            )
+            .await;
+            anyhow::ensure!(
+                exited.into_iter().all(|exited| exited),
+                "a local Host task process did not terminate before the checkout was captured"
+            );
+            Ok(())
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         request: ToolCommandRequest,
@@ -1428,7 +1454,7 @@ async fn wait_for_session_output(session: &LocalCommandSession, wait: Duration) 
     let _ = timeout(wait, notified).await;
 }
 
-async fn wait_for_session_termination(session: &LocalCommandSession, wait: Duration) {
+async fn wait_for_session_termination(session: &LocalCommandSession, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
         let notified = session.notify.notified();
@@ -1437,11 +1463,11 @@ async fn wait_for_session_termination(session: &LocalCommandSession, wait: Durat
         {
             let state = session.state.lock().await;
             if state.exit_code.is_some() && state.readers_remaining == 0 {
-                return;
+                return true;
             }
         }
         if timeout_at(deadline, notified).await.is_err() {
-            return;
+            return false;
         }
     }
 }
@@ -1777,6 +1803,31 @@ mod tests {
         let _ = executor.terminate_session(&id).await;
         assert!(text.contains('€'), "decoded output was {text:?}");
         assert!(!text.contains('\u{fffd}'), "decoded output was {text:?}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settling_local_process_sessions_waits_for_exit() -> Result<()> {
+        let executor = LocalToolCommandExecutor::default();
+        let directory = tempfile::tempdir()?;
+        let process = executor
+            .start_session(ToolCommandSessionStart {
+                command: "exec sleep 10".to_owned(),
+                working_directory: executor.working_directory(directory.path()).await?,
+                initial_wait: Duration::ZERO,
+                timeout: Some(Duration::from_secs(10)),
+                tty: false,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        assert_eq!(process.status, ToolCommandSessionStatus::Running);
+        executor.settle_sessions().await?;
+        let settled = executor.read_session(&process.id, Duration::ZERO).await?;
+        assert!(matches!(
+            settled.status,
+            ToolCommandSessionStatus::Exited { .. }
+        ));
         Ok(())
     }
 

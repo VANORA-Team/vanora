@@ -1978,21 +1978,20 @@ async fn authorize_current(
 
     let permission_call = PermissionCall::new(&call.name, &call.input);
     let mut boundary = permission_boundary(call, permissions);
-    if let Some(checkout) = &permissions.host_task_checkout {
-        if boundary == Boundary::OutsideSandbox
-            && classify_tool(&call.name, &call.input) == ToolCapability::FileWrite
-            && let Some(path) = call.input.get("path").and_then(Value::as_str)
-            && task_path_within_checkout(root, checkout, path)
+    if boundary == Boundary::OutsideSandbox
+        && let Some(checkout) = &permissions.host_task_checkout
+        && classify_tool(&call.name, &call.input) == ToolCapability::FileWrite
+    {
+        if !call
+            .input
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| task_path_within_checkout(root, checkout, path))
         {
-            // File tools still verify the canonical path against the checkout before writing.
-            boundary = Boundary::InsideSandbox;
+            bail!("Host task file writes must stay within the task workspace");
         }
-        if matches!(
-            boundary,
-            Boundary::OutsideSandbox | Boundary::SandboxUnavailable
-        ) {
-            bail!("Host task commands and file writes must stay within the task workspace");
-        }
+        // File tools verify the canonical path against the checkout before writing.
+        boundary = Boundary::InsideSandbox;
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
@@ -4299,38 +4298,37 @@ mod tool_alignment_tests {
     }
 
     #[tokio::test]
-    async fn delegated_tasks_cannot_widen_shell_or_file_scope_through_an_ask_rule() -> Result<()> {
+    async fn delegated_tasks_follow_the_host_command_policy() -> Result<()> {
         let rules = PermissionRules::from_value(&json!({
             "ask": ["Bash(echo reviewed:*)", "Write"]
         }))?;
         let mut permissions = SessionPermissions::from_axes(
-            crate::permissions::PermissionAxes::new(
-                crate::permissions::SandboxMode::WorkspaceWrite,
-                crate::permissions::ApprovalPolicy::Granular(
-                    vanora_protocol::GranularApprovalPolicy {
-                        rules: true,
-                        ..Default::default()
-                    },
-                ),
-            ),
+            PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
             rules,
             true,
         );
-        permissions.host_task_checkout = Some(PathBuf::from("workspace"));
+        let directory = tempfile::tempdir()?;
+        let checkout = directory.path().join("checkout");
+        permissions.host_task_checkout = Some(checkout.clone());
         assert!(!permissions.tool_file_access().read_outside);
         assert!(!permissions.tool_file_access().write_outside);
         let mut allowed = HashSet::new();
         let cancellation = CancellationToken::new();
-        for call in [
-            review_call(),
-            tool_call(
-                "write",
-                json!({"path": "../original", "content": "outside"}),
+        for (call, sandbox_active, reason) in [
+            (review_call(), true, "permission rule"),
+            (
+                tool_call(
+                    "process",
+                    json!({"action": "start", "command": "echo ready"}),
+                ),
+                false,
+                "no sandbox is available",
             ),
         ] {
+            permissions.sandbox_active = sandbox_active;
             let error = authorize(
                 &call,
-                Path::new("workspace"),
+                &checkout,
                 &mut permissions,
                 None,
                 &mut allowed,
@@ -4339,13 +4337,61 @@ mod tool_alignment_tests {
             )
             .await
             .err()
-            .context("unconfined tool was authorized")?;
-            assert!(
-                error
-                    .to_string()
-                    .contains("must stay within the task workspace")
-            );
+            .context("command ran without approval")?;
+            assert!(error.to_string().contains("requires permission"), "{error}");
+
+            let (client, mut receiver) = InteractionClient::channel();
+            let responder = tokio::spawn(async move {
+                let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                    panic!("expected the host's command approval");
+                };
+                let InteractionKind::Permission { reason: actual, .. } = request.kind() else {
+                    panic!("expected a permission prompt");
+                };
+                assert!(
+                    actual
+                        .as_ref()
+                        .is_some_and(|actual| actual.contains(reason))
+                );
+                request.respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowOnce,
+                ))
+            });
+            let authorization = authorize(
+                &call,
+                &checkout,
+                &mut permissions,
+                Some(&client),
+                &mut allowed,
+                &cancellation,
+                None,
+            )
+            .await;
+            drop(client);
+            responder.await??;
+            authorization?;
         }
+
+        let error = authorize(
+            &tool_call(
+                "write",
+                json!({"path": "../original", "content": "outside"}),
+            ),
+            &checkout,
+            &mut permissions,
+            None,
+            &mut allowed,
+            &cancellation,
+            None,
+        )
+        .await
+        .err()
+        .context("outside file write was authorized")?;
+        assert!(
+            error
+                .to_string()
+                .contains("must stay within the task workspace")
+        );
         Ok(())
     }
 

@@ -2,7 +2,6 @@
 //! plan/goal state, and the system prompt and sandbox executor it runs with.
 
 use super::*;
-use std::collections::HashSet;
 
 /// A headless conversation runtime. Frontends own presentation and send prompts
 /// through this object; conversation state remains in the shared core.
@@ -210,38 +209,11 @@ pub(crate) fn rebuild_command_executor_for_session(
         permission.sandbox_active = command_executor.confinement().is_sandboxed();
         return sandbox_mode;
     }
-    let executor = build_session_command_executor(tool_dir, host_task_checkout, sandbox_mode);
+    let executor = build_command_executor(host_task_checkout.unwrap_or(tool_dir), sandbox_mode);
     command_executor.reset_sessions();
     *command_executor = executor;
     permission.sandbox_active = command_executor.confinement().is_sandboxed();
     sandbox_mode
-}
-
-pub(crate) const HOST_TASK_FILE_TOOLS_ONLY: bool = cfg!(any(windows, target_os = "macos"));
-
-fn build_session_command_executor(
-    tool_dir: &Path,
-    host_task_checkout: Option<&Path>,
-    sandbox_mode: SandboxMode,
-) -> Arc<dyn ToolCommandExecutor> {
-    if HOST_TASK_FILE_TOOLS_ONLY && host_task_checkout.is_some() {
-        // Windows can reuse a containing grant, and macOS lacks a command backend.
-        return Arc::new(FileOnlyTaskExecutor);
-    }
-    build_command_executor(host_task_checkout.unwrap_or(tool_dir), sandbox_mode)
-}
-
-struct FileOnlyTaskExecutor;
-
-impl ToolCommandExecutor for FileOnlyTaskExecutor {
-    fn execute(
-        &self,
-        _request: crate::tool_command::ToolCommandRequest,
-    ) -> crate::tool_command::ToolCommandFuture<'_, crate::tool_command::ToolCommandOutput> {
-        Box::pin(async {
-            anyhow::bail!("this Host cannot confine native commands to a task checkout")
-        })
-    }
 }
 
 pub(crate) struct SessionToolRuntime {
@@ -265,7 +237,7 @@ impl SessionToolRuntime {
             PermissionRules::load_user()?
         };
         let command_executor =
-            build_session_command_executor(tool_dir, host_task_checkout, axes.sandbox_mode);
+            build_command_executor(host_task_checkout.unwrap_or(tool_dir), axes.sandbox_mode);
         let mut permissions = SessionPermissions::from_axes(
             axes,
             rules,
@@ -1175,7 +1147,7 @@ impl AgentSession {
         self.invalidate_context_usage();
     }
 
-    /// Keep a delegated run's tools in its private checkout.
+    /// Select the tools available to a delegated run.
     pub fn configure_host_task_tools(&mut self) {
         self.permission
             .host_task_checkout
@@ -1183,28 +1155,22 @@ impl AgentSession {
         self.sync_command_executor();
         self.tool_workspace.disable_lsp();
         self.subagent_catalog.clear();
-        let mut tools: HashSet<String> =
-            ["read", "grep", "find", "ls", "edit", "write", "ask", "todo"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-        if !HOST_TASK_FILE_TOOLS_ONLY {
-            tools.extend(["bash".to_owned(), "process".to_owned()]);
-        }
-        self.set_tool_allowlist(tools);
+        self.set_tool_allowlist(
+            [
+                "read", "grep", "find", "ls", "edit", "write", "ask", "todo", "bash", "process",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
     }
 
-    /// Delegated file tools work on hosts without a suitable command sandbox.
-    pub fn host_task_execution_available(&self) -> bool {
-        HOST_TASK_FILE_TOOLS_ONLY || self.sandbox_active()
-    }
-
-    /// Whether the session is executing a confined delegated task.
+    /// Whether the session is executing a delegated Host task.
     pub fn is_host_task(&self) -> bool {
         self.permission.host_task_checkout.is_some()
     }
 
-    /// Stop completed Host task command sessions before returning file changes.
+    /// Stop persistent Host task command sessions before returning file changes.
     pub async fn settle_host_task_processes(&self) -> Result<()> {
         self.command_executor.settle_sessions().await
     }

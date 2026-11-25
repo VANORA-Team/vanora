@@ -219,14 +219,12 @@ expected and verified versions, status, summary and review availability. The
 task workspace is kept at `.vanora/host-tasks/<id>/checkout` under the selected
 project directory.
 
-The task tab receives tool approvals. Trusted tasks can read project
-instructions from their private copy. Task sessions disable plugins, MCP and
-LSP processes, which run outside the task command sandbox.
-
-Built-in file tools operate within the private copy. On Linux, the task shell
-requires a workspace-write sandbox. Windows and macOS Cores offer built-in
-file tools for delegated tasks. Native task commands on those platforms require
-a sandbox backend that can enforce the task copy's write boundary.
+The destination Core applies its configured command, sandbox and approval
+policy to task sessions. The task tab receives any tool approvals that policy
+requires. Built-in file tools operate within the verified private copy, and
+commands start in the selected directory within that copy. Trusted tasks can
+read the project instructions and permission rules included in the copy. Task
+sessions disable plugins, MCP and LSP processes.
 
 Host-authorized API clients can inspect a destination fingerprint with
 `GET /v2/host-task-version?workspace=...` and the source session's workspace

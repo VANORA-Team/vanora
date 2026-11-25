@@ -145,14 +145,8 @@ mod session_initialization_tests {
         let tools = session.tool_allowlist.as_ref().context("task tools")?;
         assert!(tools.contains("read"));
         assert!(tools.contains("write"));
-        assert_eq!(
-            tools.contains("bash"),
-            !crate::session::HOST_TASK_FILE_TOOLS_ONLY
-        );
-        assert_eq!(
-            tools.contains("process"),
-            !crate::session::HOST_TASK_FILE_TOOLS_ONLY
-        );
+        assert!(tools.contains("bash"));
+        assert!(tools.contains("process"));
         Ok(())
     }
 

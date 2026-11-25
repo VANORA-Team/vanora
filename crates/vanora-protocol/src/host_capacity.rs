@@ -18,7 +18,7 @@ pub struct HostCapacity {
     pub available_disk_bytes: Option<u64>,
     /// Absent when the platform's GPU inventory is unavailable.
     pub gpus: Option<Vec<HostGpu>>,
-    /// This Core's delegated tasks are limited to built-in file tools.
+    /// Older Cores may limit delegated tasks to built-in file tools.
     #[serde(default)]
     pub file_only_host_tasks: bool,
     pub tasks: Option<HostTaskLoad>,
