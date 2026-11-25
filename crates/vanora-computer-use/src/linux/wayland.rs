@@ -1,0 +1,594 @@
+//! Wayland capture and input through user-approved XDG Desktop Portal sessions.
+
+mod portal;
+
+use std::{
+    io::{Cursor, Read},
+    os::fd::OwnedFd,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use tokio::runtime::{Builder, Runtime};
+use vanora_protocol::computer_use::{Access, Delivery, ErrorCode, Failure, Grant, Scope};
+use zbus::Connection;
+
+use self::portal::{Notification, Session};
+use super::x11::keyboard::{char_keysym, keysym};
+use crate::{
+    Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Modifier, Point,
+    Target, TargetKind,
+};
+
+const DISPLAY: &str = "wayland-portal-display";
+const WINDOW: &str = "wayland-portal-window";
+const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) struct WaylandBackend {
+    runtime: Runtime,
+    connection: Connection,
+    session: Option<Session>,
+    frame: Option<Geometry>,
+    revision: u64,
+    held_buttons: Vec<i32>,
+    held_keys: Vec<i32>,
+}
+
+impl WaylandBackend {
+    pub(super) fn connect() -> Result<Self> {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let connection = runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), Connection::session()).await
+            })
+            .context("Wayland portal session bus timed out")?
+            .context("connect to the Wayland portal session bus")?;
+        Ok(Self {
+            runtime,
+            connection,
+            session: None,
+            frame: None,
+            revision: 0,
+            held_buttons: Vec::new(),
+            held_keys: Vec::new(),
+        })
+    }
+
+    fn scope(grant: &Grant) -> Result<TargetKind> {
+        match &grant.scope {
+            Scope::Display { target_id } if target_id == DISPLAY => Ok(TargetKind::Display),
+            Scope::Target { target_id }
+                if target_id == WINDOW && grant.access == Access::Observe =>
+            {
+                Ok(TargetKind::Window)
+            }
+            Scope::TestDesktop => bail!("a Wayland portal requires interactive desktop consent"),
+            _ => bail!("the Wayland portal requires an explicit display grant to control input"),
+        }
+    }
+
+    fn session(&self, target: &Target) -> Result<&Session> {
+        self.session
+            .as_ref()
+            .filter(|session| target == &candidate(session.kind))
+            .context("Wayland target is outside the current portal session")
+    }
+
+    fn notify(&self, event: Notification) -> Result<()> {
+        let session = self
+            .session
+            .as_ref()
+            .context("Wayland portal session is closed")?;
+        self.runtime
+            .block_on(session.notify(&self.connection, event))
+    }
+
+    fn motion(&self, geometry: Geometry, point: Point) -> Result<()> {
+        let session = self
+            .session
+            .as_ref()
+            .context("Wayland portal session is closed")?;
+        let size = session
+            .logical_size
+            .context("Wayland portal did not report input coordinates")?;
+        let (x, y) = portal_coordinates(geometry, size, point)?;
+        self.notify(Notification::Motion { x, y })
+    }
+
+    fn button(&mut self, code: i32, pressed: bool) -> Result<()> {
+        if pressed && !self.held_buttons.contains(&code) {
+            self.held_buttons.push(code);
+        }
+        self.notify(Notification::Button { code, pressed })?;
+        if !pressed {
+            self.held_buttons.retain(|held| *held != code);
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, symbol: i32, pressed: bool) -> Result<()> {
+        if pressed && !self.held_keys.contains(&symbol) {
+            self.held_keys.push(symbol);
+        }
+        self.notify(Notification::Key { symbol, pressed })?;
+        if !pressed {
+            self.held_keys.retain(|held| *held != symbol);
+        }
+        Ok(())
+    }
+
+    fn press(
+        &mut self,
+        symbol: i32,
+        modifiers: &[i32],
+        duration: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let keys = || modifiers.iter().copied().chain(std::iter::once(symbol));
+        for key in keys() {
+            check_cancelled(cancelled)?;
+            self.key(key, true)?;
+        }
+        wait(duration, cancelled)?;
+        for key in keys().rev() {
+            self.key(key, false)?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, geometry: Geometry, input: &Input, cancelled: &AtomicBool) -> Result<()> {
+        match input {
+            Input::Move { point } => self.motion(geometry, *point),
+            Input::Click {
+                point,
+                button,
+                count,
+            } => {
+                self.motion(geometry, *point)?;
+                let button = match button {
+                    Button::Left => 0x110,
+                    Button::Right => 0x111,
+                    Button::Middle => 0x112,
+                };
+                for _ in 0..*count {
+                    check_cancelled(cancelled)?;
+                    self.button(button, true)?;
+                    self.button(button, false)?;
+                }
+                Ok(())
+            }
+            Input::Drag { path } => {
+                let (first, rest) = path.split_first().context("Wayland drag path is empty")?;
+                self.motion(geometry, *first)?;
+                self.button(0x110, true)?;
+                for point in rest {
+                    wait(Duration::from_millis(8), cancelled)?;
+                    self.motion(geometry, *point)?;
+                }
+                self.button(0x110, false)
+            }
+            Input::Scroll {
+                point,
+                delta_x,
+                delta_y,
+            } => {
+                self.motion(geometry, *point)?;
+                for (axis, steps) in [(0, *delta_y), (1, *delta_x)] {
+                    if steps != 0 {
+                        check_cancelled(cancelled)?;
+                        self.notify(Notification::Scroll { axis, steps })?;
+                    }
+                }
+                Ok(())
+            }
+            Input::Keypress {
+                key,
+                modifiers,
+                hold_ms,
+            } => {
+                let symbol = keysym(key).ok_or_else(|| {
+                    input_error(
+                        ErrorCode::CapabilityUnavailable,
+                        Delivery::NotSent,
+                        "unknown Wayland logical key",
+                    )
+                })? as i32;
+                let mut mapped = Vec::with_capacity(modifiers.len());
+                for modifier in modifiers {
+                    let code = match modifier {
+                        Modifier::Ctrl => 0xffe3,
+                        Modifier::Shift => 0xffe1,
+                        Modifier::Alt => 0xffe9,
+                        Modifier::Meta => 0xffeb,
+                    };
+                    if code != symbol && !mapped.contains(&code) {
+                        mapped.push(code);
+                    }
+                }
+                self.press(
+                    symbol,
+                    &mapped,
+                    Duration::from_millis(u64::from(*hold_ms)),
+                    cancelled,
+                )
+            }
+            Input::Type { text } => {
+                if text.chars().any(char::is_control) {
+                    return Err(input_error(
+                        ErrorCode::InvalidRequest,
+                        Delivery::NotSent,
+                        "literal text contains a control character",
+                    ));
+                }
+                for character in text.chars() {
+                    self.press(
+                        char_keysym(character) as i32,
+                        &[],
+                        Duration::ZERO,
+                        cancelled,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn release_held(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for button in self.held_buttons.clone().into_iter().rev() {
+            if let Err(error) = self.button(button, false) {
+                result = Err(error);
+            }
+        }
+        for symbol in self.held_keys.clone().into_iter().rev() {
+            if let Err(error) = self.key(symbol, false) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+}
+
+impl Backend for WaylandBackend {
+    fn targets(&mut self) -> Result<Vec<Target>> {
+        if let Some(session) = &self.session {
+            return Ok(vec![candidate(session.kind)]);
+        }
+        let sources = self
+            .runtime
+            .block_on(portal::available_sources(&self.connection))?;
+        Ok([TargetKind::Display, TargetKind::Window]
+            .into_iter()
+            .filter(|kind| sources & portal::source_bit(*kind) != 0)
+            .map(candidate)
+            .collect())
+    }
+
+    fn authorize(&mut self, grant: &Grant, cancelled: &AtomicBool) -> Result<()> {
+        let kind = Self::scope(grant)?;
+        let source = self.runtime.block_on(Session::start(
+            &self.connection,
+            kind,
+            grant.access == Access::Control,
+            cancelled,
+        ))?;
+        self.session = Some(source);
+        Ok(())
+    }
+
+    fn capture(&mut self, target: &Target) -> Result<Capture> {
+        let session = self.session(target)?;
+        let fd = self.runtime.block_on(session.stream_fd(&self.connection))?;
+        let image = pipewire_frame(fd, session)?;
+        let (width, height) = image.dimensions();
+        if self
+            .frame
+            .is_none_or(|old| (old.width, old.height) != (width, height))
+        {
+            self.revision += 1;
+        }
+        let geometry = Geometry {
+            x: 0,
+            y: 0,
+            width,
+            height,
+            revision: self.revision,
+        };
+        self.frame = Some(geometry);
+        Ok(Capture { image, geometry })
+    }
+
+    fn perform(
+        &mut self,
+        target: &Target,
+        geometry: Geometry,
+        input: &Input,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        if self.session(target).is_err() || self.frame != Some(geometry) {
+            return Err(input_error(
+                ErrorCode::TargetChanged,
+                Delivery::NotSent,
+                "Wayland portal target or frame changed",
+            ));
+        }
+        let capabilities = self.capabilities();
+        let allowed = match input {
+            Input::Move { .. }
+            | Input::Click { .. }
+            | Input::Drag { .. }
+            | Input::Scroll { .. } => capabilities.pointer,
+            Input::Keypress { .. } => capabilities.keyboard,
+            Input::Type { .. } => capabilities.text,
+        };
+        if !allowed {
+            return Err(input_error(
+                ErrorCode::CapabilityUnavailable,
+                Delivery::NotSent,
+                "Wayland portal did not grant this input device",
+            ));
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(input_error(
+                ErrorCode::Cancelled,
+                Delivery::NotSent,
+                "Wayland input was cancelled",
+            ));
+        }
+        let result = self.send(geometry, input, cancelled);
+        if result.is_err() {
+            let _ = self.release_held();
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(input_error(
+                ErrorCode::Cancelled,
+                Delivery::Unknown,
+                "Wayland input was cancelled",
+            ));
+        }
+        result
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.session
+            .as_ref()
+            .map_or_else(Capabilities::default, Session::capabilities)
+    }
+
+    fn release(&mut self) -> Result<()> {
+        self.release_held()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        let released = self.release_held();
+        self.frame = None;
+        if let Some(session) = self.session.take() {
+            let closed = self.runtime.block_on(session.close(&self.connection));
+            self.held_buttons.clear();
+            self.held_keys.clear();
+            released.and(closed)
+        } else {
+            released
+        }
+    }
+}
+
+impl Drop for WaylandBackend {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn candidate(kind: TargetKind) -> Target {
+    let (id, title) = match kind {
+        TargetKind::Display => (DISPLAY, "Choose a display in the Wayland portal"),
+        TargetKind::Window => (WINDOW, "Choose a window in the Wayland portal"),
+    };
+    Target {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        kind,
+    }
+}
+
+fn portal_coordinates(geometry: Geometry, logical: (u32, u32), point: Point) -> Result<(f64, f64)> {
+    ensure!(
+        point.x < geometry.width && point.y < geometry.height && logical.0 != 0 && logical.1 != 0,
+        "Wayland pointer is outside the shared stream"
+    );
+    Ok((
+        f64::from(point.x) * f64::from(logical.0) / f64::from(geometry.width),
+        f64::from(point.y) * f64::from(logical.1) / f64::from(geometry.height),
+    ))
+}
+
+fn pipewire_frame(fd: OwnedFd, session: &Session) -> Result<RgbaImage> {
+    // Passing the authorized PipeWire socket as stdin keeps all other PipeWire
+    // nodes outside the scope of the GStreamer process.
+    let node = match session.serial {
+        Some(serial) => format!("target-object={serial}"),
+        None => format!("path={}", session.node),
+    };
+    let mut child = Command::new("gst-launch-1.0")
+        .args([
+            "-q",
+            "pipewiresrc",
+            "fd=0",
+            &node,
+            "num-buffers=1",
+            "keepalive-time=250",
+            "!",
+            "videoconvert",
+            "!",
+            "video/x-raw,format=RGBA",
+            "!",
+            "pngenc",
+            "snapshot=true",
+            "!",
+            "fdsink",
+            "fd=1",
+        ])
+        .stdin(Stdio::from(fd))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start GStreamer for the authorized Wayland PipeWire stream")?;
+    let stream = child.stdout.take().expect("GStreamer stdout was piped");
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = send.send(read_frame_png(stream));
+    });
+    let received = receive
+        .recv_timeout(CAPTURE_TIMEOUT)
+        .context("Wayland PipeWire capture timed out");
+    let _ = child.kill();
+    let _ = child.wait();
+    let bytes = received??;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader
+        .decode()
+        .context("decode the Wayland PipeWire frame")?
+        .into_rgba8())
+}
+
+fn read_frame_png(mut stream: impl Read) -> Result<Vec<u8>> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let mut frame = vec![0; SIGNATURE.len()];
+    stream
+        .read_exact(&mut frame)
+        .context("GStreamer returned no Wayland image, verify the PipeWire and PNG plugins")?;
+    ensure!(
+        frame == SIGNATURE,
+        "GStreamer returned a non-PNG Wayland frame"
+    );
+
+    // Read through the PNG's final chunk. A PipeWire stream may remain
+    // connected while GStreamer is trying to shut down the pipeline.
+    loop {
+        let mut header = [0; 8];
+        stream
+            .read_exact(&mut header)
+            .context("incomplete Wayland PNG header")?;
+        let payload = u32::from_be_bytes(header[..4].try_into()?);
+        let chunk_size = u64::from(payload) + 12;
+        ensure!(
+            frame.len() as u64 + chunk_size <= MAX_CAPTURE_BYTES,
+            "Wayland image exceeds the capture limit"
+        );
+        frame.extend_from_slice(&header);
+        let start = frame.len();
+        frame.resize(start + payload as usize + 4, 0);
+        stream
+            .read_exact(&mut frame[start..])
+            .context("incomplete Wayland PNG chunk")?;
+        if &header[4..] == b"IEND" {
+            ensure!(payload == 0, "Wayland PNG has an invalid final chunk");
+            return Ok(frame);
+        }
+    }
+}
+
+fn input_error(code: ErrorCode, delivery: Delivery, text: &str) -> anyhow::Error {
+    BackendInputFailure {
+        error: Failure::new(code, text),
+        delivery,
+    }
+    .into()
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(anyhow!("Wayland input was cancelled"));
+    }
+    Ok(())
+}
+
+fn wait(duration: Duration, cancelled: &AtomicBool) -> Result<()> {
+    let deadline = Instant::now() + duration;
+    loop {
+        check_cancelled(cancelled)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageEncoder, codecs::png::PngEncoder};
+
+    #[test]
+    fn maps_pixels_into_the_wayland_streams_own_logical_coordinates() {
+        let frame = Geometry {
+            x: 0,
+            y: 0,
+            width: 2880,
+            height: 1800,
+            revision: 1,
+        };
+        assert_eq!(
+            portal_coordinates(frame, (1440, 900), Point { x: 2000, y: 1100 }).unwrap(),
+            (1000.0, 550.0)
+        );
+        assert!(portal_coordinates(frame, (1440, 900), Point { x: 2880, y: 0 }).is_err());
+    }
+
+    #[test]
+    fn display_global_input_requires_explicit_display_grant() {
+        let mut grant = Grant {
+            desktop_session_id: "test".to_owned(),
+            scope: Scope::Target {
+                target_id: WINDOW.to_owned(),
+            },
+            access: Access::Observe,
+            max_image_width: 100,
+            max_image_height: 100,
+        };
+        assert_eq!(WaylandBackend::scope(&grant).unwrap(), TargetKind::Window);
+        grant.access = Access::Control;
+        assert!(WaylandBackend::scope(&grant).is_err());
+        grant.scope = Scope::Display {
+            target_id: DISPLAY.to_owned(),
+        };
+        assert_eq!(WaylandBackend::scope(&grant).unwrap(), TargetKind::Display);
+    }
+
+    #[test]
+    fn reads_one_pipewire_frame_without_waiting_for_stream_end() {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(&[1, 2, 3, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let mut stream = bytes.as_slice().chain(std::io::repeat(0));
+        assert_eq!(read_frame_png(&mut stream).unwrap(), bytes);
+    }
+
+    #[test]
+    fn pipewire_frame_rejects_unbounded_png_chunks() {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(u32::MAX.to_be_bytes());
+        bytes.extend(b"IDAT");
+        assert!(
+            read_frame_png(bytes.as_slice())
+                .unwrap_err()
+                .to_string()
+                .contains("capture limit")
+        );
+    }
+}
