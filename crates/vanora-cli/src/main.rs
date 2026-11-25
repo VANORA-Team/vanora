@@ -27,6 +27,7 @@ use vanora_core::{
     search_session_history,
 };
 
+mod computer_use;
 mod json_events;
 mod relay;
 mod remote_control;
@@ -654,6 +655,12 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
 
 async fn run_cli() -> Result<ExitCode> {
     let argv = env::args_os().collect::<Vec<_>>();
+    if argv
+        .get(1)
+        .is_some_and(|argument| argument == "computer-use")
+    {
+        return computer_use::run(argv.into_iter().skip(1));
+    }
     if argv
         .get(1)
         .is_some_and(|argument| argument == "workspace-trust")

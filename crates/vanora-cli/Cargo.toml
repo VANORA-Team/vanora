@@ -44,6 +44,7 @@ agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanor
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
+fs2.workspace = true
 gethostname.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
@@ -55,6 +56,7 @@ sha2.workspace = true
 tempfile.workspace = true
 url.workspace = true
 vanora-core = { path = "../vanora-core", default-features = false }
+vanora-computer-use = { path = "../vanora-computer-use" }
 vanora-im = { path = "../vanora-im" }
 vanora-protocol = { path = "../vanora-protocol" }
 vanora-server = { path = "../vanora-server" }
