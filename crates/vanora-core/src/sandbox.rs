@@ -501,7 +501,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
     fn start_session_with_desktop<'a>(
         &'a self,
         request: ToolCommandSessionStart,
-        desktop: Option<&'a DesktopLaunch>,
+        desktop: Option<(&'a DesktopLaunch, &'a crate::CancellationToken)>,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         if desktop.is_none() {
             return self.start_session(request);

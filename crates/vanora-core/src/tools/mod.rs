@@ -961,22 +961,7 @@ where
         )
         .await
         {
-            Ok(result) => {
-                if let Some((_, _, cancellation)) = desktop_launch
-                    && let Some(details) = &result.details
-                    && details["status"] == "running"
-                    && let Some(id) = details["sessionId"].as_str()
-                {
-                    let id = id.to_owned();
-                    let cancellation = cancellation.clone();
-                    let executor = Arc::clone(command_executor);
-                    tokio::spawn(async move {
-                        cancellation.cancelled().await;
-                        let _ = executor.terminate_session(&id).await;
-                    });
-                }
-                finalize_tool_result(result)
-            }
+            Ok(result) => finalize_tool_result(result),
             Err(error) => error_result(format!("tool error: {error:#}")),
         };
     }

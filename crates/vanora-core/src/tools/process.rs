@@ -122,7 +122,7 @@ pub(super) async fn run_process_with_desktop(
                     timeout,
                     tty,
                     sandbox_permissions,
-                }, desktop.map(|(launch, _)| launch)) => result?,
+                }, desktop) => result?,
             };
             if cancellation.is_cancelled() || desktop.is_some_and(|(_, lease)| lease.is_cancelled())
             {

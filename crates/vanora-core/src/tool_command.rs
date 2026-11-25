@@ -26,7 +26,9 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
-use crate::{queue::BackgroundInputSender, tool_fs::ToolPath, tool_shell::tool_shell};
+use crate::{
+    CancellationToken, queue::BackgroundInputSender, tool_fs::ToolPath, tool_shell::tool_shell,
+};
 
 #[cfg(windows)]
 use windows_job::CommandJob;
@@ -283,11 +285,13 @@ pub trait ToolCommandExecutor: Send + Sync {
 
     /// Start a process on a preauthorized graphical test desktop. Custom
     /// executors must opt in explicitly because the application and helper must
-    /// share a display and login session.
+    /// share a display and login session. The executor must terminate processes
+    /// it launched for the desktop when the grant is cancelled, even after the
+    /// shell that started them exits.
     fn start_session_with_desktop<'a>(
         &'a self,
         request: ToolCommandSessionStart,
-        desktop: Option<&'a DesktopLaunch>,
+        desktop: Option<(&'a DesktopLaunch, &'a CancellationToken)>,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         if desktop.is_none() {
             return self.start_session(request);
@@ -463,7 +467,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     fn start_session_with_desktop<'a>(
         &'a self,
         request: ToolCommandSessionStart,
-        desktop: Option<&'a DesktopLaunch>,
+        desktop: Option<(&'a DesktopLaunch, &'a CancellationToken)>,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async move {
             if request.tty {
@@ -484,10 +488,13 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
                 let id = format!("cmd-{}-{sequence}", std::process::id());
                 let mut command = shell_command(&request.command);
-                if let Some(DesktopLaunch::X11 {
-                    display,
-                    xauthority,
-                }) = desktop
+                if let Some((
+                    DesktopLaunch::X11 {
+                        display,
+                        xauthority,
+                    },
+                    _,
+                )) = desktop
                 {
                     command
                         .env("DISPLAY", display)
@@ -520,7 +527,12 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .context("capture persistent command standard error")?;
                 let (terminate, terminate_rx) = mpsc::unbounded_channel();
                 let session = Arc::new(LocalCommandSession::new(
-                    stdin, terminate, process_id, job, sequence,
+                    stdin,
+                    terminate,
+                    process_id,
+                    job,
+                    sequence,
+                    desktop.map(|(_, lease)| DesktopLifetime::new(lease, process_id)),
                 ));
                 sessions.insert(id.clone(), Arc::clone(&session));
                 (id, session, stdout, stderr, child, terminate_rx)
@@ -529,6 +541,8 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             spawn_reader(stdout, Arc::clone(&session), OutputStream::Stdout);
             spawn_reader(stderr, Arc::clone(&session), OutputStream::Stderr);
             spawn_child_waiter(child, Arc::clone(&session), terminate_rx);
+            #[cfg(not(unix))]
+            watch_desktop_lease(&session);
             let mut start_guard = StartedSessionGuard::new(
                 id.clone(),
                 Arc::clone(&session),
@@ -654,7 +668,7 @@ impl LocalToolCommandExecutor {
     async fn start_pty_session(
         &self,
         request: ToolCommandSessionStart,
-        desktop: Option<&DesktopLaunch>,
+        desktop: Option<(&DesktopLaunch, &CancellationToken)>,
     ) -> Result<ToolCommandSessionSnapshot> {
         let (id, session, reader, child) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -674,10 +688,13 @@ impl LocalToolCommandExecutor {
                 .openpty(PtySize::default())
                 .context("open a pseudoterminal")?;
             let mut command = pty_command(&request.command);
-            if let Some(DesktopLaunch::X11 {
-                display,
-                xauthority,
-            }) = desktop
+            if let Some((
+                DesktopLaunch::X11 {
+                    display,
+                    xauthority,
+                },
+                _,
+            )) = desktop
             {
                 command.env("DISPLAY", display);
                 command.env("XAUTHORITY", xauthority);
@@ -705,6 +722,7 @@ impl LocalToolCommandExecutor {
                 process_id,
                 job,
                 sequence,
+                desktop.map(|(_, lease)| DesktopLifetime::new(lease, process_id)),
             ));
             sessions.insert(id.clone(), Arc::clone(&session));
             (id, session, reader, child)
@@ -712,6 +730,8 @@ impl LocalToolCommandExecutor {
 
         spawn_pty_reader(reader, Arc::clone(&session));
         spawn_pty_child_waiter(child, Arc::clone(&session));
+        #[cfg(not(unix))]
+        watch_desktop_lease(&session);
         let mut start_guard =
             StartedSessionGuard::new(id.clone(), Arc::clone(&session), Arc::clone(&self.sessions));
 
@@ -739,7 +759,7 @@ impl LocalToolCommandExecutor {
 /// final status once.
 fn prune_sessions(sessions: &mut HashMap<String, Arc<LocalCommandSession>>, keep: Option<&str>) {
     sessions.retain(|id, session| {
-        if keep == Some(id.as_str()) {
+        if keep == Some(id.as_str()) || session.has_desktop_processes() {
             return true;
         }
         match session.state.try_lock() {
@@ -760,6 +780,9 @@ fn evict_exited_sessions(sessions: &mut HashMap<String, Arc<LocalCommandSession>
     let mut exited = sessions
         .iter()
         .filter_map(|(id, session)| {
+            if session.has_desktop_processes() {
+                return None;
+            }
             let state = session.state.try_lock().ok()?;
             state
                 .exit_code
@@ -861,6 +884,80 @@ struct LocalCommandSession {
     /// and its process ID can name another process.
     exited: AtomicBool,
     sequence: u64,
+    desktop: Option<DesktopLifetime>,
+}
+
+struct DesktopLifetime {
+    lease: CancellationToken,
+    stop: CancellationToken,
+    released: AtomicBool,
+    #[cfg(unix)]
+    group: StdMutex<Option<u32>>,
+}
+
+impl DesktopLifetime {
+    fn new(lease: &CancellationToken, process_id: Option<u32>) -> Self {
+        #[cfg(not(unix))]
+        let _ = process_id;
+        Self {
+            lease: lease.clone(),
+            stop: CancellationToken::new(),
+            released: AtomicBool::new(false),
+            #[cfg(unix)]
+            group: StdMutex::new(process_id),
+        }
+    }
+
+    async fn end_requested(&self) {
+        tokio::select! {
+            () = self.lease.cancelled() => {},
+            () = self.stop.cancelled() => {},
+        }
+    }
+
+    #[cfg(unix)]
+    fn end_group(&self) {
+        let mut group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = group.take() {
+            terminate_process_tree(id);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct DesktopGroupGuard(Arc<LocalCommandSession>);
+
+#[cfg(unix)]
+impl Drop for DesktopGroupGuard {
+    fn drop(&mut self) {
+        self.0.desktop.as_ref().unwrap().end_group();
+    }
+}
+
+struct WaitableChild<T> {
+    // Drop the process-group guard before the child can be reaped.
+    #[cfg(unix)]
+    _group: Option<DesktopGroupGuard>,
+    child: T,
+}
+
+impl<T> WaitableChild<T> {
+    fn new(child: T, session: &Arc<LocalCommandSession>) -> Self {
+        #[cfg(not(unix))]
+        let _ = session;
+        Self {
+            #[cfg(unix)]
+            _group: session
+                .desktop
+                .as_ref()
+                .map(|_| DesktopGroupGuard(Arc::clone(session))),
+            child,
+        }
+    }
+
+    fn child(&mut self) -> &mut T {
+        &mut self.child
+    }
 }
 
 struct LocalCommandSessionState {
@@ -897,6 +994,7 @@ impl LocalCommandSession {
         process_id: Option<u32>,
         job: Option<CommandJob>,
         sequence: u64,
+        desktop: Option<DesktopLifetime>,
     ) -> Self {
         Self {
             stdin: Mutex::new(Some(stdin)),
@@ -921,6 +1019,7 @@ impl LocalCommandSession {
             job,
             exited: AtomicBool::new(false),
             sequence,
+            desktop,
         }
     }
 
@@ -931,6 +1030,7 @@ impl LocalCommandSession {
         process_id: Option<u32>,
         job: Option<CommandJob>,
         sequence: u64,
+        desktop: Option<DesktopLifetime>,
     ) -> Self {
         Self {
             stdin: Mutex::new(None),
@@ -956,10 +1056,44 @@ impl LocalCommandSession {
             job,
             exited: AtomicBool::new(false),
             sequence,
+            desktop,
+        }
+    }
+
+    fn has_desktop_processes(&self) -> bool {
+        self.desktop
+            .as_ref()
+            .is_some_and(|scope| !scope.released.load(Ordering::Acquire))
+    }
+
+    fn release_desktop_processes(&self) {
+        if let Some(scope) = &self.desktop {
+            scope.released.store(true, Ordering::Release);
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn record_exit(&self, exit_code: Option<i32>) {
+        let mut state = self.state.lock().await;
+        if state.exit_code.is_none() {
+            state.exit_code = Some(exit_code);
+            state.exit_observed_at = Some(Instant::now());
+            drop(state);
+            self.notify.notify_waiters();
         }
     }
 
     fn terminate_process_tree(&self) {
+        if let Some(desktop) = &self.desktop {
+            #[cfg(unix)]
+            {
+                desktop.end_group();
+                desktop.stop.cancel();
+                return;
+            }
+            #[cfg(not(unix))]
+            desktop.stop.cancel();
+        }
         if self.job.as_ref().is_some_and(CommandJob::terminate) {
             return;
         }
@@ -1135,19 +1269,22 @@ async fn reply_to_cursor_queries(session: &LocalCommandSession, count: usize) {
 }
 
 fn spawn_pty_child_waiter(
-    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
     session: Arc<LocalCommandSession>,
 ) {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let waiter_session = Arc::clone(&session);
-    tokio::task::spawn_blocking(move || {
-        let status = child.wait();
-        // Before `child`, and with it the process handle, is dropped.
-        waiter_session.exited.store(true, Ordering::Release);
-        let _ = sender.send(status);
-    });
+    let mut child = WaitableChild::new(child, &session);
     tokio::spawn(async move {
-        let Ok(status) = receiver.await else {
+        #[cfg(unix)]
+        retain_desktop_group(&session, true).await;
+        let waiter_session = Arc::clone(&session);
+        let Ok(status) = tokio::task::spawn_blocking(move || {
+            let status = child.child().wait();
+            // Before `child`, and with it the process handle, is dropped.
+            waiter_session.exited.store(true, Ordering::Release);
+            status
+        })
+        .await
+        else {
             return;
         };
         let exit_code = status.ok().and_then(|status| {
@@ -1157,11 +1294,9 @@ fn spawn_pty_child_waiter(
                 .then(|| i32::try_from(status.exit_code()).ok())
                 .flatten()
         });
-        let mut state = session.state.lock().await;
-        state.exit_code = Some(exit_code);
-        state.exit_observed_at = Some(Instant::now());
-        drop(state);
-        session.notify.notify_waiters();
+        session.record_exit(exit_code).await;
+        #[cfg(unix)]
+        session.release_desktop_processes();
         // ConPTY keeps its output pipe open until the pseudoconsole closes,
         // so the reader would never see the end of an exited command and the
         // session would never be pruned. Close it once the last output had
@@ -1183,29 +1318,114 @@ fn spawn_pty_child_waiter(
 }
 
 fn spawn_child_waiter(
-    mut child: Child,
+    child: Child,
     session: Arc<LocalCommandSession>,
     mut terminate_rx: mpsc::UnboundedReceiver<()>,
 ) {
+    let mut child = WaitableChild::new(child, &session);
     tokio::spawn(async move {
+        #[cfg(unix)]
+        retain_desktop_group(&session, false).await;
         let status = loop {
             tokio::select! {
-                status = child.wait() => break status,
+                status = child.child().wait() => break status,
                 signal = terminate_rx.recv() => {
                     if signal.is_some() {
-                        terminate_child_tree(&mut child);
+                        terminate_child_tree(child.child());
                     }
                 }
             }
         };
         // Before `child`, and with it the process handle, is dropped.
         session.exited.store(true, Ordering::Release);
-        let mut state = session.state.lock().await;
-        state.exit_code = Some(status.ok().and_then(exit_code_from_status));
-        state.exit_observed_at = Some(Instant::now());
-        drop(state);
-        session.notify.notify_waiters();
+        session
+            .record_exit(status.ok().and_then(exit_code_from_status))
+            .await;
+        #[cfg(unix)]
+        session.release_desktop_processes();
     });
+}
+
+#[cfg(unix)]
+async fn retain_desktop_group(session: &LocalCommandSession, tty: bool) {
+    use rustix::{
+        io::Errno,
+        process::{Pid, WaitId, WaitIdOptions, waitid},
+    };
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let Some(desktop) = &session.desktop else {
+        return;
+    };
+    let Some(pid) = session
+        .process_id
+        .and_then(|raw| Pid::from_raw(i32::try_from(raw).ok()?))
+    else {
+        return;
+    };
+    let mut exits = signal(SignalKind::child()).ok();
+    let end = desktop.end_requested();
+    tokio::pin!(end);
+    // A GUI process can outlive its launcher and close both output pipes.
+    // Observe the launcher status without reaping it. Its PID reserves the
+    // process group until we terminate the desktop lease's descendants.
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        ) {
+            Ok(Some(status)) => {
+                let code = status.exit_status().or_else(|| {
+                    if tty {
+                        None
+                    } else {
+                        status.terminating_signal().map(|signal| 128 + signal)
+                    }
+                });
+                session.record_exit(code).await;
+                end.await;
+                break;
+            }
+            Ok(None) => {}
+            Err(Errno::INTR) => continue,
+            Err(_) => {
+                // Without a waitable launcher there is no owned group to signal.
+                desktop
+                    .group
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                return;
+            }
+        }
+        tokio::select! {
+            biased;
+            () = &mut end => break,
+            () = async {
+                if let Some(exits) = &mut exits {
+                    exits.recv().await;
+                } else {
+                    tokio::time::sleep(POST_EXIT_OUTPUT_IDLE).await;
+                }
+            } => {},
+        }
+    }
+    desktop.end_group();
+}
+
+#[cfg(not(unix))]
+fn watch_desktop_lease(session: &Arc<LocalCommandSession>) {
+    if session.desktop.is_some() {
+        let session = Arc::clone(session);
+        tokio::spawn(async move {
+            let desktop = session.desktop.as_ref().unwrap();
+            desktop.end_requested().await;
+            if desktop.lease.is_cancelled() {
+                session.terminate_process_tree();
+            }
+            session.release_desktop_processes();
+        });
+    }
 }
 
 struct CollectedChildOutput {
@@ -1520,7 +1740,10 @@ async fn wait_for_session_termination(session: &LocalCommandSession, wait: Durat
         notified.as_mut().enable();
         {
             let state = session.state.lock().await;
-            if state.exit_code.is_some() && state.readers_remaining == 0 {
+            if state.exit_code.is_some()
+                && state.readers_remaining == 0
+                && !session.has_desktop_processes()
+            {
                 return true;
             }
         }
@@ -1886,6 +2109,83 @@ mod tests {
             settled.status,
             ToolCommandSessionStatus::Exited { .. }
         ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn revoking_desktop_kills_descendants_after_the_launcher_exits() -> Result<()> {
+        let executor = LocalToolCommandExecutor::default();
+        let directory = tempfile::tempdir()?;
+        let working_directory = executor.working_directory(directory.path()).await?;
+        let desktop = DesktopLaunch::X11 {
+            display: ":91".to_owned(),
+            xauthority: directory.path().join("Xauthority"),
+        };
+        let lease = CancellationToken::new();
+        let mut snapshot = executor
+            .start_session_with_desktop(
+                ToolCommandSessionStart {
+                    command: "sleep 15 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\""
+                        .to_owned(),
+                    working_directory: working_directory.clone(),
+                    initial_wait: Duration::ZERO,
+                    timeout: None,
+                    tty: false,
+                    sandbox_permissions: SandboxPermissions::UseDefault,
+                },
+                Some((&desktop, &lease)),
+            )
+            .await?;
+        let id = snapshot.id.clone();
+        let mut output = snapshot.combined_output_text.take().unwrap_or_default();
+        timeout(Duration::from_secs(3), async {
+            while snapshot.status == ToolCommandSessionStatus::Running {
+                snapshot = executor.read_session(&id, POST_EXIT_OUTPUT_IDLE).await?;
+                output.push_str(snapshot.combined_output_text.as_deref().unwrap_or_default());
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        assert_eq!(
+            snapshot.status,
+            ToolCommandSessionStatus::Exited { exit_code: Some(0) }
+        );
+        let pid = output.trim().parse::<u32>()?;
+        let descendant_running = || -> Result<bool> {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(status) => Ok(!status
+                    .rsplit_once(')')
+                    .context("parse process status")?
+                    .1
+                    .starts_with(" Z ")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        };
+        assert!(descendant_running()?);
+
+        // Another command prunes exited sessions with drained pipes. Desktop
+        // cleanup must still own the launcher and its descendants afterward.
+        executor
+            .start_session(ToolCommandSessionStart {
+                command: "exit 0".to_owned(),
+                working_directory,
+                initial_wait: Duration::ZERO,
+                timeout: None,
+                tty: false,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        assert!(descendant_running()?);
+        lease.cancel();
+        timeout(Duration::from_secs(3), async {
+            while descendant_running()? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
         Ok(())
     }
 
