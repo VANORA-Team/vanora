@@ -44,6 +44,12 @@ permission settings, confinement, and escalation scope. The frontend shows
 the words to be approved. Compound commands and explicit ask rules keep
 their usual approval behavior.
 
+An approval holds the tool call that requested it. Other calls in the same
+parallel batch can run while the prompt is open if they are already authorized.
+Approvals are handled one at a time so a new session or prefix grant can cover
+later calls in the batch. The model receives results in call order and starts
+its next response once the batch finishes.
+
 Session approvals expire when effective permissions change, plan mode is
 entered or left, or the workspace or command executor is replaced. Reapplying
 the same permissions keeps approvals. Resuming a saved session starts with a

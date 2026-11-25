@@ -3038,9 +3038,9 @@ fn image_resize_options<'a>(
     }
 }
 
-/// Prepare a batch of independent tools, execute authorized calls concurrently,
-/// forward streaming output as it arrives, then append results in provider call
-/// order. MCP transport calls serialize on their server's client lock.
+/// Execute independent tools as they clear authorization and forward streaming
+/// output as it arrives. Append results in provider call order. MCP transport
+/// calls serialize on their server's client lock.
 #[allow(clippy::too_many_arguments)]
 async fn execute_parallel_tool_batch<P, F>(
     calls: &[ToolCall],
@@ -3065,10 +3065,7 @@ where
     P: FnMut(&Message) -> Result<()> + ?Sized,
     F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
-    let mut outcomes = (0..calls.len())
-        .map(|_| None)
-        .collect::<Vec<Option<(tools::ToolResult, Option<u64>)>>>();
-
+    let mut prepared = Vec::with_capacity(calls.len());
     for call in calls {
         sink(AgentEvent::ToolCallStart {
             id: call.id.clone(),
@@ -3076,184 +3073,128 @@ where
             input: call.input.clone(),
             arguments_error: call.arguments_error.clone(),
         })?;
-    }
-
-    let mut authorized = Vec::new();
-    let mut cancelled_before_dispatch = false;
-    for (index, call) in calls.iter().enumerate() {
         let error = if !request_tool_names.contains(&call.name) {
             Some(format!("Tool \"{}\" not found", call.name))
         } else {
             call.arguments_error_message()
         };
-        if let Some(content) = error {
-            let result = tools::finalize_tool_result(tools::ToolResult::text(content, true));
-            sink(AgentEvent::ToolCallEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                content: result.content.clone(),
-                is_error: true,
-                details: result.details.clone(),
-                duration_ms: None,
-            })?;
-            outcomes[index] = Some((result, None));
-            continue;
-        }
-
-        let authorization = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => None,
-            result = tools::authorize(
-                call,
-                tool_dir,
-                permissions,
-                interaction,
-                session_allowed_tools,
-                cancellation,
-                reviewer,
-            ) => Some(result),
-        };
-        match authorization {
+        prepared.push(match error {
+            Some(error) => Err(error),
             None => {
-                cancelled_before_dispatch = true;
-                break;
+                tools::authorize_without_wait(call, tool_dir, permissions, session_allowed_tools)
+                    .map_err(|error| format!("tool permission error: {error:#}"))
             }
-            Some(Ok(authorized_call)) => authorized.push((index, authorized_call)),
-            Some(Err(error)) => {
-                let content = format!("tool permission error: {error:#}");
-                let result = tools::finalize_tool_result(tools::ToolResult::text(content, true));
-                sink(AgentEvent::ToolCallEnd {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    content: result.content.clone(),
-                    is_error: true,
-                    details: result.details.clone(),
-                    duration_ms: None,
-                })?;
-                outcomes[index] = Some((result, None));
-            }
-        }
+        });
     }
 
-    if cancelled_before_dispatch {
-        for (index, call) in calls.iter().enumerate() {
-            if outcomes[index].is_some() {
-                continue;
-            }
-            let result = tools::finalize_tool_result(tools::ToolResult::text(
-                "tool was not executed because the agent was cancelled".to_owned(),
-                true,
-            ));
-            sink(AgentEvent::ToolCallEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                content: result.content.clone(),
-                is_error: true,
-                details: result.details.clone(),
-                duration_ms: None,
-            })?;
-            outcomes[index] = Some((result, None));
-        }
-    } else {
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut running = FuturesUnordered::new();
-        for (index, authorized_call) in authorized {
-            let event_tx = event_tx.clone();
-            let task_cancellation = cancellation.clone();
-            running.push(async move {
-                let call = authorized_call.call();
-                let started_at = Instant::now();
-                let mut emit_event = |event| {
-                    event_tx
-                        .send(event)
-                        .map_err(|_| anyhow::anyhow!("agent event receiver closed"))
-                };
-                let settles_before_cancel = settles_before_cancel(call);
-                let (result, interrupted) = if settles_before_cancel {
-                    (
-                        tools::execute_parallel_tool(
-                            authorized_call,
-                            tool_dir,
-                            tool_workspace,
-                            command_executor,
-                            interaction,
-                            queue,
-                            mcp,
-                            &task_cancellation,
-                            model_image_resize,
-                            &mut emit_event,
-                        )
-                        .await,
-                        false,
-                    )
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = task_cancellation.cancelled() => (
-                            tools::finalize_tool_result(tools::ToolResult::text(
-                                "tool execution interrupted by cancellation; side effects may have completed".to_owned(),
-                                true,
-                            )),
-                            true,
-                        ),
-                        result = tools::execute_parallel_tool(
-                            authorized_call,
-                            tool_dir,
-                            tool_workspace,
-                            command_executor,
-                            interaction,
-                            queue,
-                            mcp,
-                            &task_cancellation,
-                            model_image_resize,
-                            &mut emit_event,
-                        ) => (result, false),
+    // Calls still waiting for authorization take turns so each sees any session
+    // or prefix grants from earlier approvals. Ready calls skip this lock.
+    let pending_approvals = tokio::sync::Mutex::new((permissions, session_allowed_tools));
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut running = FuturesUnordered::new();
+    for (index, (call, prepared)) in calls.iter().zip(prepared).enumerate() {
+        let event_tx = event_tx.clone();
+        let pending_approvals = &pending_approvals;
+        running.push(async move {
+            let authorization = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    Err("tool was not executed because the agent was cancelled".to_owned())
+                }
+                result = async {
+                    match prepared? {
+                        Some(authorized) => Ok(authorized),
+                        None => {
+                            let mut state = pending_approvals.lock().await;
+                            let (permissions, grants) = &mut *state;
+                            tools::authorize(
+                                call,
+                                tool_dir,
+                                permissions,
+                                interaction,
+                                grants,
+                                cancellation,
+                                reviewer,
+                            )
+                            .await
+                            .map_err(|error| format!("tool permission error: {error:#}"))
+                        }
                     }
-                };
-                let duration_ms = started_at
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
-                (index, result, duration_ms, interrupted)
-            });
-        }
-        drop(event_tx);
+                } => result,
+            };
+            let authorized = match authorization {
+                Ok(authorized) => authorized,
+                Err(error) => {
+                    let result = tools::finalize_tool_result(tools::ToolResult::text(error, true));
+                    return (index, result, None);
+                }
+            };
 
-        let mut event_channel_open = true;
-        while !running.is_empty() {
-            tokio::select! {
-                event = event_rx.recv(), if event_channel_open => match event {
-                    Some(event) => sink(event)?,
-                    None => event_channel_open = false,
-                },
-                completed = running.next() => {
-                    if let Some((index, result, duration_ms, interrupted)) = completed {
-                        while let Ok(event) = event_rx.try_recv() {
-                            sink(event)?;
-                        }
-                        let call = &calls[index];
-                        sink(AgentEvent::ToolCallEnd {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            content: result.content.clone(),
-                            is_error: result.is_error,
-                            details: result.details.clone(),
-                            duration_ms: Some(duration_ms),
-                        })?;
-                        outcomes[index] = Some((result, Some(duration_ms)));
-                        if interrupted {
-                            cancelled_before_dispatch = true;
-                        }
+            let started_at = Instant::now();
+            let mut emit_event = |event| {
+                event_tx
+                    .send(event)
+                    .map_err(|_| anyhow::anyhow!("agent event receiver closed"))
+            };
+            let result = tokio::select! {
+                biased;
+                _ = cancellation.cancelled(), if !settles_before_cancel(call) => {
+                    tools::finalize_tool_result(tools::ToolResult::text(
+                        "tool execution interrupted by cancellation; side effects may have completed".to_owned(),
+                        true,
+                    ))
+                }
+                result = tools::execute_parallel_tool(
+                    authorized,
+                    tool_dir,
+                    tool_workspace,
+                    command_executor,
+                    interaction,
+                    queue,
+                    mcp,
+                    cancellation,
+                    model_image_resize,
+                    &mut emit_event,
+                ) => result,
+            };
+            let duration_ms = started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            (index, result, Some(duration_ms))
+        });
+    }
+    drop(event_tx);
+
+    let mut outcomes = (0..calls.len()).map(|_| None).collect::<Vec<_>>();
+    let mut event_channel_open = true;
+    while !running.is_empty() {
+        tokio::select! {
+            event = event_rx.recv(), if event_channel_open => match event {
+                Some(event) => sink(event)?,
+                None => event_channel_open = false,
+            },
+            completed = running.next() => {
+                if let Some((index, result, duration_ms)) = completed {
+                    while let Ok(event) = event_rx.try_recv() {
+                        sink(event)?;
                     }
+                    let call = &calls[index];
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: result.content.clone(),
+                        is_error: result.is_error,
+                        details: result.details.clone(),
+                        duration_ms,
+                    })?;
+                    outcomes[index] = Some((result, duration_ms));
                 }
             }
         }
-        while let Ok(event) = event_rx.try_recv() {
-            sink(event)?;
-        }
+    }
+    while let Ok(event) = event_rx.try_recv() {
+        sink(event)?;
     }
 
-    let cancelled = cancelled_before_dispatch || cancellation.is_cancelled();
+    let cancelled = cancellation.is_cancelled();
     for (call, outcome) in calls.iter().zip(outcomes) {
         let (result, duration_ms) = outcome.context("parallel tool call has no outcome")?;
         let value = append_tool_result_message(
@@ -3275,6 +3216,110 @@ where
     }
 
     Ok(cancelled)
+}
+
+#[cfg(test)]
+mod parallel_tool_tests {
+    use super::*;
+    use crate::{
+        InteractionEvent, InteractionKind, InteractionResponse, LocalToolCommandExecutor,
+        PermissionDecision, PermissionPreset, PermissionRules,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn parallel_read_finishes_while_bash_waits_for_permission() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("fixture.txt"), "readable before approval").unwrap();
+        let workspace = ToolWorkspace::local(root).unwrap();
+        let mcp = McpClientManager::empty(root.to_owned());
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::empty(),
+            false,
+        );
+        let tool_names = HashSet::from(["bash".to_owned(), "read".to_owned()]);
+        let call = |id: &str, name: &str, input| ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input,
+            arguments_error: None,
+        };
+        let command = json!({
+            "command": "echo approved",
+            "sandboxPermissions": "require_escalated",
+            "justification": "Test the approval flow for an escalated command"
+        });
+        let calls = [
+            call("first", "bash", command.clone()),
+            call("read", "read", json!({"path": "fixture.txt"})),
+            call("last", "bash", command),
+        ];
+        let (interaction, mut receiver) = InteractionClient::channel();
+        let (events, mut event_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut grants = HashSet::new();
+        let mut messages = Vec::new();
+        let mut tool_results = Vec::new();
+        let cancellation = CancellationToken::new();
+        let mut persist = |_: &Message| Ok(());
+        let mut sink = |event| Ok(events.send(event)?);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let batch = execute_parallel_tool_batch(
+                &calls,
+                &tool_names,
+                root,
+                &workspace,
+                &executor,
+                &mcp,
+                &mut permissions,
+                None,
+                Some(&interaction),
+                None,
+                &mut grants,
+                &cancellation,
+                None,
+                &mut messages,
+                &mut tool_results,
+                &mut persist,
+                &mut sink,
+            );
+            let frontend = async {
+                let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                    panic!("expected a command approval request");
+                };
+                assert!(matches!(request.kind(), InteractionKind::Permission { tool_name, .. } if tool_name == "bash"));
+                loop {
+                    if let AgentEvent::ToolCallEnd { id, content, is_error, .. } = event_receiver.recv().await.unwrap() {
+                        assert_eq!(id, "read");
+                        assert!(!is_error, "{content}");
+                        assert!(content.contains("readable before approval"), "{content}");
+                        break;
+                    }
+                }
+                request.respond(InteractionResponse::Permission(PermissionDecision::AllowSession)).unwrap();
+            };
+            let (cancelled, ()) = tokio::join!(batch, frontend);
+            assert!(!cancelled.unwrap());
+        })
+        .await
+        .expect("the independent read or the session grant was blocked");
+
+        let results = messages
+            .iter()
+            .map(|message| match message {
+                Message::ToolResult { id, is_error, .. } => (id.as_str(), *is_error),
+                _ => panic!("expected a tool result"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results,
+            [("first", false), ("read", false), ("last", false)],
+            "{messages:?}"
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1917,8 +1917,7 @@ async fn dispatch_stateless(
 
 /// Proof that a tool call passed the permission boundary.
 ///
-/// Only [`authorize`] constructs this token, so both dispatch entry points
-/// require it before any tool can run.
+/// Both dispatch entry points require this token before any tool can run.
 pub(crate) struct AuthorizedCall {
     call: ToolCall,
     approval_lifetime: CancellationToken,
@@ -1926,6 +1925,14 @@ pub(crate) struct AuthorizedCall {
 }
 
 impl AuthorizedCall {
+    fn new(call: &ToolCall, permissions: &SessionPermissions) -> Self {
+        Self {
+            call: call.clone(),
+            approval_lifetime: permissions.approval_lifetime.clone(),
+            host_task: permissions.host_task_checkout.is_some(),
+        }
+    }
+
     pub(crate) fn call(&self) -> &ToolCall {
         &self.call
     }
@@ -1933,6 +1940,23 @@ impl AuthorizedCall {
     pub(crate) fn into_call(self) -> ToolCall {
         self.call
     }
+}
+
+/// Authorize calls that can proceed without a review or user decision.
+pub(crate) fn authorize_without_wait(
+    call: &ToolCall,
+    root: &Path,
+    permissions: &SessionPermissions,
+    session_allowed_tools: &HashSet<String>,
+) -> Result<Option<AuthorizedCall>> {
+    if permissions.approval_lifetime.is_cancelled() {
+        bail!("the session's permission settings changed");
+    }
+    Ok(
+        check_authorization(call, root, permissions, session_allowed_tools)?
+            .is_none()
+            .then(|| AuthorizedCall::new(call, permissions)),
+    )
 }
 
 pub(crate) async fn authorize(
@@ -1944,10 +1968,9 @@ pub(crate) async fn authorize(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<AuthorizedCall> {
-    let approval_lifetime = permissions.approval_lifetime.clone();
     tokio::select! {
         biased;
-        _ = approval_lifetime.cancelled() => bail!("the session's permission settings changed"),
+        _ = permissions.approval_lifetime.cancelled() => bail!("the session's permission settings changed"),
         result = authorize_current(
             call,
             root,
@@ -1958,11 +1981,7 @@ pub(crate) async fn authorize(
             reviewer,
         ) => result?,
     }
-    Ok(AuthorizedCall {
-        call: call.clone(),
-        approval_lifetime,
-        host_task: permissions.host_task_checkout.is_some(),
-    })
+    Ok(AuthorizedCall::new(call, permissions))
 }
 
 async fn authorize_current(
@@ -1974,6 +1993,45 @@ async fn authorize_current(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<()> {
+    let Some(pending) = check_authorization(call, root, permissions, session_allowed_tools)? else {
+        return Ok(());
+    };
+
+    if let (Some(boundary), Some(reviewer)) = (pending.review_boundary, reviewer) {
+        let permission_call = PermissionCall::new(&call.name, &call.input);
+        let request = ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
+        match reviewer.review(&request).await {
+            ReviewDecision::Allow => return Ok(()),
+            ReviewDecision::Ask => {}
+            ReviewDecision::Deny => bail!("automatic review denied the tool call"),
+        }
+    }
+
+    request_permission(
+        call,
+        interaction,
+        &pending.permission_key,
+        session_allowed_tools,
+        cancellation,
+        &pending.reason,
+        pending.prefix,
+    )
+    .await
+}
+
+struct PendingAuthorization {
+    permission_key: String,
+    reason: String,
+    prefix: Option<ProposedExecGrant>,
+    review_boundary: Option<Boundary>,
+}
+
+fn check_authorization(
+    call: &ToolCall,
+    root: &Path,
+    permissions: &SessionPermissions,
+    session_allowed_tools: &HashSet<String>,
+) -> Result<Option<PendingAuthorization>> {
     if call.input.get("sandboxPermissions").is_some()
         && matches!(call.name.as_str(), "bash" | "process")
     {
@@ -1987,7 +2045,7 @@ async fn authorize_current(
         if !permissions.plan.is_active() {
             bail!("exit_plan_mode is only available while plan mode is active");
         }
-        return Ok(());
+        return Ok(None);
     }
     // CodeMode gates every nested tool, model call, and store write with this
     // same permission state, so the outer script container itself is not a
@@ -2005,19 +2063,19 @@ async fn authorize_current(
             {
                 bail!("an ask rule matches this tool ({denial})");
             }
-            let key = session_permission_key(call, root, permissions, Boundary::InsideSandbox);
-            return request_permission(
-                call,
-                interaction,
-                &key,
-                session_allowed_tools,
-                cancellation,
-                "an ask rule matches this tool",
-                None,
-            )
-            .await;
+            return Ok(Some(PendingAuthorization {
+                permission_key: session_permission_key(
+                    call,
+                    root,
+                    permissions,
+                    Boundary::InsideSandbox,
+                ),
+                reason: "an ask rule matches this tool".to_owned(),
+                prefix: None,
+                review_boundary: None,
+            }));
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let permission_call = PermissionCall::new(&call.name, &call.input);
@@ -2039,7 +2097,7 @@ async fn authorize_current(
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
-        DecisionAction::Allow => return Ok(()),
+        DecisionAction::Allow => return Ok(None),
         DecisionAction::Deny => bail!("{}", decision.reason),
         DecisionAction::Ask | DecisionAction::Review => {}
     }
@@ -2055,32 +2113,17 @@ async fn authorize_current(
                 .as_ref()
                 .is_some_and(|scope| scope.is_granted(session_allowed_tools))
         {
-            return Ok(());
+            return Ok(None);
         }
         prefix = scope.and_then(|scope| scope.proposed_grant(&call.input));
     }
 
-    if decision.action == DecisionAction::Review
-        && let Some(reviewer) = reviewer
-    {
-        let request = ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
-        match reviewer.review(&request).await {
-            ReviewDecision::Allow => return Ok(()),
-            ReviewDecision::Ask => {}
-            ReviewDecision::Deny => bail!("automatic review denied the tool call"),
-        }
-    }
-
-    request_permission(
-        call,
-        interaction,
-        &permission_key,
-        session_allowed_tools,
-        cancellation,
-        &decision.reason,
+    Ok(Some(PendingAuthorization {
+        permission_key,
+        reason: decision.reason,
         prefix,
-    )
-    .await
+        review_boundary: (decision.action == DecisionAction::Review).then_some(boundary),
+    }))
 }
 
 struct ProposedExecGrant {
