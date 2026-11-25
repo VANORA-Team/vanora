@@ -733,11 +733,6 @@ pub(crate) fn fixed_color(spec: &str) -> Option<Color> {
     parse_okhsl(spec).ok().and_then(TerminalColor::cell_color)
 }
 
-/// Whether the active theme is drawn on a light background.
-pub(crate) fn is_light() -> bool {
-    manager_read().active.appearance == Appearance::Light
-}
-
 fn active_color(token: &str) -> TerminalColor {
     manager_read()
         .active

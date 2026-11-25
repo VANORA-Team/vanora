@@ -351,7 +351,7 @@ mod tests {
             "{rows:?}"
         );
         assert!(
-            rows[2].starts_with(" ▀█▄▄▀▀▀▀▀▄▄█▀"),
+            rows[2].starts_with(" ▀█▀▀▀▀▀▀▀▀▀█▀"),
             "the scrollback keeps Vix still, eyes open: {rows:?}"
         );
         assert_eq!(rows[3], "   ▀▀██▀██▀▀  ");

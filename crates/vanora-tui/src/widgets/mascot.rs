@@ -56,7 +56,7 @@ const FUR_RAMP: [&str; 4] = [
 ];
 /// The light muzzle: the dark theme's `text`.
 const MUZZLE: &str = "okhsl(234 3% 89%)";
-/// The dark eyes and nose on a light background: the dark theme's panel.
+/// The dark eyes and nose: the dark theme's panel.
 const INK: &str = "okhsl(250 16% 20%)";
 
 /// Vix's colours, worked out once from their OKHSL values.
@@ -233,36 +233,28 @@ fn pixels(pose: Pose) -> [[u8; COLUMNS]; ROWS * 2] {
 /// The colour of one pixel in text row `row`, or `None` for a hole the terminal's background
 /// shows through.
 ///
-/// Fur follows the ramp by its cell's place on the diagonal, the way the old mark was tinted, so
-/// both pixels of a cell share it and a cell of fur draws as one full block. The light parts and
-/// the dark ones trade places with the background: on a dark one the muzzle is drawn light and the
-/// eyes and nose are holes, as Vix was designed, and on a light one the muzzle is the hole and the
-/// eyes and nose are drawn dark, so the face keeps a light muzzle and dark eyes on either.
-fn pixel_color(pixel: u8, row: usize, column: usize, light: bool) -> Option<Color> {
+/// Fur follows the ramp by its cell's place on the diagonal. Paint the face in RGB so its
+/// pixels stay visible when the terminal background changes or is transparent.
+fn pixel_color(pixel: u8, row: usize, column: usize) -> Option<Color> {
     let palette = palette();
     match pixel {
         b'F' => {
             let step = (column + row * 2) * palette.fur.len() / (COLUMNS + ROWS);
             Some(palette.fur[step.min(palette.fur.len() - 1)])
         }
-        b'W' => (!light).then_some(palette.muzzle),
-        b'K' => light.then_some(palette.ink),
+        b'W' => Some(palette.muzzle),
+        b'K' => Some(palette.ink),
         _ => None,
     }
 }
 
 /// Text row `row` of half blocks from the pixel rows `upper` and `lower`: the upper pixel paints
 /// the foreground of `▀`, the lower one the background, and a cell with one pixel draws only it.
-fn half_block_row(
-    upper: &[u8; COLUMNS],
-    lower: &[u8; COLUMNS],
-    row: usize,
-    light: bool,
-) -> Vec<Span<'static>> {
+fn half_block_row(upper: &[u8; COLUMNS], lower: &[u8; COLUMNS], row: usize) -> Vec<Span<'static>> {
     (0..COLUMNS)
         .map(|column| {
-            let top = pixel_color(upper[column], row, column, light);
-            let bottom = pixel_color(lower[column], row, column, light);
+            let top = pixel_color(upper[column], row, column);
+            let bottom = pixel_color(lower[column], row, column);
             match (top, bottom) {
                 (None, None) => text::plain(" "),
                 (Some(top), None) => text::span(Style::new().fg(top), "▀"),
@@ -277,8 +269,7 @@ fn half_block_row(
 /// Vix in `pose`, one row of spans per text row, each `COLUMNS` wide.
 pub(crate) fn rows(pose: Pose) -> [Vec<Span<'static>>; ROWS] {
     let pixels = pixels(pose);
-    let light = theme::is_light();
-    std::array::from_fn(|row| half_block_row(&pixels[row * 2], &pixels[row * 2 + 1], row, light))
+    std::array::from_fn(|row| half_block_row(&pixels[row * 2], &pixels[row * 2 + 1], row))
 }
 
 /// Vix in `pose` as plain lines, for the tests and the previews.
@@ -304,7 +295,7 @@ mod tests {
             [
                 "█▄         ▄█",
                 "███▄▄▄▄▄▄▄███",
-                "▀█▄▄▀▀▀▀▀▄▄█▀",
+                "▀█▀▀▀▀▀▀▀▀▀█▀",
                 "  ▀▀██▀██▀▀  ",
             ]
         );
@@ -342,11 +333,15 @@ mod tests {
         assert_eq!(rows[1][12].style.fg, Some(palette.fur[3]));
         // Both pixels of a fur cell share its colour, so it draws as one full block.
         assert_eq!(rows[1][0].content, "█");
-        // On a dark background the eyes are holes over the fur, so the cell draws the fur alone,
-        // and the muzzle under the fur is drawn light.
-        assert_eq!(rows[2][2].content, "▄");
-        assert_eq!(rows[2][2].style.bg, None);
+        assert_eq!(rows[2][2].content, "▀");
+        assert_eq!(rows[2][2].style.fg, Some(palette.ink));
+        assert_eq!(rows[2][2].style.bg, Some(palette.fur[1]));
         assert_eq!(rows[2][4].style.bg, Some(palette.muzzle));
+        assert_eq!(rows[3][4].style.fg, Some(palette.muzzle));
+        assert_eq!(rows[3][6].style.fg, Some(palette.muzzle));
+        assert_eq!(rows[3][6].style.bg, Some(palette.ink));
+        assert_eq!(rows[3][11].content, " ");
+        assert_eq!(rows[3][11].style.bg, Some(Color::Reset));
     }
 
     #[test]
@@ -364,12 +359,12 @@ mod tests {
             eyes: Eyes::Left,
             ear_flick: false,
         });
-        assert_eq!(left[2], "▀▄▄█▀▀▀▀▄▄██▀");
+        assert_eq!(left[2], "▀▀▀█▀▀▀▀▀▀██▀");
         let right = art(Pose {
             eyes: Eyes::Right,
             ear_flick: false,
         });
-        assert_eq!(right[2], "▀██▄▄▀▀▀▀█▄▄▀");
+        assert_eq!(right[2], "▀██▀▀▀▀▀▀█▀▀▀");
         let flick = art(Pose {
             eyes: Eyes::Ahead,
             ear_flick: true,
