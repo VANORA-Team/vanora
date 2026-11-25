@@ -1859,6 +1859,40 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         *result,
     );
     drop(reservation);
+
+    open_new_tab(&mut tabs, &mut active, &mode, &event_tx, &mut next).await;
+    assert_eq!(tabs.len(), 3);
+    let expected_workspace =
+        vanora_core::workspace_trust::resolve_workspace(previous.path()).unwrap();
+    let draft = tabs.pop().unwrap();
+    assert_eq!(
+        draft.local_resources.as_ref().unwrap().directory,
+        expected_workspace
+    );
+
+    let mut last_tab = vec![draft];
+    let mut deferred = VecDeque::new();
+    assert!(
+        !close_tab_at(
+            0,
+            &mut last_tab,
+            &mut active,
+            &mode,
+            &event_tx,
+            &mut event_rx,
+            &mut deferred,
+            &mut next,
+        )
+        .await
+        .unwrap()
+    );
+    let replacement = last_tab.pop().unwrap();
+    assert_eq!(
+        replacement.local_resources.as_ref().unwrap().directory,
+        expected_workspace
+    );
+    shutdown_tab(replacement, &mut event_rx, &mut deferred).await;
+
     let closing = tabs.pop().unwrap();
     let worker = closing.worker.as_ref().unwrap().abort_handle();
     detach_tab(

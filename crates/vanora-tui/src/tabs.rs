@@ -72,6 +72,12 @@ pub(crate) struct NewTabParams {
 }
 
 impl Tab {
+    fn local_workspace(&self) -> Option<&Path> {
+        self.local_resources
+            .as_ref()
+            .map(|resources| resources.directory.as_path())
+    }
+
     pub(crate) fn branch_source_id(&self) -> Option<SessionId> {
         self.session_id.or_else(|| {
             self.remote_session_id
@@ -1223,19 +1229,25 @@ pub(crate) async fn open_new_tab(
             tab.app.status = RESUME_LOADING_STATUS.to_owned();
             remote.request_tab(RemoteTabTarget::New, tab, next_tab_id, event_tx);
         }
-        SessionMode::Local(_) => match mode.create_tab(*next_tab_id, event_tx.clone()).await {
-            Ok(tab) => {
-                tabs.push(tab);
-                *active_tab = tabs.len() - 1;
-                *next_tab_id += 1;
+        SessionMode::Local(_) => {
+            let workspace = tabs[*active_tab].local_workspace();
+            match mode
+                .create_tab(*next_tab_id, workspace, event_tx.clone())
+                .await
+            {
+                Ok(tab) => {
+                    tabs.push(tab);
+                    *active_tab = tabs.len() - 1;
+                    *next_tab_id += 1;
+                }
+                Err(error) => {
+                    tabs[*active_tab].app.status = format!(
+                        "Could not open session · {}",
+                        sanitize_terminal_text(&format!("{error:#}"))
+                    );
+                }
             }
-            Err(error) => {
-                tabs[*active_tab].app.status = format!(
-                    "Could not open session · {}",
-                    sanitize_terminal_text(&format!("{error:#}"))
-                );
-            }
-        },
+        }
     }
 }
 
@@ -1262,7 +1274,11 @@ pub(crate) async fn close_tab_at(
             detach_tab(tab, closing_local_sessions, event_rx, deferred_events);
             return Ok(true);
         }
-        match mode.create_tab(*next_tab_id, event_tx.clone()).await {
+        let workspace = tabs[*active_tab].local_workspace();
+        match mode
+            .create_tab(*next_tab_id, workspace, event_tx.clone())
+            .await
+        {
             Ok(replacement) => {
                 let old_tab = tabs.remove(*active_tab);
                 detach_tab(old_tab, closing_local_sessions, event_rx, deferred_events);

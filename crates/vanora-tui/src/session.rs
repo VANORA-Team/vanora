@@ -634,13 +634,13 @@ impl SessionMode {
     pub(crate) async fn create_tab(
         &self,
         id: usize,
+        local_workspace: Option<&Path>,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
         match self {
             Self::Local(local) => {
-                let settings = local
-                    .settings_for_workspace(&local.settings.tool_dir)
-                    .await?;
+                let workspace = local_workspace.unwrap_or(&local.settings.tool_dir);
+                let settings = local.settings_for_workspace(workspace).await?;
                 let mut tab = Tab::new(NewTabParams {
                     id,
                     session: settings.create_session()?,

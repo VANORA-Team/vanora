@@ -645,7 +645,7 @@ impl Hosts {
             }
             match self
                 .primary()
-                .create_tab(*next_tab_id, event_tx.clone())
+                .create_tab(*next_tab_id, None, event_tx.clone())
                 .await
             {
                 Ok(mut tab) => {
