@@ -115,3 +115,10 @@ cargo test -p vanora-core --lib --locked installed_desktop_helper_invokes_the_se
 ```
 
 On Linux, `cargo test -p vanora-computer-use --locked accessibility_runtime -- --ignored` verifies the X11 accessibility scope on a private Xvfb display and AT-SPI bus. The fixture requires `dbus-run-session`, the AT-SPI bus service, and Python 3 with D-Bus and GTK 3 bindings.
+
+On a dedicated Wayland desktop with GTK 4 and PyGObject, run the installed helper's first-input regression and select the fullscreen green fixture's display in the native portal chooser. Use the GNOME Activities overview to bring the chooser forward if the fixture covers it. Allow remote interaction, then let the test send the first drag. The fixture reports the actual start and end coordinates. A headless GNOME session without an existing pointer exercises virtual pointer creation.
+
+```sh
+VANORA_DESKTOP_SMOKE_BINARY=/path/to/install/vanora \
+  cargo test -p vanora-core --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture
+```

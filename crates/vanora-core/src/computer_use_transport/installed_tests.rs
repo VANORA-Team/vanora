@@ -19,16 +19,21 @@ use crate::CancellationToken;
 const MAX_WIDTH: u32 = 320;
 const MAX_HEIGHT: u32 = 240;
 
-fn installed_fixture() -> Result<(PathBuf, Vec<OsString>, String)> {
+fn installed_binary() -> Result<PathBuf> {
     let binary = env::var_os("VANORA_DESKTOP_SMOKE_BINARY")
         .map(PathBuf::from)
         .context("set VANORA_DESKTOP_SMOKE_BINARY to the absolute installed executable path")?;
-    let title = env::var("VANORA_DESKTOP_SMOKE_WINDOW")
-        .context("set VANORA_DESKTOP_SMOKE_WINDOW to the exact fixture window title")?;
     ensure!(
         binary.is_absolute(),
         "the installed binary path must be absolute"
     );
+    Ok(binary)
+}
+
+fn installed_fixture() -> Result<(PathBuf, Vec<OsString>, String)> {
+    let binary = installed_binary()?;
+    let title = env::var("VANORA_DESKTOP_SMOKE_WINDOW")
+        .context("set VANORA_DESKTOP_SMOKE_WINDOW to the exact fixture window title")?;
     ensure!(
         !title.is_empty(),
         "the fixture window title must be nonempty"
@@ -386,6 +391,150 @@ async fn installed_desktop_helper_invokes_the_selected_control() -> Result<()> {
             sleep(Duration::from_millis(100)).await;
         }
     }).await.context("the fixture did not show one invocation in its accessible label and PNG pixels")??;
+    stop(helper).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires installed Vanora, GTK4/PyGObject, and interactive portal consent on a dedicated Wayland desktop"]
+async fn installed_wayland_helper_drags_as_its_first_input() -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use vanora_protocol::computer_use::Point;
+
+    let binary = installed_binary()?;
+    ensure!(
+        env::var_os("WAYLAND_DISPLAY").is_some(),
+        "run on a dedicated Wayland desktop"
+    );
+    let mut fixture = Command::new("python3")
+        .args(["-c", include_str!("fixtures/wayland_drag.py")])
+        .env("GDK_BACKEND", "wayland")
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("launch GTK4 drag fixture")?;
+    let mut events = BufReader::new(fixture.stdout.take().context("GTK fixture stdout")?).lines();
+    let ready = timeout(Duration::from_secs(15), events.next_line())
+        .await
+        .context("wait for the GTK fixture to map")??;
+    ensure!(ready.as_deref() == Some("ready"), "GTK fixture did not map");
+
+    let token = CancellationToken::new();
+    let args = ["computer-use", "helper"].map(OsString::from);
+    let mut helper = Transport::start(&binary, &args, &token).await?;
+    let session_id = "installed-wayland-drag-smoke".to_owned();
+    let grant = Grant {
+        desktop_session_id: session_id.clone(),
+        scope: Scope::Display {
+            target_id: "wayland-portal-display".to_owned(),
+        },
+        access: Access::Control,
+        max_image_width: MAX_WIDTH,
+        max_image_height: MAX_HEIGHT,
+    };
+    eprintln!(
+        "Select the display with the green GTK fixture and allow remote interaction in the Wayland portal."
+    );
+    let opened = result(
+        helper
+            .request(HelperCommand::Open { grant }, &token)
+            .await?,
+    )?;
+    let Reply::Session {
+        session,
+        frame: Some(mut frame),
+    } = opened
+    else {
+        bail!("the Wayland helper did not capture the selected display");
+    };
+    ensure!(
+        session.capabilities.pointer,
+        "the Wayland portal did not grant pointer control"
+    );
+
+    let observe = Request::Observe {
+        desktop_session_id: session_id.clone(),
+        crop: None,
+    };
+    let frame = timeout(Duration::from_secs(10), async {
+        loop {
+            let image = pixels(&frame)?;
+            let (x, y) = (image.width() / 8, image.height() / 8);
+            let markers = [image.get_pixel(x, y), image.get_pixel(7 * x, 7 * y)];
+            if markers.iter().all(|pixel| {
+                pixel
+                    .0
+                    .iter()
+                    .zip([0x32, 0xa8, 0x76, 0xff])
+                    .all(|(actual, expected)| actual.abs_diff(expected) <= 4)
+            }) {
+                return Ok::<_, anyhow::Error>(frame);
+            }
+            sleep(Duration::from_millis(100)).await;
+            let Reply::Observation { frame: observed } =
+                result(helper.execute(observe.clone(), &token).await?)?
+            else {
+                bail!("expected a screenshot of the Wayland fixture");
+            };
+            frame = observed;
+        }
+    })
+    .await
+    .context("the captured display did not show the GTK fixture")??;
+
+    let point = |x, y| Point {
+        x: frame.width * x / 100,
+        y: frame.height * y / 100,
+    };
+    let first = point(20, 28);
+    let last = point(65, 58);
+    let drag = Request::Act {
+        desktop_session_id: session_id.clone(),
+        frame_id: frame.frame_id,
+        actions: vec![Action::Drag {
+            path: vec![first, point(30, 35), point(44, 44), last],
+        }],
+        observe_after: false,
+    };
+    // The first portal input must be the drag so it exercises virtual-pointer initialization.
+    let Reply::Act { result: action } = result(helper.execute(drag, &token).await?)? else {
+        bail!("expected a Wayland drag result");
+    };
+    assert_eq!(action.outcome, ActionOutcome::Completed, "{action:?}");
+    assert_eq!(action.delivery, Delivery::Sent);
+    let event = timeout(Duration::from_secs(5), events.next_line())
+        .await
+        .context("GTK did not receive the first drag")??
+        .context("GTK fixture exited before reporting a drag")?;
+    let [width, height, start_x, start_y, end_x, end_y]: [f64; 6] = serde_json::from_str(&event)?;
+    let expected = [
+        f64::from(first.x) * width / f64::from(frame.width),
+        f64::from(first.y) * height / f64::from(frame.height),
+        f64::from(last.x) * width / f64::from(frame.width),
+        f64::from(last.y) * height / f64::from(frame.height),
+    ];
+    let actual = [start_x, start_y, end_x, end_y];
+    ensure!(
+        actual
+            .into_iter()
+            .zip(expected)
+            .all(|(actual, expected)| (actual - expected).abs() <= 2.0),
+        "GTK drag coordinates {actual:?} differ from {expected:?}"
+    );
+    let closed = result(
+        helper
+            .execute(
+                Request::Close {
+                    desktop_session_id: session_id,
+                },
+                &token,
+            )
+            .await?,
+    )?;
+    ensure!(
+        matches!(closed, Reply::Session { session, frame: None } if session.state == SessionState::Closed)
+    );
     stop(helper).await
 }
 
