@@ -207,6 +207,7 @@ pub(crate) struct App {
     pub(crate) pending_image_source_bytes: usize,
     pub(crate) transcript: Transcript,
     pub(crate) status: String,
+    pub(crate) computer_use: crate::computer_use::ComputerUseUi,
     pub(crate) last_cache_hit_rate: Option<f64>,
     /// How fast the model writes, timed over the responses this tab streamed.
     pub(crate) token_speed: TokenSpeed,
@@ -599,6 +600,7 @@ impl App {
             prompt,
             transcript,
             status: String::new(),
+            computer_use: crate::computer_use::ComputerUseUi::default(),
             last_cache_hit_rate: None,
             token_speed: TokenSpeed::default(),
             plan_quota: None,

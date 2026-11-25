@@ -13,6 +13,14 @@ pub(crate) fn render_image_preview_with_width(
     image: &Value,
     width_cells: u32,
 ) -> Vec<Line<'static>> {
+    render_image_preview_with_bounds(image, width_cells, TOOL_IMAGE_THUMBNAIL_HEIGHT)
+}
+
+pub(crate) fn render_image_preview_with_bounds(
+    image: &Value,
+    width_cells: u32,
+    height_pixels: u32,
+) -> Vec<Line<'static>> {
     let Some(mime_type) = image
         .get("mimeType")
         .or_else(|| image.get("mime_type"))
@@ -47,7 +55,7 @@ pub(crate) fn render_image_preview_with_width(
         ));
     };
     let (source_width, source_height) = decoded.dimensions();
-    let thumbnail = decoded.thumbnail(width_cells.max(1), TOOL_IMAGE_THUMBNAIL_HEIGHT);
+    let thumbnail = decoded.thumbnail(width_cells.max(1), height_pixels.max(1));
     let mut lines = vec![plain_row(format!(
         "Image preview · {safe_mime_type} · {source_width}×{source_height}"
     ))];

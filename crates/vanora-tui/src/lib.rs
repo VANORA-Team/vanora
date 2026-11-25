@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod commands;
+mod computer_use;
 mod conversation;
 mod draw;
 mod events;

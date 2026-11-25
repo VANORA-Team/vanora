@@ -693,6 +693,17 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         OptionalSettings(handle_tui_plan_command),
     )
     .arguments(Values(&["on", "off", "status", "set"])),
+    Command::new(
+        "computer",
+        "Show Computer Use status, preview, or stop desktop control",
+        "[status|preview|stop]",
+        Session(|ctx, prompt, arguments| {
+            let tab = &mut ctx.tabs[ctx.active_tab];
+            crate::computer_use::command(&mut tab.app, tab.id, ctx.event_tx, prompt, arguments)
+        }),
+    )
+    .arguments(Values(&["status", "preview", "stop"]))
+    .suggest_during(Both),
     Command::new("quit", "Quit Vanora", "", Immediate(|| Action::Quit)).suggest_during(Both),
     Command::new(
         "reload",

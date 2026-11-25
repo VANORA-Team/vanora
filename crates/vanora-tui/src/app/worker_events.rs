@@ -21,6 +21,7 @@ impl App {
 
     pub(crate) fn handle_worker_event(&mut self, event: UiEvent) {
         match event {
+            UiEvent::ComputerUsePreviewChanged => {}
             UiEvent::HistorySearchReady => {
                 if let Some(browser) = &mut self.history_search {
                     browser.update();

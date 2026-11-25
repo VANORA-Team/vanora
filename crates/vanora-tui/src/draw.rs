@@ -773,6 +773,9 @@ pub(crate) fn draw(
     if crate::trust_prompt::draw_workspace_dialog(app, frame) {
         return DrawnRows::default();
     }
+    if crate::computer_use::draw(app, frame) {
+        return DrawnRows::default();
+    }
     if let Some(browser) = &app.history_search {
         // The search is the tab's page: the tab strip stays above it, so the tabs a picked match
         // opened are a press or a tab key away.

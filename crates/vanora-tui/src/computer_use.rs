@@ -1,0 +1,419 @@
+//! Live desktop controls and a preview kept outside the transcript.
+
+use std::{cell::RefCell, time::Duration};
+
+use anyhow::{Context, Result, bail};
+use ratatui::{Frame, text::Line, widgets::Paragraph};
+use serde_json::Value;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::{Instant, timeout, timeout_at},
+};
+use vanora_client::RemoteServerClient;
+use vanora_core::ComputerUseControl;
+use vanora_protocol::{
+    ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW, RpcOutputRecord,
+    computer_use::{Access, Preview, SessionInfo, SessionState},
+};
+
+use crate::{
+    App, RunState, UiEvent, clear_submitted_command, sanitize_single_line,
+    transcript::render_image_preview_with_bounds,
+};
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_REQUEST_ID: &str = "computer-use-control";
+
+#[derive(Clone)]
+enum Endpoint {
+    Local(ComputerUseControl),
+    Remote {
+        client: RemoteServerClient,
+        session_id: String,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct ComputerUseUi {
+    endpoint: Option<Endpoint>,
+    preview: Option<PreviewView>,
+}
+
+struct PreviewView {
+    latest: watch::Receiver<Option<Preview>>,
+    task: JoinHandle<()>,
+    thumbnail: RefCell<Option<Thumbnail>>,
+}
+
+struct Thumbnail {
+    session_id: String,
+    frame_id: String,
+    width: u16,
+    height: u16,
+    rows: Vec<Line<'static>>,
+}
+
+impl Drop for PreviewView {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ComputerUseUi {
+    pub(crate) fn local(control: ComputerUseControl) -> Self {
+        Self {
+            endpoint: Some(Endpoint::Local(control)),
+            preview: None,
+        }
+    }
+
+    pub(crate) fn remote(client: RemoteServerClient, session_id: String) -> Self {
+        Self {
+            endpoint: Some(Endpoint::Remote { client, session_id }),
+            preview: None,
+        }
+    }
+
+    pub(crate) fn close_preview(&mut self) {
+        self.preview = None;
+    }
+
+    fn open_preview(&mut self, endpoint: Endpoint, tab_id: usize, events: EventSink) {
+        match endpoint {
+            Endpoint::Local(control) => {
+                let latest = control.subscribe();
+                let mut changes = latest.clone();
+                let task = tokio::spawn(async move {
+                    while changes.changed().await.is_ok() {
+                        if events
+                            .send((tab_id, UiEvent::ComputerUsePreviewChanged))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                self.preview = Some(PreviewView {
+                    latest,
+                    task,
+                    thumbnail: RefCell::default(),
+                });
+            }
+            Endpoint::Remote { client, session_id } => {
+                let (publish, latest) = watch::channel(None);
+                let task = tokio::spawn(async move {
+                    let result =
+                        receive_preview(&client, &session_id, &publish, tab_id, &events).await;
+                    publish.send_replace(None);
+                    let _ = events.send((tab_id, UiEvent::ComputerUsePreviewChanged));
+                    if let Err(error) = result {
+                        let _ = events.send((
+                            tab_id,
+                            UiEvent::SessionRuntimeError(format!(
+                                "Computer Use preview: {error:#}"
+                            )),
+                        ));
+                    }
+                });
+                self.preview = Some(PreviewView {
+                    latest,
+                    task,
+                    thumbnail: RefCell::default(),
+                });
+            }
+        }
+    }
+}
+
+type EventSink = mpsc::UnboundedSender<(usize, UiEvent)>;
+
+pub(crate) fn command(
+    app: &mut App,
+    tab_id: usize,
+    events: &EventSink,
+    prompt: &str,
+    arguments: &str,
+) -> bool {
+    clear_submitted_command(app, prompt);
+    let Some(endpoint) = app.computer_use.endpoint.clone() else {
+        app.status =
+            "Computer Use controls require a local session or a server owner connection".to_owned();
+        return true;
+    };
+    let stop = match arguments.trim() {
+        "" | "status" => false,
+        "stop" => true,
+        "preview" => {
+            app.computer_use
+                .open_preview(endpoint, tab_id, events.clone());
+            return true;
+        }
+        _ => {
+            app.status = "Usage /computer [status|preview|stop]".to_owned();
+            return true;
+        }
+    };
+    match endpoint {
+        Endpoint::Local(control) => {
+            app.status = if stop {
+                stop_message(control.stop())
+            } else {
+                status_message(control.snapshot())
+            };
+        }
+        Endpoint::Remote { client, session_id } => {
+            app.status = if stop {
+                "Stopping Computer Use…"
+            } else {
+                "Checking Computer Use status…"
+            }
+            .to_owned();
+            let events = events.clone();
+            tokio::spawn(async move {
+                let status = match timeout(
+                    CONTROL_TIMEOUT,
+                    remote_control(&client, &session_id, stop),
+                )
+                .await
+                {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(error)) => format!("Computer Use: {error:#}"),
+                    Err(_) => "Computer Use request timed out".to_owned(),
+                };
+                let _ = events.send((tab_id, UiEvent::SessionRuntimeError(status)));
+            });
+        }
+    }
+    true
+}
+
+fn status_message(session: Option<SessionInfo>) -> String {
+    let Some(session) = session else {
+        return "No active Computer Use session".to_owned();
+    };
+    let state = match session.state {
+        SessionState::Authorizing => "Awaiting authorization",
+        SessionState::Active => "Active",
+        SessionState::Paused => "Paused",
+        SessionState::Closed => "Closed",
+    };
+    let access = match session.access {
+        Access::Observe => "viewing",
+        Access::Control => "control",
+    };
+    let target = session
+        .target
+        .map(|target| sanitize_single_line(&target.title))
+        .unwrap_or_else(|| "No target selected".to_owned());
+    format!("Computer Use · {state} · {access} · {target}")
+}
+
+fn stop_message(stopped: bool) -> String {
+    if stopped {
+        "Computer Use stop requested"
+    } else {
+        "No active Computer Use session"
+    }
+    .to_owned()
+}
+
+async fn remote_control(
+    client: &RemoteServerClient,
+    session_id: &str,
+    stop: bool,
+) -> Result<String> {
+    let (mut writer, mut reader) = client
+        .connect_computer_use(session_id, false)
+        .await?
+        .into_parts();
+    let id = CONTROL_REQUEST_ID.to_owned();
+    let request = if stop {
+        ComputerUseControlRequest::Stop { id }
+    } else {
+        ComputerUseControlRequest::Status { id }
+    };
+    let command = request.command_name();
+    writer.send_computer_use(request).await?;
+    while let Some(record) = reader.receive_record().await? {
+        if let RpcOutputRecord::Response(reply) = record
+            && reply.id.as_deref() == Some(CONTROL_REQUEST_ID)
+            && reply.command == command
+        {
+            if !reply.success {
+                bail!(
+                    "{}",
+                    reply
+                        .error
+                        .as_deref()
+                        .unwrap_or("server rejected the request")
+                );
+            }
+            let mut data = reply
+                .data
+                .context("server returned an empty Computer Use reply")?;
+            return if stop {
+                Ok(stop_message(
+                    data["stopped"]
+                        .as_bool()
+                        .context("invalid Computer Use stop reply")?,
+                ))
+            } else {
+                let session = data
+                    .get_mut("session")
+                    .context("missing Computer Use session state")?
+                    .take();
+                Ok(status_message(
+                    serde_json::from_value(session).context("invalid Computer Use status reply")?,
+                ))
+            };
+        }
+    }
+    bail!("owner connection closed before acknowledging the request")
+}
+
+async fn receive_preview(
+    client: &RemoteServerClient,
+    session_id: &str,
+    publish: &watch::Sender<Option<Preview>>,
+    tab_id: usize,
+    events: &EventSink,
+) -> Result<()> {
+    let (_writer, mut reader) = timeout(
+        CONTROL_TIMEOUT,
+        client.connect_computer_use(session_id, true),
+    )
+    .await
+    .context("timed out opening the live desktop connection")??
+    .into_parts();
+    let ready_deadline = Instant::now() + CONTROL_TIMEOUT;
+    let mut ready = false;
+    loop {
+        let next = if ready {
+            reader.receive_record().await?
+        } else {
+            timeout_at(ready_deadline, reader.receive_record())
+                .await
+                .context("server did not enable live Computer Use previews")??
+        };
+        let Some(record) = next else { break };
+        if let RpcOutputRecord::Event(Value::Object(mut event)) = record
+            && event.get("type").and_then(Value::as_str) == Some(EVENT_COMPUTER_USE_PREVIEW)
+            && event.get("sessionId").and_then(Value::as_str) == Some(session_id)
+        {
+            ready = true;
+            let preview = serde_json::from_value(
+                event
+                    .remove("preview")
+                    .context("missing Computer Use preview field")?,
+            )?;
+            publish.send_replace(preview);
+            if events
+                .send((tab_id, UiEvent::ComputerUsePreviewChanged))
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn preview_visible(app: &App) -> bool {
+    app.computer_use.preview.is_some()
+        && app.state != RunState::AwaitingInteraction
+        && app.local_workspace_trust.is_none()
+        && !matches!(
+            &app.host_picker,
+            Some(crate::hosts::HostPicker::WorkspaceTrust { .. })
+        )
+        && app.search.is_none()
+}
+
+pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
+    let Some(view) = app
+        .computer_use
+        .preview
+        .as_ref()
+        .filter(|_| preview_visible(app))
+    else {
+        return false;
+    };
+    let area = frame.area();
+    let width = area.width.clamp(1, 160);
+    let height = area.height.saturating_sub(3).clamp(1, 80);
+    let mut thumbnail = view.thumbnail.borrow_mut();
+    {
+        let latest = view.latest.borrow();
+        match latest.as_ref() {
+            Some(preview)
+                if !thumbnail.as_ref().is_some_and(|cached| {
+                    cached.width == width
+                        && cached.height == height
+                        && cached.frame_id == preview.frame.frame_id
+                        && cached.session_id == preview.desktop_session_id
+                }) =>
+            {
+                let preview = preview.clone();
+                drop(latest);
+                let rows = render_image_preview_with_bounds(
+                    &serde_json::to_value(&preview.frame).unwrap_or(Value::Null),
+                    u32::from(width),
+                    u32::from(height) * 2,
+                );
+                *thumbnail = Some(Thumbnail {
+                    session_id: preview.desktop_session_id,
+                    frame_id: preview.frame.frame_id,
+                    width,
+                    height,
+                    rows,
+                });
+            }
+            None => *thumbnail = None,
+            _ => {}
+        }
+    }
+    let title = match app.computer_use.endpoint.as_ref() {
+        Some(Endpoint::Local(_)) => "Computer Use · Local desktop · Esc close · S stop",
+        _ => "Computer Use · Remote desktop · Esc close · S stop",
+    };
+    let mut lines = vec![Line::from(title), Line::from(app.status.clone())];
+    if let Some(preview) = thumbnail.as_ref() {
+        lines.extend_from_slice(&preview.rows);
+    } else if view.task.is_finished() {
+        lines.push(Line::from(
+            "Live desktop preview closed. Press Esc to return.",
+        ));
+    } else {
+        lines.push(Line::from("Waiting for a live desktop frame…"));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preview_is_hidden_while_the_user_answers_an_interaction() {
+        let mut app = App::new("openai", None, "model", String::new(), None);
+        app.computer_use = ComputerUseUi::local(ComputerUseControl::default());
+        let (events, _receiver) = mpsc::unbounded_channel();
+
+        assert!(command(
+            &mut app,
+            1,
+            &events,
+            "/computer preview",
+            "preview"
+        ));
+        assert!(preview_visible(&app));
+        app.state = RunState::AwaitingInteraction;
+        assert!(!preview_visible(&app));
+        app.state = RunState::Running;
+        assert!(preview_visible(&app));
+        app.computer_use.close_preview();
+        assert!(!preview_visible(&app));
+    }
+}
