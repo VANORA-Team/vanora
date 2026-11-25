@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [string]$VanoraPath
+    [string]$VanoraPath,
+    [switch]$NativePicker,
+    [switch]$NativePickerDisplayControl
 )
 
 Set-StrictMode -Version Latest
@@ -69,7 +71,17 @@ try {
     $form.Text = $env:VANORA_DESKTOP_SMOKE_WINDOW
     $form.StartPosition = 'CenterScreen'
     $form.ClientSize = [System.Drawing.Size]::new(360, 180)
-    $form.BackColor = [System.Drawing.Color]::White
+    $form.BackColor = [System.Drawing.Color]::FromArgb(0x24, 0x90, 0xa8)
+    if ($env:VANORA_DESKTOP_SMOKE_POINTER_EVENTS) {
+        $form.Add_MouseMove({
+            param($sender, $eventArgs)
+            $bounds = [System.Windows.Forms.Screen]::FromControl($sender).Bounds
+            $cursor = $sender.PointToScreen($eventArgs.Location)
+            $position = @($bounds.X, $bounds.Y, $bounds.Width, $bounds.Height, $cursor.X, $cursor.Y)
+            $record = ConvertTo-Json -InputObject $position -Compress
+            [System.IO.File]::AppendAllText($env:VANORA_DESKTOP_SMOKE_POINTER_EVENTS, $record + "`n")
+        })
+    }
 
     $button = [System.Windows.Forms.Button]::new()
     $button.Text = $env:VANORA_DESKTOP_SMOKE_INITIAL_LABEL
@@ -97,6 +109,7 @@ $smokeEnvironment = @{
     VANORA_DESKTOP_SMOKE_WINDOW = "Vanora installed desktop fixture $([Guid]::NewGuid())"
     VANORA_DESKTOP_SMOKE_INITIAL_LABEL = 'Vanora press fixture'
     VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL = 'Vanora press fixture 1'
+    VANORA_DESKTOP_SMOKE_POINTER_EVENTS = $null
     VANORA_DESKTOP_SMOKE_X11_DISPLAY = $null
 }
 $previousEnvironment = @{}
@@ -112,6 +125,9 @@ try {
         throw 'Could not build the installed desktop smoke tests.'
     }
 
+    if ($NativePickerDisplayControl) {
+        $smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS = [System.IO.Path]::GetTempFileName()
+    }
     Set-SmokeEnvironment $smokeEnvironment
 
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -139,6 +155,12 @@ try {
         }
 
         Invoke-DesktopSmoke -Package vanora-core -Filter 'installed_desktop_helper_' -ExpectedTests 2
+        if ($NativePicker) {
+            Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_windows_native_picker_scopes_the_selected_window' -ExpectedTests 1 -Exact
+        }
+        if ($NativePickerDisplayControl) {
+            Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_windows_native_picker_scopes_display_control' -ExpectedTests 1 -Exact
+        }
     } finally {
         if (-not $fixture.HasExited) {
             [void]$fixture.CloseMainWindow()
@@ -163,5 +185,8 @@ try {
     Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::session_watch::tests::queued_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
 } finally {
     Set-SmokeEnvironment $previousEnvironment
+    if ($smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS) {
+        Remove-Item -LiteralPath $smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS
+    }
     Pop-Location
 }

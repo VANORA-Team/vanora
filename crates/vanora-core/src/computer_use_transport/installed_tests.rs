@@ -8,9 +8,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 use vanora_protocol::computer_use::{
-    Access, Action, ActionOutcome, Capabilities, Delivery, ErrorCode, Frame, Grant, HelperCommand,
-    HelperReply, Observation, PROTOCOL_VERSION, Reply, Request, Scope, SessionState, Target,
-    TargetKind,
+    Access, Action, ActionOutcome, Button, Capabilities, Delivery, ErrorCode, Failure, Frame,
+    Grant, HelperCommand, HelperReply, Observation, PROTOCOL_VERSION, Reply, Request, Scope,
+    SessionState, Target, TargetKind,
 };
 
 use super::Transport;
@@ -391,6 +391,279 @@ async fn installed_desktop_helper_invokes_the_selected_control() -> Result<()> {
             sleep(Duration::from_millis(100)).await;
         }
     }).await.context("the fixture did not show one invocation in its accessible label and PNG pixels")??;
+    stop(helper).await
+}
+
+#[tokio::test]
+#[ignore = "requires installed Vanora and an unlocked Windows test desktop with an operator at the system picker"]
+async fn installed_windows_native_picker_scopes_the_selected_window() -> Result<()> {
+    let binary = installed_binary()?;
+    let title = env::var("VANORA_DESKTOP_SMOKE_WINDOW")
+        .context("run Windows smoke.ps1 with -NativePicker to create the fixture")?;
+    let args = ["computer-use", "helper"].map(OsString::from);
+    let token = CancellationToken::new();
+    let mut helper = Transport::start(&binary, &args, &token).await?;
+    assert_eq!(helper.protocol_version, PROTOCOL_VERSION);
+
+    for (id, access, expected, instruction) in [
+        (
+            "windows-native-picker-cancelled",
+            Access::Observe,
+            ErrorCode::Cancelled,
+            "Dismiss the Windows sharing picker without selecting a source.".to_owned(),
+        ),
+        (
+            "windows-native-picker-window-control",
+            Access::Control,
+            ErrorCode::CapabilityUnavailable,
+            format!("Select the window '{title}' to verify that this source cannot grant control."),
+        ),
+    ] {
+        eprintln!("{instruction}");
+        let error = result(windows_picker_open(&mut helper, id, access, &token).await?)
+            .expect_err("an unsuccessful picker selection must not open a session");
+        assert_eq!(error.downcast::<Failure>()?.code, expected);
+        let status = helper
+            .execute(
+                Request::Status {
+                    desktop_session_id: id.into(),
+                },
+                &token,
+            )
+            .await?;
+        let error = result(status).expect_err("a rejected selection left an active grant");
+        assert_eq!(error.downcast::<Failure>()?.code, ErrorCode::SessionClosed);
+    }
+
+    let id = "windows-native-picker-window";
+    eprintln!("Select the window '{title}' to authorize observation.");
+    let Reply::Session {
+        session,
+        frame: Some(frame),
+    } = result(windows_picker_open(&mut helper, id, Access::Observe, &token).await?)?
+    else {
+        bail!("the Windows picker did not open the selected window and capture a frame");
+    };
+    let target = session.target.context("missing picker target")?;
+    assert_eq!(session.desktop_session_id, id);
+    assert_eq!(session.state, SessionState::Active);
+    assert_eq!(session.access, Access::Observe);
+    assert_eq!(
+        session.scope,
+        Scope::Target {
+            target_id: target.id.clone(),
+        }
+    );
+    assert!(matches!(
+        target.kind,
+        TargetKind::Window | TargetKind::Surface
+    ));
+    assert_eq!(session.capabilities, Capabilities::default());
+    let image = pixels(&frame)?;
+    let fixture_pixels = image
+        .pixels()
+        .filter(|pixel| picker_fixture_pixel(pixel))
+        .count();
+    ensure!(
+        fixture_pixels as u64 > u64::from(image.width()) * u64::from(image.height()) / 2,
+        "the selected frame did not contain the Windows fixture background",
+    );
+    verify_windows_picker_target(&mut helper, id, target, &token).await?;
+
+    let click = Request::Act {
+        desktop_session_id: id.into(),
+        frame_id: frame.frame_id,
+        actions: vec![Action::Click {
+            x: frame.width / 2,
+            y: frame.height / 2,
+            button: Button::Left,
+            count: 1,
+        }],
+        observe_after: false,
+    };
+    let Reply::Act { result: action } = result(helper.execute(click, &token).await?)? else {
+        bail!("expected a Windows picker input rejection");
+    };
+    assert_eq!(action.outcome, ActionOutcome::Failed);
+    assert_eq!(action.delivery, Delivery::NotSent);
+    assert_eq!(action.completed_actions, 0);
+    assert_eq!(
+        action.error.map(|error| error.code),
+        Some(ErrorCode::PermissionDenied)
+    );
+    close_windows_picker(helper, id, &token).await
+}
+
+#[tokio::test]
+#[ignore = "requires installed Vanora, Windows with typed WGC picker targets, and a dedicated display test operator"]
+async fn installed_windows_native_picker_scopes_display_control() -> Result<()> {
+    let binary = installed_binary()?;
+    let title = env::var("VANORA_DESKTOP_SMOKE_WINDOW")
+        .context("run Windows smoke.ps1 with -NativePickerDisplayControl to create the fixture")?;
+    let events = env::var_os("VANORA_DESKTOP_SMOKE_POINTER_EVENTS")
+        .context("the Windows fixture must record pointer events")?;
+    let args = ["computer-use", "helper"].map(OsString::from);
+    let token = CancellationToken::new();
+    let mut helper = Transport::start(&binary, &args, &token).await?;
+    let id = "windows-native-picker-display";
+    eprintln!(
+        "Select the dedicated test display containing '{title}' for control, then keep the pointer still."
+    );
+    let Reply::Session {
+        session,
+        frame: Some(frame),
+    } = result(windows_picker_open(&mut helper, id, Access::Control, &token).await?)?
+    else {
+        bail!("the Windows picker did not authorize the selected display");
+    };
+    let target = session.target.context("missing picker display")?;
+    assert_eq!(session.desktop_session_id, id);
+    assert_eq!(session.state, SessionState::Active);
+    assert_eq!(session.access, Access::Control);
+    assert_eq!(target.kind, TargetKind::Display);
+    assert_eq!(
+        session.scope,
+        Scope::Display {
+            target_id: target.id.clone(),
+        }
+    );
+    assert!(session.capabilities.pointer);
+    verify_windows_picker_target(&mut helper, id, target, &token).await?;
+
+    let image = pixels(&frame)?;
+    let (x, y) = image
+        .enumerate_pixels()
+        .find(|&(x, y, pixel)| {
+            picker_fixture_pixel(pixel)
+                && x >= 2
+                && y >= 2
+                && x + 2 < image.width()
+                && y + 2 < image.height()
+                && [(x - 2, y), (x + 2, y), (x, y - 2), (x, y + 2)]
+                    .into_iter()
+                    .all(|(x, y)| picker_fixture_pixel(image.get_pixel(x, y)))
+        })
+        .map(|(x, y, _)| (x, y))
+        .context("the selected display did not include the visible Windows fixture")?;
+    let event_offset = std::fs::read_to_string(&events)?.len();
+    let move_pointer = Request::Act {
+        desktop_session_id: id.into(),
+        frame_id: frame.frame_id,
+        actions: vec![Action::Move { x, y }],
+        observe_after: false,
+    };
+    let Reply::Act { result: action } = result(helper.execute(move_pointer, &token).await?)? else {
+        bail!("expected delivery confirmation for the display pointer move");
+    };
+    assert_eq!(action.outcome, ActionOutcome::Completed, "{action:?}");
+    assert_eq!(action.delivery, Delivery::Sent);
+    assert_eq!(action.completed_actions, 1);
+    let matches_axis = |origin: i32, span: i32, picked: u32, frame_span: u32, actual: i32| {
+        let scale = f64::from(span) / f64::from(frame_span);
+        let expected = f64::from(origin) + (f64::from(picked) + 0.5) * scale;
+        scale > 0.0 && (expected - f64::from(actual)).abs() <= scale + 1.0
+    };
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let recorded = std::fs::read_to_string(&events)?;
+            let moved = recorded
+                .get(event_offset..)
+                .into_iter()
+                .flat_map(str::lines)
+                .filter_map(|line| serde_json::from_str::<[i32; 6]>(line).ok())
+                .any(|[left, top, width, height, actual_x, actual_y]| {
+                    matches_axis(left, width, x, frame.width, actual_x)
+                        && matches_axis(top, height, y, frame.height, actual_y)
+                });
+            if moved {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("the Windows fixture did not receive a move matching the selected display pixel")??;
+    close_windows_picker(helper, id, &token).await
+}
+
+async fn windows_picker_open(
+    helper: &mut Transport,
+    desktop_session_id: &str,
+    access: Access,
+    token: &CancellationToken,
+) -> Result<HelperReply> {
+    helper
+        .request(
+            HelperCommand::OpenNative {
+                desktop_session_id: desktop_session_id.into(),
+                access,
+                max_image_width: MAX_WIDTH,
+                max_image_height: MAX_HEIGHT,
+            },
+            token,
+        )
+        .await
+}
+
+fn picker_fixture_pixel(pixel: &image::Rgba<u8>) -> bool {
+    pixel[3] > 128
+        && pixel.0[..3]
+            .iter()
+            .zip([0x24, 0x90, 0xa8])
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 5)
+}
+
+async fn verify_windows_picker_target(
+    helper: &mut Transport,
+    desktop_session_id: &str,
+    target: Target,
+    token: &CancellationToken,
+) -> Result<()> {
+    let listed = helper
+        .execute(
+            Request::Targets {
+                desktop_session_id: desktop_session_id.into(),
+            },
+            token,
+        )
+        .await?;
+    let Reply::Targets { targets } = result(listed)? else {
+        bail!("expected the Windows picker to list its one authorized target");
+    };
+    assert_eq!(targets, [target]);
+    let denied = helper
+        .execute(
+            Request::Select {
+                desktop_session_id: desktop_session_id.into(),
+                target_id: "unselected-windows-picker-target".into(),
+            },
+            token,
+        )
+        .await?;
+    let error = result(denied).expect_err("a Windows picker grant selected another source");
+    assert_eq!(error.downcast::<Failure>()?.code, ErrorCode::TargetChanged);
+    Ok(())
+}
+
+async fn close_windows_picker(
+    mut helper: Transport,
+    desktop_session_id: &str,
+    token: &CancellationToken,
+) -> Result<()> {
+    let closed = result(
+        helper
+            .execute(
+                Request::Close {
+                    desktop_session_id: desktop_session_id.into(),
+                },
+                token,
+            )
+            .await?,
+    )?;
+    ensure!(
+        matches!(closed, Reply::Session { session, frame: None } if session.state == SessionState::Closed),
+        "the Windows picker grant did not close",
+    );
     stop(helper).await
 }
 
