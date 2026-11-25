@@ -53,7 +53,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
         DesktopCommand::Status => {
             desktop_key(display.as_deref())?;
             let backend = vanora_computer_use::connect(display.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&backend.capabilities())?);
+            println!("{}", serde_json::to_string_pretty(&backend.status()?)?);
         }
         DesktopCommand::Helper => {
             let key = desktop_key(display.as_deref())?;

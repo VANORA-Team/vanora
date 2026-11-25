@@ -380,6 +380,20 @@ impl Backend for WaylandBackend {
             })
     }
 
+    fn status(&self) -> Result<Capabilities> {
+        let sources = self
+            .runtime
+            .block_on(portal::available_sources(&self.connection))
+            .context("query the Wayland ScreenCast portal")?;
+        let supported =
+            portal::source_bit(TargetKind::Display) | portal::source_bit(TargetKind::Window);
+        ensure!(
+            sources & supported != 0,
+            "the Wayland ScreenCast portal offers no display or window capture sources"
+        );
+        Ok(self.capabilities())
+    }
+
     fn release(&mut self) -> Result<()> {
         self.release_held()
     }

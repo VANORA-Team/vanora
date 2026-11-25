@@ -69,7 +69,7 @@ On Linux X11, select a window whose X11 process ID, title, and bounds uniquely m
 
 On an X11 test desktop, a focused GTK 3 window can also offer `invoke` for visible, enabled buttons whose AT-SPI bridge supplies a stable identity and a single default click action. Other toolkits can provide read-only snapshots when their window identity matches.
 
-Run `vanora computer-use status` on the execution host to see the current backend's reported capture and input availability. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
+Run `vanora computer-use status` on the execution host to check the selected backend. On Wayland it checks whether the ScreenCast portal advertises display or window capture. Input capabilities stay disabled until a portal grant is opened. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
 
 ### macOS packaging and signing
 

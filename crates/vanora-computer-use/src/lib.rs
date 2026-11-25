@@ -145,6 +145,11 @@ pub trait Backend {
     ) -> Result<()>;
     fn capabilities(&self) -> Capabilities;
 
+    /// Check backend availability without opening a grant or requesting consent.
+    fn status(&self) -> Result<Capabilities> {
+        Ok(self.capabilities())
+    }
+
     fn release(&mut self) -> Result<()> {
         Ok(())
     }
