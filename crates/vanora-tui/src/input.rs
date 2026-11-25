@@ -3709,6 +3709,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     }
 
     if let Some(mut picker) = app.thinking_picker.take() {
+        if keymap.matches(&key, keymap::THINKING_SAVE) {
+            let selection = picker
+                .items
+                .get(picker.selected)
+                .and_then(|item| parse_thinking_level_name(&item.value));
+            app.thinking_picker = Some(picker);
+            return selection.map_or(Action::None, Action::SaveThinkingLevel);
+        }
         let key = remap_selection_key(&keymap, &key);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -4242,7 +4250,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return selection_copy_action(app).unwrap_or(Action::CopyPromptInput);
         }
         if keymap.matches(&key, keymap::THINKING_SAVE) {
-            return Action::SaveThinkingLevel;
+            return Action::SaveThinkingLevel(app.thinking_selection);
         }
         if keymap.matches(&key, keymap::PROGRESS_TOGGLE) {
             return Action::ToggleProgressDetails;

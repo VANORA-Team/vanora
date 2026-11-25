@@ -684,11 +684,11 @@ fn thinking_level_description(level: &str) -> &'static str {
     }
 }
 
-/// The thinking picker footer: walk the levels, apply one, leave.
 fn thinking_picker_hints() -> Vec<PickerHint> {
     vec![
         (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
         (&[keymap::SELECT_CONFIRM], "apply"),
+        (&[keymap::THINKING_SAVE], "default"),
         (&[keymap::SELECT_CANCEL], "cancel"),
     ]
 }
@@ -5567,7 +5567,12 @@ mod tests {
         assert_panel_hint(
             "thinking",
             &rows,
-            &["up/down select", "enter apply", "esc cancel"],
+            &[
+                "up/down select",
+                "enter apply",
+                "ctrl+s default",
+                "esc cancel",
+            ],
         );
         assert!(
             row_text(&rows[2]).starts_with("→ "),

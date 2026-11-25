@@ -2742,9 +2742,9 @@ async fn run_with_args(
                                 &command,
                             );
                         }
-                        Action::SaveThinkingLevel => {
+                        Action::SaveThinkingLevel(selection) => {
                             let app = &mut tabs[active_tab].app;
-                            app.status = thinking_save_status(app, &theme::settings_path());
+                            app.status = thinking_save_status(selection, &theme::settings_path());
                         }
                         Action::QueueSteer => {
                             let queue_tx = tabs[active_tab].queue_tx.clone();

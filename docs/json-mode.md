@@ -333,7 +333,10 @@ and falls back to automatic selection when the pair is unavailable.
 thinking level, which otherwise applies to new sessions. `modelThinkingLevels`
 sets a per-model default keyed by `provider/modelId`; a matching entry takes
 precedence over `defaultThinkingLevel`. `defaultThinkingLevel` accepts `off`,
-`minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
+`minimal`, `low`, `medium`, `high`, `xhigh`, or `max` and defaults to `medium`.
+In the TUI, press **Ctrl+S** in the `/thinking` picker to save the highlighted
+level as the default. Press **Enter** to apply the highlighted level to the
+current session.
 
 `compaction.modelOverrides` sets per-model reserve and keep-recent token limits
 keyed by `provider/modelId`. Each entry may set `reserveTokens`,

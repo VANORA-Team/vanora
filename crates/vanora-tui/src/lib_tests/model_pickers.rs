@@ -875,6 +875,18 @@ fn thinking_without_argument_opens_a_model_level_picker() {
     assert!(matches!(
         handle_key(
             &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            80
+        ),
+        Action::SaveThinkingLevel(ThinkingSelection::Level(ThinkingLevel::Medium))
+    ));
+    assert_eq!(
+        app.thinking_selection,
+        ThinkingSelection::Level(ThinkingLevel::Low)
+    );
+    assert!(matches!(
+        handle_key(
+            &mut app,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             80
         ),
@@ -907,9 +919,7 @@ fn saving_thinking_writes_default_thinking_level() {
     let path = directory.path().join("settings.json");
     std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
 
-    let mut app = test_app();
-    app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
-    let status = thinking_save_status(&app, &path);
+    let status = thinking_save_status(ThinkingSelection::Level(ThinkingLevel::High), &path);
     assert!(status.contains("Thinking level high"));
     assert!(status.contains("saved as the defaultThinkingLevel setting"));
 
@@ -917,8 +927,7 @@ fn saving_thinking_writes_default_thinking_level() {
     assert_eq!(value["defaultThinkingLevel"], "high");
     assert_eq!(value["theme"], "light");
 
-    app.thinking_selection = ThinkingSelection::Unspecified;
-    let status = thinking_save_status(&app, &path);
+    let status = thinking_save_status(ThinkingSelection::Unspecified, &path);
     assert!(status.contains("provider default"));
     assert!(status.contains("defaultThinkingLevel"));
     let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

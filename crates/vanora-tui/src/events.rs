@@ -787,7 +787,7 @@ pub(crate) enum Action {
     ToggleToolDetails,
     ToggleThinkingBlocks,
     SetThinking(ThinkingSelection),
-    SaveThinkingLevel,
+    SaveThinkingLevel(ThinkingSelection),
     QueueSteer,
     QueueFollowUp,
     Dequeue,

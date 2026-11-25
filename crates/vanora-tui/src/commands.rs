@@ -5691,8 +5691,7 @@ pub(crate) fn request_thinking_selection(
     }
 }
 
-pub(crate) fn thinking_save_status(app: &App, settings_path: &Path) -> String {
-    let selection = app.thinking_selection;
+pub(crate) fn thinking_save_status(selection: ThinkingSelection, settings_path: &Path) -> String {
     if selection == ThinkingSelection::Unspecified {
         return format!(
             "Thinking level is {} for this session · choose an explicit level before saving it as the defaultThinkingLevel setting",

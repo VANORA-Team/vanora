@@ -608,7 +608,7 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         },
         KeyBindingDefinition {
             action: THINKING_SAVE,
-            description: "Save the thinking level (session only)",
+            description: "Save the default thinking level",
             default_keys: vec!["ctrl+s"],
         },
         KeyBindingDefinition {

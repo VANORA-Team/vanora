@@ -21,7 +21,7 @@ fn remapped_shortcuts_dispatch_through_the_keymap() {
     ));
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Char('s'), KeyModifiers::CONTROL), 80),
-        Action::SaveThinkingLevel
+        Action::SaveThinkingLevel(selection) if selection == app.thinking_selection
     ));
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Char('g'), KeyModifiers::CONTROL), 80),

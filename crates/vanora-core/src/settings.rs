@@ -120,7 +120,7 @@ impl Default for VanoraSettings {
         Self {
             default_provider: None,
             default_model: None,
-            default_thinking_level: None,
+            default_thinking_level: Some(ThinkingSelection::Level(ThinkingLevel::Medium)),
             model_thinking_levels: BTreeMap::new(),
             session_dir: None,
             compaction_model_overrides: BTreeMap::new(),
@@ -155,7 +155,7 @@ impl VanoraSettings {
             "defaultThinkingLevel" => json_value(
                 &self
                     .default_thinking_level
-                    .map(|level| format!("{level:?}").to_lowercase()),
+                    .and_then(crate::model_selection::thinking_selection_level_name),
             ),
             "enabledModels" => json_value(&self.enabled_models),
             "skills" => json_value(&self.skills),
@@ -1857,7 +1857,11 @@ mod tests {
 
         assert_eq!(settings.default_provider, None);
         assert_eq!(settings.default_model, None);
-        assert_eq!(settings.default_thinking_level, None);
+        assert_eq!(
+            settings.default_thinking_selection_for_model("openai-codex", "gpt-6.2-sol"),
+            Some(ThinkingSelection::Level(ThinkingLevel::Medium))
+        );
+        assert_eq!(settings.value_for_key("defaultThinkingLevel"), "medium");
         assert!(settings.model_thinking_levels.is_empty());
         assert_eq!(settings.session_dir, None);
         assert!(settings.compaction_model_overrides.is_empty());
