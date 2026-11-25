@@ -371,7 +371,12 @@ impl DesktopTool {
         .await
         {
             Ok(result) => result,
-            Err(error) => return failure(ErrorCode::BackendUnavailable, format!("{error:#}")),
+            Err(error) => {
+                return match error.downcast::<Failure>() {
+                    Ok(error) => Reply::Error { error },
+                    Err(error) => failure(ErrorCode::BackendUnavailable, format!("{error:#}")),
+                };
+            }
         };
         if let Reply::Session { session, .. } = &reply
             && session.state == SessionState::Active
@@ -423,11 +428,13 @@ async fn select_local_desktop(
     access: Access,
     cancellation: &CancellationToken,
 ) -> Result<Option<Scope>> {
-    let HelperReply::Targets { targets } = transport
+    let targets = match transport
         .request(HelperCommand::AvailableTargets, cancellation)
         .await?
-    else {
-        bail!("The desktop helper could not list available sources.");
+    {
+        HelperReply::Targets { targets } => targets,
+        HelperReply::Error { error } => return Err(error.into()),
+        _ => bail!("The desktop helper could not list available sources."),
     };
     let targets = targets
         .into_iter()

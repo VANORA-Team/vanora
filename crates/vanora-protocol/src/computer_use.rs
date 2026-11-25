@@ -1,5 +1,7 @@
 //! Computer use requests and the private desktop helper wire protocol.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 pub mod framing;
@@ -334,6 +336,14 @@ impl Failure {
         }
     }
 }
+
+impl fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failure {}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

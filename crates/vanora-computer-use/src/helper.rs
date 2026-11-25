@@ -391,10 +391,13 @@ fn error(code: ErrorCode, message: impl Into<String>) -> HelperReply {
 }
 
 fn backend_error(error_value: anyhow::Error) -> HelperReply {
-    error(
-        ErrorCode::BackendUnavailable,
-        format!("Desktop backend unavailable: {error_value:#}"),
-    )
+    match error_value.downcast::<Failure>() {
+        Ok(error) => HelperReply::Error { error },
+        Err(error_value) => error(
+            ErrorCode::BackendUnavailable,
+            format!("Desktop backend unavailable: {error_value:#}"),
+        ),
+    }
 }
 
 fn busy() -> HelperReply {

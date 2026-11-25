@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use vanora_protocol::computer_use::{ErrorCode, Failure};
 
 #[derive(Parser)]
 #[command(
@@ -67,7 +68,14 @@ fn lock_desktop(directory: &Path, key: &str) -> Result<File> {
         .write(true)
         .open(&path)
         .context("open desktop lock")?;
-    fs2::FileExt::try_lock_exclusive(&file).context("desktop_busy")?;
+    if let Err(error) = fs2::FileExt::try_lock_exclusive(&file) {
+        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            return Err(
+                Failure::new(ErrorCode::DesktopBusy, "Another helper owns this desktop.").into(),
+            );
+        }
+        return Err(error).context("lock desktop");
+    }
     Ok(file)
 }
 
@@ -99,4 +107,23 @@ fn desktop_key(display: Option<&str>) -> Result<String> {
         bail!("--display is only available on Linux");
     }
     Ok("graphical-login".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_desktop_can_be_reopened_after_the_holder_releases_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let holder = lock_desktop(directory.path(), "fixture")?;
+        let error = lock_desktop(directory.path(), "fixture").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Failure>().map(|failure| failure.code),
+            Some(ErrorCode::DesktopBusy)
+        );
+        drop(holder);
+        lock_desktop(directory.path(), "fixture")?;
+        Ok(())
+    }
 }
