@@ -964,7 +964,7 @@ mod tests {
             {
                 return workflow_child_response(
                     &[
-                        json!({"type": "tool_use", "id": format!("wait_frontend_{}", messages.len()), "name": "process", "input": {"action": "read", "sessionId": id, "waitMs": 1000}}),
+                        json!({"type": "tool_use", "id": format!("wait_frontend_{}", messages.len()), "name": "write_stdin", "input": {"sessionId": id, "yieldMs": 1000}}),
                     ],
                     "tool_use",
                 );
@@ -1278,6 +1278,12 @@ mod tests {
         let review_request = transport.request_body(2).to_string();
         assert!(review_request.contains("first child finished"));
         assert!(review_request.contains("second child finished"));
+        let runs = session.subagents.as_ref().unwrap().runs();
+        assert_eq!(runs.len(), 3);
+        assert!(
+            runs.iter()
+                .all(|run| run.status == crate::BackgroundSubagentStatus::Completed)
+        );
     }
 
     #[tokio::test]

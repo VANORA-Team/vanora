@@ -43,6 +43,26 @@ fn terminal_progress_tracks_the_active_run_and_compaction() {
 }
 
 #[test]
+fn starting_a_workflow_reopens_the_sidebar() {
+    let mut app = test_app();
+    app.sidebar_dismissed = true;
+    app.handle_agent_event(AgentEvent::ToolCallStart {
+        id: "check".to_owned(),
+        name: "workflow".to_owned(),
+        input: json!({"action": "status", "run_id": "run"}),
+        arguments_error: None,
+    });
+    assert!(!subagent_sidebar_visible(&app, 120));
+    app.handle_agent_event(AgentEvent::ToolCallStart {
+        id: "start".to_owned(),
+        name: "workflow".to_owned(),
+        input: json!({"script": "return await agent('review')"}),
+        arguments_error: None,
+    });
+    assert!(subagent_sidebar_visible(&app, 120));
+}
+
+#[test]
 fn dropped_reasoning_notice_names_the_provider_count_and_reasons() {
     let openai = json!({
         "role": "assistant",

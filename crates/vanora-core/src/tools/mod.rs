@@ -969,7 +969,8 @@ where
             .await
             {
                 Ok(mut result) => {
-                    register_process_completion(&mut result, command_executor.as_ref(), queue).await;
+                    register_process_completion(&mut result, command_executor.as_ref(), queue)
+                        .await;
                     finalize_tool_result(result)
                 }
                 Err(error) => error_result(format!("tool error: {error:#}")),

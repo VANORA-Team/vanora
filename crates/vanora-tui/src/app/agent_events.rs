@@ -388,8 +388,25 @@ impl App {
                 self.handle_assistant_stream_event(event);
             }
             AgentEvent::ToolCallStart {
-                id, name, input, ..
+                id,
+                name,
+                input,
+                arguments_error,
             } => {
+                if name == "workflow"
+                    && arguments_error.is_none()
+                    && matches!(
+                        input.get("action").and_then(Value::as_str),
+                        None | Some("start")
+                    )
+                    && input
+                        .get("script")
+                        .and_then(Value::as_str)
+                        .is_some_and(|script| !script.trim().is_empty())
+                {
+                    self.sidebar_dismissed = false;
+                    self.sidebar_forced = true;
+                }
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
                 // pi puts a Spacer above every tool execution. An assistant text block has
