@@ -72,6 +72,7 @@ impl DesktopSession {
             target: None,
             captured: None,
         };
+        desktop.validate_grant()?;
         if desktop.grant.access == Access::Control {
             let capabilities = desktop.capabilities();
             if !capabilities.pointer && !capabilities.keyboard && !capabilities.text {
@@ -110,6 +111,10 @@ impl DesktopSession {
         &self.grant.desktop_session_id
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state == SessionState::Closed
+    }
+
     /// Checks the scope and session identity again at the point of use.
     pub fn execute(&mut self, request: Request, cancelled: &AtomicBool) -> Reply {
         self.execute_request(request, cancelled)
@@ -141,13 +146,15 @@ impl DesktopSession {
             self.close()?;
             return Err(cancelled_failure());
         }
+        let authorization = self.validate_grant();
         if matches!(request, Request::Status { .. }) {
             return Ok(Reply::Session {
                 session: self.session_info(),
                 frame: None,
             });
         }
-        if self.state == SessionState::Closed {
+        authorization?;
+        if self.is_closed() {
             return Err(Failure::new(
                 ErrorCode::SessionClosed,
                 "Desktop session is closed.",
@@ -195,6 +202,20 @@ impl DesktopSession {
             return Err(cancelled_failure());
         }
         reply
+    }
+
+    fn validate_grant(&mut self) -> Result<(), Failure> {
+        if self.is_closed() {
+            return Ok(());
+        }
+        if let Err(error) = self.backend.validate_grant(&self.grant) {
+            let mut message = format!("Desktop authorization ended: {error}.");
+            if self.close().is_err() {
+                message.push_str(" Input release could not be confirmed.");
+            }
+            return Err(Failure::new(ErrorCode::SessionClosed, message));
+        }
+        Ok(())
     }
 
     /// Releases input owned by the session even if no frame has been captured.
@@ -363,6 +384,11 @@ impl DesktopSession {
 
         if cancelled.load(Ordering::Acquire) {
             let _ = self.close();
+        } else if let Err(error) = self.validate_grant() {
+            if observe_after {
+                result.observation = Observation::Unavailable;
+            }
+            result.error.get_or_insert(error);
         } else if let Some(error) = &mut result.error
             && self.backend.release().is_err()
         {
@@ -843,6 +869,7 @@ mod tests {
         releases: usize,
         fail: Option<(usize, Delivery)>,
         fail_capture: bool,
+        grant_revoked: bool,
     }
 
     struct Desktop {
@@ -851,6 +878,11 @@ mod tests {
     }
 
     impl Backend for Desktop {
+        fn validate_grant(&mut self, _: &Grant) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.calls.borrow().grant_revoked, "desktop access revoked");
+            Ok(())
+        }
+
         fn targets(&mut self) -> anyhow::Result<Vec<Target>> {
             Ok(vec![
                 Target {
@@ -1008,6 +1040,39 @@ mod tests {
         let retry = completed(desktop.execute(act(&full, vec![click(10, 12)], false), &cancelled));
         assert_eq!(retry.error.unwrap().code, ErrorCode::FrameStale);
         assert_eq!(calls.borrow().inputs.len(), 1);
+    }
+
+    #[test]
+    fn revoked_grant_clears_cached_frames_and_stays_closed() {
+        let (mut desktop, calls, frame) = open(Scope::TestDesktop, Access::Control);
+        let cancelled = AtomicBool::new(false);
+        calls.borrow_mut().grant_revoked = true;
+        let reply = desktop.execute(
+            Request::Observe {
+                desktop_session_id: "desktop".into(),
+                crop: Some(Crop {
+                    frame_id: frame.frame_id,
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 10,
+                }),
+            },
+            &cancelled,
+        );
+        assert!(matches!(reply, Reply::Error { error } if error.code == ErrorCode::SessionClosed));
+        assert!(desktop.captured.is_none());
+        assert_eq!(calls.borrow().releases, 1);
+
+        calls.borrow_mut().grant_revoked = false;
+        let reply = desktop.execute(
+            Request::Status {
+                desktop_session_id: "desktop".into(),
+            },
+            &cancelled,
+        );
+        assert!(matches!(reply, Reply::Session { session, frame: None }
+            if session.state == SessionState::Closed && session.target.is_none()));
     }
 
     #[test]

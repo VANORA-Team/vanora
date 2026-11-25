@@ -73,6 +73,12 @@ pub trait Backend {
         Ok(())
     }
 
+    /// Verify the platform authorization before using results cached under this grant.
+    /// An error irrevocably closes the grant. A stale target should fail capture or input instead.
+    fn validate_grant(&mut self, _grant: &vanora_protocol::computer_use::Grant) -> Result<()> {
+        Ok(())
+    }
+
     fn targets(&mut self) -> Result<Vec<Target>>;
     fn capture(&mut self, target: &Target) -> Result<Capture>;
     fn perform(

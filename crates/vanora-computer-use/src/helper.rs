@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use vanora_protocol::computer_use::{
     ErrorCode, Failure, Grant, HelperCommand, HelperReply, HelperRequest, HelperResponse,
-    PROTOCOL_VERSION, Reply, Request, SessionState,
+    PROTOCOL_VERSION, Reply, Request,
     framing::{FramedReader, FramedWriter},
 };
 
@@ -53,7 +53,6 @@ fn run_connection(
         connect,
         candidate: None,
         session: None,
-        active: false,
     };
     let mut writer = FramedWriter::new(output);
     for work in receive {
@@ -204,10 +203,15 @@ struct Worker<F> {
     connect: F,
     candidate: Option<Box<dyn Backend>>,
     session: Option<DesktopSession>,
-    active: bool,
 }
 
 impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
+    fn has_active_session(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| !session.is_closed())
+    }
+
     fn dispatch(&mut self, command: HelperCommand, cancelled: &AtomicBool) -> HelperReply {
         match command {
             HelperCommand::Cancel { desktop_session_id } => {
@@ -222,7 +226,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
     }
 
     fn available_targets(&mut self) -> HelperReply {
-        if self.active {
+        if self.has_active_session() {
             return busy();
         }
         if self.candidate.is_none() {
@@ -241,7 +245,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
     }
 
     fn open(&mut self, grant: Grant, cancelled: &AtomicBool) -> HelperReply {
-        if self.active {
+        if self.has_active_session() {
             return busy();
         }
         let mut backend = match self.candidate.take().map_or_else(&mut self.connect, Ok) {
@@ -268,7 +272,6 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
             }
             Ok((session, result)) => {
                 self.session = Some(session);
-                self.active = true;
                 HelperReply::Result { result }
             }
             Err(error) => HelperReply::Error { error },
@@ -294,21 +297,15 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
 
         let closing = matches!(request, Request::Close { .. });
         if cancelled.load(Ordering::Acquire) && !closing {
-            self.active = false;
             let _ = session.close();
             return cancelled_reply();
         }
         let result = session.execute(request, cancelled);
-        if closing {
-            self.active = false;
-        } else if cancelled.load(Ordering::Acquire) {
-            self.active = false;
+        if !closing && cancelled.load(Ordering::Acquire) {
             let _ = session.close();
             if !matches!(&result, Reply::Act { .. }) {
                 return cancelled_reply();
             }
-        } else if let Reply::Session { session, .. } = &result {
-            self.active = session.state != SessionState::Closed;
         }
         HelperReply::Result { result }
     }
@@ -347,6 +344,7 @@ mod tests {
         sync::{atomic::AtomicUsize, mpsc::Receiver},
         time::{Duration, Instant},
     };
+    use vanora_protocol::computer_use::SessionState;
     use vanora_protocol::computer_use::{
         Access, Action, Capabilities, Delivery, Scope, Target, TargetKind,
     };
