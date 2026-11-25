@@ -43,6 +43,8 @@ Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to i
 | macOS | A macOS 14 or later graphical login and the signed `VanoraDesktop.app` beside `vanora`. Extract both from the macOS CI archive for your architecture, or build the helper from source. Grant the helper Screen Recording and, for input, Accessibility in System Settings. |
 | Windows | An unlocked, interactive Windows desktop with Windows Graphics Capture. Input requires the target to permit normal input at the helper's integrity level. Run the helper in the same login session as the test application. |
 
+On macOS, the current desktop grant ends when the helper detects a lock, login-session switch, or sleep. Losing Screen Recording closes either kind of grant. Losing Accessibility closes a control grant. Open a new grant after unlocking or restoring permissions.
+
 Run `vanora computer-use status` on the execution host to see the current backend's reported capture and input availability. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
 
 ### macOS packaging and signing

@@ -18,7 +18,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use vanora_protocol::computer_use::{Delivery, ErrorCode, Failure};
+use vanora_protocol::computer_use::{Access, Delivery, ErrorCode, Failure, Grant};
 
 use crate::{
     Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Point, Target,
@@ -44,7 +44,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         path.is_file(),
         "Install {BUNDLE_EXECUTABLE} beside Vanora or configure its absolute executable path with VANORA_MACOS_DESKTOP_HELPER"
     );
-    let mut helper = Helper::spawn(&path)?;
+    let mut helper = Helper::spawn(&mut Command::new(path))?;
     let permissions: Permissions = helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
     ensure!(
         permissions.screen,
@@ -78,6 +78,20 @@ struct Screenshot {
 }
 
 impl Backend for MacDesktop {
+    fn validate_grant(&mut self, grant: &Grant) -> Result<()> {
+        let permissions: Permissions = self.helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
+        self.input_allowed = permissions.input;
+        ensure!(
+            permissions.screen,
+            "The macOS desktop session ended or Screen Recording access was revoked"
+        );
+        ensure!(
+            grant.access == Access::Observe || permissions.input,
+            "A macOS control grant requires Accessibility and event posting access"
+        );
+        Ok(())
+    }
+
     fn targets(&mut self) -> Result<Vec<Target>> {
         self.helper.call(json!({"op":"targets"}), CAPTURE_TIMEOUT)
     }
@@ -275,8 +289,8 @@ struct Helper {
 }
 
 impl Helper {
-    fn spawn(path: &std::path::Path) -> Result<Self> {
-        let mut child = Command::new(path)
+    fn spawn(command: &mut Command) -> Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -380,6 +394,45 @@ impl Drop for Helper {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use vanora_protocol::computer_use::Scope;
+
+    #[test]
+    fn probe_rechecks_screen_and_input_permissions() -> Result<()> {
+        let mut desktop = MacDesktop {
+            helper: Helper::spawn(Command::new("/bin/sh").args([
+                "-eu",
+                "-c",
+                r#"
+for response in '{"screen":true,"input":true}' '{"screen":true,"input":false}' \
+                '{"screen":true,"input":false}' '{"screen":false,"input":false}'; do
+    IFS= read -r request
+    test "$request" = '{"op":"probe"}'
+    printf '{"result":%s}\n' "$response"
+done
+"#,
+            ]))?,
+            input_allowed: true,
+        };
+        let mut grant = Grant {
+            desktop_session_id: "test".into(),
+            scope: Scope::TestDesktop,
+            access: Access::Control,
+            max_image_width: 100,
+            max_image_height: 100,
+        };
+
+        desktop.validate_grant(&grant)?;
+        assert!(desktop.capabilities().keyboard);
+        let error = desktop.validate_grant(&grant).unwrap_err();
+        assert!(error.to_string().contains("Accessibility"));
+        assert!(!desktop.capabilities().keyboard);
+
+        grant.access = Access::Observe;
+        desktop.validate_grant(&grant)?;
+        let error = desktop.validate_grant(&grant).unwrap_err();
+        assert!(error.to_string().contains("Screen Recording"));
+        Ok(())
+    }
 
     struct Fixture(Child);
 

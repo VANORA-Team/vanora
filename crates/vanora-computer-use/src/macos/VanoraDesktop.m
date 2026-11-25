@@ -1,16 +1,19 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <CoreFoundation/CFFileDescriptor.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <dispatch/dispatch.h>
 
+#include <errno.h>
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static NSString *savedTarget;
 static CGRect savedRect;
@@ -27,6 +30,13 @@ static BOOL heldKey;
 static CGKeyCode heldKeyCode;
 static CGEventFlags heldFlags;
 static NSString *heldKeyText;
+
+static BOOL desktopSessionEnded;
+static BOOL screenAccessLost;
+static BOOL inputPreviouslyAuthorized;
+static BOOL inputAccessLost;
+
+static BOOL ReleaseInput(void);
 
 static NSDictionary *Result(id value) {
     return @{@"result": value ?: NSNull.null};
@@ -71,10 +81,41 @@ static NSArray *DisplaySnapshot(void) {
     return snapshot;
 }
 
+static void InvalidateDesktop(void) {
+    savedTarget = nil;
+    (void)ReleaseInput();
+}
+
+static void EndDesktopSession(void) {
+    if (!desktopSessionEnded) {
+        desktopSessionEnded = YES;
+        InvalidateDesktop();
+    }
+}
+
 static BOOL DesktopActive(void) {
+    if (desktopSessionEnded) {
+        return NO;
+    }
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-    return [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue]
+    BOOL active = [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue]
         && ![session[@"CGSSessionScreenIsLocked"] boolValue];
+    if (!active) {
+        EndDesktopSession();
+    }
+    return active;
+}
+
+static BOOL ScreenAuthorized(void) {
+    if (!DesktopActive() || screenAccessLost) {
+        return NO;
+    }
+    if (CGPreflightScreenCaptureAccess()) {
+        return YES;
+    }
+    screenAccessLost = YES;
+    InvalidateDesktop();
+    return NO;
 }
 
 static NSString *WindowID(CGWindowID window, pid_t pid) {
@@ -117,10 +158,13 @@ static SCShareableContent *ShareableContent(void) {
 }
 
 static NSDictionary *Targets(void) {
-    if (!DesktopActive() || !CGPreflightScreenCaptureAccess()) {
+    if (!ScreenAuthorized()) {
         return Failure(@"permission_denied", @"The desktop session is locked or Screen Recording permission is missing.", NO);
     }
     SCShareableContent *content = ShareableContent();
+    if (!ScreenAuthorized()) {
+        return Failure(@"permission_denied", @"Screen Recording or the desktop session ended while listing targets.", NO);
+    }
     if (!content) {
         return Failure(@"capture_unavailable", @"ScreenCaptureKit did not provide shareable desktop content.", NO);
     }
@@ -199,7 +243,7 @@ static NSData *ScreenshotPNG(SCContentFilter *filter, CGRect rect) {
 
 static NSDictionary *Capture(NSString *target) {
     savedTarget = nil;
-    if (!DesktopActive() || !CGPreflightScreenCaptureAccess()) {
+    if (!ScreenAuthorized()) {
         return Failure(@"permission_denied", @"The desktop session is locked or Screen Recording permission is missing.", NO);
     }
     SCShareableContent *content = ShareableContent();
@@ -234,6 +278,9 @@ static NSDictionary *Capture(NSString *target) {
     }
     NSArray *displays = DisplaySnapshot();
     NSData *png = ScreenshotPNG(filter, rect);
+    if (!ScreenAuthorized()) {
+        return Failure(@"permission_denied", @"Screen Recording or the desktop session ended while capturing.", NO);
+    }
     if (!png || !displays) {
         return Failure(@"capture_unavailable", @"ScreenCaptureKit could not capture the selected target.", NO);
     }
@@ -250,7 +297,17 @@ static NSDictionary *Capture(NSString *target) {
 }
 
 static BOOL InputAuthorized(void) {
-    return DesktopActive() && CGPreflightPostEventAccess() && AXIsProcessTrusted();
+    if (!DesktopActive() || inputAccessLost) {
+        return NO;
+    }
+    BOOL allowed = CGPreflightPostEventAccess() && AXIsProcessTrusted();
+    if (allowed) {
+        inputPreviouslyAuthorized = YES;
+    } else if (inputPreviouslyAuthorized) {
+        inputAccessLost = YES;
+        (void)ReleaseInput();
+    }
+    return allowed;
 }
 
 static BOOL PostMouse(CGEventType type, CGPoint point, CGMouseButton button, int64_t clickState) {
@@ -419,6 +476,9 @@ static NSDictionary *Input(NSDictionary *request) {
     NSString *target = request[@"target"];
     NSDictionary *input = request[@"input"];
     NSString *kind = input[@"kind"];
+    if (!ScreenAuthorized()) {
+        return Failure(@"permission_denied", @"The desktop session ended or Screen Recording access was revoked.", NO);
+    }
     if (!InputAuthorized()) {
         return Failure(@"permission_denied", @"The desktop session is locked or Accessibility permission is missing.", NO);
     }
@@ -573,8 +633,8 @@ static NSDictionary *Input(NSDictionary *request) {
 static NSDictionary *Handle(NSDictionary *request) {
     NSString *op = request[@"op"];
     if ([op isEqualToString:@"probe"]) {
-        return Result(@{@"screen": @(DesktopActive() && CGPreflightScreenCaptureAccess()),
-            @"input": @(InputAuthorized())});
+        BOOL screen = ScreenAuthorized();
+        return Result(@{@"screen": @(screen), @"input": @(screen && InputAuthorized())});
     }
     if ([op isEqualToString:@"targets"]) return Targets();
     if ([op isEqualToString:@"capture"]) return Capture(request[@"target"]);
@@ -583,6 +643,118 @@ static NSDictionary *Handle(NSDictionary *request) {
         return ReleaseInput() ? Result(nil) : Failure(@"delivery_unknown", @"Could not release desktop input.", YES);
     }
     return Failure(@"invalid_request", @"Unknown macOS desktop operation.", NO);
+}
+
+static BOOL ReplyToRecord(const char *line, size_t length) {
+    @autoreleasepool {
+        NSData *record = [NSData dataWithBytes:line length:length];
+        id request = [NSJSONSerialization JSONObjectWithData:record options:0 error:NULL];
+        NSDictionary *reply;
+        @try {
+            reply = [request isKindOfClass:NSDictionary.class] ? Handle(request)
+                : Failure(@"invalid_request", @"Invalid macOS desktop record.", NO);
+        } @catch (NSException *exception) {
+            (void)exception;
+            reply = Failure(@"delivery_unknown", @"The macOS desktop helper could not complete the request.", YES);
+        }
+        NSData *bytes = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
+        return bytes && fwrite(bytes.bytes, 1, bytes.length, stdout) == bytes.length
+            && fputc('\n', stdout) != EOF && fflush(stdout) != EOF;
+    }
+}
+
+static void StdinReady(CFFileDescriptorRef descriptor, CFOptionFlags callbacks, void *context) {
+    (void)descriptor;
+    (void)callbacks;
+    *(BOOL *)context = YES;
+}
+
+static void RunRequests(CFFileDescriptorRef input, BOOL *ready) {
+    char buffer[64 * 1024];
+    size_t buffered = 0;
+    for (;;) {
+        @autoreleasepool {
+            *ready = NO;
+            CFFileDescriptorEnableCallBacks(input, kCFFileDescriptorReadCallBack);
+            while (!*ready) {
+                if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600, true) == kCFRunLoopRunFinished) {
+                    return;
+                }
+            }
+
+            // Keep request handling outside the file descriptor callback so capture can pump the main run loop.
+            ssize_t count = read(STDIN_FILENO, buffer + buffered, sizeof(buffer) - buffered);
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                return;
+            }
+            char *start = buffer;
+            const char *end = buffer + buffered + count;
+            for (;;) {
+                char *newline = memchr(start, '\n', (size_t)(end - start));
+                if (!newline) {
+                    break;
+                }
+                if (!ReplyToRecord(start, (size_t)(newline - start))) {
+                    return;
+                }
+                start = newline + 1;
+            }
+            buffered = (size_t)(end - start);
+            if (buffered == sizeof(buffer)) {
+                return;
+            }
+            memmove(buffer, start, buffered);
+        }
+    }
+}
+
+static int ServeRequests(void) {
+    BOOL ready = NO;
+    CFFileDescriptorContext context = {.info = &ready};
+    CFFileDescriptorRef input = CFFileDescriptorCreate(kCFAllocatorDefault, STDIN_FILENO, false, StdinReady, &context);
+    if (!input) {
+        return 1;
+    }
+    CFRunLoopSourceRef source = CFFileDescriptorCreateRunLoopSource(kCFAllocatorDefault, input, 0);
+    if (!source) {
+        CFRelease(input);
+        return 1;
+    }
+    CFRunLoopRef loop = CFRunLoopGetCurrent();
+    CFRunLoopAddSource(loop, source, kCFRunLoopDefaultMode);
+
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    NSNotificationCenter *center = workspace.notificationCenter;
+    NSMutableArray *observers = [NSMutableArray array];
+    for (NSString *name in @[NSWorkspaceSessionDidResignActiveNotification,
+            NSWorkspaceScreensDidSleepNotification, NSWorkspaceWillSleepNotification]) {
+        [observers addObject:[center addObserverForName:name object:workspace queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *notification) {
+                (void)notification;
+                EndDesktopSession();
+            }]];
+    }
+
+    // The session can lock without sleeping the display or switching users.
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *unused) {
+        (void)unused;
+        @autoreleasepool {
+            (void)DesktopActive();
+        }
+    }];
+    RunRequests(input, &ready);
+    [timer invalidate];
+    for (id observer in observers) {
+        [center removeObserver:observer];
+    }
+    CFRunLoopSourceInvalidate(source);
+    CFFileDescriptorInvalidate(input);
+    CFRelease(source);
+    CFRelease(input);
+    return ReleaseInput() ? 0 : 1;
 }
 
 int main(int argc, const char *argv[]) {
@@ -597,26 +769,6 @@ int main(int argc, const char *argv[]) {
         }
         if (argc != 1) return 2;
         signal(SIGPIPE, SIG_IGN);
-        char line[64 * 1024];
-        while (fgets(line, sizeof(line), stdin)) {
-            @autoreleasepool {
-                size_t length = strlen(line);
-                if (!length || line[length - 1] != '\n') break;
-                NSData *record = [NSData dataWithBytes:line length:length];
-                id request = [NSJSONSerialization JSONObjectWithData:record options:0 error:NULL];
-                NSDictionary *reply;
-                @try {
-                    reply = [request isKindOfClass:NSDictionary.class] ? Handle(request)
-                        : Failure(@"invalid_request", @"Invalid macOS desktop record.", NO);
-                } @catch (NSException *exception) {
-                    (void)exception;
-                    reply = Failure(@"delivery_unknown", @"The macOS desktop helper could not complete the request.", YES);
-                }
-                NSData *bytes = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
-                if (!bytes || fwrite(bytes.bytes, 1, bytes.length, stdout) != bytes.length
-                    || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) break;
-            }
-        }
-        return ReleaseInput() ? 0 : 1;
+        return ServeRequests();
     }
 }
