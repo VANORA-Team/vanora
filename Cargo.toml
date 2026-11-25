@@ -2,6 +2,7 @@
 members = [
     "crates/vanora-cli",
     "crates/vanora-client",
+    "crates/vanora-computer-use",
     "crates/vanora-core",
     "crates/vanora-durable",
     "crates/vanora-im",

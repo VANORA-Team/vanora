@@ -1,0 +1,89 @@
+//! Capturing and controlling an authorized graphical desktop.
+
+mod helper;
+mod session;
+
+use std::sync::atomic::AtomicBool;
+
+use anyhow::Result;
+pub use helper::run_helper;
+use image::RgbaImage;
+pub use session::{BackendInputFailure, DesktopSession};
+pub use vanora_protocol::computer_use::{
+    Button, Capabilities, Modifier, Point, Target, TargetKind,
+};
+
+/// The identity and coordinate space of a particular capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Geometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub revision: u64,
+}
+
+pub struct Capture {
+    pub image: RgbaImage,
+    pub geometry: Geometry,
+}
+
+pub enum Input {
+    Move {
+        point: Point,
+    },
+    Click {
+        point: Point,
+        button: Button,
+        count: u8,
+    },
+    Drag {
+        path: Vec<Point>,
+    },
+    Scroll {
+        point: Point,
+        delta_x: i32,
+        delta_y: i32,
+    },
+    Keypress {
+        key: String,
+        modifiers: Vec<Modifier>,
+        hold_ms: u32,
+    },
+    Type {
+        text: String,
+    },
+}
+
+/// Backends own their connection to the graphical login session or test display.
+/// Recheck target identity, geometry, and input routing before sending input.
+pub trait Backend {
+    /// Activate any platform consent needed for an already authorized grant.
+    fn authorize(
+        &mut self,
+        _grant: &vanora_protocol::computer_use::Grant,
+        _cancelled: &AtomicBool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn targets(&mut self) -> Result<Vec<Target>>;
+    fn capture(&mut self, target: &Target) -> Result<Capture>;
+    fn perform(
+        &mut self,
+        target: &Target,
+        geometry: Geometry,
+        input: &Input,
+        cancelled: &AtomicBool,
+    ) -> Result<()>;
+    fn capabilities(&self) -> Capabilities;
+
+    fn release(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// End the backend session and release its input ownership.
+    fn close(&mut self) -> Result<()> {
+        self.release()
+    }
+}
