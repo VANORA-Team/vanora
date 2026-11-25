@@ -36,6 +36,29 @@ static BOOL screenAccessLost;
 static BOOL inputPreviouslyAuthorized;
 static BOOL inputAccessLost;
 
+@interface VanoraAXElement : NSObject
+@property(nonatomic, strong) id object;
+@property(nonatomic, copy) NSString *role;
+@property(nonatomic, copy) NSString *label;
+@property(nonatomic) CGRect bounds;
+@end
+@implementation VanoraAXElement
+@end
+
+@interface VanoraAXSnapshot : NSObject
+@property(nonatomic, copy) NSString *target;
+@property(nonatomic, copy) NSString *windowId;
+@property(nonatomic, strong) id root;
+@property(nonatomic, copy) NSArray *displays;
+@property(nonatomic) CGRect windowBounds;
+@property(nonatomic) NSTimeInterval observedAt;
+@property(nonatomic, copy) NSDictionary<NSNumber *, VanoraAXElement *> *elements;
+@end
+@implementation VanoraAXSnapshot
+@end
+
+static VanoraAXSnapshot *accessibilitySnapshot;
+
 static BOOL ReleaseInput(void);
 
 static NSDictionary *Result(id value) {
@@ -83,6 +106,7 @@ static NSArray *DisplaySnapshot(void) {
 
 static void InvalidateDesktop(void) {
     savedTarget = nil;
+    accessibilitySnapshot = nil;
     (void)ReleaseInput();
 }
 
@@ -320,6 +344,7 @@ static BOOL InputAuthorized(void) {
         inputPreviouslyAuthorized = YES;
     } else if (inputPreviouslyAuthorized) {
         inputAccessLost = YES;
+        accessibilitySnapshot = nil;
         (void)ReleaseInput();
     }
     return allowed;
@@ -488,6 +513,8 @@ static const NSUInteger AXNodeLimit = 128;
 static const NSUInteger AXDepthLimit = 12;
 static const CFIndex AXChildLimit = 32;
 static const CFIndex AXWindowLimit = 64;
+static const NSUInteger AXActionLimit = 16;
+static const NSTimeInterval AXActionLifetime = 60.0;
 
 static BOOL AXTimeRemaining(NSTimeInterval deadline) {
     return NSProcessInfo.processInfo.systemUptime < deadline;
@@ -611,6 +638,70 @@ static NSString *AXOutputString(id object) {
     return clean.length ? clean : nil;
 }
 
+static BOOL AXPressRole(NSString *role, NSString *subrole) {
+    if (subrole.length) return NO;
+    return [role isEqualToString:(__bridge NSString *)kAXButtonRole]
+        || [role isEqualToString:(__bridge NSString *)kAXCheckBoxRole]
+        || [role isEqualToString:(__bridge NSString *)kAXRadioButtonRole];
+}
+
+static NSString *AXLabel(AXUIElementRef element, NSString *role, NSTimeInterval deadline) {
+    NSString *label = AXOutputString(AXRead(element, kAXTitleAttribute, deadline));
+    if (!label && [@[(__bridge NSString *)kAXButtonRole, (__bridge NSString *)kAXLinkRole,
+            (__bridge NSString *)kAXImageRole] containsObject:role]) {
+        label = AXOutputString(AXRead(element, kAXDescriptionAttribute, deadline));
+    }
+    return label;
+}
+
+static BOOL AXSupportsPress(AXUIElementRef element, NSTimeInterval deadline) {
+    if (!AXTimeRemaining(deadline)) return NO;
+    CFArrayRef actions = NULL;
+    AXError error = AXUIElementCopyActionNames(element, &actions);
+    NSArray *names = CFBridgingRelease(actions);
+    return error == kAXErrorSuccess && [names containsObject:(__bridge NSString *)kAXPressAction];
+}
+
+static BOOL AXHitsElement(AXUIElementRef system, AXUIElementRef element, CGRect bounds,
+    NSArray<NSDictionary *> *windows, NSDictionary *window, NSTimeInterval deadline) {
+    CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    if (!AXTimeRemaining(deadline) || !element || HitWindow(windows, center) != window) return NO;
+    for (NSDictionary *other in windows) {
+        if (other == window) break;
+        if ([other[(__bridge NSString *)kCGWindowAlpha] doubleValue] > 0.01
+            && CGRectIntersectsRect(WindowBounds(other), bounds)) return NO;
+    }
+    AXUIElementRef hit = NULL;
+    AXError error = AXUIElementCopyElementAtPosition(system, (float)center.x, (float)center.y, &hit);
+    BOOL matches = error == kAXErrorSuccess && hit && CFEqual(hit, element);
+    if (hit) CFRelease(hit);
+    return matches;
+}
+
+static BOOL AXWindowFocused(AXUIElementRef app, AXUIElementRef window, pid_t pid, NSTimeInterval deadline) {
+    __attribute__((objc_precise_lifetime)) id focused = AXRead(app, kAXFocusedWindowAttribute, deadline);
+    AXUIElementRef focusedWindow = AXElement(focused);
+    NSRunningApplication *foreground = NSWorkspace.sharedWorkspace.frontmostApplication;
+    return focusedWindow && CFEqual(window, focusedWindow) && foreground.processIdentifier == pid
+        && !ProtectedApplication(foreground);
+}
+
+static BOOL AXElementOnDisplay(CGRect bounds, NSArray *displays) {
+    for (NSArray *display in displays) {
+        CGRect rect = CGRectMake([display[1] doubleValue], [display[2] doubleValue],
+            [display[3] doubleValue], [display[4] doubleValue]);
+        if (CGRectContainsRect(rect, bounds)) return YES;
+    }
+    return NO;
+}
+
+static id AXSystemWithTimeout(void) {
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    id object = CFBridgingRelease(system);
+    if (!system || AXUIElementSetMessagingTimeout(system, 0.12f) != kAXErrorSuccess) return nil;
+    return object;
+}
+
 static NSArray *AXChildElements(AXUIElementRef element, NSTimeInterval deadline, BOOL *truncated) {
     for (NSString *attribute in @[(__bridge NSString *)kAXVisibleChildrenAttribute, (__bridge NSString *)kAXChildrenAttribute]) {
         if (!AXTimeRemaining(deadline)) break;
@@ -633,7 +724,8 @@ static NSArray *AXChildElements(AXUIElementRef element, NSTimeInterval deadline,
 }
 
 static void CollectAXNodes(id object, AXUIElementRef root, pid_t pid, CGRect visible, NSUInteger depth,
-    NSTimeInterval deadline, NSMutableSet *visited, NSMutableArray *nodes, BOOL *truncated) {
+    NSTimeInterval deadline, NSMutableSet *visited, NSMutableArray *nodes, BOOL *truncated,
+    NSMutableDictionary<NSNumber *, VanoraAXElement *> *candidates) {
     if (visited.count >= AXNodeLimit || depth > AXDepthLimit || !AXTimeRemaining(deadline)) {
         *truncated = YES;
         return;
@@ -664,17 +756,23 @@ static void CollectAXNodes(id object, AXUIElementRef root, pid_t pid, CGRect vis
     if (!safeRole) return;
     NSMutableDictionary *node = [@{@"depth": @(depth), @"role": safeRole} mutableCopy];
     if (CGRectEqualToRect(bounds, clipped)) {
-        NSString *label = AXOutputString(AXRead(element, kAXTitleAttribute, deadline));
-        if (!label && [@[(__bridge NSString *)kAXButtonRole, (__bridge NSString *)kAXLinkRole,
-                (__bridge NSString *)kAXImageRole] containsObject:role]) {
-            label = AXOutputString(AXRead(element, kAXDescriptionAttribute, deadline));
-        }
+        NSString *label = AXLabel(element, role, deadline);
         if (label) node[@"label"] = label;
         Boolean writable = true;
         if ([role isEqualToString:(__bridge NSString *)kAXStaticTextRole] && AXTimeRemaining(deadline)
             && AXUIElementIsAttributeSettable(element, kAXValueAttribute, &writable) == kAXErrorSuccess && !writable) {
             NSString *text = AXOutputString(AXRead(element, kAXValueAttribute, deadline));
             if (text) node[@"text"] = text;
+        }
+        if (candidates && candidates.count < AXActionLimit && depth > 0 && AXPressRole(role, subrole)
+            && AXRead(element, kAXEnabledAttribute, deadline) == (__bridge id)kCFBooleanTrue
+            && AXSupportsPress(element, deadline)) {
+            VanoraAXElement *candidate = [VanoraAXElement new];
+            candidate.object = object;
+            candidate.role = role;
+            candidate.label = label;
+            candidate.bounds = bounds;
+            candidates[@(nodes.count)] = candidate;
         }
     }
     [nodes addObject:node];
@@ -683,18 +781,18 @@ static void CollectAXNodes(id object, AXUIElementRef root, pid_t pid, CGRect vis
             *truncated = YES;
             break;
         }
-        CollectAXNodes(child, root, pid, clipped, depth + 1, deadline, visited, nodes, truncated);
+        CollectAXNodes(child, root, pid, clipped, depth + 1, deadline, visited, nodes, truncated, candidates);
     }
 }
 
-static NSDictionary *ReadAccessibility(NSString *target) {
+static NSDictionary *ReadAccessibility(NSString *target, BOOL interactive) {
+    accessibilitySnapshot = nil;
     if (!ScreenAuthorized() || !AXIsProcessTrusted()) {
         return Failure(@"permission_denied", @"An active desktop with Screen Recording and Accessibility access is required.", NO);
     }
-    AXUIElementRef system = AXUIElementCreateSystemWide();
-    AXError timeout = system ? AXUIElementSetMessagingTimeout(system, 0.12f) : kAXErrorFailure;
-    if (system) CFRelease(system);
-    if (timeout != kAXErrorSuccess) {
+    __attribute__((objc_precise_lifetime)) id systemObject = AXSystemWithTimeout();
+    AXUIElementRef system = AXElement(systemObject);
+    if (!system) {
         return Failure(@"capability_unavailable", @"Accessibility messaging could not be bounded.", NO);
     }
 
@@ -722,9 +820,9 @@ static NSDictionary *ReadAccessibility(NSString *target) {
     }
 
     pid_t pid = owner.processIdentifier;
-    id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    __attribute__((objc_precise_lifetime)) id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
     AXUIElementRef app = AXElement(application);
-    id focused = nil;
+    __attribute__((objc_precise_lifetime)) id focused = nil;
     if (displayRead) {
         focused = AXRead(app, kAXFocusedWindowAttribute, deadline);
         AXUIElementRef element = AXElement(focused);
@@ -736,7 +834,7 @@ static NSDictionary *ReadAccessibility(NSString *target) {
             }
         }
     }
-    id rootObject = AXWindowForGraphicsWindow(app, window, windows, pid, deadline);
+    __attribute__((objc_precise_lifetime)) id rootObject = AXWindowForGraphicsWindow(app, window, windows, pid, deadline);
     AXUIElementRef root = AXElement(rootObject);
     AXUIElementRef focusedWindow = AXElement(focused);
     if (!root || (displayRead && (!focusedWindow || !CFEqual(focusedWindow, root)))) {
@@ -745,28 +843,26 @@ static NSDictionary *ReadAccessibility(NSString *target) {
     CGRect bounds = WindowBounds(window);
     NSString *windowId = displayRead ? WindowID([window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue], pid) : target;
     NSMutableArray *nodes = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, VanoraAXElement *> *candidates = interactive && InputAuthorized()
+        ? [NSMutableDictionary dictionary] : nil;
     BOOL truncated = NO;
     // Keep time in reserve to confirm the window and its authorization before returning any content.
-    CollectAXNodes(rootObject, root, pid, bounds, 0, deadline - 0.35, [NSMutableSet set], nodes, &truncated);
+    CollectAXNodes(rootObject, root, pid, bounds, 0, deadline - (candidates ? 0.65 : 0.35),
+        [NSMutableSet set], nodes, &truncated, candidates);
 
     if (!ScreenAuthorized() || !AXIsProcessTrusted()) {
         return Failure(@"permission_denied", @"Desktop or Accessibility access ended during the read.", NO);
     }
     NSArray<NSDictionary *> *currentWindows = WindowInfo();
     NSDictionary *current = WindowForTarget(currentWindows, windowId);
-    id checkObject = AXWindowForGraphicsWindow(app, current, currentWindows, pid, deadline);
+    __attribute__((objc_precise_lifetime)) id checkObject = AXWindowForGraphicsWindow(app, current, currentWindows, pid, deadline);
     AXUIElementRef check = AXElement(checkObject);
     if (!check || !CFEqual(root, check) || !CGRectEqualToRect(bounds, WindowBounds(current))
         || ![displays isEqualToArray:DisplaySnapshot()]) {
         return Failure(@"target_changed", @"The desktop source changed during the accessibility read.", NO);
     }
-    if (displayRead) {
-        id finalFocused = AXRead(app, kAXFocusedWindowAttribute, deadline);
-        AXUIElementRef finalWindow = AXElement(finalFocused);
-        NSRunningApplication *foreground = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (!finalWindow || !CFEqual(root, finalWindow) || foreground.processIdentifier != pid || ProtectedApplication(foreground)) {
-            return Failure(@"target_changed", @"The focused window changed during the accessibility read.", NO);
-        }
+    if (displayRead && !AXWindowFocused(app, root, pid, deadline)) {
+        return Failure(@"target_changed", @"The focused window changed during the accessibility read.", NO);
     }
     if (!ScreenAuthorized() || !AXIsProcessTrusted()) {
         return Failure(@"permission_denied", @"Desktop or Accessibility access ended during the read.", NO);
@@ -774,10 +870,103 @@ static NSDictionary *ReadAccessibility(NSString *target) {
     if (!nodes.count) {
         return Failure(@"capability_unavailable", @"No visible accessibility data was available for the authorized window.", NO);
     }
-    return Result(@{@"nodes": nodes, @"truncated": @(truncated)});
+    NSDictionary *tree = @{@"nodes": nodes, @"truncated": @(truncated)};
+    if (!interactive) return Result(tree);
+
+    NSMutableDictionary<NSNumber *, VanoraAXElement *> *visible = [NSMutableDictionary dictionary];
+    if (candidates.count && InputAuthorized() && AXWindowFocused(app, root, pid, deadline)) {
+        for (NSNumber *index in [candidates.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            VanoraAXElement *candidate = candidates[index];
+            if (AXElementOnDisplay(candidate.bounds, displays)
+                && AXHitsElement(system, AXElement(candidate.object), candidate.bounds, currentWindows, current, deadline - 0.13)) {
+                visible[index] = candidate;
+            }
+        }
+    }
+    if (!ScreenAuthorized() || !AXIsProcessTrusted()) {
+        return Failure(@"permission_denied", @"Desktop or Accessibility access ended during the read.", NO);
+    }
+    if (visible.count && InputAuthorized() && AXWindowFocused(app, root, pid, deadline)) {
+        accessibilitySnapshot = [VanoraAXSnapshot new];
+        accessibilitySnapshot.target = target;
+        accessibilitySnapshot.windowId = windowId;
+        accessibilitySnapshot.root = rootObject;
+        accessibilitySnapshot.displays = displays;
+        accessibilitySnapshot.windowBounds = bounds;
+        accessibilitySnapshot.observedAt = NSProcessInfo.processInfo.systemUptime;
+        accessibilitySnapshot.elements = visible;
+    }
+    NSArray *invokable = [accessibilitySnapshot.elements.allKeys sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    return Result(@{@"tree": tree, @"invokableNodes": invokable});
+}
+
+static NSDictionary *InvokeAccessibility(NSString *target, NSNumber *index) {
+    __attribute__((objc_precise_lifetime)) VanoraAXSnapshot *snapshot = accessibilitySnapshot;
+    accessibilitySnapshot = nil;
+    if (!ScreenAuthorized() || !InputAuthorized()) {
+        return Failure(@"permission_denied", @"Desktop or Accessibility input access has ended.", NO);
+    }
+    VanoraAXElement *candidate = [index isKindOfClass:NSNumber.class] ? snapshot.elements[index] : nil;
+    if (!candidate || ![snapshot.target isEqualToString:target]
+        || NSProcessInfo.processInfo.systemUptime - snapshot.observedAt >= AXActionLifetime) {
+        return Failure(@"snapshot_stale", @"The accessibility element no longer belongs to the current snapshot.", NO);
+    }
+    NSArray<NSDictionary *> *windows = WindowInfo();
+    NSDictionary *window = WindowForTarget(windows, snapshot.windowId);
+    if (!window || !CGRectEqualToRect(snapshot.windowBounds, WindowBounds(window))
+        || ![snapshot.displays isEqualToArray:DisplaySnapshot()]) {
+        return Failure(@"target_changed", @"The authorized window or display layout changed.", NO);
+    }
+    pid_t pid = [window[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+    const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.5;
+    __attribute__((objc_precise_lifetime)) id systemObject = AXSystemWithTimeout();
+    AXUIElementRef system = AXElement(systemObject);
+    __attribute__((objc_precise_lifetime)) id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    AXUIElementRef app = AXElement(application);
+    __attribute__((objc_precise_lifetime)) id rootObject = AXWindowForGraphicsWindow(app, window, windows, pid, deadline);
+    AXUIElementRef root = AXElement(rootObject);
+    AXUIElementRef element = AXElement(candidate.object);
+    if (!system || !root || !CFEqual(root, AXElement(snapshot.root)) || !AXHasOwner(element, pid)
+        || !AXWindowFocused(app, root, pid, deadline)) {
+        return Failure(@"target_unsafe", @"The authorized window no longer has a confirmed accessibility focus.", NO);
+    }
+
+    NSArray *attributes = AXReadAttributes(element, @[(__bridge NSString *)kAXRoleAttribute,
+        (__bridge NSString *)kAXSubroleAttribute, (__bridge NSString *)kAXPositionAttribute,
+        (__bridge NSString *)kAXSizeAttribute, (__bridge NSString *)kAXWindowAttribute,
+        (__bridge NSString *)kAXEnabledAttribute], deadline);
+    NSString *role = AXString(attributes[0]);
+    AXUIElementRef ownerWindow = AXElement(attributes[4]);
+    CGRect bounds = AXBounds(attributes[2], attributes[3]);
+    if (!attributes || !AXSubroleIsReadable(attributes[1]) || !AXPressRole(role, AXString(attributes[1]))
+        || ![role isEqualToString:candidate.role] || !ownerWindow || !CFEqual(ownerWindow, root)
+        || attributes[5] != (__bridge id)kCFBooleanTrue || !CGRectEqualToRect(bounds, candidate.bounds)
+        || !CGRectContainsRect(snapshot.windowBounds, bounds) || !AXElementOnDisplay(bounds, snapshot.displays)) {
+        return Failure(@"snapshot_stale", @"The accessibility control changed or is disabled.", NO);
+    }
+    NSString *label = AXLabel(element, role, deadline);
+    if ((label || candidate.label) && ![label isEqualToString:candidate.label]) {
+        return Failure(@"snapshot_stale", @"The accessibility control changed.", NO);
+    }
+    NSArray<NSDictionary *> *currentWindows = WindowInfo();
+    NSDictionary *current = WindowForTarget(currentWindows, snapshot.windowId);
+    if (!current || !CGRectEqualToRect(snapshot.windowBounds, WindowBounds(current))
+        || ![snapshot.displays isEqualToArray:DisplaySnapshot()]
+        || !AXSupportsPress(element, deadline)
+        || !AXHitsElement(system, element, bounds, currentWindows, current, deadline)
+        || !AXWindowFocused(app, root, pid, deadline) || !AXTimeRemaining(deadline)) {
+        return Failure(@"target_unsafe", @"The accessibility control is no longer visible and actionable.", NO);
+    }
+    if (!ScreenAuthorized() || !InputAuthorized()) {
+        return Failure(@"permission_denied", @"Desktop or Accessibility input access has ended.", NO);
+    }
+    AXError error = AXUIElementPerformAction(element, kAXPressAction);
+    return error == kAXErrorSuccess ? Result(nil)
+        : Failure(@"delivery_unknown", @"macOS did not confirm the accessibility action.", YES);
 }
 
 static NSDictionary *Input(NSDictionary *request) {
+    accessibilitySnapshot = nil;
     NSString *target = request[@"target"];
     NSDictionary *input = request[@"input"];
     NSString *kind = input[@"kind"];
@@ -941,11 +1130,18 @@ static NSDictionary *Handle(NSDictionary *request) {
         BOOL screen = ScreenAuthorized();
         BOOL input = screen && InputAuthorized();
         BOOL sessionActive = !desktopSessionEnded;
-        return Result(@{@"screen": @(screen), @"input": @(input), @"sessionActive": @(sessionActive)});
+        return Result(@{@"screen": @(screen), @"input": @(input), @"sessionActive": @(sessionActive),
+            @"accessibilityActions": @YES});
     }
     if ([op isEqualToString:@"targets"]) return Targets();
     if ([op isEqualToString:@"capture"]) return Capture(request[@"target"]);
-    if ([op isEqualToString:@"accessibility"]) return ReadAccessibility(request[@"target"]);
+    if ([op isEqualToString:@"accessibility"]) return ReadAccessibility(request[@"target"], NO);
+    if ([op isEqualToString:@"accessibility_snapshot"]) return ReadAccessibility(request[@"target"], YES);
+    if ([op isEqualToString:@"invoke_accessibility"]) return InvokeAccessibility(request[@"target"], request[@"nodeIndex"]);
+    if ([op isEqualToString:@"discard_accessibility"]) {
+        accessibilitySnapshot = nil;
+        return Result(nil);
+    }
     if ([op isEqualToString:@"input"]) return Input(request);
     if ([op isEqualToString:@"release"]) {
         return ReleaseInput() ? Result(nil) : Failure(@"delivery_unknown", @"Could not release desktop input.", YES);

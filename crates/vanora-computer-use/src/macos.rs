@@ -23,8 +23,8 @@ use vanora_protocol::computer_use::{
 };
 
 use crate::{
-    Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Point, Target,
-    target_ids::TargetIds,
+    AccessibilitySnapshot, Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry,
+    Input, Point, Target, target_ids::TargetIds,
 };
 
 const BUNDLE_EXECUTABLE: &str = "VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos";
@@ -60,6 +60,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
     Ok(Box::new(MacDesktop {
         helper,
         input_allowed: permissions.input,
+        accessibility_actions: permissions.accessibility_actions,
         target_ids: TargetIds::default(),
     }))
 }
@@ -67,6 +68,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
 struct MacDesktop {
     helper: Helper,
     input_allowed: bool,
+    accessibility_actions: bool,
     target_ids: TargetIds,
 }
 
@@ -77,6 +79,15 @@ struct Permissions {
     input: bool,
     #[serde(rename = "sessionActive")]
     session_active: Option<bool>,
+    #[serde(default, rename = "accessibilityActions")]
+    accessibility_actions: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InteractiveObservation {
+    tree: AccessibilityTree,
+    invokable_nodes: Vec<usize>,
 }
 
 fn input_permission<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
@@ -136,30 +147,91 @@ impl Backend for MacDesktop {
         target: &Target,
         cancelled: &AtomicBool,
     ) -> Result<AccessibilityTree, Failure> {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(Failure::new(
-                ErrorCode::Cancelled,
-                "Accessibility observation was cancelled.",
-            ));
+        self.read_accessibility(target, cancelled, "accessibility")
+    }
+
+    fn accessibility_snapshot(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+    ) -> Result<AccessibilitySnapshot, Failure> {
+        if !self.accessibility_actions || !self.input_allowed {
+            return self
+                .accessibility(target, cancelled)
+                .map(|tree| AccessibilitySnapshot {
+                    tree,
+                    invokable_nodes: Vec::new(),
+                });
         }
-        let target = self.target_ids.resolve(target).map_err(|_| {
-            Failure::new(
-                ErrorCode::TargetChanged,
-                "The selected macOS target is no longer available.",
-            )
-        })?;
-        self.helper
+        let observation: InteractiveObservation =
+            self.read_accessibility(target, cancelled, "accessibility_snapshot")?;
+        Ok(AccessibilitySnapshot {
+            tree: observation.tree,
+            invokable_nodes: observation.invokable_nodes,
+        })
+    }
+
+    fn invoke_accessibility(
+        &mut self,
+        target: &Target,
+        node_index: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<(), BackendInputFailure> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(accessibility_cancelled(Delivery::NotSent));
+        }
+        if !self.accessibility_actions || !self.input_allowed {
+            return Err(BackendInputFailure {
+                error: Failure::new(
+                    ErrorCode::CapabilityUnavailable,
+                    "The macOS desktop helper has no accessibility input capability.",
+                ),
+                delivery: Delivery::NotSent,
+            });
+        }
+        let target = self
+            .target_ids
+            .resolve(target)
+            .map_err(|_| BackendInputFailure {
+                error: Failure::new(
+                    ErrorCode::TargetChanged,
+                    "The selected macOS target is no longer available.",
+                ),
+                delivery: Delivery::NotSent,
+            })?;
+        let result = self
+            .helper
             .call(
-                json!({"op":"accessibility", "target":target.id}),
+                json!({"op":"invoke_accessibility", "target":target.id, "nodeIndex":node_index}),
                 INPUT_TIMEOUT,
             )
-            .map_err(|error| match error.downcast::<BackendInputFailure>() {
-                Ok(failure) => failure.error,
-                Err(_) => Failure::new(
-                    ErrorCode::BackendUnavailable,
-                    "The macOS helper did not return an accessibility observation.",
-                ),
-            })
+            .map_err(|error| {
+                error
+                    .downcast::<BackendInputFailure>()
+                    .unwrap_or_else(|_| BackendInputFailure {
+                        error: Failure::new(
+                            ErrorCode::DeliveryUnknown,
+                            "The macOS helper did not confirm the accessibility action.",
+                        ),
+                        delivery: Delivery::Unknown,
+                    })
+            });
+        if cancelled.load(Ordering::Acquire) {
+            let delivery = match &result {
+                Err(failure) if failure.delivery == Delivery::NotSent => Delivery::NotSent,
+                _ => Delivery::Unknown,
+            };
+            return Err(accessibility_cancelled(delivery));
+        }
+        result
+    }
+
+    fn discard_accessibility_snapshot(&mut self) {
+        if self.accessibility_actions {
+            let _ = self
+                .helper
+                .call::<()>(json!({"op":"discard_accessibility"}), INPUT_TIMEOUT);
+        }
     }
 
     fn capture(&mut self, target: &Target) -> Result<Capture> {
@@ -299,6 +371,37 @@ impl Backend for MacDesktop {
 }
 
 impl MacDesktop {
+    fn read_accessibility<T: DeserializeOwned>(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+        operation: &str,
+    ) -> Result<T, Failure> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(accessibility_cancelled(Delivery::NotSent).error);
+        }
+        let target = self.target_ids.resolve(target).map_err(|_| {
+            Failure::new(
+                ErrorCode::TargetChanged,
+                "The selected macOS target is no longer available.",
+            )
+        })?;
+        let result = self
+            .helper
+            .call(json!({"op":operation, "target":target.id}), INPUT_TIMEOUT)
+            .map_err(|error| match error.downcast::<BackendInputFailure>() {
+                Ok(failure) => failure.error,
+                Err(_) => Failure::new(
+                    ErrorCode::BackendUnavailable,
+                    "The macOS helper did not return an accessibility observation.",
+                ),
+            });
+        if cancelled.load(Ordering::Acquire) {
+            return Err(accessibility_cancelled(Delivery::NotSent).error);
+        }
+        result
+    }
+
     fn pointer(
         &mut self,
         target: &Target,
@@ -335,6 +438,16 @@ fn cancelled_input(delivery: Delivery) -> anyhow::Error {
         delivery,
     }
     .into()
+}
+
+fn accessibility_cancelled(delivery: Delivery) -> BackendInputFailure {
+    BackendInputFailure {
+        error: Failure::new(
+            ErrorCode::Cancelled,
+            "The macOS accessibility operation was cancelled.",
+        ),
+        delivery,
+    }
 }
 
 fn after_dispatch(result: Result<()>) -> Result<()> {
@@ -489,6 +602,7 @@ printf '%s\n' '{"result":{"nodes":[{"depth":0,"role":"AXWindow","label":"fixture
 "#,
             ]))?,
             input_allowed: false,
+            accessibility_actions: false,
             target_ids: TargetIds::default(),
         };
         let native = Target {
@@ -503,9 +617,59 @@ printf '%s\n' '{"result":{"nodes":[{"depth":0,"role":"AXWindow","label":"fixture
             desktop.accessibility(&native, &cancelled).unwrap_err().code,
             ErrorCode::TargetChanged
         );
-        let tree = desktop.accessibility(&target, &cancelled)?;
+        let snapshot = desktop.accessibility_snapshot(&target, &cancelled)?;
+        assert!(snapshot.invokable_nodes.is_empty());
+        let tree = snapshot.tree;
         assert_eq!(tree.nodes[0].role, "AXWindow");
         assert_eq!(tree.nodes[0].label.as_deref(), Some("fixture"));
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_snapshot_sends_only_the_native_target_and_index_for_input() -> Result<()> {
+        let mut desktop = MacDesktop {
+            helper: Helper::spawn(Command::new("/bin/sh").args([
+                "-eu", "-c", r#"
+IFS= read -r request
+test "$request" = '{"op":"accessibility_snapshot","target":"window:39:10:0.000000"}'
+printf '%s\n' '{"result":{"tree":{"nodes":[{"depth":0,"role":"AXButton"}],"truncated":false},"invokableNodes":[0]}}'
+IFS= read -r request
+case "$request" in
+    '{"nodeIndex":0,"op":"invoke_accessibility","target":"window:39:10:0.000000"}'|'{"op":"invoke_accessibility","target":"window:39:10:0.000000","nodeIndex":0}') ;;
+    *) exit 1 ;;
+esac
+printf '%s\n' '{"error":{"code":"delivery_unknown","message":"native confirmation lost","delivery":"unknown"}}'
+IFS= read -r request
+test "$request" = '{"op":"discard_accessibility"}'
+printf '%s\n' '{"result":null}'
+"#,
+            ]))?,
+            input_allowed: true,
+            accessibility_actions: true,
+            target_ids: TargetIds::default(),
+        };
+        let target = desktop
+            .target_ids
+            .refresh(vec![Target {
+                id: "window:39:10:0.000000".into(),
+                title: "fixture".into(),
+                kind: TargetKind::Window,
+            }])
+            .remove(0);
+        let cancelled = AtomicBool::new(false);
+        let snapshot = desktop.accessibility_snapshot(&target, &cancelled)?;
+        assert_eq!(snapshot.invokable_nodes, [0]);
+        let error = desktop
+            .invoke_accessibility(&target, 0, &AtomicBool::new(true))
+            .unwrap_err();
+        assert_eq!(error.error.code, ErrorCode::Cancelled);
+        assert_eq!(error.delivery, Delivery::NotSent);
+        let error = desktop
+            .invoke_accessibility(&target, 0, &cancelled)
+            .unwrap_err();
+        assert_eq!(error.error.message, "native confirmation lost");
+        assert_eq!(error.delivery, Delivery::Unknown);
+        desktop.discard_accessibility_snapshot();
         Ok(())
     }
 
@@ -526,6 +690,7 @@ done
 "#,
             ]))?,
             input_allowed: true,
+            accessibility_actions: false,
             target_ids: TargetIds::default(),
         };
         let mut grant = Grant {
@@ -633,6 +798,28 @@ done
             !serde_json::to_string(&accessibility)?.contains("private-ax-fixture-value"),
             "the accessibility snapshot included the secure fixture value"
         );
+        let interactive = backend.accessibility_snapshot(&target, &cancelled)?;
+        let press = interactive
+            .invokable_nodes
+            .iter()
+            .copied()
+            .find(|index| {
+                interactive.tree.nodes[*index].label.as_deref() == Some("Vanora press fixture")
+            })
+            .context("the enabled fixture button did not expose an accessibility action")?;
+        ensure!(
+            interactive.invokable_nodes.iter().all(|index| {
+                interactive.tree.nodes[*index].label.as_deref() != Some("Vanora disabled fixture")
+            }),
+            "the disabled button exposed an accessibility action"
+        );
+        backend.invoke_accessibility(&target, press, &cancelled)?;
+        await_event("accessible-press")?;
+        let stale = backend
+            .invoke_accessibility(&target, press, &cancelled)
+            .unwrap_err();
+        assert_eq!(stale.error.code, ErrorCode::SnapshotStale);
+        assert_eq!(stale.delivery, Delivery::NotSent);
         let initial = backend.capture(&target)?;
         let center = Point {
             x: initial.geometry.width / 2,

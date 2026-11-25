@@ -34,6 +34,7 @@ static void Signal(const char *message) {
     if (event.keyCode == kVK_DownArrow) Signal("arrow");
     if ([event.characters isEqualToString:@"视觉"]) Signal("text");
 }
+- (void)activateFixture:(id)sender { (void)sender; Signal("accessible-press"); }
 @end
 
 int main(int argc, const char *argv[]) {
@@ -53,6 +54,13 @@ int main(int argc, const char *argv[]) {
         NSSecureTextField *password = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(14, 18, 180, 24)];
         password.stringValue = @"private-ax-fixture-value";
         [view addSubview:password];
+        NSButton *press = [NSButton buttonWithTitle:@"Vanora press fixture" target:view action:@selector(activateFixture:)];
+        press.frame = NSMakeRect(14, 155, 132, 26);
+        [view addSubview:press];
+        NSButton *disabled = [NSButton buttonWithTitle:@"Vanora disabled fixture" target:view action:@selector(activateFixture:)];
+        disabled.frame = NSMakeRect(151, 155, 150, 26);
+        disabled.enabled = NO;
+        [view addSubview:disabled];
         [window center];
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:view];
