@@ -16,6 +16,9 @@ use vanora_protocol::computer_use::{
 use super::Transport;
 use crate::CancellationToken;
 
+#[path = "terminal_smoke.rs"]
+mod terminal_smoke;
+
 const MAX_WIDTH: u32 = 320;
 const MAX_HEIGHT: u32 = 240;
 
@@ -79,14 +82,18 @@ async fn find_target(
 }
 
 fn pixels(frame: &Frame) -> Result<RgbaImage> {
+    decode_pixels(frame, MAX_WIDTH, MAX_HEIGHT)
+}
+
+fn decode_pixels(frame: &Frame, max_width: u32, max_height: u32) -> Result<RgbaImage> {
     assert_eq!(frame.mime_type, "image/png");
     let bytes = STANDARD
         .decode(&frame.data)
         .context("decode native PNG body")?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_WIDTH);
-    limits.max_image_height = Some(MAX_HEIGHT);
+    limits.max_image_width = Some(max_width);
+    limits.max_image_height = Some(max_height);
     reader.limits(limits);
     let pixels = reader
         .decode()

@@ -128,3 +128,15 @@ On a dedicated Wayland desktop with GTK 4 and PyGObject, run the installed helpe
 VANORA_DESKTOP_SMOKE_BINARY=/path/to/install/vanora \
   cargo test -p vanora-core --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture
 ```
+
+### Native terminal preview
+
+Use a dedicated graphical login with a true-color terminal, such as Windows Terminal, iTerm2, or Kitty. Run the preview source in a separate graphical session from the terminal window so both desktop grants can stay open. On a configured Linux test desktop with GTK 4 and PyGObject, use a desktop-bound `process.start` to launch `python3 crates/vanora-core/src/computer_use_transport/fixtures/terminal_preview.py`. Select **Vanora Terminal Preview Fixture** and observe it. Keep the desktop grant active and attach the installed Vanora TUI to the same server session with owner access.
+
+Give the terminal window a unique title and close its preview before starting the test. Set `VANORA_DESKTOP_SMOKE_BINARY` to the installed executable and `VANORA_DESKTOP_SMOKE_WINDOW` to that exact terminal window title. Set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` when capturing a private X11 display. Optionally set `VANORA_TERMINAL_SMOKE_ARTIFACTS` to an existing empty directory to save the four captured terminal PNGs.
+
+```sh
+cargo test -p vanora-core --lib --locked installed_terminal_renders_computer_use_preview -- --ignored --nocapture
+```
+
+Follow the prompts in the test output. It checks that all four colors are rendered at their intended relative positions in the native terminal, that the preview redraws when the terminal shrinks, and that Escape dismisses the preview.

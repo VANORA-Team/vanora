@@ -1,0 +1,203 @@
+use super::*;
+use std::io::Write as _;
+
+// Keep typical Retina and mixed-DPI terminal windows below the frame's resize limit.
+const WIDTH: u32 = 4096;
+const HEIGHT: u32 = 3072;
+const OPERATOR_TIMEOUT: Duration = Duration::from_secs(120);
+// The native GTK fixture uses these colors in reading order.
+const COLORS: [[u8; 3]; 4] = [[224, 48, 84], [52, 215, 89], [50, 113, 226], [239, 188, 45]];
+
+struct Swatches {
+    visible: bool,
+    span: Option<(f64, f64)>,
+}
+
+#[tokio::test]
+#[ignore = "requires the installed helper, a native true-color terminal, and an active Vanora preview fixture"]
+async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
+    let (binary, mut args, title) = installed_fixture()?;
+    args.push(OsString::from("helper"));
+    let token = CancellationToken::new();
+    let mut helper = Transport::start(&binary, &args, &token).await?;
+    let target = find_target(&mut helper, &title, &token).await?;
+    let session_id = "installed-terminal-preview".to_owned();
+    let grant = Grant {
+        desktop_session_id: session_id.clone(),
+        scope: Scope::Target {
+            target_id: target.id,
+        },
+        access: Access::Observe,
+        max_image_width: WIDTH,
+        max_image_height: HEIGHT,
+    };
+    let opened = result(
+        helper
+            .request(HelperCommand::Open { grant }, &token)
+            .await?,
+    )?;
+    let Reply::Session {
+        frame: Some(baseline),
+        ..
+    } = opened
+    else {
+        bail!("the installed helper did not capture the terminal window");
+    };
+    ensure!(
+        !swatches(&decode_pixels(&baseline, WIDTH, HEIGHT)?).visible,
+        "close the Computer Use preview before starting the acceptance test"
+    );
+    save_frame("terminal-before.png", &baseline)?;
+
+    println!("Open /computer preview in the named terminal.");
+    let observe = Request::Observe {
+        desktop_session_id: session_id.clone(),
+        crop: None,
+    };
+    let (preview, span) = wait_for_terminal(
+        &mut helper,
+        &observe,
+        &token,
+        "show the four preview colors",
+        |_, swatches| swatches.span,
+    )
+    .await?;
+    save_frame("terminal-preview.png", &preview)?;
+
+    println!(
+        "Shrink the terminal window by at least 15% in both directions, leaving the preview open."
+    );
+    let (resized, resized_span) = wait_for_terminal(
+        &mut helper,
+        &observe,
+        &token,
+        "resize and redraw the preview",
+        |frame, swatches| {
+            swatches.span.filter(|new_span| {
+                frame.width * 100 <= preview.width * 85
+                    && frame.height * 100 <= preview.height * 85
+                    && (new_span.0 < span.0 * 0.9 || new_span.1 < span.1 * 0.9)
+            })
+        },
+    )
+    .await?;
+    save_frame("terminal-preview-resized.png", &resized)?;
+    println!(
+        "Preview resized from {}×{} to {}×{}. Press Escape in the named terminal.",
+        preview.width, preview.height, resized.width, resized.height
+    );
+
+    let (dismissed, ()) = wait_for_terminal(
+        &mut helper,
+        &observe,
+        &token,
+        "dismiss the preview with Escape",
+        |frame, swatches| {
+            (!swatches.visible
+                && (frame.width, frame.height) == (resized.width, resized.height)
+                && frame.data != resized.data)
+                .then_some(())
+        },
+    )
+    .await?;
+    save_frame("terminal-dismissed.png", &dismissed)?;
+    println!(
+        "Captured the terminal before, during, after resizing, and after dismissing its preview. Swatch span changed from {span:?} to {resized_span:?}."
+    );
+
+    let closed = result(
+        helper
+            .execute(
+                Request::Close {
+                    desktop_session_id: session_id,
+                },
+                &token,
+            )
+            .await?,
+    )?;
+    ensure!(
+        matches!(closed, Reply::Session { session, .. } if session.state == SessionState::Closed)
+    );
+    stop(helper).await
+}
+
+async fn wait_for_terminal<T>(
+    helper: &mut Transport,
+    request: &Request,
+    token: &CancellationToken,
+    stage: &str,
+    matches: impl Fn(&Frame, Swatches) -> Option<T>,
+) -> Result<(Frame, T)> {
+    timeout(OPERATOR_TIMEOUT, async {
+        loop {
+            let reply = helper.execute(request.clone(), token).await?;
+            match result(reply) {
+                Ok(Reply::Observation { frame }) => {
+                    let swatches = swatches(&decode_pixels(&frame, WIDTH, HEIGHT)?);
+                    if let Some(value) = matches(&frame, swatches) {
+                        return Ok((frame, value));
+                    }
+                }
+                // A native compositor may drop a frame while the window is being resized.
+                Err(error)
+                    if error
+                        .downcast_ref::<Failure>()
+                        .is_some_and(|error| error.code == ErrorCode::CaptureUnavailable) => {}
+                Err(error) => return Err(error),
+                _ => bail!("expected a fresh observation of the terminal window"),
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("the terminal did not {stage}"))?
+}
+
+fn swatches(image: &RgbaImage) -> Swatches {
+    let mut totals = [[0_u64; 3]; 4];
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if pixel[3] >= 192
+            && let Some(index) = COLORS.iter().position(|color| {
+                color
+                    .iter()
+                    .zip(pixel.0)
+                    .all(|(expected, actual)| expected.abs_diff(actual) <= 24)
+            })
+        {
+            let [count, sum_x, sum_y] = &mut totals[index];
+            *count += 1;
+            *sum_x += u64::from(x);
+            *sum_y += u64::from(y);
+        }
+    }
+    let minimum = (u64::from(image.width()) * u64::from(image.height()) / 500).max(64);
+    if totals.iter().any(|totals| totals[0] < minimum) {
+        return Swatches {
+            visible: totals.iter().any(|totals| totals[0] >= minimum),
+            span: None,
+        };
+    }
+    let [top_left, top_right, bottom_left, bottom_right] =
+        totals.map(|[count, x, y]| (x as f64 / count as f64, y as f64 / count as f64));
+    let span_x = (top_right.0 - top_left.0).min(bottom_right.0 - bottom_left.0);
+    let span_y = (bottom_left.1 - top_left.1).min(bottom_right.1 - top_right.1);
+    Swatches {
+        visible: true,
+        span: (span_x >= f64::from(image.width()) * 0.04
+            && span_y >= f64::from(image.height()) * 0.04)
+            .then_some((span_x, span_y)),
+    }
+}
+
+fn save_frame(name: &str, frame: &Frame) -> Result<()> {
+    if let Some(directory) = env::var_os("VANORA_TERMINAL_SMOKE_ARTIFACTS") {
+        let path = PathBuf::from(directory).join(name);
+        let bytes = STANDARD
+            .decode(&frame.data)
+            .context("decode terminal image")?;
+        std::fs::File::create_new(&path)
+            .and_then(|mut file| file.write_all(&bytes))
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(())
+}
