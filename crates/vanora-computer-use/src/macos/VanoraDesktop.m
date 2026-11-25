@@ -163,6 +163,16 @@ static NSString *DisplayID(CGDirectDisplayID display) {
     return [NSString stringWithFormat:@"display:%u", display];
 }
 
+static CGRect DisplayBoundsInSnapshot(NSArray *displays, NSString *target) {
+    for (NSArray *display in displays) {
+        if ([target isEqualToString:DisplayID([display[0] unsignedIntValue])]) {
+            return CGRectMake([display[1] doubleValue], [display[2] doubleValue],
+                [display[3] doubleValue], [display[4] doubleValue]);
+        }
+    }
+    return CGRectNull;
+}
+
 static BOOL WaitForCapture(dispatch_semaphore_t completion, CFTimeInterval timeout) {
     NSProcessInfo *process = NSProcessInfo.processInfo;
     const NSTimeInterval deadline = process.systemUptime + timeout;
@@ -285,13 +295,18 @@ static NSDictionary *Capture(NSString *target) {
     if (!content) {
         return Failure(@"capture_unavailable", @"ScreenCaptureKit did not provide shareable desktop content.", NO);
     }
+    // The frame origin must come from the same layout used to validate later input.
+    NSArray *displays = DisplaySnapshot();
+    if (!displays) {
+        return Failure(@"capture_unavailable", @"Core Graphics could not read the current display layout.", NO);
+    }
     SCContentFilter *filter;
     CGRect rect = CGRectNull;
     BOOL windowCapture = NO;
     for (SCDisplay *display in content.displays) {
         if ([target isEqualToString:DisplayID(display.displayID)]) {
             filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
-            rect = CGDisplayBounds(display.displayID);
+            rect = DisplayBoundsInSnapshot(displays, target);
             break;
         }
     }
@@ -308,12 +323,11 @@ static NSDictionary *Capture(NSString *target) {
     if (!filter || CGRectIsEmpty(rect)) {
         return Failure(@"target_changed", @"The selected desktop target is no longer visible.", NO);
     }
-    NSArray *displays = DisplaySnapshot();
     NSData *png = ScreenshotPNG(filter, rect);
     if (!ScreenAuthorized()) {
         return Failure(@"permission_denied", @"Screen Recording or the desktop session ended while capturing.", NO);
     }
-    if (displays && ![displays isEqualToArray:DisplaySnapshot()]) {
+    if (![displays isEqualToArray:DisplaySnapshot()]) {
         return Failure(@"target_changed", @"The display layout changed while taking the screenshot.", NO);
     }
     // A window can move during the asynchronous capture without changing the display layout.
@@ -323,7 +337,7 @@ static NSDictionary *Capture(NSString *target) {
             return Failure(@"target_changed", @"The selected window moved, changed size, or closed during capture.", NO);
         }
     }
-    if (!png || !displays) {
+    if (!png) {
         return Failure(@"capture_unavailable", @"ScreenCaptureKit could not capture the selected target.", NO);
     }
     savedTarget = target;
@@ -798,14 +812,7 @@ static NSDictionary *ReadAccessibility(NSString *target, BOOL interactive) {
 
     const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2.2;
     NSArray *displays = DisplaySnapshot();
-    CGRect displayBounds = CGRectNull;
-    for (NSArray *display in displays) {
-        if ([target isEqualToString:DisplayID([display[0] unsignedIntValue])]) {
-            displayBounds = CGRectMake([display[1] doubleValue], [display[2] doubleValue],
-                [display[3] doubleValue], [display[4] doubleValue]);
-            break;
-        }
-    }
+    CGRect displayBounds = DisplayBoundsInSnapshot(displays, target);
     BOOL displayRead = !CGRectIsEmpty(displayBounds);
     NSArray<NSDictionary *> *windows = WindowInfo();
     NSDictionary *window = displayRead ? nil : WindowForTarget(windows, target);
