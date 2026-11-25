@@ -3,6 +3,8 @@
 mod portal;
 
 use std::{
+    env,
+    ffi::OsStr,
     io::{Cursor, Read},
     os::fd::OwnedFd,
     process::{Command, Stdio},
@@ -31,6 +33,7 @@ const DISPLAY: &str = "wayland-portal-display";
 const WINDOW: &str = "wayland-portal-window";
 const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+const VIDEO_DIRECTION_ENV: &str = "VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION";
 
 pub(super) struct WaylandBackend {
     runtime: Runtime,
@@ -38,12 +41,14 @@ pub(super) struct WaylandBackend {
     session: Option<Session>,
     frame: Option<Geometry>,
     revision: u64,
+    video_direction: &'static str,
     held_buttons: Vec<i32>,
     held_keys: Vec<i32>,
 }
 
 impl WaylandBackend {
     pub(super) fn connect() -> Result<Self> {
+        let video_direction = video_direction(env::var_os(VIDEO_DIRECTION_ENV).as_deref())?;
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let connection = runtime
             .block_on(async {
@@ -57,6 +62,7 @@ impl WaylandBackend {
             session: None,
             frame: None,
             revision: 0,
+            video_direction,
             held_buttons: Vec::new(),
             held_keys: Vec::new(),
         })
@@ -296,7 +302,7 @@ impl Backend for WaylandBackend {
     fn capture(&mut self, target: &Target) -> Result<Capture> {
         let session = self.session(target)?;
         let fd = self.runtime.block_on(session.stream_fd(&self.connection))?;
-        let image = pipewire_frame(fd, &session.source)?;
+        let image = pipewire_frame(fd, &session.source, self.video_direction)?;
         let (width, height) = image.dimensions();
         if self
             .frame
@@ -421,7 +427,15 @@ fn portal_coordinates(geometry: Geometry, logical: (u32, u32), point: Point) -> 
     ))
 }
 
-fn pipewire_frame(fd: OwnedFd, source: &Source) -> Result<RgbaImage> {
+fn video_direction(configured: Option<&OsStr>) -> Result<&'static str> {
+    match configured.unwrap_or(OsStr::new("auto")) {
+        value if value == "auto" => Ok("video-direction=auto"),
+        value if value == "vert" => Ok("video-direction=vert"),
+        _ => bail!("{VIDEO_DIRECTION_ENV} must be auto or vert"),
+    }
+}
+
+fn pipewire_frame(fd: OwnedFd, source: &Source, video_direction: &str) -> Result<RgbaImage> {
     // Passing the authorized PipeWire socket as stdin keeps all other PipeWire
     // nodes outside the scope of the GStreamer process.
     let node = match source.serial {
@@ -440,6 +454,10 @@ fn pipewire_frame(fd: OwnedFd, source: &Source) -> Result<RgbaImage> {
             "videoconvert",
             "!",
             "video/x-raw,format=RGBA",
+            "!",
+            // PipeWire exports stream transforms as GStreamer image orientation tags.
+            "videoflip",
+            video_direction,
             "!",
             "pngenc",
             "snapshot=true",
@@ -478,9 +496,9 @@ fn pipewire_frame(fd: OwnedFd, source: &Source) -> Result<RgbaImage> {
 fn read_frame_png(mut stream: impl Read) -> Result<Vec<u8>> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     let mut frame = vec![0; SIGNATURE.len()];
-    stream
-        .read_exact(&mut frame)
-        .context("GStreamer returned no Wayland image, verify the PipeWire and PNG plugins")?;
+    stream.read_exact(&mut frame).context(
+        "GStreamer returned no Wayland image, verify pipewiresrc, videoflip, and pngenc",
+    )?;
     ensure!(
         frame == SIGNATURE,
         "GStreamer returned a non-PNG Wayland frame"
@@ -543,6 +561,20 @@ fn wait(duration: Duration, cancelled: &AtomicBool) -> Result<()> {
 mod tests {
     use super::*;
     use image::{ImageEncoder, codecs::png::PngEncoder};
+
+    #[test]
+    fn uses_stream_orientation_unless_the_host_requests_vertical_flip() {
+        assert_eq!(video_direction(None).unwrap(), "video-direction=auto");
+        assert_eq!(
+            video_direction(Some(OsStr::new("auto"))).unwrap(),
+            "video-direction=auto"
+        );
+        assert_eq!(
+            video_direction(Some(OsStr::new("vert"))).unwrap(),
+            "video-direction=vert"
+        );
+        assert!(video_direction(Some(OsStr::new("90r"))).is_err());
+    }
 
     #[test]
     fn maps_pixels_into_the_wayland_streams_own_logical_coordinates() {

@@ -39,9 +39,11 @@ Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to i
 | Platform | Requirements |
 | --- | --- |
 | Linux X11 | A reachable local X11 display with Composite and XTEST. Xvfb can provide a dedicated test display. Run `vanora computer-use --display :91 status` to check capabilities in that display. |
-| Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Install GStreamer with `pipewiresrc` and `pngenc` for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
+| Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Install GStreamer with `pipewiresrc`, `videoflip`, and `pngenc` for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
 | macOS | A macOS 14 or later graphical login and the signed `VanoraDesktop.app` beside `vanora`. Extract both from the macOS CI archive for your architecture, or build the helper from source. Grant the helper Screen Recording and, for input, Accessibility in System Settings. |
 | Windows | An unlocked, interactive Windows desktop with Windows Graphics Capture. Input requires the target to permit normal input at the helper's integrity level. Run the helper in the same login session as the test application. |
+
+On Wayland, Vanora applies PipeWire stream orientation metadata before displaying the frame and mapping pointer coordinates. Some KWin virtual outputs return upside-down images without reporting a transform. For a capture you have confirmed is affected, launch Vanora on the desktop host with `VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION=vert` to flip the frames vertically. The default `auto` uses the stream metadata.
 
 On macOS, the current desktop grant ends when the helper detects a lock, login-session switch, or sleep. Losing Screen Recording closes either kind of grant. Losing Accessibility closes a control grant. Open a new grant after unlocking or restoring permissions.
 
