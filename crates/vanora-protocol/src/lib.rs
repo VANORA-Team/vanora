@@ -31,6 +31,7 @@ use serde_json::Value;
 use std::io;
 
 pub mod commands;
+pub mod computer_use;
 pub mod durable;
 pub mod host_capacity;
 pub mod host_task;
