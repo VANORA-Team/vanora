@@ -4457,6 +4457,7 @@ dependencies = [
  "image",
  "uuid",
  "vanora-protocol",
+ "x11rb",
 ]
 
 [[package]]

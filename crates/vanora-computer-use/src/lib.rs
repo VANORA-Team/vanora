@@ -1,6 +1,8 @@
 //! Capturing and controlling an authorized graphical desktop.
 
 mod helper;
+#[cfg(target_os = "linux")]
+mod linux;
 mod session;
 
 use std::sync::atomic::AtomicBool;
@@ -85,5 +87,18 @@ pub trait Backend {
     /// End the backend session and release its input ownership.
     fn close(&mut self) -> Result<()> {
         self.release()
+    }
+}
+
+/// Connect to the graphical session selected by the local operator.
+pub fn connect(display: Option<&str>) -> Result<Box<dyn Backend>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::connect(display)
+    }
+    #[cfg(not(any(target_os = "linux")))]
+    {
+        let _ = display;
+        anyhow::bail!("computer use is unavailable on this platform")
     }
 }
