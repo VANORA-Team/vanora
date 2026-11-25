@@ -885,6 +885,7 @@ async fn run_bash(params: RunBashParams<'_>) {
         send_failure(response, id, "bash", format!("{error:#}"));
         return;
     }
+    let permission_control = agent.begin_live_permissions();
     let result = {
         let mut sink = |event| emit(events, event);
         let mut on_output = |chunk: &str| -> Result<()> {
@@ -929,6 +930,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                     let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
+                        .and_then(|request| handle_live_permissions(request, &permission_control))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                         continue;
                     };
@@ -1007,6 +1009,7 @@ async fn run_bash(params: RunBashParams<'_>) {
             }
         }
     };
+    agent.finish_live_permissions();
     let (cancelled, exit_code) = result
         .as_ref()
         .map_or((false, None), |result| (result.cancelled, result.exit_code));
@@ -1095,8 +1098,9 @@ async fn run_compact(params: RunCompactParams<'_>) {
             event,
         )
     };
-    let compact_future = agent.compact_with_events(custom_instructions.as_deref(), &mut sink);
-    tokio::pin!(compact_future);
+    let permission_control = agent.begin_live_permissions();
+    let mut compact_future =
+        Box::pin(agent.compact_with_events(custom_instructions.as_deref(), &mut sink));
     let mut abort_responses = AbortResponses::new();
     let mut commands_open = true;
     let mut shutdown_open = true;
@@ -1119,6 +1123,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                 let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
+                        .and_then(|request| handle_live_permissions(request, &permission_control))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                     continue;
                 };
@@ -1210,6 +1215,8 @@ async fn run_compact(params: RunCompactParams<'_>) {
             }
         }
     };
+    drop(compact_future);
+    agent.finish_live_permissions();
 
     match result {
         Ok(result) => match compact_result_value(result) {
@@ -1399,10 +1406,23 @@ fn apply_permission_settings(
     approval_policy: Option<vanora_protocol::ApprovalPolicy>,
     auto_review: Option<bool>,
 ) -> anyhow::Result<()> {
-    let mut axes = match preset {
-        Some(preset) => core_permission_preset(preset).axes(),
-        None => agent.permission_axes(),
-    };
+    agent.set_permission_axes(updated_permission_axes(
+        agent.permission_axes(),
+        preset,
+        sandbox_mode,
+        approval_policy,
+        auto_review,
+    ))
+}
+
+fn updated_permission_axes(
+    current: vanora_core::permissions::PermissionAxes,
+    preset: Option<vanora_protocol::PermissionPreset>,
+    sandbox_mode: Option<vanora_protocol::SandboxMode>,
+    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
+    auto_review: Option<bool>,
+) -> vanora_core::permissions::PermissionAxes {
+    let mut axes = preset.map_or(current, |preset| core_permission_preset(preset).axes());
     if let Some(mode) = sandbox_mode {
         axes.sandbox_mode = core_sandbox_mode(mode);
     }
@@ -1412,9 +1432,56 @@ fn apply_permission_settings(
     if let Some(auto_review) = auto_review {
         axes.auto_review = auto_review;
     }
-    agent.set_permission_axes(axes)
+    axes
 }
 
+fn handle_live_permissions(
+    request: WorkerRpcRequest,
+    control: &vanora_core::SessionPermissionControl,
+) -> Option<WorkerRpcRequest> {
+    let (id, name, result) = match &request.record {
+        RpcInputRecord::Command(RpcCommand::SetPermissionPreset { id, preset }) => (
+            id,
+            "set_permission_preset",
+            permission_preset_from_command(*preset)
+                .and_then(|preset| control.update(|_| preset.axes()))
+                .map(|(preset, _)| json!({ "preset": rpc_permission_preset(preset) })),
+        ),
+        RpcInputRecord::Command(RpcCommand::SetPermissions {
+            id,
+            preset,
+            sandbox_mode,
+            approval_policy,
+            auto_review,
+        }) => (
+            id,
+            "set_permissions",
+            control
+                .update(|current| {
+                    updated_permission_axes(
+                        current,
+                        *preset,
+                        *sandbox_mode,
+                        *approval_policy,
+                        *auto_review,
+                    )
+                })
+                .map(|(preset, axes)| {
+                    json!({
+                        "preset": rpc_permission_preset(preset),
+                        "permission": rpc_permission_settings(axes),
+                    })
+                }),
+        ),
+        _ => return Some(request),
+    };
+    let response = match result {
+        Ok(data) => RpcResponse::success(id.clone(), name, Some(data)),
+        Err(error) => RpcResponse::failure(id.clone(), name, format!("{error:#}")),
+    };
+    send_response(request.response, response);
+    None
+}
 fn core_cycle_direction(direction: RpcCycleDirection) -> ModelCycleDirection {
     match direction {
         RpcCycleDirection::Forward => ModelCycleDirection::Forward,
@@ -1971,6 +2038,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         return None;
     }
     let pending_switch = agent.pending_switch_handle();
+    let permission_control = agent.begin_live_permissions();
 
     let mut abort_responses = AbortResponses::new();
     let mut pending_compaction = None;
@@ -2063,6 +2131,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
+                        .and_then(|request| handle_live_permissions(request, &permission_control))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                             continue;
                         };
@@ -2096,6 +2165,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             }
         }
     };
+    agent.finish_live_permissions();
     let mut prompt_succeeded = result.is_ok();
     let mut settled_error = result.as_ref().err().map(|error| format!("{error:#}"));
     let settled_prompt_id = id.clone();
@@ -2322,20 +2392,6 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             id,
             "set_plan",
             "plan changes are unavailable while a turn is running; wait for it to finish"
-                .to_owned(),
-        ),
-        RpcCommand::SetPermissionPreset { id, .. } => send_failure(
-            response,
-            id,
-            "set_permission_preset",
-            "permission changes are unavailable while a turn is running; wait for it to finish"
-                .to_owned(),
-        ),
-        RpcCommand::SetPermissions { id, .. } => send_failure(
-            response,
-            id,
-            "set_permissions",
-            "permission changes are unavailable while a turn is running; wait for it to finish"
                 .to_owned(),
         ),
         RpcCommand::ExportHtml { id, output_path } => {
@@ -2752,6 +2808,35 @@ fn session_read_with_handle(
 #[cfg(test)]
 mod permission_preset_tests {
     use super::*;
+
+    #[test]
+    fn running_worker_does_not_defer_permission_changes() {
+        let commands = [
+            RpcCommand::SetPermissionPreset {
+                id: Some("preset".to_owned()),
+                preset: vanora_protocol::PermissionPreset::ReadOnly,
+            },
+            RpcCommand::SetPermissions {
+                id: Some("axes".to_owned()),
+                preset: None,
+                sandbox_mode: None,
+                approval_policy: None,
+                auto_review: Some(false),
+            },
+        ];
+        let mut deferred = VecDeque::new();
+        for command in commands {
+            let (response, _reply) = oneshot::channel();
+            let request = WorkerRpcRequest {
+                record: RpcInputRecord::Command(command),
+                response,
+                host_coordination: None,
+                desktop_connection: None,
+            };
+            assert!(defer_runtime_request(request, &mut deferred).is_some());
+        }
+        assert!(deferred.is_empty());
+    }
 
     #[test]
     fn preset_commands_reject_the_custom_label() {

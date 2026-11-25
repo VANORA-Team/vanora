@@ -518,6 +518,7 @@ impl AgentSession {
                 auto_compaction_enabled,
                 auto_retry_enabled,
                 pending_switch,
+                live_permissions,
                 bash_control,
                 ..
             } = self;
@@ -677,11 +678,6 @@ impl AgentSession {
                     )
                     .await?;
                 }
-                let mut active_system_prompt = active_system_prompt(&system_prompt, permission);
-                if let Some(current) = goal.active() {
-                    active_system_prompt.push_str("\n\n");
-                    active_system_prompt.push_str(&crate::goal::goal_context(current));
-                }
                 // Borrow the provider only for this foreground turn. A model or
                 // thinking switch can replace `provider` and `request_options`
                 // before the next turn, so the reviewer is rebuilt each pass.
@@ -697,6 +693,11 @@ impl AgentSession {
                         tool_workspace,
                         command_executor,
                         permissions: permission,
+                        session_permissions: Some(agent::SessionRunPermissions {
+                            control: live_permissions.as_ref(),
+                            executor_mode: command_executor_sandbox_mode,
+                            goal_context: goal.active().map(crate::goal::goal_context),
+                        }),
                         computer_use: Some(&self.computer_use),
                         browser: self.browser.as_ref().map(|owner| &owner.0),
                         host_task_desktop_workspace: self.host_task_desktop_workspace.as_deref(),
@@ -716,7 +717,7 @@ impl AgentSession {
                         mid_convo_state: &mut self.mid_convo_state,
                         prompt: next_prompt.take(),
                         cancellation,
-                        system_prompt: &active_system_prompt,
+                        system_prompt: &system_prompt,
                         allowed_tools: self.tool_allowlist.as_ref(),
                         codemode_store,
                         codemode_cells,

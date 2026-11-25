@@ -3621,6 +3621,44 @@ pub(crate) fn local_subagent_history(
         .map_err(|error| format!("{error:#}"))
 }
 
+fn permission_change_event(result: Result<PermissionPreset>) -> UiEvent {
+    match result {
+        Ok(preset) => UiEvent::PermissionPresetChanged {
+            preset,
+            message: format!(
+                "Permission preset set to {}",
+                permission_preset_label(preset)
+            ),
+        },
+        Err(error) => UiEvent::PermissionPresetChangeFailed {
+            message: format!("{error:#}"),
+        },
+    }
+}
+
+fn handle_live_setting(
+    request: Option<SessionSettingRequest>,
+    control: &vanora_core::SessionPermissionControl,
+    deferred: &mut std::collections::VecDeque<SessionSettingRequest>,
+    settings_open: &mut bool,
+    tab_id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> Result<()> {
+    match request {
+        Some(SessionSettingRequest::PermissionPreset(preset)) => {
+            let event = permission_change_event(
+                control.update(|_| preset.axes()).map(|(preset, _)| preset),
+            );
+            event_tx
+                .send((tab_id, event))
+                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+        }
+        Some(other) => deferred.push_back(other),
+        None => *settings_open = false,
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
     let SessionWorkerParams {
         tab_id,
@@ -3644,6 +3682,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     let mut queue_channel_open = true;
     let mut dequeue_channel_open = true;
     let mut setting_channel_open = true;
+    let mut deferred_settings = std::collections::VecDeque::new();
     loop {
         let run = tokio::select! {
             changed = cancel_rx.changed() => {
@@ -3689,7 +3728,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                 }
                 None
             },
-            request = setting_rx.recv(), if setting_channel_open => {
+            request = async {
+                match deferred_settings.pop_front() {
+                    Some(request) => Some(request),
+                    None => setting_rx.recv().await,
+                }
+            }, if setting_channel_open || !deferred_settings.is_empty() => {
                 if let Some(request) = request {
                     let mut start_goal = false;
                     let mut queued_prompt = None;
@@ -3842,21 +3886,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::PermissionPreset(preset) => {
-                            let event = match session.set_permission_preset(preset) {
-                                Ok(()) => {
-                                    let applied = session.permission_preset();
-                                    UiEvent::PermissionPresetChanged {
-                                        preset: applied,
-                                        message: format!(
-                                            "Permission preset set to {}",
-                                            permission_preset_label(applied)
-                                        ),
-                                    }
-                                }
-                                Err(error) => UiEvent::PermissionPresetChangeFailed {
-                                    message: format!("{error:#}"),
-                                },
-                            };
+                            let event = permission_change_event(session.set_permission_preset(preset).map(|()| session.permission_preset()));
                             event_tx
                                 .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -4031,6 +4061,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
                             };
                             let bash_control = session.bash_control_handle();
+                            let permission_control = session.begin_live_permissions();
                             let mut bash_future = Box::pin(session.execute_bash_rpc(
                                 &command,
                                 exclude_from_context,
@@ -4041,6 +4072,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 tokio::select! {
                                     biased;
                                     result = &mut bash_future => break result,
+                                    request = setting_rx.recv(), if setting_channel_open => {
+                                        handle_live_setting(request, &permission_control, &mut deferred_settings, &mut setting_channel_open, tab_id, &event_tx)?;
+                                    }
                                     command = cancel_rx.changed() => {
                                         let command = if command.is_ok() {
                                             *cancel_rx.borrow_and_update()
@@ -4064,6 +4098,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 }
                             };
                             drop(bash_future);
+                            session.finish_live_permissions();
                             let (result, error) = match result {
                                 Ok(result) => (Some(result), None),
                                 Err(error) => (None, Some(format!("{error:#}"))),
@@ -4115,12 +4150,16 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                         }
                         SessionSettingRequest::Compact(request) => {
                             let queue = session.queue_handle();
+                            let permission_control = session.begin_live_permissions();
                             let mut compact_future =
                                 Box::pin(session.compact(request.custom_instructions.as_deref()));
                             let result = loop {
                                 tokio::select! {
                                     biased;
                                     result = &mut compact_future => break result,
+                                    request = setting_rx.recv(), if setting_channel_open => {
+                                        handle_live_setting(request, &permission_control, &mut deferred_settings, &mut setting_channel_open, tab_id, &event_tx)?;
+                                    }
                                     command = cancel_rx.changed() => {
                                         let command = if command.is_ok() {
                                             *cancel_rx.borrow_and_update()
@@ -4140,6 +4179,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 }
                             };
                             drop(compact_future);
+                            session.finish_live_permissions();
                             let (result, error) = match result {
                                 Ok(result) => (Some(compact_result_from_core(result)), None),
                                 Err(error) => (None, Some(format!("{error:#}"))),
@@ -4241,6 +4281,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         };
         let cancellation = CancellationToken::new();
         let prompt_queue = session.queue_handle();
+        let permission_control = session.begin_live_permissions();
         let mut prompt_future: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
         > = match run {
@@ -4277,6 +4318,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                 }
                 () = tokio::time::sleep_until(runs.next_send), if runs.pending => {
                     runs.send(tab_id, &event_tx)?;
+                }
+                request = setting_rx.recv(), if setting_channel_open => {
+                    handle_live_setting(request, &permission_control, &mut deferred_settings, &mut setting_channel_open, tab_id, &event_tx)?;
                 }
                 Some(admission) = queue_admissions.join_next(), if !queue_admissions.is_empty() => {
                     let (admission_tab_id, event) = admission
@@ -4360,6 +4404,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
             }
         };
         drop(prompt_future);
+        session.finish_live_permissions();
         drop(sink);
 
         let queue_restore = if user_cancelled {

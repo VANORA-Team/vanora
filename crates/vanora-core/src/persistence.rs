@@ -3,6 +3,7 @@
 
 use super::*;
 
+#[derive(Clone)]
 pub(crate) struct Persistence {
     pub(crate) store: SessionStore,
     pub(crate) id: SessionId,
@@ -12,9 +13,9 @@ pub(crate) struct Persistence {
     pub(crate) persisted: Arc<AtomicBool>,
     /// The session file this handle wrote with its last append. `read_snapshot`
     /// is current only while the file still has exactly this state.
-    pub(crate) appended: Mutex<Option<AppendedSnapshotState>>,
+    pub(crate) appended: Arc<Mutex<Option<AppendedSnapshotState>>>,
     #[cfg(test)]
-    pub(crate) loads: AtomicUsize,
+    pub(crate) loads: Arc<AtomicUsize>,
 }
 
 /// File state produced by one append, used to reuse `read_snapshot` while it is
@@ -33,9 +34,9 @@ impl Persistence {
             store,
             id,
             persisted: Arc::new(AtomicBool::new(false)),
-            appended: Mutex::new(None),
+            appended: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            loads: AtomicUsize::new(0),
+            loads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -44,9 +45,9 @@ impl Persistence {
             store,
             id,
             persisted: Arc::new(AtomicBool::new(true)),
-            appended: Mutex::new(None),
+            appended: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            loads: AtomicUsize::new(0),
+            loads: Arc::new(AtomicUsize::new(0)),
         }
     }
 

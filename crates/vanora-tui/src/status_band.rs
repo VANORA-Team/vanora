@@ -5,7 +5,8 @@
 //! quota shows its next window, and the working directory is selected to copy.
 
 use super::*;
-use crate::slash_commands::{CommandContext, PromptSubmission, command_blocked};
+use crate::commands::manual_compaction_blocker;
+use crate::slash_commands::{CommandContext, PromptSubmission};
 use crate::widgets::status_line::{BandTarget, strip_verbatim_prefix};
 
 /// Does what a press on `target` does. Commands run through the same dispatch a typed command
@@ -39,8 +40,8 @@ pub(crate) fn press_band_target(target: BandTarget, context: CommandContext<'_>,
 
 /// Opens the "Compact the context?" confirmation, or says why compaction cannot run now.
 pub(crate) fn open_compact_confirm(app: &mut App) {
-    if let Some(reason) = command_blocked("compact", app) {
-        app.status = reason;
+    if let Some(reason) = manual_compaction_blocker(app) {
+        app.status = reason.to_owned();
         return;
     }
     app.compact_confirm = Some(0);

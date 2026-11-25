@@ -109,7 +109,7 @@ fn the_compaction_icon_asks_before_it_compacts() {
     assert_eq!(app.compact_confirm, None);
     assert_eq!(
         app.status,
-        "/compact is available while the session is idle"
+        "Manual compaction is available after the current turn settles"
     );
 }
 

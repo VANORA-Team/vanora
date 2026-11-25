@@ -228,13 +228,6 @@ pub(crate) fn handle_tui_permissions_command(
         clear_submitted_command(app, prompt);
         return true;
     }
-    if app.state != RunState::Editing || app.current_interaction().is_some() {
-        app.status =
-            "Permission changes are available after the current turn and interaction settle"
-                .to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    }
     let selected = app
         .permission_preset
         .and_then(|preset| {
@@ -6122,17 +6115,8 @@ pub(crate) fn handle_tui_manual_compaction_command(
     let Some(request) = parse_tui_manual_compaction_command(prompt) else {
         return false;
     };
-    if app.is_view_only() {
-        app.status = "View-only guest · manual compaction is disabled".to_owned();
-        return true;
-    }
-    if app.has_pending_session_operation() {
-        app.status =
-            "Wait for the current session operation to finish before compacting".to_owned();
-        return true;
-    }
-    if app.state != RunState::Editing || app.current_interaction().is_some() {
-        app.status = "Manual compaction is available after the current turn settles".to_owned();
+    if let Some(reason) = manual_compaction_blocker(app) {
+        app.status = reason.to_owned();
         return true;
     }
     match setting_tx.send(SessionSettingRequest::Compact(request)) {
@@ -6147,6 +6131,18 @@ pub(crate) fn handle_tui_manual_compaction_command(
     true
 }
 
+pub(crate) fn manual_compaction_blocker(app: &App) -> Option<&'static str> {
+    if app.is_view_only() {
+        Some("View-only guest · manual compaction is disabled")
+    } else if app.has_pending_session_operation() {
+        Some("Wait for the current session operation to finish before compacting")
+    } else if app.state != RunState::Editing || app.current_interaction().is_some() {
+        Some("Manual compaction is available after the current turn settles")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn handle_tui_queue_input_command(
     app: &mut App,
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
@@ -6156,7 +6152,9 @@ pub(crate) fn handle_tui_queue_input_command(
     mode: QueueInputMode,
 ) -> bool {
     if app.state != RunState::Running {
-        return false;
+        app.status = format!("{} requires an active turn", mode.command());
+        clear_submitted_command(app, prompt);
+        return true;
     }
     let message = arguments.trim();
     if message.is_empty() {

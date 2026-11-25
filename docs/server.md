@@ -1237,7 +1237,7 @@ The command records are:
 - `set_auto_compaction` and `set_auto_retry` to change automatic runtime behavior;
 - `set_permission_preset` to apply one permission bundle, and `set_permissions`
   to apply a preset and/or explicit sandbox mode, approval policy, and automatic
-  review axes;
+  review axes. Changes are accepted during a turn and apply to subsequent tool calls;
 - `set_session_name` to set the display name for the session;
 - `set_goal` to apply a user-requested goal mutation (set, pause, resume, or clear);
 - `export_html` to write a standalone HTML copy of a persisted session;

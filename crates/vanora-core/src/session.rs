@@ -43,6 +43,7 @@ pub struct AgentSession {
     pub(crate) session_search_enabled: bool,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) permission: SessionPermissions,
+    pub(crate) live_permissions: Option<SessionPermissionControl>,
     pub(crate) tool_execution_mode: ToolExecutionMode,
     pub(crate) interaction: Option<InteractionClient>,
     pub(crate) goal: GoalState,
@@ -122,6 +123,90 @@ pub struct GoalActionResult {
     pub message: String,
     /// Complete goal state after the mutation.
     pub goal: GoalState,
+}
+
+/// Apply permission settings while an operation owns the session.
+#[derive(Clone)]
+pub struct SessionPermissionControl {
+    state: Arc<Mutex<ActivePermissionState>>,
+    persistence: Option<Persistence>,
+    read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+    computer_use: crate::ComputerUseControl,
+}
+
+struct ActivePermissionState {
+    permission: SessionPermissions,
+    changed: bool,
+    closed: bool,
+}
+
+impl SessionPermissionControl {
+    /// Persist the latest settings and retire old approval snapshots immediately.
+    pub fn update(
+        &self,
+        update: impl FnOnce(crate::permissions::PermissionAxes) -> crate::permissions::PermissionAxes,
+    ) -> Result<(PermissionPreset, crate::permissions::PermissionAxes)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            bail!("the session operation has already finished");
+        }
+        let mut permission = state.permission.clone();
+        let axes = update(permission.effective_axes());
+        if permission.axes != axes {
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "permission_state",
+                serde_json::to_value(axes)?,
+            )
+            .context("could not persist permission axes")?;
+            let previous = permission.effective_axes();
+            permission.set_axes(axes);
+            if permission.effective_axes() != previous {
+                self.computer_use.stop();
+                permission.approval_lifetime.cancel();
+            }
+            state.permission = permission.clone();
+            state.changed = true;
+        }
+        Ok((permission.preset, permission.effective_axes()))
+    }
+
+    pub(crate) fn refresh(
+        &self,
+        permission: &mut SessionPermissions,
+        grants: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        self.refresh_inner(permission, grants, false)
+    }
+
+    fn refresh_inner(
+        &self,
+        permission: &mut SessionPermissions,
+        grants: &mut std::collections::HashSet<String>,
+        close: bool,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = std::mem::take(&mut state.changed);
+        state.closed |= close;
+        if changed {
+            let previous = permission.effective_axes();
+            permission.set_axes(state.permission.axes);
+            if permission.approval_lifetime.is_cancelled()
+                || permission.effective_axes() != previous
+            {
+                permission.revoke_session_grants(grants);
+            }
+        }
+        state.permission = permission.clone();
+        changed
+    }
 }
 
 pub(crate) fn plan_system_prompt(base: &str, active: bool) -> String {
@@ -407,6 +492,7 @@ impl AgentSession {
             persistence: None,
             session_search_enabled: false,
             permission_mode: legacy_permission_mode,
+            live_permissions: None,
             permission,
             tool_execution_mode: config.tool_execution_mode,
             interaction: None,
@@ -1372,6 +1458,32 @@ impl AgentSession {
     /// The axes in force, with plan mode already applied.
     pub fn permission_axes(&self) -> crate::permissions::PermissionAxes {
         self.permission.effective_axes()
+    }
+
+    /// Share live permission controls for the duration of the next operation.
+    pub fn begin_live_permissions(&mut self) -> SessionPermissionControl {
+        debug_assert!(self.live_permissions.is_none());
+        let control = SessionPermissionControl {
+            state: Arc::new(Mutex::new(ActivePermissionState {
+                permission: self.permission.clone(),
+                changed: false,
+                closed: false,
+            })),
+            persistence: self.persistence.clone(),
+            read_snapshot: Arc::clone(&self.read_snapshot),
+            computer_use: self.computer_use.clone(),
+        };
+        self.live_permissions = Some(control.clone());
+        control
+    }
+
+    /// Reconcile settings even if the operation exited before its next tool call.
+    pub fn finish_live_permissions(&mut self) {
+        if let Some(control) = self.live_permissions.take() {
+            control.refresh_inner(&mut self.permission, &mut self.session_allowed_tools, true);
+            self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+            self.sync_command_executor();
+        }
     }
 
     /// Apply a frontend-requested permission preset change.

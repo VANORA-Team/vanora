@@ -51,6 +51,7 @@ fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
     ));
 
     // Reopen the picker and select a different supported preset.
+    app.state = RunState::Running;
     assert!(handle_tui_permissions_command(
         &mut app,
         Some(&setting_tx),
@@ -68,6 +69,7 @@ fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
         ))
     ));
     assert!(app.permission_preset_picker.is_none());
+    assert_eq!(app.status, "Applying Full access…");
 }
 
 #[test]

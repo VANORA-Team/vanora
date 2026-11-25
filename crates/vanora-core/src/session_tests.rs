@@ -1063,6 +1063,38 @@ module.exports = function (vanora) {
     }
 
     #[test]
+    fn live_permission_changes_retire_old_grants_before_an_operation_finishes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let id = SessionId::new();
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        let mut session = AgentSession::create_with_id(config.clone(), store.clone(), id)?;
+        let previous = session.permission.approval_lifetime.clone();
+        session.session_allowed_tools.insert("approved".to_owned());
+        let control = session.begin_live_permissions();
+
+        let (preset, _) = control.update(|_| PermissionPreset::ReadOnly.axes())?;
+        assert_eq!(preset, PermissionPreset::ReadOnly);
+        assert!(previous.is_cancelled());
+        assert!(control.refresh(&mut session.permission, &mut session.session_allowed_tools));
+        assert!(session.session_allowed_tools.is_empty());
+        assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
+
+        session.finish_live_permissions();
+        assert!(
+            control
+                .update(|_| PermissionPreset::FullAccess.axes())
+                .is_err()
+        );
+        assert_eq!(session.command_executor_sandbox_mode, SandboxMode::ReadOnly);
+        session.session_read_handle().unwrap().persist_draft()?;
+        let resumed = AgentSession::resume(config, store, id)?;
+        assert_eq!(resumed.permission_preset(), PermissionPreset::ReadOnly);
+        Ok(())
+    }
+
+    #[test]
     fn permission_grants_survive_no_ops_and_expire_on_effective_changes() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());

@@ -960,8 +960,9 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) messages: &'a mut Vec<Message>,
     pub(crate) tool_dir: &'a Path,
     pub(crate) tool_workspace: &'a ToolWorkspace,
-    pub(crate) command_executor: &'a Arc<dyn ToolCommandExecutor>,
+    pub(crate) command_executor: &'a mut Arc<dyn ToolCommandExecutor>,
     pub(crate) permissions: &'a mut SessionPermissions,
+    pub(crate) session_permissions: Option<SessionRunPermissions<'a>>,
     pub(crate) computer_use: Option<&'a crate::ComputerUseControl>,
     pub(crate) browser: Option<&'a crate::BrowserControl>,
     pub(crate) host_task_desktop_workspace: Option<&'a Path>,
@@ -1001,6 +1002,38 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) start_turn: usize,
     pub(crate) start_with_follow_up: bool,
     pub(crate) pending_switch: Option<&'a PendingSwitchHandle>,
+}
+
+pub(crate) struct SessionRunPermissions<'a> {
+    pub(crate) control: Option<&'a crate::SessionPermissionControl>,
+    pub(crate) executor_mode: &'a mut crate::permissions::SandboxMode,
+    pub(crate) goal_context: Option<String>,
+}
+
+impl SessionRunPermissions<'_> {
+    fn refresh(
+        &mut self,
+        permissions: &mut SessionPermissions,
+        grants: &mut HashSet<String>,
+        tool_dir: &Path,
+        workspace: &ToolWorkspace,
+        executor: &mut Arc<dyn ToolCommandExecutor>,
+    ) {
+        if let Some(control) = self.control
+            && control.refresh(permissions, grants)
+        {
+            if *self.executor_mode != permissions.effective_sandbox_mode() {
+                *self.executor_mode = crate::session::rebuild_command_executor_for_session(
+                    tool_dir,
+                    permissions.host_task_checkout.clone().as_deref(),
+                    executor,
+                    permissions,
+                );
+            }
+            let access = permissions.tool_file_access();
+            workspace.set_file_access(access.read_outside, access.write_outside);
+        }
+    }
 }
 
 type PersistReviewUsage<'a> = dyn FnMut(&str, &str, &ProviderUsage) -> Result<()> + Send + 'a;
@@ -1068,6 +1101,7 @@ pub(crate) async fn run_prompt(
     let mut persist_plan = |_plan: &crate::permissions::PlanState| -> Result<()> { Ok(()) };
     let mut persist_retry_exclusion =
         |_message_index: usize, _reason: &str| -> Result<()> { Ok(()) };
+    let mut command_executor = Arc::clone(command_executor);
     let context = PromptRunContext {
         computer_use: None,
         browser: None,
@@ -1076,8 +1110,9 @@ pub(crate) async fn run_prompt(
         messages,
         tool_dir,
         tool_workspace,
-        command_executor,
+        command_executor: &mut command_executor,
         permissions,
+        session_permissions: None,
         reviewer,
         tool_execution_mode,
         interaction,
@@ -1176,6 +1211,7 @@ async fn run_prompt_inner(
         tool_workspace,
         command_executor,
         permissions,
+        mut session_permissions,
         reviewer,
         tool_execution_mode,
         interaction,
@@ -1192,7 +1228,7 @@ async fn run_prompt_inner(
         mid_convo_state,
         prompt,
         cancellation,
-        system_prompt,
+        system_prompt: base_system_prompt,
         allowed_tools,
         codemode_store,
         codemode_cells,
@@ -1324,13 +1360,13 @@ async fn run_prompt_inner(
     {
         tool_specs.push(crate::html_preview::tool_spec());
         Some(format!(
-            "{system_prompt}\n\n{}",
+            "{base_system_prompt}\n\n{}",
             crate::html_preview::VISUALIZE_SKILL
         ))
     } else {
         None
     };
-    let system_prompt = visualize_prompt.as_deref().unwrap_or(system_prompt);
+    let base_system_prompt = visualize_prompt.as_deref().unwrap_or(base_system_prompt);
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
         && messages.last().is_some_and(|message| {
@@ -1351,6 +1387,28 @@ async fn run_prompt_inner(
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = start_turn;
     loop {
+        let active_system_prompt;
+        let system_prompt = if let Some(settings) = session_permissions.as_mut() {
+            settings.refresh(
+                permissions,
+                session_allowed_tools,
+                tool_dir,
+                tool_workspace,
+                command_executor,
+            );
+            active_system_prompt = {
+                let mut prompt =
+                    crate::session::active_system_prompt(base_system_prompt, permissions);
+                if let Some(context) = &settings.goal_context {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(context);
+                }
+                prompt
+            };
+            active_system_prompt.as_str()
+        } else {
+            base_system_prompt
+        };
         // The team is read at every turn: the agent may have joined one during the run.
         if let Some(queue) = queue
             && !session_id.is_empty()
@@ -2376,6 +2434,15 @@ async fn run_prompt_inner(
                 }
             }
         } else if parallel_tool_batch {
+            if let Some(settings) = session_permissions.as_mut() {
+                settings.refresh(
+                    permissions,
+                    session_allowed_tools,
+                    tool_dir,
+                    tool_workspace,
+                    command_executor,
+                );
+            }
             if limit_goal_at_budget(goal, persist_goal)? {
                 budget_wrap_up_pending = true;
             }
@@ -2422,6 +2489,15 @@ async fn run_prompt_inner(
             }
         } else {
             for (index, call) in tool_calls.iter().enumerate() {
+                if let Some(settings) = session_permissions.as_mut() {
+                    settings.refresh(
+                        permissions,
+                        session_allowed_tools,
+                        tool_dir,
+                        tool_workspace,
+                        command_executor,
+                    );
+                }
                 if cancellation.is_cancelled() {
                     finish_cancelled_tool_batch(
                         messages,

@@ -33,7 +33,6 @@ pub(crate) struct ArgumentItems<'a> {
 #[derive(Clone, Copy)]
 enum SuggestDuring {
     Editing,
-    Running,
     Both,
 }
 
@@ -134,7 +133,7 @@ impl SlashCommand {
     }
 
     pub(crate) fn is_suggested(&self, access: CommandAccess) -> bool {
-        self.unavailable_reason(access).is_none()
+        self.access_blocker(access).is_none()
     }
 
     pub(crate) fn submits_argument_completion(&self) -> bool {
@@ -142,36 +141,35 @@ impl SlashCommand {
     }
 
     fn unavailable_reason(&self, access: CommandAccess) -> Option<&'static str> {
+        self.access_blocker(access)
+            .or_else(|| {
+                (!self.allow_pending && access.pending)
+                    .then_some("available after the current session operation finishes")
+            })
+            .or_else(|| {
+                (matches!(self.suggest_during, SuggestDuring::Editing)
+                    && access.state == RunState::Running)
+                    .then_some("available while the session is idle")
+            })
+    }
+
+    fn access_blocker(&self, access: CommandAccess) -> Option<&'static str> {
         if self.local_only && access.remote {
             Some("available in local sessions")
         } else if !self.allow_view_only && access.view_only {
             Some("unavailable for view-only guests")
         } else if self.requires_host_access && access.session_grant {
             Some("restricted to Core host access")
-        } else if !self.allow_pending && access.pending {
-            Some("available after the current session operation finishes")
-        } else if self.allows_state(access.state) {
-            None
+        } else if !matches!(access.state, RunState::Editing | RunState::Running) {
+            Some("available once the session editor is ready")
         } else {
-            Some(match self.suggest_during {
-                SuggestDuring::Running => "available while an agent is running",
-                SuggestDuring::Editing => "available while the session is idle",
-                SuggestDuring::Both => "available once the session is ready",
-            })
+            None
         }
-    }
-
-    fn allows_state(&self, state: RunState) -> bool {
-        matches!(
-            (self.suggest_during, state),
-            (SuggestDuring::Editing, RunState::Editing)
-                | (SuggestDuring::Running, RunState::Running)
-                | (SuggestDuring::Both, RunState::Editing | RunState::Running)
-        )
     }
 }
 
 /// Why `/name` cannot run in `app` now, worded the way a submission of it reports it.
+#[cfg(test)]
 pub(crate) fn command_blocked(name: &str, app: &App) -> Option<String> {
     let command = find_command(name)?;
     command
@@ -267,7 +265,7 @@ impl PromptSubmission {
 
     pub(crate) fn immediate_action(&self, access: impl Into<CommandAccess>) -> Option<Action> {
         let command = self.command?;
-        if !command.is_suggested(access.into()) {
+        if command.unavailable_reason(access.into()).is_some() {
             return None;
         }
         let argument = self.arguments().trim();
@@ -389,7 +387,7 @@ pub(crate) struct CommandContext<'a> {
 use ArgumentCompletion::{Dynamic, Values};
 use Handler::{App as AppHandler, Immediate, OptionalSettings, Session, Settings};
 use SlashCommand as Command;
-use SuggestDuring::{Both, Running};
+use SuggestDuring::Both;
 
 pub(crate) static COMMANDS: &[SlashCommand] = &[
     Command::new(
@@ -562,7 +560,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Session(|ctx, prompt, args| queue_input(ctx, prompt, args, QueueInputMode::FollowUp)),
     )
     .aliases(&["followup"])
-    .suggest_during(Running)
+    .suggest_during(Both)
     .requires_settled_session(),
     // A fork copies the path up to an earlier message into a new tab, so the running turn is
     // neither copied nor touched.
@@ -715,14 +713,15 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Immediate(|| Action::NewTab),
     )
     .suggest_during(Both),
-    // Permissions and plan mode bound what the running task may do; the session applies a change
-    // between runs, so these wait for it.
+    // The Core applies new permission settings before subsequent tool calls.
     Command::new(
         "permissions",
         "Choose the session permission preset",
         "",
         OptionalSettings(handle_tui_permissions_command),
-    ),
+    )
+    .suggest_during(Both)
+    .requires_host_access(),
     Command::new(
         "plan",
         "Inspect or change plan mode",
@@ -895,7 +894,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "<message>",
         Session(|ctx, prompt, args| queue_input(ctx, prompt, args, QueueInputMode::Steer)),
     )
-    .suggest_during(Running)
+    .suggest_during(Both)
     .requires_settled_session(),
     Command::new(
         "tasks",

@@ -154,9 +154,15 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     assert_eq!(tabs[0].app.status, "No assistant message to copy");
     assert_eq!(
         dispatch(&mut tabs, "/follow-up idle"),
-        SubmissionOutcome::Blocked
+        SubmissionOutcome::Handled
     );
-    for command in ["/new title", "/quit extra", "/steer idle"] {
+    assert_eq!(tabs[0].app.status, "/follow-up requires an active turn");
+    assert_eq!(
+        dispatch(&mut tabs, "/steer idle"),
+        SubmissionOutcome::Handled
+    );
+    assert_eq!(tabs[0].app.status, "/steer requires an active turn");
+    for command in ["/new title", "/quit extra"] {
         assert_eq!(dispatch(&mut tabs, command), SubmissionOutcome::Blocked);
     }
     assert_eq!(
@@ -818,10 +824,8 @@ fn slash_autocomplete_includes_orchestration_and_diagnostic_commands() {
             assert!(items.iter().any(|item| item.label == label), "{label}");
         }
     }
-    for name in ["follow-up", "steer"] {
-        assert!(running.iter().any(|item| item.value == name), "/{name}");
-        assert!(!editing.iter().any(|item| item.value == name), "/{name}");
-    }
+    assert_eq!(editing, running);
+    assert!(running.iter().any(|item| item.value == "permissions"));
 }
 
 #[test]
@@ -847,6 +851,7 @@ fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
         "login",
         "model",
         "name",
+        "permissions",
         "rename",
         "session",
         "settings",
@@ -867,7 +872,6 @@ fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
         "compact",
         "init",
         "logout",
-        "permissions",
         "plan",
         "reload",
         "sandbox",
@@ -875,7 +879,7 @@ fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
         "tree",
     ] {
         assert!(editing.iter().any(|item| item.value == name), "/{name}");
-        assert!(!running.iter().any(|item| item.value == name), "/{name}");
+        assert!(running.iter().any(|item| item.value == name), "/{name}");
         assert_eq!(
             command_blocked(name, &app),
             Some(format!("/{name} is available while the session is idle"))

@@ -93,7 +93,9 @@ RPC clients can send a granular `approvalPolicy` in `set_permissions`:
 ```
 
 Omitted categories are disabled. The TUI's `/permissions` picker shows the
-approval routes in force for the active Core session.
+approval routes in force for the active Core session. You can open the picker
+while a turn is running. New tool calls use the updated preset, and pending
+approvals from the previous settings expire.
 
 The `/permissions` presets expand into both axes and the automatic-review flag:
 
