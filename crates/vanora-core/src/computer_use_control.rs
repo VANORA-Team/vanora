@@ -150,9 +150,7 @@ impl ComputerUseLease {
             Reply::Act { result } => result.frame.as_ref(),
             _ => None,
         };
-        if let Some(frame) = frame
-            && self.control.inner.previews.receiver_count() > 0
-        {
+        if let Some(frame) = frame {
             let target_id = active
                 .session
                 .as_ref()
@@ -183,20 +181,38 @@ mod tests {
     use super::*;
     use vanora_protocol::computer_use::Frame;
 
-    #[test]
-    fn stopping_a_lease_clears_its_preview_and_rejects_late_frames() {
-        let control = ComputerUseControl::default();
-        let receiver = control.subscribe();
-        let lease = control.begin().unwrap();
-        let frame = Reply::Observation {
+    fn observation(frame_id: &str) -> Reply {
+        Reply::Observation {
             frame: Frame {
-                frame_id: "one".into(),
+                frame_id: frame_id.into(),
                 width: 1,
                 height: 1,
                 mime_type: "image/png".into(),
                 data: "test".into(),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn late_subscriber_receives_the_latest_frame_until_the_lease_ends() {
+        let control = ComputerUseControl::default();
+        let lease = control.begin().unwrap();
+        lease.publish(&observation("one"));
+        lease.publish(&observation("two"));
+
+        let receiver = control.subscribe();
+        assert_eq!(receiver.borrow().as_ref().unwrap().frame.frame_id, "two");
+
+        drop(lease);
+        assert!(receiver.borrow().is_none());
+    }
+
+    #[test]
+    fn stopping_a_lease_clears_its_preview_and_rejects_late_frames() {
+        let control = ComputerUseControl::default();
+        let receiver = control.subscribe();
+        let lease = control.begin().unwrap();
+        let frame = observation("one");
         lease.publish(&frame);
         assert!(receiver.borrow().is_some());
         assert!(control.stop());
