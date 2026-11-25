@@ -33,6 +33,7 @@ use std::io;
 pub mod commands;
 pub mod durable;
 pub mod host_capacity;
+pub mod host_task;
 pub mod lan;
 pub mod provider_auth;
 pub mod session_search;
