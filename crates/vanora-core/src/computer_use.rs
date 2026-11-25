@@ -913,6 +913,8 @@ async fn select_local_desktop(
             .cloned()
             .chain(["Cancel".to_owned()])
             .collect(),
+        // A single question read as typed text, the way it was asked before forms.
+        questions: Vec::new(),
     });
     let answer = tokio::select! {
         biased;

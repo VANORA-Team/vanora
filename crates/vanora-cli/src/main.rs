@@ -2330,7 +2330,7 @@ fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHa
 
         runtime.block_on(async move {
             let mut queued = std::collections::VecDeque::new();
-            loop {
+            'requests: loop {
                 // Drop lines typed for a prompt that was already answered or
                 // withdrawn; they are not answers to the next prompt.
                 while line_receiver.try_recv().is_ok() {}
@@ -2342,32 +2342,37 @@ fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHa
                         None => break,
                     },
                 };
-                if !print_interaction_prompt(request.kind()) {
-                    break;
-                }
-                let input = loop {
-                    tokio::select! {
-                        event = receiver.recv() => match event {
-                            Some(InteractionEvent::Request(next)) => queued.push_back(next),
-                            Some(InteractionEvent::Withdrawn(id)) if id == request.id() => {
-                                eprintln!("\n[prompt withdrawn]");
-                                break None;
-                            }
-                            Some(InteractionEvent::Withdrawn(id)) => {
-                                queued.retain(|pending| pending.id() != id);
-                            }
-                            None => break None,
-                        },
-                        line = line_receiver.recv() => match line {
-                            Some(line) => break Some(line),
-                            None => break None,
-                        },
+                // A form asks its questions one line at a time.
+                let mut lines = Vec::new();
+                for step in 0..interaction_prompt_steps(request.kind()) {
+                    if !print_interaction_prompt(request.kind(), step) {
+                        break 'requests;
                     }
-                };
-                let Some(input) = input else {
-                    continue;
-                };
-                let response = build_interaction_response(request.kind(), &input);
+                    let input = loop {
+                        tokio::select! {
+                            event = receiver.recv() => match event {
+                                Some(InteractionEvent::Request(next)) => queued.push_back(next),
+                                Some(InteractionEvent::Withdrawn(id)) if id == request.id() => {
+                                    eprintln!("\n[prompt withdrawn]");
+                                    break None;
+                                }
+                                Some(InteractionEvent::Withdrawn(id)) => {
+                                    queued.retain(|pending| pending.id() != id);
+                                }
+                                None => break None,
+                            },
+                            line = line_receiver.recv() => match line {
+                                Some(line) => break Some(line),
+                                None => break None,
+                            },
+                        }
+                    };
+                    let Some(input) = input else {
+                        continue 'requests;
+                    };
+                    lines.push(input);
+                }
+                let response = build_interaction_response(request.kind(), &lines);
                 if let Err(error) = request.respond(response) {
                     eprintln!("vanora: could not deliver interaction response: {error:#}");
                 }
@@ -2376,14 +2381,48 @@ fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHa
     })
 }
 
-fn print_interaction_prompt(kind: &InteractionKind) -> bool {
+/// How many lines answer `kind`: one per question of a form, one otherwise.
+fn interaction_prompt_steps(kind: &InteractionKind) -> usize {
+    kind.questions()
+        .map_or(1, |questions| questions.len().max(1))
+}
+
+/// Print the prompt for one line of `kind`: question `step` of a form, or the
+/// whole request otherwise.
+fn print_interaction_prompt(kind: &InteractionKind, step: usize) -> bool {
     match kind {
-        InteractionKind::Question { question, choices } => {
-            eprintln!("\nQuestion: {}", sanitize_terminal_text(question));
-            for (index, choice) in choices.iter().enumerate() {
-                eprintln!("  {}. {}", index + 1, sanitize_terminal_text(choice));
+        InteractionKind::Question { .. } => {
+            let questions = kind.questions().unwrap_or_default();
+            let Some(question) = questions.get(step) else {
+                return false;
+            };
+            let mut label = if questions.len() > 1 {
+                format!("Question {} of {}", step + 1, questions.len())
+            } else {
+                "Question".to_owned()
+            };
+            if let Some(header) = &question.header {
+                label.push_str(&format!(" ({})", sanitize_terminal_text(header)));
             }
-            eprint!("Answer: ");
+            eprintln!("\n{label}: {}", sanitize_terminal_text(&question.question));
+            for (index, option) in question.options.iter().enumerate() {
+                match &option.description {
+                    Some(description) => eprintln!(
+                        "  {}. {} - {}",
+                        index + 1,
+                        sanitize_terminal_text(&option.label),
+                        sanitize_terminal_text(description)
+                    ),
+                    None => eprintln!("  {}. {}", index + 1, sanitize_terminal_text(&option.label)),
+                }
+            }
+            if question.multi_select {
+                eprint!("Answer (numbers separated by commas, or your own words): ");
+            } else if question.options.is_empty() {
+                eprint!("Answer: ");
+            } else {
+                eprint!("Answer (a number, or your own words): ");
+            }
         }
         InteractionKind::Permission {
             tool_name,
@@ -2419,18 +2458,25 @@ fn print_interaction_prompt(kind: &InteractionKind) -> bool {
     io::stderr().flush().is_ok()
 }
 
-fn build_interaction_response(kind: &InteractionKind, input: &str) -> InteractionResponse {
+/// The reply `lines` give: one line per question of a form, one line for any
+/// other request.
+fn build_interaction_response(kind: &InteractionKind, lines: &[String]) -> InteractionResponse {
+    let input = lines.first().map(String::as_str).unwrap_or_default();
     match kind {
-        InteractionKind::Question { choices, .. } => {
-            let answer = input.trim_end_matches(['\r', '\n']).to_owned();
-            let answer = answer
-                .parse::<usize>()
-                .ok()
-                .and_then(|choice| choice.checked_sub(1))
-                .and_then(|choice| choices.get(choice))
-                .cloned()
-                .unwrap_or(answer);
-            InteractionResponse::Answer(answer)
+        InteractionKind::Question { .. } => {
+            let questions = kind.questions().unwrap_or_default();
+            InteractionResponse::Answers(
+                questions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, question)| {
+                        vanora_protocol::ask::parse_text_answer(
+                            question,
+                            lines.get(index).map(String::as_str).unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+            )
         }
         InteractionKind::Permission { prefix_rule, .. } => {
             let decision = match input.trim().to_ascii_lowercase().as_str() {
@@ -2798,11 +2844,62 @@ mod tests {
             ("nonsense", PlanDecision::Deny),
         ] {
             assert_eq!(
-                build_interaction_response(&kind, input),
+                build_interaction_response(&kind, &[input.to_owned()]),
                 InteractionResponse::Plan(decision),
                 "input {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_form_takes_one_line_per_question() {
+        use vanora_core::{AskAnswer, AskOption, AskQuestion};
+        let kind = InteractionKind::ask(vec![
+            AskQuestion {
+                question: "Which database?".to_owned(),
+                header: Some("Database".to_owned()),
+                options: ["Postgres", "SQLite"]
+                    .map(|label| AskOption {
+                        label: label.to_owned(),
+                        description: None,
+                    })
+                    .to_vec(),
+                multi_select: false,
+            },
+            AskQuestion {
+                question: "Which features?".to_owned(),
+                header: None,
+                options: ["Auth", "Audit log", "Webhooks"]
+                    .map(|label| AskOption {
+                        label: label.to_owned(),
+                        description: None,
+                    })
+                    .to_vec(),
+                multi_select: true,
+            },
+            AskQuestion::free_text("Anything else?"),
+        ]);
+        assert_eq!(interaction_prompt_steps(&kind), 3);
+        assert_eq!(
+            interaction_prompt_steps(&InteractionKind::PlanApproval {
+                plan: String::new()
+            }),
+            1
+        );
+        assert_eq!(
+            build_interaction_response(
+                &kind,
+                &["2".to_owned(), "1, 3".to_owned(), "ship it".to_owned()]
+            ),
+            InteractionResponse::Answers(vec![
+                AskAnswer::option("SQLite"),
+                AskAnswer {
+                    selected: vec!["Auth".to_owned(), "Webhooks".to_owned()],
+                    text: None,
+                },
+                AskAnswer::text("ship it"),
+            ])
+        );
     }
 
     #[test]
@@ -2814,7 +2911,7 @@ mod tests {
             input: serde_json::json!({ "command": "ls" }),
         };
         assert_eq!(
-            build_interaction_response(&permission, "s"),
+            build_interaction_response(&permission, &["s".to_owned()]),
             InteractionResponse::Permission(PermissionDecision::AllowSession)
         );
     }

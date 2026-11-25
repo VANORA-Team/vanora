@@ -790,6 +790,7 @@ fn preview_gallery() {
             kind: InteractionKind::Question {
                 question: "Which entry point should the runner use?".to_owned(),
                 choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
+                questions: Vec::new(),
             },
         });
     sections.push(("Question with choices · 110×30", render(&question, 110, 30)));

@@ -309,6 +309,8 @@ impl App {
                 self.transcript.record_tool_result_message_images(&message);
                 if is_assistant {
                     self.update_dropped_reasoning(&message);
+                } else {
+                    self.show_deferred_answers(&message);
                 }
             }
             AgentEvent::Warning { message } => {

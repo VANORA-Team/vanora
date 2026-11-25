@@ -2869,7 +2869,9 @@ pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) ->
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
-                    append_user_transcript_message(&mut transcript, &text, image_marker);
+                    if has_images || !append_deferred_answers(&mut transcript, &text) {
+                        append_user_transcript_message(&mut transcript, &text, image_marker);
+                    }
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }

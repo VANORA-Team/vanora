@@ -1,5 +1,6 @@
 //! Fixed built-in tool set used by the headless agent runtime.
 
+mod ask;
 mod bash;
 mod edit;
 mod find;
@@ -411,8 +412,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ask".to_owned(),
-            description: "Ask the user a question and keep working on tasks that do not depend on the answer. An asynchronous answer arrives as a later user message. Set blocking to true when no meaningful work can proceed before the answer.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}},"blocking":{"type":"boolean","default":false}},"required":["question"],"additionalProperties":false}),
+            description: ask::description(),
+            input_schema: ask::input_schema(),
             constrained_sampling: None,
             execution_mode: None,
         },
@@ -1906,7 +1907,14 @@ async fn dispatch_stateless(
                 },
             );
         }
-        "ask" => ask_user(&call.input, interaction, authorized.host_task).await,
+        "ask" => {
+            return Some(
+                match ask::run(&call.input, interaction, authorized.host_task).await {
+                    Ok(result) => finalize_tool_result(result),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
         name if name.starts_with("mcp__") => {
             return Some(finalize_tool_result(
                 mcp.call_tool(name, &call.input, cancellation).await,
@@ -2246,10 +2254,12 @@ async fn request_permission(
         InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
             format!("user denied permission to run tool {:?}", call.name),
         )),
-        InteractionResponse::Answer(_) => Err(anyhow::Error::msg(format!(
-            "permission request for tool {:?} received an answer",
-            call.name
-        ))),
+        InteractionResponse::Answer(_) | InteractionResponse::Answers(_) => {
+            Err(anyhow::Error::msg(format!(
+                "permission request for tool {:?} received an answer",
+                call.name
+            )))
+        }
         InteractionResponse::Plan(_) => Err(anyhow::Error::msg(format!(
             "permission request for tool {:?} received a plan decision",
             call.name
@@ -2627,60 +2637,6 @@ fn optional_string_arg<'a>(input: &'a Value, name: &str) -> Result<Option<&'a st
         None => Ok(None),
         Some(Value::String(value)) => Ok(Some(value)),
         Some(_) => bail!("tool field {name:?} must be a string"),
-    }
-}
-
-async fn ask_user(
-    input: &Value,
-    interaction: Option<&InteractionClient>,
-    host_task: bool,
-) -> Result<String> {
-    let question = string_arg(input, "question")?;
-    let choices = match input.get("choices") {
-        None => Vec::new(),
-        Some(Value::Array(values)) => values
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_owned)
-                    .context("ask tool choices must contain only strings")
-            })
-            .collect::<Result<Vec<_>>>()?,
-        Some(_) => bail!("ask tool field \"choices\" must be an array of strings"),
-    };
-    let interaction = interaction.ok_or_else(|| {
-        anyhow::anyhow!("ask tool requires an interaction frontend, but none is connected")
-    })?;
-    let blocking = match input.get("blocking") {
-        None => false,
-        Some(Value::Bool(blocking)) => *blocking,
-        Some(_) => bail!("ask tool field \"blocking\" must be a boolean"),
-    };
-    // A delegated task retires its worker when the run settles. Keeping the
-    // question in the run ensures it can still be answered after reconnect.
-    if !blocking && !host_task {
-        let id = interaction.defer_question(question.to_owned(), choices)?;
-        return Ok(json!({"status": "pending", "questionId": id}).to_string());
-    }
-    match interaction
-        .request(InteractionKind::Question {
-            question: question.to_owned(),
-            choices,
-        })
-        .await
-        .context("user question failed; no answer was assumed")?
-    {
-        InteractionResponse::Answer(answer) => Ok(answer),
-        InteractionResponse::Permission(_) => Err(anyhow::Error::msg(
-            "question request received a permission decision",
-        )),
-        InteractionResponse::Plan(_) => Err(anyhow::Error::msg(
-            "question request received a plan decision",
-        )),
-        InteractionResponse::HostCoordination(_) => {
-            bail!("question request received a Host coordination response")
-        }
     }
 }
 
@@ -3647,9 +3603,11 @@ async fn confirm_project_agents(
         InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
             "user denied execution of project-defined subagents",
         )),
-        InteractionResponse::Answer(_) => Err(anyhow::Error::msg(
-            "project subagent confirmation received an answer instead of a permission",
-        )),
+        InteractionResponse::Answer(_) | InteractionResponse::Answers(_) => {
+            Err(anyhow::Error::msg(
+                "project subagent confirmation received an answer instead of a permission",
+            ))
+        }
         InteractionResponse::Plan(_) => Err(anyhow::Error::msg(
             "project subagent confirmation received a plan decision",
         )),

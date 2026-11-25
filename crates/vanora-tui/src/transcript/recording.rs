@@ -609,6 +609,24 @@ fn trailing_newlines(text: &str) -> usize {
     }
 }
 
+/// Paint a user message that brings answers back to a non-blocking `ask` as the reader's own
+/// message: a heading, then one `question → answer` line per question, instead of the text
+/// written for the model. Returns whether `text` was such a message.
+///
+/// The TUI paints the prompts it sends itself, but these answers reach the session from the
+/// question panel, maybe in another client, so this is where the reader sees what they answered.
+pub(crate) fn append_deferred_answers(transcript: &mut Transcript, text: &str) -> bool {
+    let Some((_, lines)) = vanora_protocol::ask::parse_deferred_answer_message(text) else {
+        return false;
+    };
+    append_user_transcript_message(
+        transcript,
+        &format!("*Answered the agent's questions*\n\n{lines}"),
+        "",
+    );
+    true
+}
+
 pub(crate) fn append_user_transcript_message(
     transcript: &mut Transcript,
     text: &str,

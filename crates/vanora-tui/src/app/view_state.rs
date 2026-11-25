@@ -8,6 +8,7 @@ impl App {
         self.interaction_cursor = 0;
         self.interaction_vertical_column = None;
         self.interaction_choice = 0;
+        self.ask_form = AskForm::default();
     }
 
     pub(crate) fn current_interaction(&self) -> Option<&UiInteractionRequest> {
@@ -392,6 +393,7 @@ impl App {
 
     pub(crate) fn update_interaction_status(&mut self) {
         self.state = RunState::AwaitingInteraction;
+        self.sync_ask_form();
         self.status = match self.current_interaction().map(UiInteractionRequest::kind) {
             Some(InteractionKind::Question { .. })
                 if self
@@ -439,6 +441,10 @@ impl App {
             };
             self.status = if self.remote_turn_uncertain {
                 "Turn state uncertain · Ctrl+C to abort/recover".to_owned()
+            } else if deferred {
+                // The answers show in the conversation once the agent reads them, which a busy
+                // turn does only after its current step.
+                "Answers sent · they show here once the agent reads them".to_owned()
             } else {
                 "Continuing agent…".to_owned()
             };
@@ -446,6 +452,21 @@ impl App {
             self.update_interaction_status();
         }
         remote_reply
+    }
+
+    /// Dismiss the non-blocking question on screen. The agent did not wait for it, so dismissing
+    /// only drops it from this tab: the turn, if one runs, goes on, and the agent gets no answer.
+    pub(crate) fn dismiss_deferred_question(&mut self) {
+        if !self
+            .current_interaction()
+            .is_some_and(UiInteractionRequest::is_deferred)
+        {
+            return;
+        }
+        self.remove_pending_interaction(0);
+        if self.pending_interactions.is_empty() {
+            self.status = "Question dismissed · the agent gets no answer".to_owned();
+        }
     }
 
     pub(crate) fn finish_turn_interactions(&mut self) {
@@ -472,6 +493,7 @@ impl App {
             deny_or_drop_interaction(request);
         }
         self.reset_interaction_input();
+        self.stashed_ask_forms.clear();
     }
 
     pub(crate) fn follow_output(&mut self) {

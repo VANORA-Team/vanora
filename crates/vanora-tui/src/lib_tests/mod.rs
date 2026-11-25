@@ -1,5 +1,6 @@
 use super::*;
 
+mod ask_form;
 mod frame_layout;
 mod history_tabs;
 mod key_dispatch;
@@ -73,6 +74,7 @@ fn question_interaction() -> UiInteractionRequest {
         kind: InteractionKind::Question {
             question: "Continue?".to_owned(),
             choices: Vec::new(),
+            questions: Vec::new(),
         },
     }
 }

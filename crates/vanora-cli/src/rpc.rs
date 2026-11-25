@@ -3123,6 +3123,7 @@ mod tests {
                 .request(vanora_protocol::InteractionKind::Question {
                     question: "Continue?".to_owned(),
                     choices: vec!["yes".to_owned()],
+                    questions: Vec::new(),
                 })
                 .await
         });

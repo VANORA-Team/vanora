@@ -3,6 +3,7 @@
 use super::*;
 
 mod agent_events;
+mod ask_form;
 mod model_catalog;
 mod prompt_edit;
 mod side_question;
@@ -10,6 +11,7 @@ mod view_state;
 mod worker_events;
 
 pub(crate) use agent_events::*;
+pub(crate) use ask_form::*;
 pub(crate) use model_catalog::*;
 pub(crate) use side_question::*;
 
@@ -375,6 +377,10 @@ pub(crate) struct App {
     pub(crate) interaction_cursor: usize,
     pub(crate) interaction_vertical_column: Option<usize>,
     pub(crate) interaction_choice: usize,
+    /// The reader's progress through the `ask` form on screen.
+    pub(crate) ask_form: AskForm,
+    /// Forms put aside while another interaction shows first, kept until they show again.
+    pub(crate) stashed_ask_forms: Vec<AskForm>,
     pub(crate) remote_access: Option<RemoteAccess>,
     pub(crate) remote_provider_auth: Option<super::login::RemoteProviderAuth>,
     pub(crate) access_panel: Option<AccessPanel>,
@@ -686,6 +692,8 @@ impl App {
             interaction_cursor: 0,
             interaction_vertical_column: None,
             interaction_choice: 0,
+            ask_form: AskForm::default(),
+            stashed_ask_forms: Vec::new(),
             remote_access: None,
             remote_provider_auth: None,
             access_panel: None,

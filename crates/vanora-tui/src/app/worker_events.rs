@@ -1188,7 +1188,8 @@ impl App {
                     self.reveal_focused_tool_detail = false;
                     self.pending_interactions.insert(index, request);
                     if index == 0 {
-                        self.reset_interaction_input();
+                        // Syncing the form puts aside a question this request moved back,
+                        // with whatever the reader had typed, and clears the editor for it.
                         self.update_interaction_status();
                     }
                 } else {

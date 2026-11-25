@@ -22,9 +22,9 @@ use vanora_core::{
     permissions::{ApprovalPolicy, PermissionAxes, SandboxMode},
 };
 use vanora_protocol::{
-    ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW, GranularApprovalPolicy, InteractionKind,
-    InteractionRequestMessage, InteractionResponse, PermissionDecision, PermissionSettings,
-    RpcCommand, RpcInputRecord, RpcOutputRecord,
+    AskQuestion, ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW, GranularApprovalPolicy,
+    InteractionKind, InteractionRequestMessage, InteractionResponse, PermissionDecision,
+    PermissionSettings, RpcCommand, RpcInputRecord, RpcOutputRecord,
     host_task::{HostTaskRecord, HostTaskRequest, HostTaskStatus},
 };
 use vanora_server::{SessionManager, read_local_host_tasks, serve_without_durable};
@@ -674,10 +674,10 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
                 assert!(!question.deferred);
                 assert_eq!(
                     question.kind,
-                    InteractionKind::Question {
-                        question: prompt.to_owned(),
-                        choices: vec![answer.to_owned()],
-                    }
+                    InteractionKind::ask(vec![AskQuestion::with_choices(
+                        prompt,
+                        &[answer.to_owned()]
+                    )])
                 );
                 let reply = socket
                     .reply(
@@ -1092,12 +1092,17 @@ async fn ask_model_reply(Json(request): Json<Value>) -> impl IntoResponse {
         .iter()
         .filter(|message| message["role"] == "tool")
         .collect::<Vec<_>>();
-    for (message, (_, answer, _)) in answered.iter().zip(QUESTIONS) {
-        assert_eq!(message["content"], answer);
+    for (message, (question, answer, _)) in answered.iter().zip(QUESTIONS) {
+        assert_eq!(
+            message["content"],
+            format!("The user answered:\n- {question} → {answer}")
+        );
     }
     let step = answered.len();
     if let Some((question, answer, blocking)) = QUESTIONS.get(step) {
-        let mut input = json!({ "question": question, "choices": [answer] });
+        let mut input = json!({
+            "questions": [{ "question": question, "options": [{ "label": answer }] }]
+        });
         if let Some(blocking) = blocking {
             input["blocking"] = json!(blocking);
         }

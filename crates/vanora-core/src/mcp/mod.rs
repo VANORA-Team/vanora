@@ -1006,7 +1006,7 @@ impl McpClientManager {
             InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
                 bail!("a command prefix cannot approve project MCP configuration")
             }
-            InteractionResponse::Answer(_) => {
+            InteractionResponse::Answer(_) | InteractionResponse::Answers(_) => {
                 bail!("project MCP permission request received a non-permission response")
             }
             InteractionResponse::Plan(_) => {

@@ -187,7 +187,7 @@ async fn snapshot_restores_unfinished_output_at_the_websocket_cursor() {
         event["type"] == "tool_execution_start"
             && event["toolCallId"] == CALL_ID
             && event["toolName"] == "ask"
-            && event["args"]["question"] == QUESTION
+            && event["args"]["questions"][0]["question"] == QUESTION
     }));
     assert!(active_tool.events.iter().all(|event| {
         !matches!(
@@ -304,7 +304,12 @@ async fn model_reply(State(pause): State<FirstResponseGate>) -> impl IntoRespons
                 "type": "function",
                 "function": {
                     "name": "ask",
-                    "arguments": json!({ "question": QUESTION, "blocking": true }).to_string(),
+                    // The snapshot is taken while the run waits on the user.
+                    "arguments": json!({
+                        "questions": [{ "question": QUESTION }],
+                        "blocking": true
+                    })
+                    .to_string(),
                 },
             }] }),
             None,

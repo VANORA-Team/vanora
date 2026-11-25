@@ -571,7 +571,7 @@ mod tests {
             &mut host,
             &mut session,
             json!({
-                "code": "await tools.todo({todos: [{title: 'from script', status: 'pending'}]}); await tools.ask({question: 'Continue?', blocking: true});",
+                "code": "await tools.todo({todos: [{title: 'from script', status: 'pending'}]}); await tools.ask({questions: [{question: 'Continue?'}], blocking: true});",
                 "yield_time_ms": 0,
             }),
             Some(&interaction),
@@ -627,7 +627,7 @@ mod tests {
             &mut host,
             &mut session,
             json!({
-                "code": r#"text("before"); await tools.ask({question: "go?", blocking: true}); return "done";"#
+                "code": r#"text("before"); const reply = await tools.ask({questions: [{question: "go?", options: [{label: "yes"}]}], blocking: true}); return reply.answers[0].selected[0] === "yes" ? "done" : "wrong answer";"#
             }),
             Some(&interaction),
             PermissionMode::Allow,
@@ -776,7 +776,7 @@ mod tests {
             &mut host,
             &mut session,
             json!({
-                "code": r#"await tools.ask({question: "hold", blocking: true}); return "unreachable";"#,
+                "code": r#"await tools.ask({questions: [{question: "hold"}], blocking: true}); return "unreachable";"#,
                 "yield_time_ms": 0
             }),
             Some(&interaction),

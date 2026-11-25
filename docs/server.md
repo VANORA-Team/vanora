@@ -1483,12 +1483,15 @@ visible as shared session output and are not attached to a local prompt.
 Core `ask` and tool permission requests arrive as `interaction_request` records
 with a numeric ID and either `question` or `permission` kind. Send a
 `reply_interaction` command with the number in `interactionId` and a matching
-`answer` or `permission` response. The command's `id` correlates its RPC reply.
+`answers` (or the older typed `answer`) or `permission` response. The
+command's `id` correlates its RPC reply. A `question` request carries the
+whole `ask` form in `questions`, up to eight questions with their options;
+[Asking the user](ask.md#protocol) describes the form and its replies.
 An ordinary `ask` has `deferred: true`. The model can continue while the
 question is pending, and the request remains answerable after the run
-settles. Core delivers the answer as a user message to the same session and
+settles. Core delivers the answers as a user message to the same session and
 starts a follow-up run if the session is idle. `ask` with `blocking: true`
-waits within the tool call and returns the answer directly.
+waits within the tool call and returns the answers directly.
 For example, a client can approve one tool invocation with this command.
 
 ```json

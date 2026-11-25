@@ -4702,110 +4702,27 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             _ => Action::None,
         },
         RunState::AwaitingInteraction => {
-            if keymap.matches(&key, keymap::SELECT_CANCEL)
-                || keymap.matches(&key, keymap::APP_INTERRUPT)
+            let cancels = keymap.matches(&key, keymap::SELECT_CANCEL)
+                || keymap.matches(&key, keymap::APP_INTERRUPT);
+            // A non-blocking question holds no run, and there may be none to interrupt, so the
+            // key closes the question first, the way the topmost thing closes first; the next
+            // press interrupts a turn that is still running.
+            if cancels
+                && app
+                    .current_interaction()
+                    .is_some_and(UiInteractionRequest::is_deferred)
             {
+                app.dismiss_deferred_question();
+                return Action::None;
+            }
+            if cancels {
                 return Action::Cancel;
             }
             let kind = app.current_interaction().map(UiInteractionRequest::kind);
             match kind {
-                Some(InteractionKind::Question { choices, .. }) => match key.code {
-                    KeyCode::Enter
-                        if keymap.matches(&key, keymap::INPUT_NEW_LINE)
-                            || (key.modifiers.contains(KeyModifiers::CONTROL)
-                                && keymap::ctrl_enter_inserts_newline()) =>
-                    {
-                        app.insert_interaction_char('\n');
-                        Action::None
-                    }
-                    KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.insert_interaction_char('\n');
-                        Action::None
-                    }
-                    KeyCode::Enter => {
-                        let answer = if app.interaction_input.trim().is_empty() {
-                            choices
-                                .get(app.interaction_choice)
-                                .cloned()
-                                .unwrap_or_default()
-                        } else {
-                            app.interaction_input.trim().to_owned()
-                        };
-                        if answer.is_empty() {
-                            app.status = "Type an answer or select a choice".to_owned();
-                            Action::None
-                        } else {
-                            Action::Respond(InteractionResponse::Answer(answer))
-                        }
-                    }
-                    KeyCode::Up if app.interaction_input.is_empty() && !choices.is_empty() => {
-                        app.interaction_choice = app.interaction_choice.saturating_sub(1);
-                        Action::None
-                    }
-                    KeyCode::Down if app.interaction_input.is_empty() && !choices.is_empty() => {
-                        app.interaction_choice =
-                            (app.interaction_choice + 1).min(choices.len() - 1);
-                        Action::None
-                    }
-                    KeyCode::Up | KeyCode::Down => {
-                        let layout = layout_prompt_input(
-                            &app.interaction_input,
-                            app.interaction_cursor,
-                            input_width.saturating_sub(display_width("? ")).max(1),
-                        );
-                        app.move_interaction_cursor_to_visual_row(
-                            &layout,
-                            if key.code == KeyCode::Up { -1 } else { 1 },
-                        );
-                        Action::None
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.interaction_input.clear();
-                        app.interaction_cursor = 0;
-                        app.interaction_vertical_column = None;
-                        Action::None
-                    }
-                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.insert_interaction_char(ch);
-                        Action::None
-                    }
-                    KeyCode::Backspace => {
-                        app.delete_interaction_before_cursor();
-                        Action::None
-                    }
-                    KeyCode::Delete => {
-                        app.delete_interaction_at_cursor();
-                        Action::None
-                    }
-                    KeyCode::Left => {
-                        app.interaction_cursor = app.interaction_cursor.saturating_sub(1);
-                        app.interaction_vertical_column = None;
-                        Action::None
-                    }
-                    KeyCode::Right => {
-                        app.interaction_cursor = (app.interaction_cursor + 1)
-                            .min(app.interaction_input.graphemes(true).count());
-                        app.interaction_vertical_column = None;
-                        Action::None
-                    }
-                    KeyCode::Home => {
-                        app.move_interaction_cursor_to_line_boundary(true);
-                        Action::None
-                    }
-                    KeyCode::End => {
-                        app.move_interaction_cursor_to_line_boundary(false);
-                        Action::None
-                    }
-                    KeyCode::PageUp => {
-                        app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
-                        Action::None
-                    }
-                    KeyCode::PageDown => {
-                        app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
-                        Action::None
-                    }
-                    _ => Action::None,
-                },
+                Some(InteractionKind::Question { .. }) => {
+                    handle_question_key(app, key, &keymap, input_width)
+                }
                 Some(InteractionKind::Permission { prefix_rule, .. }) => {
                     let choices = [
                         PermissionDecision::AllowOnce,
@@ -4908,6 +4825,152 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
             _ => Action::None,
         },
+    }
+}
+
+/// A key while an `ask` form waits for answers, whether the agent waits on it or keeps working.
+///
+/// ↑/↓ move the highlight while nothing is typed and move through typed lines otherwise; Space
+/// checks a multi-select option while nothing is typed; Tab and Shift+Tab move between questions;
+/// Enter confirms the question and sends the form once every question has an answer.
+fn handle_question_key(
+    app: &mut App,
+    key: KeyEvent,
+    keymap: &keymap::Keymap,
+    input_width: usize,
+) -> Action {
+    app.sync_ask_form();
+    let Some(questions) = app.current_questions().map(std::borrow::Cow::into_owned) else {
+        return Action::None;
+    };
+    let Some(question) = questions.get(app.ask_form.current) else {
+        return Action::None;
+    };
+    // The typed answer belongs to the own-answer row: a key that types moves the highlight there,
+    // and one that edits or moves through words already typed does too. ↑/↓ and Space keep the
+    // options in reach while words are typed, so the reader can pick options and add their own.
+    let own_row = own_answer_row(question);
+    let on_options = app.interaction_choice < own_row;
+    let has_text = !app.interaction_input.is_empty();
+    let text_layout = |app: &App| {
+        layout_prompt_input(
+            &app.interaction_input,
+            app.interaction_cursor,
+            input_width.saturating_sub(display_width("? ")).max(1),
+        )
+    };
+    match key.code {
+        KeyCode::Enter
+            if keymap.matches(&key, keymap::INPUT_NEW_LINE)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && keymap::ctrl_enter_inserts_newline()) =>
+        {
+            app.interaction_choice = own_row;
+            app.insert_interaction_char('\n');
+            Action::None
+        }
+        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.interaction_choice = own_row;
+            app.insert_interaction_char('\n');
+            Action::None
+        }
+        KeyCode::Enter => match app.confirm_question(&questions) {
+            Ok(Some(answers)) => Action::Respond(InteractionResponse::Answers(answers)),
+            Ok(None) => Action::None,
+            Err(message) => {
+                app.status = message.to_owned();
+                Action::None
+            }
+        },
+        KeyCode::Tab if questions.len() > 1 => {
+            app.step_question(1);
+            Action::None
+        }
+        KeyCode::BackTab if questions.len() > 1 => {
+            app.step_question(-1);
+            Action::None
+        }
+        // Space checks a multi-select option; a single-choice option is already picked by the
+        // highlight, so Space leaves it as it is.
+        KeyCode::Char(' ') if on_options => {
+            if question.multi_select {
+                app.toggle_highlighted_option();
+            }
+            Action::None
+        }
+        KeyCode::Up if on_options => {
+            app.interaction_choice = app.interaction_choice.saturating_sub(1);
+            Action::None
+        }
+        KeyCode::Down if on_options => {
+            app.interaction_choice += 1;
+            Action::None
+        }
+        // On the own-answer row ↑/↓ walk the typed lines, and ↑ past the first one returns to the
+        // options with the words kept.
+        KeyCode::Up => {
+            let layout = text_layout(app);
+            if layout.cursor_row == 0 {
+                app.interaction_choice = own_row.saturating_sub(1);
+            } else {
+                app.move_interaction_cursor_to_visual_row(&layout, -1);
+            }
+            Action::None
+        }
+        KeyCode::Down => {
+            let layout = text_layout(app);
+            app.move_interaction_cursor_to_visual_row(&layout, 1);
+            Action::None
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if has_text {
+                app.interaction_choice = own_row;
+            }
+            app.interaction_input.clear();
+            app.interaction_cursor = 0;
+            app.interaction_vertical_column = None;
+            Action::None
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.interaction_choice = own_row;
+            app.insert_interaction_char(ch);
+            Action::None
+        }
+        KeyCode::Backspace
+        | KeyCode::Delete
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End => {
+            if has_text {
+                app.interaction_choice = own_row;
+            }
+            match key.code {
+                KeyCode::Backspace => app.delete_interaction_before_cursor(),
+                KeyCode::Delete => app.delete_interaction_at_cursor(),
+                KeyCode::Left => {
+                    app.interaction_cursor = app.interaction_cursor.saturating_sub(1);
+                    app.interaction_vertical_column = None;
+                }
+                KeyCode::Right => {
+                    app.interaction_cursor = (app.interaction_cursor + 1)
+                        .min(app.interaction_input.graphemes(true).count());
+                    app.interaction_vertical_column = None;
+                }
+                KeyCode::Home => app.move_interaction_cursor_to_line_boundary(true),
+                _ => app.move_interaction_cursor_to_line_boundary(false),
+            }
+            Action::None
+        }
+        KeyCode::PageUp => {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+            Action::None
+        }
+        KeyCode::PageDown => {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+            Action::None
+        }
+        _ => Action::None,
     }
 }
 

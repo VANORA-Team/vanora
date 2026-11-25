@@ -260,6 +260,24 @@ pub(crate) fn tool_title_segments(
     };
     match detail.name.as_str() {
         "bash" => plain(bash_call_summary(detail, workspace_root)),
+        "ask" => {
+            let questions = ask_questions(&detail.input);
+            let mut segments = vec![name("ask")];
+            match questions.as_slice() {
+                [] => {}
+                [question] => segments.push(ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" {}", compact_tool_summary(&question.question)),
+                }),
+                many => segments.push(ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" {} questions", many.len()),
+                }),
+            }
+            segments
+        }
         "read" => {
             let mut segments = vec![name("read"), path()];
             let range = read_line_range_suffix(&detail.input);
@@ -333,6 +351,32 @@ pub(crate) fn tool_title_segments(
         }
         _ => plain(sanitize_single_line(&detail.name)),
     }
+}
+
+/// The questions an `ask` call put to the user, read from its input. A call recorded before forms
+/// existed carried one `question` with plain `choices`.
+pub(crate) fn ask_questions(input: &Value) -> Vec<vanora_core::AskQuestion> {
+    if let Some(questions) = input
+        .get("questions")
+        .and_then(|questions| serde_json::from_value(questions.clone()).ok())
+    {
+        return questions;
+    }
+    let Some(question) = input.get("question").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let choices = input
+        .get("choices")
+        .and_then(Value::as_array)
+        .map(|choices| {
+            choices
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    vec![vanora_core::AskQuestion::with_choices(question, &choices)]
 }
 
 /// The tool card title line in pi's segmented call style: the tool name bold, paths and patterns

@@ -451,7 +451,7 @@ async fn authorize_action(
         InteractionResponse::Permission(PermissionDecision::Deny) => {
             bail!("user denied permission to run {tool_name}")
         }
-        InteractionResponse::Answer(_) => {
+        InteractionResponse::Answer(_) | InteractionResponse::Answers(_) => {
             bail!("{tool_name} permission request received an answer")
         }
         InteractionResponse::Plan(_) => {

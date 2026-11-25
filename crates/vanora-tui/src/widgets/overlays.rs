@@ -3512,6 +3512,7 @@ mod tests {
                             question: "Which file should I edit?\nIt has two candidates."
                                 .to_owned(),
                             choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
+                            questions: Vec::new(),
                         },
                     });
             }),
@@ -3527,6 +3528,7 @@ mod tests {
                         kind: InteractionKind::Question {
                             question: "What next?".to_owned(),
                             choices: Vec::new(),
+                            questions: Vec::new(),
                         },
                     });
             }),
@@ -3574,6 +3576,7 @@ mod tests {
                         kind: InteractionKind::Question {
                             question: "Continue?".to_owned(),
                             choices: vec!["yes".to_owned(), "no".to_owned()],
+                            questions: Vec::new(),
                         },
                     });
                 app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);

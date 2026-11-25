@@ -521,6 +521,7 @@ fn deferred_questions_stay_answerable_without_reporting_a_blocked_run() {
         kind: InteractionKind::Question {
             question: "Which label?".to_owned(),
             choices: vec![],
+            questions: Vec::new(),
         },
     }));
     assert_eq!(app.program_status(), ProgramStatus::working(None));

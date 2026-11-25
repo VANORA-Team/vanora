@@ -30,12 +30,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 
+pub mod ask;
 pub mod commands;
 pub mod computer_use;
 pub mod durable;
 pub mod host_capacity;
 pub mod host_task;
 pub mod lan;
+
+pub use ask::{AskAnswer, AskOption, AskQuestion};
 pub mod provider_auth;
 pub mod session_search;
 pub mod workspace;
@@ -1488,10 +1491,17 @@ pub enum InteractionResponseType {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InteractionKind {
+    /// Questions an `ask` call puts to the user. `questions` holds the whole
+    /// form; `question` and `choices` repeat the first question's text and
+    /// option labels for clients written before forms existed, and are all a
+    /// request from such a client carries. Read the form with
+    /// [`InteractionKind::questions`].
     Question {
         question: String,
         #[serde(default)]
         choices: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<AskQuestion>,
     },
     Permission {
         tool_name: String,
@@ -1516,10 +1526,85 @@ pub enum InteractionKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum InteractionResponse {
+    /// A typed reply to a question, read the way a line prompt reads it.
     Answer(String),
+    /// One answer per question of a form, in order.
+    Answers(Vec<AskAnswer>),
     Permission(PermissionDecision),
     Plan(PlanDecision),
     HostCoordination(host_task::HostCoordinationResponse),
+}
+
+impl InteractionKind {
+    /// A form of `ask` questions, with the first question repeated in the
+    /// fields older clients read.
+    pub fn ask(questions: Vec<AskQuestion>) -> Self {
+        let (question, choices) = questions
+            .first()
+            .map(|first| (first.question.clone(), first.labels()))
+            .unwrap_or_default();
+        Self::Question {
+            question,
+            choices,
+            questions,
+        }
+    }
+
+    /// Whether this is a question from a sender that predates forms, which
+    /// reads only a typed [`InteractionResponse::Answer`].
+    pub fn is_legacy_question(&self) -> bool {
+        matches!(self, Self::Question { questions, .. } if questions.is_empty())
+    }
+
+    /// The questions a question request asks: its form, or the single
+    /// question an older sender put in `question` and `choices`.
+    pub fn questions(&self) -> Option<std::borrow::Cow<'_, [AskQuestion]>> {
+        match self {
+            Self::Question { questions, .. } if !questions.is_empty() => {
+                Some(std::borrow::Cow::Borrowed(questions))
+            }
+            Self::Question {
+                question, choices, ..
+            } => Some(std::borrow::Cow::Owned(vec![AskQuestion::with_choices(
+                question.clone(),
+                choices,
+            )])),
+            Self::Permission { .. } | Self::PlanApproval { .. } | Self::HostCoordination { .. } => {
+                None
+            }
+        }
+    }
+}
+
+impl InteractionResponse {
+    /// This reply in the form the sender of `kind` reads: a sender that
+    /// predates forms gets its single answer as text.
+    pub fn for_request(self, kind: &InteractionKind) -> Self {
+        match self {
+            Self::Answers(answers) if kind.is_legacy_question() => Self::Answer(
+                answers
+                    .first()
+                    .map(AskAnswer::legacy_text)
+                    .unwrap_or_default(),
+            ),
+            response => response,
+        }
+    }
+
+    /// The answers this reply gives to `questions`, checked against them. A
+    /// typed [`InteractionResponse::Answer`] is read like a line prompt reply.
+    pub fn answers_to(&self, questions: &[AskQuestion]) -> Result<Vec<AskAnswer>, String> {
+        match self {
+            Self::Answers(answers) => {
+                ask::validate_answers(questions, answers)?;
+                Ok(answers.clone())
+            }
+            Self::Answer(text) => ask::parse_text_reply(questions, text),
+            Self::Permission(_) | Self::Plan(_) | Self::HostCoordination(_) => {
+                Err("a question needs answers, not a decision".to_owned())
+            }
+        }
+    }
 }
 
 /// Result data for `reply_interaction`, including rejected replies.

@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use crate::channel::{
     Button, ButtonStyle, ButtonsCapability, Capabilities, Document, measure_text,
 };
-use vanora_protocol::{InteractionKind, InteractionResponse, PermissionDecision, PlanDecision};
+use vanora_protocol::{
+    AskAnswer, AskQuestion, InteractionKind, InteractionResponse, PermissionDecision, PlanDecision,
+    ask,
+};
 
 use crate::render::chunk_document;
 
@@ -194,7 +197,10 @@ impl PendingKind {
 pub struct PendingEntry {
     pub interaction_id: u64,
     pub kind: PendingKind,
-    pub choices: Vec<String>,
+    /// The questions a question request asks, in order.
+    pub questions: Vec<AskQuestion>,
+    /// Whether the question came from a sender that reads only a typed answer.
+    pub legacy_question: bool,
     pub prefix_offered: bool,
 }
 
@@ -215,14 +221,14 @@ impl PendingInteractions {
     pub fn push(&mut self, interaction_id: u64, kind: &InteractionKind) -> Option<usize> {
         let entry_kind = PendingKind::of(kind)?;
         self.remove(interaction_id);
-        let choices = match kind {
-            InteractionKind::Question { choices, .. } => choices.clone(),
-            _ => Vec::new(),
-        };
         self.entries.push(PendingEntry {
             interaction_id,
             kind: entry_kind,
-            choices,
+            questions: kind
+                .questions()
+                .map(|questions| questions.into_owned())
+                .unwrap_or_default(),
+            legacy_question: kind.is_legacy_question(),
             prefix_offered: matches!(
                 kind,
                 InteractionKind::Permission {
@@ -321,8 +327,18 @@ pub fn resolve_command(
             InteractionResponse::Plan(PlanDecision::Deny),
         )),
         (InteractionCommand::Answer { text, .. }, PendingKind::Question) => {
-            let answer = match_choice(&entry.choices, text).unwrap_or_else(|| text.clone());
-            Ok((entry.interaction_id, InteractionResponse::Answer(answer)))
+            let answers = ask::parse_text_reply(&entry.questions, text)?;
+            let response = if entry.legacy_question {
+                InteractionResponse::Answer(
+                    answers
+                        .first()
+                        .map(AskAnswer::legacy_text)
+                        .unwrap_or_default(),
+                )
+            } else {
+                InteractionResponse::Answers(answers)
+            };
+            Ok((entry.interaction_id, response))
         }
         (InteractionCommand::Allow { .. }, PendingKind::Question) => {
             Err("use `/answer <request> <text>` for a question".to_owned())
@@ -335,19 +351,6 @@ pub fn resolve_command(
             Err("use `/allow <request>` or `/deny <request>` for this request".to_owned())
         }
     }
-}
-
-fn match_choice(choices: &[String], text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if let Ok(number) = trimmed.parse::<usize>()
-        && let Some(choice) = number.checked_sub(1).and_then(|index| choices.get(index))
-    {
-        return Some(choice.clone());
-    }
-    choices
-        .iter()
-        .find(|choice| choice.eq_ignore_ascii_case(trimmed))
-        .cloned()
 }
 
 /// Render one pending interaction into chat documents.
@@ -364,8 +367,21 @@ pub fn request_documents(
 ) -> Vec<Document> {
     let rows = button_rows(kind);
     if let Some(buttons) = tokens.register(interaction_id, rows, &capabilities.buttons) {
-        pending.remove(interaction_id);
-        return chunk_document(&describe(kind), capabilities, buttons);
+        // A question's buttons only pick its options, so `/answer` stays open beside them for
+        // an answer in the user's own words.
+        let index = matches!(kind, InteractionKind::Question { .. })
+            .then(|| pending.push(interaction_id, kind))
+            .flatten();
+        let body = if let Some(index) = index {
+            format!(
+                "{}\n\nOr reply `/answer {index} <text>` in your own words.",
+                describe(kind)
+            )
+        } else {
+            pending.remove(interaction_id);
+            describe(kind)
+        };
+        return chunk_document(&body, capabilities, buttons);
     }
     fallback_documents(interaction_id, kind, capabilities, pending)
 }
@@ -389,15 +405,30 @@ pub fn fallback_documents(
 /// The message body that describes one interaction, without reply hints.
 pub fn describe(kind: &InteractionKind) -> String {
     match kind {
-        InteractionKind::Question { question, choices } => {
-            let mut body = format!("**Question**\n\n{question}");
-            if !choices.is_empty() {
+        InteractionKind::Question { .. } => {
+            let questions = kind.questions().unwrap_or_default();
+            let mut body = if questions.len() > 1 {
+                format!("**Questions ({})**", questions.len())
+            } else {
+                "**Question**".to_owned()
+            };
+            for (index, question) in questions.iter().enumerate() {
                 body.push_str("\n\n");
-                for (index, choice) in choices.iter().enumerate() {
-                    if index > 0 {
-                        body.push('\n');
+                if questions.len() > 1 {
+                    body.push_str(&format!("**{}.** ", index + 1));
+                }
+                if let Some(header) = &question.header {
+                    body.push_str(&format!("**{header}:** "));
+                }
+                body.push_str(&question.question);
+                if question.multi_select {
+                    body.push_str(" _(pick any)_");
+                }
+                for (number, option) in question.options.iter().enumerate() {
+                    body.push_str(&format!("\n{}. {}", number + 1, option.label));
+                    if let Some(description) = &option.description {
+                        body.push_str(&format!(" - {description}"));
                     }
-                    body.push_str(&format!("{}. {choice}", index + 1));
                 }
             }
             body
@@ -442,11 +473,20 @@ pub fn describe(kind: &InteractionKind) -> String {
 /// The numbered commands that answer one interaction.
 pub fn numbered_fallback(index: usize, kind: &InteractionKind) -> String {
     match kind {
-        InteractionKind::Question { choices, .. } if !choices.is_empty() => format!(
-            "Request {index}. Reply `/answer {index} <text>`, either an option number or your own answer."
-        ),
         InteractionKind::Question { .. } => {
-            format!("Request {index}. Reply `/answer {index} <text>`.")
+            let questions = kind.questions().unwrap_or_default();
+            match questions.as_ref() {
+                [question] if question.multi_select => format!(
+                    "Request {index}. Reply `/answer {index} <text>`, either option numbers separated by commas or your own answer."
+                ),
+                [question] if !question.options.is_empty() => format!(
+                    "Request {index}. Reply `/answer {index} <text>`, either an option number or your own answer."
+                ),
+                [_] => format!("Request {index}. Reply `/answer {index} <text>`."),
+                _ => format!(
+                    "Request {index}. Reply `/answer {index}` followed by one line per question, in order: an option number (several separated by commas where you may pick any) or your own answer."
+                ),
+            }
         }
         InteractionKind::Permission { prefix_rule, .. } => {
             let prefix = if prefix_rule.is_some() {
@@ -467,11 +507,20 @@ pub fn numbered_fallback(index: usize, kind: &InteractionKind) -> String {
 
 fn button_rows(kind: &InteractionKind) -> Vec<Vec<(String, InteractionResponse)>> {
     match kind {
-        InteractionKind::Question { choices, .. } if !choices.is_empty() => choices
-            .iter()
-            .map(|choice| vec![(choice.clone(), InteractionResponse::Answer(choice.clone()))])
-            .collect(),
-        InteractionKind::Question { .. } => Vec::new(),
+        // A button answers the whole request, so only a single single-choice
+        // question gets one per option; anything else is answered by command.
+        InteractionKind::Question { .. } => match kind.questions().as_deref() {
+            Some([question]) if !question.multi_select => question
+                .options
+                .iter()
+                .map(|option| {
+                    let response =
+                        InteractionResponse::Answers(vec![AskAnswer::option(&option.label)]);
+                    vec![(option.label.clone(), response.for_request(kind))]
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
         InteractionKind::Permission { prefix_rule, .. } => {
             let mut answer = vec![vec![
                 (
@@ -670,6 +719,7 @@ mod tests {
         let kind = InteractionKind::Question {
             question: "Which model?".to_owned(),
             choices: (0..5).map(|index| format!("choice {index}")).collect(),
+            questions: Vec::new(),
         };
         let capabilities = caps(Some((2, 2, 64)));
         let mut tokens = TokenRegistry::new();
@@ -687,6 +737,7 @@ mod tests {
         let question = InteractionKind::Question {
             question: "Where?".to_owned(),
             choices: vec!["spring".to_owned(), "autumn".to_owned()],
+            questions: Vec::new(),
         };
         assert_eq!(pending.push(12, &question), Some(2));
 
@@ -745,17 +796,166 @@ mod tests {
 
     #[test]
     fn button_interactions_are_not_numbered() {
+        let capabilities = caps(Some((3, 2, 64)));
+        let mut tokens = TokenRegistry::new();
+        let mut pending = PendingInteractions::new();
+        let documents =
+            request_documents(4, &permission(), &capabilities, &mut tokens, &mut pending);
+        assert!(pending.is_empty());
+        assert!(!documents.last().expect("documents").buttons.is_empty());
+        assert!(!documents[0].markdown.contains("Request 1."));
+    }
+
+    #[test]
+    fn a_question_with_buttons_still_takes_an_answer_in_the_users_own_words() {
         let kind = InteractionKind::Question {
             question: "Which?".to_owned(),
             choices: vec!["a".to_owned(), "b".to_owned()],
+            questions: Vec::new(),
         };
         let capabilities = caps(Some((3, 2, 64)));
         let mut tokens = TokenRegistry::new();
         let mut pending = PendingInteractions::new();
         let documents = request_documents(3, &kind, &capabilities, &mut tokens, &mut pending);
-        assert!(pending.is_empty());
         assert_eq!(documents.last().expect("documents").buttons.len(), 2);
-        assert!(!documents[0].markdown.contains("Request 1."));
+        assert!(
+            documents[0]
+                .markdown
+                .contains("Or reply `/answer 1 <text>` in your own words."),
+            "{}",
+            documents[0].markdown
+        );
+        assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Answer {
+                    index: 1,
+                    text: "neither".to_owned()
+                }
+            ),
+            Ok((3, InteractionResponse::Answer("neither".to_owned())))
+        );
+        assert_eq!(
+            button_rows(&kind)[1][0].1,
+            InteractionResponse::Answer("b".to_owned()),
+            "a sender that predates forms gets the label it offered"
+        );
+    }
+
+    fn options(labels: &[&str]) -> Vec<vanora_protocol::AskOption> {
+        labels
+            .iter()
+            .map(|label| vanora_protocol::AskOption {
+                label: (*label).to_owned(),
+                description: None,
+            })
+            .collect()
+    }
+
+    fn form() -> InteractionKind {
+        InteractionKind::ask(vec![
+            AskQuestion {
+                question: "Which database?".to_owned(),
+                header: Some("Database".to_owned()),
+                options: vec![
+                    vanora_protocol::AskOption {
+                        label: "Postgres".to_owned(),
+                        description: Some("Recommended".to_owned()),
+                    },
+                    vanora_protocol::AskOption {
+                        label: "SQLite".to_owned(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+            },
+            AskQuestion {
+                question: "Which features?".to_owned(),
+                header: None,
+                options: options(&["Auth", "Audit log", "Webhooks"]),
+                multi_select: true,
+            },
+        ])
+    }
+
+    #[test]
+    fn a_form_lists_its_questions_and_takes_a_line_each() {
+        let kind = form();
+        let capabilities = caps(Some((4, 2, 64)));
+        let mut tokens = TokenRegistry::new();
+        let mut pending = PendingInteractions::new();
+        let documents = request_documents(5, &kind, &capabilities, &mut tokens, &mut pending);
+        assert!(documents.last().expect("documents").buttons.is_empty());
+        let markdown = &documents[0].markdown;
+        assert!(markdown.contains("**Questions (2)**"), "{markdown}");
+        assert!(
+            markdown.contains(
+                "**1.** **Database:** Which database?\n1. Postgres - Recommended\n2. SQLite"
+            ),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("**2.** Which features? _(pick any)_"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("followed by one line per question"),
+            "{markdown}"
+        );
+
+        assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Answer {
+                    index: 1,
+                    text: "postgres\n1, 3".to_owned()
+                }
+            ),
+            Ok((
+                5,
+                InteractionResponse::Answers(vec![
+                    AskAnswer::option("Postgres"),
+                    AskAnswer {
+                        selected: vec!["Auth".to_owned(), "Webhooks".to_owned()],
+                        text: None,
+                    },
+                ])
+            ))
+        );
+        let error = resolve_command(
+            &pending,
+            &InteractionCommand::Answer {
+                index: 1,
+                text: "postgres".to_owned(),
+            },
+        )
+        .expect_err("one line cannot answer two questions");
+        assert!(error.contains("2 questions"), "{error}");
+    }
+
+    #[test]
+    fn a_single_form_question_gets_buttons_with_structured_answers() {
+        let kind = InteractionKind::ask(vec![AskQuestion {
+            question: "Which?".to_owned(),
+            header: None,
+            options: options(&["a", "b"]),
+            multi_select: false,
+        }]);
+        assert_eq!(
+            button_rows(&kind)[0][0],
+            (
+                "a".to_owned(),
+                InteractionResponse::Answers(vec![AskAnswer::option("a")])
+            )
+        );
+        let multi = InteractionKind::ask(vec![AskQuestion {
+            question: "Which?".to_owned(),
+            header: None,
+            options: options(&["a", "b"]),
+            multi_select: true,
+        }]);
+        assert!(button_rows(&multi).is_empty());
+        assert!(numbered_fallback(1, &multi).contains("separated by commas"));
     }
 
     #[test]

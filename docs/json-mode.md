@@ -228,7 +228,9 @@ number from the request and `id` for command correlation. The legacy
 `interaction_response` record remains available for replies that need no
 command acknowledgement.
 
-When `interaction_request` includes `deferred: true`, clients can answer
+A `question` request carries an `ask` form of up to eight questions; reply
+with one `answers` entry per question, as [Asking the user](ask.md#protocol)
+describes. When `interaction_request` includes `deferred: true`, clients can answer
 after the run settles. Core queues that answer as a user message in the same
 session. Terminal-only one-shot runs can use `ask` with `blocking: true`
 when stdin is a TTY. A one-shot run can also put a question in its final

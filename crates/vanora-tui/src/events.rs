@@ -469,7 +469,11 @@ impl UiInteractionRequest {
                 request.respond(response)?;
                 Ok(None)
             }
-            Self::Remote { id, .. } => Ok(Some(RemoteInteractionReply { id, response })),
+            // A Core that predates forms reads only a typed answer.
+            Self::Remote { id, kind, .. } => Ok(Some(RemoteInteractionReply {
+                id,
+                response: response.for_request(&kind),
+            })),
         }
     }
 }

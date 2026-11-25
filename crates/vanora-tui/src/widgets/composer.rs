@@ -259,7 +259,7 @@ pub(crate) fn interaction_banner(app: &App, width: usize, max_rows: usize) -> Ve
     if panel.len() <= max_rows {
         return panel;
     }
-    compact_interaction_banner(request.kind())
+    compact_interaction_banner(app, request.kind())
 }
 
 /// One answer an approval offers: the key that picks it, what it does, and its color.
@@ -304,6 +304,264 @@ fn capped_rows(rows: &[Line<'static>], width: usize, limit: usize) -> Vec<Line<'
         wrapped.push(text::line(vec![text::span(theme::fg("dim"), "…")]));
     }
     wrapped
+}
+
+/// The most columns a question's tab takes in the panel title.
+const QUESTION_TAB_COLUMNS: usize = 18;
+
+/// `text` cut to `width` columns, ending in `…` when it had to be cut.
+fn clip_with_ellipsis(text: &str, width: usize) -> String {
+    if display_width(text) <= width {
+        return text.to_owned();
+    }
+    let (kept, _) = crate::truncate_fragment_to_width(text, width.saturating_sub(1));
+    format!("{kept}…")
+}
+
+/// The question panel's title: `? Question` for a single question, and for a form one tab per
+/// question, the current one solid and a confirmed one checked. A form whose tabs do not fit
+/// names its place instead. A question the agent keeps working past says so.
+fn question_panel_title(
+    app: &App,
+    questions: &[vanora_core::AskQuestion],
+    current: usize,
+    deferred: bool,
+    inner: usize,
+) -> Vec<Span<'static>> {
+    let mut title = vec![text::span(
+        theme::fg("accent").add_modifier(Modifier::BOLD),
+        "?",
+    )];
+    let header = |index: usize| {
+        let question = &questions[index];
+        let label = question
+            .header
+            .as_deref()
+            .map(sanitize_single_line)
+            .unwrap_or_else(|| format!("Q{}", index + 1));
+        clip_with_ellipsis(&label, QUESTION_TAB_COLUMNS)
+    };
+    if questions.len() < 2 {
+        title.push(text::span(
+            theme::fg("text").add_modifier(Modifier::BOLD),
+            " Question",
+        ));
+        if let Some(header) = questions
+            .first()
+            .and_then(|question| question.header.as_deref())
+        {
+            title.push(text::span(
+                theme::fg("muted"),
+                format!(" · {}", sanitize_single_line(header)),
+            ));
+        }
+    } else {
+        let mut tabs = Vec::new();
+        for index in 0..questions.len() {
+            let label = header(index);
+            tabs.push(text::plain(" "));
+            if index == current {
+                tabs.push(text::span(
+                    theme::fg("accent").add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    format!(" {label} "),
+                ));
+            } else if app.ask_form.draft(index).confirmed {
+                tabs.push(text::span(theme::fg("success"), format!("✓ {label}")));
+            } else {
+                tabs.push(text::span(theme::fg("muted"), label));
+            }
+        }
+        // The frame keeps six columns around its title.
+        if text::line_width(&text::line(tabs.clone())) + 2 <= inner.saturating_sub(2) {
+            title.extend(tabs);
+        } else {
+            title.push(text::span(
+                theme::fg("text").add_modifier(Modifier::BOLD),
+                format!(" Question {} of {}", current + 1, questions.len()),
+            ));
+            title.push(text::span(
+                theme::fg("muted"),
+                format!(" · {}", header(current)),
+            ));
+        }
+    }
+    if deferred {
+        title.push(text::span(theme::fg("dim"), " · agent keeps working"));
+    }
+    title
+}
+
+/// The row every question ends with, for an answer in the reader's own words: a prompt to type
+/// one, or the first line of what is typed on the editor row below. Typing moves the highlight
+/// onto it. A multi-select question checks it once there are words; on a single-choice question
+/// words kept while an option is highlighted are added to that option, which `+` marks.
+fn own_answer_row_line(
+    app: &App,
+    multi_select: bool,
+    selected: bool,
+    inner: usize,
+) -> Line<'static> {
+    let typed = app.interaction_input.trim();
+    let marker = if multi_select {
+        if typed.is_empty() { "[ ] " } else { "[x] " }
+    } else if selected || typed.is_empty() {
+        "✎ "
+    } else {
+        "+ "
+    };
+    let mut spans = vec![
+        text::span(
+            theme::fg("accent").add_modifier(Modifier::BOLD),
+            if selected { "❯ " } else { "  " },
+        ),
+        text::span(
+            theme::fg(if selected || !typed.is_empty() {
+                "accent"
+            } else {
+                "dim"
+            }),
+            marker,
+        ),
+    ];
+    let room = inner.saturating_sub(2 + display_width(marker));
+    if typed.is_empty() {
+        spans.push(text::span(
+            theme::fg(if selected { "muted" } else { "dim" }).add_modifier(Modifier::ITALIC),
+            clip_with_ellipsis("Type your own answer", room),
+        ));
+    } else {
+        let mut lines = typed.lines();
+        let first = sanitize_single_line(lines.next().unwrap_or_default());
+        let shown = if lines.next().is_some() {
+            format!("{first} …")
+        } else {
+            first
+        };
+        spans.push(text::span(
+            theme::fg("text").add_modifier(Modifier::BOLD),
+            clip_with_ellipsis(&shown, room),
+        ));
+    }
+    text::line(spans)
+}
+
+/// The question panel's rows and its key hint: the question, then its options with the highlight
+/// and, for a multi-select question, the checks, then the own-answer row. The highlight stays in
+/// view while words are typed, since an option and the reader's own words answer together.
+fn question_panel_body(
+    app: &App,
+    questions: &[vanora_core::AskQuestion],
+    current: usize,
+    deferred: bool,
+    inner: usize,
+) -> (Vec<Line<'static>>, String) {
+    let question = &questions[current];
+    let draft = app.ask_form.draft(current);
+    let text_row = text::line(vec![text::span(
+        theme::fg("text"),
+        sanitize_single_line(&question.question),
+    )]);
+    let mut body = capped_rows(&[text_row], inner, PANEL_TEXT_ROWS);
+    let own_row = crate::own_answer_row(question);
+    let highlighted = app.interaction_choice.min(own_row);
+    body.push(text::line(Vec::new()));
+    for (index, option) in question.options.iter().enumerate() {
+        let selected = index == highlighted;
+        let marker = if question.multi_select {
+            if draft.checked.contains(&index) {
+                "[x] ".to_owned()
+            } else {
+                "[ ] ".to_owned()
+            }
+        } else {
+            format!("{} ", index + 1)
+        };
+        let marker_width = display_width(&marker);
+        body.push(text::line(vec![
+            text::span(
+                theme::fg("accent").add_modifier(Modifier::BOLD),
+                if selected { "❯ " } else { "  " },
+            ),
+            text::span(
+                theme::fg(if selected || draft.checked.contains(&index) {
+                    "accent"
+                } else {
+                    "dim"
+                }),
+                marker,
+            ),
+            text::span(
+                if selected {
+                    theme::fg("text").add_modifier(Modifier::BOLD)
+                } else {
+                    theme::fg("muted")
+                },
+                sanitize_single_line(&option.label),
+            ),
+        ]));
+        if let Some(description) = &option.description {
+            let indent = 2 + marker_width;
+            body.push(text::line(vec![
+                text::plain(" ".repeat(indent)),
+                text::span(
+                    theme::fg("dim"),
+                    clip_with_ellipsis(
+                        &sanitize_single_line(description),
+                        inner.saturating_sub(indent),
+                    ),
+                ),
+            ]));
+        }
+    }
+    body.push(own_answer_row_line(
+        app,
+        question.multi_select,
+        highlighted == own_row,
+        inner,
+    ));
+    // Enter sends the form from the last question still waiting for an answer.
+    let sends = (0..questions.len())
+        .filter(|index| *index != current)
+        .all(|index| app.ask_form.draft(index).confirmed);
+    let enter = if sends { "send" } else { "next" };
+    // Each hint carries its rank: the frame drops a hint row that does not fit, so the least
+    // needed keys go first on a narrow panel.
+    let mut hints = Vec::new();
+    if question.options.is_empty() {
+        hints.push(("type", "your answer", 3));
+    } else if question.multi_select {
+        hints.extend([
+            ("↑↓", "move", 4),
+            ("space", "check", 1),
+            ("type", "to add your own", 5),
+        ]);
+    } else {
+        hints.extend([("↑↓", "pick", 4), ("type", "to add your own", 5)]);
+    }
+    if questions.len() > 1 {
+        hints.push(("tab", "switch", 2));
+    }
+    // Esc dismisses a question the agent did not wait for, and cancels the turn that waits.
+    let esc = if deferred { "dismiss" } else { "cancel" };
+    hints.extend([("enter", enter, 0), ("esc", esc, 0)]);
+    let joined = |hints: &[(&str, &str, u8)]| {
+        hints
+            .iter()
+            .map(|(key, label, _)| format!("{key} {label}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    while display_width(&joined(&hints)) + 2 > inner
+        && let Some(least) = hints
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, rank))| *rank > 0)
+            .max_by_key(|(_, (_, _, rank))| *rank)
+            .map(|(index, _)| index)
+    {
+        hints.remove(least);
+    }
+    (body, joined(&hints))
 }
 
 /// The framed panel for one interaction, a blank row above it and the frame's own blank row below.
@@ -455,56 +713,17 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             String::new(),
             "warning",
         ),
-        InteractionKind::Question { question, choices } => {
-            let question = text::line(vec![text::span(
-                theme::fg("text"),
-                sanitize_single_line(question),
-            )]);
-            let mut body = capped_rows(&[question], inner, PANEL_TEXT_ROWS);
-            // The selection only answers while nothing is typed; a typed answer wins.
-            let picking = app.interaction_input.is_empty();
-            if !choices.is_empty() {
-                body.push(text::line(Vec::new()));
-                for (index, choice) in choices.iter().enumerate() {
-                    let selected = picking && index == app.interaction_choice;
-                    body.push(text::line(vec![
-                        text::span(
-                            theme::fg("accent").add_modifier(Modifier::BOLD),
-                            if selected { "❯ " } else { "  " },
-                        ),
-                        text::span(
-                            theme::fg(if selected { "accent" } else { "dim" }),
-                            format!("{} ", index + 1),
-                        ),
-                        text::span(
-                            if selected {
-                                theme::fg("text").add_modifier(Modifier::BOLD)
-                            } else {
-                                theme::fg("muted")
-                            },
-                            sanitize_single_line(choice),
-                        ),
-                    ]));
-                }
+        InteractionKind::Question { .. } => {
+            let questions = kind.questions().unwrap_or_default();
+            let current = app.ask_form.current.min(questions.len().saturating_sub(1));
+            if questions.is_empty() {
+                return Vec::new();
             }
-            let hint = if choices.is_empty() {
-                keys(&[
-                    ("type", "your answer"),
-                    ("enter", "send"),
-                    ("esc", "cancel"),
-                ])
-            } else {
-                keys(&[
-                    ("↑↓", "pick"),
-                    ("or type", "an answer"),
-                    ("enter", "send"),
-                    ("esc", "cancel"),
-                ])
-            };
-            let title = vec![
-                text::span(theme::fg("accent").add_modifier(Modifier::BOLD), "?"),
-                text::span(theme::fg("text").add_modifier(Modifier::BOLD), " Question"),
-            ];
+            let deferred = app
+                .current_interaction()
+                .is_some_and(crate::UiInteractionRequest::is_deferred);
+            let title = question_panel_title(app, &questions, current, deferred, inner);
+            let (body, hint) = question_panel_body(app, &questions, current, deferred, inner);
             (title, body, hint, "accent")
         }
     };
@@ -527,15 +746,43 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
 }
 
 /// The two-row form a short terminal gets: the question folded onto one row, then its keys.
-fn compact_interaction_banner(kind: &InteractionKind) -> Vec<Line<'static>> {
+fn compact_interaction_banner(app: &App, kind: &InteractionKind) -> Vec<Line<'static>> {
     let (mark, prompt, keys): (&str, String, Vec<(&str, &str)>) = match kind {
-        InteractionKind::Question { question, choices } => {
-            let keys = if choices.is_empty() {
-                vec![("Enter", "answer"), ("Esc", "cancel")]
-            } else {
-                vec![("↑/↓", "pick"), ("Enter", "answer"), ("Esc", "cancel")]
+        InteractionKind::Question { .. } => {
+            let questions = kind.questions().unwrap_or_default();
+            let current = app.ask_form.current.min(questions.len().saturating_sub(1));
+            let Some(question) = questions.get(current) else {
+                return Vec::new();
             };
-            ("?", sanitize_single_line(question), keys)
+            let mut keys = Vec::new();
+            if question.multi_select {
+                keys.extend([("↑/↓", "move"), ("Space", "check")]);
+            } else if !question.options.is_empty() {
+                keys.push(("↑/↓", "pick"));
+            }
+            if questions.len() > 1 {
+                keys.push(("Tab", "switch"));
+            }
+            let deferred = app
+                .current_interaction()
+                .is_some_and(crate::UiInteractionRequest::is_deferred);
+            keys.extend([
+                ("Enter", "answer"),
+                ("Esc", if deferred { "dismiss" } else { "cancel" }),
+            ]);
+            let mut prompt = sanitize_single_line(&question.question);
+            if questions.len() > 1 {
+                prompt = format!("({}/{}) {prompt}", current + 1, questions.len());
+            }
+            let typed = !app.interaction_input.trim().is_empty();
+            prompt.push_str(&match question.options.get(app.interaction_choice) {
+                Some(option) if typed => {
+                    format!(" ❯ {} + your words", sanitize_single_line(&option.label))
+                }
+                Some(option) => format!(" ❯ {}", sanitize_single_line(&option.label)),
+                None => " ❯ your own answer".to_owned(),
+            });
+            ("?", prompt, keys)
         }
         InteractionKind::Permission {
             tool_name,
@@ -1280,6 +1527,7 @@ mod tests {
                 kind: InteractionKind::Question {
                     question: "Ship it?".to_owned(),
                     choices: vec!["yes".to_owned(), "no".to_owned()],
+                    questions: Vec::new(),
                 },
             });
 
@@ -1557,6 +1805,7 @@ mod tests {
         let mut app = waiting_on(InteractionKind::Question {
             question: "Which file?".to_owned(),
             choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
+            questions: Vec::new(),
         });
         app.interaction_choice = 1;
         let texts = panel_texts(&interaction_banner(&app, 80, 40));
@@ -1570,12 +1819,35 @@ mod tests {
             texts.iter().any(|row| row.contains("❯ 2 src/lib.rs")),
             "{texts:?}"
         );
+        assert!(
+            texts
+                .iter()
+                .any(|row| row.contains("  ✎ Type your own answer")),
+            "every question offers an answer in the reader's own words: {texts:?}"
+        );
 
-        app.interaction_input = "src/other.rs".to_owned();
+        // Words kept while an option is highlighted are added to it.
+        app.interaction_input = "and its tests".to_owned();
+        let added = panel_texts(&interaction_banner(&app, 80, 40));
+        assert!(
+            added.iter().any(|row| row.contains("❯ 2 src/lib.rs")),
+            "{added:?}"
+        );
+        assert!(
+            added.iter().any(|row| row.contains("  + and its tests")),
+            "{added:?}"
+        );
+
+        // On the own-answer row the words answer alone.
+        app.interaction_choice = 2;
         let typed = panel_texts(&interaction_banner(&app, 80, 40));
         assert!(
-            !typed.iter().any(|row| row.contains('❯')),
-            "a typed answer wins over the selection: {typed:?}"
+            typed.iter().any(|row| row.contains("  2 src/lib.rs")),
+            "{typed:?}"
+        );
+        assert!(
+            typed.iter().any(|row| row.contains("❯ ✎ and its tests")),
+            "{typed:?}"
         );
     }
 
@@ -1600,6 +1872,7 @@ mod tests {
         let app = waiting_on(InteractionKind::Question {
             question: "Continue?".to_owned(),
             choices: Vec::new(),
+            questions: Vec::new(),
         });
         assert_eq!(crate::widgets::status_line::working_label(&app), None);
     }

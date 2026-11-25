@@ -120,8 +120,9 @@ pub use export_html::{
 pub use goal::{Goal, GoalPolicy, GoalState, GoalStatus};
 pub use html_preview::{HtmlPreviewInfo, session_html_preview, valid_html_preview_id};
 pub use interaction::{
-    InteractionClient, InteractionEvent, InteractionIdAllocator, InteractionKind,
-    InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
+    AskAnswer, AskOption, AskQuestion, InteractionClient, InteractionEvent, InteractionIdAllocator,
+    InteractionKind, InteractionReceiver, InteractionRequest, InteractionResponse,
+    PermissionDecision, PlanDecision,
 };
 pub use mcp::{McpAuthConfig, McpConfig, McpServerConfig, McpToolExposure};
 pub use plan_quota::{

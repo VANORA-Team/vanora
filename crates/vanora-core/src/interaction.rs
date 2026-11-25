@@ -12,7 +12,10 @@ use crate::queue::{AgentQueueHandle, BackgroundInputSender};
 
 const MAX_INTERACTION_ID: u64 = (1 << 53) - 1;
 
-pub use vanora_protocol::{InteractionKind, InteractionResponse, PermissionDecision, PlanDecision};
+pub use vanora_protocol::{
+    AskAnswer, AskOption, AskQuestion, InteractionKind, InteractionResponse, PermissionDecision,
+    PlanDecision,
+};
 
 /// The agent-side handle for requesting decisions from a frontend.
 #[derive(Clone)]
@@ -175,8 +178,8 @@ impl InteractionClient {
         client
     }
 
-    /// Post a question and deliver its answer as a later input to the session.
-    pub(crate) fn defer_question(&self, question: String, choices: Vec<String>) -> Result<u64> {
+    /// Post questions and deliver their answers as a later input to the session.
+    pub(crate) fn defer_questions(&self, questions: Vec<AskQuestion>) -> Result<u64> {
         let target = self.queue.as_ref()
             .and_then(AgentQueueHandle::background_sender)
             .ok_or_else(|| anyhow!("this run has no asynchronous answer route; ask in your reply or use blocking: true with an interactive frontend"))?;
@@ -187,7 +190,7 @@ impl InteractionClient {
         self.sender
             .try_send(PendingInteraction {
                 id,
-                kind: InteractionKind::Question { question, choices },
+                kind: InteractionKind::ask(questions),
                 responder: InteractionResponder::Deferred {
                     target,
                     _permit: permit,
@@ -319,16 +322,15 @@ impl InteractionRequest {
                 )
             }),
             InteractionResponder::Deferred { target, .. } => {
-                let (
-                    InteractionKind::Question { question, .. },
-                    InteractionResponse::Answer(answer),
-                ) = (self.kind, response)
-                else {
+                let Some(questions) = self.kind.questions() else {
                     return Err(anyhow!("only questions can be answered asynchronously"));
                 };
-                let reply =
-                    serde_json::json!({"id": self.id, "question": question, "answer": answer});
-                target.send(format!("Answer to an earlier question:\n{reply}"))
+                let answers = response
+                    .answers_to(&questions)
+                    .map_err(|error| anyhow!(error))?;
+                target.send(vanora_protocol::ask::deferred_answer_message(
+                    self.id, &questions, &answers,
+                ))
             }
         }
     }
@@ -353,12 +355,19 @@ fn ensure_response_matches(
             "interaction request {id} did not offer a command prefix"
         ));
     }
+    if let Some(questions) = kind.questions()
+        && matches!(
+            response,
+            InteractionResponse::Answer(_) | InteractionResponse::Answers(_)
+        )
+    {
+        return response.answers_to(&questions).map(drop).map_err(|error| {
+            anyhow!("interaction request {id} received unusable answers: {error}")
+        });
+    }
     let matches = matches!(
         (kind, response),
         (
-            InteractionKind::Question { .. },
-            InteractionResponse::Answer(_)
-        ) | (
             InteractionKind::Permission { .. },
             InteractionResponse::Permission(_)
         ) | (

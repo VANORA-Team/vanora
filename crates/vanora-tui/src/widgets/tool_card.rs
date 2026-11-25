@@ -431,6 +431,11 @@ fn collapsed(
     } else if detail.name == "write" {
         let (preview, notice) = collapsed_write_preview(detail, tool_details_key);
         (None, preview, notice)
+    } else if let Some(rows) = (detail.name == "ask")
+        .then(|| ask_rows(detail, card))
+        .flatten()
+    {
+        (None, rows, None)
     } else {
         (
             None,
@@ -540,7 +545,12 @@ fn expanded_body(detail: &ToolCallDetails, card: &CardStyle) -> Vec<Line<'static
         }
     }
     let shown_lines = output_shown_lines(detail);
-    if let Some(result_details) = detail.result_details.as_ref() {
+    // An `ask` card already painted its answers from the details.
+    if let Some(result_details) = detail
+        .result_details
+        .as_ref()
+        .filter(|_| detail.name != "ask")
+    {
         for line in render_tool_result_details(result_details, shown_lines) {
             rows.push_spans(line.spans);
             rows.newline();
@@ -828,7 +838,7 @@ fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
 }
 
 /// The tools whose expanded card paints the call's result instead of its JSON arguments.
-const RESULT_FIRST_TOOLS: [&str; 9] = [
+const RESULT_FIRST_TOOLS: [&str; 10] = [
     "bash",
     "read",
     "edit",
@@ -838,7 +848,53 @@ const RESULT_FIRST_TOOLS: [&str; 9] = [
     "ls",
     "create_preview",
     "publish_preview",
+    "ask",
 ];
+
+/// An `ask` card's rows: each question, with the answer it got under it, or a note that the call
+/// is still waiting or went on without waiting. A failed call, and one recorded before forms that
+/// returned its answer as plain text, keep the generic preview of their output.
+fn ask_rows(detail: &ToolCallDetails, card: &CardStyle) -> Option<Vec<Line<'static>>> {
+    let questions = crate::ask_questions(&detail.input);
+    if questions.is_empty() || detail.is_error {
+        return None;
+    }
+    let answers = detail
+        .result_details
+        .as_ref()
+        .and_then(|details| details.get("answers"))
+        .and_then(|answers| {
+            serde_json::from_value::<Vec<vanora_core::AskAnswer>>(answers.clone()).ok()
+        });
+    let deferred = detail
+        .output
+        .as_deref()
+        .and_then(|output| serde_json::from_str::<Value>(output).ok())
+        .is_some_and(|output| output["status"] == "pending");
+    let note = match (&answers, detail.finished) {
+        (Some(_), _) => None,
+        (None, false) => Some("waiting for your answers"),
+        (None, true) if deferred => {
+            Some("asked without waiting · your answers show below once given")
+        }
+        (None, true) => return None,
+    };
+    let mut rows = Vec::new();
+    for (index, question) in questions.iter().enumerate() {
+        rows.push(styled_row(
+            card.row("muted"),
+            format!("? {}", sanitize_single_line(&question.question)),
+        ));
+        if let Some(answer) = answers.as_ref().and_then(|answers| answers.get(index)) {
+            rows.push(styled_row(
+                card.row("toolOutput"),
+                format!("  → {}", sanitize_single_line(&answer.summary())),
+            ));
+        }
+    }
+    rows.extend(note.map(muted_row));
+    Some(rows)
+}
 
 /// Whether `name` names a tool whose expanded card shows its result on its own.
 fn shows_result_only(name: &str) -> bool {
@@ -867,6 +923,13 @@ fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut R
         rows.newline();
     };
     match detail.name.as_str() {
+        "ask" => match ask_rows(detail, card) {
+            Some(lines) => {
+                rows.push_lines(lines);
+                rows.newline();
+            }
+            None => push_output(rows, detail.output.as_deref().unwrap_or_default()),
+        },
         "read" => {
             let path = detail.input.get("path").and_then(Value::as_str);
             for line in expanded_read_lines(

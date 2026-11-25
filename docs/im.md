@@ -174,11 +174,14 @@ bot reacts only when it is mentioned, replied to, or sent a command.
 | `/model` | List models; `/model <provider>/<model>` switches. |
 | `/allow <n> [once\|session]` | Approve a permission request or run a plan. |
 | `/deny <n>` | Refuse a permission request or keep planning. |
-| `/answer <n> <text>` | Answer a question. |
+| `/answer <n> <text>` | Answer a question: an option number, several comma-separated numbers where any may be picked, an option's label, or your own words. For several questions, put one answer per line after `/answer <n>`. |
 
 Group chats can also address the bot as `/command@BotName`. Permission
-requests and questions show buttons where the platform supports them, and a
-numbered `/allow`, `/deny`, or `/answer` prompt otherwise. Images sent to the
+requests and single-choice questions show buttons where the platform supports
+them, and a numbered `/allow`, `/deny`, or `/answer` prompt otherwise. A
+question with buttons still takes `/answer` for an answer in your own words.
+A form of several questions, or one that allows several picks, is always
+answered with `/answer`. Images sent to the
 bot are passed to the model; other files are saved in the spool directory and
 their paths are given to the agent.
 

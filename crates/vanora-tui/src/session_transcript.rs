@@ -100,7 +100,7 @@ pub(crate) fn transcript_from_entries<'a>(
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     if let Some((name, content)) = parse_skill_message(&text) {
                         append_skill_card(&mut transcript, entry.id, name, &content);
-                    } else {
+                    } else if has_images || !append_deferred_answers(&mut transcript, &text) {
                         let image_marker = if has_images { " [image]" } else { "" };
                         append_user_transcript_message(&mut transcript, &text, image_marker);
                     }

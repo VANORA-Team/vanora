@@ -16,7 +16,7 @@ use vanora_client::{
 };
 use vanora_core::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
 use vanora_protocol::{
-    COMMAND_REPLY_INTERACTION, ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW,
+    AskQuestion, COMMAND_REPLY_INTERACTION, ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW,
     InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionResponse,
     InteractionResponseMessage, InteractionResponseType, PermissionDecision,
     ReplyInteractionResult, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
@@ -515,10 +515,10 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
     let question = owner_socket.interaction().await;
     assert_eq!(
         question.kind,
-        InteractionKind::Question {
-            question: QUESTION.to_owned(),
-            choices: vec![ANSWER.to_owned(), "autumn".to_owned()],
-        }
+        InteractionKind::ask(vec![AskQuestion::with_choices(
+            QUESTION,
+            &[ANSWER.to_owned(), "autumn".to_owned()],
+        )])
     );
     owner_socket.disconnect().await;
 
@@ -693,8 +693,13 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
     {
         let requests = model_requests.lock().expect("model requests");
         assert_eq!(requests.len(), 3);
+        // The typed reply of a client that predates forms picks the option it names.
         for request in &requests[1..] {
-            assert_tool_result(request, "call_ask", ANSWER);
+            assert_tool_result(
+                request,
+                "call_ask",
+                &format!("The user answered:\n- {QUESTION} → {ANSWER}"),
+            );
         }
         assert_tool_result(
             &requests[2],
@@ -973,7 +978,13 @@ async fn model_reply(
             tool_call(
                 "call_ask",
                 "ask",
-                json!({ "question": QUESTION, "choices": [ANSWER, "autumn"], "blocking": true }),
+                json!({
+                    "questions": [{
+                        "question": QUESTION,
+                        "options": [{ "label": ANSWER }, { "label": "autumn" }]
+                    }],
+                    "blocking": true
+                }),
             ),
             "tool_calls",
         ),
@@ -1002,7 +1013,11 @@ async fn deferred_model_reply(
     };
     let (delta, reason) = match step {
         1 => (
-            tool_call("call_ask", "ask", json!({"question": QUESTION})),
+            tool_call(
+                "call_ask",
+                "ask",
+                json!({"questions": [{"question": QUESTION}]}),
+            ),
             "tool_calls",
         ),
         2 | 3 => (json!({"role": "assistant", "content": "Done."}), "stop"),
