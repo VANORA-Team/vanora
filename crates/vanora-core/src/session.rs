@@ -474,6 +474,7 @@ impl AgentSession {
             workspace: self.tool_workspace.clone(),
             command_executor: Arc::clone(&self.command_executor),
             interaction: self.interaction.clone(),
+            queue: Some(self.queue.clone()),
             permissions: self.permission.clone(),
             allowed_tools: Mutex::new(self.session_allowed_tools.clone()),
             mcp: self.mcp.clone(),
@@ -1069,7 +1070,7 @@ impl AgentSession {
     /// Without one, those requests fail closed and are returned to the model
     /// as tool errors.
     pub fn set_interaction_client(&mut self, client: InteractionClient) {
-        self.interaction = Some(client);
+        self.interaction = Some(client.attach_queue(self.queue.clone()));
     }
 
     /// Detach the interaction frontend. Any subsequent user or permission
@@ -1416,6 +1417,7 @@ impl AgentSession {
         !self.session_allowed_tools.is_empty()
             || self.pending_switch.has_pending()
             || self.background_subagents.active_count() != 0
+            || self.queue.has_background_activity()
             || self.request_options.model_speed == Some(ModelSpeed::Fast)
             || self.mcp.has_live_connections()
             || (self.plugins_started && !self.plugins.is_empty())

@@ -156,6 +156,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestSession {
+        queue: Option<crate::AgentQueueHandle>,
         cells: super::CellRegistry,
         goal: GoalState,
         todos: TodoState,
@@ -197,6 +198,7 @@ mod tests {
             &host.command_executor,
             &mut permissions,
             interaction,
+            session.queue.as_ref(),
             &mut session.allowed,
             &mut host.mcp,
             &mut session.goal,
@@ -569,7 +571,7 @@ mod tests {
             &mut host,
             &mut session,
             json!({
-                "code": "await tools.todo({todos: [{title: 'from script', status: 'pending'}]}); await tools.ask({question: 'Continue?'});",
+                "code": "await tools.todo({todos: [{title: 'from script', status: 'pending'}]}); await tools.ask({question: 'Continue?', blocking: true});",
                 "yield_time_ms": 0,
             }),
             Some(&interaction),
@@ -613,15 +615,19 @@ mod tests {
     async fn start_yields_then_wait_completes() {
         set_codemode_worker_limit(16);
         let mut host = TestHost::new();
-        let mut session = TestSession::default();
+        let queue = crate::AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let mut session = TestSession {
+            queue: Some(queue.clone()),
+            ..Default::default()
+        };
         let cancellation = CancellationToken::new();
         let (interaction, mut receiver) = InteractionClient::channel();
         let started = run_codemode(
             &mut host,
             &mut session,
             json!({
-                "code": r#"text("before"); await tools.ask({question: "go?"}); return "done";"#,
-                "yield_time_ms": 0
+                "code": r#"text("before"); await tools.ask({question: "go?", blocking: true}); return "done";"#
             }),
             Some(&interaction),
             PermissionMode::Allow,
@@ -668,6 +674,10 @@ mod tests {
         request
             .respond(InteractionResponse::Answer("yes".to_owned()))
             .expect("answer ask");
+        let notification = timeout(Duration::from_secs(3), queue.next_background_input())
+            .await
+            .expect("cell completion notification");
+        assert!(notification.contains(&cell_id), "{notification}");
         let finished = run_codemode_wait(
             &mut session,
             &cell_id,
@@ -766,7 +776,7 @@ mod tests {
             &mut host,
             &mut session,
             json!({
-                "code": r#"await tools.ask({question: "hold"}); return "unreachable";"#,
+                "code": r#"await tools.ask({question: "hold", blocking: true}); return "unreachable";"#,
                 "yield_time_ms": 0
             }),
             Some(&interaction),

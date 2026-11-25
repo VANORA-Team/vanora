@@ -79,7 +79,6 @@ struct JsonlRpcSessionState {
 
 #[derive(Default)]
 struct PendingInteractionState {
-    closed: bool,
     requests: HashMap<u64, InteractionRequest>,
 }
 
@@ -657,17 +656,19 @@ fn spawn_interaction_writer(
         while let Some(event) = receiver.recv().await {
             match event {
                 InteractionEvent::Request(request) => {
+                    if !request.is_pending() {
+                        continue;
+                    }
                     let id = request.id();
                     let kind = request.kind().clone();
                     let mut state = lock(&pending);
-                    if state.closed {
-                        continue;
-                    }
+                    let deferred = request.is_deferred();
                     state.requests.insert(id, request);
                     let record = RpcOutputRecord::InteractionRequest(InteractionRequestMessage {
                         message_type: InteractionRequestType::Request,
                         id,
                         kind,
+                        deferred,
                     });
                     if let Err(error) = write_record(&output, &record) {
                         state.requests.remove(&id);
@@ -729,12 +730,21 @@ fn handle_interaction_response(
     Ok(status)
 }
 
-fn close_pending_interactions(pending: &PendingInteractions, output: &Output) -> Result<()> {
+fn close_pending_interactions(
+    pending: &PendingInteractions,
+    output: &Output,
+    include_deferred: bool,
+) -> Result<()> {
     let ids = {
         let mut state = lock(pending);
-        state.closed = true;
-        let ids = state.requests.keys().copied().collect::<Vec<_>>();
-        state.requests.clear();
+        let mut ids = Vec::new();
+        state.requests.retain(|id, request| {
+            if !include_deferred && request.is_deferred() && request.is_pending() {
+                return true;
+            }
+            ids.push(*id);
+            false
+        });
         ids
     };
 
@@ -951,6 +961,7 @@ fn write_thinking_level_change(
 fn respond_new_session(
     agent: &mut AgentSession,
     output: &Output,
+    pending: &PendingInteractions,
     id: Option<String>,
     parent_session: Option<String>,
     queue_updates: &QueueUpdateEmitter,
@@ -960,6 +971,7 @@ fn respond_new_session(
     queue_updates.emit_if_changed(output, false)?;
     match result {
         Ok(_) => {
+            close_pending_interactions(pending, output, true)?;
             agent.set_scoped_models(model_snapshot.default_scoped_models());
             model_snapshot.refresh_active(agent);
             write_response(
@@ -1004,14 +1016,48 @@ pub async fn run(
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
     spawn_input_reader(input_sender.clone(), relay.is_some());
-    // Keep IDs unique across prompts so a delayed reply cannot target a newer request.
-    let interaction_ids = InteractionIdAllocator::new();
+    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+    let interaction_client = if relay.is_none() {
+        let (client, receiver) =
+            vanora_core::InteractionClient::channel_with_allocator(InteractionIdAllocator::new());
+        queue.enable_background_input();
+        agent.set_interaction_client(client.clone());
+        spawn_interaction_writer(receiver, Arc::clone(&output), Arc::clone(&pending));
+        Some(client)
+    } else {
+        None
+    };
 
     loop {
-        match input_receiver.recv().await {
-            Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
-            Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
-                let turn = if let RpcCommand::SwitchSession { id, session_path } = command {
+        let next = tokio::select! {
+            text = queue.next_background_input(), if relay.is_none() => {
+                Ok(CliRunInput::Background(text))
+            }
+            record = input_receiver.recv() => Err(record),
+        };
+        let turn = match next {
+            Ok(turn) => turn,
+            Err(Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message)))) => {
+                handle_interaction_response(message.id, message.response, &pending, &output)?;
+                continue;
+            }
+            Err(Some(InputRecord::Record(RpcInputRecord::Command(
+                RpcCommand::ReplyInteraction {
+                    id,
+                    interaction_id,
+                    response,
+                },
+            )))) => {
+                let status =
+                    handle_interaction_response(interaction_id, response, &pending, &output)?;
+                write_response(
+                    &output,
+                    RpcResponse::interaction_reply(id, interaction_id, status),
+                )?;
+                continue;
+            }
+            Err(Some(InputRecord::Record(RpcInputRecord::Command(command)))) => {
+                if let RpcCommand::SwitchSession { id, session_path } = command {
                     if respond_switch_session(
                         agent,
                         &switch_context,
@@ -1023,6 +1069,11 @@ pub async fn run(
                     .await?
                     {
                         queue = agent.queue_handle();
+                        close_pending_interactions(&pending, &output, true)?;
+                        if let Some(client) = &interaction_client {
+                            queue.enable_background_input();
+                            agent.set_interaction_client(client.clone());
+                        }
                         queue_updates = QueueUpdateEmitter::new(queue.clone());
                         retry_control = agent.retry_control_handle();
                         bash_control = agent.bash_control_handle();
@@ -1042,6 +1093,7 @@ pub async fn run(
                         queue: &queue,
                         id,
                         custom_instructions,
+                        pending: &pending,
                         output: &output,
                         model_snapshot: &model_snapshot,
                         session_reader: session_reader.as_ref(),
@@ -1129,146 +1181,39 @@ pub async fn run(
                         &queue,
                         &queue_updates,
                         &output,
+                        &pending,
                         &mut model_snapshot,
                     )
                     .await?;
                     session_reader = agent.session_read_handle();
                     continue;
-                };
-
-                let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
-                if relay.is_none() {
-                    let (interaction_client, interaction_receiver) =
-                        vanora_core::InteractionClient::channel_with_allocator(
-                            interaction_ids.clone(),
-                        );
-                    agent.set_interaction_client(interaction_client);
-                    spawn_interaction_writer(
-                        interaction_receiver,
-                        Arc::clone(&output),
-                        Arc::clone(&pending),
-                    );
                 }
-                let bash_executor = agent.rpc_bash_execution_handle();
-                let turn_result = run_turn(CliRunTurnParams {
-                    agent,
-                    queue: queue.clone(),
-                    queue_updates: &queue_updates,
-                    turn,
-                    output: Arc::clone(&output),
-                    pending: Arc::clone(&pending),
-                    session_reader: session_reader.clone(),
-                    retry_control: retry_control.clone(),
-                    session_name: session_name.clone(),
-                    bash_control: bash_control.clone(),
-                    bash_executor,
-                    input_sender: input_sender.clone(),
-                    input: &mut input_receiver,
-                    deferred_model_scope: &mut deferred_model_scope,
-                    model_snapshot: &model_snapshot,
-                    notification_mode: switch_context.task_completion_notification_mode,
-                    relay,
-                })
-                .await;
-                close_pending_interactions(&pending, &output)?;
-                agent.clear_interaction_client();
-                let (eof, new_session, manual_compaction, pending_session_switch) = turn_result?;
-                model_snapshot.refresh_active(agent);
-                // Apply settings to the outgoing session before honoring any
-                // requested session switch.
-                flush_model_scope_updates(
-                    agent,
-                    &mut model_snapshot,
-                    &output,
-                    &mut deferred_model_scope,
-                )
-                .await?;
-                if let Some(new_session) = new_session {
-                    respond_new_session(
-                        agent,
-                        &output,
-                        new_session.id,
-                        new_session.parent_session,
-                        &queue_updates,
-                        &mut model_snapshot,
-                    )?;
-                }
-                if let Some(manual_compaction) = manual_compaction {
-                    let bash_executor = agent.rpc_bash_execution_handle();
-                    let compact_eof = run_compact(CliRunCompactParams {
-                        agent,
-                        queue: &queue,
-                        id: manual_compaction.id,
-                        custom_instructions: manual_compaction.custom_instructions,
-                        output: &output,
-                        model_snapshot: &model_snapshot,
-                        session_reader: session_reader.as_ref(),
-                        session_name: &session_name,
-                        bash_control: &bash_control,
-                        bash_executor,
-                        input_sender: input_sender.clone(),
-                        input: &mut input_receiver,
-                        deferred_model_scope: &mut deferred_model_scope,
-                    })
-                    .await?;
-                    flush_model_scope_updates(
-                        agent,
-                        &mut model_snapshot,
-                        &output,
-                        &mut deferred_model_scope,
-                    )
-                    .await?;
-                    if compact_eof {
-                        break;
-                    }
-                }
-                if let Some(pending_session_switch) = pending_session_switch
-                    && complete_switch_session(
-                        agent,
-                        &switch_context,
-                        &output,
-                        pending_session_switch.id,
-                        &pending_session_switch.target,
-                        true,
-                        model_snapshot.default_scoped_models(),
-                    )
-                    .await?
-                {
-                    queue = agent.queue_handle();
-                    queue_updates = QueueUpdateEmitter::new(queue.clone());
-                    retry_control = agent.retry_control_handle();
-                    bash_control = agent.bash_control_handle();
-                    session_name = agent.session_name_control_handle();
-                    model_snapshot.refresh(agent).await;
-                }
-                if eof {
-                    break;
-                }
-                flush_rpc_bash_results(agent, &output)?;
-                session_reader = agent.session_read_handle();
             }
-            Some(InputRecord::BashFinished { id, result }) => {
+            Err(Some(InputRecord::BashFinished { id, result })) => {
                 flush_rpc_bash_results(agent, &output)?;
                 write_bash_result(&output, id, result)?;
                 session_reader = agent.session_read_handle();
+                continue;
             }
-            Some(InputRecord::UnknownCommand { id, command }) => {
+            Err(Some(InputRecord::UnknownCommand { id, command })) => {
                 write_failure(
                     &output,
                     id,
                     command.clone(),
                     format!("unsupported command: {command}"),
                 )?;
+                continue;
             }
-            Some(InputRecord::ParseError(error)) => {
+            Err(Some(InputRecord::ParseError(error))) => {
                 write_failure(
                     &output,
                     None,
                     "parse",
                     format!("failed to parse command: {error}"),
                 )?;
+                continue;
             }
-            Some(InputRecord::ReadError(error)) => {
+            Err(Some(InputRecord::ReadError(error))) => {
                 write_failure(
                     &output,
                     None,
@@ -1277,8 +1222,111 @@ pub async fn run(
                 )?;
                 break;
             }
-            Some(InputRecord::Eof) | None => break,
+            Err(Some(InputRecord::Eof) | None) => break,
+        };
+        let bash_executor = agent.rpc_bash_execution_handle();
+        let turn_result = run_turn(CliRunTurnParams {
+            agent,
+            queue: queue.clone(),
+            queue_updates: &queue_updates,
+            turn,
+            output: Arc::clone(&output),
+            pending: Arc::clone(&pending),
+            session_reader: session_reader.clone(),
+            retry_control: retry_control.clone(),
+            session_name: session_name.clone(),
+            bash_control: bash_control.clone(),
+            bash_executor,
+            input_sender: input_sender.clone(),
+            input: &mut input_receiver,
+            deferred_model_scope: &mut deferred_model_scope,
+            model_snapshot: &model_snapshot,
+            notification_mode: switch_context.task_completion_notification_mode,
+            relay,
+        })
+        .await;
+        close_pending_interactions(&pending, &output, false)?;
+        let (eof, new_session, manual_compaction, pending_session_switch) = turn_result?;
+        model_snapshot.refresh_active(agent);
+        // Apply settings to the outgoing session before honoring any
+        // requested session switch.
+        flush_model_scope_updates(
+            agent,
+            &mut model_snapshot,
+            &output,
+            &mut deferred_model_scope,
+        )
+        .await?;
+        if let Some(new_session) = new_session {
+            respond_new_session(
+                agent,
+                &output,
+                &pending,
+                new_session.id,
+                new_session.parent_session,
+                &queue_updates,
+                &mut model_snapshot,
+            )?;
         }
+        if let Some(manual_compaction) = manual_compaction {
+            let bash_executor = agent.rpc_bash_execution_handle();
+            let compact_eof = run_compact(CliRunCompactParams {
+                agent,
+                queue: &queue,
+                id: manual_compaction.id,
+                custom_instructions: manual_compaction.custom_instructions,
+                pending: &pending,
+                output: &output,
+                model_snapshot: &model_snapshot,
+                session_reader: session_reader.as_ref(),
+                session_name: &session_name,
+                bash_control: &bash_control,
+                bash_executor,
+                input_sender: input_sender.clone(),
+                input: &mut input_receiver,
+                deferred_model_scope: &mut deferred_model_scope,
+            })
+            .await?;
+            flush_model_scope_updates(
+                agent,
+                &mut model_snapshot,
+                &output,
+                &mut deferred_model_scope,
+            )
+            .await?;
+            if compact_eof {
+                break;
+            }
+        }
+        if let Some(pending_session_switch) = pending_session_switch
+            && complete_switch_session(
+                agent,
+                &switch_context,
+                &output,
+                pending_session_switch.id,
+                &pending_session_switch.target,
+                true,
+                model_snapshot.default_scoped_models(),
+            )
+            .await?
+        {
+            queue = agent.queue_handle();
+            close_pending_interactions(&pending, &output, true)?;
+            if let Some(client) = &interaction_client {
+                queue.enable_background_input();
+                agent.set_interaction_client(client.clone());
+            }
+            queue_updates = QueueUpdateEmitter::new(queue.clone());
+            retry_control = agent.retry_control_handle();
+            bash_control = agent.bash_control_handle();
+            session_name = agent.session_name_control_handle();
+            model_snapshot.refresh(agent).await;
+        }
+        if eof {
+            break;
+        }
+        flush_rpc_bash_results(agent, &output)?;
+        session_reader = agent.session_read_handle();
     }
 
     queue.abort();
@@ -1291,6 +1339,7 @@ pub async fn run(
             write_bash_result(&output, id, result)?;
         }
     }
+    close_pending_interactions(&pending, &output, true)?;
     agent.clear_interaction_client();
     Ok(())
 }
@@ -1364,6 +1413,7 @@ struct CliRunCompactParams<'a> {
     queue: &'a AgentQueueHandle,
     id: Option<String>,
     custom_instructions: Option<String>,
+    pending: &'a PendingInteractions,
     output: &'a Output,
     model_snapshot: &'a RpcModelSnapshot,
     session_reader: Option<&'a SessionReadHandle>,
@@ -1381,6 +1431,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         queue,
         id,
         custom_instructions,
+        pending,
         output,
         model_snapshot,
         session_reader,
@@ -1409,9 +1460,12 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
             result = &mut compact_future => break result,
             input_record = input.recv(), if !eof => {
                 match input_record {
-                    Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
-                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, .. }))) => {
-                        write_response(output, RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending))?;
+                    Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
+                        handle_interaction_response(message.id, message.response, pending, output)?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }))) => {
+                        let status = handle_interaction_response(interaction_id, response, pending, output)?;
+                        write_response(output, RpcResponse::interaction_reply(id, interaction_id, status))?;
                     }
                     Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Compact { id, .. }))) => {
                         write_failure(
@@ -1559,6 +1613,7 @@ async fn handle_idle_command(
     queue: &AgentQueueHandle,
     queue_updates: &QueueUpdateEmitter,
     output: &Output,
+    pending: &PendingInteractions,
     model_snapshot: &mut RpcModelSnapshot,
 ) -> Result<()> {
     match command {
@@ -1780,6 +1835,7 @@ async fn handle_idle_command(
             let event = session_tree_change_event(&response);
             write_response(output, response)?;
             if let Some(event) = event {
+                close_pending_interactions(pending, output, false)?;
                 write_record(output, &RpcOutputRecord::Event(event))?;
             }
             Ok(())
@@ -1837,6 +1893,7 @@ async fn handle_idle_command(
         RpcCommand::NewSession { id, parent_session } => respond_new_session(
             agent,
             output,
+            pending,
             id,
             parent_session,
             queue_updates,
@@ -1923,6 +1980,7 @@ enum CliRunInput {
         images: Vec<RawImageContent>,
     },
     GoalContinuation,
+    Background(String),
 }
 
 struct CliRunTurnParams<'a> {
@@ -2000,7 +2058,7 @@ async fn run_turn(
     let pending_switch = agent.pending_switch_handle();
     let prompt = match &turn {
         CliRunInput::Prompt { id, message, .. } => Some((id.clone(), message.clone())),
-        CliRunInput::GoalContinuation => None,
+        CliRunInput::GoalContinuation | CliRunInput::Background(_) => None,
     };
     let (result, accepted, eof, new_session, manual_compaction, pending_session_switch) = {
         let mut accepted = prompt.is_none();
@@ -2056,6 +2114,11 @@ async fn run_turn(
                             )
                             .await
                     }
+                    CliRunInput::Background(text) => {
+                        agent
+                            .prompt_from_background(text, &cancellation, &mut sink)
+                            .await
+                    }
                     CliRunInput::GoalContinuation => agent
                         .continue_goal(&cancellation, &mut sink)
                         .await
@@ -2101,7 +2164,7 @@ async fn run_turn(
                                     || (is_session_switch && pending_session_switch.is_some())
                                 {
                                     cancellation.cancel();
-                                    close_pending_interactions(&pending, &output)?;
+                                    close_pending_interactions(&pending, &output, false)?;
                                     input_closed = true;
                                 }
                             }
@@ -2121,14 +2184,14 @@ async fn run_turn(
                             }
                             Some(InputRecord::ReadError(error)) => {
                                 cancellation.cancel();
-                                close_pending_interactions(&pending, &output)?;
+                                close_pending_interactions(&pending, &output, false)?;
                                 write_failure(&output, None, "input", format!("could not read stdin: {error}"))?;
                                 eof = true;
                                 input_closed = true;
                             }
                             Some(InputRecord::Eof) | None => {
                                 cancellation.cancel();
-                                close_pending_interactions(&pending, &output)?;
+                                close_pending_interactions(&pending, &output, false)?;
                                 eof = true;
                                 input_closed = true;
                             }
@@ -2363,7 +2426,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         }
         RpcCommand::Abort { id } => {
             cancellation.cancel();
-            close_pending_interactions(pending, output)?;
+            close_pending_interactions(pending, output, false)?;
             abort_ids.push(id);
             Ok(())
         }
@@ -2561,7 +2624,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                 custom_instructions,
             });
             cancellation.cancel();
-            close_pending_interactions(pending, output)
+            close_pending_interactions(pending, output, false)
         }
         RpcCommand::NewSession { id, parent_session } => {
             if pending_manual_compaction.is_some() {
@@ -2611,7 +2674,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                 Ok(target) => {
                     *pending_session_switch = Some(PendingSwitchSession { id, target });
                     cancellation.cancel();
-                    close_pending_interactions(pending, output)
+                    close_pending_interactions(pending, output, false)
                 }
                 Err(error) => write_failure(output, id, "switch_session", format!("{error:#}")),
             }

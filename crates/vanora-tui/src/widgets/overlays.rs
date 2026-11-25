@@ -3506,6 +3506,7 @@ mod tests {
                 app.interaction_input = "a custom answer\nwith a second line".to_owned();
                 app.pending_interactions
                     .push_back(UiInteractionRequest::Remote {
+                        deferred: false,
                         id: 1,
                         kind: InteractionKind::Question {
                             question: "Which file should I edit?\nIt has two candidates."
@@ -3521,6 +3522,7 @@ mod tests {
                 app.state = RunState::AwaitingInteraction;
                 app.pending_interactions
                     .push_back(UiInteractionRequest::Remote {
+                        deferred: false,
                         id: 2,
                         kind: InteractionKind::Question {
                             question: "What next?".to_owned(),
@@ -3536,6 +3538,7 @@ mod tests {
                 app.interaction_choice = 2;
                 app.pending_interactions
                     .push_back(UiInteractionRequest::Remote {
+                        deferred: false,
                         id: 3,
                         kind: InteractionKind::Permission {
                             reason: None,
@@ -3566,6 +3569,7 @@ mod tests {
                 app.state = RunState::AwaitingInteraction;
                 app.pending_interactions
                     .push_back(UiInteractionRequest::Remote {
+                        deferred: false,
                         id: 4,
                         kind: InteractionKind::Question {
                             question: "Continue?".to_owned(),
@@ -3623,6 +3627,7 @@ mod tests {
                 app.state = RunState::AwaitingInteraction;
                 app.pending_interactions
                     .push_back(UiInteractionRequest::Remote {
+                        deferred: false,
                         id: 5,
                         kind: InteractionKind::Permission {
                             reason: None,

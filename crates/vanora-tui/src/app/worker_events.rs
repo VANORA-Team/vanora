@@ -1142,13 +1142,21 @@ impl App {
                 if matches!(
                     self.state,
                     RunState::Running | RunState::AwaitingInteraction
-                ) || (request.remote_id().is_some() && self.state != RunState::Unavailable)
+                ) || ((request.remote_id().is_some() || request.is_deferred())
+                    && self.state != RunState::Unavailable)
                 {
-                    let was_empty = self.pending_interactions.is_empty();
+                    let index = if request.is_deferred() {
+                        self.pending_interactions.len()
+                    } else {
+                        self.pending_interactions
+                            .iter()
+                            .position(UiInteractionRequest::is_deferred)
+                            .unwrap_or(self.pending_interactions.len())
+                    };
                     self.tool_detail_focus = None;
                     self.reveal_focused_tool_detail = false;
-                    self.pending_interactions.push_back(request);
-                    if was_empty {
+                    self.pending_interactions.insert(index, request);
+                    if index == 0 {
                         self.reset_interaction_input();
                         self.update_interaction_status();
                     }
@@ -1157,7 +1165,7 @@ impl App {
                 }
             }
             UiEvent::PromptFinished { error } => {
-                self.abandon_interactions();
+                self.finish_turn_interactions();
                 self.clear_prompt_text();
                 self.cursor = 0;
                 self.state = RunState::Editing;
@@ -1181,7 +1189,7 @@ impl App {
                 };
             }
             UiEvent::Interrupted => {
-                self.abandon_interactions();
+                self.finish_turn_interactions();
                 self.state = RunState::Editing;
                 // An interrupted run has no outcome worth reporting.
                 self.program_outcome = ProgramOutcome::Idle;
@@ -1337,7 +1345,7 @@ impl App {
                 }
             }
             UiEvent::RemotePromptSucceeded => {
-                self.abandon_interactions();
+                self.finish_turn_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
                 self.clear_prompt_text();
@@ -1360,7 +1368,7 @@ impl App {
                 }
             }
             UiEvent::RemoteTurnInterrupted => {
-                self.abandon_interactions();
+                self.finish_turn_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
                 self.manual_compaction_uncertain = false;
@@ -1372,7 +1380,7 @@ impl App {
                 }
             }
             UiEvent::RemotePromptFailed(message) => {
-                self.abandon_interactions();
+                self.finish_turn_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
                 self.program_outcome = ProgramOutcome::error(&message);
@@ -1578,6 +1586,13 @@ impl App {
                     }
                 }
             }
+        }
+        if matches!(self.state, RunState::Editing | RunState::Running)
+            && self
+                .current_interaction()
+                .is_some_and(UiInteractionRequest::is_deferred)
+        {
+            self.update_interaction_status();
         }
     }
 }

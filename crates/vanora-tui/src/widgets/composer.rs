@@ -1167,6 +1167,7 @@ mod tests {
         permission
             .pending_interactions
             .push_back(UiInteractionRequest::Remote {
+                deferred: false,
                 id: 1,
                 kind: InteractionKind::Permission {
                     reason: None,
@@ -1181,6 +1182,7 @@ mod tests {
         question
             .pending_interactions
             .push_back(UiInteractionRequest::Remote {
+                deferred: false,
                 id: 1,
                 kind: InteractionKind::Question {
                     question: "Ship it?".to_owned(),
@@ -1370,7 +1372,11 @@ mod tests {
         let mut app = test_app();
         app.state = RunState::AwaitingInteraction;
         app.pending_interactions
-            .push_back(UiInteractionRequest::Remote { id: 1, kind });
+            .push_back(UiInteractionRequest::Remote {
+                id: 1,
+                kind,
+                deferred: false,
+            });
         app
     }
 

@@ -513,6 +513,7 @@ impl AgentSession {
 
         self.background_subagents.cancel_all();
         self.command_executor.reset_sessions();
+        self.queue.reset_background_input();
         self.queue.clear_queue();
         self.messages.clear();
         self.retry_excluded_messages.clear();
@@ -643,6 +644,7 @@ impl AgentSession {
         self.permission
             .revoke_session_grants(&mut self.session_allowed_tools);
         self.pending_switch.take();
+        self.queue.reset_background_input();
         self.queue.clear_queue();
         self.queue.restore_modes(settings);
         self.mid_convo_state = agent::MidConvoState::default();

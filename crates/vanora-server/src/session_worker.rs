@@ -7,7 +7,6 @@ use std::{
     collections::{VecDeque, hash_map::Entry},
     num::NonZeroUsize,
     sync::Arc,
-    sync::Mutex,
 };
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
@@ -37,10 +36,10 @@ use vanora_protocol::{
 use crate::compaction_activity::CompactionEvents;
 use crate::sessions::{
     AbortResponses, ActivityUpdate, PendingInteraction, PendingInteractionRouter,
-    PendingInteractionState, PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub,
-    SessionWorkerRetirement, WorkerRequest, WorkerRpcRequest,
+    PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub, SessionWorkerRetirement,
+    WorkerRequest, WorkerRpcRequest,
 };
-use crate::sync::{mutex_lock, read_lock, write_lock};
+use crate::sync::{mutex_lock, read_lock};
 
 use crate::active_bash;
 use crate::session_history;
@@ -293,13 +292,14 @@ fn emit_interaction(
     let id = request.id();
     let kind = request.kind().clone();
     let mut pending = mutex_lock(pending);
-    if pending.closed {
+    if pending.closed || !request.is_pending() {
         return;
     }
     let record = InteractionRequestMessage {
         message_type: InteractionRequestType::Request,
         id,
         kind,
+        deferred: request.is_deferred(),
     };
     pending.requests.insert(
         id,
@@ -366,18 +366,26 @@ fn withdraw_interaction(events: &SessionEventHub, pending: &PendingInteractions,
     ));
 }
 
-fn close_pending_interactions(pending: &PendingInteractions, events: &SessionEventHub) {
+fn close_pending_interactions(
+    pending: &PendingInteractions,
+    events: &SessionEventHub,
+    session_closing: bool,
+) {
     let mut pending = mutex_lock(pending);
-    pending.closed = true;
-    for id in pending.requests.keys().copied().collect::<Vec<_>>() {
+    pending.closed = session_closing;
+    pending.requests.retain(|id, entry| {
+        if !session_closing && entry.request.is_deferred() && entry.request.is_pending() {
+            return true;
+        }
+        let id = *id;
         let _ = events.publish(RpcOutputRecord::InteractionResolved(
             InteractionResolvedMessage {
                 message_type: InteractionResolvedType::Resolved,
                 id,
             },
         ));
-    }
-    pending.requests.clear();
+        false
+    });
 }
 
 pub(crate) async fn wait_for_worker_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -464,169 +472,201 @@ pub(crate) async fn run_worker(
     let bash_control = agent.bash_control_handle();
     let session_name = agent.session_name_control_handle();
     let session_reader = agent.session_read_handle();
-    let interaction_ids = InteractionIdAllocator::for_remote(Uuid::new_v4().as_u128() as u64);
+    queue.enable_background_input();
+    let pending = Arc::clone(&read_lock(&pending));
+    let (interaction_client, interaction_receiver) = InteractionClient::channel_with_allocator(
+        InteractionIdAllocator::for_remote(Uuid::new_v4().as_u128() as u64),
+    );
+    agent.set_interaction_client(interaction_client);
+    let interaction_task = tokio::spawn(forward_interactions(
+        interaction_receiver,
+        events.clone(),
+        Arc::clone(&pending),
+    ));
     let mut deferred_runtime = VecDeque::<WorkerRpcRequest>::new();
-    loop {
-        let request = tokio::select! {
-            biased;
-            _ = wait_for_worker_shutdown(&mut shutdown) => {
-                queue.clear_queue();
-                queue.abort();
-                bash_control.abort_bash();
-                commands.close();
-                for request in deferred_runtime.drain(..) {
-                    reject_worker_request(WorkerRequest::Rpc(request), "server is shutting down");
-                }
-                while let Some(request) = commands.recv().await {
-                    reject_worker_request(request, "server is shutting down");
-                }
-                break;
-            }
-            request = async { deferred_runtime.pop_front() }, if !deferred_runtime.is_empty() => {
-                let Some(request) = request.filter(|request| !request.response.is_closed()) else {
-                    continue;
-                };
-                WorkerRequest::Rpc(request)
-            }
-            request = commands.recv() => {
-                let Some(request) = request else {
+    'worker: loop {
+        let run = 'next_run: {
+            let request = tokio::select! {
+                biased;
+                _ = wait_for_worker_shutdown(&mut shutdown) => {
                     queue.clear_queue();
                     queue.abort();
                     bash_control.abort_bash();
-                    break;
-                };
-                request
-            }
-            _ = tokio::time::sleep(SESSION_WORKER_IDLE_CHECK), if retirement.is_some() => {
-                let retirement = retirement.as_ref().expect("idle reclamation is enabled");
-                let status = queue.status();
-                let can_restore = !session_is_busy(status, events.is_bash_running(), events.is_compacting())
-                    && status.steering_mode == initial_queue.steering_mode
-                    && status.follow_up_mode == initial_queue.follow_up_mode
-                    && !agent.has_nonpersistent_runtime_state();
-                if let Some(_attach) = retirement.begin(&mut commands, can_restore) {
-                    // The command loop is between requests. Dispose of the
-                    // old agent before allowing another attachment to open it.
-                    drop(agent);
-                    retirement.finish();
-                    return;
+                    commands.close();
+                    for request in deferred_runtime.drain(..) {
+                        reject_worker_request(WorkerRequest::Rpc(request), "server is shutting down");
+                    }
+                    while let Some(request) = commands.recv().await {
+                        reject_worker_request(request, "server is shutting down");
+                    }
+                    break 'worker;
                 }
-                continue;
-            }
-        };
-        let Some(request) = request.handle_snapshot(session_reader.as_ref(), &queue, &events)
-        else {
-            continue;
-        };
-        let run = match request.record {
-            RpcInputRecord::InteractionResponse(_) => {
-                // Ignore stale interaction replies after a run has settled.
-                let _ = request.response.send(Ok(None));
-                continue;
-            }
-            RpcInputRecord::Command(RpcCommand::Bash {
-                id,
-                command,
-                exclude_from_context,
-            }) => {
-                run_bash(RunBashParams {
-                    agent: &mut agent,
+                request = async { deferred_runtime.pop_front() }, if !deferred_runtime.is_empty() => {
+                    let Some(request) = request.filter(|request| !request.response.is_closed()) else {
+                        continue 'worker;
+                    };
+                    WorkerRequest::Rpc(request)
+                }
+                text = queue.next_background_input() => break 'next_run RunInput::Background(text),
+                request = commands.recv() => {
+                    let Some(request) = request else {
+                        queue.clear_queue();
+                        queue.abort();
+                        bash_control.abort_bash();
+                        break 'worker;
+                    };
+                    request
+                }
+                _ = tokio::time::sleep(SESSION_WORKER_IDLE_CHECK), if retirement.is_some() => {
+                    let retirement = retirement.as_ref().expect("idle reclamation is enabled");
+                    let status = queue.status();
+                    let can_restore = !session_is_busy(status, events.is_bash_running(), events.is_compacting())
+                        && status.steering_mode == initial_queue.steering_mode
+                        && status.follow_up_mode == initial_queue.follow_up_mode
+                        && !agent.has_nonpersistent_runtime_state()
+                        && mutex_lock(&pending).requests.is_empty();
+                    if let Some(_attach) = retirement.begin(&mut commands, can_restore) {
+                        // The command loop is between requests. Dispose of the
+                        // old agent before allowing another attachment to open it.
+                        drop(agent);
+                        interaction_task.abort();
+                        retirement.finish();
+                        return;
+                    }
+                    continue 'worker;
+                }
+            };
+            let Some(request) = request.handle_snapshot(session_reader.as_ref(), &queue, &events)
+            else {
+                continue 'worker;
+            };
+            match request.record {
+                RpcInputRecord::InteractionResponse(message) => {
+                    resolve_interaction(message.id, message.response, &pending, &events);
+                    let _ = request.response.send(Ok(None));
+                    continue 'worker;
+                }
+                RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                    id,
+                    interaction_id,
+                    response,
+                }) => {
+                    let status = resolve_interaction(interaction_id, response, &pending, &events);
+                    send_response(
+                        request.response,
+                        RpcResponse::interaction_reply(id, interaction_id, status),
+                    );
+                    continue 'worker;
+                }
+                RpcInputRecord::Command(RpcCommand::Bash {
                     id,
                     command,
                     exclude_from_context,
-                    response: request.response,
-                    commands: &mut commands,
-                    deferred_runtime: &mut deferred_runtime,
-                    events: &events,
-                    session_reader: session_reader.as_ref(),
-                    queue: &queue,
-                    bash_control: &bash_control,
-                    session_name: &session_name,
-                    shutdown: &mut shutdown,
-                    operation_gate: &operation_gate,
-                    model_snapshot: &model_snapshot,
-                })
-                .await;
-                continue;
-            }
-            RpcInputRecord::Command(RpcCommand::Prompt {
-                id,
-                message,
-                images,
-                ..
-            }) => {
-                let images = match parse_image_contents(&images) {
-                    Ok(images) => images,
-                    Err(error) => {
-                        send_failure(request.response, id, "prompt", format!("{error:#}"));
-                        continue;
-                    }
-                };
-                RunInput::Prompt {
+                }) => {
+                    run_bash(RunBashParams {
+                        agent: &mut agent,
+                        id,
+                        command,
+                        exclude_from_context,
+                        response: request.response,
+                        commands: &mut commands,
+                        deferred_runtime: &mut deferred_runtime,
+                        pending: &pending,
+                        events: &events,
+                        session_reader: session_reader.as_ref(),
+                        queue: &queue,
+                        bash_control: &bash_control,
+                        session_name: &session_name,
+                        shutdown: &mut shutdown,
+                        operation_gate: &operation_gate,
+                        model_snapshot: &model_snapshot,
+                    })
+                    .await;
+                    continue 'worker;
+                }
+                RpcInputRecord::Command(RpcCommand::Prompt {
+                    id,
                     message,
                     images,
-                    id,
-                    response: request.response,
+                    ..
+                }) => {
+                    let images = match parse_image_contents(&images) {
+                        Ok(images) => images,
+                        Err(error) => {
+                            send_failure(request.response, id, "prompt", format!("{error:#}"));
+                            continue 'worker;
+                        }
+                    };
+                    RunInput::Prompt {
+                        message,
+                        images,
+                        id,
+                        response: request.response,
+                    }
                 }
-            }
-            RpcInputRecord::Command(RpcCommand::Compact {
-                id,
-                custom_instructions,
-            }) => {
-                run_compact(RunCompactParams {
-                    agent: &mut agent,
-                    queue: &queue,
+                RpcInputRecord::Command(RpcCommand::Compact {
                     id,
                     custom_instructions,
-                    response: request.response,
-                    commands: &mut commands,
-                    deferred_runtime: &mut deferred_runtime,
-                    events: &events,
-                    session_reader: session_reader.as_ref(),
-                    session_name: &session_name,
-                    shutdown: &mut shutdown,
-                    operation_gate: &operation_gate,
-                    model_snapshot: &model_snapshot,
-                })
-                .await;
-                continue;
-            }
-            RpcInputRecord::Command(command) => {
-                let operation_guard = operation_gate
-                    .acquire()
-                    .await
-                    .expect("operation gate is never closed");
-                let starts_goal = matches!(&command, RpcCommand::SetGoal { input, .. }
+                }) => {
+                    run_compact(RunCompactParams {
+                        agent: &mut agent,
+                        queue: &queue,
+                        id,
+                        custom_instructions,
+                        response: request.response,
+                        commands: &mut commands,
+                        deferred_runtime: &mut deferred_runtime,
+                        pending: &pending,
+                        events: &events,
+                        session_reader: session_reader.as_ref(),
+                        session_name: &session_name,
+                        shutdown: &mut shutdown,
+                        operation_gate: &operation_gate,
+                        model_snapshot: &model_snapshot,
+                    })
+                    .await;
+                    continue 'worker;
+                }
+                RpcInputRecord::Command(command) => {
+                    let operation_guard = operation_gate
+                        .acquire()
+                        .await
+                        .expect("operation gate is never closed");
+                    let starts_goal = matches!(&command, RpcCommand::SetGoal { input, .. }
                     if matches!(input.get("action").and_then(serde_json::Value::as_str),
                         Some("set" | "edit" | "resume")));
-                let response = handle_idle_command(
-                    command,
-                    &mut agent,
-                    &queue,
-                    session_reader.as_ref(),
-                    &events,
-                    &mut model_snapshot,
-                )
-                .await;
-                let goal_applied = matches!(&response, Ok(Some(RpcOutputRecord::Response(reply))) if reply.success);
-                let tree_event = match &response {
-                    Ok(Some(RpcOutputRecord::Response(reply))) => session_tree_change_event(reply),
-                    _ => None,
-                };
-                events.publish_queue_state(queue.status());
-                let _ = request.response.send(response);
-                if let Some(event) = tree_event {
-                    let _ = events.publish(RpcOutputRecord::Event(event));
+                    let response = handle_idle_command(
+                        command,
+                        &mut agent,
+                        &queue,
+                        session_reader.as_ref(),
+                        &events,
+                        &mut model_snapshot,
+                    )
+                    .await;
+                    let goal_applied = matches!(&response, Ok(Some(RpcOutputRecord::Response(reply))) if reply.success);
+                    let tree_event = match &response {
+                        Ok(Some(RpcOutputRecord::Response(reply))) => {
+                            session_tree_change_event(reply)
+                        }
+                        _ => None,
+                    };
+                    events.publish_queue_state(queue.status());
+                    let _ = request.response.send(response);
+                    if let Some(event) = tree_event {
+                        close_pending_interactions(&pending, &events, false);
+                        let _ = events.publish(RpcOutputRecord::Event(event));
+                    }
+                    drop(operation_guard);
+                    if !starts_goal
+                        || !goal_applied
+                        || agent.goal_state().active().is_none()
+                        || agent.plan_state().is_active()
+                    {
+                        continue 'worker;
+                    }
+                    RunInput::GoalContinuation
                 }
-                drop(operation_guard);
-                if !starts_goal
-                    || !goal_applied
-                    || agent.goal_state().active().is_none()
-                    || agent.plan_state().is_active()
-                {
-                    continue;
-                }
-                RunInput::GoalContinuation
             }
         };
         let pending_compaction = run_session(RunSessionParams {
@@ -636,8 +676,7 @@ pub(crate) async fn run_worker(
             commands: &mut commands,
             deferred_runtime: &mut deferred_runtime,
             events: &events,
-            pending_router: &pending,
-            interaction_ids: &interaction_ids,
+            pending: &pending,
             session_reader: session_reader.as_ref(),
             retry_control: &retry_control,
             session_name: &session_name,
@@ -647,11 +686,11 @@ pub(crate) async fn run_worker(
         })
         .await;
         model_snapshot.refresh_thinking_levels(&agent);
-        if let Some(pending) = pending_compaction {
+        if let Some(compaction) = pending_compaction {
             if *shutdown.borrow() {
                 send_failure(
-                    pending.response,
-                    pending.id,
+                    compaction.response,
+                    compaction.id,
                     "compact",
                     "server is shutting down",
                 );
@@ -659,11 +698,12 @@ pub(crate) async fn run_worker(
                 run_compact(RunCompactParams {
                     agent: &mut agent,
                     queue: &queue,
-                    id: pending.id,
-                    custom_instructions: pending.custom_instructions,
-                    response: pending.response,
+                    id: compaction.id,
+                    custom_instructions: compaction.custom_instructions,
+                    response: compaction.response,
                     commands: &mut commands,
                     deferred_runtime: &mut deferred_runtime,
+                    pending: &pending,
                     events: &events,
                     session_reader: session_reader.as_ref(),
                     session_name: &session_name,
@@ -677,8 +717,9 @@ pub(crate) async fn run_worker(
     }
     queue.abort();
     queue.wait_for_idle().await;
-    close_pending_interactions(&Arc::clone(&read_lock(&pending)), &events);
+    close_pending_interactions(&pending, &events, true);
     agent.clear_interaction_client();
+    interaction_task.abort();
 }
 
 struct RunBashParams<'a> {
@@ -689,6 +730,7 @@ struct RunBashParams<'a> {
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &'a mut mpsc::Receiver<WorkerRequest>,
     deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
+    pending: &'a PendingInteractions,
     events: &'a SessionEventHub,
     session_reader: Option<&'a SessionReadHandle>,
     queue: &'a AgentQueueHandle,
@@ -708,6 +750,7 @@ async fn run_bash(params: RunBashParams<'_>) {
         response,
         commands,
         deferred_runtime,
+        pending,
         events,
         session_reader,
         queue,
@@ -781,16 +824,17 @@ async fn run_bash(params: RunBashParams<'_>) {
                         continue;
                     };
                     match request.record {
-                        RpcInputRecord::InteractionResponse(_) => {
+                        RpcInputRecord::InteractionResponse(message) => {
+                            resolve_interaction(message.id, message.response, pending, events);
                             let _ = request.response.send(Ok(None));
                         }
                         RpcInputRecord::Command(RpcCommand::AbortBash { id }) => {
                             bash_control.abort_bash();
                             send_response(request.response, RpcResponse::success(id, "abort_bash", None));
                         }
-                        RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, .. }) => send_response(
+                        RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }) => send_response(
                             request.response,
-                            RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending),
+                            RpcResponse::interaction_reply(id, interaction_id, resolve_interaction(interaction_id, response, pending, events)),
                         ),
                         RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
                             match session_name.set(&name) {
@@ -896,6 +940,7 @@ struct RunCompactParams<'a> {
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &'a mut mpsc::Receiver<WorkerRequest>,
     deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
+    pending: &'a PendingInteractions,
     events: &'a SessionEventHub,
     session_reader: Option<&'a SessionReadHandle>,
     session_name: &'a SessionNameHandle,
@@ -913,6 +958,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
         response,
         commands,
         deferred_runtime,
+        pending,
         events,
         session_reader,
         session_name,
@@ -965,7 +1011,8 @@ async fn run_compact(params: RunCompactParams<'_>) {
                     continue;
                 };
                 match request.record {
-                    RpcInputRecord::InteractionResponse(_) => {
+                    RpcInputRecord::InteractionResponse(message) => {
+                        resolve_interaction(message.id, message.response, pending, events);
                         let _ = request.response.send(Ok(None));
                     }
                     RpcInputRecord::Command(RpcCommand::Compact { id, .. }) => send_failure(
@@ -986,9 +1033,9 @@ async fn run_compact(params: RunCompactParams<'_>) {
                         request.response,
                         RpcResponse::success(id, "abort_bash", None),
                     ),
-                    RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, .. }) => send_response(
+                    RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }) => send_response(
                         request.response,
-                        RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending),
+                        RpcResponse::interaction_reply(id, interaction_id, resolve_interaction(interaction_id, response, pending, events)),
                     ),
                     RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
                         match session_name.set(&name) {
@@ -1734,6 +1781,13 @@ enum RunInput {
         response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     },
     GoalContinuation,
+    Background(String),
+}
+
+enum SessionPrompt {
+    User(String, Vec<RawImageContent>),
+    Goal,
+    Background(String),
 }
 
 struct RunSessionParams<'a> {
@@ -1743,8 +1797,7 @@ struct RunSessionParams<'a> {
     commands: &'a mut mpsc::Receiver<WorkerRequest>,
     deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
     events: &'a SessionEventHub,
-    pending_router: &'a PendingInteractionRouter,
-    interaction_ids: &'a InteractionIdAllocator,
+    pending: &'a PendingInteractions,
     session_reader: Option<&'a SessionReadHandle>,
     retry_control: &'a RetryControlHandle,
     session_name: &'a SessionNameHandle,
@@ -1767,8 +1820,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         commands,
         deferred_runtime,
         events,
-        pending_router,
-        interaction_ids,
+        pending,
         session_reader,
         retry_control,
         session_name,
@@ -1786,8 +1838,9 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             images,
             id,
             response,
-        } => (Some((message, images)), id, Some(response)),
-        RunInput::GoalContinuation => (None, None, None),
+        } => (SessionPrompt::User(message, images), id, Some(response)),
+        RunInput::GoalContinuation => (SessionPrompt::Goal, None, None),
+        RunInput::Background(text) => (SessionPrompt::Background(text), None, None),
     };
     let run_id = Uuid::new_v4().to_string();
     if let Err(error) = events.begin_run(&run_id, id.as_deref()).await {
@@ -1801,22 +1854,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         }
         return None;
     }
-    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
-    *write_lock(pending_router) = Arc::clone(&pending);
-    let (interaction_client, interaction_receiver) =
-        InteractionClient::channel_with_allocator(interaction_ids.clone());
-    agent.set_interaction_client(interaction_client);
     let pending_switch = agent.pending_switch_handle();
-    let interaction_task = tokio::spawn(forward_interactions(
-        interaction_receiver,
-        events.clone(),
-        Arc::clone(&pending),
-    ));
-    {
-        let mut state = mutex_lock(&pending);
-        state.closed = false;
-        state.requests.clear();
-    }
 
     let mut abort_responses = AbortResponses::new();
     let mut pending_compaction = None;
@@ -1865,7 +1903,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         let prompt_cancellation = CancellationToken::new();
         let run_future = async {
             match prompt {
-                Some((message, images)) => {
+                SessionPrompt::User(message, images) => {
                     agent
                         .prompt_with_raw_images_with_cancel(
                             message,
@@ -1875,7 +1913,12 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         )
                         .await
                 }
-                None => agent
+                SessionPrompt::Background(text) => {
+                    agent
+                        .prompt_from_background(text, &prompt_cancellation, &mut sink)
+                        .await
+                }
+                SessionPrompt::Goal => agent
                     .continue_goal(&prompt_cancellation, &mut sink)
                     .await
                     .map(|_| ()),
@@ -1907,7 +1950,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         };
                     match record {
                         RpcInputRecord::InteractionResponse(message) => {
-                            resolve_interaction(message.id, message.response, &pending, events);
+                            resolve_interaction(message.id, message.response, pending, events);
                             let _ = response.send(Ok(None));
                         }
                         RpcInputRecord::Command(command) => {
@@ -1916,7 +1959,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                                 command,
                                 queue,
                                 prompt_cancellation: &prompt_cancellation,
-                                pending: &pending,
+                                pending,
                                 events,
                                 run_id: &run_id,
                                 session_reader,
@@ -1942,9 +1985,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
     if !prompt_succeeded {
         outcome = SessionRunOutcome::Failed;
     }
-    agent.clear_interaction_client();
-    interaction_task.abort();
-    close_pending_interactions(&pending, events);
+    close_pending_interactions(pending, events, false);
 
     if let Some(response) = response.take() {
         match result {
@@ -2107,7 +2148,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             );
         }
         RpcCommand::Abort { id } => {
-            close_pending_interactions(pending, events);
+            close_pending_interactions(pending, events, false);
             prompt_cancellation.cancel();
             abort_responses.push((id, response));
         }
@@ -2318,7 +2359,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                 );
                 return;
             }
-            close_pending_interactions(pending, events);
+            close_pending_interactions(pending, events, false);
             prompt_cancellation.cancel();
             *pending_compaction = Some(PendingManualCompaction {
                 id,

@@ -393,6 +393,13 @@ impl App {
     pub(crate) fn update_interaction_status(&mut self) {
         self.state = RunState::AwaitingInteraction;
         self.status = match self.current_interaction().map(UiInteractionRequest::kind) {
+            Some(InteractionKind::Question { .. })
+                if self
+                    .current_interaction()
+                    .is_some_and(UiInteractionRequest::is_deferred) =>
+            {
+                "The agent can keep working · answer when ready".to_owned()
+            }
             Some(InteractionKind::Question { .. }) => "Answer the agent's question".to_owned(),
             Some(InteractionKind::Permission { tool_name, .. }) => {
                 format!("Permission required: {}", sanitize_single_line(tool_name))
@@ -407,7 +414,9 @@ impl App {
         response: InteractionResponse,
     ) -> Option<RemoteInteractionReply> {
         let mut remote_reply = None;
+        let mut deferred = false;
         if let Some(request) = self.pending_interactions.pop_front() {
+            deferred = request.is_deferred();
             match request.respond(response) {
                 Ok(reply) => remote_reply = reply,
                 Err(error) => {
@@ -422,6 +431,8 @@ impl App {
         if self.pending_interactions.is_empty() {
             self.state = if self.remote_turn_uncertain {
                 RunState::Uncertain
+            } else if deferred && self.working_since.is_none() {
+                RunState::Editing
             } else {
                 RunState::Running
             };
@@ -434,6 +445,23 @@ impl App {
             self.update_interaction_status();
         }
         remote_reply
+    }
+
+    pub(crate) fn finish_turn_interactions(&mut self) {
+        let keep_draft = self
+            .current_interaction()
+            .is_some_and(UiInteractionRequest::is_deferred);
+        let mut pending = std::mem::take(&mut self.pending_interactions);
+        while let Some(request) = pending.pop_front() {
+            if request.is_deferred() {
+                self.pending_interactions.push_back(request);
+            } else {
+                deny_or_drop_interaction(request);
+            }
+        }
+        if !keep_draft {
+            self.reset_interaction_input();
+        }
     }
 
     pub(crate) fn abandon_interactions(&mut self) {
@@ -596,11 +624,16 @@ impl App {
     }
 
     fn remove_pending_interaction(&mut self, index: usize) {
-        self.pending_interactions.remove(index);
+        let deferred = self
+            .pending_interactions
+            .remove(index)
+            .is_some_and(|request| request.is_deferred());
         if self.pending_interactions.is_empty() {
             if self.state == RunState::AwaitingInteraction {
                 self.state = if self.remote_turn_uncertain {
                     RunState::Uncertain
+                } else if deferred && self.working_since.is_none() {
+                    RunState::Editing
                 } else {
                     RunState::Running
                 };

@@ -1024,13 +1024,14 @@ impl App {
             || self.manual_compaction_pending
     }
 
-    /// What the terminal reports for this tab: a dialog that waits for the user
+    /// What the terminal reports for this tab: a blocking dialog
     /// wins, then an active run or compaction, then the last run's outcome.
     /// A connecting tab has no run yet, so it reports that outcome, and an
     /// unavailable session reports an error. Prompts and assistant output are
     /// never reported.
     pub(crate) fn program_status(&self) -> ProgramStatus {
-        if let Some(request) = self.current_interaction() {
+        let interaction = self.current_interaction();
+        if let Some(request) = interaction.filter(|request| !request.is_deferred()) {
             return match request.kind() {
                 InteractionKind::Permission { tool_name, .. } => ProgramStatus::blocked(
                     BlockedKind::Permission,
@@ -1050,11 +1051,10 @@ impl App {
         }
         if matches!(
             self.state,
-            RunState::Running
-                | RunState::AwaitingInteraction
-                | RunState::Cancelling
-                | RunState::Uncertain
-        ) {
+            RunState::Running | RunState::Cancelling | RunState::Uncertain
+        ) || (self.state == RunState::AwaitingInteraction
+            && (interaction.is_none() || self.working_since.is_some()))
+        {
             return ProgramStatus::working(self.session_name.as_deref());
         }
         if self.state == RunState::Unavailable {
@@ -1066,7 +1066,12 @@ impl App {
     /// Whether a run or a manual compaction is in progress, which is when the
     /// terminal's progress indicator stays active.
     pub(crate) fn terminal_progress_active(&self) -> bool {
-        self.manual_compaction_pending || self.state == RunState::Running
+        self.manual_compaction_pending
+            || self.state == RunState::Running
+            || (self.working_since.is_some()
+                && self
+                    .current_interaction()
+                    .is_some_and(UiInteractionRequest::is_deferred))
     }
 
     pub(crate) fn pending_remote_agent_setting(&self) -> Option<SharedAgentSettingPending> {

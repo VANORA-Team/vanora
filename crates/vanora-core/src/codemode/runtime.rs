@@ -35,7 +35,7 @@ use super::{
     validate_store,
 };
 use crate::{
-    AgentEvent, CancellationToken, GoalState, InteractionClient, InteractionKind,
+    AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, InteractionKind,
     InteractionResponse, PermissionDecision, PermissionMode, ProviderUsage, SubagentConfig,
     TodoState, ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
@@ -59,7 +59,8 @@ const CODEMODE_WORKER_WAIT: Duration = Duration::from_secs(60);
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 
 const MAX_YIELD_MS: u64 = 120_000;
-const DEFAULT_CODEMODE_WAIT_MS: u64 = 10_000;
+const CODEMODE_OUTPUT_WAIT_LIMIT: Duration = Duration::from_secs(1);
+const CODEMODE_INITIAL_WAIT: Duration = Duration::from_millis(250);
 const MAX_CELLS: usize = 64;
 
 static CODEMODE_WORKER_LIMIT: AtomicUsize = AtomicUsize::new(0);
@@ -535,9 +536,9 @@ async fn authorize_store_writes(
 }
 
 /// Run a script while servicing each nested call through the built-in tool
-/// executor. Without `yield_time_ms` the call waits for the script to finish;
-/// with a yield value it runs in a background cell and returns either the
-/// final result or a running result with a stable cell id.
+/// executor. A live session collects initial output briefly and can continue
+/// once a background cell ID is available. A one-shot host without a
+/// completion route can still run the script inline.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     cells: &mut CellRegistry,
@@ -549,6 +550,7 @@ pub(crate) async fn execute(
     command_executor: &Arc<dyn ToolCommandExecutor>,
     permissions: &mut SessionPermissions,
     interaction: Option<&InteractionClient>,
+    queue: Option<&AgentQueueHandle>,
     session_allowed_tools: &mut HashSet<String>,
     mcp: &mut McpClientManager,
     goal: &mut GoalState,
@@ -569,7 +571,12 @@ pub(crate) async fn execute(
     let Some(source) = input.get("code").and_then(Value::as_str) else {
         return error_result("codemode requires a string field `code`");
     };
-    let yield_time = match parse_yield_time(input, "yield_time_ms", None) {
+    let background = queue.and_then(AgentQueueHandle::background_sender);
+    let yield_time = match parse_yield_time(
+        input,
+        "yield_time_ms",
+        background.as_ref().map(|_| CODEMODE_INITIAL_WAIT),
+    ) {
         Ok(yield_time) => yield_time,
         Err(error) => return error_result(format!("{error:#}")),
     };
@@ -636,6 +643,7 @@ pub(crate) async fn execute(
         command_executor: Arc::clone(command_executor),
         permissions: permissions.clone(),
         interaction: interaction.cloned(),
+        queue: queue.cloned(),
         session_allowed_tools: session_allowed_tools.clone(),
         initial_grants: session_allowed_tools.clone(),
         mcp: mcp.clone(),
@@ -660,7 +668,7 @@ pub(crate) async fn execute(
             );
         }
         let record = start_cell(cells, kind, job);
-        match wait_for_cell(&record, yield_time).await {
+        match wait_for_cell(&record, yield_time.min(CODEMODE_OUTPUT_WAIT_LIMIT)).await {
             Some((outcome, apply_effects)) => {
                 let result = consume_cell_outcome(
                     outcome,
@@ -679,7 +687,18 @@ pub(crate) async fn execute(
                 .await;
                 remember_cell_result(&record, result, apply_effects)
             }
-            None => running_cell_result(&record),
+            None => {
+                let mut result = running_cell_result(&record);
+                if let Some(target) = background
+                    && target.watch(cell_completion(Arc::clone(&record)))
+                {
+                    result.content.push_str("The session will receive a completion notification. Continue independent work instead of polling.\n");
+                    if let Some(details) = &mut result.details {
+                        details["completionNotification"] = Value::Bool(true);
+                    }
+                }
+                result
+            }
         }
     } else {
         let shared = Arc::new(Mutex::new(CellShared::default()));
@@ -725,16 +744,10 @@ pub(crate) async fn execute_wait(
             "Waiting for a script requires a string field `{key}`"
         ));
     };
-    let default_wait = match kind {
-        ScriptKind::CodeMode => DEFAULT_CODEMODE_WAIT_MS,
-        ScriptKind::Workflow => MAX_YIELD_MS,
-    };
-    let yield_time = match parse_yield_time(
-        input,
-        "yield_time_ms",
-        Some(Duration::from_millis(default_wait)),
-    ) {
-        Ok(yield_time) => yield_time.unwrap_or_default(),
+    let yield_time = match parse_yield_time(input, "yield_time_ms", Some(Duration::ZERO)) {
+        Ok(yield_time) => yield_time
+            .unwrap_or_default()
+            .min(CODEMODE_OUTPUT_WAIT_LIMIT),
         Err(error) => return error_result(format!("{error:#}")),
     };
     let Some(record) = cells.get(kind, cell_id) else {
@@ -824,6 +837,7 @@ struct CellJob {
     command_executor: Arc<dyn ToolCommandExecutor>,
     permissions: SessionPermissions,
     interaction: Option<InteractionClient>,
+    queue: Option<AgentQueueHandle>,
     session_allowed_tools: HashSet<String>,
     initial_grants: HashSet<String>,
     mcp: McpClientManager,
@@ -932,7 +946,7 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.outcome = Some(Arc::new(outcome));
         drop(state);
-        task_notify.notify_one();
+        task_notify.notify_waiters();
     });
     let id = format!("cell-{}", NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed));
     let record = Arc::new(CellRecord {
@@ -946,6 +960,34 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
     });
     cells.cells.insert(id, Arc::clone(&record));
     record
+}
+
+async fn cell_completion(record: Arc<CellRecord>) -> Option<String> {
+    loop {
+        let notified = record.notify.notified();
+        let is_error = record
+            .shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .outcome
+            .as_ref()
+            .map(|outcome| outcome.result.is_error);
+        if let Some(is_error) = is_error {
+            let (kind, collector) = match record.kind {
+                ScriptKind::CodeMode => ("CodeMode script", "codemode_wait"),
+                ScriptKind::Workflow => ("Workflow", "workflow result"),
+            };
+            let status = if is_error { "failed" } else { "finished" };
+            return Some(format!(
+                "{kind} {} {status}. Use {collector} to collect its result.",
+                record.id
+            ));
+        }
+        tokio::select! {
+            _ = record.cancellation.cancelled() => return None,
+            _ = notified => {}
+        }
+    }
 }
 
 fn parse_yield_time(
@@ -1522,6 +1564,7 @@ async fn run_cell<S: CellEventSink>(
                         let allowed_snapshot = job.session_allowed_tools.clone();
                         let config = job.subagent_config.clone();
                         let background = job.background_subagents.clone();
+                        let queue = job.queue.clone();
                         let cancellation = job.cancellation.clone();
                         let subagent_permission = crate::tools::ChildPermission::inherit(&job.permissions);
                         subagent_running.push(Box::pin(async move {
@@ -1535,6 +1578,7 @@ async fn run_cell<S: CellEventSink>(
                                 allowed_snapshot,
                                 config,
                                 background,
+                                queue,
                                 cancellation,
                             )
                             .await;
@@ -1549,6 +1593,7 @@ async fn run_cell<S: CellEventSink>(
                     let workspace = job.workspace.clone();
                     let command_executor = Arc::clone(&job.command_executor);
                     let interaction = job.interaction.clone();
+                    let queue = job.queue.clone();
                     let cancellation = job.cancellation.clone();
                     let model_image_resize = job.model_image_resize.clone();
                     running.push(Box::pin(async move {
@@ -1563,6 +1608,7 @@ async fn run_cell<S: CellEventSink>(
                             &workspace,
                             &command_executor,
                             interaction.as_ref(),
+                            queue.as_ref(),
                             mcp_snapshot.as_ref(),
                             &cancellation,
                             model_image_resize.as_ref(),

@@ -12,11 +12,12 @@ text(source.slice(0, 300));
 return { bytes: source.length };
 ```
 
-By default `codemode({ code })` waits for the script to finish and returns the
-same result shape as before. Set `yield_time_ms` to run the script in the
-background and return either the final result (if it finishes within the
-window) or a running result with a stable `cell_id` and the output produced so
-far. A bare call never returns a running cell.
+In a live session, `codemode({ code })` collects output for up to 250 ms by
+default. A script that is still running returns a stable `cell_id`. Core
+sends a completion notification to the same session, then the model can
+collect the result. Set `yield_time_ms` to adjust the initial window, up to
+an effective maximum of 1000 ms. One-shot runs without a completion route
+execute a bare call inline.
 
 ```js
 // Start a cell and stop waiting after 250 ms.
@@ -24,14 +25,16 @@ const running = await tools.codemode({
   code: "return await tools.bash({ command: 'sleep 5' });",
   yield_time_ms: 250,
 });
-// Later, in another model tool call:
+// After Core reports that the cell has finished:
 const done = await tools.codemode_wait({ cell_id: running.cell_id });
 // Or cancel it:
 await tools.codemode_terminate({ cell_id: running.cell_id });
 ```
 
-`codemode_wait` waits up to `yield_time_ms` (default 10000) and returns the
-final result or another running result. `codemode_terminate` cancels the
+`codemode_wait` returns the available result immediately by default.
+An explicit `yield_time_ms` can wait up to 1000 ms. Workflow runs follow
+the same completion path and use `workflow result` to collect the output.
+`codemode_terminate` cancels the
 script and aborts its cell worker, returning `Script terminated` with the
 partial output. Unknown, pruned, and terminated cell ids return a clear error. Each live session keeps up to 64 cells and prunes finished ones. Cell IDs belong to the session that started them.
 

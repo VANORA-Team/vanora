@@ -492,6 +492,7 @@ fn program_status_reports_a_waiting_dialog_and_returns_to_the_run() {
     app.state = RunState::AwaitingInteraction;
     app.pending_interactions
         .push_back(UiInteractionRequest::Remote {
+            deferred: false,
             id: 3,
             kind: InteractionKind::Permission {
                 reason: None,
@@ -508,6 +509,30 @@ fn program_status_reports_a_waiting_dialog_and_returns_to_the_run() {
     app.pending_interactions.clear();
     app.state = RunState::Running;
     assert_eq!(app.program_status(), ProgramStatus::working(None));
+}
+
+#[test]
+fn deferred_questions_stay_answerable_without_reporting_a_blocked_run() {
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
+    app.handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Remote {
+        deferred: true,
+        id: 17,
+        kind: InteractionKind::Question {
+            question: "Which label?".to_owned(),
+            choices: vec![],
+        },
+    }));
+    assert_eq!(app.program_status(), ProgramStatus::working(None));
+    assert!(app.terminal_progress_active());
+    app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentEnd));
+    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    assert!(!app.terminal_progress_active());
+    let reply = app
+        .respond_to_interaction(InteractionResponse::Answer("spring".to_owned()))
+        .expect("deferred reply survived settlement");
+    assert_eq!(reply.id, 17);
+    assert!(app.state == RunState::Editing);
 }
 
 #[test]

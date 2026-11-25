@@ -205,6 +205,18 @@ number from the request and `id` for command correlation. The legacy
 `interaction_response` record remains available for replies that need no
 command acknowledgement.
 
+When `interaction_request` includes `deferred: true`, clients can answer
+after the run settles. Core queues that answer as a user message in the same
+session. Terminal-only one-shot runs can use `ask` with `blocking: true`
+when stdin is a TTY. A one-shot run can also put a question in its final
+response for a caller to handle.
+
+In interactive sessions, `process start` collects initial output for up to
+250 ms by default and `process read` returns buffered output immediately.
+Explicit waits cap at one second. For a running command, Core sends its exit
+status back to the originating session. Use `process read` to collect the
+remaining output when needed.
+
 ## Additional Vanora records
 
 `agent_error` reports runtime errors. `agent_settled` marks the end of the

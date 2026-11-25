@@ -24,7 +24,7 @@ const MAX_BASH_OUTPUT_LINES: usize = 2_000;
 
 const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
 
-const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(10);
+const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(1);
 
 const BASH_YIELD_MAX_MS: u64 = 30_000;
 
@@ -461,7 +461,7 @@ fn bash_yield(input: &Value) -> Result<Duration> {
                     "bash field `yieldMs` must be from {BASH_YIELD_MIN_MS} to {BASH_YIELD_MAX_MS}"
                 );
             }
-            Ok(Duration::from_millis(milliseconds))
+            Ok(Duration::from_millis(milliseconds).min(BASH_YIELD_DEFAULT))
         }
     }
 }

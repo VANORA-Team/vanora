@@ -85,6 +85,10 @@ invocations run at once, and up to 64 task records are retained. Use
 cancel. A stopped task keeps its record and releases its worktree according to
 the retention policy.
 
+Live parent sessions receive a completion notification for background tasks
+started from the agent loop. Continue independent work while the task runs and
+use `task_get` to collect its result after the notification arrives.
+
 Each record includes its ID, invocation kind (`single`, `parallel`, or
 `chain`), status, requested agents and tasks, optional working directories,
 parent session ID when available, start/end timestamps, and a truncated result

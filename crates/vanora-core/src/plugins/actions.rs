@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use super::{PluginError, PluginErrorCode, PluginPermissions, PluginResult, SessionAccess};
 use crate::{
-    CancellationToken, InteractionClient, ModelImageResizeOptions, VanoraSettings,
+    AgentQueueHandle, CancellationToken, InteractionClient, ModelImageResizeOptions,
+    VanoraSettings,
     mcp::McpClientManager,
     model::ToolCall,
     permissions::SessionPermissions,
@@ -29,6 +30,7 @@ pub(crate) struct PluginActions {
     pub workspace: ToolWorkspace,
     pub command_executor: Arc<dyn ToolCommandExecutor>,
     pub interaction: Option<InteractionClient>,
+    pub queue: Option<AgentQueueHandle>,
     pub permissions: SessionPermissions,
     pub allowed_tools: Mutex<HashSet<String>>,
     pub mcp: McpClientManager,
@@ -207,6 +209,7 @@ impl PluginActions {
             &self.workspace,
             &self.command_executor,
             self.interaction.as_ref(),
+            self.queue.as_ref(),
             &self.mcp,
             &self.cancellation,
             self.image_resize.as_ref(),

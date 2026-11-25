@@ -68,6 +68,7 @@ fn strip_ansi(text: &str) -> String {
 
 fn question_interaction() -> UiInteractionRequest {
     UiInteractionRequest::Remote {
+        deferred: false,
         id: 1,
         kind: InteractionKind::Question {
             question: "Continue?".to_owned(),

@@ -36,7 +36,7 @@ use crate::{
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog, strip_subagent_catalog},
-    tool_command::{SandboxPermissions, ToolCommandExecutor},
+    tool_command::{SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor},
     tool_fs::ToolWorkspace,
 };
 use anyhow::{Context, Result, bail};
@@ -229,8 +229,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use the process tool for a command that should keep running (a server, a watch, an interactive program). Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
+            description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use the process tool for a command that should keep running (a server, a watch, an interactive program). If a running command will send an exit notification, continue independent work instead of polling. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 1000 ms and caps the effective wait at 1000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -238,7 +238,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "process".to_owned(),
-            description: "Runs a command, returning output or a session ID for ongoing interaction. `start` starts a session, `read` returns recent output, `write` sends stdin, and `terminate` stops the process group. Non-empty writes default to a 250 ms wait; empty reads poll with a longer window. Use bash for commands that finish on their own.".to_owned(),
+            description: "Start or control a background command. `start` returns a session ID quickly, `read` collects buffered output, `write` sends stdin, and `terminate` stops the process group. When an exit notification is enabled, continue independent work or finish the turn and let the notification arrive. Read output only when needed; avoid repeated polls.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -246,7 +246,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "command": {"type": "string", "description": shell.process_command_description()},
                     "sessionId": {"type": "string", "description": "ID returned by process start."},
                     "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
-                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Wait before yielding output. `start` defaults to 10000 ms, effective range 250-30000 ms; an empty `read` defaults to 5000 ms and may wait up to 300000 ms."},
+                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Short output collection window. Start defaults to 250 ms and read to 0 ms. Both cap the effective wait at 1000 ms."},
                     "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
                     "tty": {"type": "boolean", "description": "Allocate a PTY for `start`. Defaults to false (separate stdout/stderr pipes)."},
                     "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated"], "description": "use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},
@@ -408,8 +408,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ask".to_owned(),
-            description: "Ask the user a question and wait for their answer. Optionally provide choices.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false}),
+            description: "Ask the user a question and keep working on tasks that do not depend on the answer. An asynchronous answer arrives as a later user message. Set blocking to true when no meaningful work can proceed before the answer.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}},"blocking":{"type":"boolean","default":false}},"required":["question"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: None,
         },
@@ -479,7 +479,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "Use one tasks batch for independent work with separate write scopes, or chain for ordered handoffs. ",
                 "Give each task its own deliverable and verification criteria. Set owns for edits. ",
                 "When you need the result before you can proceed, pass background: false. ",
-                "Background runs return a taskId for task_get, send_message, and task_stop. ",
+                "Background runs return a taskId for task_get, send_message, and task_stop. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
                 "Keep working on independent steps while they run, then review and integrate the results. ",
                 "Runs use isolated Git worktrees unless the role is read-only with isolation=none. ",
                 "Project-defined roles require confirmation. Child agents cannot spawn agents."
@@ -608,7 +608,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workflow".to_owned(),
-            description: "Run a multi-stage subagent workflow in this session. Use agent.tasks for a single independent batch or chain for a simple handoff. The workflow script receives args. Await parallel for independent calls and use pipeline to run a mapper in order. phase labels the output. The script has read-only file and web tools. Delegate edits to agents with explicit write scopes. If start yields, use its run_id with status, result, or cancel.".to_owned(),
+            description: "Run a multi-stage subagent workflow in this session. Use agent.tasks for a single independent batch or chain for a simple handoff. The workflow script receives args. Await parallel for independent calls and use pipeline to run a mapper in order. phase labels the output. The script has read-only file and web tools. Delegate edits to agents with explicit write scopes. Start yields a run_id quickly when the workflow is still running. Keep doing independent work until completion, then use result with the run_id to collect outputs. Use status for a progress check or cancel to stop the run.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -635,7 +635,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "type":"object",
                 "properties":{
                     "code":{"type":"string","minLength":1},
-                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Return a running cell after this many milliseconds instead of waiting for the script to finish. Omit to wait for completion."}
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Collect initial output for up to 1000 ms. In a live session the default is 250 ms, and a running cell sends a completion notification."}
                 },
                 "required":["code"],
                 "additionalProperties":false
@@ -645,12 +645,12 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode_wait".to_owned(),
-            description: "Collect a background CodeMode result when you need it. Pass the cell_id returned by codemode in this session. If the wait expires, the cell keeps running and the response includes its output so far. Use codemode_terminate when its work is no longer needed.".to_owned(),
+            description: "Collect a CodeMode result by cell_id. A running result includes output so far. When notified the script completed, collect the result once. Use codemode_terminate to stop work that is no longer needed.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
                     "cell_id":{"type":"string","minLength":1},
-                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Maximum time to wait before returning the running output. Defaults to 10000 ms."}
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Collect available output. Defaults to 0 ms and caps the effective wait at 1000 ms."}
                 },
                 "required":["cell_id"],
                 "additionalProperties":false
@@ -786,6 +786,7 @@ pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
     /// Foreground automatic reviewer; `None` falls back to human approval.
     pub reviewer: Option<&'a dyn AutoReviewer>,
     pub interaction: Option<&'a InteractionClient>,
+    pub queue: Option<&'a AgentQueueHandle>,
     pub session_allowed_tools: &'a mut HashSet<String>,
     pub mcp: &'a mut McpClientManager,
     pub goal: &'a mut GoalState,
@@ -827,6 +828,7 @@ where
         permissions,
         reviewer,
         interaction,
+        queue,
         session_allowed_tools,
         mcp,
         goal,
@@ -950,6 +952,7 @@ where
         workspace,
         command_executor,
         interaction,
+        queue,
         mcp,
         cancellation,
         model_image_resize,
@@ -1104,6 +1107,7 @@ where
                         command_executor,
                         permissions,
                         interaction,
+                        queue,
                         session_allowed_tools,
                         mcp,
                         goal,
@@ -1174,6 +1178,7 @@ where
                 command_executor,
                 permissions,
                 interaction,
+                queue,
                 session_allowed_tools,
                 mcp,
                 goal,
@@ -1218,6 +1223,7 @@ where
                 session_allowed_tools,
                 subagent_config,
                 background_subagents,
+                queue,
                 cancellation,
             ))
             .await
@@ -1240,6 +1246,7 @@ where
                 session_allowed_tools,
                 subagent_config,
                 background_subagents,
+                queue,
                 cancellation,
             ))
             .await
@@ -1262,6 +1269,7 @@ where
                 session_allowed_tools,
                 subagent_config,
                 background_subagents,
+                queue,
                 cancellation,
             ))
             .await
@@ -1323,6 +1331,7 @@ where
                 session_allowed_tools,
                 subagent_config,
                 background_subagents,
+                queue,
                 cancellation,
             ))
             .await
@@ -1345,6 +1354,7 @@ where
                 session_allowed_tools,
                 subagent_config,
                 background_subagents,
+                queue,
                 cancellation,
             ))
             .await
@@ -1367,6 +1377,7 @@ where
                 session_allowed_tools,
                 subagent_config,
                 background_subagents,
+                queue,
                 cancellation,
             ))
             .await
@@ -1537,6 +1548,7 @@ pub(crate) async fn execute_parallel_tool(
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
     interaction: Option<&InteractionClient>,
+    queue: Option<&AgentQueueHandle>,
     mcp: &McpClientManager,
     cancellation: &CancellationToken,
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
@@ -1558,6 +1570,7 @@ pub(crate) async fn execute_parallel_tool(
         workspace,
         command_executor,
         interaction,
+        queue,
         mcp,
         cancellation,
         model_image_resize,
@@ -1594,6 +1607,7 @@ pub(crate) async fn execute_subagent_nested(
     session_allowed_tools: HashSet<String>,
     config: SubagentConfig,
     background_subagents: Option<BackgroundSubagentManager>,
+    queue: Option<AgentQueueHandle>,
     cancellation: CancellationToken,
 ) -> (ToolResult, HashSet<String>) {
     let call_cancellation = CancellationToken::new();
@@ -1630,6 +1644,7 @@ pub(crate) async fn execute_subagent_nested(
                 &mut allowed,
                 &config,
                 background_subagents.as_ref(),
+                queue.as_ref(),
                 &call_cancellation_for_thread,
             )
             .await;
@@ -1674,6 +1689,34 @@ impl Drop for CancelOnDrop {
     }
 }
 
+async fn register_process_completion(
+    result: &mut ToolResult,
+    executor: &dyn ToolCommandExecutor,
+    queue: Option<&AgentQueueHandle>,
+) {
+    let Some(details) = result
+        .details
+        .as_mut()
+        .filter(|details| details["status"] == "running")
+    else {
+        return;
+    };
+    let Some((id, target)) = details["sessionId"]
+        .as_str()
+        .zip(queue.and_then(AgentQueueHandle::background_sender))
+    else {
+        return;
+    };
+    let registered = executor
+        .watch_session_completion(id, ToolCommandCompletion(target))
+        .await
+        .unwrap_or(false);
+    if registered {
+        details["completionNotification"] = json!(true);
+        result.content.push_str("\nAn exit notification will arrive in this session. Continue independent work or finish the turn while the process runs.");
+    }
+}
+
 /// Execute the tools that do not borrow mutable agent-session state.
 ///
 /// Both the direct and parallel dispatch paths call this function, so
@@ -1687,6 +1730,7 @@ async fn dispatch_stateless(
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
     interaction: Option<&InteractionClient>,
+    queue: Option<&AgentQueueHandle>,
     mcp: &McpClientManager,
     cancellation: &CancellationToken,
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
@@ -1757,9 +1801,10 @@ async fn dispatch_stateless(
                 },
             );
         }
-        "bash" => {
-            return Some(
-                match run_shell(
+        "bash" | "process" => {
+            let starts_process = call.name == "bash" || call.input["action"] == "start";
+            let result = if call.name == "bash" {
+                run_shell(
                     &call.input,
                     root,
                     command_executor.as_ref(),
@@ -1768,15 +1813,8 @@ async fn dispatch_stateless(
                     emit_event,
                 )
                 .await
-                {
-                    Ok(result) => finalize_tool_result(result),
-                    Err(error) => error_result(format!("tool error: {error:#}")),
-                },
-            );
-        }
-        "process" => {
-            return Some(
-                match run_process(
+            } else {
+                run_process(
                     &call.input,
                     root,
                     command_executor.as_ref(),
@@ -1785,11 +1823,17 @@ async fn dispatch_stateless(
                     emit_event,
                 )
                 .await
-                {
-                    Ok(result) => finalize_tool_result(result),
-                    Err(error) => error_result(format!("tool error: {error:#}")),
-                },
-            );
+            };
+            return Some(match result {
+                Ok(mut result) => {
+                    if starts_process {
+                        register_process_completion(&mut result, command_executor.as_ref(), queue)
+                            .await;
+                    }
+                    finalize_tool_result(result)
+                }
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            });
         }
         "lsp" => {
             return Some(
@@ -2484,6 +2528,15 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
     let interaction = interaction.ok_or_else(|| {
         anyhow::anyhow!("ask tool requires an interaction frontend, but none is connected")
     })?;
+    let blocking = match input.get("blocking") {
+        None => false,
+        Some(Value::Bool(blocking)) => *blocking,
+        Some(_) => bail!("ask tool field \"blocking\" must be a boolean"),
+    };
+    if !blocking {
+        let id = interaction.defer_question(question.to_owned(), choices)?;
+        return Ok(json!({"status": "pending", "questionId": id}).to_string());
+    }
     match interaction
         .request(InteractionKind::Question {
             question: question.to_owned(),
@@ -2549,6 +2602,7 @@ async fn run_subagents(
     session_allowed_tools: &mut HashSet<String>,
     config: &SubagentConfig,
     background_subagents: Option<&BackgroundSubagentManager>,
+    queue: Option<&AgentQueueHandle>,
     cancellation: &CancellationToken,
 ) -> Result<(String, bool)> {
     if permission.approval_lifetime.is_cancelled() {
@@ -2632,7 +2686,8 @@ async fn run_subagents(
                         .context("subagent wait timeoutMs must be an integer from 0 to 30000")
                 })
                 .transpose()?
-                .unwrap_or(MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64);
+                .unwrap_or(0)
+                .min(1_000);
             let snapshot = manager
                 .wait(
                     background_task_id(input)?,
@@ -2785,12 +2840,15 @@ async fn run_subagents(
                 is_error,
             })
         })?;
-        return Ok((
-            format!(
-                "Started background subagent task {task_id} ({task_count} task(s)). Use `task_get` to check its result, `send_message` to steer it, or `task_stop` to cancel it. Pass taskId `{task_id}`."
-            ),
-            false,
-        ));
+        let mut content = format!(
+            "Started background subagent task {task_id} ({task_count} task(s)). Use `task_get` to collect its result, `send_message` to steer it, or `task_stop` to cancel it. Pass taskId `{task_id}`."
+        );
+        if let Some(target) = queue.and_then(AgentQueueHandle::background_sender)
+            && target.watch(subagent_completion(manager.subscribe(), task_id))
+        {
+            content.push_str(" A completion notification will arrive in this session. Continue other work instead of polling.");
+        }
+        return Ok((content, false));
     }
 
     let run = if let Some(manager) = background_subagents {
@@ -2853,6 +2911,7 @@ async fn run_task_tool(
     session_allowed_tools: &mut HashSet<String>,
     config: &SubagentConfig,
     background_subagents: Option<&BackgroundSubagentManager>,
+    queue: Option<&AgentQueueHandle>,
     cancellation: &CancellationToken,
 ) -> Result<(String, bool)> {
     let mut input = input.clone();
@@ -2869,9 +2928,30 @@ async fn run_task_tool(
         session_allowed_tools,
         config,
         background_subagents,
+        queue,
         cancellation,
     )
     .await
+}
+
+async fn subagent_completion(
+    mut runs: tokio::sync::watch::Receiver<Vec<BackgroundSubagentSnapshot>>,
+    task_id: String,
+) -> Option<String> {
+    loop {
+        let status = runs
+            .borrow_and_update()
+            .iter()
+            .find(|run| run.task_id == task_id)?
+            .status;
+        if status.is_terminal() {
+            return Some(format!(
+                "Background subagent task {task_id} is {}. Use task_get to collect its result.",
+                status.as_str()
+            ));
+        }
+        runs.changed().await.ok()?;
+    }
 }
 
 fn list_subagent_runs(
@@ -3678,6 +3758,7 @@ async fn run_one_subagent(
     };
     let child_access = child_permissions.tool_file_access();
     child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
+    let child_interaction = interaction.map(InteractionClient::blocking_only);
     let result = crate::agent::run_prompt(
         &provider,
         &mut messages,
@@ -3687,7 +3768,7 @@ async fn run_one_subagent(
         &mut child_permissions,
         None,
         config.tool_execution_mode,
-        interaction,
+        child_interaction.as_ref(),
         &mut session_allowed_tools,
         &mut child_mcp,
         None,
@@ -4822,6 +4903,52 @@ mod tool_alignment_tests {
             !output.contains('\u{fffd}'),
             "decoded output was {output:?}"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let queue = AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let mut start = run_process(
+            &json!({
+                "action": "start",
+                "command": "while [ ! -f ready ]; do sleep 0.05; done; printf 'kept output'; exit 7"
+            }),
+            &root,
+            &executor,
+            &cancellation,
+            "process-start",
+            &mut emit,
+        )
+        .await?;
+        register_process_completion(&mut start, &executor, Some(&queue)).await;
+        let details = start.details.unwrap();
+        assert_eq!(details["completionNotification"], true);
+        let id = details["sessionId"].as_str().unwrap();
+        std::fs::write(root.join("ready"), [])?;
+        let event =
+            tokio::time::timeout(Duration::from_secs(3), queue.next_background_input()).await?;
+        assert!(
+            event.contains(id) && event.contains("\"exitCode\":7"),
+            "{event}"
+        );
+        let read = run_process(
+            &json!({"action": "read", "sessionId": id}),
+            &root,
+            &executor,
+            &cancellation,
+            "process-read",
+            &mut emit,
+        )
+        .await?;
+        assert!(read.content.contains("kept output"), "{}", read.content);
         Ok(())
     }
 
@@ -6187,6 +6314,7 @@ mod subagent_sync_tests {
             None,
             &mut HashSet::new(),
             &config,
+            None,
             None,
             &cancellation,
         )

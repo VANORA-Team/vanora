@@ -376,6 +376,7 @@ impl Runtime {
                 permissions: &mut state.tool_runtime.permissions,
                 reviewer: Some(&reviewer),
                 interaction: None,
+                queue: None,
                 session_allowed_tools: &mut state.session_allowed_tools,
                 mcp: &mut state.mcp,
                 goal: &mut state.goal,

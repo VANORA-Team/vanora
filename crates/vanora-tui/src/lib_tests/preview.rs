@@ -779,6 +779,7 @@ fn preview_gallery() {
     permission
         .pending_interactions
         .push_back(UiInteractionRequest::Remote {
+            deferred: false,
             id: 3,
             kind: InteractionKind::Permission {
                 reason: None,
@@ -797,6 +798,7 @@ fn preview_gallery() {
     question
         .pending_interactions
         .push_back(UiInteractionRequest::Remote {
+            deferred: false,
             id: 4,
             kind: InteractionKind::Question {
                 question: "Which entry point should the runner use?".to_owned(),

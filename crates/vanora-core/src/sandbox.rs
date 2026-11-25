@@ -36,9 +36,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     tool_command::{
-        SandboxPermissions, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
-        ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
-        ToolCommandSessionStart, ToolCommandSessionStatus,
+        SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor, ToolCommandFuture,
+        ToolCommandOutput, ToolCommandOutputCallback, ToolCommandRequest,
+        ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
     },
     tool_fs::ToolPath,
 };
@@ -47,9 +47,9 @@ const SETTINGS_FILE_NAME: &str = "sandbox.json";
 /// Retained output per stream for a persistent session.
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
 /// How long `terminate_session` waits for the worker to report the end.
-const SESSION_TERMINATE_WAIT: Duration = Duration::from_secs(5);
+const SESSION_TERMINATE_WAIT: Duration = Duration::from_secs(1);
 /// How long a write may wait for the session worker to reach its input check.
-const SESSION_WRITE_WAIT: Duration = Duration::from_secs(5);
+const SESSION_WRITE_WAIT: Duration = Duration::from_secs(1);
 
 use crate::permissions::SandboxMode;
 use runtime::Overrides;
@@ -542,6 +542,31 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 anyhow!("cannot write to the sandboxed command's standard input: {message}")
             })?;
             Ok(session.shared.snapshot(id))
+        })
+    }
+
+    fn watch_session_completion<'a>(
+        &'a self,
+        id: &'a str,
+        completion: ToolCommandCompletion,
+    ) -> ToolCommandFuture<'a, bool> {
+        if !id.starts_with("sbx-") {
+            return self.local.watch_session_completion(id, completion);
+        }
+        Box::pin(async move {
+            let shared = Arc::clone(&self.session(id)?.shared);
+            Ok(completion.watch(id.to_owned(), async move {
+                loop {
+                    let changed = shared.notify.notified();
+                    {
+                        let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let ToolCommandSessionStatus::Exited { exit_code } = state.status {
+                            return (exit_code, state.timed_out);
+                        }
+                    }
+                    changed.await;
+                }
+            }))
         })
     }
 
@@ -1043,7 +1068,7 @@ impl SandboxSessionShared {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.finish(exit_code, timed_out);
         drop(state);
-        self.notify.notify_one();
+        self.notify.notify_waiters();
     }
 
     fn fail(&self, message: &str, timed_out: bool) {
@@ -1054,7 +1079,7 @@ impl SandboxSessionShared {
         );
         state.finish(None, timed_out);
         drop(state);
-        self.notify.notify_one();
+        self.notify.notify_waiters();
     }
 
     fn is_finished(&self) -> bool {
@@ -1074,6 +1099,7 @@ impl SandboxSessionShared {
     async fn snapshot_after(&self, id: &str, wait: Duration) -> ToolCommandSessionSnapshot {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
+            let changed = self.notify.notified();
             {
                 let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.has_output() || state.finished || wait.is_zero() {
@@ -1085,10 +1111,7 @@ impl SandboxSessionShared {
             if remaining.is_zero() {
                 return self.snapshot(id);
             }
-            if tokio::time::timeout(remaining, self.notify.notified())
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout(remaining, changed).await.is_err() {
                 return self.snapshot(id);
             }
         }

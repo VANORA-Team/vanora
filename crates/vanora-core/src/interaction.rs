@@ -6,18 +6,30 @@ use std::sync::{
 };
 
 use anyhow::{Result, anyhow};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+use crate::queue::{AgentQueueHandle, BackgroundInputSender};
 
 const MAX_INTERACTION_ID: u64 = (1 << 53) - 1;
 
 pub use vanora_protocol::{InteractionKind, InteractionResponse, PermissionDecision, PlanDecision};
 
 /// The agent-side handle for requesting decisions from a frontend.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct InteractionClient {
     sender: mpsc::Sender<PendingInteraction>,
     withdrawn: mpsc::UnboundedSender<u64>,
     id_allocator: InteractionIdAllocator,
+    queue: Option<AgentQueueHandle>,
+    deferred_capacity: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for InteractionClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InteractionClient")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Session-scoped source of unique interaction IDs.
@@ -84,7 +96,7 @@ pub enum InteractionEvent {
 pub struct InteractionRequest {
     id: u64,
     kind: InteractionKind,
-    responder: oneshot::Sender<InteractionResponse>,
+    responder: InteractionResponder,
 }
 
 impl std::fmt::Debug for InteractionRequest {
@@ -100,7 +112,15 @@ impl std::fmt::Debug for InteractionRequest {
 struct PendingInteraction {
     id: u64,
     kind: InteractionKind,
-    responder: oneshot::Sender<InteractionResponse>,
+    responder: InteractionResponder,
+}
+
+enum InteractionResponder {
+    Waiting(oneshot::Sender<InteractionResponse>),
+    Deferred {
+        target: BackgroundInputSender,
+        _permit: OwnedSemaphorePermit,
+    },
 }
 
 impl InteractionClient {
@@ -120,12 +140,47 @@ impl InteractionClient {
                 sender,
                 withdrawn,
                 id_allocator,
+                queue: None,
+                deferred_capacity: Arc::new(Semaphore::new(16)),
             },
             InteractionReceiver {
                 receiver,
                 withdrawn: withdrawn_receiver,
             },
         )
+    }
+
+    pub(crate) fn attach_queue(mut self, queue: AgentQueueHandle) -> Self {
+        self.queue = Some(queue);
+        self
+    }
+
+    pub(crate) fn blocking_only(&self) -> Self {
+        let mut client = self.clone();
+        client.queue = None;
+        client
+    }
+
+    /// Post a question and deliver its answer as a later input to the session.
+    pub(crate) fn defer_question(&self, question: String, choices: Vec<String>) -> Result<u64> {
+        let target = self.queue.as_ref()
+            .and_then(AgentQueueHandle::background_sender)
+            .ok_or_else(|| anyhow!("this run has no asynchronous answer route; ask in your reply or use blocking: true with an interactive frontend"))?;
+        let permit = Arc::clone(&self.deferred_capacity)
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("too many unanswered questions in this session"))?;
+        let id = self.id_allocator.allocate()?;
+        self.sender
+            .try_send(PendingInteraction {
+                id,
+                kind: InteractionKind::Question { question, choices },
+                responder: InteractionResponder::Deferred {
+                    target,
+                    _permit: permit,
+                },
+            })
+            .map_err(|_| anyhow!("cannot deliver interaction request {id} to the frontend"))?;
+        Ok(id)
     }
 
     /// Send an interaction to the frontend and wait for its response.
@@ -138,7 +193,7 @@ impl InteractionClient {
             .send(PendingInteraction {
                 id,
                 kind,
-                responder,
+                responder: InteractionResponder::Waiting(responder),
             })
             .await
             .map_err(|_| {
@@ -219,6 +274,19 @@ impl InteractionRequest {
         &self.kind
     }
 
+    /// Whether the reply is delivered independently of the turn that asked.
+    pub fn is_deferred(&self) -> bool {
+        matches!(self.responder, InteractionResponder::Deferred { .. })
+    }
+
+    /// Whether this request can still deliver a reply to its original run or session.
+    pub fn is_pending(&self) -> bool {
+        match &self.responder {
+            InteractionResponder::Waiting(responder) => !responder.is_closed(),
+            InteractionResponder::Deferred { target, .. } => target.is_current(),
+        }
+    }
+
     /// Check a reply without consuming the pending request.
     pub fn validate_response(&self, response: &InteractionResponse) -> Result<()> {
         ensure_response_matches(self.id, &self.kind, response)
@@ -229,12 +297,26 @@ impl InteractionRequest {
     /// error instead of treating the missing decision as permission.
     pub fn respond(self, response: InteractionResponse) -> Result<()> {
         self.validate_response(&response)?;
-        self.responder.send(response).map_err(|_| {
-            anyhow!(
-                "interaction request {} no longer has a waiting client",
-                self.id
-            )
-        })
+        match self.responder {
+            InteractionResponder::Waiting(responder) => responder.send(response).map_err(|_| {
+                anyhow!(
+                    "interaction request {} no longer has a waiting client",
+                    self.id
+                )
+            }),
+            InteractionResponder::Deferred { target, .. } => {
+                let (
+                    InteractionKind::Question { question, .. },
+                    InteractionResponse::Answer(answer),
+                ) = (self.kind, response)
+                else {
+                    return Err(anyhow!("only questions can be answered asynchronously"));
+                };
+                let reply =
+                    serde_json::json!({"id": self.id, "question": question, "answer": answer});
+                target.send(format!("Answer to an earlier question:\n{reply}"))
+            }
+        }
     }
 }
 

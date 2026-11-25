@@ -1388,6 +1388,9 @@ pub struct InteractionRequestMessage {
     pub message_type: InteractionRequestType,
     pub id: u64,
     pub kind: InteractionKind,
+    /// The turn may finish before the answer is delivered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
 }
 
 /// Notification that an interaction request has been answered or closed.
@@ -1467,7 +1470,7 @@ pub struct ReplyInteractionResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InteractionReplyStatus {
-    /// The waiting agent received the reply.
+    /// The reply reached the waiting tool or the session's input queue.
     Accepted,
     /// The interaction is unknown, already answered, or closed.
     NotPending,

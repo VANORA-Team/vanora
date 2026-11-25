@@ -115,6 +115,7 @@ fn durable_page_navigation_tracks_next_after_and_deduplicates_entries() {
 
 fn plan_approval_interaction() -> UiInteractionRequest {
     UiInteractionRequest::Remote {
+        deferred: false,
         id: 2,
         kind: InteractionKind::PlanApproval {
             plan: "1. Wire the plan prompt\n2. Ship it".to_owned(),

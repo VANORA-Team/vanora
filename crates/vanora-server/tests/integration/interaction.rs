@@ -32,6 +32,116 @@ const WAIT: Duration = Duration::from_secs(10);
 type ModelRequests = Arc<Mutex<Vec<Value>>>;
 
 #[tokio::test]
+async fn deferred_answer_resumes_the_session_after_the_original_run_settles() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let requests = ModelRequests::default();
+    let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(deferred_model_reply))
+        .with_state(requests.clone());
+    let model_task = tokio::spawn(async move { axum::serve(model_listener, routes).await });
+
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().unwrap();
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    let sessions = SessionManager::new(SessionStore::project(directory.path()), config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(serve(
+        listener,
+        sessions.clone(),
+        DurableManager::open(directory.path().join("durable.sqlite")).unwrap(),
+        OWNER_TOKEN.to_owned(),
+        directory.path().join("grants.sqlite"),
+    ));
+
+    let client = RemoteServerClient::new(&url, OWNER_TOKEN).unwrap();
+    let session = client.create_session().await.unwrap();
+    let mut socket = Socket::connect(&client, &session).await;
+    socket
+        .send(RpcInputRecord::Command(RpcCommand::Prompt {
+            id: Some("first".to_owned()),
+            message: "Ask for a label while working.".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+        }))
+        .await;
+    let question = socket.interaction().await;
+    assert!(question.deferred);
+    let settled = socket
+        .receive(
+            "initial turn settled without an answer",
+            |record| match record {
+                RpcOutputRecord::SessionEvent(event)
+                    if event.event["type"] == "session_settled" =>
+                {
+                    Some(event.event)
+                }
+                _ => None,
+            },
+        )
+        .await;
+    assert_eq!(settled["promptId"], "first");
+    assert_eq!(settled["success"], true);
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_tool_result(
+            &requests[1],
+            "call_ask",
+            &json!({"status": "pending", "questionId": question.id}).to_string(),
+        );
+    }
+
+    socket.disconnect().await;
+    let mut socket = Socket::connect(&client, &session).await;
+    assert_eq!(socket.interaction().await, question);
+    assert_reply(
+        &socket
+            .reply("deferred-answer", question.id, answer(), None)
+            .await,
+        question.id,
+        InteractionReplyStatus::Accepted,
+    );
+    let initial_run = settled["runId"].clone();
+    socket
+        .receive("turn triggered by the answer", |record| match record {
+            RpcOutputRecord::SessionEvent(event)
+                if event.event["type"] == "session_settled"
+                    && event.event["runId"] != initial_run =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let messages = requests[2]["messages"].as_array().unwrap();
+        assert!(
+            messages.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(ANSWER) && text.contains(QUESTION))
+            }),
+            "{messages:?}"
+        );
+    }
+
+    socket.disconnect().await;
+    server_task.abort();
+    let _ = server_task.await;
+    sessions.shutdown_workers().await.unwrap();
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+#[tokio::test]
 async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let file = directory.path().join(FILE_NAME);
@@ -498,7 +608,7 @@ async fn model_reply(
             tool_call(
                 "call_ask",
                 "ask",
-                json!({ "question": QUESTION, "choices": [ANSWER, "autumn"] }),
+                json!({ "question": QUESTION, "choices": [ANSWER, "autumn"], "blocking": true }),
             ),
             "tool_calls",
         ),
@@ -513,6 +623,30 @@ async fn model_reply(
         3 => (json!({ "role": "assistant", "content": "Done." }), "stop"),
         _ => panic!("unexpected model request {step}"),
     };
+    model_sse(step, delta, reason)
+}
+
+async fn deferred_model_reply(
+    State(requests): State<ModelRequests>,
+    Json(request): Json<Value>,
+) -> impl IntoResponse {
+    let step = {
+        let mut requests = requests.lock().unwrap();
+        requests.push(request);
+        requests.len()
+    };
+    let (delta, reason) = match step {
+        1 => (
+            tool_call("call_ask", "ask", json!({"question": QUESTION})),
+            "tool_calls",
+        ),
+        2 | 3 => (json!({"role": "assistant", "content": "Done."}), "stop"),
+        _ => panic!("unexpected model request {step}"),
+    };
+    model_sse(step, delta, reason)
+}
+
+fn model_sse(step: usize, delta: Value, reason: &str) -> impl IntoResponse {
     let chunk = |delta: Value, finish_reason: Value| {
         json!({
             "id": format!("completion-{step}"),

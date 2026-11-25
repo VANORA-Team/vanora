@@ -762,6 +762,7 @@ while True:
                 crate::tool_command::LocalToolCommandExecutor::default(),
             ),
             interaction: None,
+            queue: None,
             permissions: crate::permissions::SessionPermissions::new(
                 crate::legacy_permission_preset(crate::PermissionMode::Allow),
                 crate::permissions::PermissionRules::empty(),

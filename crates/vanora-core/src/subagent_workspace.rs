@@ -18,8 +18,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     tool_command::{
-        ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback,
-        ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
+        ToolCommandCompletion, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
+        ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
+        ToolCommandSessionStart,
     },
     tool_fs::{ToolPath, ToolWorkspace},
 };
@@ -530,6 +531,14 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         id: &'a str,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         self.inner.terminate_session(id)
+    }
+
+    fn watch_session_completion<'a>(
+        &'a self,
+        id: &'a str,
+        completion: ToolCommandCompletion,
+    ) -> ToolCommandFuture<'a, bool> {
+        self.inner.watch_session_completion(id, completion)
     }
 
     fn reset_sessions(&self) {

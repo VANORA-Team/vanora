@@ -26,7 +26,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
-use crate::{tool_fs::ToolPath, tool_shell::tool_shell};
+use crate::{queue::BackgroundInputSender, tool_fs::ToolPath, tool_shell::tool_shell};
 
 #[cfg(windows)]
 use windows_job::CommandJob;
@@ -55,7 +55,7 @@ const MAX_ACTIVE_SESSIONS: usize = 32;
 /// leaving drained-looking sessions behind.
 const MAX_PROTECTED_EXITED_SESSIONS: usize = 8;
 const POST_EXIT_OUTPUT_IDLE: Duration = Duration::from_millis(100);
-const PROCESS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROCESS_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// A terminal's cursor position query. ConPTY sends it before the command
 /// starts, because portable-pty lets the pseudoconsole inherit the cursor,
 /// and starts the command only once the terminal answers.
@@ -126,6 +126,29 @@ pub struct ToolCommandSessionStart {
 pub enum ToolCommandSessionStatus {
     Running,
     Exited { exit_code: Option<i32> },
+}
+
+/// Sends a terminal process status to the conversation that started it.
+pub struct ToolCommandCompletion(pub(crate) BackgroundInputSender);
+
+impl ToolCommandCompletion {
+    /// Watch for exit without reading or draining the command's output.
+    pub fn watch(
+        self,
+        id: String,
+        exit: impl Future<Output = (Option<i32>, bool)> + Send + 'static,
+    ) -> bool {
+        self.0.watch(async move {
+            let (exit_code, timed_out) = exit.await;
+            let status = serde_json::json!({
+                "sessionId": id,
+                "status": "exited",
+                "exitCode": exit_code,
+                "timedOut": timed_out,
+            });
+            Some(format!("Background process finished:\n{status}"))
+        })
+    }
 }
 
 /// Output collected since the previous session read, plus its current status.
@@ -254,6 +277,16 @@ pub trait ToolCommandExecutor: Send + Sync {
         _wait: Duration,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async { bail!("persistent command sessions are not supported by this executor") })
+    }
+
+    /// Register a completion notification. Returns false if this backend
+    /// cannot monitor the session without reading from it.
+    fn watch_session_completion<'a>(
+        &'a self,
+        _id: &'a str,
+        _completion: ToolCommandCompletion,
+    ) -> ToolCommandFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
     }
 
     /// Write bytes to the process's standard input.
@@ -462,19 +495,19 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 if let Some(writer) = writer {
-                    let bytes = input.clone();
-                    let (writer, result) = tokio::task::spawn_blocking(move || {
+                    let session = Arc::clone(&session);
+                    tokio::task::spawn_blocking(move || {
                         let mut writer = writer;
-                        let result = writer.write_all(&bytes).and_then(|()| writer.flush());
-                        (writer, result)
+                        let result = writer.write_all(&input).and_then(|()| writer.flush());
+                        // An outer timeout can stop waiting for this write. The
+                        // blocking worker still restores the handle when it exits.
+                        *session.pty_writer.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(writer);
+                        result
                     })
                     .await
-                    .context("command session write task failed")?;
-                    *session
-                        .pty_writer
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(writer);
-                    result.context("write to command session standard input")?;
+                    .context("command session write task failed")?
+                    .context("write to command session standard input")?;
                 } else {
                     let mut stdin = session.stdin.lock().await;
                     let stdin = stdin
@@ -496,6 +529,28 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 )
             })??;
             Ok(snapshot(id, &session).await)
+        })
+    }
+
+    fn watch_session_completion<'a>(
+        &'a self,
+        id: &'a str,
+        completion: ToolCommandCompletion,
+    ) -> ToolCommandFuture<'a, bool> {
+        Box::pin(async move {
+            let session = self.get_session(id).await?;
+            Ok(completion.watch(id.to_owned(), async move {
+                loop {
+                    let changed = session.notify.notified();
+                    {
+                        let state = session.state.lock().await;
+                        if let Some(exit_code) = state.exit_code {
+                            return (exit_code, state.timed_out);
+                        }
+                    }
+                    changed.await;
+                }
+            }))
         })
     }
 

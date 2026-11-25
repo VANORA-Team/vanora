@@ -3078,6 +3078,7 @@ pub(crate) fn handle_remote_record(
                 .send((
                     tab_id,
                     UiEvent::Interaction(UiInteractionRequest::Remote {
+                        deferred: request.deferred,
                         id: request.id,
                         kind: request.kind,
                     }),
@@ -3435,6 +3436,7 @@ pub(crate) fn compact_result_from_core(
 enum SessionRun {
     Prompt(TuiPrompt),
     Goal,
+    Background(String),
 }
 
 pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
@@ -3447,6 +3449,8 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         mut cancel_rx,
         event_tx,
     } = params;
+    let background_queue = session.queue_handle();
+    background_queue.enable_background_input();
     send_agent_state(tab_id, &session, &event_tx)?;
     let mut runs_rx = session.subscribe_subagent_runs();
     event_tx
@@ -3468,6 +3472,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                 }
                 None
             },
+            text = background_queue.next_background_input() => Some(SessionRun::Background(text)),
             changed = runs_rx.changed(), if runs_channel_open => {
                 if changed.is_ok() {
                     let runs = runs_rx.borrow_and_update().clone();
@@ -4029,6 +4034,11 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                     .continue_goal(&cancellation, &mut sink)
                     .await
                     .map(|_| ())
+            }),
+            SessionRun::Background(text) => Box::pin(async {
+                session
+                    .prompt_from_background(text, &cancellation, &mut sink)
+                    .await
             }),
         };
         let mut queue_admissions = tokio::task::JoinSet::new();

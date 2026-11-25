@@ -364,7 +364,11 @@ pub(crate) enum UiEvent {
 
 pub(crate) enum UiInteractionRequest {
     Local(InteractionRequest),
-    Remote { id: u64, kind: InteractionKind },
+    Remote {
+        id: u64,
+        kind: InteractionKind,
+        deferred: bool,
+    },
 }
 
 pub(crate) struct RemoteInteractionReply {
@@ -409,6 +413,13 @@ impl UiInteractionRequest {
         match self {
             Self::Local(request) => request.kind(),
             Self::Remote { kind, .. } => kind,
+        }
+    }
+
+    pub(crate) fn is_deferred(&self) -> bool {
+        match self {
+            Self::Local(request) => request.is_deferred(),
+            Self::Remote { deferred, .. } => *deferred,
         }
     }
 

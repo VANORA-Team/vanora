@@ -15,17 +15,17 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
-/// The `waitMs` window codex's `exec_command` accepts: 250-30000 ms, 10000 by default.
+/// Keep old wait values valid while bounding a model's tool call latency.
+const MAX_OUTPUT_WAIT_MS: u64 = 1_000;
+
 const START_WAIT: WaitRange = WaitRange {
-    default_ms: 10_000,
+    default_ms: 250,
     min_ms: 250,
     max_ms: 30_000,
 };
 
-/// The `waitMs` window codex's empty `write_stdin` poll accepts: 5000-300000 ms, 5000 by
-/// default.
 const READ_WAIT: WaitRange = WaitRange {
-    default_ms: 5_000,
+    default_ms: 0,
     min_ms: 0,
     max_ms: 300_000,
 };
@@ -142,7 +142,7 @@ fn process_wait(input: &Value, range: &WaitRange) -> Result<Duration> {
     if !(min..=max).contains(&milliseconds) {
         bail!("process field `waitMs` must be from {min} to {max}");
     }
-    Ok(Duration::from_millis(milliseconds))
+    Ok(Duration::from_millis(milliseconds.min(MAX_OUTPUT_WAIT_MS)))
 }
 
 fn validate_process_fields(input: &Value, allowed: &[&str]) -> Result<()> {

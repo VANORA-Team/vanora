@@ -1328,6 +1328,11 @@ Core `ask` and tool permission requests arrive as `interaction_request` records
 with a numeric ID and either `question` or `permission` kind. Send a
 `reply_interaction` command with the number in `interactionId` and a matching
 `answer` or `permission` response. The command's `id` correlates its RPC reply.
+An ordinary `ask` has `deferred: true`. The model can continue while the
+question is pending, and the request remains answerable after the run
+settles. Core delivers the answer as a user message to the same session and
+starts a follow-up run if the session is idle. `ask` with `blocking: true`
+waits within the tool call and returns the answer directly.
 For example, a client can approve one tool invocation with this command.
 
 ```json
@@ -1335,7 +1340,8 @@ For example, a client can approve one tool invocation with this command.
 ```
 
 The RPC response carries `data.interactionId` and `data.status`.
-`accepted` means the decision was delivered to the waiting agent.
+`accepted` means Core accepted the decision for the active tool or queued the
+answer for the original session.
 `not_pending` means the interaction has already been answered, expired, or
 closed. `wrong_kind` leaves the interaction pending so the client can correct
 the reply. Only `accepted` sets `success` to `true`. Use the `rpc_request`
@@ -1348,10 +1354,9 @@ when the request is answered or closed. View grants can observe interactions,
 and the owner and matching full grants can answer. A new worker starts from a
 random interaction ID while keeping IDs in the JavaScript safe integer range.
 
-Disconnecting every WebSocket client does not cancel an accepted run or its
-pending `ask`/permission request. The worker keeps waiting without a timeout;
-an owner or a matching `full` grant can reconnect and resolve the pending
-request. A graceful server shutdown cancels the worker and closes its pending
+Disconnecting every WebSocket client leaves the accepted run and pending
+interactions on Core. An owner or a matching `full` grant can reconnect and
+resolve the request. A graceful server shutdown cancels the worker and closes its pending
 interactions. A process crash loses them, and they are not recreated when the
 session is reopened.
 

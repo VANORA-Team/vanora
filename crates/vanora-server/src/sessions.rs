@@ -76,6 +76,7 @@ fn ordered_pending_interaction_records(
     let mut requests = pending
         .requests
         .values()
+        .filter(|pending| pending.request.is_pending())
         .map(|pending| pending.record.clone())
         .collect::<Vec<_>>();
     requests.sort_by_key(|request| request.id);

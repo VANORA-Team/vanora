@@ -2,8 +2,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::watch;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use tokio::sync::{Notify, watch};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -22,6 +22,9 @@ struct PendingQueue {
     run: QueueRunState,
     steering: VecDeque<Arc<QueuedInput>>,
     follow_up: VecDeque<Arc<QueuedInput>>,
+    background_input: VecDeque<String>,
+    background_generation: Option<u64>,
+    background_tasks: usize,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     cancellation: Option<CancellationToken>,
@@ -65,6 +68,8 @@ impl QueueRunState {
 struct QueueController {
     state: Mutex<PendingQueue>,
     updates: watch::Sender<AgentQueueSnapshot>,
+    background_ready: Notify,
+    background_runtime: OnceLock<tokio::runtime::Handle>,
     prompt_resources: Mutex<PromptResources>,
     plugins: Mutex<Option<Arc<plugins::PluginManager>>>,
     plugin_context: Mutex<Option<PluginCommandContext>>,
@@ -88,6 +93,74 @@ pub(crate) struct PromptResources {
 /// prompt. The conversation itself remains owned by `AgentSession`.
 #[derive(Clone)]
 pub struct AgentQueueHandle(Arc<QueueController>);
+
+/// A reply or completion route scoped to one conversation.
+#[derive(Clone)]
+pub(crate) struct BackgroundInputSender {
+    queue: Weak<QueueController>,
+    generation: u64,
+    runtime: tokio::runtime::Handle,
+}
+
+impl BackgroundInputSender {
+    pub(crate) fn is_current(&self) -> bool {
+        self.queue.upgrade().is_some_and(|queue| {
+            queue_lock(&queue.state).background_generation == Some(self.generation)
+        })
+    }
+
+    pub(crate) fn send(&self, input: String) -> Result<()> {
+        let queue = self.queue.upgrade().context("the session has closed")?;
+        let mut state = queue_lock(&queue.state);
+        anyhow::ensure!(
+            state.background_generation == Some(self.generation),
+            "the session has changed"
+        );
+        state.background_input.push_back(input);
+        queue.background_ready.notify_one();
+        Ok(())
+    }
+
+    fn start_task(&self) -> Option<BackgroundTaskGuard> {
+        let queue = self.queue.upgrade()?;
+        let mut state = queue_lock(&queue.state);
+        if state.background_generation != Some(self.generation) {
+            return None;
+        }
+        state.background_tasks += 1;
+        Some(BackgroundTaskGuard(self.clone()))
+    }
+
+    pub(crate) fn watch(
+        self,
+        completion: impl Future<Output = Option<String>> + Send + 'static,
+    ) -> bool {
+        let Some(activity) = self.start_task() else {
+            return false;
+        };
+        let runtime = self.runtime.clone();
+        runtime.spawn(async move {
+            if let Some(input) = completion.await {
+                let _ = self.send(input);
+            }
+            drop(activity);
+        });
+        true
+    }
+}
+
+struct BackgroundTaskGuard(BackgroundInputSender);
+
+impl Drop for BackgroundTaskGuard {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0.queue.upgrade() {
+            let mut state = queue_lock(&queue.state);
+            if state.background_generation == Some(self.0.generation) {
+                state.background_tasks -= 1;
+            }
+        }
+    }
+}
 
 enum QueuedInput {
     Prepared(model::UserInput),
@@ -194,10 +267,56 @@ impl AgentQueueHandle {
         Self(Arc::new(QueueController {
             state: Mutex::new(state),
             updates,
+            background_ready: Notify::new(),
+            background_runtime: OnceLock::new(),
             prompt_resources: Mutex::default(),
             plugins: Mutex::default(),
             plugin_context: Mutex::default(),
         }))
+    }
+
+    /// Enable delivery of asynchronous answers and process completions.
+    /// The session owner must listen for input while the agent is idle.
+    pub fn enable_background_input(&self) {
+        self.0
+            .background_runtime
+            .get_or_init(tokio::runtime::Handle::current);
+        queue_lock(&self.0.state)
+            .background_generation
+            .get_or_insert(0);
+    }
+
+    pub(crate) fn background_sender(&self) -> Option<BackgroundInputSender> {
+        let generation = queue_lock(&self.0.state).background_generation?;
+        Some(BackgroundInputSender {
+            queue: Arc::downgrade(&self.0),
+            generation,
+            runtime: self.0.background_runtime.get()?.clone(),
+        })
+    }
+
+    pub(crate) fn reset_background_input(&self) {
+        let mut state = queue_lock(&self.0.state);
+        state.background_input.clear();
+        state.background_tasks = 0;
+        if let Some(generation) = &mut state.background_generation {
+            *generation += 1;
+        }
+    }
+
+    pub(crate) fn has_background_activity(&self) -> bool {
+        let state = queue_lock(&self.0.state);
+        state.background_tasks != 0 || !state.background_input.is_empty()
+    }
+
+    /// Take background input when idle. The active run drains it between turns.
+    pub async fn next_background_input(&self) -> String {
+        loop {
+            if let Some(input) = queue_lock(&self.0.state).background_input.pop_front() {
+                return input;
+            }
+            self.0.background_ready.notified().await;
+        }
     }
 
     pub(crate) fn prompt_resources(&self) -> PromptResources {
@@ -620,7 +739,14 @@ impl AgentQueueHandle {
         let mut updates = self.subscribe();
         'select_inputs: loop {
             let (behavior, selected) = {
-                let state = queue_lock(&self.0.state);
+                let mut state = queue_lock(&self.0.state);
+                if !cancellation.is_cancelled() && !state.background_input.is_empty() {
+                    return Ok(state
+                        .background_input
+                        .drain(..)
+                        .map(model::UserInput::text)
+                        .collect());
+                }
                 let (behavior, mode) = if allow_follow_up && state.steering.is_empty() {
                     (PromptBehavior::FollowUp, state.follow_up_mode)
                 } else {
@@ -731,7 +857,10 @@ impl AgentQueueHandle {
 
     pub(crate) fn settle_if_empty(&self) -> bool {
         let mut state = queue_lock(&self.0.state);
-        if !state.steering.is_empty() || !state.follow_up.is_empty() {
+        if !state.steering.is_empty()
+            || !state.follow_up.is_empty()
+            || !state.background_input.is_empty()
+        {
             return false;
         }
         // Stop accepting prompts for this run while keeping it active until
@@ -742,7 +871,9 @@ impl AgentQueueHandle {
 
     pub(crate) fn has_pending(&self) -> bool {
         let state = queue_lock(&self.0.state);
-        !state.steering.is_empty() || !state.follow_up.is_empty()
+        !state.steering.is_empty()
+            || !state.follow_up.is_empty()
+            || !state.background_input.is_empty()
     }
 }
 
